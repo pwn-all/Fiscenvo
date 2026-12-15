@@ -594,6 +594,10 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
         return Err(AppError::conflict("nothing_to_pay", "This run pays nobody"));
     }
     let (content, file_name) = sif(&settings, run.month, &run.data.lines, uae_now());
+    // The exact file the bank gets, kept (Tax archive → Bank files) before it is stored to send: nothing goes
+    // without it.
+    let archived = ("payroll_run", run.id);
+    crate::files::archive_bank_file(st, ctx, &file_name, content.as_bytes(), "text/plain", archived).await?;
     let f = BankFile {
         id: Uuid::now_v7(),
         status: "unknown".into(),

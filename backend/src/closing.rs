@@ -203,6 +203,10 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         item("fx_not_revalued", usize::from(foreign && !revalued), false, format!("{base}/accounting?tab=settings")),
         item("returns_not_filed", unfiled as usize + vat_missing, false, format!("{base}/tax")),
     ];
+    let on_bank = crate::bank::clearing_on_bank_code(st, ctx).await?;
+    let mut check = item("clearing_on_bank_code", on_bank.len(), false, format!("{base}/bank"));
+    check["accounts"] = json!(on_bank);
+    list.push(check);
     if let Some(c) = crate::bank::stripe_comparison(st, ctx, Some(to)).await? {
         let mut check = item("stripe_balance", usize::from(c["ok"] != true), false, format!("{base}/bank"));
         check["comparison"] = c;

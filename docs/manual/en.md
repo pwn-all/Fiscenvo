@@ -459,7 +459,9 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 3. **Pay runs**: create the month's run, adjust variable pay, unpaid leave and typed deductions, then
    **Approve**. Deductions above the Labour Law's limits (half the wage in all) and UAE nationals paid below
    AED 6,000 stop the approval; for the minimum wage you can approve anyway with a reason, which is kept.
-   Download the WPS file and the **Pension contributions** schedule, then mark the run paid, or match the WPS
+   Download the WPS file (kept as downloaded in **Files → Tax archive → Bank files → Payroll**; if your bank or exchange house
+   asks for EVP lines, turn on **Add EVP records** in Payroll → Settings first) and the **Pension contributions**
+   schedule, then mark the run paid, or match the WPS
    transfer on the bank statement to the run in **Bank**. With a bank connection that verifies IBANs, check each
    employee's salary IBAN on their page (**Verify with your bank**); the run, from its draft on, warns about
    employees whose IBAN the bank did not confirm.
@@ -1382,14 +1384,16 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
 1. Open **Purchases → Supplier payments** and choose **New payment batch**.
 2. Pick the bank account to pay from (it needs its IBAN), the payment date and "bills due by".
 3. Tick the bills to pay (a bill can be paid by file when its supplier has an IBAN on file) and create the
-   batch. Open credit notes of those suppliers (entered with **Pay later**) are set against their bills, oldest
+   batch. A bill from 1 October 2026 that needs supplier verification, from a supplier whose IBAN is in another
+   country than the supplier's own, is refused until its **Checks before input tax** explain that payment (FTA
+   Decision 13/2026 Art. 4(2)(a)). Open credit notes of those suppliers (entered with **Pay later**) are set against their bills, oldest
    first, up to what they owe (a larger one in part, the rest stays to come back): the batch lists them as
    negative lines and pays the rest. A supplier whose credit notes cover its bills gets no transfer: they are
    applied to each other when you mark the batch sent (no money moves; cancelling the batch takes that back).
 4. If the owner set an amount under **Payment rules** and the batch is above it, another admin or the owner
    approves it first.
-5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules), upload it in your
-   online banking and choose **Mark sent**. The bills show "payment in progress". **Email remittance advice**
+5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules; each download is kept as
+   it left in **Files → Tax archive → Bank files**), upload it in your online banking and choose **Mark sent**. The bills show "payment in progress". **Email remittance advice**
    tells each supplier what you paid.
 6. When the statement shows the payment, open **Bank**, and accept the **Payment batch** suggestion on that
    line: each bill becomes paid, and each credit note settled, on that date from that account.
@@ -2290,9 +2294,9 @@ Some of the recorded actions:
 - **Settings → Security → Recent security activity** (every user): your own sign-ins and security
   changes.
 - **History** on a record (expense, invoice, customer, item, bank line, fixed asset, supplier, supplier check,
-  employee, bank rule, recurring invoice, purchase order, company profile, tax settings, Corporate Tax profile,
-  ledger settings, purchase and supplier payment approvals, supplier verification policy), for every member who
-  may see the record (an employee's only for owners and admins): each change with the person, the date and time,
+  employee, bank rule, recurring invoice, purchase order, sales order, draft payroll run, company profile, tax
+  settings, Corporate Tax profile, ledger settings, purchase and supplier payment approvals, supplier verification
+  policy), for every member who may see the record (an employee's and a payroll run's only for owners and admins): each change with the person, the date and time,
   the API token or connector used, and each field's previous and new value.
 - **The full history**: the application never deletes audit entries. For events older than the last
   100, ask the operator (the vendor for the hosted service). The operator also receives every event in
@@ -2375,8 +2379,9 @@ A period is closed in either of two ways:
 
 **Accounting → Close** is the checklist for it: pick the last day of the period and Fiscenvo checks bank lines not
 reconciled, draft invoices, purchases waiting for approval and payroll runs not approved (these must be resolved),
-and shows what to review (deliveries not invoiced, balances on clearing accounts, negative stock, foreign balances not
-revalued, VAT and Excise returns not filed). Add your own tasks with who they are for, tick them done, then **Close the
+and shows what to review (deliveries not invoiced, balances on clearing accounts, a payment provider's clearing account
+on 1010 from before clearing accounts got their own codes, negative stock, foreign balances not revalued, VAT and
+Excise returns not filed). Add your own tasks with who they are for, tick them done, then **Close the
 books**. With something still open only an owner can close, giving the reason. A filed Corporate Tax return offers to
 close the books to the end of its year.
 

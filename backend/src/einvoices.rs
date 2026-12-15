@@ -419,14 +419,11 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
     let xml = xml(st, ctx, &s).await?;
     match asp::submit(st, settings, &xml, s.doc.uuid.unwrap_or_default(), retry).await {
         Ok(answer) => {
-            let answer = match earlier_version(st, ctx, &s, &answer).await? {
+            let answer = match earlier_version(st, ctx, &s, &answer, settings).await? {
                 // Not filed: recorded as refused, and its XML not kept as sent.
                 Some(r) => EInvoiceState {
                     status: "rejected".into(),
-                    message: Some(format!(
-                        "The provider still holds this number with the version sent before (reference {r}) and did \
-                         not take the corrected one: credit and re-issue the invoice"
-                    )),
+                    message: Some(format!("{} (reference {r})", asp::EARLIER)),
                     ..Default::default()
                 },
                 None => answer,
@@ -447,13 +444,19 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
 
 /// The provider's reference when it answered a hand-over with a document it took under an earlier UUID of this one
 /// (a version since corrected): it still holds the number and filed nothing new. Flick answers a number it holds
-/// with that document (`no_error`), and A-Cube's retry finds a document by its number.
+/// with that document (`no_error`), and A-Cube's retry finds a document by its number: their references are their
+/// own per document. The bridge took this version under its `Idempotency-Key` (the UUID), so a reference it reuses
+/// across versions (the number, say) says nothing; it names another version's UUID itself (`asp::submit`).
 async fn earlier_version(
     st: &AppState,
     ctx: &CompanyCtx,
     s: &Stored,
     answer: &EInvoiceState,
+    settings: &AspSettings,
 ) -> AppResult<Option<String>> {
+    if settings.provider == "http" {
+        return Ok(None);
+    }
     let Some(r) = answer.asp_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()) else { return Ok(None) };
     let earlier = entries(st, ctx, s.id, Some("status")).await?.into_iter().any(|(.., e)| {
         e.uuid != s.doc.uuid && e.state.as_ref().and_then(|x| x.asp_ref.as_deref()).map(str::trim) == Some(r)

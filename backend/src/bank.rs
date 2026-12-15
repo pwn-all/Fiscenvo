@@ -713,6 +713,13 @@ pub(crate) fn bank_code_ok(code: &str) -> bool {
         && (("1001".."1100").contains(&code) || ("2020".."2050").contains(&code))
 }
 
+/// A code of the bank module that is no account of the company's own: an own account made on a code of the range
+/// (before cash floats took 1001-1009, say) stays an ordinary ledger account, which lines and rules may book to. The
+/// module never gives a bank account a code an own account has, nor the chart an own account a bank account's.
+pub(crate) fn module_code(code: &str, custom: &[ledger::CustomAccount]) -> bool {
+    bank_code_ok(code) && !custom.iter().any(|a| a.code == code)
+}
+
 /// A cash float's code (B080): its money is cash, never a bank's.
 pub(crate) fn cash_code(code: &str) -> bool {
     code.len() == 4 && ("1001".."1010").contains(&code)
@@ -730,6 +737,18 @@ fn next_code(kind: &str, accounts: &[(Uuid, AccountData)], custom: &[ledger::Cus
     range
         .map(|n| n.to_string())
         .find(|c| !accounts.iter().any(|(_, a)| a.ledger_code == *c) && !custom.iter().any(|x| x.code == *c))
+}
+
+/// Payment providers' clearing accounts made before clearing accounts started at 1011, on 1010 where payments recorded
+/// without an account post too: their balance, and the provider comparison, mix bank receipts in. A data check of the
+/// close checklist names them (`closing::checks`); a new clearing account (1011 on) and archiving the old one ends it.
+pub(crate) async fn clearing_on_bank_code(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<String>> {
+    Ok(load_accounts(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|(_, a)| a.clearing() && !a.archived && a.ledger_code == acct::BANK)
+        .map(|(_, a)| a.name)
+        .collect())
 }
 
 /// The ledger codes of the accounts money can be received into (`invoices::deposit_accounts`): bank and clearing
@@ -3134,7 +3153,7 @@ async fn match_locked(
                 .contains(&code)
             && suspended.as_deref() != Some(code)
             && !is_income(code, &custom)
-            && !bank_code_ok(code)
+            && !module_code(code, &custom)
     };
     let difference_of = |d: Decimal| -> AppResult<Option<Split>> {
         match &difference {
@@ -4047,7 +4066,7 @@ async fn categorise_tx(
         } else if x.account == acct::VAT_INPUT {
             // Input VAT is recovered through purchases only: a line on 1300 would claim VAT no return shows.
             e.add(field(i, "account"), "vat_account");
-        } else if !single && (bank_code_ok(&x.account) || x.account == acct::MARKETPLACE) {
+        } else if !single && (module_code(&x.account, &custom) || x.account == acct::MARKETPLACE) {
             e.add(field(i, "account"), "transfer"); // transfers and payouts are a whole line (`build_postings`)
         }
         let income = is_income(&x.account, &custom);
@@ -4255,6 +4274,7 @@ async fn expense_for_line(
         return Ok((e, false));
     }
     let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None, true).await?;
+    crate::review::consider_in(&mut tx, ctx, "expense", e.id, by).await?;
     t.data.links = vec![purchase_link(&e)];
     t.data.by = by.map(str::to_string);
     // One commit with the expense: a second request for the line gets a 409 and creates nothing.
@@ -4938,7 +4958,7 @@ pub(crate) fn rule_errors(
         let mut rest = 0;
         for (i, x) in r.splits.iter().enumerate() {
             if !chart.iter().any(|(c, _)| *c == x.account)
-                || bank_code_ok(&x.account)
+                || module_code(&x.account, custom)
                 || [acct::VAT_INPUT, acct::MARKETPLACE].contains(&x.account.as_str())
             {
                 e.add(format!("splits.{i}.account"), "invalid");
@@ -5737,6 +5757,9 @@ mod tests {
         assert_eq!(next_code("cash", &[], std::slice::from_ref(&own)), Some("1002".into()));
         assert!(bank_code_ok("1001") && bank_code_ok("1009") && cash_code("1009") && !cash_code("1010"));
         assert!(!bank_code_ok("1000"), "1000 Cash stays the default cash account");
+        // An own account made on 1001 before floats took the range books like any other account.
+        let mine = std::slice::from_ref(&own);
+        assert!(!module_code("1001", mine) && module_code("1002", mine) && module_code("1010", mine));
         assert_eq!(ledger::kind_by_code("2021"), ledger::AccountType::Liability);
     }
 

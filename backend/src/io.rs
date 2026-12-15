@@ -847,6 +847,7 @@ async fn insert_expenses(
         .bind(submitted_by)
         .execute(&mut *tx)
         .await?;
+        crate::review::consider_in(&mut *tx, ctx, "expense", id, Some("import")).await?;
     }
     Ok(())
 }

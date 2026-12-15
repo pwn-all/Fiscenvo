@@ -169,8 +169,11 @@ fn days_late(all: &[invoices::Stored]) -> HashMap<Uuid, i64> {
 /// hand waiting to be deposited, on the accrual basis.
 async fn opening(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<Decimal> {
     let postings = crate::ledger::postings(st, ctx, crate::ledger::Basis::Accrual).await?;
+    let custom = crate::ledger::settings(st, ctx).await?.accounts;
     let cash = |c: &str| {
-        c == crate::ledger::acct::CASH || (crate::bank::bank_code_ok(c) && c < "2000") || crate::ledger::in_hand(c)
+        c == crate::ledger::acct::CASH
+            || (crate::bank::module_code(c, &custom) && c < "2000")
+            || crate::ledger::in_hand(c)
     };
     Ok(postings
         .iter()

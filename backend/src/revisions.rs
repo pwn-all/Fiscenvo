@@ -21,7 +21,7 @@ use crate::{AppState, rfc3339};
 /// Kinds `track` reads itself: the kind (the record's table, or a kind of record in it), the AAD prefix of its sealed rows and the SQL
 /// that locks and reads the stored version for `$1` = record id, `$2` = company id. Company-wide settings
 /// use the company id as record id.
-const TRACKED: [(&str, &str, &str); 20] = [
+const TRACKED: [(&str, &str, &str); 22] = [
     ("expenses", "expenses", "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
     ("invoices", "invoices", "SELECT data FROM invoices WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
     ("customers", "customers", "SELECT data FROM customers WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
@@ -87,11 +87,22 @@ const TRACKED: [(&str, &str, &str); 20] = [
         "purchase_orders",
         "SELECT data FROM purchase_orders WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE",
     ),
+    // Sales orders (what credit control holds) and draft payroll runs (what is about to be paid).
+    (
+        "sales_orders",
+        "sales_orders",
+        "SELECT data FROM sales_orders WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
+    (
+        "payroll_runs",
+        "payroll_runs",
+        "SELECT data FROM payroll_runs WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
 ];
 
 /// Every kind with a history (the API answers only these): the tracked ones plus those whose callers
 /// pass both versions to `record`.
-pub const KINDS: [&str; 22] = [
+pub const KINDS: [&str; 24] = [
     "expenses",
     "invoices",
     "customers",
@@ -114,6 +125,8 @@ pub const KINDS: [&str; 22] = [
     "purchase_orders",
     "recurring_bills",
     "recurring_journals",
+    "sales_orders",
+    "payroll_runs",
 ];
 
 pub const ROTATED: &[Rotated] = &[Rotated {

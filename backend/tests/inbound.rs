@@ -443,10 +443,15 @@ async fn received_from_the_provider_and_checked_before_booking() {
     assert!(rows.as_array().unwrap().iter().all(|r| r["status"] == "ready" && r["blocking"] == json!([])), "{rows}");
 
     assert_eq!(fake.lock().unwrap().downloads, 3, "the alias is known too");
-    // A received document larger than a fetch takes (2 MB: a supplier's files embedded) is recorded as not brought
-    // in, with the provider's reference, and never holds up the documents after it.
-    let big = format!("<Invoice>{}</Invoice>", " ".repeat(2 * 1024 * 1024));
+    // A received document larger than a fetch takes (10 MB: more than the 5 MB of files an e-invoice embeds) is
+    // recorded as not brought in, with the provider's reference, and never holds up the documents after it; one of
+    // 3 MB (a supplier's files embedded) is brought in.
+    let big = format!("<Invoice>{}</Invoice>", " ".repeat(fiscenvo::asp::INBOX_XML_MAX));
     let e = sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Nickel", "400", "S")]).await;
+    let e = match e.find("?>") {
+        Some(at) => format!("{}<!--{}-->{}", &e[..at + 2], " ".repeat(3 * 1024 * 1024), &e[at + 2..]),
+        None => format!("<!--{}-->{e}", " ".repeat(3 * 1024 * 1024)),
+    };
     fake.lock().unwrap().acube.extend([("ac-big".to_string(), big.clone()), ("ac-in-4".to_string(), e)]);
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 2);
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
@@ -462,6 +467,7 @@ async fn received_from_the_provider_and_checked_before_booking() {
         found.len()
     };
     assert_eq!(not_taken(&mut ceo, "ac-big").await, 1);
+    assert_eq!(not_taken(&mut ceo, "ac-in-4").await, 0, "3 MB is brought in");
     // --- Flick: the incoming feed, acknowledged only once what it gave is stored ----------------------------
     let c = sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Zinc", "300", "S")]).await;
     fake.lock().unwrap().flick = vec![(uuid::Uuid::new_v4().to_string(), c)];

@@ -605,6 +605,22 @@ async fn history_of_money_records() {
             && fields.iter().any(|f| f.ends_with("lines.1.description")),
         "{h}"
     );
+    // A sales order's lines (what credit control holds), and a draft payroll run's variable pay (payroll's members only).
+    let so = acc.ok("POST", &format!("{base}/sales-orders"), Some(template("500"))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    acc.ok("PUT", &format!("{base}/sales-orders/{so}"), Some(template("650"))).await;
+    let h = acc.ok("GET", &format!("{base}/history/sales_orders/{so}"), None).await;
+    assert!(has(&h, 0, "lines.0.unit_price", json!("500"), json!("650")), "{h}");
+    let pr = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let pr = pr["id"].as_str().unwrap().to_string();
+    let pay = |variable: &str| json!({ "lines": [{ "employee_id": eid, "variable": variable }] });
+    ceo.ok("PUT", &format!("{base}/payroll/runs/{pr}"), Some(pay("300"))).await;
+    let h = ceo.ok("GET", &format!("{base}/history/payroll_runs/{pr}"), None).await;
+    assert!(has(&h, 0, "lines.0.variable", json!("0"), json!("300")), "{h}");
+    let (status, body) = acc.call("GET", &format!("{base}/history/payroll_runs/{pr}"), None).await;
+    assert!(restricted((status, body)), "an accountant never reads pay");
     // The company's amendments list them all for an admin, by kind.
     let all = ceo.ok("GET", &format!("{base}/audit/amendments?kind=bank_rules"), None).await;
     assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
@@ -742,6 +758,17 @@ async fn auditors_read_only_until_their_end_date() {
             .iter()
             .any(|e| e["details"]["path"].as_str().is_some_and(|p| p.ends_with("/integrity")))
     );
+    // The review badge on every page change is a count: no record, so not logged as a read.
+    assert_eq!(auditor.ok("GET", &format!("{base}/review/count"), None).await["open"], 0);
+    let badge: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action = 'auditor.read' \
+         AND details->>'path' LIKE '%/review%'",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(badge, 0);
     // Nor through an automation rule saved before they became an auditor: it acts as its saver, and they change nothing.
     let rule = json!({ "name": "Call new customers", "object": "customer", "event": "created",
                        "actions": [{ "kind": "task", "text": "Call {name}", "days": 1 }] });

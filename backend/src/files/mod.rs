@@ -839,6 +839,11 @@ pub const ARCHIVE: &str = "Tax archive";
 /// area only, and the first for owners and admins only (it holds the audit trail, which only they read: `team.rs`).
 /// Made under a lock, so two archives at once share their folders.
 pub(crate) async fn archive_folder(st: &AppState, ctx: &CompanyCtx, path: &[&str], years: u32) -> AppResult<Uuid> {
+    archive_folder_for(st, ctx, path, years, Area::Tax).await
+}
+
+/// `archive_folder` whose last folder, when made, is for the `last` area (a payroll run's files: Payroll).
+async fn archive_folder_for(st: &AppState, ctx: &CompanyCtx, path: &[&str], years: u32, last: Area) -> AppResult<Uuid> {
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("tax-archive:{}", ctx.id))
@@ -873,7 +878,7 @@ pub(crate) async fn archive_folder(st: &AppState, ctx: &CompanyCtx, path: &[&str
                 let id = Uuid::now_v7();
                 let data = FolderData {
                     name: name.to_string(),
-                    area: Some(Area::Tax),
+                    area: Some(if depth + 1 == path.len() { last } else { Area::Tax }),
                     members: if depth == 0 { admins.clone() } else { Vec::new() },
                     retention_years: (depth == 0).then_some(years),
                 };
@@ -914,6 +919,31 @@ pub(crate) async fn archive_file(
     let date = Some(crate::invoices::today().to_string());
     let data = FileData { name: name.into(), date, uploaded_by: by, ..Default::default() };
     insert(st, ctx, Some(folder), &data, bytes, mime, &version).await
+}
+
+/// A bank file exactly as it left for the bank (a payment batch's pain.001 or CSV, a payroll run's WPS salary file in
+/// its Payroll folder), kept in Tax archive → Bank files, which only owners and admins open, and linked to its record. The same name again
+/// (a batch's file downloaded twice) is a new version of it.
+pub(crate) async fn archive_bank_file(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    bytes: &[u8],
+    mime: &str,
+    (kind, record): (&str, Uuid),
+) -> AppResult<Uuid> {
+    let link = RecordLink { kind: kind.into(), id: record, label: label(st, ctx, kind, record).await? };
+    let years = crate::return_file::ARCHIVE_YEARS;
+    // Salaries: for owners and admins who reach Payroll too.
+    let folder = match kind {
+        "payroll_run" => archive_folder_for(st, ctx, &[ARCHIVE, "Bank files", "Payroll"], years, Area::Payroll).await?,
+        _ => archive_folder(st, ctx, &[ARCHIVE, "Bank files"], years).await?,
+    };
+    let id = archive_file(st, ctx, folder, name, bytes, mime).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    add_link_in(&mut tx, ctx, id, link).await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// The archive's periods and their files (Tax → Archive), newest folder first; `null` before anything was archived.

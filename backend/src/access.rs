@@ -350,7 +350,7 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // Beneficial-owner and shareholder registers (Cabinet Decision 109/2023). The handler also requires admin.
         ["registers", ..] => one(Settings),
         // The queue lists every area the member reaches; one item needs that record's area.
-        ["review"] => Some(Scope::Shell),
+        ["review"] | ["review", "count"] => Some(Scope::Shell),
         ["review", kind, ..] => Some(kind_area(kind).map_or(Scope::In(Settings, &Area::ALL), |a| Scope::In(a, &[]))),
         ["aml", ..] => one(Aml),
         ["screening" | "uaepass", ..] => one(Settings),
@@ -361,7 +361,7 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
 /// The area of a record kind in the trash (`customer`) or in the amendment history (`customers`).
 pub fn kind_area(kind: &str) -> Option<Area> {
     Some(match kind {
-        "customer" | "customers" | "invoice" | "invoices" | "items" | "recurring" => Area::Sales,
+        "customer" | "customers" | "invoice" | "invoices" | "items" | "recurring" | "sales_orders" => Area::Sales,
         "expense" | "expenses" | "document" | "suppliers" | "supplier_checks" | "purchase_orders"
         | "recurring_bills" => Area::Purchases,
         "purchasing_settings" | "payment_batch_settings" => Area::Purchases,
@@ -371,7 +371,7 @@ pub fn kind_area(kind: &str) -> Option<Area> {
         "bank_transactions" | "bank_transaction" | "bank_rules" | "bank_facilities" => Area::Bank,
         "fixed_assets" | "ledger_settings" | "recurring_journals" => Area::Accounting,
         "ct_profiles" | "tax_settings" | "supplier_check_settings" => Area::Tax,
-        "employees" | "payroll_run" => Area::Payroll,
+        "employees" | "payroll_run" | "payroll_runs" => Area::Payroll,
         "companies" => Area::Settings,
         _ => return None,
     })

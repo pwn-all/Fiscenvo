@@ -197,6 +197,9 @@ journal, or comes as a top-up.
   what was counted; a difference is posted over or short to 7350 Cash over and short by an entry on the float (1,480
   counted against 1,500 in the books posts 20 short). Counting again posts nothing more.
 - Floats pay no supplier payment batches and have no reconciliation statement (they are counted).
+- An account of the company's own made on one of 1001–1009 before floats took those codes (or on 1010–1099, a code no
+  bank account had) stays an ordinary ledger account: floats skip its code, and a split line, a rule's split or a
+  match difference may book to it like any other account (only the bank module's own accounts are transfers there).
 
 ## Reconciliation statements
 
@@ -218,8 +221,9 @@ not_after_last`). The account's lines dated on or before a signed-off statement 
 ignoring, undoing, removing or adding them, and undoing an import that holds them, answer `409 reconciliation_locked`
 until an **owner reopens** it (`POST /reconciliations/:id/reopen`, audited `bank.reconciliation_reopened`; API tokens
 need `full`). Sign-off and removal of manual entries run one at a time. An account with a signed or reopened
-statement can be archived but deletion returns `409 lines_kept`. This preserves supporting records under Cabinet
-Decision 74/2023, Arts. 2–3. Statements are listed at `GET /reconciliations?account_id`, and each comes as PDF, XLSX or CSV for
+statement can be archived but deletion returns `409 lines_kept`; the database refuses it too (a deletion straight in
+SQL fails while the account has statements; deleting the whole company removes both). This preserves supporting
+records under Cabinet Decision 74/2023, Arts. 2–3. Statements are listed at `GET /reconciliations?account_id`, and each comes as PDF, XLSX or CSV for
 auditors (`GET /reconciliations/:id?format=`). Example (`tests/bank.rs`): an opening balance of 10,000, a cheque of 500
 not cleared and a 25 fee not categorised: the ledger shows 9,500, the statement 9,975, the difference is 0.
 
@@ -362,6 +366,12 @@ Stripe, payment plugins (Tabby, Tamara, N-Genius…) and card terminals pay out 
 provider balance** account (Add account → Payment provider balance; owners and admins) is a clearing account for one
 provider (`stripe`, `pos` for card payments at the till, `plugin:<install>`): a bank-module account with its own code
 (1011…), so its statement is reconciled like any other.
+
+A clearing account made before clearing accounts started at 1011 can sit on **1010**, where payments recorded without an
+account post too: its balance, and the provider comparison, then mix bank receipts in. The close checklist names such
+accounts (`clearing_on_bank_code`, a warning that does not block closing: [LEDGER.md](LEDGER.md#closing-a-period)).
+Check their entries, then make a new payment provider balance account (it takes 1011 or later) with the switch date
+from which the provider's receipts go to it, and archive the old one.
 
 - **Switch date.** The provider's receipts (online payments, card tenders at the till) and refunds dated from the
   account's opening date ("Receipts booked here from") are booked to it instead of 1010; earlier ones stay where they

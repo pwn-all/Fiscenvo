@@ -681,7 +681,8 @@ async fn acube_and_flick_adapters() {
 /// before files nothing new); `down` answers 503 while the provider is out; `report` adds the delivery and
 /// reporting fields to status answers, which older bridges leave out; `hold` keeps the next filing's answer until
 /// the test lets it go (it says when the filing arrived); `refuse` rejects filings (422) and `last` keeps the last
-/// XML filed.
+/// XML filed; `by_number` answers with the document number as its reference (one reference for every version of a
+/// number) and `holds` names a UUID it holds the number with instead of the one filed.
 #[derive(Default)]
 struct Bridge {
     filed: Vec<(String, String)>,
@@ -690,6 +691,8 @@ struct Bridge {
     hold: Option<(Arc<Notify>, Arc<Notify>)>,
     refuse: bool,
     last: String,
+    by_number: bool,
+    holds: Option<String>,
 }
 
 fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
@@ -709,19 +712,24 @@ fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
                     if f.down {
                         return (StatusCode::SERVICE_UNAVAILABLE, "<html>maintenance</html>").into_response();
                     }
+                    let reference = f.by_number.then(|| format!("N-{}", number(&body)));
                     if f.refuse {
                         return (
                             StatusCode::UNPROCESSABLE_ENTITY,
-                            Json(json!({ "message": "Refused by the ASP's checks" })),
+                            Json(json!({ "id": reference, "message": "Refused by the ASP's checks" })),
                         )
                             .into_response();
                     }
                     f.last = body.clone();
                     let key = h.get("idempotency-key").unwrap().to_str().unwrap().to_string();
+                    if let Some(held) = f.holds.clone() {
+                        return Json(json!({ "id": reference, "status": "accepted", "uuid": held })).into_response();
+                    }
                     if !f.filed.iter().any(|(k, _)| *k == key) {
                         f.filed.push((key.clone(), number(&body)));
                     }
-                    Json(json!({ "id": format!("B-{key}"), "status": "submitted" })).into_response()
+                    let reference = reference.unwrap_or_else(|| format!("B-{key}"));
+                    Json(json!({ "id": reference, "status": "submitted" })).into_response()
                 }
             }),
         )
@@ -1099,7 +1107,8 @@ async fn a_corrected_einvoice_takes_the_records_again() {
         assert_eq!(sent["einvoice"]["status"], "rejected", "{sent}");
         id
     };
-    fake.lock().unwrap().refuse = true;
+    // A bridge that keeps one reference for every version of a number: a correction is no earlier version.
+    (fake.lock().unwrap().refuse, fake.lock().unwrap().by_number) = (true, true);
 
     // A VAT group member's sale carries the group's TRN, the corrected one too (not the member's own of before).
     let sale = json!({ "kind": "invoice", "customer_id": oasis, "issue_date": "2027-01-05", "currency": "AED",
@@ -1136,6 +1145,13 @@ async fn a_corrected_einvoice_takes_the_records_again() {
     let gift = correct(&mut ceo, &gift, json!({ "payment_means": "30" })).await;
     assert_eq!(gift["payment_means"], "1", "{gift}");
     assert!(!fake.lock().unwrap().last.contains("PayeeFinancialAccount"), "no account to pay into");
+    // A bridge that answers with the version it holds the number with (its `uuid`): refused, nothing filed.
+    fake.lock().unwrap().holds = Some("0f8fad5b-d9cb-469f-a165-70867728950e".into());
+    let path = format!("{base}/invoices/{bought}/einvoice/correct");
+    let stale = ceo.ok("POST", &path, Some(json!({ "payment_means": "30" }))).await;
+    assert_eq!(stale["einvoice"]["status"], "rejected", "{stale}");
+    assert!(stale["einvoice"]["message"].as_str().unwrap().contains("0f8fad5b-d9cb-469f-a165-70867728950e"), "{stale}");
+    fake.lock().unwrap().holds = None;
     correct(&mut ceo, &bought, json!({ "payment_means": "30" })).await;
     let xml = fake.lock().unwrap().last.clone();
     assert!(xml.contains("AE950210000000693123456"), "the supplier's account: {xml}");

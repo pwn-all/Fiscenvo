@@ -774,6 +774,33 @@ async fn a_token_purchase_is_reviewed_and_a_purge_drops_the_flag() {
     }
     let item = queue.as_array().unwrap().iter().find(|r| r["record_id"] == id).unwrap();
     assert_eq!(item["flagged_by"], "token");
+    // A purchase the owner typed in is not flagged; the token's edit of it is, and so is an imported one.
+    let mut mine = bill.clone();
+    mine["document_number"] = json!("P-2");
+    let mine = owner.ok("POST", &format!("{base}/expenses"), Some(mine)).await;
+    let flagged = |q: &Value, id: &Value| q.as_array().unwrap().iter().find(|r| r["record_id"] == *id).cloned();
+    assert!(flagged(&owner.ok("GET", &format!("{base}/review"), None).await, &mine["id"]).is_none());
+    let mut edit = mine.clone();
+    edit["description"] = json!("Paper, A3");
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("{base}/expenses/{}", mine["id"].as_str().unwrap()))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(Body::from(edit.to_string()))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    let mut imported = bill.clone();
+    imported["document_number"] = json!("P-3");
+    let report = owner.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": [imported] }))).await;
+    assert_eq!(report["created"]["expenses"], 1, "{report}");
+    let queue = owner.ok("GET", &format!("{base}/review"), None).await;
+    assert_eq!(flagged(&queue, &mine["id"]).expect("the token's edit")["flagged_by"], "token");
+    assert_eq!(queue.as_array().unwrap().iter().filter(|r| r["flagged_by"] == "import").count(), 1, "{queue}");
+    // The nav badge reads a count, not the records.
+    let open = queue.as_array().unwrap().iter().filter(|r| r["open"] == true).count();
+    assert_eq!(owner.ok("GET", &format!("{base}/review/count"), None).await["open"], open);
     let mut tx = db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM review_items WHERE record_id=$1::uuid FOR UPDATE")
         .bind(id)

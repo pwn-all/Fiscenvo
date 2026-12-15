@@ -194,6 +194,9 @@ pub struct PayrollSettings {
     pub routing_code: String,
     /// Optional reference printed in the SCR record (some banks require one).
     pub reference: Option<String>,
+    /// Write an `EVP` record (the variable pay by kind) after each `EDR` with variable pay: some banks' WPS file
+    /// guides ask for it, none of the CBUAE's (docs/PAYROLL.md "WPS salary information file"). Off by default.
+    pub evp: bool,
     /// Ledger account the salaries are paid from (default 1010 Bank).
     pub payment_account: Option<String>,
     /// Saved column mappings for importing registers from other payroll systems.
@@ -446,6 +449,24 @@ impl RunLine {
         let due = self.wage_due() * Decimal::from(85) / Decimal::ONE_HUNDRED;
         let net = self.net();
         (net + self.pension_employee() + self.recovered() < due, net < due)
+    }
+
+    /// The SIF's variable pay (`sif_amounts().1`) by the `EVP` record's columns: housing, conveyance, medical, annual
+    /// passage, overtime, all other allowances, leave encashment. Fixed allowances are fixed pay, so the first three
+    /// stay 0. Deductions come off the variable part as in `sif_amounts`: off other pay first, then overtime, the
+    /// ticket and encashed leave.
+    pub fn evp_amounts(&self) -> [Decimal; 7] {
+        let overtime = round2(self.attendance.as_ref().map_or(Decimal::ZERO, |a| a.overtime));
+        let overtime = overtime.min(round2(self.variable)).max(Decimal::ZERO);
+        let encashed = round2(self.leave_encashment.as_ref().map_or(Decimal::ZERO, |x| x.amount));
+        let mut parts = [round2(self.variable) - overtime, overtime, round2(self.air_ticket), encashed];
+        let mut left = self.deductions.max(Decimal::ZERO);
+        for p in parts.iter_mut() {
+            let off = left.min(*p);
+            (*p, left) = (*p - off, left - off);
+        }
+        let z = Decimal::ZERO;
+        [z, z, z, parts[2], parts[1], parts[0], parts[3]]
     }
 
     /// The SIF has no deduction field: deductions come off the variable part (encashed leave and a ticket included)
@@ -1509,6 +1530,11 @@ pub fn sif(settings: &PayrollSettings, month: Date, lines: &[RunLine], created: 
             money(variable),
             l.leave_days
         );
+        // Right after its EDR, and counted neither in the SCR's records nor in its total (the EDR has the amount).
+        if settings.evp && round2(variable) > Decimal::ZERO {
+            let parts: Vec<String> = l.evp_amounts().into_iter().map(money).collect();
+            out += &format!("EVP,{:0>14},{},{}\r\n", l.person_id, l.routing_code, parts.join(","));
+        }
     }
     let date = created.date();
     out += &format!(
@@ -2216,7 +2242,10 @@ async fn update_run(
         }
     }
     e.finish()?;
-    save_run(&st, &ctx, &run, "draft").await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "payroll_runs", id, &run.data).await?;
+    save_run_in(&mut tx, &ctx, &run, "draft").await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "payroll.run_updated", json!({ "run_id": id })).await;
     Ok(Json(run_json(&st, &ctx, &run).await?))
 }
@@ -2429,6 +2458,8 @@ async fn get_sif(
     .await;
     lease.release().await; // on errors too
     let (content, name) = res?;
+    // The exact file the member takes to the bank, kept (Tax archive → Bank files).
+    crate::files::archive_bank_file(&st, &ctx, &name, content.as_bytes(), "text/plain", ("payroll_run", id)).await?;
     ctx.audit(&st.db, "payroll.sif_created", json!({ "run_id": id })).await; // the name holds the employer id
     // JSON, because the file name carries the creation time and must match the SCR record.
     Ok(Json(json!({ "name": name, "content": content })).into_response())
@@ -3087,6 +3118,43 @@ mod tests {
              SCR,0000000330894,203526101,2026-11-26,0930,112026,2,14483.33,AED,NOV\r\n"
         );
         assert_eq!(name, "0000000330894261126093005.SIF");
+    }
+
+    /// EVP records (one bank's WPS guide): only with the setting, only after an EDR with variable pay, out of the
+    /// SCR's count and total, and adding up to the EDR's variable pay after deductions.
+    #[test]
+    fn sif_writes_evp_records_when_the_bank_wants_them() {
+        let mut settings =
+            PayrollSettings { employer_id: "330894".into(), routing_code: "203526101".into(), ..Default::default() };
+        let overtime = Applied { overtime: d("300"), ..Default::default() };
+        let busy = RunLine {
+            person_id: "10000000000001".into(),
+            attendance: Some(overtime),
+            air_ticket: d("1200"),
+            leave_encashment: Some(provisions::Encashment { days: d("5"), amount: d("1000") }),
+            ..line("8000", "500", "250", 0, "2026-11-01", "2026-11-30")
+        };
+        let lines = [line("6250", "0", "0", 0, "2026-11-01", "2026-11-30"), busy.clone()];
+        let at = datetime!(2026-11-26 09:30:05 +4);
+        let without = sif(&settings, date!(2026 - 11 - 01), &lines, at).0;
+        assert!(!without.contains("EVP"), "off by default: {without}");
+        settings.evp = true;
+        let (text, _) = sif(&settings, date!(2026 - 11 - 01), &lines, at);
+        // 500 variable (300 of it overtime), 1,200 ticket, 1,000 encashed leave, less 250: other 200 → 0 and 50 off
+        // overtime.
+        assert_eq!(
+            text,
+            "EDR,00000012345678,803320101,AE070331234567890123456,2026-11-01,2026-11-30,30,6250.00,0.00,0\r\n\
+             EDR,10000000000001,803320101,AE070331234567890123456,2026-11-01,2026-11-30,30,8000.00,2450.00,0\r\n\
+             EVP,10000000000001,803320101,0.00,0.00,0.00,1200.00,250.00,0.00,1000.00\r\n\
+             SCR,0000000330894,203526101,2026-11-26,0930,112026,2,16700.00,AED,NONE\r\n"
+        );
+        let evp: Decimal = busy.evp_amounts().iter().sum();
+        assert_eq!(evp, busy.sif_amounts().1);
+        // Deductions above the variable pay leave none: no EVP record.
+        let heavy = RunLine { deductions: d("3000"), ..busy };
+        assert_eq!(heavy.evp_amounts().iter().sum::<Decimal>(), Decimal::ZERO);
+        assert!(!sif(&settings, date!(2026 - 11 - 01), &[heavy], at).0.contains("EVP"));
     }
 
     #[test]

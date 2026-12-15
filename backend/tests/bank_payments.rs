@@ -468,6 +468,17 @@ async fn supplier_payments_through_the_bank() {
     assert_eq!(acc.call("GET", &format!("{batches}/{b5}/file?format=csv"), None).await.0, StatusCode::OK);
     let held = adm.ok("GET", &format!("{batches}/{b5}"), None).await;
     assert!(held["file_at"].is_string() && held["bank_route"]["file_downloaded"] == true, "{held}");
+    // The file as it left is kept in Tax archive → Bank files, linked to its batch (owners and admins open it).
+    let kept = adm.ok("GET", &format!("{base}/files?link=payment_batch:{b5}"), None).await;
+    let kept = kept.as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["folder"], "Tax archive / Bank files", "{kept:?}");
+    assert!(kept[0]["name"].as_str().unwrap().ends_with(".csv"));
+    assert_eq!(
+        acc.ok("GET", &format!("{base}/files?link=payment_batch:{b5}"), None).await,
+        json!([]),
+        "the archive is closed to an accountant"
+    );
     let (s, e) = adm.call("POST", &format!("{batches}/{b5}/bank-send"), Some(json!({ "live": false }))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("batch_file_downloaded")));
     acc.ok("POST", &format!("{batches}/{b5}/cancel"), None).await;
@@ -728,6 +739,13 @@ async fn bank_retry_after_not_sent() {
         (asked["status"].as_str(), asked["bank"]["payments"][0]["status"].as_str()),
         (Some("sent"), Some("pending"))
     );
+    // "Send again" went under the same batch key and instruction keys (docs/BANK-PAYMENTS.md): the bank holds one.
+    let f = fake.lock().unwrap();
+    let sends: Vec<&Value> = f.calls.iter().filter(|c| c.0 == "/v1/payments").map(|c| &c.1).collect();
+    let keys = |v: &Value| (v["batch_key"].clone(), v["payments"][0]["idempotency_key"].clone());
+    assert_eq!(sends.len(), 2);
+    assert_eq!(keys(sends[0]), keys(sends[1]));
+    assert_eq!(f.held.len(), 1, "one payment at the bank");
 }
 
 /// Every payment rejected while a transfer its credit notes cover is left: that one is set off and the batch paid,

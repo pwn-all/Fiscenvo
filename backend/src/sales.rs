@@ -2741,7 +2741,9 @@ async fn run_bill(
     } else {
         Some("expected".to_string())
     };
-    crate::expenses::insert_row(tx, ctx, b, day, None, approval, Some(ctx.auth.user_id)).await
+    let e = crate::expenses::insert_row(&mut *tx, ctx, b, day, None, approval, Some(ctx.auth.user_id)).await?;
+    crate::review::consider_in(tx, ctx, "expense", e.id, Some("rule")).await?;
+    Ok(e)
 }
 
 /// A recurring journal for the run of `date`, with its reversal on the first day of the next month when it is an

@@ -223,16 +223,27 @@ async fn update(
     })))
 }
 
-/// Open items this member can see, as one bell line (a count, no record body).
-pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+/// Open items this member can see: kinds only, nothing decrypted.
+async fn open_count(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
     if ctx.role < Role::Viewer {
-        return Ok(Vec::new());
+        return Ok(0);
     }
-    let rows = sqlx::query("SELECT kind FROM review_items WHERE company_id = $1 AND open")
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM review_items WHERE company_id = $1 AND open")
         .bind(ctx.id)
         .fetch_all(&st.db)
         .await?;
-    let n = rows.iter().filter(|r| sees(ctx, r.get("kind"), false)).count();
+    Ok(kinds.iter().filter(|k| sees(ctx, k, false)).count())
+}
+
+/// The nav badge (`GET /review/count`): read on every page change, so a count, not the records (an auditor's reads of
+/// records are logged; a count is polling, `CompanyCtx` extractor).
+async fn count(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(json!({ "open": open_count(&st, &ctx).await? })))
+}
+
+/// Open items this member can see, as one bell line (a count, no record body).
+pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    let n = open_count(st, ctx).await?;
     if n == 0 {
         return Ok(Vec::new());
     }
@@ -245,5 +256,6 @@ pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/review", get(list))
+        .route("/api/companies/{cid}/review/count", get(count))
         .route("/api/companies/{cid}/review/{kind}/{id}", axum::routing::put(update))
 }

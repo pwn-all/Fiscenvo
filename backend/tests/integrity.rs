@@ -125,6 +125,14 @@ async fn an_untouched_company_verifies_and_tampering_is_named() {
     let off = check(&mut ceo, &base, &format!("?postings={forged}")).await;
     assert_eq!((off["ok"].clone(), off["anchors"]["postings"]["matches"].clone()), (json!(false), json!(false)));
     assert_eq!(ceo.call("GET", &format!("{base}/integrity?audit=x"), None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Each check decrypts every posted record: 30 an hour per company, then 429 until the hour is over.
+    sqlx::query("UPDATE rate_limits SET hits = 30 WHERE key = $1")
+        .bind(format!("integrity:{cid}"))
+        .execute(&w.db)
+        .await
+        .unwrap();
+    let (status, err) = ceo.call("GET", &format!("{base}/integrity"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")));
 
     // An audit entry deleted.
     let (mut ceo, base, cid, _) = company(&w, "audit-del").await;

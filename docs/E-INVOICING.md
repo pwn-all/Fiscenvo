@@ -850,7 +850,8 @@ Idempotency-Key: <BTAE-07 UUID of the document>
 
 **Received documents** `GET {endpoint}/inbox?after=<cursor>` (optional; [INBOUND.md](INBOUND.md#from-the-provider))
 answers `{ "documents": [{ "id": "asp-reference", "xml": "<Invoice…>", "received_at": "optional RFC 3339" }],
-"next": "cursor" }`, oldest first, at most 20 documents of 2 MB a page; an empty list means up to date. Fiscenvo
+"next": "cursor" }`, oldest first, a page of at most 64 MB, each document at most 10 MB (a larger one is listed as not
+brought in); an empty list means up to date. Fiscenvo
 sends the last `next` it stored, so the bridge may forget what it gave before it. An `id` or `next` longer than
 1 KB is ignored.
 
@@ -859,8 +860,15 @@ Submit and status return JSON:
 ```json
 { "id": "asp-reference", "status": "submitted | accepted | delivered | rejected | failed", "message": "optional detail",
   "exchange_status": "optional: pending | delivered | accepted | rejected | not_required",
-  "reporting_status": "optional: pending | reported | failed | not_required", "reporting_reference": "optional" }
+  "reporting_status": "optional: pending | reported | failed | not_required", "reporting_reference": "optional",
+  "uuid": "optional: the BTAE-07 UUID of the document the bridge holds under id" }
 ```
+
+The `id` may stay the same for every version of a number (the bridge's own reference, the number itself): a
+submit is about the version its `Idempotency-Key` names. A bridge that still holds the number with an earlier
+version and did not take this one answers that version's `uuid`; a `uuid` other than the one submitted records the
+document as refused ("credit and re-issue"), and nothing is archived as sent. A-Cube's and Flick's references are
+their own per document, so for them a reference an earlier version was answered with says the same.
 
 The three optional fields tell the delivery to the buyer and the reporting to the FTA apart; a bridge that
 leaves them out works as before, and its documents show both as not stated.
@@ -1002,7 +1010,9 @@ version stays in the amendment history and its XML in the record. A provider tha
 (Flick keeps it until both tracks have ended without success; A-Cube's retry finds a document by its number)
 answers with that document, the version sent before: nothing new was filed, so the corrected document is marked
 *rejected* with that reason and its XML is not kept as sent: then credit and
-re-issue. A document that was never refused (not sent, or validated in a sandbox) is not corrected this way:
+re-issue. Fiscenvo tells it by the reference for A-Cube and Flick (theirs are per document), and for the bridge by the
+`uuid` it answers ([Bridge protocol](#bridge-protocol-http-provider)): a bridge may give every version of a number one
+reference, so its reference alone says nothing. A document that was never refused (not sent, or validated in a sandbox) is not corrected this way:
 it may already have been printed or emailed as a tax invoice.
 
 ### Credit and re-issue

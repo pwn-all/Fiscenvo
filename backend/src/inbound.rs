@@ -32,7 +32,7 @@ use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Input};
 use crate::{AppState, auth, crypto, rfc3339};
 
-const XML_MAX: usize = 2 * 1024 * 1024;
+const XML_MAX: usize = crate::asp::INBOX_XML_MAX;
 const CBC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
 const CAC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2";
 
@@ -1675,9 +1675,10 @@ async fn receive(State(st): State<AppState>, Path(token): Path<String>, req: Req
         .ok_or_else(AppError::not_found)?;
     let company: Uuid = row.get("company_id");
     st.guard.hit(&format!("inbox:{company}"), 1000, 86_400).await?;
-    let bytes = axum::body::to_bytes(req.into_body(), XML_MAX)
-        .await
-        .map_err(|_| AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The document is larger than 2 MB"))?;
+    let bytes = axum::body::to_bytes(req.into_body(), XML_MAX).await.map_err(|_| {
+        let msg = format!("The document is larger than {} MB", XML_MAX / (1024 * 1024));
+        AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", msg)
+    })?;
     let xml = std::str::from_utf8(&bytes).map_err(|_| AppError::bad_request("The document is not UTF-8 text"))?;
     // Refuse anything that is not a UBL invoice before storing it; the content stays sealed.
     parse_ubl(xml).map_err(|e| AppError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_document", e))?;

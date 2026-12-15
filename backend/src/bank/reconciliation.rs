@@ -78,7 +78,8 @@ pub(super) async fn ensure_open_in(
     if locked_until(db, ctx, account).await?.is_some_and(|u| date <= u) {
         return Err(AppError::conflict(
             "reconciliation_locked",
-            "A signed-off bank reconciliation covers this date: an owner reopens it first",
+            "A signed-off bank reconciliation covers this date: ask an owner to reopen that reconciliation \
+             (Bank → the account → Reconciliation statement), then try again",
         ));
     }
     Ok(())

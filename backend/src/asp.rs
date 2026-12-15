@@ -230,11 +230,25 @@ pub async fn submit(st: &AppState, s: &AspSettings, xml: &str, uuid: Uuid, retry
             if let Some(key) = &s.api_key {
                 req = req.bearer_auth(key);
             }
-            read_state(req.send().await.map_err(offline)?, None).await
+            let res = req.send().await.map_err(offline)?;
+            let code = res.status();
+            let body = crate::json_capped(res, 1024 * 1024).await;
+            // The bridge names the document it holds under that reference when it is another version (`uuid`):
+            // it still has the number with the version sent before, and took nothing new.
+            if let Some(held) = nonblank(&body["uuid"]).filter(|u| !u.eq_ignore_ascii_case(&uuid.to_string())) {
+                let held: String = held.chars().filter(|c| c.is_ascii_hexdigit() || *c == '-').take(36).collect();
+                return Ok(state("rejected", None, format!("{EARLIER} (UUID {held})")));
+            }
+            bridge_answer(code, &body, None)
         }
         _ => Err(AppError::conflict("conflict", "No e-invoicing provider is configured (Settings → E-invoicing)")),
     }
 }
+
+/// What a correction the provider answered with the version sent before records (`einvoices::earlier_version`, and
+/// the bridge's `uuid`): refused, and nothing archived as sent.
+pub const EARLIER: &str = "The provider still holds this number with the version sent before and did not take the \
+                           corrected one: credit and re-issue the invoice";
 
 /// The provider's news about a document it took, and (`tdd`: asked for) the Tax Data Document it reported to
 /// the FTA, where the provider serves one (A-Cube).
@@ -274,10 +288,16 @@ pub struct Incoming {
 /// Pages of a provider's received documents, and new documents, one fetch reads at most (the rest comes next time).
 const INBOX_PAGES: u32 = 10;
 const INBOX_DOCS: usize = 100;
-/// A received document's XML, at most (as an upload: `inbound::XML_MAX`).
-// shortcut: 2 MB while our own e-invoices may embed 5 MB of files; raise both caps (a fetch holds up to 100) once
-// suppliers' documents show up as "Not brought in".
-pub const INBOX_XML_MAX: usize = 2 * 1024 * 1024;
+/// A received document's XML, at most, also as an upload (`inbound`): room for the 5 MB of files an e-invoice may
+/// embed (`invoices::ATTACHMENTS_MAX`, base64 in the XML), as ours do.
+pub const INBOX_XML_MAX: usize = 10 * 1024 * 1024;
+/// The XML one fetch holds at most, and a bridge's page of received documents (the rest comes next time).
+const INBOX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Whether a fetch holds all it takes at once: `INBOX_DOCS` documents or `INBOX_BYTES` of XML.
+fn full(out: &[Incoming]) -> bool {
+    out.len() >= INBOX_DOCS || out.iter().map(|x| x.xml.as_ref().map_or(0, String::len)).sum::<usize>() >= INBOX_BYTES
+}
 
 /// A received document's XML as the provider serves it: `None` when it is larger than `INBOX_XML_MAX` or not UTF-8;
 /// an error when the reading broke off, so the document is read again next time.
@@ -331,7 +351,7 @@ async fn bridge_incoming(
         }
         let res = req.send().await.map_err(offline)?;
         let code = res.status();
-        let body = crate::json_capped(res, 20 * INBOX_XML_MAX).await;
+        let body = crate::json_capped(res, INBOX_BYTES).await;
         let Some(docs) = body["documents"].as_array().filter(|_| code.is_success()) else {
             return Err(asp_error(format!("Provider gave no list of received documents (HTTP {code})")));
         };
@@ -343,7 +363,7 @@ async fn bridge_incoming(
             }
         }
         let next = reference(&body["next"]).map(str::to_string);
-        if docs.is_empty() || next.is_none() || next == cursor || out.len() >= INBOX_DOCS {
+        if docs.is_empty() || next.is_none() || next == cursor || full(&out) {
             return Ok((out, next.or(cursor)));
         }
         cursor = next;
@@ -715,7 +735,7 @@ mod acube {
                     if known.contains(id) || out.iter().any(|x| x.asp_ref == id) {
                         continue;
                     }
-                    if out.len() >= INBOX_DOCS {
+                    if full(&out) {
                         return Ok(out);
                     }
                     new += 1;
@@ -906,7 +926,7 @@ mod flick {
                     at = done.or(at);
                     continue;
                 }
-                if out.len() >= INBOX_DOCS {
+                if full(&out) {
                     return Ok((out, at));
                 }
                 let mut key = HeaderValue::from_str(s.api_key.as_deref().unwrap_or_default())

@@ -1129,7 +1129,7 @@ export type Disclosure = {
 };
 
 /** The period-close checklist (B101). */
-export type CloseCheck = { comparison?: import('./bank.ts').ProviderBalance; key: string; count: number; ok: boolean; blocking: boolean; href: string };
+export type CloseCheck = { comparison?: import('./bank.ts').ProviderBalance; accounts?: string[]; key: string; count: number; ok: boolean; blocking: boolean; href: string };
 export type CloseTask = { id?: string; title: string; assignee: string | null; status: 'open' | 'done'; note?: string | null; done_by?: string | null; done_at?: string | null };
 export type CloseChecklist = {
 	period_start: string;

@@ -1877,7 +1877,7 @@ async fn bank_reset_recovers_interrupted_bill_payment() {
 
 #[tokio::test]
 async fn bank_keeps_accounts_with_statement_history() {
-    let Some((_, mut ceo, base, _, acc)) = bank_fixture("history").await else { return };
+    let Some((db, mut ceo, base, _, acc)) = bank_fixture("history").await else { return };
     statement(&mut ceo, &base, &acc, "05/12/2026;Fee;F;25.00;\n").await;
     let account = format!("{base}/bank/accounts/{acc}");
     let saved = ceo
@@ -1893,6 +1893,98 @@ async fn bank_keeps_accounts_with_statement_history() {
         assert_eq!(ceo.ok("GET", &statement, None).await["status"], state);
     }
     ceo.ok("POST", &format!("{account}/archive"), Some(json!({"archived":true}))).await;
+    // The database refuses it too: deleting the account straight in SQL leaves its statements (migration 0300).
+    let deleted = sqlx::query("DELETE FROM bank_accounts WHERE id = $1::uuid").bind(&acc).execute(&db).await;
+    assert!(deleted.is_err(), "{deleted:?}");
+    assert_eq!(ceo.ok("GET", &statement, None).await["status"], "reopened");
+    // Deleting the whole company still removes both.
+    let cid = base.rsplit('/').next().unwrap();
+    sqlx::query("DELETE FROM companies WHERE id = $1::uuid").bind(cid).execute(&db).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM bank_reconciliations WHERE account_id = $1::uuid")
+        .bind(&acc)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// An own ledger account made on 1001-1009 before cash floats took those codes stays an ordinary account: a split of a
+/// bank line books to it, as a difference may; a float made later skips its code.
+#[tokio::test]
+async fn own_accounts_on_bank_codes_stay_ordinary() {
+    let Some((_, mut ceo, base, _, acc)) = bank_fixture("own-codes").await else { return };
+    // Made before floats existed: the code is the company's own (the chart refuses it now only once a float has it).
+    ceo.ok(
+        "POST",
+        &format!("{base}/ledger/accounts"),
+        Some(json!({"code":"1005","name":"Cash in transit","type":"asset"})),
+    )
+    .await;
+    let lines = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "05/12/2026;Cash run;CR;300.00;
+",
+    )
+    .await;
+    let line = lines["CR"]["id"].as_str().unwrap();
+    let splits = json!({"lines":[{"account":"1005","amount":"250"},{"account":"7100","amount":"50"}]});
+    ceo.ok("POST", &format!("{base}/bank/transactions/{line}/categorise"), Some(splits)).await;
+    assert_eq!(balance(&mut ceo, &base, "2026-12-05", "1005").await, dec("250"));
+    let float =
+        ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({"name":"Petty cash","kind":"cash"}))).await;
+    assert_ne!(float["ledger_code"], "1005", "{float}");
+}
+
+/// A payment provider's clearing account made before clearing accounts started at 1011 sits on 1010, where receipts
+/// recorded without an account post too: the close checklist names it until it is archived.
+#[tokio::test]
+async fn clearing_account_on_1010_is_named_by_the_close_checklist() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("clearing-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let cid: uuid::Uuid = made["company"]["id"].as_str().unwrap().parse().unwrap();
+    let base = format!("/api/companies/{cid}");
+    let stripe = ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Stripe balance" }))).await;
+    assert_eq!(stripe["ledger_code"], "1010");
+    // What an older version made: the same account as a clearing account.
+    let wrapped: Vec<u8> = sqlx::query_scalar("SELECT recovery_wrapped_dek FROM companies WHERE id = $1")
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let raw = fiscenvo::crypto::parse_recovery_key(made["recovery_key"].as_str().unwrap()).unwrap();
+    let aad = fiscenvo::company::recovery_aad(cid, 1);
+    let dek = fiscenvo::crypto::open_sealed_key(&fiscenvo::crypto::recovery_secret(&raw), &aad, &wrapped).unwrap();
+    let id: uuid::Uuid = stripe["id"].as_str().unwrap().parse().unwrap();
+    let sealed: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM bank_accounts WHERE id = $1").bind(id).fetch_one(&db).await.unwrap();
+    let mut data: Value = fiscenvo::company::open_doc(&dek, "bank_accounts", id, &sealed).unwrap();
+    (data["kind"], data["provider"]) = (json!("clearing"), json!("stripe"));
+    sqlx::query("UPDATE bank_accounts SET data = $2 WHERE id = $1")
+        .bind(id)
+        .bind(fiscenvo::company::seal_doc(&dek, "bank_accounts", id, &data))
+        .execute(&db)
+        .await
+        .unwrap();
+    let check = async |b: &mut Browser| {
+        let close = b.ok("GET", &format!("{base}/close/2026-11-30"), None).await;
+        close["checks"].as_array().unwrap().iter().find(|c| c["key"] == "clearing_on_bank_code").unwrap().clone()
+    };
+    let named = check(&mut ceo).await;
+    assert_eq!((named["count"].clone(), named["accounts"].clone()), (json!(1), json!(["Stripe balance"])), "{named}");
+    assert_eq!(named["blocking"], false);
+    ceo.ok("POST", &format!("{base}/bank/accounts/{id}/archive"), Some(json!({ "archived": true }))).await;
+    assert_eq!(check(&mut ceo).await["ok"], true);
 }
 
 #[tokio::test]
