@@ -293,12 +293,11 @@ pub fn tax_unpaid(
 ) -> (String, String) {
     let (en, ar) = kind_label(kind);
     (
-        format!("UNPAID: {en} for the period ending {period_end} / غير مدفوع"),
+        format!("UNPAID: {en} for the period ending {period_end} / غير مدفوعة"),
         format!(
             "AED {outstanding} of the {en} for the period ending {period_end} was due on {due} and is not paid. Late payment \
              is charged at 14% a year, monthly. Record the payment in the FTA account once made.\n\n\
-             لم يُدفع مبلغ {outstanding} درهم من {ar} للفترة المنتهية في {period_end}، وكان مستحقًا في {due}. يُحتسب على التأخير \
-             14% سنويًا شهريًا. سجّل الدفعة في حساب الهيئة بعد سدادها."
+             كان مبلغ {outstanding} درهم إماراتي من {ar} للفترة المنتهية في {period_end} مستحقًا في {due} ولم يتم سداده. يُفرض على المدفوعات المتأخرة فائدة بنسبة 14% سنويًا، تُحتسب شهريًّا. قم بتسجيل الدفعة في حساب FTA فور سدادها."
         ),
     )
 }
@@ -312,12 +311,11 @@ pub fn credit_lapses(
 ) -> (String, String) {
     let (en, ar) = kind_label(kind);
     (
-        format!("Tax credit lapses on {expires} / رصيد ضريبي ينتهي"),
+        format!("Tax credit lapses on {expires} / انقضاء مدة سريان الائتمان الضريبي"),
         format!(
             "AED {remaining} of credit from the {en} for the period ending {period} can be refunded or used until {expires}; \
              after that day the right to it lapses. Apply for a refund on EmaraTax before then.\n\n\
-             يمكن استرداد أو استخدام رصيد بقيمة {remaining} درهم من {ar} للفترة المنتهية في {period} حتى {expires}، ويسقط الحق \
-             فيه بعد ذلك. قدّم طلب الاسترداد عبر EmaraTax قبل ذلك التاريخ.",
+             يمكن استرداد أو استخدام رصيد بقيمة {remaining} درهم إماراتي من {ar} للفترة المنتهية في {period} حتى {expires}؛ وبعد ذلك التاريخ يسقط الحق في ذلك. تقدم بطلب استرداد المبلغ على EmaraTax قبل ذلك التاريخ.",
             period = origin_end
         ),
     )
@@ -328,9 +326,9 @@ pub fn credit_lapses(
 /// 66/2026): appointing a provider (`einvoicing_asp_deadline*`) or the go-live (`einvoicing_golive`).
 pub fn einvoicing_deadline(code: &str, due: &str, link: &str) -> (String, String) {
     let (who_en, who_ar) = match code {
-        "einvoicing_asp_deadline_large" => ("Revenue of AED 50 million or more", "إيرادات 50 مليون درهم أو أكثر"),
-        "einvoicing_asp_deadline_government" => ("Government Entities", "الجهات الحكومية"),
-        _ => ("Revenue under AED 50 million", "إيرادات أقل من 50 مليون درهم"),
+        "einvoicing_asp_deadline_large" => ("Revenue of AED 50 million or more", "إيرادات تبلغ 50 مليون درهم أو أكثر"),
+        "einvoicing_asp_deadline_government" => ("Government Entities", "الهيئات الحكومية"),
+        _ => ("Revenue under AED 50 million", "إيرادات أقل من 50 مليون درهم إماراتي"),
     };
     let (en, ar) = if code == "einvoicing_golive" {
         (
@@ -338,7 +336,7 @@ pub fn einvoicing_deadline(code: &str, due: &str, link: &str) -> (String, String
                 "E-invoicing becomes mandatory for your business on {due}: from then on every invoice and credit note to a business goes through your service provider."
             ),
             format!(
-                "تصبح الفوترة الإلكترونية إلزامية لأعمالك اعتبارًا من {due}: ومن ذلك التاريخ تمر كل فاتورة وإشعار دائن لعميل تجاري عبر مزوّد الخدمة."
+                "تصبح الفواتير الإلكترونية إلزامية لشركتك اعتبارًا من {due}: ومنذ ذلك الحين فصاعدًا، تمر كل فاتورة وإشعار دائن موجهة إلى شركة عبر مزود الخدمة الخاص بك."
             ),
         )
     } else {
@@ -347,11 +345,11 @@ pub fn einvoicing_deadline(code: &str, due: &str, link: &str) -> (String, String
                 "Appoint an accredited e-invoicing service provider (ASP) by {due} ({who_en}). Record the date in Settings → E-invoicing once done."
             ),
             format!(
-                "عيّن مزوّد خدمة فوترة إلكترونية معتمدًا (ASP) قبل {due} ({who_ar}). سجّل التاريخ في الإعدادات ← الفوترة الإلكترونية بعد ذلك."
+                "قم بتعيين مزود خدمة الفواتير الإلكترونية (ASP) معتمد من قبل {due} ({who_ar}). قم بتسجيل التاريخ في «الإعدادات» → «الفواتير الإلكترونية» بمجرد الانتهاء من ذلك."
             ),
         )
     };
-    notice(&format!("E-invoicing deadline {due} / موعد الفوترة الإلكترونية"), &en, &ar, link)
+    notice(&format!("E-invoicing deadline {due} / الموعد النهائي للفواتير الإلكترونية"), &en, &ar, link)
 }
 
 pub fn notice(subject: &str, en: &str, ar: &str, link: &str) -> (String, String) {

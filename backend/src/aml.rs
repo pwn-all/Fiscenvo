@@ -590,10 +590,10 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         let n = ids.len();
         let body = format!(
             "{n} AML case(s) are due within a week. Open Fiscenvo to review them. This message does not describe a \
-             case.\n\nهناك {n} قضية (قضايا) تتعلق بمكافحة غسل الأموال (AML) يجب البت فيها في غضون أسبوع. افتح تطبيق Fiscenvo لمراجعتها. لا تتضمن هذه الرسالة وصفًا لأي قضية.{}",
+             case.\n\n{n} يجب تسوية حالات مكافحة غسل الأموال (AML) في غضون أسبوع. افتح برنامج Fiscenvo لمراجعتها. لا تتضمن هذه الرسالة وصفًا لأي حالة.{}",
             crate::mail::FOOTER
         );
-        let subject = "AML cases due / قضايا مكافحة غسل الأموال المستحقة".to_string();
+        let subject = "AML cases due / حالات مكافحة غسل الأموال المستحقة".to_string();
         if to.is_empty() || !crate::mail::send_later(st, to, subject, body) {
             continue;
         }

@@ -545,8 +545,8 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
         .iter()
         .map(|b| {
             let basis = match b.basis.as_str() {
-                "control" => l("Control by other means", "السيطرة بوسائل أخرى"),
-                "senior" => l("Senior manager", "مدير في الإدارة العليا"),
+                "control" => l("Control by other means", "التحكم بوسائل أخرى"),
+                "senior" => l("Senior manager", "مدير أول"),
                 _ => l("Ownership of 25% or more", "ملكية بنسبة 25% أو أكثر"),
             };
             vec![b.name.clone(), b.percent.to_string(), basis]
@@ -564,8 +564,8 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
             holders,
         ),
         sheet(
-            l("Beneficial owners", "المستفيدون الحقيقيون"),
-            vec![l("Name", "الاسم"), l("Percent", "النسبة المئوية"), l("Basis", "الأساس")],
+            l("Beneficial owners", "المالكين الفعليين"),
+            vec![l("Name", "الاسم"), l("Percent", "النسبة المئوية"), l("Basis", "Basis")],
             owners,
         ),
     ];
@@ -575,7 +575,7 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
         let company = ctx.profile(&st.db).await?.display_name().to_string();
         let title = l(
             "Register of beneficial owners and partners or shareholders",
-            "سجل المستفيدين الحقيقيين وسجل الشركاء أو المساهمين",
+            "سجل المالكين الفعليين والشركاء أو المساهمين",
         );
         let pdf = crate::reports::render_pdf(company, title, sheets).await?;
         return Ok(crate::io::download("application/pdf", format!("register-{stamp}.pdf"), pdf));

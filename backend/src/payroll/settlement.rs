@@ -291,7 +291,7 @@ fn reason_label(reason: &str) -> String {
         "resignation" => bi("Resignation", "الاستقالة"),
         "contract_expiry" => bi("End of the contract term", "انتهاء مدة العقد"),
         "death" => bi("Death of the employee", "وفاة الموظف"),
-        _ => bi("Termination by the employer", "إنهاء الخدمة من جانب صاحب العمل"),
+        _ => bi("Termination by the employer", "إنهاء الخدمة من قبل صاحب العمل"),
     }
 }
 
@@ -312,8 +312,11 @@ fn service_label((y, m, d): (u32, u32, u32)) -> String {
         .filter(|(n, _)| *n > 0)
         .map(|(n, w)| format!("{n} {w}{}", if *n == 1 { "" } else { "s" }))
         .collect();
-    let ar: Vec<String> =
-        [(y, "سنة"), (m, "شهر"), (d, "يوم")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect();
+    let ar: Vec<String> = [(y, "السنة"), (m, "شهر"), (d, "يوم")]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, w)| format!("{n} {w}"))
+        .collect();
     bi(&en.join(", "), &ar.join(" و"))
 }
 
@@ -343,7 +346,7 @@ pub(super) fn entitlements(s: &Settlement) -> Vec<(String, String)> {
         rows.push((
             bi(
                 &format!("Pay in lieu of notice, {} days (Art. 43)", s.notice_days),
-                &format!("مبلغ بدلاً من فترة الإشعار، {} يومًا (المادة 43)", s.notice_days),
+                &format!("مكافأة بدلاً من الإشعار، {} يومًا (المادة 43)", s.notice_days),
             ),
             aed(s.notice_pay),
         ));
@@ -386,13 +389,13 @@ async fn statement(
     rows.extend(entitlements(s));
     for d in &l.deduction_items {
         let what = match d.kind.as_str() {
-            "loan" => bi("Loan recovered", "تم استرداد القرض"),
-            "advance" => bi("Salary advance recovered", "استرداد السلفة على الراتب"),
+            "loan" => bi("Loan recovered", "القرض المسترد"),
+            "advance" => bi("Salary advance recovered", "استرداد سلفة الراتب"),
             _ => d.note.clone().unwrap_or_else(|| bi("Deduction", "الخصم")),
         };
         rows.push((what, format!("- {}", aed(d.amount))));
     }
-    rows.push((bi("Net payable", "صافي المبلغ المستحق الدفع"), aed(l.net())));
+    rows.push((bi("Net payable", "الصافي المستحق الدفع"), aed(l.net())));
     let outro = [
         "I received the amount above in full and final settlement of my end-of-service entitlements.".to_string(),
         "لقد استلمت المبلغ المذكور أعلاه كسداد كامل ونهائي لمستحقاتي عند انتهاء الخدمة.".to_string(),
@@ -403,7 +406,7 @@ async fn statement(
             bi("Date", "التاريخ")
         ),
     ];
-    let title = bi("Final settlement statement", "بيان التسوية النهائي");
+    let title = bi("Final settlement statement", "كشف حساب التسوية النهائية");
     let pdf = crate::pdf::letter(&title, &[], &rows, &outro).map_err(AppError::internal)?;
     ctx.audit(&st.db, "payroll.settlement_statement", json!({ "run_id": id })).await;
     Ok(crate::io::download("application/pdf", format!("final-settlement-{}.pdf", s.last_day), pdf))
@@ -430,8 +433,8 @@ pub(crate) async fn certificate_fields(
         (bi("End date", "تاريخ الانتهاء"), s.last_day.clone()),
         (bi("Total length of service", "إجمالي مدة الخدمة"), service_label(service(joining, s.last_day()))),
         (bi("Job title", "المسمى الوظيفي"), e.data.designation.clone().unwrap_or_default()),
-        (bi("Last wage", "الراتب الأخير"), format!("{} / {}", aed(e.data.fixed()), bi("month", "شهريًّا"))),
-        (bi("Reason the contract ended", "سبب انتهاء العقد"), reason_label(&s.reason)),
+        (bi("Last wage", "الراتب الأخير"), format!("{} / {}", aed(e.data.fixed()), bi("month", "شهر"))),
+        (bi("Reason the contract ended", "سبب إنهاء العقد"), reason_label(&s.reason)),
     ])
 }
 
@@ -489,6 +492,6 @@ mod tests {
         assert_eq!(service(date!(2021 - 01 - 01), date!(2026 - 12 - 31)), (6, 0, 0));
         assert_eq!(service(date!(2020 - 02 - 01), date!(2026 - 11 - 20)), (6, 9, 20));
         assert_eq!(service(date!(2026 - 01 - 15), date!(2026 - 03 - 20)), (0, 2, 6));
-        assert_eq!(service_label((6, 0, 0)), bi("6 years", "6 سنة"));
+        assert_eq!(service_label((6, 0, 0)), bi("6 years", "6 السنة"));
     }
 }

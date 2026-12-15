@@ -1562,11 +1562,15 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         .await?;
         let body = format!(
             "{n} bank facility(ies) (loans, letters of credit, guarantees) expire or mature within 30 days. Open Fiscenvo → Bank → Facilities to review them.\n\n\
-             {n} من التسهيلات المصرفية (قروض، اعتمادات مستندية، ضمانات) تنتهي أو تستحق خلال 30 يومًا. افتح Fiscenvo ← البنك ← التسهيلات لمراجعتها.{}",
+             {n} تنتهي صلاحية التسهيلات المصرفية (القروض، وخطابات الاعتماد، والضمانات) أو يحين موعد استحقاقها في غضون 30 يومًا. افتح Fiscenvo → «البنك» → «التسهيلات» لمراجعتها.{}",
             crate::mail::FOOTER
         );
-        if crate::mail::send_later(st, to, "Bank facilities to review / تسهيلات مصرفية للمراجعة".into(), body)
-        {
+        if crate::mail::send_later(
+            st,
+            to,
+            "Bank facilities to review / التسهيلات المصرفية التي يجب مراجعتها".into(),
+            body,
+        ) {
             sent += 1;
         }
         sqlx::query(
