@@ -196,12 +196,15 @@ pub(crate) struct Share {
     pub supplies: Vec<crate::verification::GroupSupply>,
 }
 
-/// Seals each member's share of the group's return being approved into that member (`companies.vat_group_shares_enc`),
-/// replacing an earlier approval's of the same period, in the approval's transaction (`tx`, every member's row taken
-/// with the representative's): a refused approval keeps none.
+/// Seals each member's share of the group's return of period `p` being approved into that member
+/// (`companies.vat_group_shares_enc`), replacing an earlier approval's of the same period, in the approval's transaction
+/// (`tx`, every member's row taken with the representative's): a refused approval keeps none. A member that left before
+/// the period with nothing of it to keep keeps none, and loses what an earlier approval gave it (that return reopened
+/// before it left).
 pub(crate) async fn keep_shares(
     tx: &mut sqlx::PgConnection,
     members: &[CompanyCtx],
+    p: &filings::Period,
     shares: &[(Uuid, Share)],
 ) -> AppResult<()> {
     for (company, share) in shares {
@@ -216,8 +219,13 @@ pub(crate) async fn keep_shares(
         }
         let mut all: Vec<Share> =
             enc.map(|b| open_doc(&c.dek, "vat_group_shares", c.id, &b)).transpose()?.unwrap_or_default();
-        all.retain(|x| x.start != share.start);
-        all.push(share.clone());
+        let before = all.len();
+        all.retain(|x| x.end < p.start || p.end < x.start);
+        if !(share.left && share.adjustments.is_empty()) {
+            all.push(share.clone());
+        } else if all.len() == before {
+            continue;
+        }
         sqlx::query("UPDATE companies SET vat_group_shares_enc = $2 WHERE id = $1")
             .bind(c.id)
             .bind(seal_doc(&c.dek, "vat_group_shares", c.id, &all))
@@ -228,25 +236,37 @@ pub(crate) async fn keep_shares(
 }
 
 /// The shares of its VAT group's returns the company keeps (`keep_shares`) whose return is still approved (submitted or
-/// filed): reopening one leaves its share without effect, with no member key needed. Without the registration (a
-/// restored company) every share kept.
+/// filed), of days it is still recorded in the group for: reopening one leaves its share without effect, with no member
+/// key needed. Without the registration (a
+/// restored company) every share kept: its backup holds only those in effect when it was made (`shares_in`).
 pub(crate) async fn shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Share>> {
-    let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT vat_group_shares_enc FROM companies WHERE id = $1")
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?;
+    shares_in(&mut *st.db.acquire().await?, ctx).await
+}
+
+/// `shares` read on `conn` (a backup's snapshot).
+pub(crate) async fn shares_in(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Vec<Share>> {
+    let (enc, group): (Option<Vec<u8>>, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT vat_group_shares_enc, vat_group_enc FROM companies WHERE id = $1")
+            .bind(ctx.id)
+            .fetch_one(&mut *conn)
+            .await?;
     let Some(all) = enc.map(|b| open_doc::<Vec<Share>>(&ctx.dek, "vat_group_shares", ctx.id, &b)).transpose()? else {
         return Ok(vec![]);
     };
-    let Some(g) = load(st, ctx).await? else { return Ok(all) };
+    let Some(g) = group.map(|b| open_doc::<Group>(&ctx.dek, "vat_group", ctx.id, &b)).transpose()? else {
+        return Ok(all);
+    };
     let approved: Vec<(Date, Date)> = sqlx::query_as(
         "SELECT period_start, period_end FROM filings WHERE company_id = $1 AND kind = 'vat' \
          AND status IN ('approved', 'submitted', 'filed')",
     )
     .bind(g.representative)
-    .fetch_all(&st.db)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(all.into_iter().filter(|x| approved.iter().any(|(a, b)| *a <= x.start && x.end <= *b)).collect())
+    // A share of days in the group (not one kept by a member that left before them) is stale once the member is
+    // recorded as having left before those days (the return reopened, approved again since or not).
+    let mine = |x: &Share| x.left || g.member(ctx.id).is_some_and(|m| m.covers(x.start));
+    Ok(all.into_iter().filter(|x| mine(x) && approved.iter().any(|(a, b)| *a <= x.start && x.end <= *b)).collect())
 }
 
 pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Group>> {
@@ -297,8 +317,6 @@ pub async fn put(
     let rep = group.member(group.representative).ok_or_else(|| AppError::field("representative", "invalid"))?.clone();
     let mut contexts = vec![];
     let mut tins = std::collections::HashSet::new();
-    // The group's returns are the representative's: a company new to the group joins after the last one filed.
-    let rep_lock = filings::locked_until(&st.db, group.representative).await?;
     for m in &mut group.members {
         let key = format!("members.{}", m.company);
         let c = owner(&st, &auth, m.company).await?;
@@ -362,9 +380,6 @@ pub async fn put(
             ));
         }
         // Filed periods and closed books keep the returns they were filed in.
-        if prior.is_none() && rep_lock.is_some_and(|lock| joined <= lock) {
-            return Err(AppError::field(format!("{key}.joined"), "period_locked"));
-        }
         if let Some(lock) = filings::locked_until(&st.db, c.id).await? {
             if prior.is_none() && joined <= lock {
                 return Err(AppError::field(format!("{key}.joined"), "period_locked"));
@@ -373,11 +388,17 @@ pub async fn put(
                 return Err(AppError::field(format!("{key}.left"), "period_locked"));
             }
         }
-        contexts.push((c, data, cal, profile, joined));
+        contexts.push((c, prior.is_none(), data, cal, profile, joined));
     }
-    let rep_cal = contexts.iter().find(|x| x.0.id == group.representative).map(|x| x.2.clone()).expect("a member");
+    // The group's returns are the representative's: a company new to the group joins after the last one filed. Read
+    // after every member's version: a return filed since changes the representative's, and the update below is refused.
+    let rep_lock = filings::locked_until(&st.db, group.representative).await?;
+    if let Some((c, ..)) = contexts.iter().find(|(_, new, .., joined)| *new && rep_lock.is_some_and(|l| *joined <= l)) {
+        return Err(AppError::field(format!("members.{}.joined", c.id), "period_locked"));
+    }
+    let rep_cal = contexts.iter().find(|x| x.0.id == group.representative).map(|x| x.3.clone()).expect("a member");
     let mut tx = st.db.begin().await?;
-    for (c, original, cal, before, joined) in &contexts {
+    for (c, _, original, cal, before, joined) in &contexts {
         let m = group.member(c.id).expect("a member");
         let key = format!("members.{}", c.id);
         // One return for all: the same period length and ends as the representative's from the day it joins.

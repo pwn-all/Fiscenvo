@@ -924,7 +924,8 @@ representative, tick *The FTA set a day within a VAT period* (`fta_set`) and ent
 period takes the member's documents of its days in the group only, and the member's own return of that period the
 rest (its days before joining, or after leaving), with the VAT accounts' reconciliation on the same days; filing the
 group's return locks the member's days in it only, and filing the member's own return of that period locks its own
-days only (the group's stay open until the group's return is filed). The member's tax calendar lists that period, for
+days only (the group's stay open until the group's return is filed), as the filed return records them
+(`filings.reported_from`, `reported_until`). The member's tax calendar lists that period, for
 its own return of its days. The input tax changes of the member's bills (unpaid six months, paid
 again, the cash limit, deferral and release) follow the same days: the group's return reports those dated in the
 member's days in the group, its own return the others. A deferral of input VAT until verified follows the setting and
@@ -985,11 +986,13 @@ stays at its own figures (shown as entered in the reconciliation).
 **Each member keeps the group's figures.** Approving a group return (only then are its figures final) seals into
 every member, with that member's key, what its purchases of the period recovered, its part of the yearly
 adjustments the return reports and what the return deferred and released of its purchases until verified
-(`companies.vat_group_shares_enc`; a new approval of the same period replaces it), in the approval's own transaction
+(`companies.vat_group_shares_enc`; a new approval of the same period replaces it, and takes it from a member that left
+before that period with nothing of it to keep, after the return was reopened), in the approval's own transaction
 with every member's row taken: an approval refused (`409 filing_changed`, `key_rotated`) leaves none. A share counts
 only while the group's return stays approved, submitted or filed: reopening it ends the share's effect without the
 members' keys, and approving it again writes it anew. Once that return is filed, the member's own books and its later
-returns (after it leaves too) follow what it deferred and released, without the representative's key. The
+returns (after it leaves too) follow what it deferred and released, without the representative's key or the
+registration: the days it reported are the member's own record (`vat_group_periods`). The
 member's own books, its bills' input VAT changes (an unpaid bill taken back after six months, a credit note) and its
 own later returns then use the group's percentage for those purchases, without the other members' keys; before the
 group's return is approved they show the member's own. After a member leaves, its tax year ends that day (Executive
@@ -1032,8 +1035,12 @@ key and rotates the member's key; the granting owner losing the membership, a re
 ends it too. Without an owner signed in or a grant for every member: `403 vat_group_owner`.
 
 **Limits.** A backup restored into a new company
-leaves the registration out, because it names the other members: register the restored company again. Capital
-assets moved into or out of the group are entered as the table above says.
+leaves the registration out, because it names the other members. Its books stay those of the backup: it brings the
+shares in effect then (one of a group return reopened since is left out of it), the days the group's filed returns
+closed with what they deferred and released, and the days its own return of a period it joined or left within
+reported. The restored company is not a member: register it in a group again from the first period not filed yet (the
+filed ones stay closed, `period_locked`). Capital assets moved into or out of the group are entered as the table above
+says.
 
 ### E-commerce supplies by emirate
 

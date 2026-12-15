@@ -1275,6 +1275,55 @@ async fn the_groups_percentage_reaches_its_members_books_bills_and_later_returns
     assert_eq!(gl(&mut b).await["lines"].as_array().unwrap().len(), 1);
 }
 
+/// The group's Q3 return gives Falcon Homes' residual bill the group's 50%; reopened, Homes is recorded as having left
+/// at the end of Q2. Approved again, the return has nothing of Homes' to keep: its bill shows its own figures again, not
+/// the first approval's (`vat_group::keep_shares`).
+#[tokio::test]
+async fn a_member_that_left_keeps_nothing_of_a_return_approved_again() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let mut b = Browser::new(&app);
+    b.register("Owner", &format!("vgs-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon Homes LLC", "100765432100003").await;
+    let group = vat_group(&mut b, &a, &c, "2025-04-01").await;
+    b.ok("PUT", &format!("/api/companies/{a}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let buy = |date: &str, net: &str, vat: &str, attribution: &str| {
+        json!({ "date": date, "supplier_name": "Gulf Supplies LLC", "supplier_trn": "100999888700003",
+            "supplier_country": "AE", "description": "Purchase", "category": "office", "currency": "AED",
+            "net_amount": net, "vat_amount": vat, "treatment": "standard", "recoverable_percent": "100",
+            "attribution": attribution, "due_date": "2025-09-30" })
+    };
+    b.ok("POST", &format!("/api/companies/{a}/expenses"), Some(buy("2025-07-10", "2000", "100", "taxable"))).await;
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(buy("2025-07-11", "2000", "100", "exempt"))).await;
+    let bill = b
+        .ok("POST", &format!("/api/companies/{c}/expenses"), Some(buy("2025-08-02", "4000", "200", "residual")))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let changes = async |b: &mut Browser| b.ok("GET", &format!("/api/companies/{c}/expenses/{bill}"), None).await;
+    let changes = async |b: &mut Browser| changes(b).await["input_vat_changes"].clone();
+    let own = changes(&mut b).await;
+    let q3 = format!("/api/companies/{a}/filings/vat/2025-07-01");
+    let r = b.ok("GET", &q3, None).await;
+    for item in r["checklist"].as_array().unwrap() {
+        b.ok("POST", &format!("{q3}/confirm"), Some(json!({"item":item["item"],"confirmed":true,"note":"Reviewed"})))
+            .await;
+    }
+    b.ok("POST", &format!("{q3}/approve"), None).await;
+    let shared = changes(&mut b).await;
+    assert_ne!(shared, own, "the group's 50% taken back six months after the bill was due");
+    b.ok("POST", &format!("{q3}/reopen"), None).await;
+    let left = json!({"trn":"100444444400003","representative":a,"members":[
+        {"company":a,"joined":"2025-04-01"},{"company":c,"joined":"2025-04-01","left":"2025-06-30"}]});
+    b.ok("PUT", &format!("{group}/vat-group"), Some(left)).await;
+    b.ok("POST", &format!("{q3}/approve"), None).await;
+    assert_eq!(changes(&mut b).await, own, "its own return's figures, not the group's of its first approval");
+}
+
 /// A bill from before the company joined: its own Q1 return recovered 25 of its 50 residual VAT at 50%; unpaid when its
 /// six months end on 30 September, the group's Q4 return takes back those 25 (Executive Regulation Art. 54(2)).
 #[tokio::test]

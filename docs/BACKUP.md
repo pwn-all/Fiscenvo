@@ -48,9 +48,13 @@ groups.
 Plugin installs are restored only when the server has the same plugin package; the check shows how many
 are skipped.
 
-A VAT group's registration is left out (it names the other member companies: register the restored company in its
-group again), but what the group's approved returns gave the company's own purchases (`vat_group_shares_enc`) comes
-back with them, so its later returns take back or recover again from the group's figures.
+A VAT group's registration is left out (it names the other member companies: register the restored company in a
+group again from the first period not filed yet), but what the group's approved returns gave the company's own
+purchases (`vat_group_shares_enc`) comes back with them, so its books stay as they were and its later returns take back
+or recover again from the group's figures. Only the shares in effect when the backup is made go into it: one of a group
+return reopened since is left out. The days the group's filed returns closed (`vat_group_periods`), with what they
+deferred until the supplier is verified and released, and the days its own return of a period it joined or left within
+reported (`filings.reported_from`, `reported_until`) come back too.
 
 Exchange rates (`fx_rates`) are not company data: public rates, fetched again when needed
 ([FX-RATES.md](FX-RATES.md#cache)).

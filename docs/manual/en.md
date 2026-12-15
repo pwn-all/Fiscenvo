@@ -2083,6 +2083,10 @@ that period: its tax calendar, the return and its export show those days. Input 
 verified is released by whichever part of the next period is still open when the checks are done, whether the
 group's or the member's own return is filed first.
 
+A member's backup restored into a new company keeps its books as they were: what the group's approved returns gave it,
+what the group's filed returns deferred until the supplier is verified, and the periods they closed. The restored company is not
+in the group; register it again from the first period not filed yet.
+
 The group is one taxable person for supplier checks too (FTA Decision 13/2026): what the members bought from a
 supplier while in the group decides whether a purchase from it needs checks, in the group's return and, once that
 return is approved, on each member's own screens. A member's purchases from before it joined count only for its own
