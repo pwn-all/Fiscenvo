@@ -2476,3 +2476,50 @@ async fn bill_payment_and_batch_compete_under_the_bill_lock() {
     assert!(paid.0.is_success(), "{paid:?}");
     assert_eq!(batched.0, StatusCode::CONFLICT, "{batched:?}");
 }
+
+/// FTA Decision 13/2026 Art. 4(2)(a): a payment to an account outside the supplier's country of incorporation needs a
+/// reasonable commercial explanation. A batch pays such a purchase by transfer only once its supply check records one;
+/// purchases the decision does not cover (under AED 10,000, dated before 1 October 2026) are paid as before.
+#[tokio::test]
+async fn batch_to_an_account_abroad_needs_the_explanation() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut ceo, base, account) = bills_company(&app, "abroad").await;
+    let dubai = json!({ "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    // Incorporated in the UAE, paid into a London account.
+    let steel = json!({ "name": "Gulf Steel LLC", "trn": "100000000007003", "address": dubai, "iban": "GB82WEST12345698765432" });
+    ceo.ok("POST", &format!("{base}/suppliers"), Some(steel)).await;
+    let bill = async |ceo: &mut Browser, date: &str, net: &str, number: &str| {
+        let vat = (net.parse::<Decimal>().unwrap() * Decimal::new(5, 2)).round_dp(2).to_string();
+        let b = json!({ "date": date, "supplier_name": "Gulf Steel LLC", "supplier_trn": "100000000007003",
+                        "document_number": number, "description": "Steel", "category": "cost_of_sales", "currency": "AED",
+                        "net_amount": net, "vat_amount": vat, "treatment": "standard", "pay_later": true });
+        ceo.ok("POST", &format!("{base}/expenses"), Some(b)).await["id"].as_str().unwrap().to_string()
+    };
+    let covered = bill(&mut ceo, "2026-10-05", "12000", "GS-1").await;
+    let small = bill(&mut ceo, "2026-10-06", "9999.99", "GS-2").await;
+    let earlier = bill(&mut ceo, "2026-09-30", "12000", "GS-3").await;
+    let batches = format!("{base}/payment-batches");
+    let pay = |ids: &[&str]| json!({ "account_id": account, "expense_ids": ids });
+    let (status, err) = ceo.call("POST", &batches, Some(pay(&[&small, &covered]))).await;
+    assert_eq!(
+        (status, err["fields"]["expense_ids.1"].as_str(), err["fields"]["expense_ids.0"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("foreign_account"), None),
+        "{err}"
+    );
+    ceo.ok("POST", &batches, Some(pay(&[&small, &earlier]))).await;
+    // By cheque nothing goes to that account.
+    let cheques = json!({ "account_id": account, "expense_ids": [covered], "method": "cheque" });
+    let by_cheque = ceo.ok("POST", &batches, Some(cheques)).await;
+    ceo.ok("POST", &format!("{batches}/{}/cancel", by_cheque["id"].as_str().unwrap()), None).await;
+    let supply = json!({ "commercial_reason": "Our steel supplier", "market_price": true, "licensed_activity": true,
+                         "goods_origin": true, "unusual_payment": true,
+                         "payment_explanation": "Paid to its parent's treasury account in London under the group's agreement" });
+    ceo.ok("PUT", &format!("{base}/expenses/{covered}/verification"), Some(supply)).await;
+    ceo.ok("POST", &batches, Some(pay(&[&covered]))).await;
+}

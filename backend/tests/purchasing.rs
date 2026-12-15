@@ -1416,3 +1416,74 @@ async fn bills_by_email() {
     let auto = ceo.ok("POST", &format!("{base}/automation/run"), None).await;
     assert_eq!(auto["bills_mailbox"]["messages"], 0, "{auto}");
 }
+
+/// A received e-invoice's line is the company's item by its GTIN (BT-157; else the seller's item id as SKU): the
+/// detail names it, and it bills that item's order line though its description and place differ.
+#[tokio::test]
+async fn received_lines_bill_the_order_line_of_their_item() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("gtin-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = |name: &str, trn: &str| {
+        json!({ "profile": { "legal_name": name, "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+                "legal_id_authority": "DET", "vat_registered": true, "trn": trn,
+                "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+                "bank": { "iban": "AE070331234567890123456" } } })
+    };
+    let company = async |b: &mut Browser, name: &str, trn: &str| {
+        let id = b.ok("POST", "/api/companies", Some(profile(name, trn))).await["company"]["id"].clone();
+        format!("/api/companies/{}", id.as_str().unwrap())
+    };
+    let base = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let sup = company(&mut ceo, "Gulf Office Supplies LLC", "100222333444003").await;
+    let toner = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Toner TN-2420", "item_type": "G", "unit_code": "H87", "price": "120",
+                         "barcode": "5901234123457" })),
+        )
+        .await["id"]
+        .clone();
+    let pos = format!("{base}/purchase-orders");
+    let line = |item: Value, d: &str, q: &str, p: &str| json!({ "item_id": item, "description": d, "quantity": q, "unit_code": "H87", "unit_price": p, "tax_category": "S" });
+    let po = ceo
+        .ok(
+            "POST",
+            &pos,
+            Some(json!({ "supplier": { "name": "Gulf Office Supplies", "trn": "100222333444003" }, "issue_date": "2026-05-20",
+                         "currency": "AED", "lines": [line(Value::Null, "A4 paper", "10", "20"), line(toner.clone(), "Black toner", "12", "100")] })),
+        )
+        .await;
+    let po_id = po["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{pos}/{po_id}/mark-sent"), None).await;
+    let us = ceo
+        .ok("POST", &format!("{sup}/customers"), Some(json!({ "kind": "business", "name": "Falcon", "legal_name": "Falcon Trading LLC",
+             "trn": "100123456700003", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } })))
+        .await;
+    let inv = ceo
+        .ok("POST", &format!("{sup}/invoices"), Some(json!({ "kind": "invoice", "customer_id": us["id"], "issue_date": "2026-05-25",
+             "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+             "lines": [{ "description": "Cartridge, laser, black", "item_type": "G", "hs_code": "844399", "quantity": "12",
+                         "unit_code": "H87", "unit_price": "100", "tax_category": "S", "gtin": "5901234123457" }] })))
+        .await;
+    let inv_id = inv["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{sup}/invoices/{inv_id}/issue"), None).await;
+    let xml = ceo.ok("GET", &format!("{sup}/invoices/{inv_id}/xml"), None).await.as_str().unwrap().to_string();
+    assert!(xml.contains("5901234123457"), "the GTIN travels in the XML");
+    let inbound = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await["id"].clone();
+    let detail = ceo.ok("GET", &format!("{base}/inbound/{}", inbound.as_str().unwrap()), None).await;
+    assert_eq!(detail["line_items"], json!([{ "id": toner, "name": "Toner TN-2420" }]), "{detail}");
+    ceo.ok(
+        "POST",
+        &format!("{base}/inbound/{}/convert", inbound.as_str().unwrap()),
+        Some(json!({ "purchase_order_id": po_id })),
+    )
+    .await;
+    let o = ceo.ok("GET", &format!("{pos}/{po_id}"), None).await;
+    assert_eq!((o["lines"][0]["billed"].as_str(), o["lines"][1]["billed"].as_str()), (Some("0"), Some("12")), "{o}");
+}

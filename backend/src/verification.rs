@@ -692,6 +692,33 @@ pub(crate) async fn at_risk(
         .collect())
 }
 
+/// Of these purchases, the ones the decision applies to whose supplier's account is outside its country of
+/// incorporation and whose supply check has no commercial explanation for that (Art. 4(2)(a)): a payment batch
+/// does not pay them by transfer until it is recorded (`supplier_payments::create_batch`, `422 foreign_account`).
+pub(crate) async fn unexplained_foreign(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    purchases: &[&StoredExpense],
+) -> AppResult<HashSet<Uuid>> {
+    let profiles = crate::suppliers::load_all(st, ctx).await?;
+    let explained = |e: &StoredExpense| {
+        e.data
+            .supply_check
+            .as_ref()
+            .and_then(|c| c.payment_explanation.as_deref())
+            .is_some_and(|x| !x.trim().is_empty())
+    };
+    let foreign: Vec<&StoredExpense> = purchases
+        .iter()
+        .copied()
+        .filter(|e| facts(profile_of(&profiles, &e.data), &e.data).foreign_account && !explained(e))
+        .collect();
+    let first = foreign.iter().filter_map(|e| v::parse_date(&e.data.date)).filter(|d| *d >= in_force()).min();
+    let Some(first) = first else { return Ok(HashSet::new()) };
+    let a = Assessor::load(st, ctx, first).await?;
+    Ok(foreign.iter().filter(|e| a.assess(e.id, &e.data).need > Level::None).map(|e| e.id).collect())
+}
+
 /// The verification state of each profile (the suppliers list).
 pub(crate) async fn states(st: &AppState, ctx: &CompanyCtx, profiles: &[Profile]) -> AppResult<HashMap<Uuid, Value>> {
     let today = crate::filings::today();

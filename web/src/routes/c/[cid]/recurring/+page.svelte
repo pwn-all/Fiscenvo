@@ -61,7 +61,7 @@
 <div class="page">
 	<div class="page-head">
 		<div class="stack tight">
-			{#if kind === 'invoice'}<a href="/c/{cid}/quotes" class="small">← {t('sq.title')}</a>{/if}
+			{#if kind === 'invoice'}<a href="/c/{cid}/quotes" class="small"><span class="back-arrow">←</span> {t('sq.title')}</a>{/if}
 			<h1>{kind === 'invoice' ? t('rec.title') : kind === 'bill' ? t('wf.rec.title_bills') : t('wf.rec.title_journals')}</h1>
 			{#if kind === 'invoice'}<p class="muted small">{t('rec.intro')}</p>{/if}
 		</div>

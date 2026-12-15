@@ -52,8 +52,8 @@ export const en = {
 	'scr.confirm': 'Confirmed',
 	'scr.reason': 'Reason',
 	'uae.title': 'UAE PASS',
-	'uae.sub': 'Your UAE PASS service-provider credentials. SOP1 is refused; SOP2 gives an advanced and SOP3 a qualified signature. The client secret is write-only.',
-	'uae.base': 'Token URL base',
+	'uae.sub': 'Your UAE PASS service-provider client (UAE PASS onboards your company and gives it). With it you can ask someone to sign a PDF with UAE PASS: a qualified electronic signature (SOP3 accounts; SOP1 cannot sign). The client secret is write-only.',
+	'uae.base': 'Environment',
 	'uae.client': 'Client id',
 	'uae.secret': 'Client secret',
 	'uae.secret_set': 'A secret is saved.',
@@ -143,6 +143,9 @@ export const en = {
 	'notice.files_expiring': 'Files expiring within 60 days or expired: {n}.',
 	'notice.review_open': 'Records waiting for review: {n}.',
 	'chk.ct_register_ownership_changed': 'The shareholder register shows that more than 50% of the ownership changed hands, while this return says the losses continue. Keep that answer only if the same or a similar business carried on (Art. 39(1)(b)).',
+	'uae.env.production': 'Production (id.uaepass.ae)',
+	'uae.env.staging': 'Staging, for trying it out (stg-id.uaepass.ae)',
+	'uae.env_hint': 'Use the environment your UAE PASS client was issued for.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -198,8 +201,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'scr.confirm': 'تطابق مؤكد',
 	'scr.reason': 'السبب',
 	'uae.title': 'UAE PASS',
-	'uae.sub': 'بيانات اعتماد مزوّد الخدمة الخاصة بك في UAE PASS. يُرفض SOP1، ويمنح SOP2 توقيعًا متقدمًا وSOP3 توقيعًا مؤهلًا. سر العميل للكتابة فقط.',
-	'uae.base': 'عنوان URL الأساسي لخدمة الرموز',
+	'uae.sub': 'Your UAE PASS service-provider client (UAE PASS onboards your company and gives it). With it you can ask someone to sign a PDF with UAE PASS: a qualified electronic signature (SOP3 accounts; SOP1 cannot sign). The client secret is write-only.',
+	'uae.base': 'Environment',
 	'uae.client': 'معرّف العميل',
 	'uae.secret': 'سر العميل',
 	'uae.secret_set': 'تم حفظ السر.',
@@ -289,4 +292,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'notice.files_expiring': 'الملفات التي ستنتهي صلاحيتها في غضون 60 يومًا أو التي انتهت صلاحيتها: {n}.',
 	'notice.review_open': 'السجلات التي تنتظر المراجعة: {n}.',
 	'chk.ct_register_ownership_changed': 'يُظهر سجل المساهمين أن أكثر من 50% من الملكية انتقلت إلى أشخاص آخرين، في حين يشير هذا الإقرار إلى استمرار الخسائر. لا تُبقِ هذه الإجابة إلا إذا استمر النشاط نفسه أو نشاط مماثل (المادة 39(1)(ب)).',
+	'uae.env.production': 'Production (id.uaepass.ae)',
+	'uae.env.staging': 'Staging, for trying it out (stg-id.uaepass.ae)',
+	'uae.env_hint': 'Use the environment your UAE PASS client was issued for.',
 };

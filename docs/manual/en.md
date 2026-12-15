@@ -459,7 +459,9 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 3. **Pay runs**: create the month's run, adjust variable pay, unpaid leave and typed deductions, then
    **Approve**. Deductions above the Labour Law's limits (half the wage in all) and UAE nationals paid below
    AED 6,000 stop the approval; for the minimum wage you can approve anyway with a reason, which is kept.
-   Download the WPS file and the **Pension contributions** schedule, then mark the run paid, or match the WPS
+   Download the WPS file (kept as downloaded in **Files → Tax archive → Bank files → Payroll**; if your bank or exchange house
+   asks for EVP lines, turn on **Add EVP records** in Payroll → Settings first) and the **Pension contributions**
+   schedule, then mark the run paid, or match the WPS
    transfer on the bank statement to the run in **Bank**. With a bank connection that verifies IBANs, check each
    employee's salary IBAN on their page (**Verify with your bank**); the run, from its draft on, warns about
    employees whose IBAN the bank did not confirm.
@@ -625,6 +627,10 @@ mandatory date. Record the day you appointed your provider and the day you onboa
 **Readiness checklist** below shows what is left, and lists customers without a TIN, licence or emirate and
 goods without an HS code, which e-invoices need.
 
+The dashboard and the bell remind you of the day to appoint your provider (for your phase: AED 50 million or more,
+under AED 50 million, or a Government Entity) until you record it, and of your mandatory date. Owners and admins are
+also emailed 90, 30 and 7 days before each date, once each, unless **Settings → Tax → Email reminders** is off.
+
 To connect your ASP (owner or admin):
 
 1. Open **Settings → E-invoicing**.
@@ -653,6 +659,12 @@ needs the server's background key (otherwise the switch says it is not available
 Turning it off, choosing another provider or account, or the owner leaving the company ends it; turning it off
 also replaces the company key. Admins see the setting and the address but cannot turn it on.
 
+**Registration at A-Cube.** With A-Cube, **Settings → E-invoicing → Check registration** shows how A-Cube has your
+company registered: its onboarding status, the legal name and TRN it took from EmaraTax, and the document types it
+publishes on Peppol for you. When those details differ from your company profile, it says so: after the FTA confirms
+a change of your registered data, check that A-Cube has it too. **Publish on Peppol again** asks A-Cube to publish
+your capabilities again.
+
 To send an issued invoice yourself:
 
 1. Open the invoice.
@@ -676,7 +688,7 @@ credit note cancels it and a copy opens as a new draft to correct and issue.
 
 **Deadlines.** Each e-invoice must be issued and sent within 14 days of its date of supply (a credit note:
 within 14 days of the event it records, which you enter as **Date of the event**; if you are not VAT
-registered, within 14 business days). The invoice shows its deadline; **Invoices → E-invoices late** and the
+registered, or the invoice has only exempt or out-of-scope lines, within 14 business days). The invoice shows its deadline; **Invoices → E-invoices late** and the
 bell list those past it, and the e-invoice filters show what is left to do with the penalties at stake (AED 100
 each, at most AED 5,000 a month for invoices and as much for credit notes, from your mandatory date; none for an
 excluded transaction you sent voluntarily or its credit notes). The VAT return also warns about tax invoices and
@@ -1372,14 +1384,17 @@ scope, reverse charge, or goods for the margin scheme when the supplier sold und
 each part in its own VAT box; on a reverse-charge line the app adds the VAT you account for. The expense keeps the
 supplier's date and the day you received it, which decides the VAT period. An e-invoice whose totals do not add up,
 or that names another buyer, is marked **Needs review**: convert it only with a reason, which is kept with the
-expense. When it matches an open purchase order, Fiscenvo offers to bill that order, line by line. When it is the
-expected bill of a recurring bill, Fiscenvo offers to book it in its place. A received e-invoice larger than 2 MB (a
+expense. When it matches an open purchase order, Fiscenvo offers to bill that order, line by line. A line whose GTIN
+is one of your items' barcodes, or whose supplier item code is one of your SKUs, shows that item and bills the order
+line of that item. When it is the expected bill of a recurring bill, Fiscenvo offers to book it in its place. A received e-invoice larger than 2 MB (a
 supplier's attachments embedded) is listed as **Not brought in**, with your provider's reference: open it in your
 provider's portal; the e-invoices after it still arrive.
 
 Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or
-gross total, check the selection or record the purchase manually. Unpaid self-billed invoices also appear as
-open bills. For a part-paid invoice, select the matching supplier advance when recording the bill.
+gross total, check the selection; to book them as they are, give a reason (kept in the notes and the audit trail).
+Unpaid self-billed invoices also appear as open bills. For a part-paid invoice, select the matching supplier advance
+when recording the bill; if none is recorded yet, **Record the supplier advance** opens a new purchase filled in for
+it, and you come back to the invoice afterwards.
 Record the remaining payment on the purchase when you pay the supplier.
 
 ### 5.7 Imported goods and customs
@@ -1402,14 +1417,16 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
 1. Open **Purchases → Supplier payments** and choose **New payment batch**.
 2. Pick the bank account to pay from (it needs its IBAN), the payment date and "bills due by".
 3. Tick the bills to pay (a bill can be paid by file when its supplier has an IBAN on file) and create the
-   batch. Open credit notes of those suppliers (entered with **Pay later**) are set against their bills, oldest
+   batch. A bill from 1 October 2026 that needs supplier verification, from a supplier whose IBAN is in another
+   country than the supplier's own, is refused until its **Checks before input tax** explain that payment (FTA
+   Decision 13/2026 Art. 4(2)(a)). Open credit notes of those suppliers (entered with **Pay later**) are set against their bills, oldest
    first, up to what they owe (a larger one in part, the rest stays to come back): the batch lists them as
    negative lines and pays the rest. A supplier whose credit notes cover its bills gets no transfer: they are
    applied to each other when you mark the batch sent (no money moves; cancelling the batch takes that back).
 4. If the owner set an amount under **Payment rules** and the batch is above it, another admin or the owner
    approves it first.
-5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules), upload it in your
-   online banking and choose **Mark sent**. The bills show "payment in progress". **Email remittance advice**
+5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules; each download is kept as
+   it left in **Files → Tax archive → Bank files**), upload it in your online banking and choose **Mark sent**. The bills show "payment in progress". **Email remittance advice**
    tells each supplier what you paid.
 6. When the statement shows the payment, open **Bank**, and accept the **Payment batch** suggestion on that
    line: each bill becomes paid, and each credit note settled, on that date from that account.
@@ -1821,7 +1838,7 @@ filing before the period locks. When it reports the return rejected, reopen the 
   a voluntary disclosure (6.13).
 - The return's **Payment** card shows what it owes the FTA, what came from your credits and what is still
   outstanding, with an estimate of the late-payment penalty (14% a year, charged monthly from the day after the due
-  date). An owner or admin records the payment there, or categorises the bank line to **2100 VAT payable** (2150
+  date; for VAT and Excise charges before 14 April 2026 the earlier 2%, then 4% a month). An owner or admin records the payment there, or categorises the bank line to **2100 VAT payable** (2150
   Excise, 2600 Corporate Tax) and picks the return it pays. Until it is paid, the return stays **overdue** on the Tax
   page and you get one reminder email.
 - A VAT or Excise return's audit file with its seal, its return files, the filled EmaraTax template (if one was made)
@@ -1973,11 +1990,12 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
 2. Choose the account the extra tax is booked against, or *Nothing* when the books are already right.
 3. Fiscenvo shows the figures previously declared and the corrected ones, the tax difference, the deadline and the
    penalty: 1% of the difference for each month or part since the return's due date, 15% more if the FTA had
-   already notified a tax audit.
-4. An owner or admin approves it, you file it on EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then
-   choose **Record as submitted** with the EmaraTax reference. It is final from then on: its tax is due 20 business
-   days later and appears in the FTA account, the penalty is booked on 7370 Tax penalties, and a later return cannot
-   correct the same box again.
+   already notified a tax audit. A VAT or Excise disclosure submitted before 14 April 2026 shows the earlier rule:
+   5% to 40% by the years since the due date, or 50% and 4% a month after an audit notice.
+4. An owner or admin approves it (after a confirmation; changes not saved yet are saved first), you file it on
+   EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then choose **Record as submitted** with the
+   EmaraTax reference. It is final from then on: its tax is due 20 business days later and appears in the FTA
+   account, the penalty is booked on 7370 Tax penalties, and a later return cannot correct the same box again.
 
 A Corporate Tax disclosure recalculates the foreign tax and R&D credits. If the corrected tax uses less R&D credit,
 the unused amount carries forward. You can submit a change to the tax even when credits keep the payable at zero.
@@ -2017,6 +2035,11 @@ A filed return never changes.
    until the end of 2028; record purchases from another member as out of scope.
 5. Prepare, approve and file the return, and export the FAF, from the representative member. Filing it closes the
    period in every member.
+
+When the members have different owners, an owner of each other member can open **Settings → Tax → VAT group return**
+in that company and tick **Let the representative prepare the group return**: the representative's accountants (and
+its API tokens) can then prepare and file the group return and FAF without that owner signed in. Untick it to end it
+at any time.
 
 On the same page, **Intercompany reconciliation** compares what each company owes the other on the report date and
 lists documents that only one side recorded; **Create purchase draft** puts a sale into the buyer's purchases inbox
@@ -2329,9 +2352,9 @@ Some of the recorded actions:
 - **Settings → Security → Recent security activity** (every user): your own sign-ins and security
   changes.
 - **History** on a record (expense, invoice, customer, item, bank line, fixed asset, supplier, supplier check,
-  employee, bank rule, recurring invoice, purchase order, company profile, tax settings, Corporate Tax profile,
-  ledger settings, purchase and supplier payment approvals, supplier verification policy), for every member who
-  may see the record (an employee's only for owners and admins): each change with the person, the date and time,
+  employee, bank rule, recurring invoice, purchase order, sales order, draft payroll run, company profile, tax
+  settings, Corporate Tax profile, ledger settings, purchase and supplier payment approvals, supplier verification
+  policy), for every member who may see the record (an employee's and a payroll run's only for owners and admins): each change with the person, the date and time,
   the API token or connector used, and each field's previous and new value.
 - **The full history**: the application never deletes audit entries. For events older than the last
   100, ask the operator (the vendor for the hosted service). The operator also receives every event in
@@ -2414,8 +2437,9 @@ A period is closed in either of two ways:
 
 **Accounting → Close** is the checklist for it: pick the last day of the period and Fiscenvo checks bank lines not
 reconciled, draft invoices, purchases waiting for approval and payroll runs not approved (these must be resolved),
-and shows what to review (deliveries not invoiced, balances on clearing accounts, negative stock, foreign balances not
-revalued, VAT and Excise returns not filed). Add your own tasks with who they are for, tick them done, then **Close the
+and shows what to review (deliveries not invoiced, balances on clearing accounts, a payment provider's clearing account
+on 1010 from before clearing accounts got their own codes, negative stock, foreign balances not revalued, VAT and
+Excise returns not filed). Add your own tasks with who they are for, tick them done, then **Close the
 books**. With something still open only an owner can close, giving the reason. A filed Corporate Tax return offers to
 close the books to the end of its year.
 
@@ -2669,6 +2693,11 @@ expenses, employees, projects, deals and contracts, which show the file on that 
   engagement letters, acceptances and contracts between companies; it is not a qualified signature, so do
   not use it for real estate, personal status matters, cheques, or documents that need a notary or a
   government registration.
+- **Sign with UAE PASS** (PDFs only): set up your UAE PASS client first (**Settings → Compliance → UAE PASS**,
+  production or staging), then choose **UAE PASS** under **How to sign**. The signer opens the link, chooses **Sign
+  with UAE PASS**, signs in the UAE PASS app and comes back to the link. The next time someone of your company opens
+  the files, the signed PDF is added as the newest version: a qualified electronic signature, equal to a handwritten
+  one. A document UAE PASS returns that is not the one you sent is not kept, and the link can be signed again.
 - **Expiry date**: give a file an expiry date (an establishment card, a permit, a certificate). Owners and
   admins are emailed 60, 30 and 7 days before (the email gives a count, never the file), the bell shows how
   many expire within 60 days, **Files → Expiring** lists them, and automation rules can act on

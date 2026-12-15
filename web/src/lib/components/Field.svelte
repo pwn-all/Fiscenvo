@@ -50,6 +50,8 @@
 	} = $props();
 
 	const describedBy = $derived([error ? `${id}-err` : '', hint ? `${id}-hint` : ''].filter(Boolean).join(' ') || undefined);
+	// Amounts read left to right in Arabic too: "-100" stays "-100" while typed.
+	const textDir = $derived(dir ?? (inputmode === 'decimal' ? 'ltr' : undefined));
 </script>
 
 <div class="field">
@@ -77,7 +79,7 @@
 			{maxlength}
 			{readonly}
 			{disabled}
-			{dir}
+			dir={textDir}
 			{step}
 			{min}
 			{max}

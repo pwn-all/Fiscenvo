@@ -3,7 +3,9 @@
 	// voluntary disclosures, the archive of its files, and for Corporate Tax the offer to close the books for its year.
 	import { onMount } from 'svelte';
 	import { downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
-	import { fieldErrors, isAdmin, canWrite, toast, toastError } from '#lib/state.svelte.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { errorText, fieldErrors, isAdmin, canWrite, toast, toastError } from '#lib/state.svelte.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import type { Disclosure, Filing, TaxAccount } from '#lib/types.ts';
@@ -16,11 +18,13 @@
 	let pay = $state({ amount: '', on_date: today(), reference: '' });
 	let errors = $state<Record<string, string>>({});
 	let busy = $state('');
+	let failed = $state('');
 	const ACCOUNT: Record<string, string> = { vat: '2100', excise: '2150', ct: '2600' };
 
 	onMount(load);
 	async function load() {
-		acc = await get<TaxAccount>(`/api/companies/${cid}/tax-account`).catch(() => null);
+		failed = '';
+		acc = await get<TaxAccount>(`/api/companies/${cid}/tax-account`).catch((e) => ((failed = errorText(e)), null));
 		vds = await get<Disclosure[]>(`/api/companies/${cid}/filings/${kind}/${start}/disclosures`).catch(() => []);
 	}
 	const o = $derived(acc?.obligations.find((x) => x.kind === kind && x.period_start === start && !x.disclosure_id));
@@ -30,7 +34,7 @@
 		errors = {};
 		try {
 			acc = await post<TaxAccount>(`/api/companies/${cid}/tax-account/entries`, {
-				entry: 'payment', kind, period_start: start, amount: pay.amount.trim() || '0', on_date: pay.on_date, reference: pay.reference.trim() || undefined
+				entry: 'payment', kind, period_start: start, amount: decimalInput(pay.amount.trim() || '0').trim(), on_date: pay.on_date, reference: pay.reference.trim() || undefined
 			});
 			pay = { amount: '', on_date: today(), reference: '' };
 			toast(t('fa.recorded'));
@@ -63,6 +67,7 @@
 	}
 
 	async function closeBooks(until: string) {
+		if (!(await ask({ title: t('ctc.title'), body: t('ctc.body', { date: date(until) }), confirm: t('ctc.close', { date: date(until) }) }))) return;
 		busy = 'close';
 		try {
 			await put(`/api/companies/${cid}/ledger/settings`, { books_closed_until: until });
@@ -90,7 +95,9 @@
 		<h2>{t('fa.pay_title')}</h2>
 		{#if o}<span class="badge {tone[o.state]}">{tc('fa.state', o.state)}</span>{/if}
 	</div>
-	{#if !acc}
+	{#if failed}
+		<div class="alert danger row between wrap" role="alert">{failed}<button class="btn sm" onclick={load}>{t('common.retry')}</button></div>
+	{:else if !acc}
 		<div class="skeleton" style="height: 60px"></div>
 	{:else if !o}
 		<p class="small muted">{t('fa.not_tracked')}</p>
@@ -109,7 +116,7 @@
 				<div class="grid c3">
 					<Field id="pay-amount" label={t('fa.amount')} bind:value={pay.amount} inputmode="decimal" placeholder={o.outstanding} error={errors.amount} />
 					<Field id="pay-date" label={t('fa.date')} type="date" bind:value={pay.on_date} error={errors.on_date} />
-					<Field id="pay-ref" label={t('fa.reference')} bind:value={pay.reference} optional maxlength={60} error={errors.reference} />
+					<Field id="pay-ref" label={t('fa.reference')} bind:value={pay.reference} optional maxlength={60} dir="ltr" error={errors.reference} />
 				</div>
 				<div class="row end"><button class="btn primary" onclick={record} disabled={!!busy}>{busy === 'pay' ? t('common.loading') : t('fa.record')}</button></div>
 			{/if}

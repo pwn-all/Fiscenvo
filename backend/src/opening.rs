@@ -455,6 +455,7 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
         };
     }
     for (id, date, e) in &p.expenses {
+        crate::review::consider_in(&mut tx, &ctx, "expense", *id, Some("import")).await?;
         sqlx::query("INSERT INTO expenses (id, company_id, date, data, imported_cutover) VALUES ($1, $2, $3, $4, $5)")
             .bind(id)
             .bind(ctx.id)

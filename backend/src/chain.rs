@@ -223,6 +223,9 @@ async fn anchor(db: &mut PgConnection, table: &str, company: Uuid, anchor: &str)
     Ok(Some(json!({ "seq": seq, "matches": stored.is_some_and(|s| crypto::ct_eq(&s, &hash)) })))
 }
 
+/// Integrity checks a company may run in an hour (`429 rate_limited` beyond).
+pub const CHECKS_PER_HOUR: u32 = 30;
+
 /// The integrity check: both chains walked, every posted record compared with its last entry, and any heads a file
 /// carried found again. Owners, admins and auditors (`CompanyCtx::reads_audit`).
 async fn integrity(
@@ -231,6 +234,8 @@ async fn integrity(
     Query(q): Query<IntegrityQuery>,
 ) -> AppResult<Json<Value>> {
     ctx.require_audit_reader()?;
+    // Each check decrypts every posted record: a few an hour per company, as other heavy reads.
+    st.guard.hit(&format!("integrity:{}", ctx.id), CHECKS_PER_HOUR, 3600).await?;
     // A posting and its document commit together. Compare both as of the same instant.
     let mut tx = ctx.snapshot(&st.db).await?;
     let mut anchors = serde_json::Map::new();

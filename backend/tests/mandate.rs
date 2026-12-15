@@ -494,3 +494,64 @@ async fn changes_of_registered_data_are_reported_to_the_fta_and_the_provider() {
     ceo.ok("PUT", &dune, Some(json!({ "profile": company }))).await;
     assert_eq!(ceo.ok("GET", &format!("{dune}/einvoicing/profile"), None).await["profile"]["changes"], json!([]));
 }
+
+/// The provider and go-live dates of the company's phase are emailed to owners and admins 90, 30 and 7 days before,
+/// once per stage, unless reminders are off (Settings → Tax); the provider's notice and email name the phase. What
+/// is due depends on today: the test works it out as the app does (the stages are unit-tested on fixed dates).
+#[tokio::test]
+async fn deadlines_are_emailed_once_per_stage() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = common::fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let email = format!("remind-{run}@mandate.ae");
+    ceo.register("Aisha", &email, "correct horse battery staple").await;
+    common::verify_email(&mut ceo, &inbox, &email).await;
+    let today = fiscenvo::invoices::today();
+    let due = |d: time::Date| (0..=90).contains(&(d - today).whole_days());
+    let d = |s: &str| time::Date::parse(s, time::macros::format_description!("[year]-[month]-[day]")).unwrap();
+    for (phase, provider_code, dates) in [
+        (json!({ "phase": "government" }), "einvoicing_asp_deadline_government", ["2027-03-31", "2027-10-01"]),
+        (
+            json!({ "revenue_aed": "60000000", "revenue_year_end": "2025-12-31", "evidence": "Audited FS 2025" }),
+            "einvoicing_asp_deadline_large",
+            ["2026-10-30", "2027-01-01"],
+        ),
+    ] {
+        let a = company(&mut ceo, &format!("Remind {provider_code} LLC"), 12).await;
+        ceo.ok("PUT", &format!("{a}/einvoicing/profile"), Some(phase)).await;
+        let shown = notices(&ceo.ok("GET", &format!("{a}/filings"), None).await);
+        let ahead = |code: &str, date: &str| today <= d(date) && shown.contains(&(code.to_string(), date.to_string()));
+        assert_eq!(ahead(provider_code, dates[0]), today <= d(dates[0]), "{shown:?}");
+        assert_eq!(ahead("einvoicing_golive", dates[1]), today <= d(dates[1]), "{shown:?}");
+        assert!(!shown.iter().any(|(c, _)| c == "einvoicing_asp_deadline"), "not the second phase's notice: {shown:?}");
+        let expected = dates.iter().filter(|s| due(d(s))).count() as u64;
+
+        let off = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12,
+                          "reminders": false });
+        ceo.ok("PUT", &format!("{a}/tax-settings"), Some(off.clone())).await;
+        let r = ceo.ok("POST", &format!("{a}/automation/run"), None).await;
+        assert_eq!(r["einvoicing_reminders"]["sent"], 0, "reminders off");
+        let mut on = off;
+        on["reminders"] = json!(true);
+        ceo.ok("PUT", &format!("{a}/tax-settings"), Some(on)).await;
+        let r = ceo.ok("POST", &format!("{a}/automation/run"), None).await;
+        assert_eq!(r["einvoicing_reminders"]["sent"].as_u64(), Some(expected), "{r}");
+        let r = ceo.ok("POST", &format!("{a}/automation/run"), None).await;
+        assert_eq!(r["einvoicing_reminders"]["sent"], 0, "once per stage");
+        if due(d(dates[1])) {
+            let mail =
+                common::wait_mail(&inbox, &format!("E-invoicing becomes mandatory for your business on {}", dates[1]))
+                    .await;
+            assert!(mail.contains("/settings?tab=einvoicing"), "{mail}");
+        }
+        if due(d(dates[0])) {
+            common::wait_mail(&inbox, "(Government Entities)").await;
+        }
+    }
+}

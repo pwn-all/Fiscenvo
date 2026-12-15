@@ -152,9 +152,10 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      `relief_year_leaves_interest_carried_out_of_line_19`).
    - The pack shows the tax without the relief so you can compare.
 7. **Losses** (Art. 37–39).
-   - A loss is added to a pool, kept however old: a return replays up to eight earlier Tax Periods and an approved or
-     filed one hands on its snapshot's pool, so an older loss arrives while one of those eight returns is approved in
-     the app (test `loss_from_ten_periods_back_still_available`: a 2024 loss in the 2034 return).
+   - A loss is added to a pool, kept however old: a return replays every earlier Tax Period back to the first one
+     (none before June 2023), and an approved or filed one hands on its snapshot's pool (test
+     `loss_from_ten_periods_back_still_available`: a 2024 loss in the 2034 return, with or without a return approved
+     in between).
    - Use of the pool is mandatory: oldest first, at most 75% of taxable income before relief.
    - The pool is lost unless at least 50% of ownership is unchanged or the same business continues.
      Natural persons are not tested, nor a company whose shares are listed on a Recognised Stock Exchange (Art.

@@ -7,7 +7,8 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import Icon from './Icon.svelte';
 
-	let { cid, start }: { cid: string; start: string } = $props();
+	// A qualifying e-commerce registrant's return splits box 1 in a way the known template does not carry: not filled.
+	let { cid, start, ecommerce = false }: { cid: string; start: string; ecommerce?: boolean } = $props();
 	let busy = $state(false);
 	let error = $state('');
 	let filled = $state<string | null>(null);
@@ -46,24 +47,28 @@
 		<div class="row head"><Icon name="upload" size={22} /><h2 id="etx-title">{t('etx.title')}</h2></div>
 		<p class="small muted">{t('etx.sub')}</p>
 	</div>
-	<ol class="steps stack">
-		<li><span class="n" aria-hidden="true">1</span><span>{t('etx.step_download')}</span></li>
-		<li>
-			<span class="n" aria-hidden="true">2</span>
-			<div class="stack tight">
-				<span>{t('etx.step_fill')}</span>
-				<div class="row">
-					<label class="btn primary" aria-disabled={busy}>
-						<Icon name="upload" size={18} />{busy ? t('common.loading') : t('etx.pick')}
-						<input class="sr-only" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onchange={pick} disabled={busy} />
-					</label>
+	{#if ecommerce}
+		<p class="alert" role="note">{t('err.template_ecommerce')}</p>
+	{:else}
+		<ol class="steps stack">
+			<li><span class="n" aria-hidden="true">1</span><span>{t('etx.step_download')}</span></li>
+			<li>
+				<span class="n" aria-hidden="true">2</span>
+				<div class="stack tight">
+					<span>{t('etx.step_fill')}</span>
+					<div class="row">
+						<label class="btn primary" aria-disabled={busy}>
+							<Icon name="upload" size={18} />{busy ? t('common.loading') : t('etx.pick')}
+							<input class="sr-only" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onchange={pick} disabled={busy} />
+						</label>
+					</div>
+					{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+					{#if filled}<div class="alert ok" role="status"><Icon name="check" size={18} /> {t('etx.filled', { name: filled })}</div>{/if}
 				</div>
-				{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
-				{#if filled}<div class="alert ok" role="status"><Icon name="check" size={18} /> {t('etx.filled', { name: filled })}</div>{/if}
-			</div>
-		</li>
-		<li><span class="n" aria-hidden="true">3</span><span>{t('etx.step_upload')}</span></li>
-	</ol>
+			</li>
+			<li><span class="n" aria-hidden="true">3</span><span>{t('etx.step_upload')}</span></li>
+		</ol>
+	{/if}
 </section>
 
 <style>

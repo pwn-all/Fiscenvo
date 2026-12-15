@@ -3287,7 +3287,7 @@ mod tests {
         one_by_one("0.3333", 3); // 1.00 + 0.05 VAT, though each unit rounds to 0.33
         one_by_one("1.10", 2);
         one_by_one("19.99", 7);
-        // Two lines of AED 0.50 returned one at a time (review finding: 0.53 + 0.53 for a sale of 1.05).
+        // Two lines of AED 0.50 returned one at a time (0.53 + 0.53 for a sale of 1.05).
         let half =
             Line { quantity: Decimal::ONE, unit_price: d("0.50"), tax_category: "S".into(), ..Default::default() };
         let sale = calc::compute(&[half.clone(), half.clone()], &[], Decimal::ONE);

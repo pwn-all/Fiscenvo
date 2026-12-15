@@ -839,6 +839,11 @@ pub const ARCHIVE: &str = "Tax archive";
 /// area only, and the first for owners and admins only (it holds the audit trail, which only they read: `team.rs`).
 /// Made under a lock, so two archives at once share their folders.
 pub(crate) async fn archive_folder(st: &AppState, ctx: &CompanyCtx, path: &[&str], years: u32) -> AppResult<Uuid> {
+    archive_folder_for(st, ctx, path, years, Area::Tax).await
+}
+
+/// `archive_folder` whose last folder, when made, is for the `last` area (a payroll run's files: Payroll).
+async fn archive_folder_for(st: &AppState, ctx: &CompanyCtx, path: &[&str], years: u32, last: Area) -> AppResult<Uuid> {
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("tax-archive:{}", ctx.id))
@@ -873,7 +878,7 @@ pub(crate) async fn archive_folder(st: &AppState, ctx: &CompanyCtx, path: &[&str
                 let id = Uuid::now_v7();
                 let data = FolderData {
                     name: name.to_string(),
-                    area: Some(Area::Tax),
+                    area: Some(if depth + 1 == path.len() { last } else { Area::Tax }),
                     members: if depth == 0 { admins.clone() } else { Vec::new() },
                     retention_years: (depth == 0).then_some(years),
                 };
@@ -905,15 +910,50 @@ pub(crate) async fn archive_file(
 ) -> AppResult<Uuid> {
     let by = ctx.auth.name.clone();
     let version = VersionData { filename: name.into(), uploaded_by: by.clone(), signature: None };
-    if let Some(f) = load_all(st, ctx).await?.into_iter().find(|f| f.folder_id == Some(folder) && f.data.name == name) {
-        let mut tx = ctx.begin(&st.db).await?;
-        add_version_in(&mut tx, ctx, f.id, bytes, mime, &version).await?;
-        tx.commit().await?;
-        return Ok(f.id);
-    }
-    let date = Some(crate::invoices::today().to_string());
-    let data = FileData { name: name.into(), date, uploaded_by: by, ..Default::default() };
-    insert(st, ctx, Some(folder), &data, bytes, mime, &version).await
+    // Under the archive's lock (`archive_folder`), held to the commit: two copies at once make one file, two versions.
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tax-archive:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let id = match load_all(st, ctx).await?.into_iter().find(|f| f.folder_id == Some(folder) && f.data.name == name) {
+        Some(f) => {
+            add_version_in(&mut tx, ctx, f.id, bytes, mime, &version).await?;
+            f.id
+        }
+        None => {
+            let date = Some(crate::invoices::today().to_string());
+            let data = FileData { name: name.into(), date, uploaded_by: by, ..Default::default() };
+            insert_in(&mut tx, ctx, Some(folder), &data, bytes, mime, &version).await?
+        }
+    };
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// A bank file exactly as it left for the bank (a payment batch's pain.001 or CSV, a payroll run's WPS salary file in
+/// its Payroll folder), kept in Tax archive → Bank files, which only owners and admins open, and linked to its record. The same name again
+/// (a batch's file downloaded twice) is a new version of it.
+pub(crate) async fn archive_bank_file(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    bytes: &[u8],
+    mime: &str,
+    (kind, record): (&str, Uuid),
+) -> AppResult<Uuid> {
+    let link = RecordLink { kind: kind.into(), id: record, label: label(st, ctx, kind, record).await? };
+    let years = crate::return_file::ARCHIVE_YEARS;
+    // Salaries: for owners and admins who reach Payroll too.
+    let folder = match kind {
+        "payroll_run" => archive_folder_for(st, ctx, &[ARCHIVE, "Bank files", "Payroll"], years, Area::Payroll).await?,
+        _ => archive_folder(st, ctx, &[ARCHIVE, "Bank files"], years).await?,
+    };
+    let id = archive_file(st, ctx, folder, name, bytes, mime).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    add_link_in(&mut tx, ctx, id, link).await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// The archive's periods and their files (Tax → Archive), newest folder first; `null` before anything was archived.
@@ -1841,25 +1881,6 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         crate::audit(&st.db, Some(company), None, "file.expiry_reminder", json!({ "files": n }), "").await;
     }
     Ok(sent)
-}
-
-/// Stores a signed PDF as the file's newest version. The signature evidence is sealed on that version.
-pub async fn add_signed_version(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    file: Uuid,
-    bytes: &[u8],
-    signature: Value,
-) -> AppResult<Uuid> {
-    ctx.require(Role::Accountant)?;
-    let tree = Tree::load(st, ctx, false).await?;
-    let _ = load(st, ctx, &tree, file, true).await?;
-    let version =
-        VersionData { filename: "signed.pdf".into(), uploaded_by: ctx.auth.name.clone(), signature: Some(signature) };
-    let mut tx = ctx.begin(&st.db).await?;
-    let vid = add_version_in(&mut tx, ctx, file, bytes, "application/pdf", &version).await?;
-    tx.commit().await?;
-    Ok(vid)
 }
 
 #[cfg(test)]

@@ -165,6 +165,13 @@ async fn payroll_wps_and_gratuity() {
     assert!(
         sif["name"].as_str().unwrap().starts_with("0000000330894") && sif["name"].as_str().unwrap().ends_with(".SIF")
     );
+    // Kept as it left, in Tax archive → Bank files, linked to the run.
+    let kept = ceo.ok("GET", &format!("{base}/files?link=payroll_run:{rid}"), None).await;
+    assert_eq!(
+        (kept[0]["name"].as_str(), kept[0]["folder"].as_str()),
+        (sif["name"].as_str(), Some("Tax archive / Bank files / Payroll")),
+        "{kept}"
+    );
     let sif = sif["content"].as_str().unwrap();
     let lines: Vec<&str> = sif.lines().collect();
     assert_eq!(lines.len(), 3);

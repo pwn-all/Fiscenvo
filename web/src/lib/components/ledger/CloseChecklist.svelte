@@ -105,7 +105,7 @@
 					<li class="list-item row between check">
 						<span class="row tight-gap grow">
 							<span class="mark" class:ok={x.ok} class:bad={!x.ok && x.blocking} aria-hidden="true"><Icon name={x.ok ? 'check' : 'alert'} size={16} /></span>
-							<span class="stack tight">{tc('cl.chk', x.key)}{#if x.comparison}<ProviderBalance balance={x.comparison} />{/if}</span>
+							<span class="stack tight">{tc('cl.chk', x.key)}{#if x.comparison}<ProviderBalance balance={x.comparison} />{/if}{#if !x.ok && x.accounts?.length}<span class="small muted">{t('cl.chk_accounts', { names: x.accounts.join(', ') })}</span>{/if}</span>
 						</span>
 						{#if !x.ok}<span class="badge {x.blocking ? 'danger' : 'warn'}">{x.count}</span><a class="btn sm" href={x.href}>{t('cl.view')}</a>{/if}
 					</li>

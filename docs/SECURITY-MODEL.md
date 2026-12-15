@@ -283,7 +283,10 @@ A session must pass **all** of these checks on every request:
    (`session.revoked_suspicious`, reason `dbsc`), and a session that signed out answers `{continue: false}`. The
    bound cookie is an extra credential beside `__Host-einv_sid`, which alone carries the session key the server
    never stores. Malware that copies the browser profile takes both cookies but not the TPM key. Browsers without
-   DBSC, and local http mode, work as before.
+   DBSC, and local http mode, work as before. Tested with simulated requests only (`tests/dbsc.rs`): the Chromium
+   that tests the UI (Chrome for Testing 160 on Linux) registers no session, with or without
+   `--enable-features=DeviceBoundSessions` (15 December 2026, a local server asking with both header names); a check
+   in a real browser needs Chrome on Windows with a TPM.
 
 A binding mismatch or an invalid signature **revokes the session immediately** and writes an audit
 event, so a thief also locks themselves out. A request without any device headers (for example an
@@ -428,7 +431,8 @@ data or keys.
   commits: `hash = SHA-256(previous hash ‖ the entry's columns)`, under a per-company advisory lock taken by a
   deferred trigger (migration 0210), so the lock is the last one a transaction takes and concurrent writers make
   one chain in commit order. Each check reads the chains, file references and records from one database
-  snapshot. A posting committed during the check appears on the next check. `GET /integrity` (owners, admins, auditors) recomputes every link and every hash
+  snapshot. A posting committed during the check appears on the next check. `GET /integrity` (owners, admins, auditors; 30 checks per company an hour, then
+  `429 rate_limited`, as the check is heavy) recomputes every link and every hash
   from the rows, opens every posted record with the company key and compares it with its last entry, and names
   the first break: an entry deleted (`missing`), edited (`edited`) or linked elsewhere (`relinked`), a record
   deleted, changed or put back from an older copy (`missing`, `changed`, `unreadable` after a key rotation). Key
@@ -722,6 +726,20 @@ in by the host, not trusted:
     document (`invoices.einvoice_ref_hash`) so the document can be found without the key; logs carry identifiers
     only. Revoking deletes the token and its sealed copy of the key and rotates the company key; key rotation
     re-seals the copy (the grant stays); backups leave the grant out.
+- **VAT group return** (members of a VAT group; [TAX-FILING.md](TAX-FILING.md#vat-groups)): a member's owner's
+  optional grant, made the same way (`vat_group_grants`), so the representative's return and FAF can be prepared
+  without an owner of that member signed in.
+  - **What it opens:** that member's books, read with the granting owner's access capped at accountant, by the code
+    that pools the group's return and audit file (`vat_group::participants`) and by nothing else, and only while the
+    member's own sealed registration names the same group, representative and members as the representative's.
+    Filing the group's return then locks the member's period as filing with an owner signed in does.
+  - **Who uses it:** whoever may prepare VAT returns at the representative, in a browser or with an API token of the
+    representative (`read` to see the return and the FAF, `full` to file). That is the consent the owner gives: the
+    representative files for the member and is liable with it (Decree-Law Art. 14).
+  - **What it cannot:** be made by an admin or an API token (only the owner, in a session of their own); be made by a
+    company that is not a member other than the representative (`409 not_vat_group_member`); open another member;
+    survive turning it off (the sealed copy deleted, the member's key rotated), the owner leaving, a replaced
+    `PLUGIN_KEY` or a restore (backups leave it out).
 - **Writes run to their end.** A request that changes something (any method but GET and HEAD) runs in a task of its
   own (`auth::require_session`): a client that disconnects, a closed tab or a proxy's timeout (Cloudflare's 100 s) only
   loses the answer, never stops a write between its steps (a bank line saved as matched before its payment is
@@ -953,7 +971,9 @@ What the tests established and the code now enforces:
   invoices in a bundle skip both checks. On Windows (the desktop build) the child puts itself in a Job Object
   of its own with the same limits (1 GiB of memory for the process, 20 s of user CPU time;
   `pdf::windows_limits`): an allocation past the cap fails and ends the child, never the server, and a child
-  that cannot set the job up refuses the file without reading it (B165).
+  that cannot set the job up refuses the file without reading it (B165). The Windows build is cross-checked
+  (`cargo clippy --target x86_64-pc-windows-gnu`) and the job's figures are unit-tested on every platform; it has
+  not been run on Windows.
 - **XML attribute cap.** The count of attributes per element skips comments, CDATA and processing
   instructions, so a quote in one (`<!-- Seller's copy -->`) cannot hide an attribute flood from it.
 - **Amounts at the edge of `Decimal`.** Bank statements and Tally exports read amounts beyond 10^13 as

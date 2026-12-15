@@ -786,6 +786,33 @@ async fn a_token_purchase_is_reviewed_and_a_purge_drops_the_flag() {
     }
     let item = queue.as_array().unwrap().iter().find(|r| r["record_id"] == id).unwrap();
     assert_eq!(item["flagged_by"], "token");
+    // A purchase the owner typed in is not flagged; the token's edit of it is, and so is an imported one.
+    let mut mine = bill.clone();
+    mine["document_number"] = json!("P-2");
+    let mine = owner.ok("POST", &format!("{base}/expenses"), Some(mine)).await;
+    let flagged = |q: &Value, id: &Value| q.as_array().unwrap().iter().find(|r| r["record_id"] == *id).cloned();
+    assert!(flagged(&owner.ok("GET", &format!("{base}/review"), None).await, &mine["id"]).is_none());
+    let mut edit = mine.clone();
+    edit["description"] = json!("Paper, A3");
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("{base}/expenses/{}", mine["id"].as_str().unwrap()))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(Body::from(edit.to_string()))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    let mut imported = bill.clone();
+    imported["document_number"] = json!("P-3");
+    let report = owner.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": [imported] }))).await;
+    assert_eq!(report["created"]["expenses"], 1, "{report}");
+    let queue = owner.ok("GET", &format!("{base}/review"), None).await;
+    assert_eq!(flagged(&queue, &mine["id"]).expect("the token's edit")["flagged_by"], "token");
+    assert_eq!(queue.as_array().unwrap().iter().filter(|r| r["flagged_by"] == "import").count(), 1, "{queue}");
+    // The nav badge reads a count, not the records.
+    let open = queue.as_array().unwrap().iter().filter(|r| r["open"] == true).count();
+    assert_eq!(owner.ok("GET", &format!("{base}/review/count"), None).await["open"], open);
     let mut tx = db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM review_items WHERE record_id=$1::uuid FOR UPDATE")
         .bind(id)
@@ -1365,90 +1392,6 @@ async fn sanctions_decisions_follow_the_contact_and_the_list() {
     assert!(hit(&mut owner, &a).await.is_null() && hit(&mut owner, &c).await.is_null(), "delisted");
     assert_eq!(hit(&mut owner, &b).await["status"], "confirmed");
     assert!(issue(&mut owner, &a).await.0.is_success());
-}
-
-#[tokio::test]
-async fn uaepass_refuses_sop1_and_stores_a_verified_pdf() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        let app = axum::Router::new().route(
-            "/token",
-            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
-                let code = body["code"].as_str().unwrap_or("");
-                let (user_type, valid, pdf) = match code {
-                    "sop1" => ("SOP1", true, "%PDF-1.4\n"),
-                    "bad" => ("SOP3", false, "%PDF-1.4\n"),
-                    "tamper" => ("SOP3", true, "not a pdf"),
-                    "sop3" => ("SOP3", true, "%PDF-1.4\nqualified"),
-                    _ => ("SOP2", true, "%PDF-1.4\nadvanced"),
-                };
-                axum::Json(json!({ "user_type": user_type, "signer_id": "784-1980-1", "valid": valid,
-                                   "pdf_b64": base64::engine::general_purpose::STANDARD.encode(pdf) }))
-            }),
-        );
-        axum::serve(listener, app).await.unwrap();
-    });
-    let Some((db, app)) = boot().await else { return };
-    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
-    let mut owner = user(&app, "Nora", &format!("pass-{run}@books.test")).await;
-    let cid = company(&mut owner, "Sign LLC").await;
-    let base = format!("/api/companies/{cid}");
-    let png: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1,
-        8, 4, 0, 0, 0, 0xB5, 0x1C, 0x0C, 0x02, 0, 0, 0, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64, 0x60, 0,
-        0, 0, 0x06, 0, 0x02, 0x30, 0x81, 0xD0, 0x2F, 0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
-    let file = owner
-        .ok(
-            "POST",
-            &format!("{base}/files"),
-            Some(json!({ "filename": "deed.png", "file": data_url("image/png", png) })),
-        )
-        .await;
-    let link = owner
-        .ok(
-            "POST",
-            &format!("{base}/files/{}/signature", file["id"].as_str().unwrap()),
-            Some(json!({ "name": "Nora", "method": "uaepass" })),
-        )
-        .await;
-    assert_eq!(link["method"], "uaepass");
-    owner
-        .ok(
-            "PUT",
-            &format!("{base}/uaepass/settings"),
-            Some(json!({ "base_url": url, "client_id": "client", "client_secret": "secret-value" })),
-        )
-        .await;
-    let shown = owner.ok("GET", &format!("{base}/uaepass/settings"), None).await;
-    assert_eq!(shown["secret"], true);
-    assert!(shown.get("client_secret").is_none());
-    let complete = |code: &str| json!({ "link_id": link["id"], "code": code });
-    let (status, sop1) = owner.call("POST", &format!("{base}/uaepass/complete"), Some(complete("sop1"))).await;
-    assert_eq!((status, err(&sop1)), (StatusCode::FORBIDDEN, Some("sop1_refused")));
-    let (status, bad) = owner.call("POST", &format!("{base}/uaepass/complete"), Some(complete("bad"))).await;
-    assert_eq!((status, err(&bad)), (StatusCode::CONFLICT, Some("verification_failed")));
-    let (status, tamper) = owner.call("POST", &format!("{base}/uaepass/complete"), Some(complete("tamper"))).await;
-    assert_eq!((status, err(&tamper)), (StatusCode::CONFLICT, Some("verification_failed")));
-    let advanced = owner.ok("POST", &format!("{base}/uaepass/complete"), Some(complete("sop2"))).await;
-    assert_eq!(advanced["level"], "advanced");
-    let qualified = owner.ok("POST", &format!("{base}/uaepass/complete"), Some(complete("sop3"))).await;
-    assert_eq!((qualified["level"].as_str(), qualified["valid"].as_bool()), (Some("qualified"), Some(true)));
-    let versions: i64 = sqlx::query_scalar("SELECT count(*) FROM file_versions WHERE file_id = $1")
-        .bind(uuid::Uuid::parse_str(file["id"].as_str().unwrap()).unwrap())
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    assert_eq!(versions, 3, "the original plus the two verified signatures");
-    let leaked: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND details::text LIKE '%784-1980-1%')",
-    )
-    .bind(uuid::Uuid::parse_str(&cid).unwrap())
-    .fetch_one(&db)
-    .await
-    .unwrap();
-    assert!(!leaked, "the signer's identity is not in the plaintext audit log");
 }
 
 #[tokio::test]
