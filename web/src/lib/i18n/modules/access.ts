@@ -61,7 +61,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'acc.area.bank': 'البنك',
 	'acc.area.accounting': 'المحاسبة',
 	'acc.area.tax': 'الإقرارات الضريبية وتقديمها',
-	'acc.area.aml': 'قضايا مكافحة غسل الأموال والامتثال',
+	'acc.area.aml': 'حالات مكافحة غسل الأموال والامتثال',
 	'acc.area.payroll': 'الرواتب',
 	'acc.area.reports': 'لوحة المعلومات والتقارير',
 	'acc.area.settings': 'الإعدادات والتكاملات',

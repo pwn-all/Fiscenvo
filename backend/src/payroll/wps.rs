@@ -163,7 +163,7 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
             let m = format!("{:02}/{}", u8::from(month.month()), month.year());
             let text = format!(
                 "Under the Wage Protection System (Ministerial Resolution No. 340 of 2026), the wages of {} {} must be paid \
-                 on {pay}. The pay run is not marked as paid yet.\nبموجب نظام حماية الأجور (القرار الوزاري رقم 340 لعام 2026)، يجب دفع أجور {m} في {pay}. لم يتم بعد وضع علامة «مدفوع» على دفعة الأجور هذه.",
+                 on {pay}. The pay run is not marked as paid yet.\nبموجب نظام حماية الأجور (القرار الوزاري رقم 340 لعام 2026)، يجب دفع أجور {m} في {pay}. لم يتم وضع علامة «مدفوع» على دفعة الأجور هذه بعد.",
                 month.month(),
                 month.year(),
             );
@@ -180,7 +180,7 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         let (id, on): (Uuid, Date) = (r.get("id"), r.get("due_on"));
         let text = format!(
             "A final settlement is due by {on} (Federal Decree-Law No. 33 of 2021, Art. 53) and is not marked as paid yet.\n\
-             من المقرر سداد التسوية النهائية بحلول {on} (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادة 53)، ولم يتم الإشارة إلى أنها قد سُددت بعد."
+             التسوية النهائية مستحقة بحلول {on} (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادة 53) ولم يتم وضع علامة «مدفوع» عليها بعد."
         );
         due.entry(r.get("company_id")).or_default().push((format!("settlement:{id}"), text));
     }
@@ -208,12 +208,12 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         .fetch_all(&st.db)
         .await?;
         let body = format!(
-            "{}\n\nOpen Fiscenvo, then Payroll. / افتح برنامج «Fiscenvo»، ثم اختر «Payroll».{}",
+            "{}\n\nOpen Fiscenvo, then Payroll. / افتح برنامج Fiscenvo، ثم اختر «Payroll» (كشوف الرواتب).{}",
             fresh.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n"),
             crate::mail::FOOTER
         );
         // Without a mail server (or anyone to tell) the stage is not spent: it goes out once mail is set up.
-        if to.is_empty() || !crate::mail::send_later(st, to, "Payroll due / موعد دفع الرواتب".into(), body)
+        if to.is_empty() || !crate::mail::send_later(st, to, "Payroll due / مستحقات الرواتب".into(), body)
         {
             continue;
         }

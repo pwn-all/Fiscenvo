@@ -232,7 +232,8 @@ The guidelines ask applicants to generate a FAF from "the test data provided by 
 and ask whether its content is "identical to the desired FAF output provided by FTA in Appendix 6".
 That data is not public: Appendix 6 of the guidelines lists the test cases only, and the sample FAF
 the Requirements Document says is "attached below" (Appendix 1, p. 16) is not in the published PDF
-(it has no attachment or embedded file). The FTA sends the test data with the application.
+(it has no attachment or embedded file). The FTA sends the test data with the application; the vendor asked
+the FTA for it on 15 December 2026.
 
 Until then, `backend/tests/fta_faf.rs` books the closest equivalent through the API and compares the
 generated file with `backend/tests/fixtures/fta/faf-expected.csv`, worked out by hand from the

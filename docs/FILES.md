@@ -207,7 +207,7 @@ paper. The app never calls this signature qualified or reliable, and says so on 
 page and the audit trail.
 
 **UAE PASS signatures.** A PDF can be signed with UAE PASS instead (`method: "uaepass"`), once the company has
-stored its own UAE PASS client in **Settings → Compliance** (staging or production; the secret is write-only and is
+stored its own UAE PASS client in **Settings → Services** (staging or production; the secret is write-only and is
 not in backups; `409 not_configured` without it, `409 file_type` for anything but a PDF). The flow is the eSign flow
 of the [UAE PASS signature integration guide](https://docs.uaepass.ae/feature-guides/signature-integration-guide):
 

@@ -1112,15 +1112,15 @@ fn letter(
     let signatory = format!("{}: ____________________", bi("Authorised signatory", "المفوض بالتوقيع"));
     let (title, prefix, sentence, outro) = match kind {
         "experience" => (
-            bi("Experience certificate", "شهادة الخبرة"),
+            bi("Experience certificate", "شهادة خبرة"),
             "EXP",
             [
                 format!("This is to certify that {name} was employed by {en} as stated below."),
-                format!("نُشهد بموجب هذا أن {name} كان موظفًا لدى {ar} كما هو مذكور أدناه."),
+                format!("يُثبت هذا أن {name} كان موظفًا لدى {ar} على النحو المبين أدناه."),
             ],
             vec![
                 "Issued free of charge at the employee's request (Federal Decree-Law No. 33 of 2021, Art. 13(11)).".into(),
-                "يُصدر مجانًا بناءً على طلب الموظف (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادة 13(11)).".into(),
+                "تصدر مجانًا بناءً على طلب الموظف (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادة 13(11)).".into(),
                 sign,
                 signatory,
             ],
@@ -1134,14 +1134,13 @@ fn letter(
                      with us, with the monthly salary below."
                 ),
                 format!(
-                    "نُشهد بموجب هذا أن {name} يعمل لدى {ar} منذ {since}، ولا يزال يعمل معنا حاليًا، ويحصل على الراتب الشهري \
-                     المذكور أدناه."
+                    "نؤكد بموجب هذا أن {name} يعمل لدى {ar} منذ {since} وما زال يعمل معنا حالياً، براتب شهري محدد أدناه."
                 ),
             ],
             vec![
                 "This certificate is issued at the employee's request, without any liability on the part of the company."
                     .into(),
-                "يتم إصدار هذه الشهادة بناءً على طلب الموظف، دون أي مسؤولية تقع على عاتق الشركة.".into(),
+                "يتم إصدار هذه الشهادة بناءً على طلب الموظف، دون أي مسؤولية من جانب الشركة.".into(),
                 sign,
                 signatory,
             ],

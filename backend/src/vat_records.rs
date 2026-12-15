@@ -311,7 +311,7 @@ async fn notice(
             subject: format!("Bad debt written off: invoice {number} / الديون المعدومة المشطوبة: الفاتورة {number}"),
             body: format!(
                 "Please find attached our notice of the amount of invoice {number} written off as a bad debt.\n\n\
-                 يرجى الاطلاع على الإشعار المرفق بشأن مبلغ الفاتورة رقم {number} الذي تم شطبه باعتباره دينًا معدومًا.\n\n{seller}"
+                 يرجى الاطلاع على الإشعار المرفق بشأن مبلغ الفاتورة {number} الذي تم شطبه كديون معدومة.\n\n{seller}"
             ),
             attachments: vec![(name.clone(), "application/pdf".into(), pdf.clone())],
         };
@@ -360,7 +360,7 @@ fn notice_pdf(s: &Stored, amount: Decimal, today: Date) -> Result<Vec<u8>, Strin
         NOTICE_TEXT.1.to_string(),
     ];
     let rows = vec![
-        (bi("Tax invoice number", "رقم الفاتورة الضريبية"), s.number.clone().unwrap_or_default()),
+        (bi("Tax invoice number", "رقم فاتورة ضريبية"), s.number.clone().unwrap_or_default()),
         (bi("Date of the tax invoice", "تاريخ الفاتورة الضريبية"), d.input.issue_date.clone()),
         (bi("Invoice total", "إجمالي الفاتورة"), format!("{cur} {}", t.tax_inclusive)),
         (bi("Amount written off", "المبلغ المشطوب"), format!("{cur} {amount}")),
@@ -376,7 +376,7 @@ fn notice_pdf(s: &Stored, amount: Decimal, today: Date) -> Result<Vec<u8>, Strin
 /// What the notice says, in English and Arabic.
 const NOTICE_TEXT: (&str, &str) = (
     "We have written off in our accounts, as a bad debt, the consideration below for our supply under this tax invoice, and reduce our output tax by the VAT it includes (Article 64(1) of Federal Decree-Law No. 8 of 2017 on Value Added Tax). If you deducted that VAT as input tax, Article 64(2) requires you to reduce your recoverable input tax by the same amount. Paying the amount later makes the tax due again.",
-    "لقد قمنا في حساباتنا بشطب المبلغ المذكور أدناه، باعتباره دينًا معدومًا، مقابل التوريد الذي قمنا به بموجب هذه الفاتورة الضريبية، وقمنا بخصم ضريبة القيمة المضافة الواردة فيه من ضريبة المخرجات (المادة 64(1) من المرسوم القانوني الاتحادي رقم 8 لعام 2017 بشأن ضريبة القيمة المضافة). وإذا كنت قد خصمت ضريبة القيمة المضافة تلك كضريبة مدخلة، فإن المادة 64(2) تقتضي منك خصم المبلغ نفسه من ضريبة المدخلات القابلة للاسترداد. ويؤدي دفع المبلغ لاحقًا إلى استحقاق الضريبة مرة أخرى.",
+    "لقد قمنا بشطب المبلغ المذكور أدناه في حساباتنا، باعتباره دينًا معدومًا، مقابل ما قدمناه بموجب هذه الفاتورة الضريبية، وقمنا بخفض ضريبة المخرجات لدينا بمقدار ضريبة القيمة المضافة التي تتضمنها (المادة 64(1) من المرسوم القانوني الاتحادي رقم 8 لعام 2017 بشأن ضريبة القيمة المضافة). إذا قمت بخصم ضريبة القيمة المضافة تلك كضريبة مدخلة، فإن المادة 64(2) تقتضي منك خصم المبلغ نفسه من ضريبة المدخلات القابلة للاسترداد. ويؤدي دفع المبلغ لاحقًا إلى استحقاق الضريبة مرة أخرى.",
 );
 
 // ---------------------------------------------------------------------------
@@ -612,12 +612,9 @@ async fn margin_purchase_invoice(
         String::new(),
         format!("{}: ____________________", bi("Signature of the seller", "توقيع البائع")),
         String::new(),
-        format!(
-            "{}: ____________________",
-            bi("Authorised signatory of the buyer", "المفوض بالتوقيع نيابة عن المشتري")
-        ),
+        format!("{}: ____________________", bi("Authorised signatory of the buyer", "المفوض بالتوقيع عن المشتري")),
     ];
-    let title = bi("Purchase invoice, profit margin scheme", "فاتورة الشراء، نظام هامش الربح");
+    let title = bi("Purchase invoice, profit margin scheme", "فواتير الشراء، ونظام هامش الربح");
     let pdf = crate::pdf::letter(&title, &intro, &rows, &outro).map_err(AppError::internal)?;
     ctx.audit(&st.db, "expense.margin_invoice_printed", json!({ "expense_id": id })).await;
     let name = format!("margin-purchase-{}.pdf", d.document_number.clone().unwrap_or_else(|| id.to_string()));
@@ -626,7 +623,7 @@ async fn margin_purchase_invoice(
 
 const MARGIN_INVOICE_TEXT: (&str, &str) = (
     "Invoice issued by the buyer for goods bought from a person who is not registered for VAT, to be supplied under the profit margin scheme (Article 29(6)(b) of the Executive Regulation of Federal Decree-Law No. 8 of 2017).",
-    "فاتورة صادرة عن المشتري بشأن بضائع تم شراؤها من شخص غير مسجل في ضريبة القيمة المضافة، على أن يتم توريدها بموجب نظام هامش الربح (المادة 29(6)(ب) من اللائحة التنفيذية للمرسوم القانوني الاتحادي رقم 8 لعام 2017).",
+    "فاتورة صادرة عن المشتري مقابل بضائع تم شراؤها من شخص غير مسجل في ضريبة القيمة المضافة، على أن يتم توريدها بموجب نظام هامش الربح (المادة 29(6)(ب) من اللائحة التنفيذية للمرسوم القانوني الاتحادي رقم 8 لعام 2017).",
 );
 
 // ---------------------------------------------------------------------------

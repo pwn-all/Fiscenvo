@@ -329,9 +329,9 @@ fn kind_text(kind: &str) -> (&'static str, &'static str) {
         "invoice" => ("invoice", "فاتورة"),
         "credit_note" => ("credit note", "إشعار دائن"),
         "purchase_order" => ("purchase order", "أمر شراء"),
-        "journal" => ("journal entry", "قيد يومية"),
-        "dd_collection" => ("direct debit collection", "التحصيل بالخصم المباشر"),
-        _ => ("bill that differs from its purchase order", "فاتورة مورد تختلف عن أمر الشراء"),
+        "journal" => ("journal entry", "قيود دفتر اليومية"),
+        "dd_collection" => ("direct debit collection", "تحصيل الدفعات عن طريق الخصم المباشر"),
+        _ => ("bill that differs from its purchase order", "فاتورة تختلف عن أمر الشراء الخاص بها"),
     }
 }
 
@@ -483,10 +483,10 @@ pub async fn notify_submitted(st: &AppState, ctx: &CompanyCtx, kind: &str, label
     }
     let (en, ar) = kind_text(kind);
     let (who, total, link) = (&ctx.auth.name, grouped(amount_aed), link(st, ctx));
-    let subject = format!("To approve: {en} · {label} · AED {total} / بانتظار الموافقة");
+    let subject = format!("To approve: {en} · {label} · AED {total} / للموافقة");
     let body = format!(
         "{who} sent this for approval: {en} · {label} · AED {total}.\nReview it here:\n{link}\n\n\
-         أرسل {who} للموافقة: {ar} · {label} · {total} درهم.\nراجعه هنا:\n{link}{footer}",
+         {who} أرسل هذا للموافقة: {ar} · {label} · {total} درهم إماراتي.\nاطلع عليها هنا:\n{link}{footer}",
         footer = mail::FOOTER,
     );
     mail::send_later_with(crate::smtp::mailer(st, ctx).await.ok().flatten(), to, subject, body);
@@ -504,15 +504,15 @@ async fn notify_decided(st: &AppState, ctx: &CompanyCtx, r: &Request, approved: 
     let why = comment.map(|c| format!("\n“{c}”\n")).unwrap_or_default();
     let (subject, en_text, ar_text) = if approved {
         (
-            format!("Approved: {en} · {label} · AED {total} / تمت الموافقة"),
+            format!("Approved: {en} · {label} · AED {total} / معتمد"),
             format!("{who} approved your {en} · {label} · AED {total}."),
-            format!("وافق {who} على: {ar} · {label} · {total} درهم."),
+            format!("{who} وافق على {ar} · {label} · {total} درهم إماراتي."),
         )
     } else {
         (
-            format!("Rejected: {en} · {label} · AED {total} / تم الرفض"),
+            format!("Rejected: {en} · {label} · AED {total} / مرفوض"),
             format!("{who} rejected your {en} · {label} · AED {total}."),
-            format!("رفض {who}: {ar} · {label} · {total} درهم."),
+            format!("{who} رفض طلبك {ar} · {label} · {total} درهم إماراتي."),
         )
     };
     let link = link(st, ctx);

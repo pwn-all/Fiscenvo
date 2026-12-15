@@ -3,9 +3,10 @@
 Fiscenvo checked line by line against the FTA *Requirements Document for Tax Accounting Software* (October
 2017, "RD"): sections 3 to 5, Appendix 7 (which transactions go in which VAT return box), both parts of
 Appendix 8 (the VAT and Excise Tax returns) and Appendices 1 and 2 (key data elements). The RD was read
-again on 13 December 2026, and the code is as of 14 December 2026. `backend/tests/fta_pack.rs` checks that the
-code lists, the functions and the tests this pack names exist (code is named by function, never by line). The checklist answers are in
-[checklist.md](checklist.md) and the test cases in [test-cases.md](test-cases.md).
+again on 13 December 2026, and the code is as of 15 December 2026 (version 1.0.1-beta).
+`backend/tests/fta_pack.rs` checks that the code lists, the functions and the tests this pack names exist (code is
+named by function, never by line). The checklist answers are in [checklist.md](checklist.md) and the test cases in
+[test-cases.md](test-cases.md).
 
 Answers: **Yes**, **Partly**, **No**, **N/A** (not for the software, or no longer in UAE law or on
 EmaraTax). Code paths are under `backend/src/`, tests under `backend/tests/`. Findings D1–D6 are listed
@@ -176,7 +177,7 @@ answer covers it.
 | 3.1 | "adequate audit trails" | Yes | Record history, the audit trail (paged, filtered, exported sealed) and the amendments of a period (`team.rs`, `revisions.rs`) | 2.24, table (7) |
 | 3.1 | "archival and restoration of archived data mechanisms" | Yes | [BACKUP.md](../BACKUP.md); `full_backup.rs` | 2.25, 2.26, table (9) |
 | 3.1 | "captures key data elements necessary for the generation of a VAT return file" | Yes | Section 1.2; test case 1 | None (test case 1) |
-| 3.1 | "helps the taxpayer in filing VAT returns automatically" | Partly | Prefill, checks, review, sealed files, integrator bridge; no EmaraTax API | table, Gap 2 |
+| 3.1 | "helps the taxpayer in filing VAT returns automatically" | Partly | Prefill, checks, review, sealed files, EmaraTax's offline template filled from the approved return, integrator bridge; no EmaraTax API | table, Gap 2 |
 | 3.1 | "captures key data elements necessary for the generation of a FAF" | Partly | Sections 3 and 4 | 2.3, 2.8 |
 | 3.1 | "documentation to assist auditors and users in their understanding of the system, the processing, and its environment" | Yes | Manual (section for auditors), [LEDGER.md](../LEDGER.md), [SECURITY-MODEL.md](../SECURITY-MODEL.md), [OPERATIONS.md](../OPERATIONS.md) | 2.9 |
 | 3.1 | "facilities to allow audit automation ... self-test their tax data" | Yes | VAT checks, FAF check (`faf.rs` `verify`) | table |
@@ -208,7 +209,7 @@ answer covers it.
 | 3.2.4 | "restore the archived data and verify that the restoration process is complete" | Yes | Restore report; manual §11.4 | 2.25 |
 | 3.2.4 | Minimum requirements 1–14 | Yes | | table (1)–(14) |
 | 4 | Businesses "should be able to generate the FAF" | Yes | As 3.1 | 2.3 |
-| 5 | "generate a VAT return file as per the FTA format" to fill in the return on the portal | Partly | EmaraTax VAT 201 order (section 1.1); EmaraTax takes no vendor file | table, Gap 1 |
+| 5 | "generate a VAT return file as per the FTA format" to fill in the return on the portal | Partly | EmaraTax VAT 201 order (section 1.1). EmaraTax takes no vendor file of its own format; it takes its offline template, which Fiscenvo fills from the approved return (uploaded into EmaraTax on 15 December 2026, every box read as filled: [test-cases.md](test-cases.md#case-3-vat-return-file-in-the-fta-format)) | table, Gap 1, Gap 2 |
 | 5 | "generate the VAT return file in both excel (.xlsx) and .xml formats" | Yes | `return_file.rs` `xlsx_file`, `xml`; unit tests `every_format_round_trips_and_shows_a_change`, `xml_is_well_formed_with_the_boxes` | table |
 | 5 | Credentials: vendor's TRN; vendor's company name; TAS name; TAS version; taxpayer's TRN | Partly | `FTA_VENDOR_REGISTRATION` (empty until certification) and `FTA_VENDOR_NAME` written once set (`filings.rs` `export_json`); TAS name, version and the taxpayer's TRN always written; every file also signed with the installation's Ed25519 key, checked offline with its public key (`return_file.rs` `verify_offline`, test `files_verify_offline_with_the_public_key`) | Gap 1 |
 | 5 | Option 1, step 1: "generate the encrypted VAT return file" | No | No FTA scheme is published | Gap 1 |

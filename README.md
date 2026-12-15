@@ -39,7 +39,7 @@ Fiscenvo takes the other path. The table also shows where established products a
 |  | Fiscenvo | Zoho Books | QuickBooks | Xero | Odoo | Wafeq |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Open source, self-hostable | ✅ AGPL | – | – | – | Community¹ | – |
-| On the market since | 2026 (v0.1) | 2011 | 2000 | 2006 | 2005 | 2019 |
+| On the market since | 2026 (1.0.1-beta) | 2011 | 2000 | 2006 | 2005 | 2019 |
 | FTA tax accounting software register² | – | Expired (Nov 2026) | – | ✅ to Mar 2027 | Expired (Jun 2025) | Expired (Aug 2026) |
 | E-invoicing (PINT AE) | Any ASP, no markup³ | Own ASP, packs from AED 41 per 100 | Via Fonoa | Via Casim, in plan | Not for the UAE yet⁴ | Own ASP, in plan |
 | Arabic UI + bilingual invoices | ✅ | ✅ | UI ✅, invoices ? | English UI, invoices ? | ✅ | ✅ |
@@ -62,8 +62,8 @@ Fiscenvo takes the other path. The table also shows where established products a
 | Per-company encryption, device-bound sessions | ✅⁹ | – | – | – | – | – |
 
 <sub>✅ yes · – not offered or not found in official documentation · ? could not verify. Checked on
-11–12 December 2026 against vendor pages, help centres, app stores, the FTA register and the MoF ASP list;
-sources in [docs/MARKET-RESEARCH.md](docs/MARKET-RESEARCH.md).<br>
+11–12 December 2026 against vendor pages, help centres, app stores, the FTA register and the MoF ASP list (the
+two registers again on 15 December 2026); sources in [docs/MARKET-RESEARCH.md](docs/MARKET-RESEARCH.md).<br>
 ¹ LGPL-3; full accounting and the UAE reports are Enterprise-only.<br>
 ² Status on the register on the check date. Fiscenvo is new and not accredited yet; its official signed releases
 are prepared for accreditation ([RELEASES.md](docs/RELEASES.md)).<br>
@@ -727,8 +727,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 Fiscenvo also runs on your own computer, without Docker or a server: download the file for your system
 from the [releases](https://github.com/pwn-all/Fiscenvo/releases) (Windows, macOS Apple silicon or Intel,
 Linux x86_64 or ARM64), unpack it and double-click `fiscenvo`. It brings its own PostgreSQL and opens in your
-browser at `http://localhost:<port>`; close the window or press Ctrl+C to stop it. The first public build,
-`0.1.0-beta.1`, is a beta.
+browser at `http://localhost:<port>`; close the window or press Ctrl+C to stop it. The current release,
+`1.0.1-beta`, is a beta.
 
 - The programs are not code-signed by Apple or Microsoft yet: on macOS choose **Open Anyway** in System
   Settings → Privacy & Security, on Windows **More info → Run anyway**. Check the download against the signed
@@ -1011,7 +1011,20 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Custom fields and automation rules (no scripting language)
 - [x] Self-billed credit notes, sealed VAT return files (also XML) with an in-app check, the capital assets scheme and the actual-use adjustment, corrections by adjusting entries only, a required password change
 - [x] DBSC device-bound sessions, tamper-evident chains over the audit trail and posted documents, return files signed with Ed25519 and checked offline, auditors for a time
+- [x] Through the bank bridge (provider adapters distributed separately): supplier and utility payments, the WPS file
+      of a payroll, direct debits, virtual accounts, IBAN checks and bank notifications
+- [x] IFRS 18 statements, tracking dimensions, consolidation with intercompany reconciliation
+- [x] Corporate Tax: R&D tax credit, Free Zone schedule, interest limitation, participations, foreign tax credit per
+      source, loss transfers, and voluntary disclosures that work the losses out again, also for Tax Groups
+- [x] VAT groups with one return and FAF, members joining later or on a day the FTA sets; EmaraTax's offline VAT 201
+      template filled from the approved return (one uploaded into EmaraTax on 15 December 2026, every box read)
+- [x] FTA account with penalties by the rule in force on the day, voluntary disclosures, tax archive, period-close checklist
+- [x] E-invoice status webhooks under an owner's grant, the A-Cube registration check, received e-invoice lines
+      matched to items, phase deadline reminders; PDFs signed with UAE PASS
+- [ ] FTA tax accounting software accreditation (the FTA's test data was requested on 15 December 2026)
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
+- [ ] EmaraTax's voluntary disclosure template, once a blank one is available to check against
+- [ ] goAML report files, once the UAE FIU publishes its schema
 - [ ] An independent security audit
 
 ## Contributing

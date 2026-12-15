@@ -3,7 +3,7 @@
 Each item quotes the FTA *Certification Guidelines for Tax Accounting Software Providers* (September
 2017), Appendix 2 "Self-Review Checklist" (the same form is in the *Certification Application Forms*,
 pp. 8–14). "RD" is the FTA *Requirements Document for Tax Accounting Software* (October 2017), which
-the checklist assesses against. Answers describe version `0.1.0-beta.1`, as the official signed release
+the checklist assesses against. Answers describe version `1.0.1-beta`, as the official signed release
 or the vendor's hosted service ([RELEASES.md](../RELEASES.md)).
 
 "Evidence" names a file written by the evidence generator (`backend/tests/fta_evidence.rs`, see
@@ -18,7 +18,7 @@ Answers that are not a plain "Yes" are explained, and every shortfall is listed 
 | No. | Item | Answer | Where to see it |
 | --- | ---- | ------ | --------------- |
 | 1.1 | Name(s) of tax accounting software | Fiscenvo | Settings → Preferences → About; manual [§1](../manual/en.md#1-about-this-manual-and-the-accredited-product) |
-| 1.2 | Version number(s) of tax accounting software | `0.1.0-beta.1` (the release tag `v0.1.0-beta.1`) | Settings → Preferences → About, `GET /api/health` → `build`, the FAF `ProductVersion`; Screen 19; Evidence `build.json`; [RELEASES.md → Build identity](../RELEASES.md#build-identity) |
+| 1.2 | Version number(s) of tax accounting software | `1.0.1-beta` (the release tag `v1.0.1-beta`) | Settings → Preferences → About, `GET /api/health` → `build`, the FAF `ProductVersion`; Screen 19; Evidence `build.json`; [RELEASES.md → Build identity](../RELEASES.md#build-identity) |
 | 1.3 | Location of data centre(s) | The vendor's hosted service, in a UAE region (provider and emirate filled in by the vendor); backups in a second UAE location | [HOSTING.md](../HOSTING.md) "Where to host" and "Answers for the FTA application form" |
 
 ## Section 2: Compliance with principles (guidelines pp. 13–16)
@@ -48,7 +48,8 @@ requirements titled Requirements Document for Tax Accounting Software?"**
   of the guidelines lists the test cases only, and the sample FAF the RD says is "attached below"
   (Appendix 1, p. 16) is not in the published PDF. Fiscenvo books the closest equivalent (every UAE data
   element of test case 1) and compares the generated FAF with an expected file worked out by hand, field
-  by field. The FTA's data will be booked the same way when it is received.
+  by field. The vendor asked the FTA for its test data on 15 December 2026; it will be booked the same way
+  when it is received.
 - **Where:** `backend/tests/fta_faf.rs`, `backend/tests/fixtures/fta/faf-expected.csv`;
   [FAF.md → FTA test data](../FAF.md#fta-test-data); the evidence generator.
 
@@ -417,7 +418,7 @@ Company items are prepared outside this repository. What the product provides:
 
 | Required item | From the product |
 | ------------- | ---------------- |
-| "A copy of the FAF generated using the test data in Appendix 6" | Not until the FTA's test data is received (2.2). Meanwhile: Evidence `faf/*.csv` from the equivalent data. |
+| "A copy of the FAF generated using the test data in Appendix 6" | Not until the FTA's test data is received (2.2; requested on 15 December 2026). Meanwhile: Evidence `faf/*.csv` from the equivalent data. |
 | "A virus-free CD or DVD containing a copy of the software or a password if the software is a Software-as-a-Service (SaaS)" | A test company on the hosted service and an accountant account ([HOSTING.md](../HOSTING.md#answers-for-the-fta-application-form)); the signed release files ([RELEASES.md](../RELEASES.md)) for a copy. |
 | "Documentation of communications plan for resellers / consumers" | Release notes and the upgrade notice in [HOSTING.md → Upgrades and customer communication](../HOSTING.md#upgrades-and-customer-communication) (the vendor fills in the notice period). |
 | "Training programme for resellers / consumers" | The manual's structure can serve as the outline; the programme itself is the vendor's. |
@@ -460,7 +461,7 @@ their earlier rounding so filed months do not change ([EXCISE.md](../EXCISE.md))
 
 ## Gaps
 
-Shortfalls against the checklist, the test cases and the RD, as of 12 December 2026. Each needs a
+Shortfalls against the checklist, the test cases and the RD, as of 15 December 2026. Each needs a
 decision: close it before applying, or state it in the form's remarks. Closed gaps keep their line, so
 the numbers used elsewhere stay valid.
 
@@ -479,8 +480,9 @@ the numbers used elsewhere stay valid.
    offline template filled from the approved return (14 December 2026, B098;
    [TAX-FILING.md](../TAX-FILING.md#emaratax-offline-template)), or sent to an FTA-approved integrator through
    the prepared bridge ([TAX-FILING.md](../TAX-FILING.md)). The RD says the integration "is not an immediate
-   need" (p. 13). Left: one upload of a filled template to EmaraTax, recorded in
-   [test-cases.md](test-cases.md#case-3-vat-return-file-in-the-fta-format).
+   need" (p. 13). *15 December 2026:* a template filled by Fiscenvo was uploaded into EmaraTax and every box was
+   read as filled ([test-cases.md](test-cases.md#case-3-vat-return-file-in-the-fta-format)). Left: filing itself
+   stays a person's step on EmaraTax.
 3. *Closed 12 December 2026:* self-billed invoices and credit notes (RD 3.1). **Invoices → Self-billed**
    issues the tax invoice on the supplier's behalf (`389`) and, from it, the self-billed tax credit note
    (`261`, Executive Regulation Art. 60(4)), both as PINT AE Self-Billing validated against the official XSD
@@ -521,7 +523,7 @@ the numbers used elsewhere stay valid.
 13. *Closed 12 December 2026:* quarterly and annual management packs (RD 3.2.4 item 12).
 14. **Test data (2.2, 2.4, Section 3).** The FTA's test data and desired FAF have not been received, so
     "identical to the desired output" cannot be confirmed, and the required FAF copy cannot be attached
-    yet.
+    yet. *15 December 2026:* the vendor has asked the FTA for the test data.
 15. *Closed 12 December 2026:* Arabic manual. The sections of the English manual corrected or added on
     12 December 2026 were translated again into `docs/manual/ar.md` (DeepL with the UAE tax glossary). A
     native speaker's terminology review is still advisable before the manual is sent.
@@ -537,7 +539,9 @@ the numbers used elsewhere stay valid.
     *Closed 14 December 2026:* a VAT tax group registered on a consolidation group gets one return from its
     representative member, pooled from every member's books without the supplies between them, with partial
     exemption over the group and joining and leaving ending the members' tax years
-    ([TAX-FILING.md](../TAX-FILING.md#vat-groups)).
+    ([TAX-FILING.md](../TAX-FILING.md#vat-groups)). *15 December 2026:* a company can join the group
+    later, and a member can join or leave on a day the FTA set within a period (Executive Regulation Art. 11(2)):
+    the group's return takes its days in the group, its own return the rest.
 17. *Closed 12 December 2026:* imports under suspension or VAT deferment (test case 1, item 11).
     Imported goods are recorded as declared in the return (the reverse charge that replaced the 2017
     "deferment scheme", boxes 6 and 10), paid at customs (box 9), or under a customs suspension or in a

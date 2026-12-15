@@ -4223,32 +4223,32 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         let (en, ar) = match code {
             "vat_registration_required" => (
                 format!("Your taxable supplies passed AED 375,000 over 12 months: apply for VAT registration by {date}. Late registration is fined AED 10,000."),
-                format!("تجاوزت توريداتك الخاضعة للضريبة 375,000 درهم خلال 12 شهرًا: قدّم طلب التسجيل في ضريبة القيمة المضافة قبل {date}. غرامة التأخر 10,000 درهم."),
+                format!("تجاوزت قيمة توريداتك الخاضعة للضريبة 375,000 درهم إماراتي على مدار 12 شهراً: تقدم بطلب التسجيل في ضريبة القيمة المضافة بحلول {date}. ويُفرض غرامة قدرها 10,000 درهم إماراتي في حالة التأخر في التسجيل."),
             ),
             "vat_registration_expected" => (
                 format!("Your supplies of the next 30 days pass AED 375,000: apply for VAT registration by {date}."),
-                format!("ستتجاوز توريداتك خلال الثلاثين يومًا القادمة 375,000 درهم: قدّم طلب التسجيل قبل {date}."),
+                format!("إذا تجاوزت مشترياتك خلال الـ 30 يوماً القادمة مبلغ 375,000 درهم إماراتي: تقدم بطلب للتسجيل في ضريبة القيمة المضافة بحلول {date}."),
             ),
             "vat_registration_voluntary" => (
                 "Your supplies or expenses of the last 12 months passed AED 187,500: you may register for VAT voluntarily.".to_string(),
-                "تجاوزت توريداتك أو نفقاتك خلال 12 شهرًا 187,500 درهم: يمكنك التسجيل الطوعي في ضريبة القيمة المضافة.".to_string(),
+                "إذا تجاوزت مشترياتك أو مصروفاتك خلال الـ 12 شهراً الماضية مبلغ 187,500 درهم إماراتي، فيمكنك التسجيل في ضريبة القيمة المضافة طواعيةً.".to_string(),
             ),
             "vat_deregistration_due" => (
                 format!("Your taxable supplies stayed below AED 187,500 over 12 months: apply to deregister by {date} (AED 1,000 a month late, up to 10,000)."),
-                format!("بقيت توريداتك الخاضعة للضريبة دون 187,500 درهم خلال 12 شهرًا: قدّم طلب إلغاء التسجيل قبل {date}."),
+                format!("إذا كانت قيمة توريداتك الخاضعة للضريبة أقل من 187,500 درهم إماراتي على مدار 12 شهراً: تقدم بطلب لإلغاء التسجيل بحلول {date} (غرامة تأخير قدرها 1,000 درهم إماراتي شهرياً، بحد أقصى 10,000 درهم إماراتي)."),
             ),
             "ct_qfzp_aup_due" => (
                 format!("Agreed-upon procedures report due {date}: as a Qualifying Free Zone Person distributing goods in or from a Designated Zone, you file it 30 days after the Corporate Tax return (FTA Decision 6/2026)."),
-                format!("الموعد النهائي لتقديم تقرير الإجراءات المتفق عليها {date}: بصفتك «شخصًا مؤهلاً في المنطقة الحرة» يقوم بتوزيع البضائع داخل «المنطقة المحددة» أو منها، يتعين عليك تقديم التقرير بعد 30 يومًا من تقديم الإقرار الضريبي للشركات (قرار الهيئة الضريبية الاتحادية رقم 6/2026)."),
+                format!("تاريخ استحقاق تقرير الإجراءات المتفق عليها {date}: بصفتك شخصًا مؤهلاً في المنطقة الحرة يقوم بتوزيع البضائع داخل أو من منطقة محددة، يتعين عليك تقديمه في غضون 30 يومًا بعد تقديم الإقرار الضريبي للشركات (قرار هيئة الضرائب 6/2026)."),
             ),
             _ => (
                 format!("As an Exempt Person you apply to the FTA for the exemption by {date} (90 Business Days after the Tax Period)."),
-                format!("بصفتك شخصًا معفى، قدّم طلب الإعفاء إلى الهيئة قبل {date} (90 يوم عمل بعد الفترة الضريبية)."),
+                format!("بصفتك «شخصًا معفيًا»، يتعين عليك التقدم بطلب إلى هيئة الضرائب الإماراتية (FTA) للحصول على الإعفاء في غضون {date} (90 يوم عمل بعد انتهاء الفترة الضريبية)."),
             ),
         };
         let link = format!("{}{}", st.cfg.public_url, n["href"].as_str().unwrap_or_default());
         let (subject, body) =
-            mail::notice(&format!("{} / {}", en.split(':').next().unwrap_or(&en), "تنبيه ضريبي"), &en, &ar, &link);
+            mail::notice(&format!("{} / {}", en.split(':').next().unwrap_or(&en), "تنبيهات ضريبية"), &en, &ar, &link);
         mail::send_later(st, crate::tax_account::admins(&st.db, ctx.id).await?, subject, body);
         ctx.audit(&st.db, "tax.reminder_sent", json!({ "kind": "registration", "stage": code })).await;
         sent += 1;

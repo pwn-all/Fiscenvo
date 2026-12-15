@@ -48,7 +48,7 @@ const SHADE: Rgb = (244, 244, 245);
 const RED: Rgb = (220, 38, 38);
 
 /// The label of what an invoice wrote off as a bad debt.
-const WRITTEN_OFF: (&str, &str) = ("Written off (bad debt)", "مشطوبة (ديون معدومة)");
+const WRITTEN_OFF: (&str, &str) = ("Written off (bad debt)", "مشطوب (ديون معدومة)");
 
 /// Everything one document needs, already decrypted (serialised only to fingerprint it, `portal.rs`).
 #[derive(Clone, serde::Serialize)]
@@ -423,7 +423,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
             by = l.para(by, half, 8.5, false, MUTED, &emirate(a.emirate.as_deref()));
         }
         if let Some(id) = dv.party_id.as_deref() {
-            l.pair(M, by, 8.5, &bi("ID", "رقم التعريف"), id);
+            l.pair(M, by, 8.5, &bi("ID", "ID"), id);
             by += 12.0;
         }
     }
@@ -586,7 +586,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
             sums.push((bi("Subtotal", "المجموع الفرعي"), grouped(t.line_total), false));
         }
         for (a, at) in i.adjustments.iter().zip(&t.adjustments) {
-            let (en, ar) = if a.charge { ("Charge", "رسوم إضافية") } else { ("Discount", "خصم") };
+            let (en, ar) = if a.charge { ("Charge", "الرسوم") } else { ("Discount", "خصم") };
             let what = a.percent.map(|p| format!(" {}%", p.normalize())).unwrap_or_default();
             let why = a.reason.as_deref().map(|r| format!(" · {r}")).unwrap_or_default();
             let amount = if a.charge { grouped(at.amount) } else { format!("-{}", grouped(at.amount)) };
@@ -642,7 +642,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         }
         // Upfront retention (B151): billed and taxed, paid when released.
         if held > Decimal::ZERO {
-            sums.push((bi("Retention held", "المبلغ المحتجز"), format!("-{}", grouped(held)), false));
+            sums.push((bi("Retention held", "الاحتفاظ بالبيانات"), format!("-{}", grouped(held)), false));
         }
         sums.push((
             bi("Balance due", "الرصيد المستحق"),
@@ -732,7 +732,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
             }
         };
         add(
-            bi(&format!("Progress certificate {} · order {}", c.number, c.order_number), "شهادة إنجاز"),
+            bi(&format!("Progress certificate {} · order {}", c.number, c.order_number), "شهادة التقدم"),
             7.5,
             true,
             MUTED,
@@ -770,7 +770,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     // The total in words (B086), when the company prints it: English, then Arabic on the right.
     if s.amount_in_words && !delivery {
         let (en, ar) = crate::words::amount_words(t.tax_inclusive, &i.currency);
-        let mut lines = vec![(bi("Amount in words", "المبلغ كتابةً"), 7.5, false, MUTED)];
+        let mut lines = vec![(bi("Amount in words", "المبلغ بالحروف"), 7.5, false, MUTED)];
         lines.extend(l.sh.wrap(&en, 8.5, true, content).into_iter().map(|x| (x, 8.5, true, INK)));
         let arabic = l.sh.wrap(&ar, 8.5, true, content);
         if y + (lines.len() + arabic.len()) as f32 * 12.0 > BOTTOM {
@@ -824,7 +824,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
 fn title(d: &Doc) -> (&'static str, &'static str) {
     match (d.kind.as_str(), d.type_code.as_deref()) {
         // A request for payment before the supply, never a tax invoice (Executive Regulation Art. 59).
-        ("quote" | "sales_order", _) if d.proforma => ("Proforma Invoice", "فاتورة مبدئية"),
+        ("quote" | "sales_order", _) if d.proforma => ("Proforma Invoice", "الفاتورة الأولية"),
         ("quote", _) => ("Quotation", "عرض سعر"),
         ("sales_order", _) => ("Sales Order", "أمر بيع"),
         ("delivery_note", _) => ("Delivery Note", "إشعار تسليم"),
@@ -836,7 +836,7 @@ fn title(d: &Doc) -> (&'static str, &'static str) {
         }
         ("invoice", _) if d.input.deposit => ("Tax Invoice · Advance Payment", "فاتورة ضريبية · دفعة مقدمة"),
         // A deemed supply (Decree-Law Art. 11, MoF guidelines §10.4 scenario 2): a tax invoice nobody pays.
-        ("invoice", _) if d.input.deemed() => ("Tax Invoice · Deemed Supply", "فاتورة ضريبية · توريد مفترض"),
+        ("invoice", _) if d.input.deemed() => ("Tax Invoice · Deemed Supply", "فاتورة ضريبية · التوريد المفترض"),
         ("purchase_order", _) => ("Purchase Order", "أمر شراء"),
         // Only a VAT document is a tax credit note (Executive Regulation Art. 60): 81, like 480, has no VAT.
         ("credit_note", Some("81")) => ("Credit Note", "إشعار دائن"),
@@ -1976,8 +1976,11 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
     let accent = s.brand_color.as_deref().and_then(hex).unwrap_or((14, 124, 102));
     let content = W - 2.0 * M;
     let receipt = v.kind == "receipt";
-    let (title_en, title_ar) =
-        if receipt { ("Receipt Voucher", "سند قبض") } else { ("Payment Voucher", "سند صرف") };
+    let (title_en, title_ar) = if receipt {
+        ("Receipt Voucher", "قسيمة استلام")
+    } else {
+        ("Payment Voucher", "قسيمة الدفع")
+    };
     let left_w = seller_width(&l.sh, (title_en, title_ar));
     let mut y = M + 14.0;
     y = l.para(y, left_w, 13.0, true, INK, &s.legal_name);
@@ -1995,7 +1998,7 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
     l.rect(M, y, content, 1.5, accent);
     y += 22.0;
     // The party on the left, number and date on the right.
-    let who = if receipt { bi("Received from", "استلمنا من") } else { bi("Paid to", "صرفنا إلى") };
+    let who = if receipt { bi("Received from", "ورد من") } else { bi("Paid to", "مدفوع إلى") };
     l.text(M, y, 7.5, true, MUTED, &who);
     l.pair(W - M - 170.0, y, 9.0, &bi("Number", "الرقم"), &v.number);
     let mut py = l.para(y + 14.0, content / 2.0, 11.0, true, INK, &v.party);
@@ -2011,7 +2014,7 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
     l.right(W - M - 10.0, y + 21.0, 16.0, true, accent, &format!("{} {}", v.currency, grouped(v.amount)));
     y += 48.0;
     let (en, ar) = crate::words::amount_words(v.amount, &v.currency);
-    l.text(M, y, 7.5, true, MUTED, &bi("The sum of", "مبلغ وقدره"));
+    l.text(M, y, 7.5, true, MUTED, &bi("The sum of", "مجموع"));
     y += 14.0;
     y = l.para(y, content, 10.0, true, INK, &en);
     for line in l.sh.wrap(&ar, 10.0, true, content) {
@@ -2019,7 +2022,7 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
         y += 14.0;
     }
     y += 8.0;
-    l.text(M, y, 7.5, true, MUTED, &bi("By", "طريقة الدفع"));
+    l.text(M, y, 7.5, true, MUTED, &bi("By", "بواسطة"));
     l.text(M + 120.0, y, 9.0, true, INK, &bi(&v.method.0, &v.method.1));
     y += 14.0;
     for (label, value) in &v.details {
@@ -2031,7 +2034,7 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
     if !v.documents.is_empty() {
         let cols = [content - 4.0 * 85.0, 85.0, 85.0, 85.0, 85.0];
         let heads = [
-            ("Document", "المستند"),
+            ("Document", "الوثيقة"),
             ("Date", "التاريخ"),
             ("Total", "الإجمالي"),
             ("Paid now", "المدفوع"),
@@ -2077,9 +2080,9 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
     }
     y = y.max(BOTTOM - 70.0) + 40.0;
     let signs = if receipt {
-        [bi("Received by", "المستلم"), bi("Authorised signature", "التوقيع المعتمد")]
+        [bi("Received by", "تم استلامها بواسطة"), bi("Authorised signature", "التوقيع المصرح به")]
     } else {
-        [bi("Paid by", "صرف بواسطة"), bi("Receiver's signature", "توقيع المستلم")]
+        [bi("Paid by", "مدفوع من قبل"), bi("Receiver's signature", "توقيع المستلم")]
     };
     let half = content / 2.0 - 20.0;
     for (k, label) in signs.iter().enumerate() {
@@ -2452,8 +2455,8 @@ mod tests {
             party_trn: Some("100765432100003".into()),
             currency: "AED".into(),
             amount: Decimal::from(26250),
-            method: ("Cheque".into(), "شيك".into()),
-            details: vec![(bi("Cheque no.", "رقم الشيك"), "000101".into())],
+            method: ("Cheque".into(), "الشيك".into()),
+            details: vec![(bi("Cheque no.", "رقم الشيك:"), "000101".into())],
             documents: vec![VoucherLine {
                 number: "INV-00001".into(),
                 date: "2026-06-01".into(),
@@ -2462,7 +2465,8 @@ mod tests {
                 balance: Decimal::from(78750),
             }],
         };
-        for (kind, en, ar) in [("receipt", "Receipt Voucher", "سند قبض"), ("payment", "Payment Voucher", "سند صرف")]
+        for (kind, en, ar) in
+            [("receipt", "Receipt Voucher", "قسيمة استلام"), ("payment", "Payment Voucher", "قسيمة الدفع")]
         {
             let mut v = v.clone();
             v.kind = kind.into();
@@ -2699,7 +2703,7 @@ mod tests {
         // A quote or order printed as a proforma is never a tax invoice (B157).
         for kind in ["quote", "sales_order"] {
             let pf = Doc { kind: kind.into(), proforma: true, ..doc.clone() };
-            assert_eq!(title(&pf), ("Proforma Invoice", "فاتورة مبدئية"));
+            assert_eq!(title(&pf), ("Proforma Invoice", "الفاتورة الأولية"));
         }
         assert_eq!(title(&Doc { proforma: true, ..doc.clone() }).0, "Tax Invoice", "an invoice is never a proforma");
         assert_eq!(title(&Doc { simplified: true, ..doc.clone() }).0, "Simplified Tax Invoice");
