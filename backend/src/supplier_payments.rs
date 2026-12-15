@@ -1581,12 +1581,6 @@ async fn file(
         return Err(AppError::field("format", "invalid"));
     }
     let d = debtor(&st, &ctx, &b).await?;
-    if b.data.file_at.is_none() {
-        // Recorded before the file leaves, on the version read: a send through the bank racing it fails one of the two.
-        b.data.file_at = Some(rfc3339(OffsetDateTime::now_utc()));
-        let status = b.status.clone();
-        transition(&st, &ctx, &mut b, &[status.as_str()], &status).await?;
-    }
     let company = ctx.profile(&st.db).await?;
     let company = company.legal_name.clone();
     let (body, kind, ext) = match q.format.as_str() {
@@ -1598,9 +1592,16 @@ async fn file(
         ),
         _ => return Err(AppError::field("format", "invalid")),
     };
-    // The exact file that leaves, kept (Tax archive → Bank files) before it does.
+    // The exact file that leaves, kept (Tax archive → Bank files) before it does, and only then recorded: a download
+    // that failed bars nothing (its archived copy is one more version that never left).
     let (name, mime) = (format!("{}.{ext}", b.number), kind.split(';').next().unwrap_or(kind));
     crate::files::archive_bank_file(&st, &ctx, &name, body.as_bytes(), mime, ("payment_batch", id)).await?;
+    if b.data.file_at.is_none() {
+        // Recorded before the file leaves, on the version read: a send through the bank racing it fails one of the two.
+        b.data.file_at = Some(rfc3339(OffsetDateTime::now_utc()));
+        let status = b.status.clone();
+        transition(&st, &ctx, &mut b, &[status.as_str()], &status).await?;
+    }
     ctx.audit(&st.db, "payment_batch.exported", json!({ "batch_id": id, "format": q.format })).await;
     let mut res = crate::io::download(kind, name, body);
     res.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));

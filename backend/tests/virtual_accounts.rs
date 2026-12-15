@@ -731,3 +731,72 @@ async fn overlapping_statements_keep_both_references() {
         assert_eq!(now["payment_status"], "paid", "{}", now["totals"]);
     }
 }
+
+/// A statement's new reference written while the account is being closed: the closing changes its status only, so the
+/// reference stays and a receipt naming it is still suggested for the customer's invoice.
+#[tokio::test]
+async fn closing_keeps_a_statements_references() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, fake) = fake_bridge(&db, true).await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("va-close-{run}@falcon.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo, "Falcon Trading LLC").await;
+    let main = ceo
+        .ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Main", "opening_balance": "0" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let feeds = format!("{base}/bank-feeds");
+    let feed = ceo.ok("POST", &feeds, Some(json!({ "provider": "gulf" }))).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{feeds}/{feed}/accounts"), None).await;
+    ceo.ok("PUT", &format!("{feeds}/{feed}/mapping"), Some(json!({ "mapping": { "ext-aed": main } }))).await;
+    let oasis = customer(&mut ceo, &base, "Oasis Retail").await;
+    let va = format!("{base}/customers/{oasis}/virtual-account");
+    let opened = ceo.ok("POST", &va, Some(json!({ "bank_account_id": main }))).await;
+    let inv = invoice(&mut ceo, &base, &oasis, "300").await;
+    fake.lock().unwrap().refs = vec!["RC0000003"];
+    // The statement has the bank's answer and waits to write it; the close reads the account before that, and writes
+    // after it.
+    let mut tx = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx).await.unwrap();
+    sqlx::query("SELECT 1 FROM virtual_accounts WHERE id = $1::uuid FOR UPDATE")
+        .bind(opened["id"].as_str().unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (statement, day) = (format!("{va}/statement"), json!({ "from": "2026-12-01", "to": "2026-12-01" }));
+    let mut other = ceo.clone();
+    let (stated, closed, ()) = tokio::join!(
+        ceo.call("POST", &statement, Some(day)),
+        async {
+            common::wait_behind(&db, holder, 1).await;
+            other.call("DELETE", &va, None).await
+        },
+        async {
+            common::wait_behind(&db, holder, 2).await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert!(stated.0.is_success() && closed.0.is_success(), "{stated:?} {closed:?}");
+    assert_eq!(ceo.ok("GET", &va, None).await["virtual_account"]["status"], "closed");
+    let today = fiscenvo::invoices::today();
+    let csv = format!("Date,Description,Amount\n{today},INWARD TT REF RC0000003,315.00\n");
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{main}/import"),
+        Some(json!({ "content": csv, "filename": "s.csv" })),
+    )
+    .await;
+    let now = ceo.ok("GET", &format!("{base}/invoices/{}", inv["id"].as_str().unwrap()), None).await;
+    assert_eq!(now["payment_status"], "paid", "{}", now["totals"]);
+}

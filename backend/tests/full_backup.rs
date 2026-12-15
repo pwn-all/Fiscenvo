@@ -875,7 +875,8 @@ async fn full_backup_round_trip() {
     let copy = fresh(&mut ceo, "Falcon Copy Three LLC").await;
     let j = restore(&mut ceo, &copy, &crafted, ZIP_PW, true).await;
     assert_eq!((refused(&j).1.as_str(), j["info"]["detail"].as_str()), ("invalid_record", Some(emails)), "{j}");
-    // The customer whose timeline it is must be one of the backup's too.
+    // The customer whose timeline it is: one of the backup's, else none (one purged after the send, in backups made
+    // before the purge cleared it), never another company's record.
     let crafted = resign(&parts, emails, |_| {
         let row = json!({ "id": Uuid::new_v4(), "company_id": cid, "doc_kind": "invoice", "doc_id": cid,
                           "customer_id": theirs, "data": { "json": {} } });
@@ -883,7 +884,13 @@ async fn full_backup_round_trip() {
     });
     let copy = fresh(&mut ceo, "Falcon Copy Four LLC").await;
     let j = restore(&mut ceo, &copy, &crafted, ZIP_PW, true).await;
-    assert_eq!((refused(&j).1.as_str(), j["info"]["detail"].as_str()), ("invalid_record", Some(emails)), "{j}");
+    assert_eq!(j["status"], "restored", "{j}");
+    let named: i64 = sqlx::query_scalar("SELECT count(*) FROM sales_emails WHERE customer_id = $1")
+        .bind(theirs.parse::<Uuid>().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(named, 0, "another company's customer is not named");
 
     // One job runs per company, also when two requests start one at once (a double click).
     let started =
@@ -1219,4 +1226,161 @@ async fn backup_before_recorded_bill_payments() {
     assert_eq!(list[0]["due_date"], due);
     assert_eq!(list[0]["open_balance"], "105.00");
     assert!(list[0]["paid_at"].is_null());
+}
+
+/// An invoice's reminder names its customer too (its timeline): the customer purged from the trash, the reminder stays
+/// with the invoice and names it no more, and a backup made before purges did that still restores.
+#[tokio::test]
+async fn backup_after_a_customer_purge() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
+    b.register("Aisha", &format!("purged-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let company = async |b: &mut Browser, name: &str| {
+        let c = b.ok("POST", "/api/companies", Some(json!({ "profile": profile(name) }))).await;
+        format!("/api/companies/{}", c["company"]["id"].as_str().unwrap())
+    };
+    let base = company(&mut b, "Falcon Trading LLC").await;
+    let customer = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Maryam",
+                         "address": { "street": "Al Wasl", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let draft = b
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-12-01", "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Beans", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": "100", "tax_category": "S" }] })),
+        )
+        .await;
+    let inv = draft["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    b.ok("POST", &format!("{base}/invoices/{inv}/whatsapp"), None).await;
+    assert_eq!(b.call("DELETE", &format!("{base}/customers/{customer}"), None).await.0, StatusCode::NO_CONTENT);
+    sqlx::query("UPDATE customers SET deleted_at = now() - interval '31 days' WHERE id = $1::uuid")
+        .bind(&customer)
+        .execute(&db)
+        .await
+        .unwrap();
+    fiscenvo::trash::purge(&db).await.unwrap();
+    let named: Vec<Option<Uuid>> = sqlx::query_scalar("SELECT customer_id FROM sales_emails WHERE doc_id = $1::uuid")
+        .bind(&inv)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(named, [None], "the send stays, without the purged customer");
+    let target = company(&mut b, "Restored Falcon LLC").await;
+    let parts: Vec<_> = export(&mut b, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    assert_eq!(restore(&mut b, &target, &parts, ZIP_PW, true).await["status"], "restored");
+    // Purged before purges cleared it: the backup names a customer it does not hold, and restores all the same.
+    sqlx::query("UPDATE sales_emails SET customer_id = $2::uuid WHERE doc_id = $1::uuid")
+        .bind(&inv)
+        .bind(&customer)
+        .execute(&db)
+        .await
+        .unwrap();
+    let older = company(&mut b, "Older Falcon LLC").await;
+    let parts: Vec<_> = export(&mut b, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    let result = restore(&mut b, &older, &parts, ZIP_PW, true).await;
+    assert_eq!(result["status"], "restored", "{result}");
+    let invoices = b.ok("GET", &format!("{older}/invoices"), None).await;
+    let copy = invoices.as_array().unwrap().iter().find(|i| i["status"] == "issued").unwrap()["id"].clone();
+    let card = b.ok("GET", &format!("{older}/invoices/{}/sales", copy.as_str().unwrap()), None).await;
+    assert_eq!(card["emails"][0]["origin"], "whatsapp", "the send came along: {card}");
+}
+
+/// A backup made before mandates kept their signed form's id beside the sealed record (migration 0316): restored, the
+/// form is read out of the record at the next visit, and nothing in that company's trash is purged before that.
+#[tokio::test]
+async fn backup_before_mandate_forms_were_indexed() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
+    b.register("Aisha", &format!("old-forms-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile("Falcon Trading LLC") }))).await;
+    let cid: Uuid = made["company"]["id"].as_str().unwrap().parse().unwrap();
+    let base = format!("/api/companies/{cid}");
+    let customer: Uuid = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Maryam",
+                         "address": { "street": "Al Wasl", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let form = b.ok("POST", &format!("{base}/files"), Some(json!({ "filename": "mandate.png", "file": PNG }))).await;
+    let form: Uuid = form["id"].as_str().unwrap().parse().unwrap();
+    // A signed mandate as recorded then: its form named in the sealed record only.
+    let wrapped: Vec<u8> = sqlx::query_scalar("SELECT recovery_wrapped_dek FROM companies WHERE id = $1")
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let raw = fiscenvo::crypto::parse_recovery_key(made["recovery_key"].as_str().unwrap()).unwrap();
+    let aad = fiscenvo::company::recovery_aad(cid, 1);
+    let dek = fiscenvo::crypto::open_sealed_key(&fiscenvo::crypto::recovery_secret(&raw), &aad, &wrapped).unwrap();
+    let mid = Uuid::now_v7();
+    let data = json!({ "currency": "AED", "frequency": "monthly", "form_file_id": form });
+    sqlx::query(
+        "INSERT INTO dd_mandates (id, company_id, customer_id, status, data, form_file_id) \
+         VALUES ($1, $2, $3, 'active', $4, $5)",
+    )
+    .bind(mid)
+    .bind(cid)
+    .bind(customer)
+    .bind(fiscenvo::company::seal_doc(&dek, "dd_mandates", mid, &data))
+    .bind(form)
+    .execute(&db)
+    .await
+    .unwrap();
+    let parts: Vec<_> = export(&mut b, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    let parts = resign(&parts, &entry(&parts, "data/dd_mandates/"), |bytes| {
+        let mut row: Value = serde_json::from_slice(&bytes).unwrap();
+        let row = row.as_object_mut().unwrap();
+        assert!(row.remove("form_file_id").is_some() && row.remove("form_indexed").is_some(), "{row:?}");
+        serde_json::to_vec(&row).unwrap()
+    });
+    let target = b.ok("POST", "/api/companies", Some(json!({ "profile": profile("Restored Falcon LLC") }))).await;
+    let tid: Uuid = target["company"]["id"].as_str().unwrap().parse().unwrap();
+    let target = format!("/api/companies/{tid}");
+    assert_eq!(restore(&mut b, &target, &parts, ZIP_PW, true).await["status"], "restored");
+    // Its copy of the form trashed long ago: kept, the mandate's form not known yet.
+    let copy: Uuid =
+        sqlx::query_scalar("SELECT id FROM files WHERE company_id = $1").bind(tid).fetch_one(&db).await.unwrap();
+    sqlx::query("UPDATE files SET deleted_at = now() - interval '31 days' WHERE id = $1")
+        .bind(copy)
+        .execute(&db)
+        .await
+        .unwrap();
+    fiscenvo::trash::purge(&db).await.unwrap();
+    let left = async || -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM files WHERE id = $1)").bind(copy).fetch_one(&db).await.unwrap()
+    };
+    assert!(left().await, "the payer's signed form stays");
+    // A visit reads it out of the record: it stays for good.
+    b.ok("POST", &format!("{target}/automation/run"), None).await;
+    let (indexed, named): (bool, Option<Uuid>) =
+        sqlx::query_as("SELECT form_indexed, form_file_id FROM dd_mandates WHERE company_id = $1")
+            .bind(tid)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!((indexed, named), (true, Some(copy)));
+    fiscenvo::trash::purge(&db).await.unwrap();
+    assert!(left().await);
 }

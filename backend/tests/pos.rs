@@ -1476,4 +1476,120 @@ async fn loyalty_points_are_earned_redeemed_and_taken_back() {
     // A counted document gone (the second sale): 105 − 99 taken back by the refund, + 2,100 given back as points.
     sqlx::query("DELETE FROM pos_sales WHERE invoice_id = $1::uuid").bind(s2_id).execute(&db).await.unwrap();
     assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), ("2106".into(), "105.30".into()));
+    // A sign-off holds the company row while its ledger is read through other connections: the checkpoint's first
+    // write (none yet, as after a restore) does not wait for it.
+    sqlx::query("DELETE FROM pos_loyalty WHERE company_id = $1::uuid").bind(&cid).execute(&db).await.unwrap();
+    let petty = ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Petty" }))).await;
+    let sign_off = json!({ "date": fiscenvo::invoices::today().to_string(), "statement_balance": "0" });
+    let path = format!("{base}/bank/accounts/{}/reconciliations", petty["id"].as_str().unwrap());
+    let signing = ceo.call("POST", &path, Some(sign_off));
+    let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(60), signing).await.expect("not held");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), ("2106".into(), "105.30".into()));
+}
+
+/// A sale redeeming points waits for its register while another till's sale is issued and counted: its draft, written
+/// behind the counted sales (its transaction began first), still holds the points it spends until it is issued.
+#[tokio::test]
+async fn a_redemption_waiting_for_its_register_holds_its_points() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("loy2-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Coffee LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, pos) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/pos"));
+    let item = json!({ "name": "Beans 1 kg", "item_type": "S", "unit_code": "C62", "price": "100", "currency": "AED",
+                       "tax_category": "S" });
+    let beans = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let person = json!({ "kind": "individual", "name": "Maryam",
+                         "address": { "street": "Al Wasl", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let maryam = ceo.ok("POST", &format!("{base}/customers"), Some(person)).await["id"].as_str().unwrap().to_string();
+    let settings = json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": true,
+                           "loyalty": { "earn": "1", "value": "0.05", "expiry_months": 12 } });
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings)).await;
+    let session = ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "d1" }))).await;
+    let sid = session["id"].as_str().unwrap().to_string();
+    let invite = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("till2-{run}@falcon.ae"), "role": "cashier" })),
+        )
+        .await;
+    let mut till = Browser::new(&app);
+    till.register("Tariq", &format!("till2-{run}@falcon.ae"), "correct horse battery staple").await;
+    till.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    till.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "register": "Till 2" }))).await;
+    let loyalty = format!("{pos}/loyalty?customer={maryam}");
+    let points = async |b: &mut Browser| b.ok("GET", &loyalty, None).await["points"].as_str().unwrap().to_string();
+    let sale = |payments: Value, client: &str| {
+        json!({ "lines": [{ "item_id": beans, "quantity": "1" }], "customer_id": maryam, "payments": payments,
+                "device": "d1", "client_id": client })
+    };
+    let earn = sale(json!([{ "method": "cash", "amount": "105" }]), "00000000-0000-4000-8000-0000000000b1");
+    ceo.ok("POST", &format!("{pos}/sales"), Some(earn)).await;
+    assert_eq!(points(&mut ceo).await, "105");
+    // Maryam spends her 105 points (5.25): the sale has checked them and waits for its register.
+    let mut held = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *held).await.unwrap();
+    sqlx::query("SELECT 1 FROM pos_sessions WHERE id = $1::uuid FOR UPDATE")
+        .bind(&sid)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let spend = sale(
+        json!([{ "method": "loyalty", "amount": "5.25" }, { "method": "cash", "amount": "99.75" }]),
+        "00000000-0000-4000-8000-0000000000b2",
+    );
+    let (mut a, path) = (ceo.clone(), format!("{pos}/sales"));
+    let spending = tokio::spawn(async move { a.call("POST", &path, Some(spend)).await });
+    common::wait_behind(&db, holder, 1).await;
+    // Meanwhile the other till's sale is issued and counted: the checkpoint moves past it.
+    let walk_in = json!({ "lines": [{ "item_id": beans, "quantity": "1" }], "payments": [{ "method": "cash", "amount": "105" }] });
+    till.ok("POST", &format!("{pos}/sales"), Some(walk_in)).await;
+    assert_eq!(points(&mut ceo).await, "105");
+    // The waiting sale writes its draft and is held before it is issued (the company row taken exclusively once the
+    // sale's own transaction ends).
+    let mut exclusive = db.begin().await.unwrap();
+    let taker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *exclusive).await.unwrap();
+    let company = cid.clone();
+    let taking = tokio::spawn(async move {
+        sqlx::query("SELECT 1 FROM companies WHERE id = $1::uuid FOR UPDATE")
+            .bind(company)
+            .execute(&mut *exclusive)
+            .await
+            .unwrap();
+        exclusive
+    });
+    // Queued behind the sale's own transaction (which holds the row shared until it commits).
+    for _ in 0..500 {
+        let waits: bool = sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
+            .bind(taker)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        if waits {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    held.commit().await.unwrap();
+    let exclusive = taking.await.unwrap();
+    assert_eq!(points(&mut ceo).await, "0", "spent by the sale being issued");
+    exclusive.commit().await.unwrap();
+    let (status, body) = spending.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(points(&mut ceo).await, "99", "what it earned on the cash it paid");
 }

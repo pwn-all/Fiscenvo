@@ -2948,6 +2948,19 @@ async fn points_events(
     ctx: &CompanyCtx,
     pending: bool,
 ) -> AppResult<HashMap<Uuid, Vec<PointsEvent>>> {
+    // Every sale not issued yet, whatever the checkpoint: one whose transaction began before another's that moved the
+    // checkpoint writes its draft behind it. Read before the count, so one issued meanwhile is in either (once: by id).
+    let pending_ids: Vec<Uuid> = if pending {
+        sqlx::query_scalar(
+            "SELECT p.invoice_id FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
+             WHERE p.company_id = $1 AND i.status = 'draft'",
+        )
+        .bind(ctx.id)
+        .fetch_all(&mut *db)
+        .await?
+    } else {
+        Vec::new()
+    };
     let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM pos_loyalty WHERE company_id = $1")
         .bind(ctx.id)
         .fetch_optional(&mut *db)
@@ -2982,8 +2995,9 @@ async fn points_events(
     .await?;
     let open: Vec<Uuid> = rows
         .iter()
-        .filter(|(id, status, _)| if status == "issued" { !cp.beyond.contains(id) } else { pending })
+        .filter(|(id, status, _)| status == "issued" && !cp.beyond.contains(id))
         .map(|r| r.0)
+        .chain(pending_ids.iter().copied())
         .collect();
     let mut opened: HashMap<Uuid, Option<Movement>> = HashMap::with_capacity(open.len());
     if !open.is_empty() {
@@ -3015,11 +3029,10 @@ async fn points_events(
             opened.insert(id, counted);
         }
     }
-    let (mut moved, mut waiting, mut drafts) = (false, false, Vec::new());
+    let (mut moved, mut waiting) = (false, false);
     for (id, status, at) in &rows {
         if status != "issued" {
             waiting = true; // the checkpoint stops before it until it is issued or dropped
-            drafts.extend(opened.remove(id).flatten());
             continue;
         }
         if !cp.beyond.contains(id) {
@@ -3036,12 +3049,16 @@ async fn points_events(
             cp.beyond.remove(id);
         }
     }
+    // Those counted above as issued are taken already.
+    let drafts: Vec<Movement> = pending_ids.iter().filter_map(|id| opened.remove(id).flatten()).collect();
     // Never waits: a sale's transaction holds other locks (the session's, a customer's), and another writer moving the
-    // checkpoint meanwhile leaves this one to the next read.
+    // checkpoint meanwhile leaves this one to the next read. Nor for the company row the first row's foreign key
+    // shares: a sign-off or a filing holds it exclusively while the ledger is read through other connections.
     if moved {
         sqlx::query(
             "INSERT INTO pos_loyalty (company_id, data) SELECT $1, $2 \
              WHERE pg_try_advisory_xact_lock(hashtextextended('pos_loyalty:' || $1::text, 0)) \
+             AND EXISTS (SELECT 1 FROM companies WHERE id = $1 FOR KEY SHARE SKIP LOCKED) \
              ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
         )
         .bind(ctx.id)

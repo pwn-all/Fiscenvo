@@ -43,7 +43,8 @@
 	});
 
 	const ready = $derived(!!o?.settings.enabled && !!o.route);
-	const active = $derived(mandates.filter((m) => m.status === 'active' && m.currency === invoice.currency));
+	// Only those the collection account's bank can collect under now (its provider and sandbox or live).
+	const active = $derived(mandates.filter((m) => m.status === 'active' && m.currency === invoice.currency && m.collectable));
 	const open = $derived(list.some((c) => c.status === 'pending_approval' || c.status === 'approved'));
 	const owed = $derived(Number(invoice.totals.due) > 0);
 
@@ -188,6 +189,8 @@
 			{#if active.length}
 				<p class="small muted">{t('ddb.collect_intro', { customer: invoice.customer?.name ?? active[0].payer.name })}</p>
 				<div class="row"><button class="btn" onclick={startAsk}>{t('ddb.collect')}</button></div>
+			{:else if mandates.some((m) => m.status === 'active' && m.currency === invoice.currency)}
+				<p class="small muted">{t('ddb.other_bank')}</p>
 			{:else}
 				<p class="small muted">{t('ddb.no_mandate')}</p>
 			{/if}
