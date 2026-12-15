@@ -40,6 +40,15 @@ pub struct LoanData {
     pub note: Option<String>,
 }
 
+impl LoanData {
+    /// A final settlement can recover the outstanding balance before the first scheduled instalment
+    /// (Art. 51(7)), but never before the money was lent.
+    pub(super) fn recoverable(&self, on: Date, settlement: bool) -> bool {
+        v::parse_date(&self.date).is_some_and(|lent| lent <= on)
+            && (settlement || parse_month(&self.start_month).is_some_and(|start| start <= on))
+    }
+}
+
 pub struct Loan {
     pub id: Uuid,
     pub employee_id: Uuid,
@@ -87,7 +96,7 @@ pub fn due(loans: &[Loan], runs: &[Run], employee: Uuid, month: Date) -> Vec<Ded
     loans
         .iter()
         .filter(|l| l.employee_id == employee && l.data.consent_file.is_some())
-        .filter(|l| parse_month(&l.data.start_month).is_some_and(|s| s <= month))
+        .filter(|l| l.data.recoverable(super::month_bounds(month).1, false))
         .filter_map(|l| {
             let left = l.data.amount - instalments(runs, l.id, true).map(|(_, a)| a).sum::<Decimal>();
             let amount = round2(l.data.instalment.min(left));
@@ -102,10 +111,11 @@ pub fn due(loans: &[Loan], runs: &[Run], employee: Uuid, month: Date) -> Vec<Ded
 }
 
 /// Every outstanding consented loan of a leaver, in full, for the final settlement.
-pub fn outstanding(loans: &[Loan], runs: &[Run], employee: Uuid) -> Vec<Deduction> {
+pub fn outstanding(loans: &[Loan], runs: &[Run], employee: Uuid, last: Date) -> Vec<Deduction> {
     loans
         .iter()
         .filter(|l| l.employee_id == employee && l.data.consent_file.is_some())
+        .filter(|l| l.data.recoverable(last, true))
         .filter_map(|l| {
             let left = round2(balance(l, runs));
             (left > Decimal::ZERO).then(|| Deduction {
@@ -116,6 +126,21 @@ pub fn outstanding(loans: &[Loan], runs: &[Run], employee: Uuid) -> Vec<Deductio
             })
         })
         .collect()
+}
+
+/// Cash-basis recoveries are dated on the payment, which can precede the month-end posting.
+pub(super) async fn check_payment(st: &AppState, ctx: &CompanyCtx, run: &Run, date: Date) -> AppResult<()> {
+    let ids: std::collections::HashSet<_> =
+        run.data.lines.iter().flat_map(|l| &l.deduction_items).filter_map(|d| d.loan_id).collect();
+    if !ids.is_empty()
+        && load(st, ctx, None)
+            .await?
+            .iter()
+            .any(|l| ids.contains(&l.id) && v::parse_date(&l.data.date).is_some_and(|lent| date < lent))
+    {
+        return Err(AppError::field("date", "before_loan"));
+    }
+    Ok(())
 }
 
 /// A run's instalments recover loans of their employee that have the worker's consent, never more than is left.
@@ -129,6 +154,8 @@ pub fn check(loans: &[Loan], runs: &[Run], run: &Run, e: &mut Errors) {
             };
             if loan.data.consent_file.is_none() {
                 e.add(field("loan_id"), "consent_required");
+            } else if !loan.data.recoverable(run.booked_on(), run.data.settlement.is_some()) {
+                e.add(field("loan_id"), "not_due");
             }
             let others: Decimal =
                 instalments(runs, loan.id, false).filter(|(r, _)| r.id != run.id).map(|(_, a)| a).sum();
@@ -433,7 +460,12 @@ mod tests {
             run(date!(2026 - 11 - 01), "approved", vec![take(1_500)]),
         ];
         assert_eq!(due(&loans, &runs, employee, date!(2026 - 12 - 01))[0].amount, Decimal::from(500));
-        assert_eq!(outstanding(&loans, &runs, employee)[0].amount, Decimal::new(50_000, 2));
+        assert_eq!(outstanding(&loans, &runs, employee, date!(2026 - 12 - 31))[0].amount, Decimal::new(50_000, 2));
+        assert!(outstanding(&loans, &[], employee, date!(2026 - 09 - 19)).is_empty());
+        assert_eq!(outstanding(&loans, &[], employee, date!(2026 - 09 - 20))[0].amount, Decimal::from(3000));
+        let mut early = Errors::default();
+        check(&loans, &[], &run(date!(2026 - 09 - 01), "draft", vec![take(100)]), &mut early);
+        assert_eq!(early.0[0].1, "not_due");
         // More than is left is refused at approval.
         let mut e = Errors::default();
         check(&loans, &runs, &run(date!(2026 - 12 - 01), "draft", vec![take(501)]), &mut e);

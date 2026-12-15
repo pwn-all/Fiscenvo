@@ -177,7 +177,7 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
     line.scheme = None;
     line.paid_fixed = Some(s.salary);
     line.variable = s.gratuity + s.leave_pay + s.notice_pay + s.ticket;
-    line.deduction_items = loans::outstanding(&loans::load(st, ctx, Some(id)).await?, &runs, id);
+    line.deduction_items = loans::outstanding(&loans::load(st, ctx, Some(id)).await?, &runs, id, last);
     if s.notice_by_worker && s.notice_days > 0 {
         let note = Some(format!("Notice not served: {} days (Art. 43)", s.notice_days));
         line.deduction_items.push(Deduction {

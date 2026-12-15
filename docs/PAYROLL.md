@@ -110,7 +110,9 @@ without interest.
   instalment withheld is salary cost on the payment date.
 - The balance is the amount less the instalments of approved and paid runs; `GET /payroll/loans?employee_id=`
   is the employee's statement (each loan, its instalments and the balance). The final settlement deducts what
-  is left in full.
+  is left in full for loans already paid out by the last working day (Art. 51(7)). Approval rechecks
+  the payout date and, for regular runs, the first recovery month (`422 …loan_id: not_due`). Neither a
+  manual salary payment nor a bank match can recover an advance before disbursement.
 - A loan an approved run recovered from keeps its terms (`409 loan_recovered`); its consent and note stay
   editable. A loan any run takes instalments of cannot be deleted (`409 loan_in_run`), nor an employee with
   loans (`409 employee_has_loans`). Dates in closed periods are refused (`409 period_locked`).

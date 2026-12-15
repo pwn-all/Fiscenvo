@@ -718,6 +718,20 @@ async fn loans_final_settlement_and_experience_certificate() {
     ceo.ok("PUT", &p(&format!("payroll/loans/{loan_id}")), Some(with_consent.clone())).await;
     let oct = ceo.ok("PUT", &p(&format!("payroll/runs/{oct_id}")), Some(take("1000"))).await;
     assert_eq!(dec(&line_of(&oct, &lina).1["net"]), Decimal::from(9000));
+    // A rescheduled advance cannot be recovered by a stale draft before disbursement.
+    let mut later = with_consent.clone();
+    later["date"] = json!("2026-11-01");
+    later["start_month"] = json!("2026-11");
+    let loan_path = p(&format!("payroll/loans/{loan_id}"));
+    ceo.ok("PUT", &loan_path, Some(later)).await;
+    let (status, err) = ceo
+        .call("POST", &p(&format!("payroll/runs/{oct_id}/approve")), Some(json!({ "updated_at": oct["updated_at"] })))
+        .await;
+    assert_eq!(
+        (status, err["fields"][format!("lines.{i}.deduction_items.0.loan_id")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("not_due"))
+    );
+    ceo.ok("PUT", &loan_path, Some(with_consent.clone())).await;
     // More than half the wage in deductions is refused at approval (Art. 25(2)): 50.01% of 10,000.
     ceo.ok(
         "PUT",
@@ -739,6 +753,9 @@ async fn loans_final_settlement_and_experience_certificate() {
     )
     .await;
     ceo.approve_payroll(&p(&format!("payroll/runs/{oct_id}"))).await;
+    let (status, err) =
+        ceo.call("POST", &p(&format!("payroll/runs/{oct_id}/paid")), Some(json!({"date":"2026-09-24"}))).await;
+    assert_eq!((status, err["fields"]["date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("before_loan")));
     // Its terms are fixed once an approved run recovered from it; the note is not.
     let mut changed = with_consent.clone();
     changed["instalment"] = json!("500");

@@ -2296,6 +2296,7 @@ async fn update_run(
     let (employees, loans) = (load_employees(&st, &ctx).await?, loans::load(&st, &ctx, None).await?);
     let terms = provisions::Terms::load(&st, &ctx).await?;
     let register = imported(&run);
+    let booked_on = run.booked_on();
     // Encashing more leave than is left is refused where Attendance keeps the balance.
     let encashing = req.lines.iter().any(|l| !l.leave_encashment_days.is_zero());
     let balances = match encashing {
@@ -2346,6 +2347,7 @@ async fn update_run(
                 Some(None) => e.add(g("loan_id"), "not_found"),
                 // Art. 25(1)(a): a loan is recovered with the worker's written consent only.
                 Some(Some(l)) if l.data.consent_file.is_none() => e.add(g("loan_id"), "consent_required"),
+                Some(Some(l)) if !l.data.recoverable(booked_on, false) => e.add(g("loan_id"), "not_due"),
                 _ => {}
             }
         }
@@ -2539,6 +2541,7 @@ async fn paid_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Date) -> App
         return Err(AppError::conflict("not_approved", "Approve the run before marking it paid"));
     }
     crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?; // the payment posts on its date
+    loans::check_payment(st, ctx, &run, date).await?;
     run.status = "paid".into();
     run.data.paid_on = Some(date.to_string());
     run.data.paid_by = Some(ctx.auth.name.clone());
@@ -2734,6 +2737,7 @@ async fn settle_bank_held(
             if !["approved", "paid"].contains(&from.as_str()) || run.data.bank.is_some() {
                 return Err(AppError::field("links", "run_not_payable"));
             }
+            loans::check_payment(st, ctx, &run, date).await?;
             let before = run.data.paid_on.clone().zip(run.data.paid_from.clone());
             run.data.bank = Some(BankPayment { line, before, salary_only: true });
             run.status = "paid".into();
