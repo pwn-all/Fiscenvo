@@ -2137,6 +2137,7 @@ fn capital(assets: &[Asset], expenses: &[StoredExpense]) -> Vec<crate::recovery:
                     .returned_sale()
                     .zip(a.sale.as_ref().and_then(|s| s.disposal.clone()))
                     .map(|((d, r), h)| (d, r, h)),
+                in_group: None,
                 scheme,
             })
         })

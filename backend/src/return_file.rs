@@ -306,11 +306,25 @@ pub async fn archive_return(
 ) -> AppResult<Vec<uuid::Uuid>> {
     let folder = period_folder(st, ctx, kind, p).await?;
     let mut ids = Vec::new();
-    let (name, csv, seal) = crate::faf::file(st, ctx, p.start, p.end, kind == "excise", false).await?;
-    ids.push(crate::files::archive_file(st, ctx, folder, &name, csv.as_bytes(), "text/csv").await?);
-    ids.push(
-        crate::files::archive_file(st, ctx, folder, &format!("{name}.seal"), seal.as_bytes(), "text/plain").await?,
-    );
+    // One audit file for each part of the period a VAT group's membership did not change within (`faf_ranges`); one that
+    // cannot be made does not keep the return's own files out of the archive.
+    let ranges = match kind {
+        "vat" => crate::vat_group::faf_ranges(crate::vat_group::load(st, ctx).await?.as_ref(), ctx.id, &p)?,
+        _ => vec![(p.start, p.end)],
+    };
+    let mut failed = None;
+    for (from, to) in ranges {
+        let (name, csv, seal) = match crate::faf::file(st, ctx, from, to, kind == "excise", false).await {
+            Ok(x) => x,
+            Err(e) => {
+                failed.get_or_insert(e);
+                continue;
+            }
+        };
+        ids.push(crate::files::archive_file(st, ctx, folder, &name, csv.as_bytes(), "text/csv").await?);
+        let seal_name = format!("{name}.seal");
+        ids.push(crate::files::archive_file(st, ctx, folder, &seal_name, seal.as_bytes(), "text/plain").await?);
+    }
     for (name, bytes, mime) in crate::filings::return_files(st, ctx, kind, p.start).await? {
         ids.push(crate::files::archive_file(st, ctx, folder, &name, &bytes, mime).await?);
     }
@@ -323,7 +337,10 @@ pub async fn archive_return(
         json!({ "kind": kind, "period_start": p.start.to_string(), "files": ids.len() }),
     )
     .await;
-    Ok(ids)
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(ids),
+    }
 }
 
 /// The folder of a VAT or Excise return's period in the tax archive ("Tax archive/VAT <start> – <end>").

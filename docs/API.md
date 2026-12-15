@@ -1613,7 +1613,8 @@ Account-level, like consolidation, and only in a browser session (API tokens: `4
 - `PUT /api/groups/:id/vat-group` with `VatGroup` (an owner of every member): records the registration in every member,
   or a member's last day. `422` field errors: `trn: invalid_trn`, `members: vat_group_members` (not exactly the
   consolidation group's companies, or fewer than two), `representative: invalid`, and per member
-  `members.<company>.joined` (`invalid_date`, `not_period_start`, `period_locked`), `.left` (`invalid_date`,
+  `members.<company>.joined` (`invalid_date`, `not_period_start`, `period_locked`: in a period the member, or for a
+  company new to the group the representative, filed or closed), `.left` (`invalid_date`,
   `not_period_end`: not the last day of one of its own VAT periods and of the representative's, unless `fta_set`;
   `same_period`: joined and left within one period; `required` once the representative left, `deregistered`,
   `period_locked`), `.fta_set` (`invalid` for the representative), `.tin`
@@ -1912,7 +1913,7 @@ reference are sealed, the dates plaintext.
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/disclosures` | – | all (Tax) | `Disclosure[]`, newest first |
-| GET, POST | `/api/companies/:cid/filings/:kind/:start/disclosures` | `{rows, reason, aware_on, audit_notified?, notes?, book_to?}` | POST accountant+ | the return's `Disclosure[]`; `201 Disclosure` (`409 not_filed` for a return not filed here) |
+| GET, POST | `/api/companies/:cid/filings/:kind/:start/disclosures` | `{rows, reason, aware_on, audit_notified?, assessment_on?, notes?, book_to?}` (`assessment_on`: the day the tax assessment after an audit notice was received, `422 assessment_on: invalid_date \| out_of_range` without `audit_notified` or after today) | POST accountant+ | the return's `Disclosure[]`; `201 Disclosure` (`409 not_filed` for a return not filed here); its `penalty.provisional` is `true` while a disclosure under the 2021 rule after an audit notice has no `assessment_on` |
 | GET | `/api/companies/:cid/disclosures/:id` | – | all (Tax) | `Disclosure` (Corporate Tax: `rd_overused: [{period_start, amount}]`, later filed returns that used R&D credit it takes away) |
 | PUT | `/api/companies/:cid/disclosures/:id` | as POST | accountant+ | `Disclosure` (an approved one goes back to draft; `409 submitted`) |
 | DELETE | `/api/companies/:cid/disclosures/:id` | – | accountant+ | `204` (`409 submitted`) |

@@ -539,7 +539,9 @@ Procedures Law, Cabinet Decision 74/2023 as amended by 17/2026, Art. 10(1); FTA 
 | Found (`found_on`) while an earlier return was not due yet | That return, or the one of the period it was found in, whichever is earlier (Art. 10(1)(b)(1)) | `correction_later_than_required` | allowed |
 
 A correction of AED 10,000.00 exactly stays in the return, more or less tax alike; AED 10,000.01 goes to a voluntary
-disclosure. Each row names the return it corrects by its first day (`422 corrections.N.period: out_of_range` for
+disclosure. The limit is the error found (Art. 10(1): "the amount"; the guide: "the tax value of the error you have
+discovered"), added up over the rows of one return: an error of the same period found later is a new one, tested on its
+own in the return of the period it is found in. Each row names the return it corrects by its first day (`422 corrections.N.period: out_of_range` for
 another day, which would split one return's corrections under the limit and slip past its disclosures); rows saved
 before 14 December 2026 are added up by the return their day falls in. Boxes 2 and 6 are prefilled on EmaraTax and
 cannot take corrections here (`422 corrections.N.box: invalid`): import adjustments go in box 7 (`box7`), or in a
@@ -875,7 +877,11 @@ remaining years count as not for business, so nothing is deemed: the scheme carr
 | The seller | On the asset: **Went with the business on** (`transferred`); record the sale in the register too (disposal date and price, no disposal treatment needed). The year of the scheme holding that day is adjusted on its own use up to that day (a year used for both takes its percentage up to the transfer only) in the return of the period holding it (58(15)); nothing after it, whatever tax group the seller joins or leaves later. If the day ends a VAT period, record a `business_transfer` year end too, so the tax year ends there (58(13)). |
 | The buyer | Add the asset by hand with **Received with a business: continues at year** (`continues`, 2 to 10 or 5), the first use the day after the transfer, and the seller's W and X from its register (58(4)-(5)): a transfer is not a supply, so the buyer's own purchase gives neither. The years from there are adjusted as usual. |
 | A member joining a VAT tax group | The `tax_group_joined` year end (the day before joining, Art. 55(4)(b)) comes from the group's registration ([VAT groups](#vat-groups)); record it by hand only for a group not registered here. The member's business is then the representative member's (Art. 12(1)(a), (g)): the member adjusts the year ending that day in its last return, and the group the years after. An asset the member sold before joining keeps its remaining years in that sale's return. |
-| A member leaving it | The `tax_group_left` year end (the last day as a member, Art. 55(4)(c)), likewise; the member is a registrant again the next day (Art. 15(5)) and adjusts its scheme assets again from the next year. |
+| A member leaving it | The `tax_group_left` year end (the last day as a member, Art. 55(4)(c)), likewise; the group adjusts the year ending that day in its return of the period holding it (58(15)), and the member is a registrant again the next day (Art. 15(5)) and adjusts its scheme assets again from the next year. |
+
+A VAT group registered here ([VAT groups](#vat-groups)) splits each asset the same way: the group's return adjusts a
+member's asset (the representative's too) only for the years between the member's joining and leaving, cut on those
+days even when the FTA set one within a period; the member's own returns the years before and after.
 
 Example (tests `capital_assets_go_with_a_business_or_into_a_tax_group`, `capital_asset_transferred_with_the_business`):
 the building above (W 1,000,000, X 100%, exempt from Year 3) goes with the business in Year 4. The seller adjusts Years
@@ -906,7 +912,8 @@ group TRN's first ten digits (MoF E-invoicing Guidelines §2 and §13.2: each me
 The registration is sealed into every member and marks its profile as a VAT group member; joining is recorded as a
 change of registered data to report to the FTA and the provider ([E-INVOICING.md](E-INVOICING.md)). Once saved, the
 representative, the group TRN and a member's first day stay, and a last day once entered stays; a first day on or
-before a filed period or closed books is refused. The consolidation group's companies can no longer be removed; a
+before a filed period or closed books is refused, also one before a period the representative filed or closed for a
+company new to the group (`422 members.<id>.joined: period_locked`): the group's filed return did not take it. The consolidation group's companies can no longer be removed; a
 company that joins the VAT group later is added to the consolidation group, then to the registration with its first
 day (an owner of every member signed in, as at registration; the members' records are sealed again with it).
 
@@ -915,7 +922,13 @@ period or from "any date as determined by the Authority" (Executive Regulation A
 representative, tick *The FTA set a day within a VAT period* (`fta_set`) and enter that day: the group's return of that
 period takes the member's documents of its days in the group only, and the member's own return of that period the
 rest (its days before joining, or after leaving), with the VAT accounts' reconciliation on the same days; filing the
-group's return locks the member's days in it only. A member that would join and leave within one period is refused
+group's return locks the member's days in it only, and filing the member's own return of that period locks its own
+days only (the group's stay open until the group's return is filed). The member's tax calendar lists that period, for
+its own return of its days. The input tax changes of the member's bills (unpaid six months, paid
+again, the cash limit, deferral and release) follow the same days: the group's return reports those dated in the
+member's days in the group, its own return the others. A deferral of input VAT until verified follows the setting and
+the filed returns of the side whose days hold the purchase's tax point (the release, of the side whose days hold the
+next period's first day), so the member's own return filed for its days does not decide its purchases in the group. A member that would join and leave within one period is refused
 (`422 left: same_period`), as its own return would be two pieces. The FTA Audit File still covers dates no member
 joined or left within (`409 vat_group_membership_changed`: split them on that day).
 
@@ -953,14 +966,23 @@ member's own wash-up of the tax year that ended the day before it joined, which 
 stays at its own figures (shown as entered in the reconciliation).
 
 **Each member keeps the group's figures.** Approving a group return (only then are its figures final) seals into
-every member, with that member's key, what its purchases of the period recovered and its part of the yearly
-adjustments the return reports (`companies.vat_group_shares_enc`; a new approval of the same period replaces it). The
+every member, with that member's key, what its purchases of the period recovered, its part of the yearly
+adjustments the return reports and what the return deferred and released of its purchases until verified
+(`companies.vat_group_shares_enc`; a new approval of the same period replaces it), in the approval's own transaction
+with every member's row taken: an approval refused (`409 filing_changed`, `key_rotated`) leaves none. A share counts
+only while the group's return stays approved, submitted or filed: reopening it ends the share's effect without the
+members' keys, and approving it again writes it anew. Once that return is filed, the member's own books and its later
+returns (after it leaves too) follow what it deferred and released, without the representative's key. The
 member's own books, its bills' input VAT changes (an unpaid bill taken back after six months, a credit note) and its
 own later returns then use the group's percentage for those purchases, without the other members' keys; before the
 group's return is approved they show the member's own. After a member leaves, its tax year ends that day (Executive
 Regulation Art. 55(4)(c)) and its input tax is no longer the representative's (Art. 12(1)(g) holds only while it is
 registered in the group), so its new purchases are apportioned at its own percentage; a purchase from its time in the group keeps what
-the group recovered, which is what Art. 54(2) and 55(7) take back or recover again. Group periods approved before
+the group recovered, which is what Art. 54(2) and 55(7) take back or recover again. The tax year that ends as it
+leaves was the group's: the group's wash-up at the end of its own tax year takes the member's purchases of those days,
+and the member's own first return reports no wash-up of that year, nor do its books post one (the representative's own
+return does when the group ends with it). A member that left keeps no share of that later group wash-up, so its books
+do not post it: the group return's reconciliation shows it as unexplained. Group periods approved before
 this was kept show each member's own figures until the group's return is approved again (a filed one stays as filed).
 
 **FTA Audit File.** Exported from the representative for dates within one membership (otherwise
@@ -1178,9 +1200,12 @@ A filed return is corrected on EmaraTax by a voluntary disclosure (Tax Procedure
 Art. 10). Fiscenvo prepares it from what was filed: the return's approved figures, or the last submitted disclosure's,
 are *previously declared*; the rows say what each box changes by; the corrected boxes, totals and payable follow.
 
-- **Route.** Above AED 10,000 of tax difference a disclosure is *required*; with no difference but supplies moved
-  between emirates or zero-rated or exempt supplies misreported, too (FTA Decision 8/2024); a difference in the
-  company's favour makes it *optional*; up to AED 10,000 a later return may correct it instead.
+- **Route.** Above AED 10,000 of tax difference a disclosure is *required*; with supplies moved between emirates (rows
+  of boxes 1a–1g up and down whose VAT nets to nil) too, whatever else changes, and with no difference but zero-rated
+  or exempt supplies misreported (FTA Decision 8/2024), as a return's own corrections are routed; a difference in the
+  company's favour makes it *optional*; up to AED 10,000 a later return may correct it instead, unless no return is
+  left to take it (Art. 10(1)(b)(2): the VAT registration ended and its final return is filed, or was due, when the
+  error was found), when it is *required* too.
 - **Deadline.** 20 Business Days from the day the error was found (`aware_on`), official holidays skipped; a notice
   shows it until it is submitted.
 - **Penalty.** By the rule in force on the day of the disclosure. From 14 April 2026 (and always for Corporate Tax,
@@ -1190,8 +1215,12 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   300.03; 12,000 disclosed 20 August: four months, 480. A VAT or Excise disclosure submitted before 14 April 2026
   follows Cabinet Decision 49/2021 (items 11-12): 5%, 10%, 20%, 30% or 40% of the difference as it falls within the
   first, second, third or fourth year after the due date or later (on the anniversary still the year ending then);
-  after an audit notice 50% and 4% for each month or part from the due date. 10,000 on a return due 28 April 2024:
-  1,000 disclosed on 13 April 2026, 2,400 on 14 April. The fixed penalty for an incorrect return (item 10) is not
+  after an audit notice 50% and 4% for each month or part from the due date to the receipt of the tax assessment
+  (item 12(2)(a); `assessment_on`, an estimate to the disclosure's day, `provisional`, until it is entered: 10,000 due
+  28 January 2025, disclosed 10 February, assessed 10 April: 6,200). 10,000 on a return due 28 April 2024:
+  1,000 disclosed on 13 April 2026, 2,400 on 14 April. Disclosed on or before the return's due date, it corrects the
+  return before it is due (item 10(3) of 2021, 10(1) of 2026), before the years counted from the due date begin:
+  nothing under either rule without an audit notice. The fixed penalty for an incorrect return (item 10) is not
   estimated. A submission dated before 28 June 2021 (the 2017 schedule) is refused (`422 submitted_on:
   out_of_range`).
 - **Workflow.** Accountants prepare and change drafts; owners and admins approve and record the submission (EmaraTax
@@ -1205,7 +1234,8 @@ are *previously declared*; the rows say what each box changes by; the corrected 
 - **Before submission.** If a later return, even a draft, already corrects this period and box (for Corporate Tax,
   this period), submission stops with `409 already_corrected`. Remove the conflicting draft correction first.
   Successive disclosures of one return are submitted in order: each starts from the one submitted before it, so none
-  may be dated before it (on the same day, the one recorded first goes first): `409 disclosure_order`.
+  may be dated before it (on the same day, the one recorded first goes first, so one recorded earlier cannot follow it
+  that day): `409 disclosure_order`.
 - **Afterwards.** A later return cannot correct the same box of the same period again, and the FTA Audit File lists a
   VAT disclosure's rows (`OA`, `IA`) on its submission day, the Excise FAF an excise one's (imports with the purchases,
   releases and deductions with the supplies, as corrections of earlier months).
@@ -1291,6 +1321,10 @@ Decree-Law Art. 54 (bis) lets the FTA deny what was not verified; the setting ma
 - Filed deferrals and releases keep their recorded amounts and dates. Turning off deferral or falling below the
   verification threshold releases an outstanding amount only within that same recovery window.
 - A VAT group member's periods in the group follow the representative's setting and filed returns.
+- A bill the [cash limit](#cash-payments) took at its tax point (to be paid in cash above AED 100,000) claims its
+  input tax on the day it is paid another way: the deferral starts that day, the two returns that can release it are
+  that one's and the next, and from then the bill is listed as unverified (`input_tax_supplier_unverified`) in the
+  return of its tax point while that is open.
 - Checks `input_tax_deferred` and `input_tax_released` list the purchases; the return shows the totals.
 
 Nothing changes for a company that never switched it on. A check completed for a period whose books are closed but
@@ -1303,7 +1337,10 @@ When a VAT or Excise return is marked filed, and when the books are closed, Fisc
 folder of the Tax area for owners and admins only, as the audit trail in it is; retained for 5 years, versions only) the period's FTA Audit File with its `.seal`, the
 return's sealed files (JSON; for VAT also CSV and XLSX) and the audit trail from the period's start (FTA Requirements
 Document 3.1.3). A filled [EmaraTax offline template](#emaratax-offline-template) is kept there too, each time one is
-made. Archiving again adds versions; nothing is deleted. Tax → Archive lists them; *Archive again* on a filed
+made. A VAT group's period a member joined or left within (a day the FTA set) has an audit file for each part of
+the same membership (`<TRN>_FAF_<from>_<to>`), the member's own return one of its own days; a part that cannot be made
+leaves the return's files and the audit trail archived all the same (the error is logged). Archiving again adds
+versions; nothing is deleted. Tax → Archive lists them; *Archive again* on a filed
 return makes them for one filed before the archive existed ([FILES.md](FILES.md#tax-archive)). A company with real
 estate keeps VAT records 15 years: lengthen the folder's retention.
 

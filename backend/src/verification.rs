@@ -516,6 +516,10 @@ impl Assessor {
         // A tax point is never before the supplier's date, so this has every purchase dated `since` or later.
         // shortcut: decrypts every purchase from a year back on each return and list; keep volumes per supplier if large
         // companies find the VAT return slow.
+        // shortcut: a VAT group member's volumes are its own purchases only, though the group is one taxable person
+        // (Executive Regulation Art. 12; Decision 13/2026 Art. 6(2)); add the other members' purchases from the supplier
+        // in the membership (read with their keys in the group's return, and kept for the members' own books) when
+        // members buy small supplies from a common supplier.
         let purchases = crate::expenses::load_range(st, ctx, Some(since), None).await?;
         let profiles = crate::suppliers::load_all(st, ctx).await?;
         let mut volumes: HashMap<String, Vec<(Uuid, Date, Decimal)>> = HashMap::new();
@@ -559,8 +563,9 @@ impl Assessor {
         let sid = d.supplier_id.or_else(|| profile.map(|p| p.id));
         let covered =
             |sid: Uuid| self.checks.iter().any(|c| c.supplier_id == sid && day.is_some_and(|x| c.covers(x, need)));
+        // A bill the cash limit took claims it once paid another way (`ExpenseData::claimed_parts`).
         let vat = d
-            .parts()
+            .claimed_parts()
             .iter()
             .filter(|p| p.treatment == "standard")
             .map(|p| p.totals())

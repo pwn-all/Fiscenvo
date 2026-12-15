@@ -2026,7 +2026,8 @@ you when.
 **Settings → Tax → Keep input VAT out of box 9 until the supplier and the supply are verified** (off by default)
 makes the VAT return wait for the supplier and supply checks of FTA Decision 13/2026: the input VAT of a purchase
 that needs them stays out of box 9 until they are complete, and comes back in the first open return due after that.
-A filed return never changes.
+A filed return never changes. A bill to be paid in cash above AED 100,000 claims no input VAT until it is paid another
+way; from that day it waits for the checks the same way.
 
 ### 6.15 VAT groups, e-commerce by emirate and stockpiling
 
@@ -2036,7 +2037,8 @@ A filed return never changes.
    an owner of every one of them.
 2. Open **VAT group**, choose the representative member and enter the group TRN from the certificate.
 3. For each member enter its first day in the group (and, when it leaves, its last day), as the FTA approved them.
-   Each member needs its tax calendar and its own TIN in its company profile.
+   Each member needs its tax calendar and its own TIN in its company profile. A company added later joins after the
+   last group return filed, never into it.
 4. From then on, invoices carry the group TRN. Sales to another member have no VAT and are not sent as e-invoices
    until the end of 2028; record purchases from another member as out of scope.
 5. Prepare, approve and file the return, and export the FAF, from the representative member. Filing it closes the
@@ -2050,7 +2052,8 @@ at any time.
 Input VAT used for both taxable and exempt supplies is recovered at the group's percentage. Once the representative
 approves a group return, each member's own books and bills show what the group recovered of its purchases, and its
 share of the group's yearly adjustments; a member that leaves keeps that for its purchases from its time in the group
-and uses its own percentage after.
+and uses its own percentage after. The tax year that ends when it leaves belongs to the group: the member's own next
+return does not wash it up again.
 
 On the same page, **Intercompany reconciliation** compares what each company owes the other on the report date and
 lists documents that only one side recorded; **Create purchase draft** puts a sale into the buyer's purchases inbox
