@@ -517,6 +517,9 @@ impl RunLine {
 #[serde(default)]
 pub struct RunData {
     pub lines: Vec<RunLine>,
+    /// Existing approvals measured the regular provision before every settlement of the month.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub provisions_by_date: bool,
     pub approved_by: Option<String>,
     pub approved_at: Option<String>,
     pub paid_on: Option<String>,
@@ -1359,6 +1362,7 @@ async fn approve_run(
         }
     }
     run.status = "approved".into();
+    run.data.provisions_by_date = true;
     run.data.approved_by = Some(ctx.auth.name.clone());
     run.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
     // Two approvals recovering the same loan: the second waits here, then sees the first's instalments.
@@ -1570,23 +1574,37 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
     }))
 }
 
+/// Use the actual posting day. Preserve the previous order only for pairs already approved together
+/// under the old rule. If just one approval is new, it must never move the other one's earlier balance.
+fn provision_order(runs: &[Run]) -> Vec<&Run> {
+    let mut booked: Vec<_> = runs.iter().filter(|r| r.status != "draft").collect();
+    let legacy: HashSet<_> =
+        booked.iter().filter(|r| r.kind == "regular" && !r.data.provisions_by_date).map(|r| r.month).collect();
+    booked.sort_by_key(|r| {
+        let day = if !r.data.provisions_by_date && legacy.contains(&r.month) {
+            month_bounds(r.month).1
+        } else {
+            r.booked_on()
+        };
+        (day, r.kind == "settlement")
+    });
+    booked
+}
+
 /// The provisions per employee after the runs booked up to `until`, as `run_postings`
 /// books them.
 fn held_at(runs: &[Run], employees: &[Employee], until: Date) -> provisions::Held {
     let employees: std::collections::HashMap<_, _> = employees.iter().map(|e| (e.id, e)).collect();
-    let mut runs: Vec<&Run> = runs.iter().filter(|r| r.status != "draft" && r.booked_on() <= until).collect();
-    runs.sort_by_key(|r| (r.month, r.kind == "settlement"));
-    let (mut held, mut settled) = (provisions::Held::default(), std::collections::HashSet::new());
-    for r in runs {
+    let mut held = provisions::Held::default();
+    for r in provision_order(runs).into_iter().filter(|r| r.booked_on() <= until) {
         match &r.data.settlement {
             Some(s) => {
                 held.settle(s.employee_id);
-                settled.insert(s.employee_id);
             }
             None => {
                 for l in &r.data.lines {
                     held.pay(l);
-                    if !settled.contains(&l.employee_id) {
+                    if !held.settled(&l.employee_id) {
                         held.measure(l);
                         held.accrue(l, employees.get(&l.employee_id).copied(), r.booked_on());
                     }
@@ -1665,9 +1683,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         // Owners, admins and members granted payroll totals only (`access::split`).
         return Ok(Vec::new());
     }
-    let mut runs = load_runs(st, ctx).await?;
-    // A month's regular run before its settlements: a settlement releases the provision the month's run measured.
-    runs.sort_by_key(|r| (r.month, r.kind == "settlement"));
+    let runs = load_runs(st, ctx).await?;
     let settings = load_settings(st, ctx).await?;
     let pay_account = settings.payment_account.unwrap_or_else(|| acct::BANK.into());
     let employees = load_employees(st, ctx).await?;
@@ -1713,7 +1729,7 @@ fn signed(account: &str, amount: Decimal) -> PostLine {
 /// Accrual: pay and the gratuity, leave-salary and air-ticket provisions are costs at the month end (a settlement's on
 /// its last day), payment clears 2200; encashed leave and tickets are paid out of their provisions. Cash: pay is a
 /// cost on the payment date, pension and savings-scheme contributions when 2310 or 2320 is paid (`ledger::derive`),
-/// and there is no provision. `runs` must be sorted by month, regular runs first.
+/// and there is no provision. A settlement releases only amounts booked by its last day.
 fn run_postings(
     runs: &[Run],
     employees: &[Employee],
@@ -1724,12 +1740,11 @@ fn run_postings(
     let accrual = Some(Basis::Accrual);
     let employees: HashMap<Uuid, &Employee> = employees.iter().map(|e| (e.id, e)).collect();
     let mut out = Vec::new();
-    let mut settled = HashSet::new();
     let mut held = provisions::Held::default();
     // A run whose employees are in different tracking dimensions (B115) posts one part per dimension group: each part's
     // income and expense lines in its dimensions, and the parts' entries are put together again below.
     let parts: Vec<(Run, crate::dimensions::Dims)> =
-        runs.iter().filter(|r| r.status != "draft").flat_map(by_dimensions).collect();
+        provision_order(runs).into_iter().flat_map(by_dimensions).collect();
     let mut marks: Vec<(usize, &crate::dimensions::Dims)> = Vec::new();
     for (r, dims) in &parts {
         marks.push((out.len(), dims));
@@ -1780,7 +1795,6 @@ fn run_postings(
                 // release) of the settlement (`settlement.rs`). Leave pay and the ticket come out of provisions an
                 // approval measured, else they are costs as before provisions.
                 let gratuity_held = held.gratuity(s.employee_id);
-                settled.insert(s.employee_id);
                 let (leave, ticket) = held.settle(s.employee_id);
                 let pay = s.notice_pay + s.salary + if leave.is_none() { s.leave_pay } else { Decimal::ZERO };
                 let ticket_cost = if ticket.is_some() { roles.ticket_cost.as_str() } else { acct::TRAVEL };
@@ -1883,7 +1897,10 @@ fn run_postings(
         }
         let month_end = month_bounds(r.month).1;
         let mut provision = Decimal::ZERO;
-        for l in r.data.lines.iter().filter(|l| !settled.contains(&l.employee_id)) {
+        for l in &r.data.lines {
+            if held.settled(&l.employee_id) {
+                continue;
+            }
             provision += held.accrue(l, employees.get(&l.employee_id).copied(), month_end);
         }
         // Gratuity counts on the last basic wage (Decree-Law 33/2021 Art. 51): after a pay cut the lower accrual
@@ -1907,7 +1924,10 @@ fn run_postings(
         // Leave salary re-measured to the unused leave the approval counted, the ticket's monthly share added
         // (`provisions::Held::measure`).
         let (mut leave, mut ticket) = (Decimal::ZERO, Decimal::ZERO);
-        for l in r.data.lines.iter().filter(|l| !settled.contains(&l.employee_id)) {
+        for l in &r.data.lines {
+            if held.settled(&l.employee_id) {
+                continue;
+            }
             let (a, b) = held.measure(l);
             (leave, ticket) = (leave + a, ticket + b);
         }

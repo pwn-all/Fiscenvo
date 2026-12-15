@@ -928,4 +928,30 @@ async fn final_salary_carries_its_share_of_the_months_pension() {
         check_books(&mut u, &base, "2026-04-30", "April", Expect { payroll_clear: true, ..Default::default() }).await;
     assert_eq!((t.get("2310"), t.get("6305")), (dec("-4700"), dec("2500")));
     assert_eq!(t.get("1010"), dec("-17800"));
+
+    // Salary earned through mid-month is paid at month end, after the final provisions are released.
+    let leaving = u
+        .post(
+            &p("employees"),
+            json!({
+                "name":"Manoj", "person_id":"403", "nationality":"IN", "joining_date":"2025-01-01",
+                "end_date":"2026-05-15", "basic":"9000", "iban":"AE070331234567890123456","routing_code":"803320101"
+            }),
+        )
+        .await;
+    let may = u.post(&p("payroll/runs"), json!({"month":"2026-05"})).await;
+    u.b.approve_payroll(&p(&format!("payroll/runs/{}", id(&may)))).await;
+    let s = u
+        .post(
+            &p("payroll/settlements"),
+            json!({"employee_id":id(&leaving),"last_day":"2026-05-15",
+        "reason":"resignation","leave_days":"0"}),
+        )
+        .await;
+    u.b.approve_payroll(&p(&format!("payroll/runs/{}", id(&s)))).await;
+    for day in ["2026-05-15", "2026-05-31"] {
+        let t = check_books(&mut u, &base, day, "Released gratuity", Expect::default()).await;
+        assert_eq!(t.get("2300"), dec("0"));
+        assert_eq!(t.get("6310"), d(&s["settlement"]["gratuity"]));
+    }
 }

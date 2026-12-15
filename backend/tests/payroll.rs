@@ -2497,3 +2497,29 @@ async fn gratuity_corrections_start_in_the_next_open_run() {
     let g = w.ceo.ok("GET", &format!("{base}/payroll/gratuity?as_of=2025-12-31"), None).await;
     assert_eq!(dec(&g["total_provision"]), Decimal::from(6300));
 }
+
+#[tokio::test]
+async fn settlement_releases_only_provisions_already_posted() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let mut emp = person("Ravi", "332", "IN", "2025-01-01", "9000", "0", None);
+    emp["end_date"] = json!("2026-04-15");
+    let e = w.ceo.ok("POST", &format!("{base}/employees"), Some(emp)).await;
+    approved_run(&mut w.ceo, &base, "2026-03").await;
+    approved_run(&mut w.ceo, &base, "2026-04").await;
+    let leaving =
+        json!({ "employee_id": e["id"], "last_day": "2026-04-15", "reason": "resignation", "leave_days": "0" });
+    let s = w.ceo.ok("POST", &format!("{base}/payroll/settlements"), Some(leaving)).await;
+    w.ceo
+        .ok(
+            "POST",
+            &format!("{base}/payroll/runs/{}/approve", s["id"].as_str().unwrap()),
+            Some(json!({ "updated_at": s["updated_at"] })),
+        )
+        .await;
+    for day in ["2026-04-15", "2026-04-30"] {
+        let t = tb_of(&mut w.ceo, &base, day, "accrual").await;
+        assert_eq!(t.get("2300").copied().unwrap_or_default(), Decimal::ZERO, "{day}");
+        assert_eq!(t["6310"], dec(&s["settlement"]["gratuity"]));
+    }
+}

@@ -576,6 +576,10 @@ retain the service dates in force before the first subsequent edit. A correction
 affects the live entitlement estimate immediately. The next open run posts the resulting difference.
 The as-of report shows the provision actually held in 2300 from approved runs through that date.
 
+A final settlement releases gratuity, leave and ticket provisions held on its posting date. A later
+month-end payroll cannot accrue them again for that leaver. On the same day regular payroll posts
+first. Previously approved pairs keep their original posting order.
+
 - [Decree-Law 33/2021, Article 51(2)–(6)](https://uaelegislation.gov.ae/en/legislations/1541/download#page=34)
   sets the service rules, last basic wage and two-year cap.
 - Part-time work and the savings schemes: see [Part-time and temporary work](#part-time-and-temporary-work) and

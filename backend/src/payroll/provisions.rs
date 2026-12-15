@@ -194,6 +194,7 @@ struct Gratuity {
 #[derive(Default)]
 pub(super) struct Held {
     gratuities: HashMap<Uuid, Gratuity>,
+    settled: HashSet<Uuid>,
     pub leave: HashMap<Uuid, Decimal>,
     pub days: HashMap<Uuid, Decimal>,
     pub ticket: HashMap<Uuid, Decimal>,
@@ -203,6 +204,10 @@ pub(super) struct Held {
 pub(super) type Paid = [Decimal; 4];
 
 impl Held {
+    pub fn settled(&self, employee: &Uuid) -> bool {
+        self.settled.contains(employee)
+    }
+
     pub fn gratuity(&self, employee: Uuid) -> Decimal {
         self.gratuities.get(&employee).map_or(Decimal::ZERO, |g| g.balance)
     }
@@ -245,6 +250,11 @@ impl Held {
     /// Encashed leave and a ticket paid with a line: out of the provisions the employee has, else costs.
     pub fn pay(&mut self, l: &RunLine) -> Paid {
         let encashed = l.leave_encashment.as_ref().map_or(Decimal::ZERO, |x| x.amount);
+        // A later regular payday can still include leave or a ticket. The settlement has already
+        // released the employee's provisions, so the entire amount is now an expense.
+        if self.settled(&l.employee_id) {
+            return [Decimal::ZERO, encashed, Decimal::ZERO, l.air_ticket];
+        }
         let measured = l.provision.as_ref();
         let mut out = [Decimal::ZERO; 4];
         if self.leave.contains_key(&l.employee_id) || measured.is_some_and(|p| p.leave.is_some()) {
@@ -280,6 +290,7 @@ impl Held {
     /// A final settlement pays the unused leave and the ticket: what each provision holds for the employee, which is
     /// then 0 (`None` where no approval measured it: the settlement books as before provisions).
     pub fn settle(&mut self, employee: Uuid) -> (Option<Decimal>, Option<Decimal>) {
+        self.settled.insert(employee);
         self.gratuities.remove(&employee);
         self.days.remove(&employee);
         (self.leave.get_mut(&employee).map(std::mem::take), self.ticket.get_mut(&employee).map(std::mem::take))
