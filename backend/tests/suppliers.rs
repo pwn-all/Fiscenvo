@@ -2173,6 +2173,15 @@ async fn supplier_checks_before_input_tax() {
     assert!(history[0]["changes"].as_array().unwrap().iter().any(|c| c["field"] == "supply_check.commercial_reason"));
     let (status, _) = viewer.call("PUT", &format!("{base}/expenses/{after}/verification"), Some(supply.clone())).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // A note added later is no new check: complete before and after, it keeps when and by whom it was completed (the
+    // day the deferral of its input tax reads).
+    let mut noted = supply.clone();
+    noted["notes"] = json!("Price list of 2026 attached");
+    let w = ceo.ok("PUT", &format!("{base}/expenses/{after}/verification"), Some(noted)).await;
+    assert_eq!(
+        (&w["supply_check"]["at"], &w["supply_check"]["by_name"], &w["supply_check"]["notes"]),
+        (&v["supply_check"]["at"], &json!("accountant"), &json!("Price list of 2026 attached"))
+    );
     // A standard check does not cover a supplier above AED 375,000; one with the bank's confirmation does.
     ceo.ok("POST", &format!("{base}/suppliers/{d}/checks"), Some(complete.clone())).await;
     ceo.ok("PUT", &format!("{base}/expenses/{enhanced}/verification"), Some(supply.clone())).await;
@@ -2265,6 +2274,15 @@ async fn supplier_checks_before_input_tax() {
     edited["supplier_trn"] = json!("100000000004003");
     ceo.ok("PUT", &path, Some(edited)).await;
     assert!(ceo.ok("GET", &format!("{path}/verification"), None).await["supply_check"].is_null());
+
+    // The policy names members (Art. 5(4)): one who left the company leaves it incomplete.
+    let them = accountant.ok("GET", "/api/me", None).await["user"]["id"].clone();
+    let policy = json!({ "implementer": them, "reviewer": me, "supervisor": me, "responsibilities": "The CFO approves new suppliers" });
+    assert_eq!(ceo.ok("PUT", &format!("{base}/tax-settings/verification"), Some(policy)).await["complete"], true);
+    let (status, _) = ceo.call("DELETE", &format!("{base}/members/{}", them.as_str().unwrap()), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left = ceo.ok("GET", &format!("{base}/tax-settings/verification"), None).await;
+    assert_eq!((left["complete"].as_bool(), left["names"]["implementer"].as_str()), (Some(false), None), "{left}");
 }
 
 #[tokio::test]

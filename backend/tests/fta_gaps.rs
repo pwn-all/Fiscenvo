@@ -2170,6 +2170,7 @@ async fn corrections_of_earlier_corporate_tax_and_excise_returns() {
     let faf = b.ok("GET", &format!("{base}/faf/excise?from=2026-02-01&to=2026-02-28"), None).await;
     assert!(faf["content"].as_str().unwrap().contains("Correction of the excise return of 2026-01-01"));
     assert_eq!(faf["summary"]["purchases"]["ok"], true, "{}", faf["summary"]);
+    assert_eq!(faf["summary"]["purchases"]["lines"], 1, "the correction row counts as in PurcDataEnd");
     let r = b.ok("PUT", &feb, Some(row("12000"))).await;
     assert!(has_check(&r, "excise_correction_needs_voluntary_disclosure").is_some());
     // Negative excise corrections follow the same AED 10,000 ceiling, and only the month's first day is accepted.

@@ -1177,6 +1177,14 @@ async fn deductions_consume_original_duty_across_sugar_change() {
     ceo.ok("POST", &format!("{url}/issue"), None).await;
     ceo.ok("PUT",&format!("{url}/export-evidence"),Some(json!({"kind":"direct","exported_on":"2026-01-09","customs_declaration":"101-1","transport_document":"AWB 176-1"}))).await;
     assert_eq!(boxed(&ceo.ok("GET", &jan, None).await, "7").1, d("1038.14"));
+    // The Excise FAF lists each export at the deduction box 7 takes (the tax paid on what left: Executive Regulation
+    // Art. 16), so its supplies reconcile with the return.
+    let faf = ceo.ok("GET", &format!("{base}/faf/excise/check?from=2026-01-01&to=2026-01-31"), None).await;
+    assert_eq!(
+        (faf["supplies"]["ok"].as_bool(), num(&faf["supplies"]["excise"])),
+        (Some(true), d("-1038.14")),
+        "{faf}"
+    );
 }
 
 #[tokio::test]

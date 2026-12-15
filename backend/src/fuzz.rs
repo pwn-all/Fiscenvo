@@ -565,7 +565,7 @@ mod xml {
             // As a sale a customer raised for us (self-billing): booked from it, or refused with a field error.
             let us = crate::inbound::Us { trn: Some("100123456700003".into()), ..Default::default() };
             let _ = (crate::inbound::raised_by_buyer(&p, &us), crate::inbound::checks(&p, &us));
-            if let Ok(input) = crate::invoices::received_input(&p, uuid::Uuid::nil(), None) {
+            if let Ok(input) = crate::invoices::received_input(&p, uuid::Uuid::nil(), None, None) {
                 let t = crate::calc::compute_doc(&input.lines, &input.adjustments, &[], Decimal::ONE);
                 assert!(input.lines.len() <= 500 && t.breakdown.iter().all(|b| b.taxable >= Decimal::ZERO), "{t:?}");
             }

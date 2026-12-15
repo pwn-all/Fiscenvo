@@ -138,6 +138,13 @@ const UBL: &str = r#"<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xs
 <cbc:ID>SUP-1</cbc:ID><cbc:IssueDate>2026-11-20</cbc:IssueDate><cac:AccountingSupplierParty><cac:Party><cac:PartyLegalEntity><cbc:RegistrationName>Cloud FZ LLC</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty>
 <cac:TaxTotal><cbc:TaxAmount currencyID="AED">5</cbc:TaxAmount></cac:TaxTotal><cac:LegalMonetaryTotal><cbc:PayableAmount currencyID="AED">105</cbc:PayableAmount></cac:LegalMonetaryTotal>
 <cac:InvoiceLine><cbc:InvoicedQuantity>1</cbc:InvoicedQuantity><cbc:LineExtensionAmount currencyID="AED">100</cbc:LineExtensionAmount><cac:Item><cbc:Name>Hosting</cbc:Name></cac:Item></cac:InvoiceLine></Invoice>"#;
+/// Two lines of 10^13 at a rate of 10^13% and one at 5%, without the VAT breakdown: sharing the VAT out over them once
+/// overflowed (a panic answering the upload).
+const HOSTILE_UBL: &str = r#"<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+<cbc:ID>SUP-2</cbc:ID><cbc:IssueDate>2026-11-20</cbc:IssueDate><cac:AccountingSupplierParty><cac:Party><cac:PartyLegalEntity><cbc:RegistrationName>Cloud FZ LLC</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty>
+<cac:InvoiceLine><cbc:LineExtensionAmount currencyID="AED">10000000000000</cbc:LineExtensionAmount><cac:Item><cbc:Name>A</cbc:Name><cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>10000000000000</cbc:Percent></cac:ClassifiedTaxCategory></cac:Item></cac:InvoiceLine>
+<cac:InvoiceLine><cbc:LineExtensionAmount currencyID="AED">10000000000000</cbc:LineExtensionAmount><cac:Item><cbc:Name>B</cbc:Name><cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>10000000000000</cbc:Percent></cac:ClassifiedTaxCategory></cac:Item></cac:InvoiceLine>
+<cac:InvoiceLine><cbc:LineExtensionAmount currencyID="AED">10000000000000</cbc:LineExtensionAmount><cac:Item><cbc:Name>C</cbc:Name><cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:ClassifiedTaxCategory></cac:Item></cac:InvoiceLine></Invoice>"#;
 const TALLY: &str = r#"<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA><TALLYMESSAGE><LEDGER NAME="Oasis"><PARENT>Sundry Debtors</PARENT><OPENINGBALANCE>-1500.00</OPENINGBALANCE></LEDGER></TALLYMESSAGE>
 <TALLYMESSAGE><VOUCHER VCHTYPE="Sales"><DATE>20260515</DATE><VOUCHERNUMBER>S-1</VOUCHERNUMBER><PARTYLEDGERNAME>Oasis</PARTYLEDGERNAME>
 <ALLLEDGERENTRIES.LIST><LEDGERNAME>Oasis</LEDGERNAME><AMOUNT>-105.00</AMOUNT></ALLLEDGERENTRIES.LIST><ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>100.00</AMOUNT></ALLLEDGERENTRIES.LIST>
@@ -297,6 +304,7 @@ async fn fuzz_api_imports() {
         ("emaratax template", format!("{q3}/emaratax-template"), json!({ "file": template })),
         ("tally", format!("{base}/migrate/{tally}/tally"), json!({ "xml": TALLY })),
         ("inbound", format!("{base}/inbound"), json!({ "xml": UBL, "filename": "a.xml" })),
+        ("inbound hostile rates", format!("{base}/inbound"), json!({ "xml": HOSTILE_UBL, "filename": "h.xml" })),
         // A bill exported a row per line (grouped into one purchase with lines) and a one-line purchase.
         ("purchases", format!("{base}/import/expenses"), json!({ "dry_run": true, "rows": purchase_rows() })),
         ("einvoice bulk", format!("{base}/einvoices/submit"), json!({ "ids": [inv] })),
