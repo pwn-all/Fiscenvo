@@ -98,7 +98,25 @@ export type FileItem = {
 	custom_fields?: Record<string, unknown>;
 };
 export type Version = { id: string; filename: string; uploaded_by: string; mime: string; size: number; created_at: string; signature: Evidence | null };
-export type Evidence = { signer: string; email: string | null; typed_name: string; accepted_at: string; ip: string | null; user_agent: string | null; sha256: string };
+/** A signed version's evidence: the typed acceptance, or a UAE PASS signature (`uaepass::evidence`). */
+export type Evidence =
+	| { method?: undefined; signer: string; email: string | null; typed_name: string; accepted_at: string; ip: string | null; user_agent: string | null; sha256: string }
+	| {
+			method: 'uaepass';
+			environment: 'production' | 'staging';
+			/** As the requester named them; `certificate_name` is the name on UAE PASS's certificate. */
+			signer: string | null;
+			certificate_name?: string | null;
+			/** When the signer came back; `timestamp` is UAE PASS's signature timestamp. */
+			signed_at: string;
+			timestamp?: string | null;
+			sha256: string;
+			signed_sha256: string;
+	  };
+/** Who signed and when: the name the signer typed, or for UAE PASS the name on its certificate and its timestamp
+ * (else the signer as the requester named them and when they came back). */
+export const signedBy = (e: Evidence) =>
+	e.method === 'uaepass' ? { name: e.certificate_name ?? e.signer ?? '—', at: e.timestamp ?? e.signed_at } : { name: e.typed_name, at: e.accepted_at };
 export type FileDetail = FileItem & { history: Version[]; public_links: PublicLink[] };
 export type Folder = {
 	id: string;

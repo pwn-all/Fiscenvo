@@ -16,6 +16,7 @@
 		readDataUrl,
 		recordHref,
 		seesLink,
+		signedBy,
 		size,
 		tree,
 		uploadProblem,
@@ -401,8 +402,10 @@
 								<span class="strong name">{v.filename}{#if i === 0} <span class="badge ok">{t('fl.current')}</span>{/if}</span>
 								<span class="small muted"><bdi>{dateTime(v.created_at)}</bdi>{' · '}{v.uploaded_by}{' · '}<bdi>{size(v.size)}</bdi></span>
 								{#if v.signature}
-									<span class="small"><span class="badge accent"><Icon name="pen" size={12} />{t('fl.signed_by', { name: v.signature.typed_name, date: dateTime(v.signature.accepted_at) })}</span></span>
-									<span class="small muted mono">{t('fl.evidence', { typed: v.signature.typed_name, ip: v.signature.ip ?? '—', hash: v.signature.sha256.slice(0, 16) + '…' })}</span>
+									{@const by = signedBy(v.signature)}
+									{@const hash = v.signature.sha256.slice(0, 16) + '…'}
+									<span class="small"><span class="badge accent"><Icon name="pen" size={12} />{t('fl.signed_by', { name: by.name, date: dateTime(by.at) })}</span></span>
+									<span class="small muted mono">{#if v.signature.method === 'uaepass'}{t(v.signature.environment === 'production' ? 'fl.evidence_uaepass' : 'fl.evidence_uaepass_test', { hash })}{:else}{t('fl.evidence', { typed: v.signature.typed_name, ip: v.signature.ip ?? '—', hash })}{/if}</span>
 								{/if}
 							</span>
 							<button class="btn sm icon ghost" aria-label="{t('fl.download')} {v.filename}" onclick={() => download(v)}><Icon name="download" size={16} /></button>

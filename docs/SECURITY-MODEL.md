@@ -461,6 +461,7 @@ and lists every problem it found:
 | Server → PostgreSQL | `DATABASE_URL` must use `sslmode=require`, `verify-ca` or `verify-full`, except a unix socket or a loopback address. Use `verify-full` with `sslrootcert=` when the database is on another machine you do not fully control. |
 | Server → AI, speech, Stripe | `AI_*_URL` and `STRIPE_API_URL` must be `https`, except loopback (a local gateway or test fake). |
 | Server → ASP, filing bridge | `https` only, public addresses only (`ALLOW_INSECURE_ASP` is for development). |
+| Server → UAE PASS | Its two `https` hosts only (`stg-id.uaepass.ae`, `id.uaepass.ae`); a local test double only with `ALLOW_INSECURE_ASP`. |
 | Server → SMTP | See the email settings: TLS is required. |
 
 Every outgoing HTTP call goes through one function (`AppState::outbound`), which refuses plain `http`

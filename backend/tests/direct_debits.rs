@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::{Json, Router, routing::get, routing::post};
-use common::{Browser, test_config};
+use common::{Browser, test_config, wait_any_blocked};
 use fiscenvo::bankfeeds::Bridge;
 use fiscenvo::{AppState, app, crypto};
 use http_body_util::BodyExt;
@@ -241,27 +241,6 @@ async fn active_mandate(adm: &mut Browser, fake: &Shared, mandates: &str, custom
     fake.lock().unwrap().mandates.insert(key, "active");
     assert_eq!(adm.ok("POST", &format!("{mandates}/{m}/status"), None).await["status"], "active");
     m
-}
-
-/// Waits until a session waits on a lock in a statement containing one of `needles`.
-async fn wait_any_blocked(db: &sqlx::PgPool, needles: &[&str]) {
-    for _ in 0..500 {
-        for needle in needles {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-                 AND wait_event_type = 'Lock' AND strpos(query, $1) > 0",
-            )
-            .bind(needle)
-            .fetch_one(db)
-            .await
-            .unwrap();
-            if waiting > 0 {
-                return;
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("nothing blocked on {needles:?}");
 }
 
 fn last(fake: &Shared, path: &str) -> Value {

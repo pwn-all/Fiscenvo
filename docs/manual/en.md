@@ -2716,7 +2716,9 @@ expenses, employees, projects, deals and contracts, which show the file on that 
   production or staging), then choose **UAE PASS** under **How to sign**. The signer opens the link, chooses **Sign
   with UAE PASS**, signs in the UAE PASS app and comes back to the link. The next time someone of your company opens
   the files, the signed PDF is added as the newest version: a qualified electronic signature, equal to a handwritten
-  one. A document UAE PASS returns that is not the one you sent is not kept, and the link can be signed again.
+  one. The file's history shows the name on the signer's UAE PASS certificate and the time UAE PASS stamped. A document UAE PASS returns that is not the one you sent is not kept, and the link can be signed again.
+  Changing the environment or the client id needs the client secret again: the saved one stays with the client it
+  was given for.
 - **Expiry date**: give a file an expiry date (an establishment card, a permit, a certificate). Owners and
   admins are emailed 60, 30 and 7 days before (the email gives a count, never the file), the bell shows how
   many expire within 60 days, **Files → Expiring** lists them, and automation rules can act on

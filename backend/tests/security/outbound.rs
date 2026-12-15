@@ -169,6 +169,30 @@ async fn ssrf_einvoicing_endpoint() {
     ceo.ok("PUT", &format!("{base}/einvoicing"), Some(json!({ "provider": "none" }))).await;
 }
 
+/// UAE PASS: only its two hosts. A plain http address on this machine (a test double) needs the development
+/// switch, so no admin can have the server post the client's secret to a service here.
+#[tokio::test]
+async fn ssrf_uaepass() {
+    let Some(w) = world_with(|c| c.allow_insecure_asp = false).await else { return };
+    let (ceo, cid) = w.owner("Ssrfpass", "Falcon Pass LLC").await;
+    let settings = format!("/api/companies/{cid}/uaepass/settings");
+    let t = trap().await;
+    for host in hosts() {
+        for url in [format!("https://{host}:{}", t.port), format!("http://{host}:{}", t.port)] {
+            let body = json!({ "base_url": url, "client_id": "client", "client_secret": "secret" });
+            let saved = fetch(&ceo, "PUT", &settings, Some(&body)).await;
+            assert_clean(&url, &saved);
+            assert_eq!(
+                (saved.status, saved.json["fields"]["base_url"].as_str()),
+                (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+                "{url}: {}",
+                saved.text()
+            );
+        }
+    }
+    assert_eq!(t.hits(), 0);
+}
+
 /// The company's own bank bridge: literal internal addresses are refused when saved, names that resolve
 /// to one when dialled.
 #[tokio::test]
