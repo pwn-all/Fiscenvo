@@ -46,7 +46,10 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
   module). The audit log records `virtual_account.created`, `virtual_account.closed` and
   `virtual_account.statement` with ids only.
 - A customer with a virtual account being opened, open or being closed cannot be deleted (`409 virtual_account_open`):
-  close it first, so no account stays open at the bank with nothing in the app to close it.
+  close it first, so no account stays open at the bank with nothing in the app to close it. A deletion and an opening
+  at the same moment take turns on the customer: either the opening comes first and the deletion is refused, or the
+  deletion does and the opening answers `404`. A deleted customer with a virtual account, open or closed, stays in
+  the trash rather than being purged after 30 days: its invoices printed that IBAN and its bank was told of it.
 - Rate limits: 30 opening, refreshing or closing requests per company and hour, 30 statements per hour.
 
 ## Setup

@@ -25,8 +25,9 @@ The settings are sealed with the company key (`dd_settings`); changes are audite
 A customer's page, **Statement of account** tab, lists its mandates. With the customer's signed mandate an owner or
 admin presses **Register a mandate** and goes through three steps:
 
-1. **Payer**: the account holder, the IBAN, company or individual, the identification (Emirates ID, passport, trade
-   licence or other) and its number, the customer number the bank shows with each debit, mobile and email.
+1. **Payer**: the account holder, the IBAN (a UAE one for a mandate in AED), company or individual, the
+   identification (Emirates ID, 15 digits from 784, dashes allowed; passport, trade licence or other) and its number,
+   the customer number the bank shows with each debit, mobile and email.
 2. **Amounts and dates**: up to a limit (with an optional least amount) or the same amount every time; how often;
    from (today or later) and until; what it pays for; and the signed form (a PDF, JPEG or PNG of at most 1 MB, saved
    in Files with the customer) where the bank asks for a scan.
@@ -37,7 +38,8 @@ approves it later: **Check status** (accountants up) and automation (every 15 mi
 and an approved mandate becomes **Active** with the scheme's mandate reference. An answer that never came leaves it
 **Not confirmed**: **Send again** repeats the registration under the same reference, or **Cancel mandate** gives it up.
 **Cancel mandate** (owners and admins) stops collections under it; tell the bank too when the customer did not cancel
-it there. A mandate registered through a sandbox connection never collects live, nor the other way round.
+it there. A cancelled mandate stays cancelled: a bank answer asked for before the cancellation and arriving after it
+is not applied. A mandate registered through a sandbox connection never collects live, nor the other way round.
 
 A mandate's IBAN is shown masked; everything the payer gave is sealed with the company key (`dd_mandates`).
 
@@ -67,15 +69,18 @@ automation only asks the bank for statuses. API tokens need the `full` scope for
 derives the bank's reference from it, so a repeated request is refused by the bank as a duplicate and answered with
 the first one's status. An instalment whose answer never came stays **Not confirmed** and is never due again by
 itself: once the bank has had nothing under its key for 15 minutes it becomes **Not received** and may be sent again,
-under the same key. Before anything is sent, the invoice must still owe what goes now plus what the bank may still
-collect (`409 invoice_owes_less`).
+under the same key. Each instalment is marked sent (with its own time) just before it leaves, one after the other,
+so one still waiting its turn is never taken for one the bank did not receive; a send stops starting new debits after
+8 minutes, inside the connection's 10-minute lease, and what is left stays due for the next **Send to the bank**.
+Before anything is sent, the invoice must still owe what goes now plus what the bank may still collect
+(`409 invoice_owes_less`).
 
 **The bank's answers** come with **Check status** (accountants up) and automation (every 15 minutes while the bank has
 an instalment):
 
 | Status | Meaning | What Fiscenvo does |
 | --- | --- | --- |
-| At the bank | Taken by the bank, waiting for the payer's bank | Payment reminders of the invoice are paused ("Direct debit in progress") |
+| At the bank | Taken by the bank, waiting for the payer's bank | Payment reminders of the invoice are paused ("Direct debit in progress"); a send the bank refused before taking anything (its limit, a wrong request) lifts that pause again when nothing else is at the bank |
 | Paid | The payer's bank paid it | A payment is recorded on the invoice: payment means 49 (direct debit), into the collection account, on the day the bank paid it (the first open day after a filed VAT period), reference `DD <bank's reference>`. The bank line then matches it like any recorded receipt ([BANK.md](BANK.md)) |
 | Returned unpaid | The payer's bank returned it (insufficient funds, closed account…), with the bank's code | The invoice stays open and its payment reminders go on at once |
 | Refused by the bank | The bank refused the instruction; nothing was debited | As returned unpaid |
@@ -83,7 +88,8 @@ an instalment):
 A paid instalment whose payment cannot be recorded (a closed period, or the invoice paid another way meanwhile) shows
 the reason; record it by hand. When a payment of the same amount was recorded on the invoice after the instalment was
 sent (most likely its bank line, matched by hand before the bank answered), it is not recorded a second time and the
-card asks to check it. When every instalment is final the collection is **Finished** and a new one may start.
+card asks to check it; that check holds for the version of the invoice the payment is written on, so a bank line
+matched at the same moment is seen too. When every instalment is final the collection is **Finished** and a new one may start.
 **Cancel collection** (accountants up) cancels what is not sent yet; never while the bank has (or may have) an
 instalment (`409 collection_at_bank`).
 
@@ -92,9 +98,12 @@ instalment (`409 collection_at_bank`).
 - Owners and admins register mandates and send collections; accountants request collections and check statuses;
   every member of the sales area sees them. The routes are in the sales area and also need the bank area
   (`access.rs`).
-- Collections, mandates and settings are sealed with the company key and re-sealed by key rotation; backups carry them
+- Collections, mandates and settings are sealed with the company key and re-sealed by key rotation; a bank answer
+  that arrives after a rotation is refused (`409 key_rotated`) rather than sealed with the old key, and the record stays
+  as it was (not confirmed, or at the bank) for the next **Check status**. Backups carry them
   (a restored company knows what the bank already has, and the idempotency keys stay the same). A deleted customer
-  with mandates stays in the trash rather than being purged after 30 days, so what banks were told is never lost.
+  with mandates stays in the trash rather than being purged after 30 days, so what banks were told is never lost; the
+  signed form a mandate names is not deleted from Files (`409 file_in_use`), whatever the mandate's status.
 - The audit trail holds ids and counts only: `direct_debit.mandate_sent`, `direct_debit.mandate_status`,
   `direct_debit.mandate_cancelled`, `direct_debit.requested`, `direct_debit.sent`, `direct_debit.paid`,
   `direct_debit.unpaid`, `direct_debit.cancelled`, `direct_debit.settings_saved`, and the approvals' own rows.

@@ -104,6 +104,11 @@ pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid
     if kind == "expense" {
         crate::ledger::ensure_not_sold_id(&mut tx, ctx, id).await?;
     }
+    // After its row is locked by the update: a virtual account being opened for it either committed first and is
+    // seen here, or waits and finds it deleted.
+    if kind == "customer" {
+        crate::virtual_accounts::ensure_none_live(&mut tx, ctx, id).await?;
+    }
     if kind == "file" || kind == "folder" {
         // Its public links stop with it (files.rs "Links"); restoring it does not bring them back.
         sqlx::query(
@@ -283,9 +288,11 @@ pub async fn restore(
 pub async fn purge(db: &PgPool) -> AppResult<u64> {
     let mut total = 0;
     for table in [
-        // One with direct-debit mandates stays in the trash: its mandates and collections are what banks were told.
+        // One with direct-debit mandates or virtual accounts (closed ones too) stays in the trash: they are what banks
+        // were told, and its invoices printed the virtual IBAN; one still open would have nothing left to close it.
         "DELETE FROM customers c WHERE c.deleted_at < now() - interval '30 days' \
-         AND NOT EXISTS (SELECT 1 FROM dd_mandates m WHERE m.customer_id = c.id) RETURNING id",
+         AND NOT EXISTS (SELECT 1 FROM dd_mandates m WHERE m.customer_id = c.id) \
+         AND NOT EXISTS (SELECT 1 FROM virtual_accounts v WHERE v.customer_id = c.id) RETURNING id",
         // What went to a purged customer (statements, reminder letters, its portal link on WhatsApp) goes with it: a
         // backup's rows may only refer to its own records (`backup::restore` refuses the file otherwise).
         "DELETE FROM sales_emails s WHERE s.doc_kind = 'customer' \

@@ -242,7 +242,9 @@ Fiscenvo uses it for UAE IBANs (`AE…`, the central bank's records behind the b
   environment is never reused once the connection offering the check is live (nor the other way round).
 - **Off switch.** Owners and admins turn IBAN checks with the bank off in Settings (the supplier verification policy
   card: `PUT /tax-settings/iban-checks { off }`, API tokens `full`, audited as `verification.iban_checks_updated`):
-  the button goes, `POST …/iban-check` answers `409 iban_checks_off`, and the answers already kept stay.
+  the button goes, `POST …/iban-check` answers `409 iban_checks_off`, and the answers already kept stay. The switch and
+  the rest of the policy (`PUT /tax-settings/verification`, which keeps the switch unless it names it) are each written
+  over the policy as stored, one save at a time, so two admins saving both at once never undo each other.
 - **Payments.** "Send through your bank" lists the suppliers whose latest check warns and asks the owner or admin to
   confirm them ([BANK-PAYMENTS.md](BANK-PAYMENTS.md#sending-a-batch)).
 - **Access.** API tokens read the state with any scope and need `full` to ask the bank (`iban-check`, like every

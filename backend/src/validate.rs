@@ -176,6 +176,11 @@ pub fn fold(s: &str) -> String {
 }
 
 /// Strips spaces and upper-cases identifiers users like to type with separators.
+/// An Emirates ID number as written without spaces or dashes: 15 digits from 784.
+pub fn is_emirates_id(s: &str) -> bool {
+    s.len() == 15 && s.starts_with("784") && digits(s)
+}
+
 pub fn compact_upper(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace() && *c != '-').map(|c| c.to_ascii_uppercase()).collect()
 }

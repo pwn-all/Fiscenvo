@@ -843,6 +843,53 @@ async fn iban_checks_with_the_bank() {
     .await
     .unwrap();
     assert_eq!(audit, vec![r#"{"off": true}"#.to_string()]);
+    // Switched off by one admin while another saves the policy: neither edit undoes the other.
+    let sealed_off: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM supplier_check_settings WHERE company_id = $1::uuid")
+            .bind(&cid)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    ceo.ok("PUT", &switch, Some(json!({ "off": false }))).await;
+    // The switch's write, as it commits: the policy's lock taken and the row written.
+    let mut switching = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("supplier_check_settings:{cid}"))
+        .execute(&mut *switching)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE supplier_check_settings SET data = $2 WHERE company_id = $1::uuid")
+        .bind(&cid)
+        .bind(&sealed_off)
+        .execute(&mut *switching)
+        .await
+        .unwrap();
+    let (mut admin, path) = (ceo.clone(), policy.clone());
+    let saving = tokio::spawn(async move {
+        admin.call("PUT", &path, Some(json!({ "responsibilities": "The reviewer checks every IBAN." }))).await
+    });
+    for n in 0.. {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' \
+             AND (strpos(query, 'FROM supplier_check_settings') > 0 OR strpos(query, 'pg_advisory_xact_lock') > 0)",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        assert!(n < 500, "the policy's save never waited");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    switching.commit().await.unwrap();
+    assert_eq!(saving.await.unwrap().0, StatusCode::OK);
+    let p = ceo.ok("GET", &policy, None).await;
+    assert_eq!(
+        (p["iban_checks_off"].as_bool(), p["responsibilities"].as_str()),
+        (Some(true), Some("The reviewer checks every IBAN.")),
+        "{p}"
+    );
     ceo.ok("PUT", &switch, Some(json!({ "off": false }))).await;
     assert_eq!(viewer.ok("GET", &check, None).await["available"], true);
 

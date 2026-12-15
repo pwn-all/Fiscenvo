@@ -59,7 +59,7 @@ const EVENT_CALLS: usize = 10;
 const EVENTS_PER_CALL: usize = 500;
 /// A sync stops starting bridge calls after this long and resumes next time: its 10-minute lease
 /// (`crate::try_lock`) must outlast it, or a second sync could overwrite the sealed row.
-const SYNC_BUDGET: Duration = Duration::from_secs(8 * 60);
+pub(crate) const SYNC_BUDGET: Duration = Duration::from_secs(8 * 60);
 
 pub const ROTATED: &[Rotated] = &[
     Rotated {

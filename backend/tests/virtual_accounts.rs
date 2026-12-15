@@ -443,6 +443,72 @@ async fn virtual_accounts_through_the_bridge() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("virtual_account_changed")));
     assert_eq!(ceo.ok("GET", &dva, None).await["virtual_account"]["status"], "closed");
 
+    // --- Deleted while its virtual account is being opened: the deletion waits and is refused -----------------------
+    let palm = customer(&mut ceo, &base, "Palm Stores").await;
+    let pva = format!("{base}/customers/{palm}/virtual-account");
+    fake.lock().unwrap().mode = "pending".into();
+    // Another opening, not committed yet, holds the customer's live slot: this one waits right before its insert.
+    let mut held = db.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO virtual_accounts (id, company_id, customer_id, status, data) \
+         VALUES ($1, $2::uuid, $3::uuid, 'pending', '\\x00')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(base.rsplit('/').next().unwrap())
+    .bind(&palm)
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let (mut owner, path, body) = (ceo.clone(), pva.clone(), open.clone());
+    let opening = tokio::spawn(async move { owner.call("POST", &path, Some(body)).await });
+    common::wait_blocked(&db, 1, "INSERT INTO virtual_accounts").await;
+    let (mut a, path) = (acct.clone(), format!("{base}/customers/{palm}"));
+    let deleting = tokio::spawn(async move { a.call("DELETE", &path, None).await });
+    // The deletion is done, or waits for the opening.
+    for n in 0.. {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' \
+             AND strpos(query, 'UPDATE customers SET deleted_at') > 0",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if deleting.is_finished() || waiting > 0 {
+            break;
+        }
+        assert!(n < 500, "the deletion neither ended nor waited");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    held.rollback().await.unwrap();
+    let ((opened, v), (status, err)) = (opening.await.unwrap(), deleting.await.unwrap());
+    assert_eq!((opened, v["status"].as_str()), (StatusCode::OK, Some("pending")), "{v}");
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("virtual_account_open")));
+    assert_eq!(ceo.ok("GET", &pva, None).await["virtual_account"]["status"], "pending", "its customer is still there");
+    fake.lock().unwrap().mode = String::new();
+    // A customer with a closed virtual account is deleted, but never purged (its invoices printed the IBAN); nor is
+    // one trashed with its account open all the same (an older deletion).
+    ceo.ok("DELETE", &format!("{base}/customers/{desert}"), None).await;
+    let both = [palm.as_str(), desert.as_str()];
+    sqlx::query("UPDATE customers SET deleted_at = now() - interval '31 days' WHERE id::text = ANY($1)")
+        .bind(both)
+        .execute(&db)
+        .await
+        .unwrap();
+    fiscenvo::trash::purge(&db).await.unwrap();
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT customer_id) FROM virtual_accounts WHERE customer_id::text = ANY($1)",
+    )
+    .bind(both)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(kept, 2, "the customers and their virtual accounts stay");
+    sqlx::query("UPDATE customers SET deleted_at = NULL WHERE id::text = ANY($1)")
+        .bind(both)
+        .execute(&db)
+        .await
+        .unwrap();
+
     // --- Refused: nothing is left behind; not supported: hidden for a day ---------------------------------------------
     let rose = customer(&mut ceo, &base, "Rose Cafe").await;
     let rva = format!("{base}/customers/{rose}/virtual-account");
