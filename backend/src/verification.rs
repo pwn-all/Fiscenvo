@@ -479,13 +479,15 @@ impl Assessment {
 }
 
 /// What assessing purchases reads, loaded once: the profiles, their checks, and the booked purchases from a year before
-/// the first day assessed, by supplier: the company's own and, for a VAT group member, the other members' (`GroupSupply`,
-/// marked `true`), which count for its days in the group (`in_group`).
+/// the first day assessed, by supplier: the company's own and, for a VAT group member, the other members' (`GroupSupply`),
+/// each marked `true` when the group received it (a member's day in it): those count for its days in the group
+/// (`group_days`), the others for its days outside.
 pub struct Assessor {
     profiles: Vec<Profile>,
     checks: Vec<Check>,
     volumes: HashMap<String, Vec<(Uuid, Date, Decimal, bool)>>,
-    in_group: Option<crate::vat_group::Member>,
+    /// Its days in its VAT group (`vat_group::days`).
+    group_days: Vec<(Date, Date)>,
 }
 
 /// A VAT group member's purchase from a supplier with a TRN, dated in its membership. The group is one taxable person
@@ -559,14 +561,18 @@ impl Assessor {
         // per return or list.
         let purchases = crate::expenses::load_range(st, ctx, Some(since), None).await?;
         let profiles = crate::suppliers::load_all(st, ctx).await?;
+        let (group_days, _) = crate::vat_group::days(st, ctx).await?;
+        let grouped = |day: Date| group_days.iter().any(|(a, b)| *a <= day && day <= *b);
+        // Each purchase is received by the taxable person of its day: the group for a member's days in it, else the
+        // company itself (Executive Regulation Art. 12(1)(e)).
         let mut volumes: HashMap<String, Vec<(Uuid, Date, Decimal, bool)>> = HashMap::new();
         for e in purchases.iter().filter(|e| counts(&e.data)) {
             if let Some(day) = v::parse_date(&e.data.date).filter(|d| *d >= since) {
-                volumes.entry(key(&profiles, &e.data)).or_default().push((e.id, day, e.data.totals().net_aed, false));
+                let row = (e.id, day, e.data.totals().net_aed, grouped(day));
+                volumes.entry(key(&profiles, &e.data)).or_default().push(row);
             }
         }
-        let in_group = crate::vat_group::load(st, ctx).await?.and_then(|g| g.member(ctx.id).cloned());
-        if in_group.is_some() {
+        if !group_days.is_empty() {
             let kept: Vec<GroupSupply>;
             let others = match group {
                 Some(g) => g,
@@ -575,27 +581,30 @@ impl Assessor {
                     &kept
                 }
             };
-            for o in others.iter().filter(|o| o.company != ctx.id && o.date >= since) {
+            // The shares of consecutive returns each keep the 12 months before their days: each purchase once.
+            let mut seen = HashSet::new();
+            for o in others.iter().filter(|o| o.company != ctx.id && o.date >= since && seen.insert(o.id)) {
                 let key = crate::suppliers::payee(&profiles, Some(&o.trn), "")
                     .map_or_else(|| format!("trn:{}", o.trn), |p| p.id.to_string());
                 volumes.entry(key).or_default().push((o.id, o.date, o.net, true));
             }
         }
-        Ok(Self { profiles, checks: load_checks(st, ctx, None).await?, volumes, in_group })
+        Ok(Self { profiles, checks: load_checks(st, ctx, None).await?, volumes, group_days })
     }
 
-    /// The supplier's supplies in `[from, to)`, but for purchase `skip`; the other VAT group members' when `group`.
+    /// The supplier's supplies in `[from, to)`, but for purchase `skip`, to the taxable person of the day assessed: the
+    /// VAT group's (every member's in its days in it) when `group`, else the company's outside the group.
     fn volume(&self, key: &str, from: Date, to: Date, skip: Uuid, group: bool) -> Decimal {
         let rows = self.volumes.get(key).map(Vec::as_slice).unwrap_or_default();
-        let counted = |(id, d, _, other): &&(Uuid, Date, Decimal, bool)| {
-            *id != skip && from <= *d && *d < to && (group || !other)
+        let counted = |(id, d, _, grouped): &&(Uuid, Date, Decimal, bool)| {
+            *id != skip && from <= *d && *d < to && *grouped == group
         };
         rows.iter().filter(counted).map(|(_, _, net, _)| *net).sum()
     }
 
     /// In its VAT group on `day`: the other members' purchases count.
     fn grouped(&self, day: Date) -> bool {
-        self.in_group.as_ref().is_some_and(|m| m.covers(day))
+        self.group_days.iter().any(|(a, b)| *a <= day && day <= *b)
     }
 
     pub fn assess(&self, id: Uuid, d: &ExpenseData) -> Assessment {
@@ -1661,27 +1670,22 @@ mod tests {
     /// A VAT group is one taxable person (Executive Regulation Art. 12): another member's purchases from the supplier in
     /// its membership count in the supplies received from it (Decision 13/2026 Art. 6(2)), for the member's days in the
     /// group only. AED 5,000 bought on 1 December after 96,000 by another member and 4,000 of its own: 100,000, not over
-    /// the limit; 0.01 more is.
+    /// the limit; 0.01 more is. Its own purchases before it joined, or in the group once it left, were another taxable
+    /// person's supplies (Art. 12(1)(e)): they do not count.
     #[test]
     fn a_groups_purchases_from_a_supplier_count_together() {
         let key = "trn:100000000005003".to_string();
-        let member = |left: &str| crate::vat_group::Member {
-            company: Uuid::nil(),
-            joined: "2026-01-01".into(),
-            left: Some(left.into()),
-            trn: None,
-            fta_set: false,
-        };
-        let assessor = |other: &str, left: &str| {
+        let assessor = |other: &str, own: (&str, &str), days: (&str, &str)| {
+            let (a, b) = (d(days.0), d(days.1));
             let rows = vec![
                 (Uuid::now_v7(), d("2026-11-01"), aed(other), true),
-                (Uuid::now_v7(), d("2026-11-02"), aed("4000"), false),
+                (Uuid::now_v7(), d(own.0), aed(own.1), a <= d(own.0) && d(own.0) <= b),
             ];
             Assessor {
                 profiles: vec![],
                 checks: vec![],
                 volumes: HashMap::from([(key.clone(), rows)]),
-                in_group: Some(member(left)),
+                group_days: vec![(a, b)],
             }
         };
         let p = purchase(|e| {
@@ -1689,13 +1693,19 @@ mod tests {
             e.supplier_trn = Some("100000000005003".into());
         });
         let need = |a: Assessor| a.assess(Uuid::now_v7(), &p);
-        let at = need(assessor("96000", "2027-12-31"));
+        let member = ("2026-01-01", "2027-12-31");
+        let at = need(assessor("96000", ("2026-11-02", "4000"), member));
         assert_eq!((at.previous, at.need), (aed("100000"), Level::None));
-        let over = need(assessor("96000.01", "2027-12-31"));
+        let over = need(assessor("96000.01", ("2026-11-02", "4000"), member));
         assert_eq!((over.previous, over.need), (aed("100000.01"), Level::Standard));
-        // Bought the day after it left: its own supplies only.
-        let gone = need(assessor("96000.01", "2026-11-30"));
-        assert_eq!((gone.previous, gone.need), (aed("4000"), Level::None));
+        // Bought the day after it left: its own supplies outside the group only, none.
+        let gone = need(assessor("96000.01", ("2026-11-02", "4000"), ("2026-01-01", "2026-11-30")));
+        assert_eq!((gone.previous, gone.need), (aed("0"), Level::None));
+        // Joined on 15 November: its own 120,000 of October were its own supplies, not the group's.
+        let joined = need(assessor("0", ("2026-10-01", "120000"), ("2026-11-15", "2027-12-31")));
+        assert_eq!((joined.previous, joined.need), (aed("0"), Level::None));
+        let outside = need(assessor("0", ("2026-10-01", "120000"), ("2027-01-01", "2027-12-31")));
+        assert_eq!((outside.previous, outside.need), (aed("120000"), Level::Standard));
     }
 
     /// Checks outlive a deleted profile (docs/SUPPLIERS.md): its purchases stay covered by them, from their day.
@@ -1703,7 +1713,7 @@ mod tests {
     fn a_check_outlives_its_deleted_profile() {
         let gone = Uuid::now_v7();
         let checks = vec![check(gone, "2026-10-01", false)];
-        let a = Assessor { profiles: Vec::new(), checks, volumes: HashMap::new(), in_group: None };
+        let a = Assessor { profiles: Vec::new(), checks, volumes: HashMap::new(), group_days: vec![] };
         let supply = SupplyCheck {
             commercial_reason: Some("Our regular wholesaler".into()),
             market_price: true,
@@ -1734,8 +1744,12 @@ mod tests {
         let checks = vec![check(id, "2026-10-01", true), check(id, "2026-12-31", false)];
         let enhanced_id = checks[0].id;
         let large = profile(Some(aed("400000")));
-        let a =
-            Assessor { profiles: vec![profile(Some(aed("400000")))], checks, volumes: HashMap::new(), in_group: None };
+        let a = Assessor {
+            profiles: vec![profile(Some(aed("400000")))],
+            checks,
+            volumes: HashMap::new(),
+            group_days: vec![],
+        };
         let s = a.state(&large, d("2027-09-15"));
         assert_eq!((s["sufficient"].as_bool(), s["valid_until"].as_str()), (Some(true), Some("2027-09-30")), "{s}");
         assert_eq!(s["due_soon"], true);

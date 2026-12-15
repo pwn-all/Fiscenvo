@@ -2935,6 +2935,61 @@ async fn a_cash_blocked_bill_paid_by_bank_waits_for_verification() {
     assert_eq!(balance(&mut b, &base, "2027-04-01", "1310").await, "0.00");
 }
 
+/// The same bill paid by bank transfer only in the next period, its own return filed meanwhile: the return of the
+/// payment claims its input tax, so that return lists it as unverified (FTA Decision 13/2026), not the filed one.
+#[tokio::test]
+async fn a_cash_blocked_bill_is_listed_unverified_where_it_claims_its_input_tax() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let body = json!({ "date": "2027-01-15", "supplier_name": "Echo Trading", "supplier_trn": "100000000005003",
+        "description": "Goods", "category": "cost_of_sales", "currency": "AED", "net_amount": "120000", "vat_amount": "6000",
+        "treatment": "standard", "document_number": "E-C2", "due_date": "2027-05-15", "intended_payment_method": "cash" });
+    let bill = id(&b.ok("POST", &format!("{base}/expenses"), Some(body)).await);
+    let listed = |r: &Value| refs_of(r, "input_tax_supplier_unverified").is_some_and(|x| x.1.contains(&bill));
+    let q1 = format!("{base}/filings/vat/2027-01-01");
+    assert!(!listed(&b.ok("GET", &q1, None).await), "nothing claimed while it is to be paid in cash");
+    file_vat(&mut b, &base, "2027-01-01", "2027-04-15").await;
+    let paid = json!({ "date": "2027-04-20", "amount": "126000", "method": "bank_transfer" });
+    b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(paid)).await;
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2027-04-01"), None).await;
+    assert!(listed(&q2), "{}", q2["checks"]);
+    assert_eq!(q2["unverified_input_tax"], "6000.00");
+}
+
+/// B177 with a quarter that recovers nothing of residual input tax: Q4 2026 has 100 taxable input tax, Q1 2027 100
+/// exempt and an unverified purchase with 1,000 residual VAT, at 0% that quarter. Its hold is recorded at nil when Q1
+/// is filed, so its 500 share of the year's 50% wash-up waits for its checks in the April return.
+#[tokio::test]
+async fn a_hold_at_nil_keeps_its_wash_up_share_waiting() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": true });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let buy = |date: &str, net: &str, vat: &str, attribution: &str, supplier: (&str, &str)| {
+        json!({ "date": date, "supplier_name": supplier.0, "supplier_trn": supplier.1, "description": "Goods",
+            "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard",
+            "recoverable_percent": "100", "attribution": attribution, "document_number": format!("{}-{date}", supplier.0) })
+    };
+    let gulf = ("Gulf Supplies", "100999888700003");
+    b.ok("POST", &format!("{base}/expenses"), Some(buy("2026-10-05", "2000", "100", "taxable", gulf))).await;
+    b.ok("POST", &format!("{base}/expenses"), Some(buy("2027-01-05", "2000", "100", "exempt", gulf))).await;
+    let echo = ("Echo Trading", "100000000005003");
+    let held = id(&b
+        .ok("POST", &format!("{base}/expenses"), Some(buy("2027-01-06", "20000", "1000", "residual", echo)))
+        .await);
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert!(refs_of(&q1, "input_tax_deferred").is_some_and(|x| x.1.contains(&held)), "{}", q1["checks"]);
+    file_vat(&mut b, &base, "2027-01-01", "2027-04-15").await;
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2027-04-01"), None).await;
+    let r = &q2["vat"]["recovery"];
+    let n =
+        |v: &Value| v.as_str().and_then(|x| x.parse::<rust_decimal::Decimal>().ok()).map(|x| x.normalize().to_string());
+    assert_eq!(
+        (n(&r["annual"]["adjustment"]), n(&r["annual"]["deferred"]), n(&r["adjustment"])),
+        (Some("500".into()), Some("500".into()), Some("0".into())),
+        "{r}"
+    );
+}
+
 /// Input tax deferred until verified and never released by the two returns that could take it is listed in every later
 /// return (`deferred_input_tax_expired`) until marked handled (a voluntary disclosure, or given up): with a reason,
 /// audited, and taken back.

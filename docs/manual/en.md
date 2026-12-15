@@ -2086,15 +2086,23 @@ approves a group return, each member's own books and bills show what the group r
 share of the group's yearly adjustments; a member that leaves keeps that for its purchases from its time in the group
 and uses its own percentage after. The tax year that ends when it leaves belongs to the group: the member's own next
 return does not wash it up again, and when the group's return washes that year up, the member that left keeps its
-share of it (read with its owner's key or permission, like the other members) and its books post it.
+share of it (read with its owner's key or permission, like the other members) and its books post it. Each member's
+books post only the group's figures for a year the group washes up, never their own as well. When the whole group
+ends (the representative leaves), the group's last return washes its last year up on its last day.
+
+A member that joins or leaves on a day the FTA set within a VAT period files its own return for its other days of
+that period: its tax calendar, the return and its export show those days. Input VAT deferred until the supplier is
+verified is released by whichever part of the next period is still open when the checks are done, whether the
+group's or the member's own return is filed first.
 
 A member's backup restored into a new company keeps its books as they were: what the group's approved returns gave it,
 what the group's filed returns deferred until the supplier is verified, and the periods they closed. The restored company is not
 in the group; register it again from the first period not filed yet.
 
 The group is one taxable person for supplier checks too (FTA Decision 13/2026): what the members bought from a
-supplier together decides whether a purchase from it needs checks, in the group's return and, once that return is
-approved, on each member's own screens.
+supplier while in the group decides whether a purchase from it needs checks, in the group's return and, once that
+return is approved, on each member's own screens. A member's purchases from before it joined count only for its own
+days outside the group.
 
 On the same page, **Intercompany reconciliation** compares what each company owes the other on the report date and
 lists documents that only one side recorded; **Create purchase draft** puts a sale into the buyer's purchases inbox

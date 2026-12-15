@@ -1831,7 +1831,9 @@ Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_b
 The filing also answers `ct_errors` (Corporate Tax), `offer_close_books` (a filed Corporate Tax return while the books
 are open to its period's end: that day), `deferred_input_tax` and `released_input_tax` (VAT, under the deferral of
 unverified input VAT). `GET /filings` periods carry `outstanding` for a filed return in the FTA account (a filed one
-still owing is `due`, then `overdue`), and the overview a `registration` block:
+still owing is `due`, then `overdue`); a VAT group member's own return of a period it joined or left within (a day
+the FTA set) carries `reporting_start` and `reporting_end`, the days it reports, in `GET /filings`, the filing and its
+export's `period` (the period's first day stays its address); and the overview a `registration` block:
 `{registered, from, to, supplies, expenses, upcoming, status: "required" | "expected" | "voluntary" |
 "deregistration_due" | null, since?, apply_by?}` (members reaching sales and purchases; [TAX-FILING.md](TAX-FILING.md#registration-thresholds)).
 

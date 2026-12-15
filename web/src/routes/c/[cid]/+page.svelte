@@ -312,7 +312,7 @@
 					<div class="row">
 						{#if profile?.trn}<span class="chip glass">TRN ··{profile.trn.slice(-4)}</span>{/if}
 						{#if vat}
-							<span class="chip glass">{t('tx.period', { from: date(vat.period_start), to: date(vat.period_end) })}</span>
+							<span class="chip glass">{t('tx.period', { from: date(vat.reporting_start ?? vat.period_start), to: date(vat.reporting_end ?? vat.period_end) })}</span>
 							<span class="chip glass">{t('tx.due', { date: date(vat.due_date) })}</span>
 						{/if}
 					</div>

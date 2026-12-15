@@ -22,7 +22,7 @@
 <a class="list-item row" href="/c/{cid}/tax/{f.kind}/{f.period_start}">
 	<span class="grow stack tight">
 		<span class="strong">
-			{#if showKind}{f.kind === 'vat' ? t('tx.vat_return') : f.kind === 'excise' ? t('tx.excise_return') : t('tx.ct_return')} · {/if}{t('tx.period', { from: date(f.period_start), to: date(f.period_end) })}
+			{#if showKind}{f.kind === 'vat' ? t('tx.vat_return') : f.kind === 'excise' ? t('tx.excise_return') : t('tx.ct_return')} · {/if}{t('tx.period', { from: date(f.reporting_start ?? f.period_start), to: date(f.reporting_end ?? f.period_end) })}
 		</span>
 		<span class="small muted">{t('tx.due', { date: date(f.due_date) })}{#if left} · <span class:late={f.days_left < 0}>{left}</span>{/if}{#if f.status === 'filed' && Number(f.outstanding)} · <span class="late">{t('fa.outstanding')}: {money(f.outstanding ?? '0')}</span>{/if}</span>
 	</span>

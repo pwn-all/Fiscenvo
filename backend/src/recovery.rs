@@ -67,12 +67,16 @@ pub struct Settings {
     /// The company makes exempt supplies too: the purchase form asks what each purchase is used for.
     pub exempt_supplies: bool,
     pub ecommerce: Vec<Ecommerce>,
+    /// The company's VAT group membership as year ends (`vat_group::Group::boundaries`): the day before it joined and
+    /// its last day. Its tax years in between are the group's: the group's return washes their purchases up, not the
+    /// company's own (Art. 12(1)(g), 55(4)(b)-(c); `group_year`).
     #[serde(skip)]
     pub membership: Vec<YearEnd>,
-    /// A member other than the representative left its VAT group that day: the tax year ending then was the group's,
-    /// whose wash-up takes its purchases of those days, not the member's own return (Art. 55(4)(c); Decree-Law Art. 14).
+    /// Seen as the VAT group (the representative's settings over every member's documents, `filings::group_inputs`):
+    /// its tax years are its own, and its last one ends with the group, whose final return washes it up (the group is
+    /// deregistered: Art. 11(1)(d), 55(4)(a)).
     #[serde(skip)]
-    pub left_group: Option<Date>,
+    pub as_group: bool,
     /// An FTA approval to recover residual input tax at another percentage.
     pub special: Option<Special>,
     /// Tax years that end early (Art. 55(4)-(5), 58(13)).
@@ -246,9 +250,28 @@ impl Settings {
         self.special.as_ref().filter(|s| s.covers(start))
     }
 
-    /// The tax year ending on `d` ends with deregistration: there is no next one.
+    /// The tax year ending on `d` ends with deregistration: there is no next one. A VAT group's ends with the group.
+    // shortcut: a share of a group's last wash-up still deferred until verified on its last day has no later group
+    // return to report its release (the members' own returns leave the group's years out); recovered by a voluntary
+    // disclosure by hand (docs/TAX-FILING.md), until a group that ended needs more.
     fn deregistered_on(&self, d: Date) -> bool {
         self.year_ends.iter().any(|y| y.reason == "deregistration" && v::parse_date(&y.date) == Some(d))
+            || (self.as_group && self.membership_cut(d, "tax_group_left"))
+    }
+
+    /// `membership` cuts a tax year on `d` for `reason`.
+    fn membership_cut(&self, d: Date, reason: &str) -> bool {
+        self.membership.iter().any(|y| y.reason == reason && v::parse_date(&y.date) == Some(d))
+    }
+
+    /// Tax year `y` was the company's VAT group's (its days in the group, `membership`): the group's returns report its
+    /// wash-up and the shares of it released later, not the company's own. Never seen as the group (`as_group`).
+    fn group_year(&self, y: (Date, Date)) -> bool {
+        let day =
+            |reason: &str| self.membership.iter().find(|m| m.reason == reason).and_then(|m| v::parse_date(&m.date));
+        !self.as_group
+            && day("tax_group_joined").is_some_and(|before| before < y.0)
+            && day("tax_group_left").is_none_or(|last| y.0 <= last)
     }
 
     /// The first day whose figures or entries differ between `self` and `other`, with the field that moves it.
@@ -305,8 +328,6 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
     };
     if let Some(group) = crate::vat_group::load(st, ctx).await? {
         s.membership = group.boundaries(ctx.id);
-        let left = group.member(ctx.id).and_then(|m| m.left.as_deref()).and_then(v::parse_date);
-        s.left_group = left.filter(|_| group.representative != ctx.id);
     }
     Ok(s)
 }
@@ -1071,8 +1092,15 @@ fn deferred_shares(
         return Vec::new();
     }
     let shares = purchase_shares(s, cal, docs, y, w);
+    // Only the input tax the supplier charged waits for its checks: the reverse charge's part of the share is the
+    // buyer's own (`verification::Assessment::vat`), as in the purchase's own deferral.
+    let supplier = |e: &StoredExpense, share: Decimal| {
+        let standard: Decimal = e.data.parts().iter().filter(|d| d.treatment == "standard").map(residual_of_line).sum();
+        let all = residual_of(e);
+        if standard == all { share } else { round2(share * standard / all) }
+    };
     held.iter()
-        .filter_map(|e| Some((e.id, e.deferral?.until, *shares.get(&e.id)?)))
+        .filter_map(|e| Some((e.id, e.deferral?.until, supplier(e, *shares.get(&e.id)?))))
         .filter(|x| !x.2.is_zero())
         .collect()
 }
@@ -1090,7 +1118,7 @@ fn released_shares(
     let years: BTreeSet<(Date, Date)> =
         docs.expenses.iter().filter(released).filter_map(|e| e.data.tax_point()).map(|d| tax_year(s, cal, d)).collect();
     let mut out = Vec::new();
-    for y in years.into_iter().filter(|y| s.left_group != Some(y.1)) {
+    for y in years.into_iter().filter(|y| !s.group_year(*y)) {
         let Some(w) = annual(s, cal, docs, y) else { continue };
         for (id, until, amount) in deferred_shares(s, cal, docs, y, &w) {
             out.extend(until.filter(|u| start <= *u && *u <= end).map(|u| (id, u, amount, y.1)));
@@ -1126,16 +1154,22 @@ pub(crate) fn group_adjustments(
     if let Some(y) = year_reported_in(s, cal, start, end)
         && let Some(w) = annual(s, cal, docs, y)
     {
-        // A share deferred until verified is reported with the purchase's release (below).
-        let held: BTreeSet<Uuid> = deferred_shares(s, cal, docs, y, &w).into_iter().map(|x| x.0).collect();
+        // A share deferred until verified is reported with the purchase's release (below), its reverse charge's part now.
+        let held: BTreeMap<Uuid, Decimal> =
+            deferred_shares(s, cal, docs, y, &w).into_iter().map(|x| (x.0, x.2)).collect();
         let (on, memo) =
             (reported_on(s, cal, y.1), format!("Input VAT annual adjustment (VAT group), tax year to {}", y.1));
-        out.extend(
-            purchase_shares(s, cal, docs, y, &w)
-                .into_iter()
-                .filter(|(id, _)| !held.contains(id))
-                .map(|(id, amount)| GroupAdjustment { id, on, capital: false, memo: memo.clone(), amount }),
-        );
+        out.extend(purchase_shares(s, cal, docs, y, &w).into_iter().filter_map(|(id, share)| {
+            let amount = share - held.get(&id).copied().unwrap_or_default();
+            let memo = memo.clone();
+            (!held.contains_key(&id) || !amount.is_zero()).then_some(GroupAdjustment {
+                id,
+                on,
+                capital: false,
+                memo,
+                amount,
+            })
+        }));
     }
     for (id, on, amount, year_end) in released_shares(s, cal, docs, start, end) {
         let memo = format!("Input VAT annual adjustment (VAT group) released on verification, tax year to {year_end}");
@@ -1150,7 +1184,11 @@ pub(crate) fn group_adjustments(
 
 /// A purchase's residual input tax as the apportionment counts it (`Docs::input_tax`): its lines used for both.
 fn residual_of(e: &StoredExpense) -> Decimal {
-    e.data.parts().iter().filter(|d| d.attribution == "residual").map(|d| d.totals().residual_vat_aed).sum()
+    e.data.parts().iter().map(residual_of_line).sum()
+}
+
+fn residual_of_line(d: &crate::expenses::ExpenseData) -> Decimal {
+    if d.attribution == "residual" { d.totals().residual_vat_aed } else { Decimal::ZERO }
 }
 
 /// The percentage residual input tax is finally recovered at for the tax year `y`: an approved alternative method's,
@@ -1338,9 +1376,8 @@ pub struct Figures {
 pub fn for_return(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date) -> Option<Figures> {
     let used = s.exempt_supplies
         || docs.expenses(start, end).any(|e| e.data.parts().iter().any(|d| d.attribution != "taxable"));
-    let annual = year_reported_in(s, cal, start, end)
-        .filter(|y| s.left_group != Some(y.1))
-        .and_then(|y| annual(s, cal, docs, y));
+    let annual =
+        year_reported_in(s, cal, start, end).filter(|y| !s.group_year(*y)).and_then(|y| annual(s, cal, docs, y));
     let capital_assets: Vec<CapitalAdjustment> =
         capital_adjustments(s, cal, docs, |on| start <= on && on <= end).into_iter().map(|x| x.1).collect();
     let released = round2(released_shares(s, cal, docs, start, end).iter().map(|x| x.2).sum());
@@ -1392,15 +1429,17 @@ pub(crate) fn postings_net_of_assets(
             lines: vec![PostLine::debit(debit, amount.abs()), PostLine::credit(credit, amount.abs())],
         }
     };
-    let starts: BTreeSet<Date> = docs
+    let points: BTreeSet<Date> = docs
         .expenses
         .iter()
         .filter(|e| e.imported.is_none() && !e.data.totals().residual_vat_aed.is_zero())
         .filter_map(|e| e.data.tax_point())
-        .map(|d| filings::vat_period(cal, d).start)
         .collect();
+    let starts: BTreeSet<Date> = points.iter().map(|d| filings::vat_period(cal, *d).start).collect();
+    // By the purchases' own days: a year that starts within a period (a day the FTA set for leaving a group) is not the
+    // period's first day's.
+    let years: BTreeSet<(Date, Date)> = points.iter().map(|d| tax_year(s, cal, *d)).collect();
     let mut out = Vec::new();
-    let mut years = BTreeSet::new();
     for start in starts {
         let p = filings::vat_period(cal, start);
         let a = period(s, cal, docs, p.start, p.end);
@@ -1414,16 +1453,18 @@ pub(crate) fn postings_net_of_assets(
             };
             out.push(entry(p.end, memo, lost));
         }
-        years.insert(tax_year(s, cal, start));
     }
-    // The group's adjustments replace the member's own wash-up of a day in the group's periods (not those a member that
-    // left keeps, `vat_group::Share::left`, whose own year after leaving is its own).
+    // A year whose wash-up a VAT group's approved return reports (its day is in the group's periods, `windows`) is the
+    // group's, but the year that ended the day before the company joined; so is the year that ended as it left, which
+    // the group reports after (`vat_group::Share::left`): its books post their share of the group's adjustments instead
+    // (below), whether or not their purchases have any that day. Before the group's return is approved, its own.
     let pooled = |d: Date| residual.windows.iter().any(|(a, b)| *a <= d && d <= *b);
-    let group_days: BTreeSet<Date> =
-        residual.adjustments.iter().filter(|a| !a.capital && pooled(a.on)).map(|a| a.on).collect();
-    for y in years.into_iter().filter(|y| reported_on(s, cal, y.1) <= today && s.left_group != Some(y.1)) {
+    let theirs = |y: (Date, Date), on: Date| {
+        (pooled(on) && !s.membership_cut(y.1, "tax_group_joined")) || s.membership_cut(y.1, "tax_group_left")
+    };
+    for y in years.into_iter().filter(|y| reported_on(s, cal, y.1) <= today) {
         let on = reported_on(s, cal, y.1);
-        if group_days.contains(&on) {
+        if theirs(y, on) {
             continue;
         }
         let Some(w) = annual(s, cal, docs, y) else { continue };
@@ -2244,9 +2285,11 @@ mod tests {
         assert_eq!(sum(&got) + sum(&theirs), sum(&kept));
     }
 
-    /// Art. 55(4)(c): a member other than the representative leaves its VAT group on 30 September 2026, mid tax year
-    /// (April to March): its purchases of April to September were the group's, washed up in the group's return; its own
-    /// first return (October) reports no wash-up of that year, and its books post none.
+    /// Art. 55(4)(c): a member leaves its VAT group on 30 September 2026, mid tax year (April to March): its purchases of
+    /// April to September were the group's, washed up by the group: its own first return (October) reports no wash-up
+    /// of that year, and its books post none. Here the group ends with it (its representative leaves too: the group is
+    /// deregistered, Art. 11(1)(d), 55(4)(a)): the group's final return reports the wash-up on its last day, not the
+    /// representative's own October return, which has no other members' purchases.
     #[test]
     fn a_member_leaving_its_group_leaves_that_years_wash_up_to_the_group() {
         let q = cal(3, "2026-01-01");
@@ -2262,16 +2305,21 @@ mod tests {
             YearEnd { date: "2026-03-31".into(), reason: "tax_group_joined".into() },
             YearEnd { date: "2026-09-30".into(), reason: "tax_group_left".into() },
         ];
-        let representative = Settings { exempt_supplies: true, membership: cuts, ..Default::default() };
-        let washed =
-            |s: &Settings| for_return(s, &q, &docs, day("2026-10-01"), day("2026-12-31")).and_then(|f| f.annual);
-        let wash_up = washed(&representative).map(|a| a.adjustment);
-        assert_eq!(wash_up, Some(d("100.00")), "the group ends with its representative: its own return");
-        let member = Settings { left_group: Some(day("2026-09-30")), ..representative.clone() };
-        assert!(washed(&member).is_none());
+        let own = Settings { exempt_supplies: true, membership: cuts, ..Default::default() };
+        let group = Settings { as_group: true, ..own.clone() };
+        let washed = |s: &Settings, start: &str, end: &str| {
+            for_return(s, &q, &docs, day(start), day(end)).and_then(|f| f.annual).map(|a| a.adjustment)
+        };
+        assert_eq!(washed(&group, "2026-07-01", "2026-09-30"), Some(d("100.00")), "the group's final return");
+        assert_eq!(washed(&group, "2026-10-01", "2026-12-31"), None);
+        assert_eq!(washed(&own, "2026-10-01", "2026-12-31"), None, "neither member's own return");
+        let shared = group_adjustments(&group, &q, &docs, day("2026-07-01"), day("2026-09-30"));
+        let washup = shared.iter().filter(|a| !a.capital);
+        assert!(washup.clone().all(|a| a.on == day("2026-09-30")));
+        assert_eq!(washup.map(|a| a.amount).sum::<Decimal>(), d("100.00"));
         let annual = |p: &Posting| p.memo.starts_with("Input VAT annual adjustment");
-        let posted = |s: &Settings| postings(s, &q, &docs, day("2027-06-30")).iter().filter(|p| annual(p)).count();
-        assert_eq!((posted(&representative), posted(&member)), (1, 0));
+        let posted = postings(&own, &q, &docs, day("2027-06-30")).iter().filter(|p| annual(p)).count();
+        assert_eq!(posted, 0, "its books post the group's share instead");
     }
 
     /// Review fixes for Art. 58(13): a transfer is for good, even when the company later joins and leaves a tax group;
@@ -2521,6 +2569,104 @@ mod tests {
             shared(&expenses(Some("2027-04-01")), "2027-04-01", "2027-06-30"),
             [(day("2027-04-01"), d("170.00"))]
         );
+    }
+
+    /// Only the input tax the supplier charged waits for its checks: a purchase with supplier VAT and reverse-charge VAT
+    /// both used for both defers only the supplier's part of its wash-up share (October 100% taxable; January 50%,
+    /// the year 75%: 500 more of its 2,000, 250 of them the supplier's).
+    #[test]
+    fn a_deferred_wash_up_share_keeps_the_reverse_charge_part() {
+        let q = cal(3, "2026-01-01");
+        let s = Settings { exempt_supplies: true, ..Default::default() };
+        let line = |treatment: &str| crate::expenses::PurchaseLine {
+            net_amount: d("20000"),
+            vat_amount: d("1000"),
+            treatment: treatment.into(),
+            attribution: "residual".into(),
+            ..Default::default()
+        };
+        let mut mixed = expense("2027-01-05", "2000", "residual");
+        mixed.data.lines = vec![line("standard"), line("reverse_charge")];
+        mixed.deferral = Some(crate::expenses::Deferral { from: day("2027-01-05"), until: None, amount: None });
+        let list = [
+            expense("2026-10-05", "100", "taxable"),
+            expense("2027-01-05", "50", "taxable"),
+            expense("2027-01-05", "50", "exempt"),
+            mixed,
+        ];
+        let docs = docs_of(&[], &list, &[]);
+        let f = for_return(&s, &q, &docs, day("2027-04-01"), day("2027-06-30")).unwrap();
+        let w = f.annual.as_ref().unwrap();
+        assert_eq!((w.adjustment, w.deferred, f.adjustment), (d("500.00"), d("250.00"), d("250.00")));
+        // A group reports the same by purchase.
+        let shared = group_adjustments(&s, &q, &docs, day("2027-04-01"), day("2027-06-30"));
+        assert_eq!(shared.iter().map(|a| a.amount).sum::<Decimal>(), d("250.00"), "{shared:?}");
+    }
+
+    /// A member's books post the group's adjustments of a tax year the group's approved return washes up, never their
+    /// own as well, whatever day their share is reported on: here the member's only residual purchase was still
+    /// deferred on 1 April and its share is reported on its release, 10 May (the group's adjustments of 1 April have
+    /// none of its purchases). The same with no group adjustment at all (an approved alternative method). After it
+    /// leaves on a day the FTA set, its own year from the day after is its own.
+    #[test]
+    fn a_members_books_post_the_groups_wash_up_once() {
+        let q = cal(3, "2026-01-01"); // tax years April to March
+        let s = Settings { exempt_supplies: true, ..Default::default() };
+        let mut mixed = expense("2027-01-05", "1000", "residual");
+        mixed.deferral =
+            Some(crate::expenses::Deferral { from: day("2027-01-05"), until: Some(day("2027-05-10")), amount: None });
+        let list = vec![
+            expense("2026-10-05", "300", "taxable"),
+            expense("2026-10-05", "100", "exempt"),
+            expense("2027-01-05", "100", "taxable"),
+            expense("2027-01-05", "100", "exempt"),
+            mixed,
+        ];
+        let docs = docs_of(&[], &list, &[]);
+        let (start, end) = (day("2027-04-01"), day("2027-06-30"));
+        let shared = group_adjustments(&Settings { as_group: true, ..s.clone() }, &q, &docs, start, end);
+        let annual = |r: &Residual| -> Vec<(Date, Decimal)> {
+            let books = postings_net_of_assets(&s, &q, &docs, day("2027-12-31"), &Default::default(), r, false);
+            let input = |p: &Posting| -> Decimal {
+                p.lines.iter().filter(|l| l.account == acct::VAT_INPUT).map(|l| l.debit - l.credit).sum()
+            };
+            books.iter().filter(|p| p.memo.contains("annual adjustment")).map(|p| (p.date, input(p))).collect()
+        };
+        let approved = Residual { adjustments: shared, windows: vec![(start, end)], ..Default::default() };
+        assert_eq!(annual(&approved), [(day("2027-05-10"), d("170.00"))]);
+        let alternative = Residual { windows: vec![(start, end)], ..Default::default() };
+        assert_eq!(annual(&alternative), []);
+        // Not approved yet: its own figures, deferred and released on their days.
+        let own: Decimal = annual(&Residual::default()).iter().map(|x| x.1).sum();
+        assert_eq!(own, d("170.00"));
+
+        // Left on 15 August 2026: September at 50% (100 taxable, 100 exempt, 1,000 residual), the year from 16 August
+        // 75% with January's 200 taxable: 250 more, reported and booked on 1 April 2027.
+        let cuts = vec![
+            YearEnd { date: "2025-03-31".into(), reason: "tax_group_joined".into() },
+            YearEnd { date: "2026-08-15".into(), reason: "tax_group_left".into() },
+        ];
+        let left = Settings { membership: cuts, ..s.clone() };
+        let after = [
+            expense("2026-09-10", "100", "taxable"),
+            expense("2026-09-10", "100", "exempt"),
+            expense("2026-09-12", "1000", "residual"),
+            expense("2027-01-10", "200", "taxable"),
+        ];
+        let docs = docs_of(&[], &after, &[]);
+        let f = for_return(&left, &q, &docs, start, end).unwrap();
+        assert_eq!(f.annual.as_ref().map(|a| (a.year_start.as_str(), a.adjustment)), Some(("2026-08-16", d("250.00"))));
+        let books = postings_net_of_assets(
+            &left,
+            &q,
+            &docs,
+            day("2027-12-31"),
+            &Default::default(),
+            &Residual::default(),
+            false,
+        );
+        let posted: Vec<Date> = books.iter().filter(|p| p.memo.contains("annual adjustment")).map(|p| p.date).collect();
+        assert_eq!(posted, [start]);
     }
 
     /// A VAT group's wash-up shared over its members' purchases adds up to the return's to the fils (running totals of
