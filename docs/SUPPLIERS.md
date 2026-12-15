@@ -340,7 +340,8 @@ lock. If another payment got there first, refresh the list before trying again. 
 can go towards another batch or be matched to a refund.
 
 Only payments linked to this batch count towards settlement or prevent cancellation. A partial payment before
-the batch was created reduces the bill's balance and stays separate.
+the batch was created reduces the bill's balance and stays separate. A bill a line of the batch paid before bills
+had payments of their own (an older version: the bill paid by its date) counts as paid by that line.
 
 A batch the bank has not paid can be **cancelled**; its bills can be batched again. A cancel while a bank line
 is being matched to its bills gets `409 already_reconciled` (and a match of a batch cancelled meanwhile `422

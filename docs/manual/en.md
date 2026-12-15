@@ -554,7 +554,8 @@ A quote is never revenue or VAT. Quotes cannot be deleted: decline them instead.
 
 **Proforma.** On a quote or a sales order, **Proforma** downloads it as a *Proforma Invoice* (for an advance, a
 letter of credit or customs), and **Send** offers **Send as a proforma invoice**. It states that it is not a tax
-invoice and books nothing.
+invoice and books nothing. **Copy proforma link** under *Share link* copies a customer link to the proforma (its own
+link: the quote's link stays the quote).
 
 ### 4.3 Tax invoices
 
@@ -867,7 +868,8 @@ balance** account in **Bank → Add account**, chooses the provider, how its fee
 which charges no VAT once it has your TRN) and the date from which its payments are booked there. Payments received
 earlier stay where they were. For Stripe, Fiscenvo reads Stripe's balance as that account's statement: each card
 payment is matched with its invoice, each fee is booked as a purchase from Stripe, and the payout is offered as a
-transfer when it arrives in your bank.
+transfer when it arrives in your bank. A chargeback reopens the invoice it took back (the customer owes it again; a
+dispute you win pays it again); if the money never comes back, write the invoice off as a bad debt.
 
 **Receipt vouchers.** The receipt icon next to a payment downloads its receipt voucher (RV) in English and Arabic:
 who paid, the amount in figures and words, how, and the invoices it settled with what is left of each. It gets its
@@ -1340,7 +1342,8 @@ A purchase order does not affect VAT or Corporate Tax until it is billed. Only d
 **Several bills.** A supplier may bill an order in parts. **Bill order** shows each line with what was ordered,
 received and billed, and what this bill charges (the supplier's quantities and prices; set a line to 0 when the bill
 does not cover it). The order is **Partly billed** until every line is billed, and still takes deliveries. When the
-rest will not come, **Close order**. Billed orders are final.
+rest will not come, **Close order**. An order billed in full before its goods arrive still takes them; if some never
+come, **Close order** there too (ask the supplier for a credit note for them). Billed orders are final.
 
 **Matching.** Each bill is checked line by line. On the Documents tab of **Purchases → Approvals** an admin chooses
 whether a bill may cover what was ordered (two-way) or only what was received (three-way), and how far above the

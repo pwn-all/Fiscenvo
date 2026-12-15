@@ -1010,8 +1010,10 @@ async fn apply_rows(
             .filter(|(t, c, to)| t == table && c.len() == 1 && tables::EXPORTED.iter().any(|(e, _)| e == to))
             .map(|(_, c, _)| c[0].as_str())
             .chain(columns.iter().any(|c| c == "id").then_some("id"))
-            // An invoice or a quote, without a foreign key; its reminder stages are unique across companies.
+            // An invoice or a quote, without a foreign key; its reminder stages are unique across companies. Its
+            // customer (the timeline) has none either.
             .chain((table == "sales_emails").then_some("doc_id"))
+            .chain((table == "sales_emails").then_some("customer_id"))
             .collect();
         let has_company = columns.iter().any(|c| c == "company_id");
         let skipped: Vec<&str> = tables::skipped(table).collect();

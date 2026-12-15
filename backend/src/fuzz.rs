@@ -1941,6 +1941,36 @@ mod opening_items {
             }
         });
     }
+
+    /// The payments of a restored sales document (`io::restored_payments`, a backup's untrusted rows): a card chargeback
+    /// it lets through never takes back more than the Stripe receipts of its payment intent brought in.
+    #[test]
+    fn fuzz_restored_card_payments() {
+        let s = seeds(&[
+            r#"[{"id":"00000000-0000-0000-0000-000000000001","date":"2026-11-12","amount":"100","method":"54","reference":"pi_2","provider":"stripe"},{"id":"00000000-0000-0000-0000-000000000002","date":"2026-12-01","amount":"-100","method":"54","reference":"pi_2 · 1"}]"#,
+            r#"[{"id":"00000000-0000-0000-0000-000000000001","date":"2026-11-12","amount":"60","method":"54","reference":"pi_2 · 9"},{"id":"00000000-0000-0000-0000-000000000002","date":"2026-12-01","amount":"-60.5","method":"54","reference":"pi_2"}]"#,
+        ]);
+        const D: &[&[u8]] =
+            &[b"\"amount\":", b"\"-", b"\"pi_2", b" \xc2\xb7 ", b"\"stripe\"", b"\"cheque\":", b"null", b"0.001"];
+        fuzz("restored card payments", s, D, nasty_texts(), 3000, |b| {
+            let Ok(payments) = serde_json::from_slice::<Vec<crate::invoices::Payment>>(b) else { return };
+            let mut doc = crate::invoices::InvoiceDoc::default();
+            doc.input.kind = "invoice".into();
+            doc.payments = payments;
+            if crate::io::restored_payments(&doc, true, &[], None).is_err() {
+                return;
+            }
+            let card = |p: &crate::invoices::Payment| {
+                p.reference.as_deref().is_some_and(|r| r.trim_start().starts_with("pi_"))
+                    && (p.provider.as_deref() == Some("stripe")
+                        || p.reference.as_deref().is_some_and(|r| r.contains(" · ")))
+            };
+            let brought: Decimal =
+                doc.payments.iter().filter(|p| p.amount > Decimal::ZERO && card(p)).map(|p| p.amount).sum();
+            let back: Decimal = doc.payments.iter().filter(|p| p.amount < Decimal::ZERO).map(|p| -p.amount).sum();
+            assert!(back <= brought, "{back} taken back of {brought}");
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------

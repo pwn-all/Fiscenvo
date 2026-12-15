@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{Date, OffsetDateTime};
@@ -987,6 +988,11 @@ pub(crate) fn restored_payments(
 ) -> AppResult<()> {
     let invalid = || AppError::field("payments", "invalid");
     let mut held = HashMap::new();
+    // What each card payment (its Stripe payment intent) holds: its receipt, less chargebacks, plus disputes won.
+    let mut card: HashMap<&str, Decimal> = HashMap::new();
+    fn intent(p: &invoices::Payment) -> Option<&str> {
+        p.reference.as_deref().and_then(|r| r.split(" · ").next()).map(str::trim).filter(|i| i.starts_with("pi_"))
+    }
     for p in &doc.payments {
         let date = v::parse_date(&p.date).ok_or_else(invalid)?;
         if !issued || p.amount.is_zero() || p.amount.scale() > 2 || p.method.trim().is_empty() {
@@ -1002,6 +1008,19 @@ pub(crate) fn restored_payments(
             if let Some(id) = p.cheque
                 && held.insert(id, p).is_some()
             {
+                return Err(invalid());
+            }
+            let won = p.reference.as_deref().is_some_and(|r| r.contains(" · "));
+            if let Some(i) = intent(p).filter(|_| p.provider.as_deref() == Some("stripe") || won) {
+                *card.entry(i).or_default() += p.amount;
+            }
+            continue;
+        }
+        // A card chargeback (`bank::match_chargeback`) takes back no more than its payment intent holds.
+        if p.cheque.is_none() && doc.input.kind == "invoice" && p.applied_with.is_none() && p.deposit.is_none() {
+            let left = intent(p).and_then(|i| card.get_mut(i)).ok_or_else(invalid)?;
+            *left += p.amount;
+            if *left < Decimal::ZERO {
                 return Err(invalid());
             }
             continue;
@@ -1402,6 +1421,43 @@ pub(crate) async fn table_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chargeback (`bank::match_chargeback`) reverses a Stripe receipt of the invoice, at most what it holds.
+    #[test]
+    fn a_card_chargeback_reverses_its_receipt() {
+        let mut doc = InvoiceDoc::default();
+        doc.input.kind = "invoice".into();
+        let receipt = invoices::Payment {
+            id: Uuid::now_v7(),
+            date: "2026-11-12".into(),
+            method: "54".into(),
+            amount: 100.into(),
+            reference: Some("pi_2".into()),
+            provider: Some("stripe".into()),
+            online: true,
+            ..Default::default()
+        };
+        let line = |amount: i64| invoices::Payment {
+            id: Uuid::now_v7(),
+            date: "2026-12-01".into(),
+            method: "54".into(),
+            amount: amount.into(),
+            reference: Some(format!("pi_2 · {}", Uuid::now_v7())),
+            account: Some("1011".into()),
+            reverse_settlement: amount < 0,
+            ..Default::default()
+        };
+        let valid = |payments: Vec<invoices::Payment>| {
+            restored_payments(&InvoiceDoc { payments, ..doc.clone() }, true, &[], None).is_ok()
+        };
+        assert!(valid(vec![receipt.clone(), line(-100)]));
+        assert!(valid(vec![receipt.clone(), line(-100), line(100), line(-60)]), "won, then charged back in part");
+        assert!(!valid(vec![receipt.clone(), line(-101)]), "more than the charge paid");
+        assert!(!valid(vec![receipt.clone(), line(-100), line(-1)]), "taken back twice");
+        assert!(!valid(vec![line(-100)]), "no receipt to reverse");
+        let other = invoices::Payment { reference: Some("pi_9".into()), ..receipt };
+        assert!(!valid(vec![other, line(-100)]), "another payment's");
+    }
 
     #[test]
     fn only_a_matching_cheque_receipt_can_be_returned() {

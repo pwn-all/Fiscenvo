@@ -69,7 +69,7 @@
 	<p class="small muted">{t(upfront ? 'ret.card_upfront' : 'ret.card_on_release')}</p>
 	<dl class="facts">
 		<dt class="muted">{t('ret.withheld')}</dt><dd class="num">{money(withheld, inv.currency)}</dd>
-		{#if upfront}<dt class="muted">{t('ret.held')}</dt><dd class="num strong">{money(inv.retention_totals?.held ?? '0', inv.currency)}</dd>{/if}
+		{#if upfront || inv.retention_totals?.releasable !== undefined}<dt class="muted">{t('ret.held')}</dt><dd class="num strong">{money(inv.retention_totals?.held ?? '0', inv.currency)}</dd>{/if}
 		{#each r.schedule ?? [] as d (d.date)}
 			<dt class="muted">{t('ret.due_on', { date: date(d.date) })}</dt><dd class="num">{num(d.percent, 2)}%</dd>
 		{/each}
@@ -86,7 +86,7 @@
 			{/each}
 		</ul>
 	{/if}
-	{#if canWrite()}
+	{#if canWrite() && inv.retention_totals?.releasable !== false}
 		<div class="row wrap">
 			<button class="btn sm primary" onclick={() => start('release')}>{t(upfront ? 'ret.release' : 'ret.release_invoice')}</button>
 			<button class="btn sm ghost" onclick={() => start('write_off')}>{t('ret.write_off')}</button>
