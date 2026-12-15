@@ -10,14 +10,16 @@
 	import { decimalInput } from '#lib/calc.ts';
 	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
 	import type { BankOverview, BankRule, RuleCondition } from '#lib/bank.ts';
+	import type { Dims } from '#lib/dimensions.ts';
 	import Field from './Field.svelte';
+	import DimsPicker from './DimsPicker.svelte';
 	import Icon from './Icon.svelte';
 	import Amount from './Amount.svelte';
 	import History from './History.svelte';
 
 	let { cid, overview }: { cid: string; overview: BankOverview } = $props();
 	const api = $derived(`/api/companies/${cid}/bank/rules`);
-	type SplitRow = { account: string; how: 'percent' | 'amount' | 'rest'; value: string; vat: string };
+	type SplitRow = { account: string; how: 'percent' | 'amount' | 'rest'; value: string; vat: string; dims: Dims };
 	type Form = {
 		contains: string;
 		direction: string;
@@ -28,6 +30,7 @@
 		action: 'post' | 'split' | 'expense';
 		account: string;
 		vat: string;
+		dims: Dims;
 		splits: SplitRow[];
 		supplier: string;
 		category: string;
@@ -44,6 +47,7 @@
 		action: 'post',
 		account: '',
 		vat: 'exempt',
+		dims: {},
 		splits: [],
 		supplier: '',
 		category: 'other',
@@ -87,7 +91,7 @@
 			priority: Number(f.priority) || 0,
 			auto: f.auto
 		};
-		if (f.action === 'post') return { ...base, account: f.account, vat: /^4/.test(f.account) ? f.vat : undefined };
+		if (f.action === 'post') return { ...base, account: f.account, vat: /^4/.test(f.account) ? f.vat : undefined, dims: f.dims };
 		if (f.action === 'split')
 			return {
 				...base,
@@ -95,7 +99,8 @@
 					account: s.account,
 					percent: s.how === 'percent' ? decimalInput(s.value) : undefined,
 					amount: s.how === 'amount' ? decimalInput(s.value) : undefined,
-					vat: /^4/.test(s.account) ? s.vat : undefined
+					vat: /^4/.test(s.account) ? s.vat : undefined,
+					dims: s.dims
 				}))
 			};
 		return { ...base, supplier: f.supplier, category: f.category, treatment: f.treatment };
@@ -138,7 +143,8 @@
 					action: r.splits?.length ? 'split' : r.account ? 'post' : 'expense',
 					account: r.account ?? '',
 					vat: r.vat ?? 'exempt',
-					splits: (r.splits ?? []).map((s) => ({ account: s.account, how: s.percent ? 'percent' : s.amount ? 'amount' : 'rest', value: s.percent ?? s.amount ?? '', vat: s.vat ?? 'exempt' })),
+					dims: { ...(r.dims ?? {}) },
+					splits: (r.splits ?? []).map((s) => ({ account: s.account, how: s.percent ? 'percent' : s.amount ? 'amount' : 'rest', value: s.percent ?? s.amount ?? '', vat: s.vat ?? 'exempt', dims: { ...(s.dims ?? {}) } })),
 					supplier: r.supplier ?? '',
 					category: r.category ?? 'other',
 					treatment: r.treatment ?? 'standard',
@@ -254,24 +260,26 @@
 					label={t('bank.rule.action')}
 					bind:value={form.action}
 					options={[{ value: 'post', label: t('bank.rule.post') }, { value: 'split', label: t('tr.rule_split') }, { value: 'expense', label: t('bank.rule.expense') }]}
-					oninput={() => form.action === 'split' && !form.splits.length && (form.splits = [{ account: '', how: 'rest', value: '', vat: 'exempt' }, { account: '7100', how: 'percent', value: '', vat: 'exempt' }])}
+					oninput={() => form.action === 'split' && !form.splits.length && (form.splits = [{ account: '', how: 'rest', value: '', vat: 'exempt', dims: {} }, { account: '7100', how: 'percent', value: '', vat: 'exempt', dims: {} }])}
 				/>
 				<Field id="rl-priority" label={t('tr.priority')} bind:value={form.priority} type="number" step="1" hint={t('tr.priority_hint')} error={errors.priority} />
 			</div>
 			{#if form.action === 'post'}
 				<Field id="rl-account" label={t('bank.account')} bind:value={form.account} options={[{ value: '', label: t('common.select') }, ...postable]} error={errors.account} />
 				{#if /^4/.test(form.account)}<Field id="rl-vat" label={t('bank.income_vat')} bind:value={form.vat} options={(['exempt', 'zero', 'out_of_scope'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))} error={errors.vat} />{/if}
+				<div class="cond"><DimsPicker {cid} id="rl-dims" bind:value={form.dims} error={errors.dims} /></div>
 			{:else if form.action === 'split'}
 				{#each form.splits as s, i (i)}
 					<div class="cond">
 						<Field id="rl-s-a-{i}" label={t('bank.account')} bind:value={s.account} options={[{ value: '', label: t('common.select') }, ...postable]} error={errors[`splits.${i}.account`]} />
 						<Field id="rl-s-h-{i}" label={t('tr.split_how')} bind:value={s.how} options={(['percent', 'amount', 'rest'] as const).map((h) => ({ value: h, label: tc('tr.how', h) }))} />
 						{#if s.how !== 'rest'}<Field id="rl-s-v-{i}" label={s.how === 'percent' ? '%' : t('tr.amount')} bind:value={s.value} inputmode="decimal" dir="ltr" error={errors[`splits.${i}.percent`] ?? errors[`splits.${i}.amount`]} />{/if}
+						<DimsPicker {cid} id="rl-s-d-{i}" bind:value={s.dims} error={errors[`splits.${i}.dims`]} />
 						<button type="button" class="btn ghost icon sm" aria-label={t('common.delete')} disabled={form.splits.length <= 2} onclick={() => form.splits.splice(i, 1)}><Icon name="trash" size={16} /></button>
 					</div>
 				{/each}
 				<div class="row between">
-					<button type="button" class="btn sm ghost" disabled={form.splits.length >= 10} onclick={() => form.splits.push({ account: '', how: 'percent', value: '', vat: 'exempt' })}><Icon name="plus" size={16} />{t('tr.add_split')}</button>
+					<button type="button" class="btn sm ghost" disabled={form.splits.length >= 10} onclick={() => form.splits.push({ account: '', how: 'percent', value: '', vat: 'exempt', dims: {} })}><Icon name="plus" size={16} />{t('tr.add_split')}</button>
 					{#if errors.splits}<span class="small err">{tc('v', errors.splits)}</span>{:else}<span class="hint">{t('tr.split_rule_hint')}</span>{/if}
 				</div>
 			{:else}

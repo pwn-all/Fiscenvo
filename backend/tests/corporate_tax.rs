@@ -924,8 +924,11 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     // The adviser's claim: 400,000 of staff costs (520,000 with the uplift) and 200,000 of consumables, 2 R&D Staff:
     // 15% of 720,000 = 108,000, of which the tax of 11,250 takes its share; 96,750 is carried.
     let spend = |p: &str, staff: &str, consumables: &str| json!({ "project_id": p, "staff_costs": staff, "consumables": consumables });
-    let claim = |projects: Value| json!({ "adjustments": {}, "ct": { "rd": { "staff": "2", "projects": projects } } });
-    let f = ceo.ok("PUT", &ct26, Some(claim(json!([spend(&pid, "400000", "200000")])))).await;
+    // Run after a return's due date, its claim is late (CD 215/2025 Art. 9(3)): the FTA's acceptance keeps the figures.
+    let today = fiscenvo::invoices::today().to_string();
+    let (late26, late27) = (today.as_str() > "2027-09-30", today.as_str() > "2028-09-30");
+    let claim = |projects: Value, late: bool| json!({ "adjustments": {}, "ct": { "rd": { "staff": "2", "projects": projects, "accepted_late": late } } });
+    let f = ceo.ok("PUT", &ct26, Some(claim(json!([spend(&pid, "400000", "200000")]), late26))).await;
     let r = &f["ct"];
     assert_eq!(
         (r["tax_due"].as_str(), r["rd"]["credit"].as_str(), r["rd"]["used"].as_str(), r["payable"].as_str()),
@@ -939,10 +942,10 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     assert!(has_check(&f, "ct_rd_claim_documents") && has_check(&f, "ct_rd_audit_required"));
     // Only the company's pre-approved projects, each once, and no negative amounts.
     let wid = website["id"].as_str().unwrap();
-    let (status, err) = ceo.call("PUT", &ct26, Some(claim(json!([spend(wid, "0", "600000")])))).await;
+    let (status, err) = ceo.call("PUT", &ct26, Some(claim(json!([spend(wid, "0", "600000")]), late26))).await;
     assert_eq!((status.as_u16(), err["fields"]["ct.rd.projects.0.project_id"].as_str()), (422, Some("invalid")));
     let (status, err) =
-        ceo.call("PUT", &ct26, Some(claim(json!([spend(&pid, "0", "600000"), spend(&pid, "0", "-1")])))).await;
+        ceo.call("PUT", &ct26, Some(claim(json!([spend(&pid, "0", "600000"), spend(&pid, "0", "-1")]), late26))).await;
     assert_eq!(
         (
             status.as_u16(),
@@ -965,14 +968,14 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     };
     let expected = (Some("96750.00".to_string()), Some("96750.00".to_string()), Some("184500.00".to_string()));
     assert_eq!(used(&ceo.ok("GET", &ct27, None).await), expected);
-    ceo.ok("PUT", &ct26, Some(json!({ "adjustments": {}, "ct": { "audited": true, "rd": { "staff": "2", "projects": [spend(&pid, "400000", "200000")] } } })))
-        .await;
+    let rd = json!({ "staff": "2", "projects": [spend(&pid, "400000", "200000")], "accepted_late": late26 });
+    ceo.ok("PUT", &ct26, Some(json!({ "adjustments": {}, "ct": { "audited": true, "rd": rd } }))).await;
     approve(&mut ceo, &ct26).await;
     assert_eq!(used(&ceo.ok("GET", &ct27, None).await), expected);
 
     // A 2027 claim of 500,000 adds 75,000 after the carried credit; withdrawn from the register, the project's line no
     // longer counts and the return says so. The approved 2026 return keeps its credit.
-    let f = ceo.ok("PUT", &ct27, Some(claim(json!([spend(&pid, "0", "500000")])))).await;
+    let f = ceo.ok("PUT", &ct27, Some(claim(json!([spend(&pid, "0", "500000")]), late27))).await;
     assert_eq!((f["ct"]["rd"]["used"].as_str(), f["ct"]["payable"].as_str()), (Some("171750.00"), Some("109500.00")));
     ceo.ok("PUT", &format!("{base}/projects/{pid}"), Some(project("Solid-state cells", Value::Null))).await;
     let f = ceo.ok("GET", &ct27, None).await;
@@ -997,10 +1000,10 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     );
     assert!(has_check(&f, "ct_rd_forfeited_continuity"));
     // No losses to test: the continuity box shows what the register said of the credits.
-    assert_eq!(f["ct"]["loss_continuity"], json!({ "holds": false, "register": true }));
+    assert_eq!(f["ct"]["loss_continuity"], json!({ "holds": false, "register": true, "listed": false }));
     let f = ceo.ok("PUT", &ct27, Some(json!({ "adjustments": {}, "ct": { "loss_continuity": true } }))).await;
     assert_eq!(used(&f), expected);
-    assert_eq!(f["ct"]["loss_continuity"], json!({ "holds": true, "register": false }));
+    assert_eq!(f["ct"]["loss_continuity"], json!({ "holds": true, "register": false, "listed": false }));
 
     // 2027 approved as it stands: 96,750 of the credit used.
     let answers = json!({ "adjustments": {}, "ct": { "loss_continuity": true, "audited": true } });
@@ -1010,8 +1013,26 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     // 2026 filed, then corrected down by 125,000 by a voluntary disclosure: no tax, and the credit is not refunded (MD
     // 24/2026 Art. 2(2)): the 11,250 it paid is carried forward again. The approved 2027 return keeps what it used, so
     // the 11,250 passes through it to 2028.
+    // Filed after its due date, the claim is not considered unless the FTA accepted it (CD 215/2025 Art. 9(3)).
+    if !late26 {
+        let late = json!({ "reference": "CT-26", "filed_at": "2027-10-01" });
+        let (status, err) = ceo.call("POST", &format!("{ct26}/mark-filed"), Some(late)).await;
+        assert_eq!((status.as_u16(), err["error"].as_str()), (409, Some("rd_claim_late")), "{err}");
+    }
     let filed = json!({ "reference": "CT-26", "filed_at": "2026-12-01" });
     ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(filed)).await;
+    // An error of the filed 2026 corrected in the 2028 return: 200,000 more is 18,000 of tax, which the 96,750 of credit
+    // 2026 had left pays, and no later filed return used that credit: no difference in Payable Tax (Executive Regulation
+    // of the Tax Procedures Law, Art. 10(1)), not 18,000, so the return may correct it.
+    let ct28 = format!("{base}/filings/ct/2028-01-01");
+    let mut errors = answers.clone();
+    errors["ct_errors"] = json!([{ "period": "2026-01-01", "increase": "200000", "description": "Sales left out" }]);
+    let f = ceo.ok("PUT", &ct28, Some(errors.clone())).await;
+    let periods = &f["ct"]["prior_period_errors"]["periods"];
+    assert_eq!(periods[0]["tax_impact"], "0.00", "{periods}");
+    assert!(!has_check(&f, "ct_correction_needs_voluntary_disclosure"));
+    errors["ct_errors"] = json!([]);
+    ceo.ok("PUT", &ct28, Some(errors)).await;
     let body = json!({ "rows": [{ "box": "taxable_income", "amount": "-125000" }], "reason": "Salaries left out",
                        "aware_on": "2026-12-01" });
     let vd = ceo.ok("POST", &format!("{ct26}/disclosures"), Some(body)).await;
@@ -1029,9 +1050,20 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     assert_eq!(used(&ceo.ok("GET", &ct27, None).await), expected);
     // 2028's sales (by a journal: e-invoices are issued on their day by then).
     ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2028-03-15", "1010", "4000", "3500000"))).await;
-    let ct28 = format!("{base}/filings/ct/2028-01-01");
     let restored = (Some("11250.00".to_string()), Some("11250.00".to_string()), Some("270000.00".to_string()));
-    assert_eq!(used(&ceo.ok("PUT", &ct28, Some(answers)).await), restored);
+    assert_eq!(used(&ceo.ok("PUT", &ct28, Some(answers.clone())).await), restored);
+
+    // 2027 filed. A second disclosure raising 2026's income by 1,000,000 (tax 90,000, all of it paid by 2026's own
+    // credit) leaves 18,000 of it, while the filed 2027 used 96,750: that return needs its own disclosure.
+    ceo.ok("POST", &format!("{ct27}/mark-filed"), Some(json!({ "reference": "CT-27", "filed_at": "2027-12-01" })))
+        .await;
+    let up = json!({ "rows": [{ "box": "taxable_income", "amount": "1000000" }], "reason": "Sales left out",
+                     "aware_on": "2026-12-01" });
+    let vd = ceo.ok("POST", &format!("{ct26}/disclosures"), Some(up)).await;
+    assert_eq!(vd["difference"], "0.00", "{}", vd["after"]);
+    assert_eq!(vd["rd_overused"], json!([{ "period_start": "2027-01-01", "amount": "78750.00" }]));
+    let (status, _) = ceo.call("DELETE", &format!("{base}/disclosures/{}", vd["id"].as_str().unwrap()), None).await;
+    assert!(status.is_success());
 }
 
 /// The return as EmaraTax shows it (B117; docs/CORPORATE-TAX.md "The return as EmaraTax shows it"): sales, cost of

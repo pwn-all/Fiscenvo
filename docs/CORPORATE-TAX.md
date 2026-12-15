@@ -147,7 +147,9 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      - the period starts on or after 1 June 2023 and ends by 31 December 2029.
    - If elected, taxable income is deemed nil. That period's losses are neither used nor created; earlier
      losses are kept, unless the ownership and business continuity of item 7 fails in that period: then
-     they are lost as in any other period (Art. 39).
+     they are lost as in any other period (Art. 39). The interest limitation does not apply either (Art. 21(2)):
+     interest carried in is neither deducted nor lost, and return line 19 is lines 1-18 added up (test
+     `relief_year_leaves_interest_carried_out_of_line_19`).
    - The pack shows the tax without the relief so you can compare.
 7. **Losses** (Art. 37–39).
    - A loss is added to a pool, kept however old: a return replays up to eight earlier Tax Periods and an approved or
@@ -155,7 +157,11 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      the app (test `loss_from_ten_periods_back_still_available`: a 2024 loss in the 2034 return).
    - Use of the pool is mandatory: oldest first, at most 75% of taxable income before relief.
    - The pool is lost unless at least 50% of ownership is unchanged or the same business continues.
-     Natural persons are not tested.
+     Natural persons are not tested, nor a company whose shares are listed on a Recognised Stock Exchange (Art.
+     39(3); *Shares listed on a Recognised Stock Exchange* in the CT profile, `listed`): its return asks no continuity
+     question, reads no shareholder register (`ct.loss_continuity.listed`) and keeps its losses and R&D credits whoever
+     owns it (test `a_listed_company_keeps_its_losses_and_credits_whoever_owns_it`). A Tax Group follows its
+     Parent's answer, listed or not: a Subsidiary's pre-grouping losses are tested on its own ownership (Art. 42(5)).
 8. **Tax.** 0% on the first AED 375,000 of each Tax Period, never pro-rated (CD116), and 9% above. It is settled in
    the order of CTL Art. 44 (as replaced by Federal Decree-Law 28/2025): the [foreign tax credit](#foreign-tax-credit),
    limited per source of income, then the [R&D tax credit](#rd-tax-credit); the rest is payable (EmaraTax's tax
@@ -322,6 +328,13 @@ foreign tax credit.
   R&D Staff; no project at the minimum. A Qualifying Free Zone Person claims only when the
   return confirms that its income from the R&D activities is taxed at 9% or that it is subject to Top-up Tax (Art.
   3(2)).
+- **Late claims** (CD215 Art. 9(3)): a claim submitted after the return's due date is not considered unless the FTA
+  accepts it in exceptional circumstances. A return still open after its due date (it can only be submitted from
+  today) earns nothing (`claimed_after_due_date`) until you tick *The FTA accepted this claim after the due date*
+  (`ct.rd.accepted_late`; test `rd_claim_after_the_due_date_needs_the_ftas_acceptance`). Marking a return with a
+  credit filed after its due date answers `409 rd_claim_late` unless that box is ticked: reopen it and remove the claim
+  or confirm the FTA's acceptance. A Tax Group return marked filed late is refused the same way unless a member's
+  return confirms it.
 - **Use and carry-forward.** The credit reduces the tax left after the foreign tax credit. Credits carried in go
   first, the oldest first, then the period's own (CD215 Art. 6(1)-(2)). The rest is carried forward without a time
   limit (Art. 6(3)) and never refunded (MD24 Art. 2(2)). The return shows `ct.rd` (per project `lines`, `tiers`,
@@ -333,7 +346,10 @@ foreign tax credit.
   ([TAX-FILING.md](TAX-FILING.md#voluntary-disclosures); test `a_corporate_tax_disclosure_never_refunds_a_credit`).
   A return approved or filed in between keeps the credit it used, oldest first, and its own claim; what the
   disclosure restored passes through it (`corporate_tax::rd_through`; test `rd_tax_credit_from_projects_to_the_return`:
-  2026 corrected after 2027 was approved, the 11,250 restored reaches 2028).
+  2026 corrected after 2027 was approved, the 11,250 restored reaches 2028). A disclosure that takes credit away
+  (more tax of its period uses more of it) while a later filed return used that credit lists that return
+  (`rd_overused`: its period and the amount it used beyond what is left; *Later returns used R&D tax credit…* on the
+  disclosure): that return needs its own disclosure (`corporate_tax::rd_shortfall`).
   Examples:
   - test `rd_credit_after_the_foreign_tax_credit`: taxable income 2,000,000 (tax 146,250), a foreign tax credit of
     10,000 and one project with AED 600,000 of consumables and 2 R&D Staff: 90,000 off, 46,250 payable;
@@ -346,13 +362,16 @@ foreign tax credit.
   same persons since the oldest of them arose and the same or a similar business did not continue (check
   `ct_rd_forfeited_continuity`). The return's continuity answer (the losses question) decides; without one, the
   shareholder register from the start of the period the oldest credit carried in arose in, and the question shows
-  unticked when the register failed the losses or the credits (`ct.loss_continuity.holds`).
-  *Shortcut:* one test for every credit carried in, from the oldest (as for losses). A listed company (Art. 5(2): not
-  tested) answers that continuity holds.
+  unticked when the register failed the losses or the credits (`ct.loss_continuity.holds`). An answer that continuity
+  holds while the register shows more than 50% changed hands since the older of the oldest loss and the oldest credit
+  raises `ct_register_ownership_changed`.
+  *Shortcut:* one test for every credit carried in, from the oldest (as for losses). A listed company (Art. 5(2)) is not
+  tested: the CT profile's `listed`.
 - **Claw-back** (MD24 Art. 16(2)): within five years of the end of the Tax Period of the last claim, a period that
   applies Small Business Relief, in which the company is a Qualifying Free Zone Person when that claim was not made as
   one, or in which it is no longer a Taxable Person (an Exempt Person) shows every credit used so far to repay
-  (`ct.rd.clawback`, check `ct_rd_clawback`); the credits not used are lost. The window ends on the same day five
+  (`ct.rd.clawback`, check `ct_rd_clawback`); the credits not used are lost (check `ct_rd_forfeited_clawback`, alone
+  when nothing was used: nothing to repay). The window ends on the same day five
   years later: a claim for a period ending 31 December 2026 runs to 31 December 2031, so a 2031 period still claws
   back and a 2032 one does not (test `rd_clawback_within_five_years`). The amount is not added to the period's tax
   payable: the FTA prescribes how and when it is repaid, and no other credit, relief or loss may reduce it (CD215 Art.
@@ -453,9 +472,11 @@ Regulation of the Tax Procedures Law, Cabinet Decision 74/2023 as amended, Art. 
 fields 9.5.1-9.5.4). The return's **errors of earlier Tax Periods** (`ct_errors` on `PUT /filings/ct/:start`) are rows
 `{ period, increase, description }`: the first day of an earlier Tax Period, the increase in Taxable Income and what
 was wrong. Their total is added back (`add_backs.prior_period_errors`) and the return shows each period with its
-`tax_impact`: the earlier period's filed result taxed again with the increase, 9% on what it moves above the zero-rate
-band (nothing under Small Business Relief; 9% of the whole increase when that period was not filed here). Above AED
-10,000 of impact for one period the check `ct_correction_needs_voluntary_disclosure` blocks approval: a [voluntary
+`tax_impact`: the change in that period's Payable Tax (Art. 10(1)), its filed result taxed again with the increase as a
+voluntary disclosure works it out, 9% on what it moves above the zero-rate band, less the foreign tax and R&D credits
+it had left, which absorb the extra tax first, plus the R&D credit later filed returns used that it would no longer
+leave them (their tax rises by as much; test `rd_tax_credit_from_projects_to_the_return`) (nothing under Small Business
+Relief; 9% of the whole increase when that period was not filed here). Above AED 10,000 of impact for one period the check `ct_correction_needs_voluntary_disclosure` blocks approval: a [voluntary
 disclosure](TAX-FILING.md#voluntary-disclosures) corrects it. A 2025 period taxed on 1,000,000: +100,000 has an
 impact of 9,000 (this return), +120,000 of 10,800 (a disclosure). Losses carried forward are not applied again to
 the increase (the impact shown is the larger one).
@@ -496,10 +517,10 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
 
 **Computation (Art. 42; MD301 Art. 6–7).**
 1. Each member's figures come from its own books on the **accrual basis**, with the manual
-   adjustments of its own CT return for the period (add-backs from expense tags included). Not the transfer pricing
-   values recorded in a member's return ([Transfer pricing values](#transfer-pricing-values)): their rows may be with
-   other members, whose transactions the group removes, so enter the group's adjustment with outside parties as a
-   member's add-back or deduction.
+   adjustments of its own CT return for the period (add-backs from expense tags included) and the adjustments of the
+   transfer pricing values recorded in it ([Transfer pricing values](#transfer-pricing-values)) on its dealings
+   outside the group: a document with another member is removed with the group's eliminations (Art. 42(1)), so its
+   rows do not count; manual rows do (`filings::group_tp`).
 2. Intra-group transactions are removed using the consolidation eliminations: income and costs of
    invoices and expenses between members, matched by TRN (Art. 42(1)). The add-backs from the tags of
    a removed expense go with it: the member keeps the add-backs of its remaining costs, rounded once
@@ -508,7 +529,8 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    booked an intercompany document, its side is still removed and the difference is listed for you to reconcile.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
 4. Losses are pooled at group level. A group return **marked filed** (*Mark as filed*, `POST
-   /api/groups/:id/corporate-tax/filed { start, filed_on, reference? }`) keeps its result, the losses and interest it
+   /api/groups/:id/corporate-tax/filed { start, filed_on, reference? }`; checked again under the group's row lock, so
+   of two requests at once the second gets `409 already_filed`) keeps its result, the losses and interest it
    carried forward, the members' pre-grouping balances and its lines; it shows as filed from then on, and later periods
    replay from the latest filed one (the revenue of every filed period counts for the relief test). Without one they
    replay from the group's first period, so no loss is dropped however old (`DELETE …/filed?start=` takes the mark
@@ -732,7 +754,8 @@ type Manual = { party: string; type: string; income: boolean; amount: string; de
 ```ts
 type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'; applied_on?: string;
                    approved_ref?: string /* ≤ 50 */; effective_from?: string };
-// Profile: exemption?: Exemption (counts only with exempt: true); bank_or_insurer: boolean;
+// Profile: exemption?: Exemption (counts only with exempt: true); bank_or_insurer: boolean; listed?: boolean
+// (shares on a Recognised Stock Exchange: no continuity test, Art. 39(3));
 // interest_accounts: string[] (≤ 50 income or cost codes)
 // PeriodInputs (PUT /filings/ct/:start `ct`): qfzp_conditions?: { adequate_assets?, adequate_employees?,
 // adequate_opex?, audited_accounts?, no_election?, transfer_pricing?, tp_documentation?, substance? (older): boolean };
@@ -745,7 +768,8 @@ type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'
 // 'fair_value'|'capital_account', from, accounts: string[] }; participations (own endpoint).
 // Customers: free_zone_person, beneficial_recipient, reseller_evidence (≤ 300); suppliers: outsourcing?: { ct_trn?,
 // fte?, supervised }; People: work_locations?: { from, emirate, free_zone }[].
-// PeriodInputs rd?: { staff /* average R&D Staff, ≤ 1,000,000, 2 dp */, qfzp_taxed?: boolean, projects: { project_id
+// PeriodInputs rd?: { staff /* average R&D Staff, ≤ 1,000,000, 2 dp */, qfzp_taxed?: boolean, accepted_late?: boolean
+// /* the FTA accepted a claim made after the due date */, projects: { project_id
 // /* a pre-approved project */, staff_costs, consumables, subcontracting, cost_contribution }[] /* ≤ 50; lines without
 // an amount are dropped */ }. Projects: rd?: { council_ref /* 1-50 */, approved_on /* not in the future */ }.
 ```
@@ -765,7 +789,7 @@ minimis test, `status_lost_from`, `status_lost_reason`, `status_lost_until`, `ip
 `ct_qfzp_conditions_unanswered`, `ct_exempt_person`, `ct_exemption_pending` (information) and
 `ct_exemption_mid_period`. With pre-approved projects (from 2026) or a claim or credits carried in, `ct.rd` holds the
 R&D schedule and `projects` (each with `rd` and the period's `books`: `staff_costs`, `consumables`, `subcontracting`,
-`other`), with the checks `ct_rd_claim_blocked`, `ct_rd_project_not_approved`, `ct_rd_clawback`,
+`other`), with the checks `ct_rd_claim_blocked`, `ct_rd_project_not_approved`, `ct_rd_clawback`, `ct_rd_forfeited_clawback`,
 `ct_rd_forfeited_continuity`, `ct_rd_audit_required` and `ct_rd_claim_documents` (information); `ct_result` holds
 `rd_tax_credit`, `rd` and `rd_after` (the credits carried, the total used and the last claim).
 Errors (422 `fields`): `parties.<i>.*`, `rules.<i>.*`, `qfzp.<id>`, `tp.<id>`, `tp_manual.<i>.*`,

@@ -1876,7 +1876,8 @@ fn by_dimensions(r: &Run) -> Vec<(Run, crate::dimensions::Dims)> {
 }
 
 /// The entries of a run posted in parts (`by_dimensions`) put together: one entry per day, memo and basis, each
-/// account and dimension set on one line.
+/// account and dimension set on one debit line and one credit line, as one part posts them (a deduction stays its own
+/// line beside the salary it reduces).
 fn merge_parts(
     out: Vec<(Option<Basis>, Posting)>,
     split: &std::collections::HashSet<Uuid>,
@@ -1895,15 +1896,13 @@ fn merge_parts(
             continue;
         };
         for l in p.lines {
-            match q.lines.iter_mut().find(|x| x.account == l.account && x.dims == l.dims) {
-                Some(x) => {
-                    let net = x.debit - x.credit + l.debit - l.credit;
-                    (x.debit, x.credit) = (net.max(Decimal::ZERO), (-net).max(Decimal::ZERO));
-                }
+            let debit = !l.debit.is_zero();
+            match q.lines.iter_mut().find(|x| x.account == l.account && x.dims == l.dims && !x.debit.is_zero() == debit)
+            {
+                Some(x) => (x.debit, x.credit) = (x.debit + l.debit, x.credit + l.credit),
                 None => q.lines.push(l),
             }
         }
-        q.lines.retain(|l| !l.debit.is_zero() || !l.credit.is_zero());
     }
     merged
 }
@@ -2989,6 +2988,42 @@ mod tests {
 
     fn terms() -> provisions::Terms {
         provisions::Terms::default()
+    }
+
+    /// Two parts of a run (two branches) merged: each part's salary and its deduction stay two lines, as on the
+    /// payslips; the amount owed to staff is one line.
+    #[test]
+    fn parts_merge_without_netting_deductions() {
+        let (run, day) = (Uuid::now_v7(), date!(2026 - 11 - 30));
+        use crate::dimensions::Dims;
+        let (a, b): (Dims, Dims) = ([(Uuid::now_v7(), d("100"))].into(), [(Uuid::now_v7(), d("100"))].into());
+        let part = |dims: &Dims, gross: &str, other: &str, net: &str| {
+            let lines = vec![
+                PostLine::debit(acct::SALARIES, d(gross)).with_dims(dims),
+                PostLine::credit(acct::SALARIES, d(other)).with_dims(dims),
+                PostLine::credit(acct::SALARIES_PAYABLE, d(net)),
+            ];
+            let memo = "Salaries".to_string();
+            (
+                None,
+                Posting { date: day, source: "payroll", source_id: Some(run), reference: String::new(), memo, lines },
+            )
+        };
+        let merged = merge_parts(vec![part(&a, "1000", "100", "900"), part(&b, "2000", "200", "1800")], &[run].into());
+        let lines: Vec<(&str, Decimal, Decimal)> =
+            merged[0].1.lines.iter().map(|l| (l.account.as_str(), l.debit, l.credit)).collect();
+        let z = Decimal::ZERO;
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            lines,
+            [
+                (acct::SALARIES, d("1000"), z),
+                (acct::SALARIES, z, d("100")),
+                (acct::SALARIES_PAYABLE, z, d("2700")),
+                (acct::SALARIES, d("2000"), z),
+                (acct::SALARIES, z, d("200")),
+            ]
+        );
     }
 
     fn item(kind: &str, amount: &str) -> Deduction {

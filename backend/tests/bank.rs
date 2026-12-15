@@ -987,6 +987,41 @@ async fn bank_payments_post_to_the_line_account() {
     assert_eq!(balance("1010"), None, "nothing moved on the main account: {tb}");
 }
 
+/// A capitalised bill paid later by matching its bank line: the payment is a purchase of property, plant and equipment
+/// (investing, IAS 7.16(a)), not operating; its input VAT is a working-capital receivable, as when such a purchase is
+/// paid on its day; the booking itself moved no cash.
+#[tokio::test]
+async fn bank_payment_of_a_capitalised_bill_is_investing() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let (mut ceo, base, _, acc) = falcon(&app, "capex").await;
+    let bill = json!({ "date": "2026-11-20", "supplier_name": "Gulf Motors", "document_number": "V-1", "description": "Van",
+                       "category": "other", "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard",
+                       "capitalize": true, "useful_life_months": 36 });
+    let bill = ceo.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let tx = statement(&mut ceo, &base, &acc, "06/12/2026;GULF MOTORS;V1;1,050.00;\n").await;
+    let link = json!({ "links": [{ "kind": "expense", "id": bill["id"] }] });
+    let matched = format!("{base}/bank/transactions/{}/match", tx["V1"]["id"].as_str().unwrap());
+    assert_eq!(ceo.ok("POST", &matched, Some(link)).await["status"], "matched");
+    let cf = ceo
+        .ok("GET", &format!("{base}/ledger/reports/statement?kind=cash_flow&from=2026-11-01&to=2026-12-31"), None)
+        .await;
+    let row = |key: &str| {
+        let r = cf["rows"].as_array().unwrap().iter().find(|r| r["key"] == key && r["kind"] != "heading");
+        r.map_or(dec("0"), |r| dec(r["amounts"][0].as_str().unwrap()))
+    };
+    assert_eq!(
+        (row("purchases"), row("investing_activities"), row("operating_activities")),
+        (dec("-1000"), dec("-1000"), dec("-50")),
+        "{cf}"
+    );
+}
+
 /// A signed-in owner's company (Falcon Trading, Dubai), its first bank account (1010, AED) and a customer.
 async fn falcon(app: &axum::Router, who: &str) -> (Browser, String, Value, String) {
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());

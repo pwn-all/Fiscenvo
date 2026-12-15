@@ -355,10 +355,15 @@ pub fn compute(
         rd: members.iter().filter_map(|m| m.rd.as_ref()).cloned().reduce(|mut all, c| {
             all.staff += c.staff;
             all.projects.extend(c.projects);
+            all.accepted_late |= c.accepted_late;
             all
         }),
         rd_carried: rd,
         rd_continuity: loss_continuity,
+        // The Parent's answer decides continuity, listed or not: a Subsidiary's pre-grouping losses are tested on its
+        // own ownership (Art. 42(5)). Filing late is checked when the group return is marked filed.
+        listed: false,
+        rd_late: false,
     };
     let mut r = corporate_tax::compute(&input);
     if !loss_continuity {
@@ -397,7 +402,7 @@ async fn put_tax_group(
     Input(mut tg): Input<TaxGroup>,
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
-    let mut g = load_group(&st, &auth, id).await?;
+    let g = load_group(&st, &auth, id).await?;
     // The companies this user owns: `validate` reports the others as `owner_required`.
     let mut loaded = Vec::new();
     for c in &g.companies {
@@ -417,10 +422,13 @@ async fn put_tax_group(
     let mut e = Errors::default();
     validate(&st, &auth, &g.companies, &mut tg, &mut e).await;
     e.finish()?;
-    // The filed returns are the group's own record, not part of its definition.
-    tg.filed = g.tax_group.take().map(|old| old.filed).unwrap_or_default();
-    g.tax_group = Some(tg);
-    consolidation::store(&st, &auth, id, &g).await?;
+    // The filed returns are the group's own record, not part of its definition: kept as stored now.
+    let (g, ()) = consolidation::update_locked(&st, &auth, id, |g| {
+        tg.filed = g.tax_group.take().map(|old| old.filed).unwrap_or_default();
+        g.tax_group = Some(tg);
+        Ok(())
+    })
+    .await?;
     for m in members(&st, &auth, &g.companies).await? {
         m.ctx.audit(&st.db, "tax_group.updated", json!({ "group_id": id })).await;
     }
@@ -551,7 +559,14 @@ async fn compute_period(st: &AppState, l: &Loaded, idx: usize) -> AppResult<Comp
         let elim = consolidation::eliminated_pl(&sides, kind, p.start, p.end);
         let mut continuity = true;
         for (i, m) in ms.iter().enumerate() {
-            let (adj, choices) = filings::ct_choices(st, &m.ctx, p.start).await?;
+            let (mut adj, choices) = filings::ct_choices(st, &m.ctx, p.start).await?;
+            // The member's transfer pricing values on its dealings outside the group (Art. 34-36).
+            let tp = filings::group_tp(st, &m.ctx, &m.profile, p.start, |id| ic[i].contains_key(&id)).await?;
+            for (key, amount) in [("tp_upward", tp.0), ("tp_downward", tp.1)] {
+                if !amount.is_zero() {
+                    adj.insert(key.into(), amount);
+                }
+            }
             if i == l.parent {
                 continuity = choices.loss_continuity.unwrap_or(true);
             }
@@ -753,6 +768,20 @@ async fn file_period(
         return Err(AppError::conflict("already_filed", "This group return is already marked filed"));
     }
     let c = compute_period(&st, &l, idx).await?;
+    // An R&D claim filed after the due date is not considered unless the FTA accepted it (CD 215/2025 Art. 9(3)).
+    let filed_on = v::parse_date(&req.filed_on).expect("validated");
+    if filed_on > p.due && c.result.rd.as_ref().is_some_and(|s| s.credit > Decimal::ZERO) {
+        let mut accepted = false;
+        for m in &l.ms {
+            accepted |= filings::ct_choices(&st, &m.ctx, p.start).await?.1.rd.is_some_and(|r| r.accepted_late);
+        }
+        if !accepted {
+            return Err(AppError::conflict(
+                "rd_claim_late",
+                "The group return claims an R&D tax credit but was filed after its due date: remove the claim, or confirm in a member's return that the FTA accepted the late claim",
+            ));
+        }
+    }
     let schedule = Some(group_schedule(&st, &l.ms, &p).await?);
     let filing = GroupFiling {
         start: p.start.to_string(),
@@ -764,11 +793,17 @@ async fn file_period(
         lines: c.lines,
         schedule,
     };
-    let mut g = l.g;
-    let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
-    tg.filed.push(filing);
-    tg.filed.sort_by(|a, b| a.start.cmp(&b.start));
-    consolidation::store(&st, &auth, gid, &g).await?;
+    // Checked again under the row lock: of two requests marking the same return filed, the second gets 409.
+    let (g, ()) = consolidation::update_locked(&st, &auth, gid, |g| {
+        let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
+        if tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(p.start)) {
+            return Err(AppError::conflict("already_filed", "This group return is already marked filed"));
+        }
+        tg.filed.push(filing);
+        tg.filed.sort_by(|a, b| a.start.cmp(&b.start));
+        Ok(())
+    })
+    .await?;
     for m in &l.ms {
         m.ctx.audit(&st.db, "tax_group.filed", json!({ "group_id": gid, "period_start": p.start.to_string() })).await;
     }
@@ -785,14 +820,13 @@ async fn unfile_period(
     session_only(&auth)?;
     let l = load_all(&st, &auth, gid).await?;
     let day = q.start.as_deref().and_then(v::parse_date).ok_or_else(|| AppError::field("start", "invalid"))?;
-    let mut g = l.g;
-    let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
-    let before = tg.filed.len();
-    tg.filed.retain(|f| v::parse_date(&f.start) != Some(day));
-    if tg.filed.len() == before {
-        return Err(AppError::not_found());
-    }
-    consolidation::store(&st, &auth, gid, &g).await?;
+    consolidation::update_locked(&st, &auth, gid, |g| {
+        let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
+        let before = tg.filed.len();
+        tg.filed.retain(|f| v::parse_date(&f.start) != Some(day));
+        if tg.filed.len() == before { Err(AppError::not_found()) } else { Ok(()) }
+    })
+    .await?;
     for m in &l.ms {
         m.ctx.audit(&st.db, "tax_group.unfiled", json!({ "group_id": gid, "period_start": day.to_string() })).await;
     }
@@ -1169,7 +1203,7 @@ mod tests {
                 consumables: d(spend),
                 ..Default::default()
             }],
-            qfzp_taxed: false,
+            ..Default::default()
         };
         let (mut a, mut b) = (member("3000000", "6000000", "0", "0", "0"), member("0", "1000000", "0", "0", "0"));
         (a.rd, b.rd) = (Some(claim("600000")), Some(claim("700000")));

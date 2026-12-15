@@ -152,6 +152,9 @@
 			{#if d}
 				<section class="card stack">
 					<div class="alert {d.route === 'required' ? 'warn' : 'info'}" role="status">{t(`vd.route.${d.route}`)}</div>
+					{#if d.rd_overused?.length}
+						<div class="alert warn" role="status">{t('vd.rd_overused', { periods: d.rd_overused.map((x) => `${date(x.period_start)} (${money(x.amount)})`).join(', ') })}</div>
+					{/if}
 					<dl class="facts">
 						<dt>{t('vd.difference')}</dt>
 						<dd class="num">{money(d.difference)}</dd>

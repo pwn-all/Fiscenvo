@@ -48,6 +48,9 @@ export const en = {
 	'chk.ct_rd_claim_documents': 'Attach to the R&D tax credit claim the Council approval, a declaration by senior management, the breakdown of the spend and audited financial statements (Cabinet Decision 215/2025 Art. 9); keep the technical records for 7 years',
 	'chk.ct_rd_audit_required': 'An R&D claim needs audited financial statements: answer that this period was audited',
 	'rd.less': 'Less: R&D tax credit',
+	'rd.blocker.claimed_after_due_date': 'the claim is made after the return\'s due date: the FTA considers it only if it accepted it in exceptional circumstances (Cabinet Decision 215/2025 Art. 9(3))',
+	'rd.accepted_late': 'The FTA accepted this claim after the due date (exceptional circumstances, Cabinet Decision 215/2025 Art. 9(3))',
+	'chk.ct_rd_forfeited_clawback': 'R&D credits carried forward are lost: within five years of the last claim the company applied Small Business Relief, became a Qualifying Free Zone Person or stopped being a Taxable Person (Ministerial Decision 24/2026 Art. 16(2)). None was used, so nothing is repaid',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -97,4 +100,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'chk.ct_rd_claim_documents': 'يجب إرفاق موافقة المجلس، وإقرار من الإدارة العليا، وتفاصيل الإنفاق، والبيانات المالية المدققة بطلب الائتمان الضريبي للبحث والتطوير (قرار مجلس الوزراء رقم 215/2025، المادة 9)؛ ويجب الاحتفاظ بالسجلات الفنية لمدة 7 سنوات',
 	'chk.ct_rd_audit_required': 'يتطلب طلب الائتمان الضريبي للبحث والتطوير (R&D) تقديم بيانات مالية مدققة: أجب بأن هذه الفترة قد خضعت للتدقيق',
 	'rd.less': 'ناقص: الائتمان الضريبي للبحث والتطوير',
+	'rd.blocker.claimed_after_due_date': 'the claim is made after the return\'s due date: the FTA considers it only if it accepted it in exceptional circumstances (Cabinet Decision 215/2025 Art. 9(3))',
+	'rd.accepted_late': 'The FTA accepted this claim after the due date (exceptional circumstances, Cabinet Decision 215/2025 Art. 9(3))',
+	'chk.ct_rd_forfeited_clawback': 'R&D credits carried forward are lost: within five years of the last claim the company applied Small Business Relief, became a Qualifying Free Zone Person or stopped being a Taxable Person (Ministerial Decision 24/2026 Art. 16(2)). None was used, so nothing is repaid',
 };

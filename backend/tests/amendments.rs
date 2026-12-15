@@ -630,6 +630,20 @@ async fn corrections_by_adjusting_entries_only() {
     let put = ceo.call("PUT", &format!("{e}/{p1_id}/attachment"), Some(json!({ "file": attachment }))).await;
     assert_eq!(put.0, StatusCode::NO_CONTENT);
     let p1 = ceo.ok("GET", &format!("{e}/{p1_id}"), None).await;
+    // Its tracking dimensions post with its cost (B115): moving it to another branch is refused; sent as posted, kept.
+    let branch = json!({ "name": "Branch", "values": [{ "name": "Dubai" }, { "name": "Abu Dhabi" }] });
+    let branch = ceo.ok("POST", &format!("{base}/dimensions"), Some(branch)).await;
+    let (dxb, auh) = (branch["values"][0]["id"].as_str().unwrap(), branch["values"][1]["id"].as_str().unwrap());
+    let mut tagged = purchase("400", "20", "2027-01-12");
+    tagged["dims"] = json!({ dxb: "100" });
+    let p4 = ceo.ok("POST", &e, Some(tagged)).await;
+    let p4_path = format!("{e}/{}", p4["id"].as_str().unwrap());
+    let mut x = p4.clone();
+    x["dims"] = json!({ auh: "100" });
+    assert_eq!(error(ceo.call("PUT", &p4_path, Some(x)).await), refused("adjusting_entries_only"));
+    let mut x = p4.clone();
+    x["notes"] = json!("Dubai shop");
+    assert_eq!(ceo.ok("PUT", &p4_path, Some(x)).await["dims"], json!({ dxb: "100" }));
 
     // --- Drafts (waiting for approval) stay editable and deletable ---------------------------------------
     let draft = acc.ok("POST", &e, Some(purchase("300", "15", "2026-11-15"))).await;
@@ -716,6 +730,13 @@ async fn corrections_by_adjusting_entries_only() {
     let mut x = van.clone();
     x["cost"] = json!("65000");
     assert_eq!(error(ceo.call("PUT", &asset, Some(x)).await), refused("adjusting_entries_only"));
+    let mut x = van.clone();
+    x["dims"] = json!({ auh: "100" });
+    assert_eq!(
+        error(ceo.call("PUT", &asset, Some(x)).await),
+        refused("adjusting_entries_only"),
+        "its depreciation posts there"
+    );
     let mut sold = van.clone();
     (sold["notes"], sold["disposed"], sold["proceeds"]) = (json!("Written off"), json!("2026-12-10"), json!("0"));
     ceo.ok("PUT", &asset, Some(sold.clone())).await;

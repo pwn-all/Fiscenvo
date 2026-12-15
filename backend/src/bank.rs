@@ -8,7 +8,7 @@
 mod reconciliation;
 pub(crate) mod statement;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -381,6 +381,9 @@ pub(crate) struct RuleData {
     account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vat: Option<String>,
+    /// …with these tracking dimension values (B115; a split names its own)…
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    dims: crate::dimensions::Dims,
     /// …or split the line across accounts (B079)…
     #[serde(skip_serializing_if = "Vec::is_empty")]
     splits: Vec<RuleSplit>,
@@ -450,6 +453,8 @@ struct RuleSplit {
     amount: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vat: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    dims: crate::dimensions::Dims,
 }
 
 impl RuleData {
@@ -490,7 +495,7 @@ impl RuleData {
         }
         if self.splits.is_empty() {
             let mut whole = one(self.account.as_deref()?, self.vat.clone());
-            whole[0].amount = total;
+            (whole[0].amount, whole[0].dims) = (total, self.dims.clone());
             return Some(whole);
         }
         let mut out = Vec::with_capacity(self.splits.len());
@@ -504,7 +509,13 @@ impl RuleData {
                     Decimal::ZERO
                 }
             };
-            out.push(Split { account: x.account.clone(), amount: share, vat: x.vat.clone(), ..Default::default() });
+            out.push(Split {
+                account: x.account.clone(),
+                amount: share,
+                vat: x.vat.clone(),
+                dims: x.dims.clone(),
+                ..Default::default()
+            });
         }
         let rest = rest.unwrap_or(out.len() - 1);
         let others = out
@@ -4844,6 +4855,15 @@ async fn validate_rule(st: &AppState, ctx: &CompanyCtx, r: &mut RuleData) -> App
     let chart = ledger_accounts(&accounts, &custom);
     let ids: Vec<Uuid> = accounts.iter().map(|(id, _)| *id).collect();
     let mut e = rule_errors(r, &chart, &ids, &custom);
+    // Values a categorised line takes (an expense rule's take its supplier's, as any purchase): active ones only.
+    let all = crate::dimensions::load(st, ctx).await?;
+    if r.makes_expense() || !r.splits.is_empty() {
+        r.dims.clear();
+    }
+    crate::dimensions::check(&all, &r.dims, "dims", None, &mut e);
+    for (i, x) in r.splits.iter().enumerate() {
+        crate::dimensions::check(&all, &x.dims, &format!("splits.{i}.dims"), None, &mut e);
+    }
     if r.makes_expense()
         && let Some(id) = r.supplier_id
     {
@@ -5933,18 +5953,27 @@ mod tests {
             old.matches(&line("-26.25", "MONTHLY ACCOUNT FEE"), acc) && !old.matches(&line("-26.25", "SALIK"), acc)
         );
         assert_eq!(old.parts(d("-26.25")).unwrap()[0].account, "7100");
+        // Its dimension values go with the line it categorises (B115), a split's with that split.
+        let branch: crate::dimensions::Dims = [(Uuid::now_v7(), d("100"))].into();
+        let tagged = RuleData { dims: branch.clone(), ..old.clone() };
+        assert_eq!(tagged.parts(d("-26.25")).unwrap()[0].dims, branch);
 
         let split = |percent: Option<&str>, amount: Option<&str>, account: &str| RuleSplit {
             account: account.into(),
             percent: percent.map(d),
             amount: amount.map(d),
             vat: None,
+            dims: Default::default(),
         };
         let seventy = RuleData {
-            splits: vec![split(Some("70"), None, "6100"), split(Some("30"), None, "6200")],
+            splits: vec![
+                split(Some("70"), None, "6100"),
+                RuleSplit { dims: branch.clone(), ..split(Some("30"), None, "6200") },
+            ],
             ..Default::default()
         };
         let parts = seventy.parts(d("-100.01")).unwrap();
+        assert_eq!((parts[0].dims.is_empty(), &parts[1].dims), (true, &branch));
         assert_eq!(
             parts.iter().map(|p| p.amount).collect::<Vec<_>>(),
             [d("70.01"), d("30.00")],

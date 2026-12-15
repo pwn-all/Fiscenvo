@@ -128,6 +128,37 @@ pub(crate) async fn store(st: &AppState, auth: &Auth, id: Uuid, g: &GroupData) -
     Ok(())
 }
 
+/// Changes the stored group under its row lock: `change` sees what is stored now, so two requests never both act on the
+/// state the other replaces (a Tax Group return marked filed twice, or a filing dropped by a stale copy).
+pub(crate) async fn update_locked<T>(
+    st: &AppState,
+    auth: &Auth,
+    id: Uuid,
+    change: impl FnOnce(&mut GroupData) -> AppResult<T>,
+) -> AppResult<(GroupData, T)> {
+    let key = group_key(auth);
+    let mut tx = st.db.begin().await?;
+    let sealed: Vec<u8> =
+        sqlx::query_scalar("SELECT sealed FROM consolidation_groups WHERE id = $1 AND user_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(auth.user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    let plain = crypto::decrypt(&key, &aad(id), &sealed).map_err(|_| AppError::not_found())?;
+    let mut g: GroupData = serde_json::from_slice(&plain).map_err(|_| AppError::not_found())?;
+    let out = change(&mut g)?;
+    let sealed = crypto::encrypt(&key, &aad(id), &serde_json::to_vec(&g).expect("group serialises"));
+    sqlx::query("UPDATE consolidation_groups SET sealed = $3, updated_at = now() WHERE id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(auth.user_id)
+        .bind(sealed)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((g, out))
+}
+
 async fn list(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Value>>> {
     session_only(&auth)?;
     Ok(Json(load_groups(&st, &auth).await?.iter().map(|(id, g)| group_json(*id, g)).collect()))
@@ -164,7 +195,16 @@ async fn update(
     if old.companies != g.companies {
         protect_members(&st, &auth, id, &old.companies).await?;
     }
-    store(&st, &auth, id, &g).await?;
+    // The Tax Group's filed returns as stored now: one marked filed meanwhile stays.
+    let (g, ()) = update_locked(&st, &auth, id, |cur| {
+        let filed = cur.tax_group.take().map(|tg| tg.filed);
+        *cur = g;
+        if let (Some(tg), Some(filed)) = (cur.tax_group.as_mut(), filed) {
+            tg.filed = filed;
+        }
+        Ok(())
+    })
+    .await?;
     Ok(Json(group_json(id, &g)))
 }
 

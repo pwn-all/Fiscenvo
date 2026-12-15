@@ -20,7 +20,9 @@ Code: `backend/src/dimensions.rs` (definitions, checks, the report filter), the 
 - Owners and admins define them in `Accounting → Settings`: a name, values, and where a value is required.
 - At most **four dimensions in use** at once. A dimension or a value is never deleted: it is **archived**. An
   archived value stays on the records and postings that have it and in every report, and is refused on anything
-  saved from then on (`422 …dims: archived`), except on the lines a credit or debit note takes from its invoice.
+  saved from then on (`422 …dims: archived`), except on the lines a credit or debit note takes from its invoice. The
+  copy that re-issues a corrected e-invoice is a new invoice dated today: a dimension whose value was archived since
+  (a branch closed) takes the defaults instead (`dimensions::without_archived`), the others stay.
 - **Required** on lines of `sales` (invoice and credit note lines), `purchases` (purchase and bill lines),
   `journals` (journal lines on income and expense accounts) or `bank` (bank lines categorised to income or expense
   accounts): a member entering such a line must name a value (`422 lines.N.dims: required`, `dims` for a one-line
@@ -45,7 +47,9 @@ with two decimals at most (`422 …dims: percent`), and a line is shared in one 
 | Purchase and bill lines | `lines.N.dims`, or the purchase's `dims` for all its lines | the supplier profile's |
 | Bills of a purchase order | each line | the item's |
 | Journal lines (also recurring journals) | `lines.N.dims` | none |
-| Bank lines categorised to an account, or split | `dims`, `lines.N.dims` | none |
+| Bank lines categorised to an account, or split | `dims`, `lines.N.dims` | none; a bank rule's `dims` (or each split's) |
+| Delivery notes (cost of sales of the goods) | each line, frozen when the goods leave | the order line's, then the item's, the customer's and the location's |
+| Expense claim receipts | the receipt's `dims` (carried to the purchase booked on approval) | none (none required of the claimant) |
 | Payroll | each run line | the employee's, frozen on the run when it is made |
 | Stock adjustments and write-downs | the movement's `dims` | the stock location's |
 | Fixed assets (depreciation, impairment, the result of a disposal) | the asset's `dims` | a capitalised purchase's first line |
@@ -70,13 +74,18 @@ stays unassigned), no value required, and values archived since allowed. A new l
   posts the same groups reversed. A deposit invoice's advance, an agent's billing and lines that book no revenue
   (a deposit deducted, an asset sold, retention) keep posting as before.
 - **Cost of sales** of a stock line lands in its line's dimensions (a kit's components too); goods delivered on a
-  delivery note of a sales order post their cost unassigned (their invoice's revenue has the line's values).
+  delivery note post their cost in the note line's values, set when the goods leave (notes delivered before keep
+  posting unassigned).
 - **Purchases.** Each line's cost (lines of one account and the same values added up), its spread over a service
   period, its cash-basis shares and the input VAT moved by the six-month rule or the cash limit carry the line's
   values.
 - **Payroll.** A run whose employees are in different dimension sets is posted in parts, one per set (each part's
   income and expense lines in its values), and put together again: one entry per day and memo as before, with a
-  salary line per set and one line owed to the employees.
+  salary line per set and one line owed to the employees. Debits and credits of an account are added up on their own
+  side, never netted: a set's deductions stay a line beside its salaries, as on the payslips.
+- **Corrections by adjusting entries only** (docs/LEDGER.md): a posted purchase's or fixed asset's values post, so
+  changing them is refused (`409 adjusting_entries_only`) like its amounts; a purchase saved as posted keeps its values
+  as sent (not filled again from today's defaults).
 - Unassigned by design: exchange differences, the partial-exemption adjustment, bad debts, loan interest, deemed
   supplies, Corporate Tax and other company-level entries.
 
@@ -130,5 +139,4 @@ only) and kept in the ledger settings' history.
 ## Known limits
 
 - A line is shared by percentages in one dimension at most.
-- Goods delivered on a delivery note post their cost of sales unassigned; bank rules categorise without dimensions.
-- Expense claims take no dimensions of their own yet (their purchase can be edited afterwards).
+- A delivery note's values are set by the app when the goods leave (not entered on the note).

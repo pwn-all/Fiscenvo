@@ -228,6 +228,7 @@ type ReceiptInput = {
   vat_amount: string;    // 0..amount
   vat_document: "full" | "simplified" | "none";
   project_id?: string; notes?: string;
+  dims?: Record<string, string>; // tracking dimensions of its cost (DIMENSIONS.md), carried to the booked purchase; 422 dims
   paid_in_cash?: boolean; // the employee paid in cash: the booked expense's `paid_in_cash` (the cash limit of input tax)
 };
 type Claim = {

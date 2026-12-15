@@ -245,7 +245,7 @@ export type RdCategory = (typeof RD_CATEGORIES)[number];
 /** One project's qualifying spend in the return's claim (AED, staff costs before the 30% uplift). */
 export type RdSpend = { project_id: string } & Partial<Record<RdCategory, string>>;
 /** The claim: average R&D Staff, the projects, and a Qualifying Free Zone Person's 9% (or Top-up Tax) confirmation. */
-export type RdClaim = { staff: string; projects: RdSpend[]; qfzp_taxed?: boolean };
+export type RdClaim = { staff: string; projects: RdSpend[]; qfzp_taxed?: boolean; accepted_late?: boolean };
 /** The schedule, with the pre-approved projects and what the books hold for each in the period. */
 export type RdFigures = {
 	lines: (RdSpend & { spend_total: string; uplift: string; meets_minimum: boolean })[];
@@ -275,6 +275,7 @@ export function rdInputs(saved: RdClaim | null | undefined, rd: RdFigures | unde
 	return {
 		staff: saved?.staff ?? '',
 		qfzp_taxed: !!saved?.qfzp_taxed,
+		accepted_late: !!saved?.accepted_late,
 		// A category the claim left at 0 shows blank.
 		projects: rd.projects.map((p) => ({ project_id: p.id, ...Object.fromEntries(RD_CATEGORIES.map((k) => [k, Number(line(p.id)?.[k]) ? line(p.id)![k] : ''])) }))
 	};
@@ -287,6 +288,7 @@ export function rdBody(c: RdClaim | null | undefined, dec: (v: string) => string
 	return {
 		staff: amount(c.staff),
 		qfzp_taxed: !!c.qfzp_taxed,
+		accepted_late: !!c.accepted_late,
 		projects: c.projects.map((p) => ({ project_id: p.project_id, ...Object.fromEntries(RD_CATEGORIES.map((k) => [k, amount(p[k])])) }))
 	};
 }

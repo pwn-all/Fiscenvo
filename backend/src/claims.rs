@@ -90,6 +90,9 @@ pub struct Receipt {
     /// verify): it counts for the cash limit of input tax (`expenses::CASH_LIMIT`; MD 256/2026).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub paid_in_cash: bool,
+    /// Tracking dimensions of its cost (B115), as the purchase booked from it carries them.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
 }
 
 impl Default for Receipt {
@@ -111,6 +114,7 @@ impl Default for Receipt {
             notes: None,
             employee_benefit: None,
             paid_in_cash: false,
+            dims: Default::default(),
         }
     }
 }
@@ -238,6 +242,7 @@ impl Receipt {
             paid_in_cash: self.paid_in_cash,
             project_id: self.project_id,
             employee_benefit: self.employee_benefit.clone().filter(|_| self.category == "employee_benefits"),
+            dims: self.dims.clone(),
             ..Default::default()
         }
     }
@@ -576,9 +581,13 @@ struct ReceiptIn {
     file: Option<String>,
 }
 
-fn checked_receipt(mut r: Receipt) -> AppResult<Receipt> {
+async fn checked_receipt(st: &AppState, ctx: &CompanyCtx, mut r: Receipt) -> AppResult<Receipt> {
     r.normalize();
     r.validate()?;
+    // Active values only; none is required of the claimant (the purchase booked on approval checks them again).
+    let mut e = Errors::default();
+    crate::dimensions::check(&crate::dimensions::load(st, ctx).await?, &r.dims, "dims", None, &mut e);
+    e.finish()?;
     Ok(r)
 }
 
@@ -592,7 +601,7 @@ async fn add_receipt(
     if c.receipts.len() >= MAX_RECEIPTS {
         return Err(AppError::field("receipts", "too_many"));
     }
-    let data = checked_receipt(req.receipt)?;
+    let data = checked_receipt(&st, &ctx, req.receipt).await?;
     let file = req.file.as_deref().map(expenses::parse_file).transpose()?;
     let rid = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
@@ -622,7 +631,7 @@ async fn update_receipt(
     if !c.receipts.iter().any(|r| r.id == rid) {
         return Err(AppError::not_found());
     }
-    let data = checked_receipt(req.receipt)?;
+    let data = checked_receipt(&st, &ctx, req.receipt).await?;
     let file = req.file.as_deref().map(expenses::parse_file).transpose()?;
     let mut tx = ctx.begin(&st.db).await?;
     lock_editable(&mut tx, &ctx, id).await?;
@@ -1361,7 +1370,9 @@ mod tests {
 
     #[test]
     fn booked_as_an_expense_owed_to_the_employee() {
-        let e = receipt("105", "5", "simplified").expense("EC-00007", "Omar", true);
+        let branch: crate::dimensions::Dims = [(Uuid::now_v7(), d("100"))].into();
+        let e = Receipt { dims: branch.clone(), ..receipt("105", "5", "simplified") }.expense("EC-00007", "Omar", true);
+        assert_eq!(e.dims, branch, "its cost keeps the receipt's dimensions");
         assert_eq!((e.net_amount, e.vat_amount, e.treatment.as_str()), (d("100"), d("5"), "standard"));
         assert_eq!((e.recoverable_percent, e.payment_method.as_deref()), (d("100"), Some("employee")));
         assert_eq!(e.description, "EC-00007: Carrefour");
