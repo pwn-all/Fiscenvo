@@ -10,7 +10,7 @@
 	import { automaticAdjustment, sumAmounts } from '#lib/calc.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
-	import { rdBody, rdErrors, rdInputs, type ForeignSource, type IpAsset, type ParticipationIncome } from '#lib/ct.ts';
+	import { ctAdjustmentEntries, rdBody, rdErrors, rdInputs, type ForeignSource, type IpAsset, type ParticipationIncome } from '#lib/ct.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
 	import CtEmaraTax from '#lib/components/CtEmaraTax.svelte';
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
@@ -197,7 +197,7 @@
 			if (!v?.trim()) continue;
 			const x = decimalInput(v);
 			// Excise box 7 may be corrected down (EXCISE.md); the server keeps the box at zero or more.
-			if (!isDecimal(x, 2, kind === 'vat' || (kind === 'excise' && k === '7'))) errs[k] = 'invalid_decimal';
+			if (!isDecimal(x, 2, kind === 'vat' || (kind === 'excise' && k === '7') || (kind === 'ct' && k === 'qfzp_non_qualifying_income'))) errs[k] = 'invalid_decimal';
 			else if ((k.endsWith('_online') || NON_POSITIVE_ADJUSTMENT_BOXES.includes(k as VatBoxId)) && Number(x) > 0) errs[k] = 'max_zero';
 		}
 		return errs;
@@ -216,8 +216,8 @@
 
 	/** The form as `PUT` takes it. */
 	function body() {
-		const sent = Object.entries(adj).filter(([k]) =>
-			kind === 'ct' ? true : kind === 'excise' ? EXCISE_ADJUSTABLE.includes(k) : k.endsWith('_online') || VAT_ADJUSTABLE_BOXES.includes(k as VatBoxId)
+		const sent = kind === 'ct' ? ctAdjustmentEntries(adj) : Object.entries(adj).filter(([k]) =>
+			kind === 'excise' ? EXCISE_ADJUSTABLE.includes(k) : k.endsWith('_online') || VAT_ADJUSTABLE_BOXES.includes(k as VatBoxId)
 		);
 		// Typed amounts as the server reads them: "." the only decimal point, commas and Arabic-Indic digits normalised.
 		const dec = (v?: string | null) => decimalInput(v?.trim() || '0').trim();

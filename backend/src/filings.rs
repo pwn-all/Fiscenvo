@@ -2262,39 +2262,46 @@ fn transfer_pricing_of(
     (tp, dropped)
 }
 
-/// A Qualifying Free Zone Person's Tax Period `p` (its revenue classified, `lines`): 0% on Qualifying Income, 9% on the
-/// excluded revenue's share, unless this or one of the four Tax Periods before failed a condition (CT Law Art. 18(2);
-/// MD 229/2025 Art. 5(2)). Adds this period's failure to `failed` (one per period of `earlier`, then this one's) and
-/// sets the tax on `r`, whose credits it then limits (Art. 47(2)).
-#[allow(clippy::too_many_arguments)]
-fn qfzp_tax(
+type FreeZonePeriod = (qfzp::Result, Vec<qfzp::Line>);
+
+/// CT Law Art. 18(2), MD 229/2025 Art. 5(2). Determine the effective status before computing
+/// interest, losses, relief and credits, both on the current return and when replaying an open one.
+fn ct_compute(
     s: &Settings,
     p: &Period,
     earlier: &[Period],
     data: &FilingData,
-    lines: &[qfzp::Line],
-    input: &corporate_tax::Input,
-    r: &mut corporate_tax::Result,
+    lines: impl FnOnce(corporate_tax::Basis) -> Vec<qfzp::Line>,
+    input: &mut corporate_tax::Input,
     failed: &mut Vec<Option<&'static str>>,
-) -> qfzp::Result {
-    let manual = data.adjustments.get("qfzp_non_qualifying_income").copied();
-    let mut q = qfzp::compute(lines, r.taxable_income, manual, &data.ct.ip_assets);
+) -> (corporate_tax::Result, Option<FreeZonePeriod>) {
+    if !input.qualifying_free_zone {
+        return (corporate_tax::compute(input), None);
+    }
+    let lines = lines(corporate_tax::compute_basis(input));
+    let mut q = qfzp::revenue(&lines, &data.ct.ip_assets);
     failed.push(qfzp_failure(q.de_minimis_met, &data.ct));
-    if let Some((i, why)) = qfzp::lost(failed) {
+    let result = if let Some((i, why)) = qfzp::lost(failed) {
         let from = earlier.get(i).map_or(p.start, |x| x.start);
         let mut until = ct_period(s, from);
         for _ in 0..4 {
             until = ct_period(s, until.end.next_day().unwrap_or(until.end));
         }
         q.lose(from, why, until.end);
+        input.qualifying_free_zone = false;
+        let r = corporate_tax::compute(input);
+        q.taxable_income = r.taxable_income;
+        r
+    } else {
+        corporate_tax::compute_period(input, Some((&mut q, &data.adjustments)))
+    };
+    if !result.taxable_person {
+        if let Some(reason) = failed.last_mut() {
+            *reason = None;
+        }
+        return (result, None);
     }
-    if let Some(tax) = q.tax {
-        r.tax = tax;
-        r.zero_rate_band = zero();
-        // The credits are limited by this tax (Art. 47(2)), not by the tax at the normal rates it replaces.
-        corporate_tax::settle(input, r);
-    }
-    q
+    (result, Some((q, lines)))
 }
 
 /// A Qualifying Free Zone Person's revenue is classified in every period worked out: its postings derived once per basis
@@ -2361,7 +2368,6 @@ async fn ct_replay(
         let approved = carried_from(&past);
         let snapshot = corrected.get(&q.start).or(approved).and_then(ct_result);
         let filed = snapshot.is_some();
-        let mut failure = None;
         let result: corporate_tax::Result = match snapshot {
             Some(r) => r,
             None => {
@@ -2401,24 +2407,27 @@ async fn ct_replay(
                 {
                     input.rd_continuity = keep;
                 }
-                let mut r = corporate_tax::compute(&input);
-                if profile.qualifying_free_zone && r.taxable_person {
-                    let lines = qfzp_lines(books, postings(r.basis), &q, profile, &past.data.qfzp_overrides);
-                    qfzp_tax(s, &q, &earlier[..i], &past.data, &lines, &input, &mut r, &mut failed);
-                    failure = failed.pop();
-                }
+                let (r, _) = ct_compute(
+                    s,
+                    &q,
+                    &earlier[..i],
+                    &past.data,
+                    |basis| qfzp_lines(books, postings(basis), &q, profile, &past.data.qfzp_overrides),
+                    &mut input,
+                    &mut failed,
+                );
                 r
             }
         };
-        if profile.qualifying_free_zone {
-            // Filed periods keep what their approved figures say; the others were worked out again above.
+        if profile.qualifying_free_zone && filed {
+            // ct_compute recorded open periods. Filed periods keep their approved answers.
             failed.push(match approved {
                 Some(a) if a["qfzp"].is_object() => {
                     let inputs: corporate_tax::PeriodInputs =
                         serde_json::from_value(a["inputs"].clone()).unwrap_or_default();
                     qfzp_failure(a["qfzp"]["de_minimis_met"].as_bool().unwrap_or(true), &inputs)
                 }
-                _ => failure.flatten(),
+                _ => None,
             });
         }
         // A filed period keeps the credit it used; what a disclosure of an earlier one changed since passes through
@@ -2546,14 +2555,15 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
             register_disagrees = register_continuity(st, ctx, &s, &unanswered, oldest, input.end).await? == Some(false);
         }
     }
-    let mut r = corporate_tax::compute(&input);
-
-    // A Qualifying Free Zone Person: 0% on Qualifying Income, 9% on the excluded revenue's share, unless this or
-    // one of the four Tax Periods before failed a condition (CT Law Art. 18(2); MD 229/2025 Art. 5(2)).
-    let q = (profile.qualifying_free_zone && r.taxable_person).then(|| {
-        let lines = qfzp_lines(&books, postings(r.basis), &f.period, &profile, &f.data.qfzp_overrides);
-        (qfzp_tax(&s, &f.period, &earlier, &f.data, &lines, &input, &mut r, &mut failed), lines)
-    });
+    let (r, q) = ct_compute(
+        &s,
+        &f.period,
+        &earlier,
+        &f.data,
+        |basis| qfzp_lines(&books, postings(basis), &f.period, &profile, &f.data.qfzp_overrides),
+        &mut input,
+        &mut failed,
+    );
     let figures_on = if r.basis == corporate_tax::Basis::Cash {
         input.cash.as_ref().unwrap_or(&input.accrual)
     } else {
@@ -3683,6 +3693,8 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
             ("/ct_result/rd", "carried_lost"),
             ("/ct_result", "losses_brought_in"),
             ("/ct_result", "continuity_failed"),
+            ("/ct_result", "qualifying_income"),
+            ("/qfzp", "qualifying_income"),
         ] {
             if approved.pointer(path).is_some_and(|s| s.get(key).is_none())
                 && let Some(s) = live.pointer_mut(path).and_then(Value::as_object_mut)
@@ -4920,7 +4932,8 @@ async fn update(
         } else if !corporate_tax::ADJUSTMENTS.contains(&k.as_str()) {
             e.add(field, "invalid");
         } else {
-            e.decimal(&field, *val, Decimal::ZERO, max, 2);
+            let min = if k == "qfzp_non_qualifying_income" { -max } else { Decimal::ZERO };
+            e.decimal(&field, *val, min, max, 2);
         }
     }
     let corrections = req.corrections.unwrap_or_else(|| f.data.corrections.clone());

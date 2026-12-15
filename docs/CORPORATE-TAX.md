@@ -758,19 +758,25 @@ UI: the QFZP card in the CT return.
     (goods / services) or the income account;
   - invoice revenue is split in the proportion of its lines (also when it is spread over a service
     period or counted when paid), each line at its revenue as booked (a margin-scheme line less the VAT
-    on its margin);
+    on its margin). Deductions of advances, retentions and retention releases carry no revenue weight;
   - revenue nothing covers stays **unclassified**, counts as non-qualifying and is flagged until you
     classify it. Nothing is assumed.
 - **De minimis** (CD100 Art. 4; MD229 Art. 3). Non-qualifying revenue (unclassified included) must be
   at most the lower of **5% of total revenue** and **AED 5,000,000**. Excluded revenue is left out of
   both sides. Exactly the limit passes; 5% is rounded down to the fils, so one fils more fails.
-- **Tax.** When met, taxable income (after losses) is split in proportion to revenue: the share of
-  the excluded revenue is taxed at 9%; non-qualifying and unclassified revenue within the de minimis is
-  Qualifying Income (0%). Costs are rarely spread evenly, so you can enter your adviser's own figure
-  (*Taxable income of excluded revenue*, adjustment `qfzp_non_qualifying_income`), which replaces the split. A class that credit notes make negative keeps the share between 0% and 100%; when
-  total revenue is negative, the share is all of the income if the taxed revenue is positive and none
-  of it if not, so the split never flips.
-- **Foreign tax credit.** Per source, limited by this tax (Art. 47(2)), not by the tax at the normal rates.
+- **Taxable activities** (CTGFZP1 §§5.4–5.5, Examples 17–19). Allocate the adjusted profit or loss
+  between the qualifying and taxable operations **before** the general interest limitation and loss
+  relief. Only taxable operations use the interest allowance, create or use tax losses and bear the
+  9% tax. A qualifying loss cannot be carried forward. For example, a qualifying loss of AED 2m
+  alongside a taxable branch profit of AED 5m leaves AED 450,000 tax.
+  - The default allocation uses the excluded share of revenue, bounded between 0% and 100%.
+    When costs differ, enter the actual **signed** taxable result in `qfzp_non_qualifying_income`.
+    A positive figure may exceed the combined profit. Review any existing open allocations entered
+    after loss relief. Approved and filed returns retain their original figures.
+  - Enter taxable operations' interest expense after specific disallowances, interest income and
+    depreciation in `qfzp_interest_expense`, `qfzp_interest_income` and `qfzp_depreciation`.
+    Omitted amounts use the revenue share. An explicit zero allocates none of that amount.
+- **Foreign tax credit** (Art. 47(2)). The per-source cap uses the income subject to 9% after loss relief.
 - **Qualifying IP** (CD100 Art. 7; MD229 Art. 4; return schedule 12.2). Revenue classified *Qualifying IP income*
   (class `qualifying_ip`) is Qualifying Income in the proportion of the nexus fraction of the assets the return lists
   (`ct.ip_assets`: overall income, qualifying and overall expenditure, records kept): (qualifying expenditure + a 30%
@@ -796,7 +802,8 @@ UI: the QFZP card in the CT return.
   the reason and the last day (`status_lost_from`, `status_lost_reason`, `status_lost_until`) and the check
   `ct_qfzp_status_lost`. Example (tested): a short first period July to December 2024 fails the de minimis;
   2025 meets it and is still taxed at 9% above the band; 2028 is the last period without the status; 2029
-  qualifies again.
+  qualifies again. While the status is lost, a resident can elect Small Business Relief if it meets
+  the ordinary conditions (FTA Small Business Relief Guide, p. 21).
 - **Free Zone schedule** (`ct.qfzp_schedule`; CTGTXR1 §12.1.11-12.1.39), from:
   - the customers' flags *A Free Zone Person* and *the Beneficial Recipient* (customer form, Free Zone): revenue
     classified qualifying from Free Zone Persons goes to 12.1.16 (with the de minimis met, their other revenue too),

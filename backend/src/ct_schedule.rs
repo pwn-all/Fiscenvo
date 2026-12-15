@@ -243,7 +243,7 @@ pub fn summary(r: &CtResult, ab: &AddBacks) -> Vec<SummaryLine> {
         (15, "interest", specific + cap),
         (16, "related_parties", connected + r.tp_adjustment),
         (17, "investment_funds", zero),
-        (18, "other_adjustments", other - r.other_deductions),
+        (18, "other_adjustments", other - r.other_deductions - r.qualifying_income),
         (19, "before_losses", r.income_before_losses),
         (20, "losses_used", -(r.losses_used - r.pre_grouping_used)),
         (21, "group_losses", -r.losses_received),

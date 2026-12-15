@@ -2177,7 +2177,11 @@ What the computation includes:
   revenue is taxed at 0%), the confirmations you answer for the year (adequate assets, employees and operating
   expenditure in a Free Zone, audited financial statements, no election, arm's length prices and transfer pricing
   documentation), and the loss of the status for the failing year and the next four: those years are taxed at the
-  normal rates even if they meet the conditions. Also:
+  normal rates even if they meet the conditions. You can elect Small Business Relief in those years if eligible.
+  - **Taxable operations**. Check the allocation before interest limits and losses. If costs differ from the
+    revenue split, enter the taxable operation’s profit or loss (negative for a loss), interest expense after
+    specific disallowances, interest income and depreciation. Leave fields blank to use the revenue split.
+    Only the taxable operation can use or carry tax losses, and its taxable income limits each foreign credit.
   - **Qualifying IP**: list each patent or copyrighted software with its income and research spending; only the
     nexus fraction of its income is Qualifying Income (Ministerial Decision 229/2025 Art. 4);
   - the **Free Zone schedule** of the return: revenue from Free Zone Persons (tick *A Free Zone Person* and *the

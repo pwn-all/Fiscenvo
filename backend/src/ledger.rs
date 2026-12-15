@@ -1324,7 +1324,7 @@ type Schedule = Vec<(Date, Decimal)>;
 fn revenue_groups(s: &Stored, t: &crate::calc::Totals) -> Vec<(Group, Decimal)> {
     let mut out: Vec<(Group, Decimal)> = Vec::new();
     for (l, lt) in s.doc.input.lines.iter().zip(&t.lines) {
-        if l.deposit_id.is_some() || l.asset_id.is_some() || l.retention || l.retention_of.is_some() {
+        if !l.is_supply() || l.asset_id.is_some() {
             continue;
         }
         let key = (l.account.clone().unwrap_or_else(|| acct::SALES.into()), l.dims.clone());

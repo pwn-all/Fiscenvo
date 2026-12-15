@@ -132,6 +132,13 @@ pub struct Line {
     pub dims: crate::dimensions::Dims,
 }
 
+impl Line {
+    /// An advance deduction or retention moves a balance without supplying more goods or services.
+    pub(crate) fn is_supply(&self) -> bool {
+        self.deposit_id.is_none() && !self.retention && self.retention_of.is_none()
+    }
+}
+
 /// A line of a sales order (or of a standalone delivery note): the document's id and the line's index.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OrderLine {
@@ -509,7 +516,7 @@ pub fn withheld(r: &Retention, base: Decimal) -> Decimal {
 fn certified(lines: &[Line], t: &[calc::LineTotals]) -> Vec<(String, Decimal)> {
     let mut out: Vec<(String, Decimal)> = Vec::new();
     for (l, lt) in lines.iter().zip(t) {
-        if l.deposit_id.is_some() || l.retention || l.retention_of.is_some() {
+        if !l.is_supply() {
             continue;
         }
         match out.iter_mut().find(|(c, _)| *c == l.tax_category) {
@@ -2304,7 +2311,7 @@ pub async fn line_accounts(
     let mut e = Errors::default();
     for (i, l) in input.lines.iter_mut().enumerate() {
         let item = l.item_id.and_then(|id| items.get(&id));
-        let revenue = l.deposit_id.is_none() && l.asset_id.is_none() && !l.retention && l.retention_of.is_none();
+        let revenue = l.is_supply() && l.asset_id.is_none();
         let mirror = copied(l);
         if !revenue {
             l.account = None;

@@ -539,6 +539,9 @@ pub struct Result {
     pub add_backs: Decimal,
     pub exempt_income: Decimal,
     pub other_deductions: Decimal,
+    /// Signed result at 0% under Art. 3(2), removed before applying interest and loss relief.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub qualifying_income: Decimal,
     pub income_before_losses: Decimal,
     pub sbr_eligible: bool,
     pub sbr_applied: bool,
@@ -620,6 +623,15 @@ fn months(start: Date, end: Date) -> i32 {
 }
 
 pub fn compute(inp: &Input) -> Result {
+    compute_period(inp, None)
+}
+
+/// CTGFZP1 §§5.4-5.5. Apply the limitation and losses to taxable operations alone.
+/// Interest expense here is net of any specific disallowance (Art. 30(5)).
+pub(crate) fn compute_period(
+    inp: &Input,
+    mut free_zone: Option<(&mut qfzp::Result, &BTreeMap<String, Decimal>)>,
+) -> Result {
     let zero = round2(Decimal::ZERO);
     let mut out = Result {
         zero_rate_band: round2(Decimal::from(ZERO_RATE_BAND)),
@@ -702,6 +714,23 @@ pub fn compute(inp: &Input) -> Result {
             - out.unrealised_excluded
             - downward,
     );
+    let mut taxable;
+    let (f, before_interest) = if let Some((q, adj)) = &mut free_zone {
+        let income = q.allocate(before_interest, adj.get("qfzp_non_qualifying_income").copied());
+        out.zero_rate_band = zero;
+        out.qualifying_income = q.qualifying_income;
+        let part =
+            |key: &str, amount: Decimal| adj.get(key).copied().unwrap_or_else(|| round2(amount * q.taxable_share()));
+        taxable = f.clone();
+        taxable.interest_expense = part("qfzp_interest_expense", f.interest_expense - f.add_backs.interest_specific);
+        taxable.interest_income = part("qfzp_interest_income", f.interest_income);
+        taxable.add_backs.interest_specific = Decimal::ZERO;
+        taxable.net_interest = taxable.interest_expense - taxable.interest_income;
+        taxable.depreciation = part("qfzp_depreciation", f.depreciation);
+        (&taxable, income)
+    } else {
+        (f, before_interest)
+    };
     // AED 12m, in proportion to the length of a Tax Period of more or less than 12 months (MD 126/2023 Art. 8(1), (3)):
     // a 12-month period of a leap year keeps the 12m.
     let days = Decimal::from((inp.end - inp.start).whole_days() + 1);
@@ -819,13 +848,17 @@ pub fn compute(inp: &Input) -> Result {
     if !out.sbr_applied && out.sbr_eligible && out.tax > Decimal::ZERO {
         w.push("sbr_available".into());
     }
+    if let Some((q, _)) = free_zone {
+        q.taxable_non_qualifying = out.taxable_income;
+        q.tax = Some(out.tax);
+    }
     settle(inp, &mut out);
     out
 }
 
 /// The period's tax settled in the order of Art. 44 (as replaced by Federal Decree-Law 28/2025): the foreign tax credit
 /// (Art. 47; Withholding Tax is levied at 0%, so it has no credit), then the R&D Tax Credit (Art. 44(3)); the rest is
-/// payable. Run again when the tax changes (a Qualifying Free Zone Person's).
+/// payable. The taxable component of Free Zone income is already allocated at this point.
 pub fn settle(inp: &Input, out: &mut Result) {
     rd_credit(inp, out);
     settle_available(out, &inp.foreign_tax);
@@ -1490,12 +1523,12 @@ pub struct PeriodInputs {
 
 pub const AUDIT_OPINIONS: [&str; 4] = ["unmodified", "qualified", "adverse", "disclaimer"];
 
-/// Manual adjustments a CT return accepts (all positive AED). `qfzp_non_qualifying_income` is a
-/// Qualifying Free Zone Person's own figure for the taxable income taxed at 9% (its excluded revenue's);
+/// Manual adjustments a CT return accepts (AED). `qfzp_non_qualifying_income` is the signed
+/// result of the taxable operations before the general interest limitation and losses;
 /// `interest_specific` the interest on Related Party loans Art. 31 disallows (return field 9.2.6);
 /// `exempt_income_costs` what earning exempt income cost (Art. 28(2)(b)). `foreign_tax_credit` is the single amount
 /// of returns before foreign income was entered per source (`PeriodInputs::foreign_tax`).
-pub const ADJUSTMENTS: [&str; 9] = [
+pub const ADJUSTMENTS: [&str; 12] = [
     "exempt_income",
     "other_addbacks",
     "other_deductions",
@@ -1503,6 +1536,9 @@ pub const ADJUSTMENTS: [&str; 9] = [
     "pension_excess",
     "foreign_tax_credit",
     "qfzp_non_qualifying_income",
+    "qfzp_interest_expense",
+    "qfzp_interest_income",
+    "qfzp_depreciation",
     "interest_specific",
     "exempt_income_costs",
 ];

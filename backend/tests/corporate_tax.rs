@@ -141,6 +141,8 @@ async fn corporate_tax_from_the_books() {
 
     // A company profile excluding the relief (qualifying free zone person) blocks it.
     ceo.ok("PUT", &format!("{base}/ct-profile"), Some(json!({ "qualifying_free_zone": true }))).await;
+    let rules = json!({"rules":[{"by":"account","key":"4000","class":"qualifying"}]});
+    ceo.ok("PUT", &format!("{base}/ct-profile/qfzp-rules"), Some(rules)).await;
     let c = ceo.ok("GET", &ct, None).await["ct"].clone();
     assert_eq!(c["sbr_elected"], false);
     assert!(c["sbr_blockers"].as_array().unwrap().contains(&json!("qualifying_free_zone_person")));
@@ -296,6 +298,83 @@ fn has_check(f: &Value, code: &str) -> bool {
     f["checks"].as_array().unwrap().iter().any(|c| c["code"] == code)
 }
 
+async fn free_zone(b: &mut Browser) -> (String, String, String) {
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2024-01-01", "ct_year_end_month": 12 });
+    let base = company(b, "Falcon Free Zone FZCO", calendar).await;
+    b.ok("PUT", &format!("{base}/ct-profile"), Some(json!({ "resident": true, "qualifying_free_zone": true }))).await;
+    let fz = customer(b, &base, "Jafza Trading FZE").await;
+    let pe = customer(b, &base, "Branch Client LLC").await;
+    let rules = json!({ "rules": [{ "by": "customer", "key": fz, "class": "qualifying" },
+                                  { "by": "customer", "key": pe, "class": "excluded" }] });
+    b.ok("PUT", &format!("{base}/ct-profile/qfzp-rules"), Some(rules)).await;
+    (base, fz, pe)
+}
+
+#[tokio::test]
+async fn qfzp_losses_only_belong_to_taxable_operations() {
+    let Some(mut b) = owner("fz-loss").await else { return };
+    let (base, fz, pe) = free_zone(&mut b).await;
+    // CTGFZP1 Example 19. The manufacturing loss cannot reduce the branch profit or enter the pool.
+    sell(&mut b, &base, &fz, "2024-03-01", "1000000").await;
+    sell(&mut b, &base, &pe, "2024-04-01", "5000000").await;
+    let ct = |y| format!("{base}/filings/ct/{y}-01-01");
+    let allocation =
+        |income: &str| json!({"adjustments": {"qfzp_non_qualifying_income": income, "other_deductions":"3000000"}});
+    let f = b.ok("PUT", &ct(2024), Some(allocation("5000000"))).await;
+    let r = &f["ct"];
+    assert_eq!(r["accounting_profit"], "6000000.00");
+    assert_eq!(r["tax_due"], "450000.00");
+    assert_eq!(r["qfzp"]["qualifying_income"], "-2000000.00");
+    // Other deductions of 3m less the qualifying loss of 2m leave a net 1m deduction on line 18.
+    assert_eq!(r["tax_summary"][17]["amount"], "-1000000.00");
+    assert_eq!(r["tax_summary"][18]["amount"], "5000000.00");
+    assert_eq!(r["losses"]["created"], "0.00");
+    // In the reverse case only the branch's loss passes to next year, capped against its own income.
+    sell(&mut b, &base, &fz, "2025-03-01", "5000000").await;
+    sell(&mut b, &base, &pe, "2025-04-01", "1000000").await;
+    let f = b.ok("PUT", &ct(2025), Some(allocation("-2000000"))).await;
+    assert_eq!(f["ct"]["losses"]["created"], "2000000.00");
+    sell(&mut b, &base, &fz, "2026-03-01", "5000000").await;
+    sell(&mut b, &base, &pe, "2026-04-01", "1000000").await;
+    let f = b.ok("GET", &ct(2026), None).await;
+    assert_eq!(f["ct"]["losses"]["used"], "750000.00");
+    assert_eq!(f["ct"]["losses"]["carried_forward"], "1250000.00");
+    assert_eq!(f["ct"]["tax_due"], "22500.00");
+}
+
+#[tokio::test]
+async fn qfzp_interest_only_on_the_taxable_operation() {
+    let Some(mut b) = owner("fz-interest").await else { return };
+    let (base, fz, pe) = free_zone(&mut b).await;
+    sell(&mut b, &base, &fz, "2025-03-01", "18000000").await;
+    sell(&mut b, &base, &pe, "2025-04-01", "18000000").await;
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2025-06-30", "7150", "1010", "18000000"))).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let f = b.ok("GET", &ct, None).await;
+    assert!(!has_check(&f, "ct_interest_limitation_applies"));
+    // CTGFZP1 Example 18. The adviser allocates EBITDA 20m and net interest 9m to the branch.
+    let adj = json!({"qfzp_non_qualifying_income":"11000000", "qfzp_interest_expense":"9000000"});
+    let f = b.ok("PUT", &ct, Some(json!({"adjustments":adj}))).await;
+    assert_eq!(f["ct"]["tax_due"], "990000.00");
+    assert!(f["ct"]["ct_result"]["interest_after"].is_null());
+    let f = b.ok("GET", &format!("{base}/filings/ct/2026-01-01"), None).await;
+    assert_eq!(f["ct"]["losses"]["carried_forward"], "0.00");
+    assert!(f["ct"]["interest_cap"].is_null());
+}
+
+#[tokio::test]
+async fn qfzp_credit_is_limited_by_tax_on_foreign_taxable_income() {
+    let Some(mut b) = owner("fz-credit").await else { return };
+    let (base, fz, pe) = free_zone(&mut b).await;
+    sell(&mut b, &base, &fz, "2025-03-01", "900000").await;
+    sell(&mut b, &base, &pe, "2025-04-01", "100000").await;
+    let src = json!({"country":"GB","income":"100000","tax_paid":"10000","evidence":"Tax certificate"});
+    let f = b.ok("PUT", &format!("{base}/filings/ct/2025-01-01"), Some(json!({"ct":{"foreign_tax":[src]}}))).await;
+    assert_eq!(f["ct"]["tax_due"], "9000.00");
+    assert_eq!(f["ct"]["foreign_tax_credit"], "9000.00");
+    assert_eq!(f["ct"]["payable"], "0.00");
+}
+
 /// A Qualifying Free Zone Person whose short first Tax Period fails the de minimis is taxed at the normal rates in it
 /// and in the next four Tax Periods, even when one of them meets the test; the fifth qualifies again. Another
 /// condition answered "not met" loses it the same way, and an approved return keeps what it said (CT Law Art. 18(2);
@@ -344,6 +423,9 @@ async fn qfzp_status_lost_for_the_failing_period_and_the_next_four() {
     assert_eq!(f["ct"]["tax_due"], "58050.00");
     assert!(has_check(&f, "ct_qfzp_status_lost") && !has_check(&f, "ct_qfzp_de_minimis_breached"));
     assert!(!has_check(&f, "ct_qfzp_conditions_unanswered"), "nothing to answer while the status is lost");
+    let relieved = ceo.ok("PUT", &ct("2025-01-01"), Some(json!({"sbr_elected":true}))).await;
+    assert_eq!(relieved["ct"]["sbr_elected"], true);
+    assert_eq!(relieved["ct"]["tax_due"], "0.00");
     // The short first period counts as one of the five: 2028 is the last without the status, 2029 qualifies again.
     assert_eq!(ceo.ok("GET", &ct("2028-01-01"), None).await["ct"]["qfzp"]["status_lost_from"], "2024-07-01");
     let f = ceo.ok("GET", &ct("2029-01-01"), None).await;

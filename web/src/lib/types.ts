@@ -1199,7 +1199,10 @@ export const CT_ADJUSTMENTS = [
 	'pension_excess',
 	'interest_specific',
 	'foreign_tax_credit',
-	'qfzp_non_qualifying_income'
+	'qfzp_non_qualifying_income',
+	'qfzp_interest_expense',
+	'qfzp_interest_income',
+	'qfzp_depreciation'
 ] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
 

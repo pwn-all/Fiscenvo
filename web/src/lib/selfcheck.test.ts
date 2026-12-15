@@ -11,7 +11,7 @@ import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } fro
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
-import { memberRow, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
+import { ctAdjustmentEntries, memberRow, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
@@ -29,6 +29,11 @@ import type { Line } from './types.ts';
 
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
+});
+
+test('a blank Free Zone allocation restores the computed share and an explicit zero overrides it', () => {
+	const values = { qfzp_non_qualifying_income: '-2,000,000', qfzp_interest_income: '0', qfzp_depreciation: '  ', qfzp_interest_expense: undefined };
+	assert.deepEqual(ctAdjustmentEntries(values), [['qfzp_non_qualifying_income', '-2,000,000'], ['qfzp_interest_income', '0']]);
 });
 
 test('Split relief excludes manual adjustments', () => {

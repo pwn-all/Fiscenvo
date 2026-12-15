@@ -278,7 +278,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     the FTA approved them); listed and regulated companies pay connected persons without the market value limit
     (Art. 36(6)); master file and local file test (MD 97/2023) with the local file export; CSV, XLSX, PDF.
   - **Qualifying Free Zone Persons**: revenue classified by rule or per document, the de minimis test
-    (5% / AED 5M; within it only excluded revenue is taxed at 9%), Qualifying IP by the nexus fraction, the
+    (5% / AED 5M; within it, the 9% tax, interest limits and tax loss relief apply to taxable operations), Qualifying IP by the nexus fraction, the
     yearly confirmations, and the loss of the status for the failing period and the next four. The **Free Zone
     schedule** of the return: revenue from Free Zone Persons, employees in a Free Zone, costs, outsourcing
     providers, EBITDA and salaries per emirate; a Designated Zone distributor's agreed-upon procedures date,

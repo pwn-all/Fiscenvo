@@ -2,6 +2,11 @@
 // (docs/CORPORATE-TAX.md; backend transfer_pricing.rs, qfzp.rs, tax_group.rs).
 import { sumAmounts } from './calc.ts';
 
+/** An empty allocation uses the revenue share. Only a typed zero overrides it. */
+export function ctAdjustmentEntries(values: Record<string, string | undefined>) {
+	return Object.entries(values).filter(([k, v]) => !k.startsWith('qfzp_') || v?.trim());
+}
+
 export const TP_TYPES = ['goods', 'services', 'intellectual_property', 'interest', 'assets', 'liabilities', 'other', 'dividends'] as const;
 export type TpType = (typeof TP_TYPES)[number];
 export const TP_BASES = ['family', 'ownership', 'control', 'permanent_establishment', 'partnership', 'trust', 'owner', 'director', 'related_to_owner_or_director'] as const;
@@ -120,6 +125,7 @@ export type QfzpResult = {
 	de_minimis_limit: string;
 	de_minimis_met: boolean;
 	taxable_income: string;
+	qualifying_income?: string;
 	non_qualifying_share: string;
 	taxable_non_qualifying: string;
 	allocation: 'revenue_share' | 'manual';
