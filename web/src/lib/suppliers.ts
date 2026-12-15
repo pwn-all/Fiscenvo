@@ -145,7 +145,8 @@ export type Bill = {
 	paid_at: string | null;
 	/** Unpaid past its due date. */
 	overdue?: boolean;
-	batch: { id: string; number: string; status: BatchStatus } | null;
+	/** `bank`: its transfer's status when the batch went through the bank (docs/BANK-PAYMENTS.md). */
+	batch: { id: string; number: string; status: BatchStatus; bank?: BankStatus | null } | null;
 	/** In the bills-to-pay list only. */
 	supplier_id?: string | null;
 	iban?: string | null;
@@ -189,11 +190,39 @@ export type Batch = {
 	remitted_at: string | null;
 	created_at: string;
 	can_approve: boolean;
-	/** `cheque`: a cheque per supplier, issued when marked sent (docs/BANK.md "Cheques"). */
-	method?: 'transfer' | 'cheque';
+	/** `cheque`: a cheque per supplier, issued when marked sent (docs/BANK.md "Cheques"); `biller`: a utility bill paid
+	 * through the bank connection (docs/BANK-PAYMENTS.md). */
+	method?: 'transfer' | 'cheque' | 'biller';
 	cheques?: string[];
 	items?: BatchItem[];
+	bank?: BankSend | null;
+	biller?: { biller: string; name: string; consumer_number: string; bill_type: string | null; has_auth_code: boolean; amount_due: string | null } | null;
+	/** Owners and admins, while the batch can be sent through the bank. */
+	bank_route?: { provider_name: string; sandbox: boolean; enabled: boolean; purpose: string | null } | null;
 };
+
+// --- Through the bank (docs/BANK-PAYMENTS.md) --------------------------------------------------------------
+export type BankStatus = 'unknown' | 'pending' | 'completed' | 'rejected' | 'not_sent';
+export type BankSend = {
+	provider_name: string;
+	sandbox: boolean;
+	sent_by_name: string;
+	attempts: string[];
+	checked_at: string | null;
+	purpose: string | null;
+	/** The bank has, or may have, some of it: no file, no "mark sent", no cancel. */
+	live: boolean;
+	payments: { end_to_end: string; amount: string; status: BankStatus; reference: string | null; reason: string | null; released?: BatchItem[] }[];
+};
+export type Biller = { id: string; name: string; needs_type: boolean; needs_auth_code: boolean };
+export type BankOptions = {
+	enabled: boolean;
+	purpose: string | null;
+	payments: { provider_name: string; sandbox: boolean } | null;
+	bill_payments: { provider_name: string; sandbox: boolean; billers?: Biller[] } | null;
+};
+export type AmountDue = { amount_due: string; currency: string; bill_reference: string | null; customer_name: string | null };
+export const bankTone = (s: BankStatus) => ({ completed: 'ok', pending: 'info', rejected: 'danger', unknown: 'warn', not_sent: '' })[s];
 
 export const CSV_FIELDS = [
 	'creditor_name',
@@ -218,6 +247,9 @@ export type CsvColumn = { header: string; field: (typeof CSV_FIELDS)[number]; va
 export type PaymentSettings = {
 	approval_threshold_aed: string | null;
 	csv: { delimiter: string; header: boolean; columns: CsvColumn[] };
+	/** The owner allows payments through the bank connection. */
+	bank_payments: boolean;
+	bank_purpose: string | null;
 };
 
 /** Tone of a batch or bill state badge. */

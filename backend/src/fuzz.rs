@@ -1688,6 +1688,61 @@ mod plugins {
 mod purchases {
     use super::*;
 
+    /// The bank bridge's answer on payments sent through it (supplier_payments.rs `take_answer`): whatever it says, a
+    /// final status never changes, no item is lost or doubled, and statuses and texts stay within their sets.
+    #[test]
+    fn fuzz_bank_payment_answers() {
+        use crate::supplier_payments::{take_answer, tests::bank_batch};
+        let valid = json!([
+            { "idempotency_key": "b:PAY-00001-1", "status": "completed", "reference": "REF-1" },
+            { "idempotency_key": "b:PAY-00001-2", "status": "rejected", "reason": "ACCOUNT_CLOSED" }
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"status\":\"rejected\"",
+            b"\"status\":\"not_found\"",
+            b"\"status\":\"pending\"",
+            b"\"idempotency_key\":\"b:PAY-00001-2\"",
+            b"\"reference\":",
+            b"null",
+            b"[",
+            b"]",
+            b"{",
+            b"}",
+        ];
+        let mut corpus = nasty_texts();
+        corpus.push(
+            format!("[{}]", "{\"idempotency_key\":\"b:PAY-00001-2\",\"status\":\"rejected\"},".repeat(5000) + "{}")
+                .into_bytes(),
+        );
+        corpus.push(
+            format!(
+                "[{{\"idempotency_key\":\"b:PAY-00001-1\",\"status\":\"completed\",\"reference\":\"{}\"}}]",
+                "R".repeat(100_000)
+            )
+            .into_bytes(),
+        );
+        fuzz("bank payment answers", vec![valid.to_string().into_bytes()], D, corpus, 2000, |b| {
+            let Ok(answer) = serde_json::from_slice::<Value>(b) else { return };
+            for (first, waited) in [("unknown", true), ("completed", false)] {
+                let (mut s, mut items) = bank_batch(first, "pending");
+                let before = items.len();
+                let released = take_answer(&mut s, &mut items, &answer, waited);
+                let kept: usize = s.payments.iter().map(|p| p.released.len()).sum();
+                assert_eq!(items.len() + kept, before);
+                assert_eq!(released.len(), kept);
+                for p in &s.payments {
+                    assert!(["unknown", "pending", "completed", "rejected", "not_sent"].contains(&p.status.as_str()));
+                    for t in [&p.reference, &p.reason].into_iter().flatten() {
+                        assert!(t.chars().count() <= 64 && !t.chars().any(char::is_control));
+                    }
+                }
+                if first == "completed" {
+                    assert_eq!(s.payments[0].status, "completed", "a final status stays");
+                }
+            }
+        });
+    }
+
     /// Rows of a purchase file are grouped into documents with lines (`io::group_lines`) and checked like a purchase
     /// entered by hand; AI or on-device suggestions with lines are sanitized. Nothing panics, every row is used once,
     /// and a document that passes validation adds up: its header is the sum of its lines.

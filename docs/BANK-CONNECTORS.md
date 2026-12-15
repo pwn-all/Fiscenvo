@@ -81,7 +81,7 @@ replaces the stored one.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances"] }] }` |
+| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances", "payments", "bill_payments"], sandbox? }] }` |
 | `POST /v1/connections` | `{ provider, credentials?, redirect_uri?, state? }` | `{ status: "connected", connection }` or `{ status: "redirect", redirect_url, pending }` (`redirect_url` must be `https://`, else `502 bank_unavailable`) |
 | `POST /v1/connections/complete` | `{ provider, pending, callback: { …query parameters } }` | `{ status: "connected", connection }` |
 | `POST /v1/accounts` | `{ provider, connection }` | `{ accounts: [{ id, name, iban?, currency, type? }], connection? }` |
@@ -102,6 +102,36 @@ passed to `complete` as `callback`.
 else counts as `provider_unavailable`). The app answers with `bank_invalid_credentials`,
 `bank_consent_expired`, `bank_rate_limited`, `bank_unavailable`, `bank_not_supported` or
 `bank_invalid_request`, so a bank's answer is never confused with the app's own errors.
+
+## Payments
+
+Providers that list `payments` or `bill_payments` in `features` move money from a connected account
+([BANK-PAYMENTS.md](BANK-PAYMENTS.md)). `sandbox: true` marks a bank's test environment (no real money); a provider
+that does not say is treated as live. Fiscenvo sends these only after its approval flow, for an owner or admin.
+
+| Call | Request | Response |
+| --- | --- | --- |
+| `POST /v1/payments` | `{ provider, connection, account, batch_key, execution_date, purpose?, payments: [{ idempotency_key, amount, currency, creditor_name, creditor_iban, creditor_bic?, creditor_country, remittance? }] }` | `{ payments: [{ idempotency_key, status, reference?, reason? }], connection? }` |
+| `POST /v1/payments/status` | `{ provider, connection, batch_key, payments: [{ idempotency_key, reference? }] }` | as above |
+| `POST /v1/bill_payments/billers` | `{ provider, connection }` | `{ billers: [{ id, name, needs_type, needs_auth_code }] }` |
+| `POST /v1/bill_payments/inquiry` | `{ provider, connection, biller, consumer_number, bill_type?, auth_code? }` | `{ amount_due, currency, bill_reference?, customer_name? }` |
+| `POST /v1/bill_payments` | `{ provider, connection, account, batch_key, execution_date, payments: [{ idempotency_key, biller, consumer_number, bill_type?, auth_code?, amount, currency, amount_due? }] }` | as `POST /v1/payments` |
+| `POST /v1/bill_payments/status` | as `POST /v1/payments/status` | as `POST /v1/payments` |
+
+- `account` is the account's `id` from `/v1/accounts`; `execution_date` is `YYYY-MM-DD`; amounts are positive
+  decimal strings with two decimals; `purpose` is a purpose of payment code (three capital letters), where the
+  bank's scheme needs one.
+- **Idempotency.** `batch_key` is Fiscenvo's batch id and each `idempotency_key` is `{batch id}:{transfer
+  reference}`, at most 128 printable characters. A request repeated with the same keys must never pay twice: the
+  bridge answers with what became of the first one.
+- **Statuses.** `pending` (the bank has it), `completed`, `rejected` (final; nothing paid; `reason` is the bank's
+  code), `not_found` (the bank has nothing under the key: it never arrived, so sending it again is safe). Only a final
+  answer may say `rejected`.
+- **No answer** (a timeout, a 5xx, `provider_unavailable`) means the instruction may have arrived: Fiscenvo keeps it
+  from every other way of paying and asks for its status, or sends it again with the same keys. Any other error means
+  nothing was sent.
+- A provider whose bank has the service off for this client answers `not_supported`: Fiscenvo hides the feature for
+  that connection until its accounts are loaded again.
 
 ## API
 

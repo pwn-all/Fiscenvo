@@ -1,14 +1,18 @@
 <script lang="ts">
 	// One supplier payment batch (docs/SUPPLIERS.md "Paying suppliers"): the second approval, the bank files, sent
-	// to the bank, remittance advice, cancelling; it is paid once its bank line is matched under Bank.
+	// to the bank, remittance advice, cancelling; it is paid once its bank line is matched under Bank. Through the bank
+	// connection (docs/BANK-PAYMENTS.md): sent from here after a confirmation saying sandbox or live, the bank's
+	// statuses per transfer, checked or sent again.
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
-	import { tone, type Batch } from '#lib/suppliers.ts';
+	import { bankTone, tone, type Batch } from '#lib/suppliers.ts';
+	import Field from '#lib/components/Field.svelte';
+	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 
@@ -73,7 +77,58 @@
 		act('cancel', () => post<Batch>(`${base}/cancel`), 'spay.cancelled_toast');
 	}
 
+	// --- Through the bank -----------------------------------------------------------------------------------
+	let confirmOpen = $state(false);
+	let purpose = $state('');
+	let purposeError = $state('');
+	const route = $derived(batch?.bank_route ?? null);
+	const bank = $derived(batch?.bank ?? null);
+	// What the bank has not answered yet: sent again with the same keys.
+	const unanswered = $derived(bank?.payments.filter((p) => p.status === 'unknown' || p.status === 'not_sent') ?? []);
+	const open_ = $derived(bank?.payments.some((p) => p.status === 'unknown' || p.status === 'pending') ?? false);
+
+	function confirmSend() {
+		purpose = route?.purpose ?? '';
+		purposeError = '';
+		confirmOpen = true;
+	}
+
+	async function sendBank() {
+		if (!route) return;
+		busy = 'bank';
+		purposeError = '';
+		try {
+			batch = await post<Batch>(`${base}/bank-send`, { live: !route.sandbox, purpose: batch?.method === 'biller' ? undefined : purpose.trim() || undefined });
+			confirmOpen = false;
+			toast(t('bpay.sent_toast'));
+		} catch (e) {
+			purposeError = fieldErrors(e).purpose ?? '';
+			if (!purposeError) {
+				confirmOpen = false;
+				toastError(e);
+				// An unanswered send is recorded: show it.
+				batch = await get<Batch>(base).catch(() => batch);
+			}
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function checkBank() {
+		busy = 'check';
+		try {
+			batch = await post<Batch>(`${base}/bank-status`);
+			toast(t('bpay.checked_toast'));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+
 	const is = (...s: string[]) => !!batch && s.includes(batch.status);
+	// Paid through the bank: no "mark sent" unless the bank rejected all of it; no cancel while it has (or may have) any.
+	const viaBank = $derived(batch?.method === 'biller' || !!bank?.payments.some((p) => p.status !== 'rejected'));
 	// Bills of one supplier account travel as one transfer (`end_to_end`).
 	const transfers = $derived(
 		batch?.items
@@ -83,6 +138,8 @@
 				})
 			: []
 	);
+	// The payments a send makes: the transfers with something to pay, or what the bank has not answered.
+	const toSend = $derived(bank ? unanswered.length : transfers.filter((tr) => tr.items.reduce((n, i) => n + Number(i.amount), 0) !== 0).length);
 </script>
 
 <svelte:head><title>{batch?.number ?? t('spay.title')} · {t('app.name')}</title></svelte:head>
@@ -112,15 +169,18 @@
 							<Icon name="approve" size={18} />{t('spay.approve')}
 						</button>
 					{/if}
-					{#if is('approved')}
-						<button class="btn primary" onclick={() => act('sent', () => post<Batch>(`${base}/mark-sent`), 'spay.sent_toast')} disabled={!!busy}>
+					{#if is('approved') && route?.enabled && isAdmin() && !bank}
+						<button class="btn primary" onclick={confirmSend} disabled={!!busy}><Icon name="send" size={18} />{t('bpay.send')}</button>
+					{/if}
+					{#if is('approved') && !viaBank}
+						<button class="btn" class:primary={!route?.enabled} onclick={() => act('sent', () => post<Batch>(`${base}/mark-sent`), 'spay.sent_toast')} disabled={!!busy}>
 							<Icon name="check" size={18} />{batch.method === 'cheque' ? t('chq.batch_issue') : t('spay.mark_sent')}
 						</button>
 					{/if}
 					{#if is('sent', 'paid')}
 						<button class="btn" onclick={email} disabled={!!busy}><Icon name="send" size={18} />{t('spay.email')}</button>
 					{/if}
-					{#if is('pending', 'approved', 'sent')}
+					{#if is('pending', 'approved', 'sent') && !bank?.live}
 						<button class="btn ghost danger" onclick={cancel} disabled={!!busy}>{t('spay.cancel')}</button>
 					{/if}
 				</div>
@@ -135,12 +195,66 @@
 						{#if !batch.can_approve}<br />{t('spay.own_batch_hint')}{/if}
 					</div>
 				{/if}
-				{#if batch.method === 'cheque'}
+				{#if bank}
+					<!-- Sent through the bank connection: what the bank said of each transfer (docs/BANK-PAYMENTS.md). -->
+					<div class="row between wrap">
+						<h2>{t('bpay.title')}</h2>
+						<span class="badge {bank.sandbox ? 'info' : 'danger'}">{bank.sandbox ? t('bpay.sandbox') : t('bpay.live')}</span>
+					</div>
+					<p class="small muted">
+						{bank.provider_name} · {t('bpay.sent_by', { name: bank.sent_by_name, date: dateTime(bank.attempts[bank.attempts.length - 1] ?? '') })}{#if bank.checked_at}{' · '}{t('bpay.checked', { date: dateTime(bank.checked_at) })}{/if}
+					</p>
+					{#if unanswered.length}<div class="alert" role="status">{t('bpay.unknown_hint')}</div>{/if}
+					<ul class="list bankpays">
+						{#each bank.payments as p (p.end_to_end)}
+							<li class="list-item">
+								<span class="grow stack tight">
+									<span class="mono small">{p.end_to_end}</span>
+									{#if p.reference}<span class="small muted">{t('bpay.reference')} <span class="mono" dir="ltr">{p.reference}</span></span>{/if}
+									{#if p.reason}<span class="small muted">{t('bpay.reason', { code: p.reason })}</span>{/if}
+									{#if p.released?.length}
+										<span class="small">{t('bpay.released', { bills: p.released.map((i) => i.bill_number ?? date(i.bill_date)).join(', ') })}</span>
+									{/if}
+								</span>
+								<span class="stack tight end">
+									<span class="num strong">{money(p.amount, batch.currency)}</span>
+									<span class="badge {bankTone(p.status)}">{tc('bpay.st', p.status)}</span>
+								</span>
+							</li>
+						{/each}
+					</ul>
+					{#if canWrite()}
+						<div class="row wrap">
+							{#if open_}<button class="btn" onclick={checkBank} disabled={!!busy}><Icon name="refresh" size={18} />{t('bpay.check')}</button>{/if}
+							{#if unanswered.length && route?.enabled && isAdmin()}
+								<button class="btn primary" onclick={confirmSend} disabled={!!busy}><Icon name="send" size={18} />{t('bpay.send_again')}</button>
+							{/if}
+						</div>
+					{/if}
+					<p class="small muted">{t('bpay.reconcile_hint')}</p>
+				{:else if route && is('approved')}
+					<div class="row between wrap">
+						<h2>{t('bpay.title')}</h2>
+						<span class="badge {route.sandbox ? 'info' : 'danger'}">{route.sandbox ? t('bpay.sandbox') : t('bpay.live')}</span>
+					</div>
+					<p class="small muted">{t(batch.method === 'biller' ? 'bpay.intro_biller' : 'bpay.intro', { bank: route.provider_name })}</p>
+					{#if !route.enabled}<p class="small">{t('bpay.off_hint')} <a href="/c/{cid}/supplier-payments">{t('spay.settings')}</a></p>{/if}
+				{/if}
+				{#if batch.method === 'biller' && batch.biller}
+					<h2>{t('bpay.biller_card')}</h2>
+					<dl class="facts small">
+						<dt>{t('bpay.biller')}</dt><dd>{batch.biller.name}</dd>
+						<dt>{t('bpay.consumer')}</dt><dd class="mono" dir="ltr">{batch.biller.consumer_number}</dd>
+						{#if batch.biller.bill_type}<dt>{t('bpay.bill_type')}</dt><dd>{batch.biller.bill_type}</dd>{/if}
+						{#if batch.biller.amount_due}<dt>{t('bpay.due')}</dt><dd><span class="num">{money(batch.biller.amount_due, batch.currency)}</span></dd>{/if}
+						{#if batch.biller.has_auth_code}<dt>{t('bpay.auth_code')}</dt><dd>{t('bpay.has_pin')}</dd>{/if}
+					</dl>
+				{:else if batch.method === 'cheque'}
 					<!-- Paid by cheque (docs/BANK.md "Cheques"): marking it sent issues a cheque per supplier, printed from Bank → Cheques. -->
 					<h2>{t('chq.batch_cheque')}</h2>
 					<p class="small muted">{is('paid') ? t('chq.batch_issued', { n: batch.cheques?.length ?? 0 }) : t('chq.batch_cheque_hint')}</p>
 					{#if is('paid')}<a class="btn" href="/c/{cid}/bank?view=cheques"><Icon name="printer" size={18} />{t('chq.open_register')}</a>{/if}
-				{:else}
+				{:else if !bank}
 					<h2>{t('spay.file')}</h2>
 					<p class="small muted">{t('spay.file_hint')}</p>
 					<div class="row wrap">
@@ -179,6 +293,32 @@
 			</ul>
 		</section>
 		<LinkedFiles {cid} kind="payment_batch" {id} />
+
+		{#if route}
+			<!-- The confirmation step: sandbox or live, said before any money moves. -->
+			<Modal bind:open={confirmOpen} title={t('bpay.send')}>
+				<div class="stack">
+					<div class="alert {route.sandbox ? '' : 'danger'}" role="alert">
+						<strong>{route.sandbox ? t('bpay.sandbox') : t('bpay.live')}</strong> · {route.sandbox ? t('bpay.sandbox_note') : t('bpay.live_note', { account: batch.account_name ?? '' })}
+					</div>
+					<dl class="facts">
+						<dt>{t('bpay.bank')}</dt><dd>{route.provider_name}</dd>
+						<dt>{t('bpay.from')}</dt><dd>{batch.account_name ?? '—'}</dd>
+						<dt>{t('bpay.payments')}</dt><dd><span class="num">{toSend}</span></dd>
+						<dt>{t('spay.total')}</dt><dd><span class="num strong">{money(bank ? String(unanswered.reduce((n, p) => n + Number(p.amount), 0).toFixed(2)) : batch.total, batch.currency)}</span></dd>
+						<dt>{t('spay.date')}</dt><dd>{date(batch.execution_date)}</dd>
+						{#if batch.biller}<dt>{t('bpay.biller')}</dt><dd>{batch.biller.name} · <span class="mono" dir="ltr">{batch.biller.consumer_number}</span></dd>{/if}
+					</dl>
+					{#if batch.method !== 'biller' && !bank}
+						<Field id="bp-purpose" label={t('bpay.purpose')} bind:value={purpose} maxlength={3} dir="ltr" hint={t('bpay.purpose_hint')} error={purposeError} />
+					{/if}
+					<div class="row end">
+						<button class="btn" onclick={() => (confirmOpen = false)}>{t('common.cancel')}</button>
+						<button class="btn primary" class:danger={!route.sandbox} onclick={sendBank} disabled={!!busy}>{busy === 'bank' ? t('common.loading') : t('bpay.confirm')}</button>
+					</div>
+				</div>
+			</Modal>
+		{/if}
 	{/if}
 </div>
 
@@ -205,5 +345,24 @@
 	.bill {
 		display: inline-block;
 		margin-inline-end: var(--s2);
+	}
+	.bankpays {
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+	}
+	.end {
+		align-items: flex-end;
+	}
+	.facts {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: 6px var(--s2);
+		margin: 0;
+	}
+	.facts dt {
+		color: var(--muted);
+	}
+	.facts dd {
+		margin: 0;
 	}
 </style>

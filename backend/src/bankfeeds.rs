@@ -128,6 +128,9 @@ struct FeedData {
     /// The account a sync cut short by its time budget had not finished: the next one starts there, so a
     /// slow first account cannot keep the others waiting forever.
     next_account: Option<String>,
+    /// Capabilities the bridge answered `not_supported` for this connection (the bank has the service off for
+    /// the client): hidden until the bank's accounts are loaded again.
+    unsupported: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -552,6 +555,7 @@ async fn load_accounts(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<F
     };
     refresh(&mut f.data, &v);
     f.data.accounts = serde_json::from_value(v["accounts"].clone()).unwrap_or_default();
+    f.data.unsupported.clear(); // asked again on the next use
     save(st, ctx, &f).await?;
     Ok(f)
 }
@@ -878,6 +882,113 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         }
     }
     Ok(json!({ "imported": imported }))
+}
+
+// ---------------------------------------------------------------------------
+// Payments through a connection (docs/BANK-CONNECTORS.md "Payments"; supplier_payments.rs decides what is sent)
+// ---------------------------------------------------------------------------
+
+/// The connection that pays from an app bank account with a capability (`payments`, `bill_payments`).
+#[derive(Clone, Debug)]
+pub struct PayRoute {
+    pub feed: Uuid,
+    pub provider: String,
+    pub provider_name: String,
+    /// The account's id at the bank.
+    pub account: String,
+    /// The bridge says the provider is a bank's test environment: no real money moves. Unsaid means live.
+    pub sandbox: bool,
+}
+
+/// The connected feed mapping a bank account at the bank to `account`, whose provider lists `feature` and has not
+/// answered `not_supported` for it on this connection; `None` when there is none (or no bridge answers).
+pub async fn pay_route(st: &AppState, ctx: &CompanyCtx, account: Uuid, feature: &str) -> AppResult<Option<PayRoute>> {
+    if bridge(st, ctx).await.is_err() {
+        return Ok(None);
+    }
+    let rows = sqlx::query(
+        "SELECT id, provider, status, created_by, created_at, last_sync_at, last_error, data FROM bank_feeds \
+         WHERE company_id = $1 AND status IN ('connected', 'error') ORDER BY created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let Ok(list) = providers(st, ctx).await else { return Ok(None) };
+    for r in &rows {
+        let f = decode(ctx, r)?;
+        let Some(p) = list.iter().find(|p| p["id"].as_str() == Some(f.provider.as_str())) else { continue };
+        let offers = p["features"].as_array().is_some_and(|a| a.iter().any(|x| x == feature));
+        if !offers || f.data.unsupported.iter().any(|u| u == feature) || f.data.connection.is_none() {
+            continue;
+        }
+        if let Some((ext, _)) = f.data.mapping.iter().find(|(_, app)| **app == account) {
+            return Ok(Some(PayRoute {
+                feed: f.id,
+                provider: f.provider.clone(),
+                provider_name: p["name"].as_str().unwrap_or(&f.provider).to_string(),
+                account: ext.clone(),
+                sandbox: p["sandbox"] == true,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The connection's lease (one bridge writer per connection: syncs, mapping, payments); `409 sync_running` while
+/// another holds it. Release it on every path.
+pub async fn pay_lease(st: &AppState, route: &PayRoute) -> AppResult<crate::Lease> {
+    sync_lease(st, route.feed).await
+}
+
+/// A failed payment call: the bridge's answer (protocol code), or the request never left (residency, a missing
+/// connection).
+pub enum PayFail {
+    Bridge(&'static str),
+    App(AppError),
+}
+
+impl From<PayFail> for AppError {
+    fn from(f: PayFail) -> Self {
+        match f {
+            PayFail::Bridge(code) => Fail::Bridge(code).into(),
+            PayFail::App(e) => e,
+        }
+    }
+}
+
+/// One capability call through the route's connection, the caller holding `pay_lease`: `provider` and `connection`
+/// are added to `body`, a renewed connection is kept, and `not_supported` hides the feature for this connection.
+pub async fn pay_call(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    route: &PayRoute,
+    feature: &str,
+    path: &str,
+    mut body: Value,
+) -> Result<Value, PayFail> {
+    let mut f = load(st, ctx, route.feed).await.map_err(PayFail::App)?;
+    let conn = connected(&f).map_err(PayFail::App)?.to_string();
+    body["provider"] = json!(f.provider);
+    body["connection"] = json!(conn);
+    let res = call(st, ctx, Method::POST, path, Some(&body)).await;
+    let renewed = res.as_ref().ok().and_then(|v| v["connection"].as_str()).is_some_and(|c| c != conn);
+    let refused = matches!(res, Err(Fail::Bridge("not_supported")));
+    if refused && !f.data.unsupported.iter().any(|u| u == feature) {
+        f.data.unsupported.push(feature.to_string());
+    }
+    if renewed || refused {
+        if let Ok(v) = &res {
+            refresh(&mut f.data, v);
+        }
+        // The bank's answer stands even so: as an error it would read as "nothing was sent".
+        if let Err(e) = save(st, ctx, &f).await {
+            tracing::warn!("bank connection {} not saved after a payment call: {e:?}", f.id);
+        }
+    }
+    res.map_err(|e| match e {
+        Fail::Bridge(code) => PayFail::Bridge(code),
+        Fail::App(e) => PayFail::App(e),
+    })
 }
 
 // ---------------------------------------------------------------------------

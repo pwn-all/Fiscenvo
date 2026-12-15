@@ -391,6 +391,8 @@ const CRITICAL_VERBS: &[&str] = &[
     "close",
     // A cheque printed on its leaf is a payment instrument.
     "print",
+    // A payment batch sent through the company's bank connection moves money (docs/BANK-PAYMENTS.md).
+    "bank-send",
 ];
 
 fn insufficient(scope: Scope) -> AppError {
