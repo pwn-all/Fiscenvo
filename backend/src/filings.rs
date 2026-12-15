@@ -1203,8 +1203,8 @@ pub(crate) async fn ensure_uncorrected(
 
 /// Returns wholly in the range, with the last day of each; `reported`: those whose last day is in it (the day their
 /// return-level figures, corrections and box 7, are reported on: an audit file of part of a period has them once), a
-/// VAT group member's own return of the days before it joined within a period ending the day before
-/// (`filed_vat_periods`).
+/// VAT group member's own return of the days before it joined within a period ending the day before (kept when it is
+/// filed, `reported_until`; until then from the registration).
 async fn stored_returns<'a>(
     db: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
     ctx: &CompanyCtx,
@@ -1215,7 +1215,8 @@ async fn stored_returns<'a>(
     let rows = sqlx::query(
         "SELECT period_start, period_end, data FROM ( \
            SELECT f.period_start, f.data, CASE WHEN $5 THEN NULL ELSE f.period_start END AS first_day, \
-                  CASE WHEN $5 AND c.vat_group_from > f.period_start AND c.vat_group_from <= f.period_end \
+                  CASE WHEN NOT $5 THEN f.period_end WHEN f.reported_until IS NOT NULL THEN f.reported_until \
+                       WHEN c.vat_group_from > f.period_start AND c.vat_group_from <= f.period_end \
                        THEN c.vat_group_from - 1 ELSE f.period_end END AS period_end \
            FROM filings f JOIN companies c ON c.id = f.company_id WHERE f.company_id = $1 AND f.kind = $4) r \
          WHERE coalesce(first_day, period_end) >= $2 AND period_end <= $3 ORDER BY period_start",
@@ -3509,6 +3510,17 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
 /// The days of VAT period `p` a company's own return reports: all of them, but those it spent in a VAT group when the
 /// FTA set its first or last day within the period (`vat_group::Member::outside`).
 async fn own_days(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Period> {
+    // A filed return keeps the days it reported (`begin_for`): also without the registration (a restored company).
+    let kept: Option<(Option<Date>, Option<Date>)> = sqlx::query_as(
+        "SELECT reported_from, reported_until FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2",
+    )
+    .bind(ctx.id)
+    .bind(p.start)
+    .fetch_optional(&st.db)
+    .await?;
+    if let Some((from, until)) = kept.filter(|(a, b)| a.is_some() || b.is_some()) {
+        return Ok(Period { start: from.unwrap_or(p.start), end: until.unwrap_or(p.end), ..*p });
+    }
     let me = crate::vat_group::load(st, ctx).await?.and_then(|g| g.member(ctx.id).cloned());
     Ok(match me {
         Some(m) => m.outside(p)?.unwrap_or(*p),
@@ -4616,14 +4628,21 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         return Ok(json!({ "configured": false, "vat": [], "ct": [], "excise": excise_list, "notices": notices,
                           "registration": registration }));
     };
+    let rows = sqlx::query(
+        "SELECT kind, period_start, status, due_date, reported_from, reported_until FROM filings WHERE company_id = $1",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
     let statuses: BTreeMap<(String, Date), (String, Date)> =
-        sqlx::query("SELECT kind, period_start, status, due_date FROM filings WHERE company_id = $1")
-            .bind(ctx.id)
-            .fetch_all(&st.db)
-            .await?
-            .iter()
-            .map(|r| ((r.get("kind"), r.get("period_start")), (r.get("status"), r.get("due_date"))))
-            .collect();
+        rows.iter().map(|r| ((r.get("kind"), r.get("period_start")), (r.get("status"), r.get("due_date")))).collect();
+    // The days a filed partial return reported (`own_days`).
+    let reported: BTreeMap<Date, (Option<Date>, Option<Date>)> = rows
+        .iter()
+        .filter(|r| r.get::<String, _>("kind") == "vat")
+        .map(|r| (r.get("period_start"), (r.get::<Option<Date>, _>("reported_from"), r.get("reported_until"))))
+        .filter(|(_, (a, b)): &(Date, (Option<Date>, Option<Date>))| a.is_some() || b.is_some())
+        .collect();
     // Periods that were already due before the company started using the app were filed elsewhere:
     // hide them unless someone started working on them here.
     let started: OffsetDateTime =
@@ -4654,7 +4673,14 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
             let owed = crate::tax_account::outstanding(&account, kind, p.start);
             let mut row = summary(kind, &p, stored.map_or("open", |(status, _)| status.as_str()), today, owed);
             let me = group.as_ref().filter(|g| g.representative != ctx.id).and_then(|g| g.member(ctx.id));
-            if let Some(days) = me.filter(|_| kind == "vat").and_then(|m| m.outside(&p).ok().flatten()) {
+            let kept = reported.get(&p.start).filter(|_| kind == "vat");
+            let days = match kept {
+                Some((from, until)) => {
+                    Some(Period { start: from.unwrap_or(p.start), end: until.unwrap_or(p.end), ..p })
+                }
+                None => me.filter(|_| kind == "vat").and_then(|m| m.outside(&p).ok().flatten()),
+            };
+            if let Some(days) = days {
                 reporting_days(&mut row, &p, &days);
             }
             out.push(row);

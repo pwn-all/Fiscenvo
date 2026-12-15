@@ -934,8 +934,8 @@ does not decide its purchases in the group; its release is on the first day of t
 which the checks are complete (or no longer required), whichever part's return is filed first. A member's own filed
 return also holds only the input tax changes of its own days: one dated in its days in the group is the group's to
 report, never a sign that an older return left it out. The member's tax calendar, its return and the return's export
-show the days its own return reports (`reporting_start`, `reporting_end`); the period keeps its first day as its name
-and address. A member that would join and leave within one period is refused
+show the days its own return reports (`reporting_start`, `reporting_end`; a filed one keeps them, also restored); the
+period keeps its first day as its name and address. A member that would join and leave within one period is refused
 (`422 left: same_period`), as its own return would be two pieces. The FTA Audit File still covers dates no member
 joined or left within (`409 vat_group_membership_changed`: split them on that day).
 

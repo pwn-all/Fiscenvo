@@ -2776,6 +2776,12 @@ async fn a_members_group_days_from_joining_to_leaving() {
     // Its copy, restored without the registration, still counts the group's purchases for its days in it.
     let copy = company(&mut b, "Falcon East Copy LLC", "100765432100003").await;
     common::backup_into(&mut b, &east, &format!("/api/companies/{copy}"), PW).await;
+    // Its filed return of 1 to 15 July still says those days, without the registration.
+    let calendar = b.ok("GET", &format!("/api/companies/{copy}/filings"), None).await;
+    let july = calendar["vat"].as_array().unwrap().iter().find(|p| p["period_start"] == "2026-07-01").cloned().unwrap();
+    assert_eq!(july["reporting_end"], "2026-07-15", "{july}");
+    let r = b.ok("GET", &format!("/api/companies/{copy}/filings/vat/2026-07-01"), None).await;
+    assert_eq!((r["reporting_start"].as_str(), r["reporting_end"].as_str()), (Some("2026-07-01"), Some("2026-07-15")));
     // A restored purchase has an id of its own: found by its number.
     let listed = b.ok("GET", &format!("/api/companies/{copy}/expenses"), None).await;
     let rows = listed.as_array().or_else(|| listed["items"].as_array()).cloned().unwrap_or_default();
