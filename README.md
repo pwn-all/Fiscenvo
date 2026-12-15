@@ -197,7 +197,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Supplier checks before input tax (FTA Decision 13/2026)**: each supplier's address with its emirate, the offices you deal with (purchases keep the address they were dealt with), its licence and representative; which purchases need checks (AED 10,000, 100,000 and 375,000), a step-by-step supplier check valid for 12 months with its evidence files, the supply checks on each purchase, the documented policy, a sealed register for an audit, and a VAT return warning with the input tax at risk. Owners and admins are reminded 30 days before a supplier check expires ([details](docs/SUPPLIERS.md#verification-before-input-tax-is-deducted)).
 - **Paying suppliers**: due bills in a payment batch, exported as an ISO 20022 **pain.001** file or a CSV in
   your bank's layout, a second approval above an amount the owner sets, remittance advice by email, and the
-  bills paid when the bank line is reconciled ([details](docs/SUPPLIERS.md#paying-suppliers)).
+  bills paid when the bank line is reconciled. Unused supplier credit carries forward. Cheque batches support
+  up to 50 bills per supplier ([details](docs/SUPPLIERS.md#paying-suppliers)).
 - **Paying through your bank**: where the bank connection makes payments and the owner allows it, an approved
   batch is sent to the bank from the app (sandbox or live shown before confirming; one instruction per transfer,
   never paid twice), the bank's statuses come back on the batch and its bills, and a rejected payment reopens its

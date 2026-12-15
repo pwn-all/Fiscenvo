@@ -1605,6 +1605,21 @@ async fn batches_net_supplier_credit_notes() {
     assert_eq!(status, StatusCode::CONFLICT, "the payment file pays nothing to that supplier");
     ceo.ok("POST", &format!("{batches}/{}/mark-sent", id(&small)), None).await;
     assert_eq!((state(&mut ceo, &pi).await, state(&mut ceo, &pi_c).await), (settled(0), open("60.00")));
+    // A refund can also consume the remainder. Undo only that refund before using the credit again.
+    let entry = json!({ "date": day(0), "description": "Pi Paper refund", "amount": "60" });
+    let refund = ceo.ok("POST", &format!("{bank}/accounts/{main_id}/entries"), Some(entry)).await;
+    let path = format!("{bank}/transactions/{}", id(&refund));
+    let links = json!({ "links": [{ "kind": "expense", "id": pi_c }] });
+    ceo.ok("POST", &format!("{path}/match"), Some(links)).await;
+    assert_eq!(state(&mut ceo, &pi_c).await, settled(0));
+    ceo.ok("POST", &format!("{path}/reset"), None).await;
+    assert_eq!(state(&mut ceo, &pi_c).await, open("60.00"));
+    let next = add(&mut ceo, doc("Pi Paper", "PI-2", -1, "60", "0", false, true)).await;
+    let rest = ceo.ok("POST", &batches, Some(race(&[&next]))).await;
+    assert_eq!(rest["total"], "0.00");
+    assert_eq!(rest["items"][1]["expense_id"], pi_c);
+    ceo.ok("POST", &format!("{batches}/{}/mark-sent", id(&rest)), None).await;
+    assert_eq!(state(&mut ceo, &pi_c).await, settled(0));
 }
 
 /// A company for the bill tests, with a bank account, and its base path.
@@ -2228,4 +2243,87 @@ async fn supplier_checks_before_input_tax() {
     assert!(csv.trim_end().lines().last().is_some_and(|l| l.contains("signature")), "sealed");
     let (status, pdf) = ceo.call("GET", &format!("{base}/suppliers/checks/export?format=pdf"), None).await;
     assert!(status == StatusCode::OK && pdf.as_str().is_some_and(|b| b.starts_with("%PDF")), "{status}");
+}
+
+#[tokio::test]
+async fn historical_match_does_not_pay_new_batch() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut ceo, base, main_id) = bills_company(&app, "partial-batch").await;
+    ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({"name":"Pi Paper","iban":"AE580260001015333439201"})))
+        .await;
+    let bank = format!("{base}/bank");
+    let batches = format!("{base}/payment-batches");
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    // A previous line paid only part of one bill and belongs to neither of these batches.
+    let make_bill = async |ceo: &mut Browser, number: &str, amount: &str| {
+        id(&ceo.ok("POST",&format!("{base}/expenses"),Some(json!({"date":day(-4),"supplier_name":"Pi Paper","document_number":number,"description":"Paper","category":"office","currency":"AED","net_amount":amount,"vat_amount":"0","treatment":"standard","due_date":day(1)}))).await)
+    };
+    let first = make_bill(&mut ceo, "PI-A", "100").await;
+    let second = make_bill(&mut ceo, "PI-B", "25").await;
+    let pay_line = async |ceo: &mut Browser, bill: &str, amount: &str| {
+        let entry = ceo
+            .ok(
+                "POST",
+                &format!("{bank}/accounts/{main_id}/entries"),
+                Some(json!({"date":day(0),"description":"Pi Paper","amount":amount})),
+            )
+            .await;
+        let path = format!("{bank}/transactions/{}", id(&entry));
+        ceo.ok("POST", &format!("{path}/match"), Some(json!({"links":[{"kind":"expense","id":bill}]}))).await;
+    };
+    pay_line(&mut ceo, &first, "-40").await;
+    let make = || Some(json!({"account_id":main_id,"expense_ids":[first,second]}));
+    let cancellable = id(&ceo.ok("POST", &batches, make()).await);
+    ceo.ok("POST", &format!("{batches}/{cancellable}/cancel"), None).await;
+    let partial = id(&ceo.ok("POST", &batches, make()).await);
+    ceo.ok("POST", &format!("{batches}/{partial}/mark-sent"), None).await;
+    pay_line(&mut ceo, &second, "-25").await;
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{partial}"), None).await["status"], "sent");
+    assert_eq!(ceo.ok("GET", &format!("{base}/expenses/{first}"), None).await["open_balance"], "60.00");
+    pay_line(&mut ceo, &first, "-60").await;
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{partial}"), None).await["status"], "paid");
+}
+
+#[tokio::test]
+async fn bill_payment_and_batch_compete_under_the_bill_lock() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut owner, base, account) = bills_company(&app, "batch-race").await;
+    let profile = owner
+        .ok("POST", &format!("{base}/suppliers"), Some(json!({"name":"Paper Mill","iban":"AE070331234567890123456"})))
+        .await;
+    let bill = owner.ok("POST",&format!("{base}/expenses"),Some(json!({"date":day(-1),"supplier_name":"Paper Mill",
+        "supplier_id":profile["id"],"description":"Paper","document_number":"PM-50","category":"office","currency":"AED",
+        "net_amount":"100","vat_amount":"0","treatment":"standard","due_date":day(1)}))).await;
+    let id = bill["id"].as_str().unwrap();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM expenses WHERE id=$1::uuid FOR UPDATE").bind(id).execute(&mut *tx).await.unwrap();
+    let mut other = owner.clone();
+    let payment = format!("{base}/expenses/{id}/payments");
+    let batches = format!("{base}/payment-batches");
+    let pay = owner.call("POST", &payment, Some(json!({"date":day(0),"amount":"100"})));
+    let reserve = async {
+        common::wait_blocked(&db, 1, "FROM expenses").await;
+        other.call("POST", &batches, Some(json!({"account_id":account,"expense_ids":[id]}))).await
+    };
+    tokio::pin!(reserve);
+    let release = async {
+        let early = tokio::select! {
+            result=&mut reserve=>Some(result),
+            ()=common::wait_blocked(&db,2,"FROM expenses")=>None,
+        };
+        tx.commit().await.unwrap();
+        match early {
+            Some(r) => r,
+            None => reserve.await,
+        }
+    };
+    let (paid, batched) = tokio::join!(pay, release);
+    assert!(paid.0.is_success(), "{paid:?}");
+    assert_eq!(batched.0, StatusCode::CONFLICT, "{batched:?}");
 }

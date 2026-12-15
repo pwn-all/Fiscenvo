@@ -201,7 +201,23 @@ async fn received_and_issued_pdcs_through_their_life() {
     assert_eq!((t.get("2060"), t.get("2000")), (dec("-21000"), dec("0")));
     let cash = tb_basis(u, &base, "2026-07-10", "cash").await;
     assert_eq!(cash.get("7000"), dec("0"), "the cash basis waits for the bank");
-    let debit = line(u, &base, "000555").await;
+    let other = id(&u.post(&p("bank/accounts"), json!({"name":"Other"})).await);
+    let wrong = statement(&[("2026-07-16", "OTHER 000555", "21,000.00", "")]);
+    u.post(&p(&format!("bank/accounts/{other}/import")), wrong).await;
+    let wrong = line(u, &base, "OTHER 000555").await;
+    let path = p(&format!("bank/transactions/{wrong}"));
+    let candidates = u.get(&format!("{path}/suggestions")).await;
+    assert!(candidates.as_array().unwrap().iter().all(|c| c["id"] != out["id"]));
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{path}/match"), Some(link(&id(&out)))).await;
+    assert_eq!(err["fields"]["links"], "wrong_account");
+    u.fails(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "POST",
+        &p(&format!("cheques/{}/clear", id(&out))),
+        Some(json!({"date":"2026-07-16","account_id":other})),
+    )
+    .await;
+    let debit = line(u, &base, "CHQ 000555").await;
     let s = u.get(&p(&format!("bank/transactions/{debit}/suggestions"))).await;
     assert_eq!((s[0]["kind"].as_str(), s[0]["id"].as_str()), (Some("cheque"), out["id"].as_str()), "{s}");
     u.post(&p(&format!("bank/transactions/{debit}/match")), link(out["id"].as_str().unwrap())).await;
@@ -209,6 +225,10 @@ async fn received_and_issued_pdcs_through_their_life() {
     assert_eq!((t.get("2060"), t.get("1010")), (dec("0"), dec("5250")));
     let cash = tb_basis(u, &base, "2026-07-31", "cash").await;
     assert_eq!((cash.get("7000"), cash.get("1300")), (dec("20000"), dec("1000")));
+    let preview =
+        u.get(&p(&format!("bank/accounts/{account}/reconciliation?date=2026-07-16&statement_balance=31500"))).await;
+    assert_eq!(preview["outstanding"], json!([]), "{preview}");
+    assert_eq!(preview["difference"], "0.00");
     // The bank's payment of the cheque is the bill's payment leaving the bank (the FAF's "Cash Disbursement").
     let day = u.get(&p("ledger/postings?from=2026-07-16&to=2026-07-16")).await;
     let paid = day.as_array().unwrap().iter().find(|e| e["lines"].to_string().contains("2060")).expect("its entry");
@@ -451,6 +471,15 @@ async fn cheque_books_print_and_batches_pay_by_cheque() {
     // The audit trail names the voided leaf.
     let audit = u.get(&p("audit?action=cheque_book.leaf_voided")).await;
     assert!(audit.to_string().contains("000550"), "{audit}");
+
+    let bill = &items[0]["links"][0]["id"];
+    u.post(&p(&format!("cheques/{first}/bounce")), json!({"date":today().to_string(),"reason":"Returned"})).await;
+    let due = u.get(&p(&format!("payment-batches/bills?account_id={account}"))).await;
+    assert!(due["bills"].as_array().unwrap().iter().any(|r| r["id"] == *bill && r["state"] == "unpaid"), "{due}");
+    let replacement =
+        u.post(&p("payment-batches"), json!({"account_id":account,"expense_ids":[bill],"method":"cheque"})).await;
+    assert_eq!(replacement["total"], "1050.00");
+    assert_eq!(u.get(&p(&format!("payment-batches/{}", id(&b)))).await["items"], sent["items"]);
 }
 
 #[tokio::test]
@@ -475,4 +504,54 @@ async fn returning_a_settling_cheque_keeps_the_closed_fils() {
     assert_eq!(after.get("1120"), dec("3.86"));
     assert_eq!(after.get("1100") - before.get("1100"), dec("3.86"));
     assert_eq!(after.get("7300"), dec("-0.01"));
+}
+
+#[tokio::test]
+async fn cheque_reconciliation_distinguishes_same_day_receipts() {
+    let Some((mut co, account, customer, invoice)) = start("Oasis Deposits LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    for number in ["000111", "000112"] {
+        let c = u.post(&format!("{base}/cheques"),json!({"direction":"in","number":number,"bank":"ADCB",
+            "contact_id":customer,"amount":"500","date":"2026-06-05","cheque_date":"2026-07-01","links":[{"id":invoice}]})).await;
+        u.post(&format!("{base}/cheques/{}/clear", id(&c)), json!({"date":"2026-07-02","account_id":account})).await;
+    }
+    let one = statement(&[("2026-07-02", "CHQ DEP 000111", "", "500.00")]);
+    u.post(&format!("{base}/bank/accounts/{account}/import"), one).await;
+    for basis in ["accrual", "cash"] {
+        u.put(&format!("{base}/ledger/settings"), json!({ "basis": basis })).await;
+        let preview = u
+            .get(&format!("{base}/bank/accounts/{account}/reconciliation?date=2026-07-02&statement_balance=500"))
+            .await;
+        assert_eq!(preview["outstanding"].as_array().unwrap().len(), 1, "{basis}: {preview}");
+        assert_eq!(preview["expected"], "500.00");
+    }
+}
+
+#[tokio::test]
+async fn cheque_batch_checks_each_payees_link_limit() {
+    let Some((mut co, account, _, _)) = start("Oasis Large Batch LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    u.post(&format!("{base}/suppliers"), json!({"name":"Alpha Trading"})).await;
+    let mut bills = Vec::new();
+    for n in 0..51 {
+        let bill = json!({"date":"2026-11-01","supplier_name":"Alpha Trading","document_number":format!("A-{n}"),
+           "description":"Paper","category":"office","currency":"AED","net_amount":"100","vat_amount":"5",
+           "treatment":"standard","due_date":"2026-12-01"});
+        bills.push(id(&u.post(&format!("{base}/expenses"), bill).await));
+    }
+    let path = format!("{base}/payment-batches");
+    let batch = |ids: &[String]| json!({"method":"cheque","expense_ids":ids,"account_id":account});
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &path, Some(batch(&bills))).await;
+    assert_eq!(err["fields"]["expense_ids"], "too_many");
+    // A 51st bill for another supplier has a separate cheque.
+    u.post(&format!("{base}/suppliers"), json!({ "name": "Beta Trading" })).await;
+    let other = json!({ "date": "2026-11-01", "supplier_name": "Beta Trading", "document_number": "B-1",
+        "description": "Paper", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5",
+        "treatment": "standard", "due_date": "2026-12-01" });
+    bills[50] = id(&u.post(&format!("{base}/expenses"), other).await);
+    let valid = u.post(&path, batch(&bills)).await;
+    let sent = u.post(&format!("{path}/{}/mark-sent", id(&valid)), json!({})).await;
+    assert_eq!(sent["status"], "paid");
 }

@@ -3273,7 +3273,7 @@ async fn book_self_billed(
         crate::expenses::insert_row(&mut *tx, ctx, data, date, file, approval, Some(ctx.auth.user_id)).await?;
     // A bill a payment batch holds is paid as the batch froze it: the credit note stays open for a later one.
     let batched = match open {
-        Some(b) => crate::expenses::in_open_batch(st, ctx, &[b.id]).await?,
+        Some(b) => crate::expenses::in_open_batch(tx, ctx, &[b.id]).await?,
         None => false,
     };
     if let Some(b) = open.filter(|b| !batched && b.approval.is_none() && credit.approval.is_none()) {
@@ -3299,7 +3299,6 @@ async fn book_self_billed(
             applied_with: Some(b.id),
             ..applied.clone()
         };
-        crate::expenses::lock_rows(&mut *tx, ctx, &[b.id, credit.id]).await?;
         crate::expenses::change_payments(st, &mut *tx, ctx, b.id, false, |_, list| {
             list.push(applied);
             Ok(())

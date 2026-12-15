@@ -1363,6 +1363,12 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
 6. When the statement shows the payment, open **Bank**, and accept the **Payment batch** suggestion on that
    line: each bill becomes paid, and each credit note settled, on that date from that account.
 
+Earlier partial payments reduce what you owe. Match only the balance paid by this batch. Use any remaining
+supplier credit on a later batch or match it to a bank refund.
+
+For cheque payments, select up to 50 bills per supplier in each batch. Clear the cheque on the account you
+drew it on. If it bounces, record the bounce in **Bank → Cheques**, then select the outstanding bills again.
+
 A batch the bank has not paid can be cancelled. If a bill or the supplier's bank details change after the batch
 was made, the file is refused: cancel the batch and make a new one.
 
@@ -1422,6 +1428,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 
 ### 5.9.1 Bank reconciliation, cash floats and bank facilities
 
+- Moving the Stripe opening date earlier brings in older transactions on the next sync. Resetting a fee
+  match keeps the purchase. Sync again to reconnect it, then check any fee that remains unmatched.
 - Sync Stripe at least an hour after the last sale on month end. Compare its balance in Bank and investigate
   differences before closing. For supported plugins download the payout CSV the day after a settlement, import it
   into clearing and match the payout to the bank.

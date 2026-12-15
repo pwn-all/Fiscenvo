@@ -1315,6 +1315,7 @@ async fn pay_bill(
     let account = ledger::role_code_for(&ledger::settings(st, ctx).await?.accounts, acct::BORROWINGS)?;
     let pid = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    crate::expenses::lock_unbatched(&mut tx, ctx, &[bill]).await?;
     crate::expenses::change_payments(st, &mut tx, ctx, bill, false, |b, list| {
         if !b.is_bill() || b.data.credit_note || amount > b.open_balance() || amount <= Decimal::ZERO {
             return Err(AppError::field("amount", "amount_exceeds_due"));

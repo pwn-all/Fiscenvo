@@ -143,8 +143,16 @@ async fn compute(
             continue;
         }
         ledger_balance += amount;
-        let linked =
-            p.source_id.and_then(|i| stands.get(&i)).is_some_and(|v| v.iter().any(|(d, exact)| !exact || *d == p.date));
+        // Two cheques against the same invoice can clear on the same day. Only the payment
+        // carrying this statement line is reconciled, even on the cash basis.
+        let clearing = p.lines.iter().filter(|l| l.account == code).find_map(|l| l.bank_line);
+        let linked = match clearing {
+            Some(line) => stands.contains_key(&line),
+            None => p
+                .source_id
+                .and_then(|i| stands.get(&i))
+                .is_some_and(|v| v.iter().any(|(d, exact)| !exact || *d == p.date)),
+        };
         let leg = p.source == "bank"
             && legs.iter().any(|(other, aed, d)| {
                 (p.date - *d).whole_days().abs() <= 5

@@ -896,7 +896,7 @@ pub(crate) async fn book_fees(
         }
         draft.supplier_country = country.into();
         match expense_for_line(st, ctx, &mut t, draft, Some("rule")).await {
-            Ok(_) => n += 1,
+            Ok((_, created)) => n += usize::from(created),
             Err(e) => tracing::warn!("bank: fee line {} of a clearing account not booked: {e:?}", t.id),
         }
     }
@@ -1730,6 +1730,30 @@ pub(crate) async fn linked_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResul
         .collect())
 }
 
+/// A claimed line blocks cancellation, but only a completed match can settle a batch.
+/// The same bill may already have payments from before the batch was made.
+pub(crate) async fn batch_links(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    batch: Uuid,
+) -> AppResult<HashMap<Uuid, Option<Decimal>>> {
+    let mut links = HashMap::new();
+    for t in load_txs(st, ctx, None, Some("matched")).await? {
+        for l in t.data.links.into_iter().filter(|l| l.kind == "expense" && l.batch == Some(batch)) {
+            links.insert(l.id, (l.amount, l.payment_id, t.id));
+        }
+    }
+    let ids: Vec<_> = links.keys().copied().collect();
+    let mut result = HashMap::from_iter(ids.iter().map(|id| (*id, None)));
+    for e in expenses::load_ids(st, ctx, &ids).await? {
+        let (amount, pid, line) = links[&e.id];
+        if e.data.paid().iter().any(|p| Some(p.id) == pid && p.by == Some(line) && p.amount == amount.abs()) {
+            result.insert(e.id, Some(amount));
+        }
+    }
+    Ok(result)
+}
+
 /// A bank account supplier payments are made from (not a credit card, not archived).
 pub(crate) struct Payer {
     pub name: String,
@@ -2187,7 +2211,12 @@ struct Candidate {
 
 /// Ranks open documents for one line (`id`, on the account with ledger code `code`): amount, document number and name
 /// in the bank text, dates.
-fn suggest(d: &TxData, (id, date): (Uuid, Date), (currency, code): (&str, &str), book: &Book) -> Vec<Candidate> {
+fn suggest(
+    d: &TxData,
+    (id, date): (Uuid, Date),
+    (account, currency, code): (Uuid, &str, &str),
+    book: &Book,
+) -> Vec<Candidate> {
     let text = d.text();
     let (flat, text_words) = (norm(&text), words(&text));
     let has_name = |name: &str| words(name).iter().any(|w| text_words.contains(w));
@@ -2347,7 +2376,7 @@ fn suggest(d: &TxData, (id, date): (Uuid, Date), (currency, code): (&str, &str),
     // A cheque of the register the bank paid (B085): its exact amount, the right way, never before its date (Decree-Law
     // 50/2022 Art. 648); its number in the bank's text decides (a deposit slip or a cheque debit carries it).
     for c in book.cheques.iter().filter(|c| c.currency == currency && c.incoming == (d.amount > Decimal::ZERO)) {
-        if c.amount != d.amount.abs() || date < c.cheque_date {
+        if (!c.incoming && c.account_id != Some(account)) || c.amount != d.amount.abs() || date < c.cheque_date {
             continue;
         }
         let (mut score, mut reasons) = (50i32, vec!["amount"]);
@@ -2619,7 +2648,7 @@ async fn suggestions(
     if a.card() {
         (book.invoices, book.payouts) = (Vec::new(), Vec::new()); // `card_money_in`
     }
-    let mut out = suggest(&t.data, (t.id, t.date), (&a.currency, &a.ledger_code), &book);
+    let mut out = suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), &book);
     out.extend(payroll_candidates(&st, &ctx, &t, &a).await?);
     out.sort_by_key(|c| std::cmp::Reverse(c.score));
     out.truncate(5);
@@ -3067,7 +3096,7 @@ async fn match_locked(
             // A bill of a supplier payment batch is paid by this line from the batch's account, as the batch
             // pays it; one waiting for its approval is not paid yet, and one its credit notes cover is settled when the
             // batch is sent (no line pays it).
-            let batch = match batched.get(&e.id) {
+            let batch = match batched.get(&e.id).filter(|i| i.status != "paid" || e.open_balance().is_zero()) {
                 Some(i) if i.status == "pending" => return Err(AppError::field("links", "in_payment_batch")),
                 Some(i) if i.covered => return Err(AppError::field("links", "batch_not_payable")),
                 Some(i) if i.account_id != t.account_id => return Err(AppError::field("links", "wrong_account")),
@@ -3250,6 +3279,9 @@ async fn record_links(
         };
         let pid = payment.id;
         let mut tx = ctx.begin(&st.db).await?;
+        if l.batch.is_none() {
+            expenses::lock_unbatched(&mut tx, ctx, &[l.id]).await?;
+        }
         expenses::change_payments(st, &mut tx, ctx, l.id, false, |b, list| {
             if payment.amount > b.open_balance() {
                 return Err(AppError::field("links", "bill_amount_mismatch")); // paid meanwhile
@@ -3902,14 +3934,52 @@ async fn ignore(
     Ok(Json(tx_json(&t)))
 }
 
-/// Creates an expense for a money-out line and links it.
+/// Reset detaches a rule's purchase, but the sealed line history still identifies it (including
+/// resets before this check). Never infer ownership from a supplier, amount or provider reference.
+async fn prior_purchase(st: &AppState, ctx: &CompanyCtx, line: Uuid) -> AppResult<Option<Uuid>> {
+    let changes: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, data FROM revisions WHERE company_id = $1 AND kind = 'bank_transactions' AND record_id = $2 ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .bind(line)
+    .fetch_all(&st.db)
+    .await?;
+    #[derive(Deserialize)]
+    struct Change {
+        before: Option<TxData>,
+    }
+    for (id, data) in changes {
+        let change: Change = open_doc(&ctx.dek, "revisions", id, &data)?;
+        if let Some(t) = change.before
+            && t.by.as_deref() == Some("rule")
+            && let [l] = t.links.as_slice()
+            && l.kind == "expense"
+        {
+            return Ok(Some(l.id));
+        }
+    }
+    Ok(None)
+}
+
+fn purchase_link(e: &expenses::StoredExpense) -> Link {
+    Link {
+        kind: "expense".into(),
+        id: e.id,
+        payment_id: None,
+        amount: e.data.totals().total_aed,
+        label: format!("{} · {}", e.data.supplier_name, e.data.date),
+        ..Default::default()
+    }
+}
+
+/// Returns the linked purchase and whether it was newly created.
 async fn expense_for_line(
     st: &AppState,
     ctx: &CompanyCtx,
     t: &mut Tx,
     mut data: ExpenseData,
     by: Option<&str>,
-) -> AppResult<expenses::StoredExpense> {
+) -> AppResult<(expenses::StoredExpense, bool)> {
     ctx.require(Role::Accountant)?;
     need_areas(ctx, ["expense"])?;
     require_open(t)?;
@@ -3928,15 +3998,36 @@ async fn expense_for_line(
         // Entered by a person (a bank rule's expense carries no custom fields).
         crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
     }
+    if by == Some("rule")
+        && let Some(id) = prior_purchase(st, ctx, t.id).await?
+    {
+        let lease = claim(st, id).await?;
+        let done = async {
+            let e = expenses::load_one(st, ctx, id).await?;
+            if !books_on_bank(&e)
+                || e.is_bill()
+                || e.data.paid_account != data.paid_account
+                || e.data.currency != data.currency
+                || e.data.date != data.date
+                || e.data.credit_note != data.credit_note
+                || to_supplier(&e.data) != t.data.amount.abs()
+                || linked_expenses(st, ctx).await?.contains(&id)
+            {
+                return Err(AppError::field("links", "payment_not_matchable"));
+            }
+            t.data.links = vec![purchase_link(&e)];
+            t.data.by = Some("rule".into());
+            save_tx(st, ctx, t, "unmatched").await?;
+            Ok(e)
+        }
+        .await;
+        lease.release().await;
+        let e = done?;
+        ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "expense_id": id, "by": by })).await;
+        return Ok((e, false));
+    }
     let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None, true).await?;
-    t.data.links = vec![Link {
-        kind: "expense".into(),
-        id: e.id,
-        payment_id: None,
-        amount: e.data.totals().total_aed,
-        label: format!("{} · {}", e.data.supplier_name, e.data.date),
-        ..Default::default()
-    }];
+    t.data.links = vec![purchase_link(&e)];
     t.data.by = by.map(str::to_string);
     // One commit with the expense: a second request for the line gets a 409 and creates nothing.
     save_line(&mut tx, ctx, t, "unmatched").await?;
@@ -3944,7 +4035,7 @@ async fn expense_for_line(
     expenses::inserted(st, ctx, &e).await;
     ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "expense_id": e.id, "created": true, "by": by }))
         .await;
-    Ok(e)
+    Ok((e, true))
 }
 
 // --- Manual entries and cash counts (B080) ---------------------------------------
@@ -4285,7 +4376,7 @@ async fn create_expense(
     Input(data): Input<ExpenseData>,
 ) -> AppResult<Json<Value>> {
     let mut t = load_tx(&st, &ctx, id).await?;
-    let e = expense_for_line(&st, &ctx, &mut t, data, None).await?;
+    let (e, _) = expense_for_line(&st, &ctx, &mut t, data, None).await?;
     Ok(Json(json!({ "transaction": tx_json(&t), "expense": expenses::to_json_for(&st, &ctx, &e).await? })))
 }
 
@@ -4425,7 +4516,7 @@ async fn accept_clear(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>) ->
     let mut n = 0;
     for t in open.iter_mut() {
         let Some(a) = accounts.get(&t.account_id) else { continue };
-        let cands = suggest(&t.data, (t.id, t.date), (&a.currency, &a.ledger_code), &book);
+        let cands = suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), &book);
         let Some(pick) = clear_winner(&cands).cloned() else { continue };
         match apply_match(st, ctx, t, a, pick.links_in(), None, Some("auto")).await {
             Ok(()) => {
@@ -4776,7 +4867,9 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
                         (draft.supplier_trn, draft.supplier_country) = (p.data.trn.clone(), p.data.country.clone());
                     }
                     t.data.rule_id = Some(*rid);
-                    expense_for_line(st, ctx, t, draft, Some("rule")).await.map(|_| expenses_made += 1)
+                    expense_for_line(st, ctx, t, draft, Some("rule"))
+                        .await
+                        .map(|(_, created)| expenses_made += usize::from(created))
                 }
                 _ => Ok(()),
             };
@@ -4793,7 +4886,7 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             book = Some(load_book(st, ctx).await?);
         }
         let b = book.as_mut().expect("loaded above");
-        let cands = suggest(&t.data, (t.id, t.date), (&a.currency, &a.ledger_code), b);
+        let cands = suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), b);
         let Some(pick) = auto_pick(&cands).cloned() else { continue };
         match apply_match(st, ctx, t, a, pick.links_in(), None, Some("auto")).await {
             Ok(()) => {
@@ -5047,7 +5140,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let mut book = load_book(st, ctx).await?;
                 book.batches.retain(|b| b.account_id == t.account_id);
                 Ok((
-                    json!({ "transaction": tx_json(&t), "suggestions": suggest(&t.data, (t.id, t.date), (&a.currency, &a.ledger_code), &book) }),
+                    json!({ "transaction": tx_json(&t), "suggestions": suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), &book) }),
                     None,
                 ))
             }
@@ -5285,19 +5378,23 @@ mod tests {
     #[test]
     fn credit_notes_and_facilities_are_suggested() {
         let b = book();
-        let c =
-            suggest(&line("210.00", "REFUND GULF OFFICE CN77"), (Uuid::nil(), day("2026-12-05")), ("AED", "1010"), &b);
+        let c = suggest(
+            &line("210.00", "REFUND GULF OFFICE CN77"),
+            (Uuid::nil(), day("2026-12-05")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("expense", Uuid::from_u128(9), "high"));
         assert!(c[0].reasons.contains(&"credit_note"));
         let c = suggest(
             &line("-10327.97", "LOAN REPAYMENT TL-4471"),
             (Uuid::nil(), day("2027-02-01")),
-            ("AED", "1010"),
+            (Uuid::nil(), "AED", "1010"),
             &b,
         );
         assert_eq!((c[0].kind, c[0].part, c[0].confidence), ("facility", Some("instalment"), "high"));
         assert!(
-            suggest(&line("-10327.97", "LOAN"), (Uuid::nil(), day("2027-02-01")), ("AED", "1011"), &b)
+            suggest(&line("-10327.97", "LOAN"), (Uuid::nil(), day("2027-02-01")), (Uuid::nil(), "AED", "1011"), &b)
                 .iter()
                 .all(|c| c.kind != "facility"),
             "another account"
@@ -5315,17 +5412,21 @@ mod tests {
     #[test]
     fn batch_suggestions_need_the_exact_total() {
         let b = book();
-        let c =
-            suggest(&line("-4310.50", "BULK PAYMENT PAY-00003"), (Uuid::nil(), day("2026-12-14")), ("AED", "1010"), &b);
+        let c = suggest(
+            &line("-4310.50", "BULK PAYMENT PAY-00003"),
+            (Uuid::nil(), day("2026-12-14")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("batch", Uuid::from_u128(7), "high"));
         assert_eq!(c[0].reasons, ["amount", "date", "number"]);
         assert!(
-            suggest(&line("-4310.00", "PAY-00003"), (Uuid::nil(), day("2026-12-14")), ("AED", "1010"), &b)
+            suggest(&line("-4310.00", "PAY-00003"), (Uuid::nil(), day("2026-12-14")), (Uuid::nil(), "AED", "1010"), &b)
                 .iter()
                 .all(|c| c.kind != "batch")
         );
         assert!(
-            suggest(&line("4310.50", "PAY-00003"), (Uuid::nil(), day("2026-12-14")), ("AED", "1010"), &b)
+            suggest(&line("4310.50", "PAY-00003"), (Uuid::nil(), day("2026-12-14")), (Uuid::nil(), "AED", "1010"), &b)
                 .iter()
                 .all(|c| c.kind != "batch")
         );
@@ -5356,7 +5457,7 @@ mod tests {
         let c = suggest(
             &line("1260.00", "NOON AD HOLDINGS PAYOUT ST-2026-49"),
             (Uuid::nil(), day("2026-12-11")),
-            ("AED", "1010"),
+            (Uuid::nil(), "AED", "1010"),
             &b,
         );
         assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("payout", Uuid::from_u128(5), "high"));
@@ -5364,15 +5465,20 @@ mod tests {
         assert!(clear_winner(&c).is_some());
         assert!(auto_pick(&c).is_none(), "automation matches invoices only");
         // Money out to the marketplace; never in another currency or for another amount.
-        let c = suggest(&line("-80.00", "AMAZON SELLER DEBIT"), (Uuid::nil(), day("2026-12-12")), ("AED", "1010"), &b);
+        let c = suggest(
+            &line("-80.00", "AMAZON SELLER DEBIT"),
+            (Uuid::nil(), day("2026-12-12")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!((c[0].kind, c[0].id), ("payout", Uuid::from_u128(6)));
         assert!(
-            suggest(&line("1260.00", "NOON"), (Uuid::nil(), day("2026-12-11")), ("USD", "1010"), &b)
+            suggest(&line("1260.00", "NOON"), (Uuid::nil(), day("2026-12-11")), (Uuid::nil(), "USD", "1010"), &b)
                 .iter()
                 .all(|c| c.kind != "payout")
         );
         assert!(
-            suggest(&line("1259.00", "NOON"), (Uuid::nil(), day("2026-12-11")), ("AED", "1010"), &b)
+            suggest(&line("1259.00", "NOON"), (Uuid::nil(), day("2026-12-11")), (Uuid::nil(), "AED", "1010"), &b)
                 .iter()
                 .all(|c| c.kind != "payout")
         );
@@ -5384,7 +5490,7 @@ mod tests {
         let c = suggest(
             &line("1050.00", "IPI TT REF INV00004 OASIS RETAIL"),
             (Uuid::nil(), day("2026-12-05")),
-            ("AED", "1010"),
+            (Uuid::nil(), "AED", "1010"),
             &b,
         );
         assert_eq!((c[0].id, c[0].confidence), (Uuid::from_u128(1), "high"));
@@ -5392,12 +5498,19 @@ mod tests {
         assert_eq!(c[1].confidence, "low", "same amount, nothing else");
         assert!(clear_winner(&c).is_some());
         assert_eq!(auto_pick(&c).map(|x| x.id), Some(Uuid::from_u128(1)), "the number decides between equal amounts");
-        let c = suggest(&line("1050.00", "INV-00004 INV-00005"), (Uuid::nil(), day("2026-12-05")), ("AED", "1010"), &b);
+        let c = suggest(
+            &line("1050.00", "INV-00004 INV-00005"),
+            (Uuid::nil(), day("2026-12-05")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!(auto_pick(&c).map(|x| x.id), None, "two invoice numbers need a person");
-        let c = suggest(&line("1050.00", "transfer"), (Uuid::nil(), day("2026-12-05")), ("AED", "1010"), &b);
+        let c =
+            suggest(&line("1050.00", "transfer"), (Uuid::nil(), day("2026-12-05")), (Uuid::nil(), "AED", "1010"), &b);
         assert!(clear_winner(&c).is_none(), "two equally likely invoices need a person");
         assert!(
-            suggest(&line("1050.00", "INV-00004"), (Uuid::nil(), day("2026-12-05")), ("USD", "1010"), &b).is_empty(),
+            suggest(&line("1050.00", "INV-00004"), (Uuid::nil(), day("2026-12-05")), (Uuid::nil(), "USD", "1010"), &b)
+                .is_empty(),
             "currency must match"
         );
     }
@@ -5405,17 +5518,24 @@ mod tests {
     #[test]
     fn expense_suggestions_need_amount_and_weigh_dates() {
         let b = book();
-        let c =
-            suggest(&line("-1050.00", "DEWA ELECTRICITY BILL"), (Uuid::nil(), day("2026-12-04")), ("AED", "1010"), &b);
+        let c = suggest(
+            &line("-1050.00", "DEWA ELECTRICITY BILL"),
+            (Uuid::nil(), day("2026-12-04")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!((c[0].id, c[0].confidence), (Uuid::from_u128(3), "high"));
-        let c = suggest(&line("-1052.00", "card"), (Uuid::nil(), day("2026-12-03")), ("AED", "1010"), &b);
+        let c = suggest(&line("-1052.00", "card"), (Uuid::nil(), day("2026-12-03")), (Uuid::nil(), "AED", "1010"), &b);
         assert_eq!(c[0].reasons, ["amount_close", "date"]);
-        assert!(suggest(&line("-500.00", "DEWA"), (Uuid::nil(), day("2026-12-03")), ("AED", "1010"), &b).is_empty());
+        assert!(
+            suggest(&line("-500.00", "DEWA"), (Uuid::nil(), day("2026-12-03")), (Uuid::nil(), "AED", "1010"), &b)
+                .is_empty()
+        );
         // An approved expense claim is reimbursed to the claimant.
         let c = suggest(
             &line("-315.00", "TRANSFER LINA HADDAD EC00001"),
             (Uuid::nil(), day("2026-12-04")),
-            ("AED", "1010"),
+            (Uuid::nil(), "AED", "1010"),
             &b,
         );
         assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("claim", Uuid::from_u128(4), "high"));
