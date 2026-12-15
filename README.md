@@ -117,7 +117,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - A pre-issue compliance check that points at the exact field to fix.
 - An ASP connector: a built-in sandbox, native adapters for A-Cube and Flick Network (accredited ASPs with
   public APIs), plus a [vendor-neutral HTTP bridge](docs/E-INVOICING.md#bridge-protocol-http-provider)
-  with idempotent retries.
+  with idempotent retries. Optionally (owner's choice) Flick's signed and A-Cube's status webhooks are applied
+  at once: the server only learns which document changed and asks the provider itself.
 - **Transmission on record**: e-invoices are sent as they are issued, queued and sent again while the provider
   does not answer, and checked until they are delivered to the buyer and reported to the FTA (two separate
   tracks); refused ones are corrected under their number, accepted ones are cancelled by a credit note and
