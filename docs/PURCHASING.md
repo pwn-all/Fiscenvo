@@ -47,8 +47,11 @@ the order is billed (turned into a purchase).
     sets every line);
   - VAT is rounded once per category, as on the order's PDF and in its totals; the category's last line takes
     the rounding;
-  - a foreign supplier's S and AE lines are reverse charge, with VAT self-assessed at 5%; its zero-rated, exempt
-    and out-of-scope lines carry none. A domestic AE line is reverse charge too;
+  - for a foreign supplier's S and AE lines, catalogue goods default to imports declared to UAE Customs (box 6).
+    Services and non-catalogue lines default to box 3. Confirm each taxable line's customs treatment on conversion.
+    Use `not_declared` for goods outside the declaration. Declared goods accept the [import value](TAX-FILING.md#imported-goods)
+    and can instead be paid at customs or suspended. The FTA VAT Returns User Guide explains boxes 3, 6 and 10.
+    A domestic AE line uses reverse charge. Zero-rated, exempt and out-of-scope lines carry no VAT.
   - the duplicate check of manual entry applies (FTA checklist 2.17): a supplier invoice number already
     recorded for the supplier answers `409 duplicate` (the message names the purchase) unless the request says
     `allow_duplicate: true` after the user confirmed it;
@@ -193,7 +196,7 @@ or folder resets the read position. Each message and its read position are saved
 | GET | `/api/companies/:cid/purchase-orders/:id/pdf` | viewer | `application/pdf` copy of the order |
 | POST | `/api/companies/:cid/purchase-orders/:id/mark-sent` | accountant | Draft → sent without email |
 | POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
-| POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price? }] }` → `{ purchase_order, expense }` |
+| POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, supply_date?, permit_no?, customs?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price?, customs?, import_value? }] }` → `{ purchase_order, expense }` |
 | POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | An order whose rest will not come (partly billed, or billed in full with goods still to arrive): billed, `closed_at` set, receives no more |
 | POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at? }`: releases a bill held by matching |
 | POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/reject` | admin | `{ comment, updated_at? }`: keeps it held |

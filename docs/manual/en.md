@@ -1373,8 +1373,9 @@ their order's matching (5.5).
    `PO-00001` and up.
 2. Send the order to the supplier by email (with a PDF), or mark it as sent.
 3. When goods arrive, record what was received. Stock items go into stock.
-4. When the supplier's bill arrives, bill the order. Fiscenvo creates the purchase (expense). A
-   foreign supplier is booked as reverse charge.
+4. When the supplier's bill arrives, bill the order. For an overseas supplier, check each taxable line.
+   Catalogue goods default to a customs import, services and uncatalogued lines to box 3. Select the actual
+   customs treatment, enter the permit and clearance date and check the import value (5.7).
 
 A purchase order does not affect VAT or Corporate Tax until it is billed. Only drafts can be edited.
 

@@ -2165,3 +2165,36 @@ async fn reverse_charge_is_due_before_deferred_input_recovery() {
         assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
     }
 }
+
+#[tokio::test]
+async fn foreign_order_bills_distinguish_customs_goods_from_services() {
+    let Some((mut b, base)) = setup().await else { return };
+    let item = b
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({
+                "name":"Bearings", "item_type":"G", "unit_code":"H87", "price":"10000", "track_stock":true
+            })),
+        )
+        .await;
+    let po = json!({"supplier":{"name":"Atlas", "country":"US"}, "issue_date":"2026-03-01", "currency":"AED",
+        "lines":[{"item_id":item["id"], "description":"Bearings", "unit_price":"10000","unit_code":"H87","quantity":"1","tax_category":"S"},
+                 {"description":"Consulting", "unit_price":"200","unit_code":"C62","quantity":"1","tax_category":"S"}]});
+    let order = b.ok("POST", &format!("{base}/purchase-orders"), Some(po)).await;
+    let path = format!("{base}/purchase-orders/{}", order["id"].as_str().unwrap());
+    b.ok("POST", &format!("{path}/mark-sent"), None).await;
+    let bill = b
+        .ok(
+            "POST",
+            &format!("{path}/bill"),
+            Some(json!({"date":"2026-03-15","permit_no":"IMP-2","customs":"reverse_charge"})),
+        )
+        .await;
+    assert_eq!(bill["expense"]["lines"][0]["treatment"], "import_goods");
+    assert_eq!(bill["expense"]["permit_no"], "IMP-2");
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    assert_eq!(vat_box(&f, "6").1, "500");
+    assert_eq!(vat_box(&f, "3").1, "10");
+    assert_eq!(vat_box(&f, "10").1, "510");
+}

@@ -7,6 +7,8 @@
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, num, today } from '#lib/format.ts';
+	import { decimalInput } from '#lib/calc.ts';
+	import { IMPORT_CUSTOMS } from '#lib/types.ts';
 	import { PO_TONE, type PurchaseOrder } from '#lib/purchasing.ts';
 	import { countryName } from '#lib/countries.ts';
 	import { i18n } from '#lib/i18n/index.svelte.ts';
@@ -143,7 +145,13 @@
 
 	// --- Bill ----------------------------------------------------------------------------------------
 	let billOpen = $state(false);
-	let bill = $state({ date: today(), document_number: '', qty: [] as string[], price: [] as string[] });
+	const overseas = $derived(!!po && po.supplier.country !== 'AE');
+	const customsOptions = $derived([
+		{ value: '', label: t('vr.customs_auto') },
+		...IMPORT_CUSTOMS.map((c) => ({ value: c, label: t(`vr.customs.${c}`) })),
+		{ value: 'not_declared', label: t('vr.not_declared') }
+	]);
+	let bill = $state({ date: today(), document_number: '', supply_date: '', permit_no: '', customs: [] as string[], import_value: [] as string[], qty: [] as string[], price: [] as string[] });
 	let billErrs = $state<Record<string, string>>({});
 	// What the next bill covers by default: what arrived and is not billed yet; with nothing arrived, what was ordered.
 	const billable = (i: number) => {
@@ -152,7 +160,7 @@
 		return Math.max(0, (any ? Number(l.received ?? 0) : Number(l.quantity)) - Number(l.billed ?? 0));
 	};
 	function openBill() {
-		bill = { date: today(), document_number: '', qty: po!.lines.map((_, i) => String(billable(i))), price: po!.lines.map((l) => l.unit_price) };
+		bill = { date: today(), document_number: '', supply_date: '', permit_no: '', customs: po!.lines.map(() => ''), import_value: po!.lines.map(() => ''), qty: po!.lines.map((_, i) => String(billable(i))), price: po!.lines.map((l) => l.unit_price) };
 		billErrs = {};
 		billOpen = true;
 	}
@@ -165,12 +173,18 @@
 		busy = 'bill';
 		billErrs = {};
 		// Every line, in the order's order: those at 0 are not on the bill (all at 0: `lines: required`).
-		const lines = bill.qty.map((q, line) => ({ line, quantity: q.trim() || '0', unit_price: bill.price[line]?.trim() || undefined }));
+		const lines = bill.qty.map((q, line) => ({
+			line, quantity: decimalInput(q).trim() || '0', unit_price: decimalInput(bill.price[line] ?? '').trim() || undefined,
+			customs: bill.customs[line] || undefined,
+			import_value: ['reverse_charge', 'paid_at_customs'].includes(bill.customs[line]) ? decimalInput(bill.import_value[line]).trim() || undefined : undefined
+		}));
 		try {
 			const send = (allow_duplicate: boolean) =>
 				post<{ purchase_order: PurchaseOrder; expense: { id: string } }>(`${base}/bill`, {
 					date: bill.date,
 					document_number: bill.document_number.trim() || undefined,
+					supply_date: bill.supply_date || undefined,
+					permit_no: bill.permit_no.trim() || undefined,
 					lines,
 					allow_duplicate
 				});
@@ -475,6 +489,10 @@
 		<div class="grid c2">
 			<Field id="po-bill-date" label={t('po.bill_date')} type="date" bind:value={bill.date} error={billErrs.date} />
 			<Field id="po-bill-number" label={t('po.bill_number')} bind:value={bill.document_number} optional dir="ltr" error={billErrs.document_number} />
+			{#if overseas}
+				<Field id="po-bill-supply" label={t('vr.supply_date')} type="date" bind:value={bill.supply_date} optional hint={t('vr.supply_date_hint')} error={billErrs.supply_date} />
+				<Field id="po-bill-permit" label={t('exp.permit_no')} bind:value={bill.permit_no} optional maxlength={20} dir="ltr" error={billErrs.permit_no} />
+			{/if}
 		</div>
 		{#if po}
 			<div class="stack tight">
@@ -506,6 +524,18 @@
 					</tbody>
 				</table>
 			</div>
+			{#if overseas}
+				{#each po.lines as l, i}
+					{#if ['S', 'AE'].includes(l.tax_category) && Number(decimalInput(bill.qty[i] ?? '')) > 0}
+						<div class="grid c2">
+							<Field id="po-customs-{i}" label={`${t('vr.customs')} · ${l.description}`} options={customsOptions} bind:value={bill.customs[i]} error={billErrs[`customs.${i}`]} />
+							{#if ['reverse_charge', 'paid_at_customs'].includes(bill.customs[i])}
+								<Field id="po-import-{i}" label={t('vr.import_value')} hint={t('vr.import_value_hint')} bind:value={bill.import_value[i]} inputmode="decimal" optional dir="ltr" error={billErrs[`import_value.${i}`]} />
+							{/if}
+						</div>
+					{/if}
+				{/each}
+			{/if}
 			{#if billErrs.lines}<div class="alert danger" role="alert">{tc('v', billErrs.lines)}</div>{/if}
 		{/if}
 		<div class="row end">
