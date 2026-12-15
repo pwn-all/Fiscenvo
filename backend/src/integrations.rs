@@ -463,6 +463,8 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
         // Custom field definitions are a setting; automation rules email customers and call webhooks.
         || (*method == Method::PUT && tail == "custom-fields")
         || (first == "automation-rules" && !read)
+        // A customer's virtual account is opened and closed at the company's bank.
+        || (first == "customers" && tail.contains("/virtual-account") && !read)
         // Sanctions lists, UAE PASS, the ownership register and AML cases: a read token must not change them.
         || ((first == "screening" || first == "uaepass" || first == "registers" || first == "aml") && !read);
     match t.scope {

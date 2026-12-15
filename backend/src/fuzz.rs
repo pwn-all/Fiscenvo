@@ -2395,3 +2395,23 @@ fn fuzz_sanctions_list() {
     assert_eq!(crate::sanctions::parse_list(xml.as_bytes(), "un.xml").len(), 1);
     assert!(crate::sanctions::parse_list(b"not a list", "list.xml").is_empty());
 }
+
+/// The bank bridge's answers about virtual accounts (a company may run its own bridge): never a panic, an IBAN only
+/// with valid check digits, at most 5,000 statement lines.
+#[test]
+fn fuzz_virtual_account_answers() {
+    let account = r#"{"virtual_account":{"id":"000012345678","iban":"AE300330000000012345678","currency":"AED","status":"active","reason":"INVALID_REFERENCE"},"connection":"c"}"#;
+    let lines = r#"{"lines":[{"id":"v1","booking_date":"2026-12-01","amount":"315.00","currency":"AED","description":"Transfer","reference":"TT2612010000417"}]}"#;
+    const D: &[&[u8]] =
+        &[b"\"status\"", b"\"active\"", b"\"not_found\"", b"\"iban\"", b"\"lines\"", b"\"amount\"", b"[", b"{"];
+    fuzz("virtual account answers", seeds(&[account, lines]), D, nasty_texts(), 1500, |b| {
+        let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+        if let Some(a) = crate::virtual_accounts::answer(&v) {
+            assert!(a.iban.as_deref().is_none_or(crate::validate::is_iban));
+        }
+        assert!(crate::virtual_accounts::statement_lines(&v).len() <= 5000);
+    });
+    let many = json!({ "lines": (0..6000).map(|i| json!({ "id": format!("l{i}"), "booking_date": "2026-12-01",
+                                                          "amount": "1", "currency": "AED" })).collect::<Vec<_>>() });
+    assert_eq!(crate::virtual_accounts::statement_lines(&many).len(), 5000);
+}

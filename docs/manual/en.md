@@ -981,6 +981,13 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   sends appear on the customer's timeline.
 - **WhatsApp.** **WhatsApp** next to **Send by email** (and on the portal card) opens WhatsApp with the customer's mobile
   number and a short English and Arabic message with the document's link and the amount due.
+- **A virtual account per customer.** When your bank connection offers virtual accounts (Bank page → Bank feeds),
+  an owner or admin opens one on the customer's **Statement of account** tab: choose the bank account the payments
+  arrive in, check whether it says **Sandbox** (test data) or **Live**, and confirm. Once the bank has opened it, its
+  IBAN is printed on that customer's invoices (also in the e-invoice) and statements, and payments into it are
+  matched to the customer's invoices by themselves. **Bank statement** shows what the bank recorded in it and
+  **Save to Files** keeps it as evidence. **Close** stops it taking payments. Details:
+  [VIRTUAL-ACCOUNTS.md](../VIRTUAL-ACCOUNTS.md).
 - **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the
   cut-over**, bring in what was still open at your cut-over date from a spreadsheet, after posting the opening journal
   on that date (section 2 of [MIGRATION.md](../MIGRATION.md#open-items-from-a-spreadsheet)): they stay out of VAT

@@ -81,12 +81,13 @@ replaces the stored one.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances"] }] }` |
+| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances", …], sandbox? }] }` (`features`: the capabilities below; `sandbox`: a bank's test environment, where no real money moves) |
 | `POST /v1/connections` | `{ provider, credentials?, redirect_uri?, state? }` | `{ status: "connected", connection }` or `{ status: "redirect", redirect_url, pending }` (`redirect_url` must be `https://`, else `502 bank_unavailable`) |
 | `POST /v1/connections/complete` | `{ provider, pending, callback: { …query parameters } }` | `{ status: "connected", connection }` |
 | `POST /v1/accounts` | `{ provider, connection }` | `{ accounts: [{ id, name, iban?, currency, type? }], connection? }` |
 | `POST /v1/statements` | `{ provider, connection, account, from, to, cursor? }` | `{ lines: [{ id, booking_date, value_date?, amount, currency, description, counterparty?, reference?, balance_after? }], next_cursor?, connection? }` |
 | `POST /v1/balances` | `{ provider, connection, account }` | `{ current, available?, currency, as_of, connection? }` |
+| `POST /v1/virtual_accounts` | `{ provider, connection, action, account, … }`, see [Virtual accounts](#virtual-accounts-virtual_accounts) | `{ virtual_account: { id?, iban?, currency?, status, reason? }, connection? }`, or `{ lines, connection? }` for `statement` |
 | `POST /v1/connections/revoke` | `{ provider, connection }` | `{ ok: true }` |
 
 `type` is free text shown when mapping; a bridge that reports a credit card account sends `type: "card"` and its
@@ -96,6 +97,29 @@ a credit card account in the app ([BANK.md](BANK.md#credit-cards)). Nothing else
 For a redirect provider, Fiscenvo sends `redirect_uri` = `PUBLIC_URL/bank-feeds/callback` and a `state`;
 the bank's consent page must send the user back there with `state` and its own parameters, which are
 passed to `complete` as `callback`.
+
+### Virtual accounts (`virtual_accounts`)
+
+An IBAN per payer at the bank, whose payments arrive in one of the connection's accounts (`account`, the bank's
+id of it) and name the payer ([VIRTUAL-ACCOUNTS.md](VIRTUAL-ACCOUNTS.md)). One `action` per call:
+
+| `action` | Further fields | Answer |
+| --- | --- | --- |
+| `create` | `reference` (the payer's id at the company, 1–105 characters), `name?` (shown at the bank, up to 105), `idempotency_key` | `virtual_account` |
+| `status` | `idempotency_key` (of a `create`) | `virtual_account`; `status: "not_found"` only when the bank says it never received it (any answer without the request is `pending`): `create` may be sent again with the same key |
+| `close` | `id` (the virtual account's number), `idempotency_key` | `virtual_account` (`closed`, or `pending` while the bank works); safe to repeat with the same key |
+| `statement` | `id`, `from`, `to` | `{ lines }`, statement lines as `/v1/statements` gives them (money in positive): the bank's own record of the virtual account; `provider_unavailable` with `retry_after` while the bank prepares it |
+
+`virtual_account` is `{ id?, iban?, currency?, status: "pending" | "active" | "rejected" | "closed" | "not_found",
+reason? }`: `id` once the bank has numbered it, `iban` only with valid check digits, `reason` a bank code (never free
+text) when it refused. Banks open virtual accounts asynchronously, so `create` may answer `pending`. The bridge
+derives the bank's request reference from `idempotency_key`, so a repeated request is the same request at the bank.
+Fiscenvo forgets a `create` that fails, so any error other than `provider_unavailable` (outcome unknown: kept as
+being opened, then asked with `status`) must mean the bank did not take the request; once the bank has it, an answer
+that cannot be read is `pending`, never an error (the same for `close`).
+Fiscenvo sends `create` and `close` only for an owner or admin (signed in, or an API token with the `full` scope),
+with the virtual account's id as the key (`<id>:close` to close it), checks every field of the answer, and prints an
+IBAN only when its check digits hold.
 
 **Errors.** HTTP 4xx/5xx with `{ error, message, retry_after? }`; `error` is one of `invalid_credentials`,
 `consent_expired`, `rate_limited`, `provider_unavailable`, `not_supported`, `invalid_request` (anything

@@ -233,6 +233,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["faf", ..] => Some(Scope::In(Tax, &[Sales, Purchases, Accounting])),
         ["members" | "invitations" | "audit" | "rotate-key" | "recovery-key", ..] => one(Team),
         ["customers", _, "timeline"] => Some(Scope::In(Crm, &[Sales])),
+        // A customer's virtual account is opened at the company's bank and its statement shows the bank's lines.
+        ["customers", _, "virtual-account", ..] => Some(Scope::In(Sales, &[Bank])),
         ["items", _, "movements"] => Some(Scope::In(Inventory, &[Sales])),
         // A project shows its invoices, expenses and the profit figures made of them; billing it can add
         // its expenses to the invoice.

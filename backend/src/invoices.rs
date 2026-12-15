@@ -2203,6 +2203,15 @@ pub async fn issue_with(
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(&s)).await?;
     s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
+    let mut seller = seller;
+    // The customer pays into its own virtual account when it has one (docs/VIRTUAL-ACCOUNTS.md): its IBAN is the bank
+    // details of the invoice and the e-invoice's payee account (IBT-084).
+    if !credit && !self_billed {
+        let own = seller.bank.as_ref();
+        if let Some(b) = crate::virtual_accounts::payee(st, ctx, customer.id, &s.doc.input.currency, own).await? {
+            seller.bank = Some(b);
+        }
+    }
     s.doc.seller = Some(Box::new(seller));
     // Excluded from e-invoicing or not, its deadlines (docs/E-INVOICING.md "Deadlines").
     crate::mandate::on_issue(st, ctx, &mut s, &customer.data, inherited_exclusion.clone()).await?;

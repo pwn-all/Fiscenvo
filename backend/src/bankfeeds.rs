@@ -128,6 +128,9 @@ struct FeedData {
     /// The account a sync cut short by its time budget had not finished: the next one starts there, so a
     /// slow first account cannot keep the others waiting forever.
     next_account: Option<String>,
+    /// Capabilities the bank answered `not_supported` for this client (its service is off), with the Unix time:
+    /// hidden for a day, then asked again.
+    refused: BTreeMap<String, i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -878,6 +881,107 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         }
     }
     Ok(json!({ "imported": imported }))
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities on a mapped account (docs/BANK-CONNECTORS.md "Capabilities"; virtual accounts:
+// virtual_accounts.rs)
+// ---------------------------------------------------------------------------
+
+/// An app bank account a connected feed maps, whose provider offers a capability.
+#[derive(Clone, Debug)]
+pub struct AccountOffer {
+    pub feed: Uuid,
+    pub provider: String,
+    /// The provider's name as the bridge lists it.
+    pub provider_name: String,
+    /// The account's id at the bank.
+    pub account: String,
+    pub bank_account_id: Uuid,
+    /// The bridge says the provider is a bank's test environment: no real money moves. Unsaid means live.
+    pub sandbox: bool,
+}
+
+/// The mapped accounts of connected feeds whose provider lists `feature` and whose bank has not refused it in the
+/// last day; none without a bridge, or while it cannot be reached.
+pub async fn account_offers(st: &AppState, ctx: &CompanyCtx, feature: &str) -> AppResult<Vec<AccountOffer>> {
+    if bridge(st, ctx).await.is_err() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, provider, status, created_by, created_at, last_sync_at, last_error, data FROM bank_feeds \
+         WHERE company_id = $1 AND status IN ('connected', 'error') ORDER BY created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Ok(list) = providers(st, ctx).await else { return Ok(Vec::new()) };
+    let day_ago = time::OffsetDateTime::now_utc().unix_timestamp() - 86_400;
+    let mut out = Vec::new();
+    for r in &rows {
+        let f = decode(ctx, r)?;
+        let Some(p) = list.iter().find(|p| p["id"].as_str() == Some(f.provider.as_str())) else { continue };
+        let listed = p["features"].as_array().is_some_and(|a| a.iter().any(|x| x == feature));
+        if !listed || f.data.connection.is_none() || f.data.refused.get(feature).is_some_and(|at| *at >= day_ago) {
+            continue;
+        }
+        let provider_name: String = p["name"].as_str().unwrap_or(&f.provider).chars().take(100).collect();
+        out.extend(f.data.mapping.iter().map(|(ext, app)| AccountOffer {
+            feed: f.id,
+            provider: f.provider.clone(),
+            provider_name: provider_name.clone(),
+            account: ext.clone(),
+            bank_account_id: *app,
+            sandbox: p["sandbox"] == true,
+        }));
+    }
+    Ok(out)
+}
+
+/// Calls `feature` (`POST /v1/<feature>`) through the feed's connection with `body` (besides `provider` and
+/// `connection`): one bridge writer per connection at a time (`409 sync_running`), a renewed connection kept,
+/// `not_supported` remembered for a day (its offer disappears), and an expired consent marked on the connection.
+pub async fn call_feature(st: &AppState, ctx: &CompanyCtx, feed: Uuid, feature: &str, body: Value) -> AppResult<Value> {
+    let lease = sync_lease(st, feed).await?;
+    let res = feature_locked(st, ctx, feed, feature, body).await;
+    lease.release().await; // on errors too: the next call may follow at once
+    res
+}
+
+async fn feature_locked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    feed: Uuid,
+    feature: &str,
+    mut body: Value,
+) -> AppResult<Value> {
+    let mut f = load(st, ctx, feed).await?;
+    let conn = connected(&f)?.to_string();
+    (body["provider"], body["connection"]) = (json!(f.provider), json!(conn));
+    let res = call(st, ctx, Method::POST, &format!("/v1/{feature}"), Some(&body)).await;
+    match res {
+        Ok(v) => {
+            if v["connection"].as_str().is_some_and(|c| !c.is_empty() && c != conn) {
+                refresh(&mut f.data, &v);
+                // The bank's answer stands even so: as an error it would read as "nothing was done".
+                if let Err(e) = save(st, ctx, &f).await {
+                    tracing::warn!("bank connection {} not saved after a {feature} call: {e:?}", f.id);
+                }
+            }
+            Ok(v)
+        }
+        Err(Fail::Bridge("not_supported")) => {
+            f.data.refused.insert(feature.into(), time::OffsetDateTime::now_utc().unix_timestamp());
+            save(st, ctx, &f).await?;
+            Err(Fail::Bridge("not_supported").into())
+        }
+        // The connection needs the user; any other failure belongs to this call, not to the connection.
+        Err(e @ Fail::Bridge("consent_expired" | "invalid_credentials")) => Err(failed(st, ctx, &mut f, e).await),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -106,7 +106,9 @@ Every line has a **Files** panel (link kind `bank_transaction`): the bank's advi
 ([FILES.md](FILES.md#links-to-records)).
 
 Suggestions are ranked by amount (exact, part payment or within 1%), invoice or document number in
-the bank text, customer or supplier name, and date (expenses within 5 days). Confidence is high,
+the bank text, customer or supplier name, the customer's virtual account named in the bank text
+([VIRTUAL-ACCOUNTS.md](VIRTUAL-ACCOUNTS.md)), and date (expenses within 5 days). Automation matches an invoice by
+itself when the line is its exact amount and names its number, or its customer's virtual account. Confidence is high,
 medium or low. "Accept clear matches" accepts every line whose best suggestion is high and at least 20
 points ahead of the next one. The keyboard works in the reconcile panel: Enter accepts the first
 suggestion, I ignores, J moves to the next line.

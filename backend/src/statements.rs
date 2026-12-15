@@ -355,11 +355,14 @@ pub struct Statement {
     pub accounts: Vec<Account>,
 }
 
-pub fn customer_statement(all: &[Stored], c: &Customer, from: Date, to: Date) -> Statement {
+/// `pay_to`: the customer's virtual account (`{ iban, currency }`, `virtual_accounts::pay_to`), the payment instruction
+/// of the statement.
+pub fn customer_statement(all: &[Stored], c: &Customer, from: Date, to: Date, pay_to: Option<&Value>) -> Statement {
     let docs: Vec<&Stored> = all.iter().filter(|s| s.issued() && s.doc.input.customer_id == Some(c.id)).collect();
     let items = docs.iter().filter_map(|s| invoice_item(s, to, false, &BUCKETS)).collect();
     Statement {
-        party: json!({ "id": c.id, "name": c.data.name, "legal_name": c.data.legal_name(), "trn": c.data.trn, "email": c.data.email }),
+        party: json!({ "id": c.id, "name": c.data.name, "legal_name": c.data.legal_name(), "trn": c.data.trn, "email": c.data.email,
+                       "pay_to": pay_to }),
         from: from.to_string(),
         to: to.to_string(),
         accounts: accounts(&crate::portal::statement(&docs), items, from, to),
@@ -421,6 +424,16 @@ pub fn bucket_labels(buckets: &[u32]) -> Vec<String> {
 pub fn sheets(s: &Statement, kind: &str) -> Vec<Sheet> {
     let name = s.party["name"].as_str().unwrap_or_default();
     let trn = s.party["trn"].as_str().map(|t| format!(" · TRN {t}")).unwrap_or_default();
+    // Where to pay what is owed in the virtual account's currency.
+    let pay_to = |currency: &str| {
+        let p = &s.party["pay_to"];
+        match p["iban"].as_str() {
+            Some(iban) if p["currency"].as_str().is_none_or(|c| c == currency) => {
+                format!(" · Pay to IBAN / الدفع إلى رقم IBAN {iban}")
+            }
+            _ => String::new(),
+        }
+    };
     let labels = bucket_labels(&BUCKETS);
     s.accounts
         .iter()
@@ -437,7 +450,7 @@ pub fn sheets(s: &Statement, kind: &str) -> Vec<Sheet> {
                 ];
                 let mut sh = Sheet {
                     title: format!("Open items / البنود المفتوحة · {}", a.currency),
-                    note: format!("{name}{trn} · at {} / في {}", s.to, s.to),
+                    note: format!("{name}{trn} · at {} / في {}{}", s.to, s.to, pay_to(&a.currency)),
                     header: header.iter().map(|h| h.to_string()).collect(),
                     numeric: vec![false, false, false, true, true, true],
                     rows: Vec::new(),
@@ -468,7 +481,7 @@ pub fn sheets(s: &Statement, kind: &str) -> Vec<Sheet> {
                 let header = ["Date / التاريخ", "Details / البيان", "Amount / المبلغ", "Balance / الرصيد"];
                 let mut sh = Sheet {
                     title: format!("Statement of account / كشف حساب · {}", a.currency),
-                    note: format!("{name}{trn} · {} – {}", s.from, s.to),
+                    note: format!("{name}{trn} · {} – {}{}", s.from, s.to, pay_to(&a.currency)),
                     header: header.iter().map(|h| h.to_string()).collect(),
                     numeric: vec![false, false, true, true],
                     rows: Vec::new(),
@@ -929,7 +942,8 @@ async fn customer_route(
 ) -> AppResult<Response> {
     let (from, to, kind) = period(&q.from, &q.to, "to", &q.kind)?;
     let c = customers::load(&st.db, &ctx, id).await?;
-    let s = customer_statement(&invoices::load_all(&st, &ctx).await?, &c, from, to);
+    let pay = crate::virtual_accounts::pay_to(&st, &ctx).await?;
+    let s = customer_statement(&invoices::load_all(&st, &ctx).await?, &c, from, to, pay.get(&c.id));
     respond(&st, &ctx, s, &kind, q.format.as_deref()).await
 }
 
@@ -1093,7 +1107,8 @@ async fn email_route(
     st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
     let mailer = crate::smtp::mailer(&st, &ctx).await?.ok_or_else(sales::email_off)?;
     let c = customers::load(&st.db, &ctx, id).await?;
-    let s = customer_statement(&invoices::load_all(&st, &ctx).await?, &c, from, to);
+    let pay = crate::virtual_accounts::pay_to(&st, &ctx).await?;
+    let s = customer_statement(&invoices::load_all(&st, &ctx).await?, &c, from, to, pay.get(&c.id));
     let log = email_one(&st, &ctx, Some(&mailer), None, &s, &c, &kind, &req.send, None)
         .await?
         .ok_or_else(AppError::not_found)?;
@@ -1143,6 +1158,7 @@ pub async fn run(
         return Err(sales::email_off());
     }
     let docs = invoices::load_all(st, ctx).await?;
+    let pay = crate::virtual_accounts::pay_to(st, ctx).await?;
     let mut all = customers::load_all(&st.db, ctx).await?;
     all.sort_by_key(|c| c.data.name.to_lowercase());
     let (mut sent, mut failed, mut skipped, mut results, mut more) = (0, 0, 0, Vec::new(), false);
@@ -1152,7 +1168,7 @@ pub async fn run(
             more = true;
             break;
         }
-        let s = customer_statement(&docs, c, from, to);
+        let s = customer_statement(&docs, c, from, to, pay.get(&c.id));
         if !selected(&s, filter) {
             skipped += 1;
             continue;
