@@ -7,7 +7,7 @@
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { dateTime, money } from '#lib/format.ts';
-	import type { PurchaseVerification, SupplyCheck } from '#lib/suppliers.ts';
+	import { ibanOutcome, type PurchaseVerification, type SupplyCheck } from '#lib/suppliers.ts';
 	import type { Expense } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -84,7 +84,7 @@
 {#if error}
 	<p class="small err" role="alert">{error}</p>
 {:else if v}
-	<details class="card supply" open={v.at_risk}>
+	<details class="card supply" open={v.at_risk || !!v.supplier?.iban_check?.warn}>
 		<summary class="row wrap">
 			<Icon name="shield" size={18} />
 			<span class="strong grow">{t('vf.supply_title')}</span>
@@ -113,6 +113,12 @@
 					<li><span class="badge {v.supply_ok ? 'ok' : 'warn'}">{v.supply_ok ? t('common.yes') : t('common.no')}</span> {t('vf.supply_checked')}</li>
 				</ul>
 				{#if v.at_risk && Number(v.vat)}<p class="alert warn small">{t('vf.vat_at_risk', { amount: money(v.vat) })}</p>{/if}
+			{/if}
+			{#if v.supplier?.iban_check?.warn}
+				<p class="alert warn small">
+					{t('ibc.purchase_warn', { result: t(`ibc.result.${ibanOutcome(v.supplier.iban_check).key}`), date: dateTime(v.supplier.iban_check.checked_at) })}
+					<a href="/c/{cid}/suppliers/{v.supplier.id}">{t('vf.open_supplier')}</a>
+				</p>
 			{/if}
 			{#if needed || v.supply_check}
 				<form class="stack tight" onsubmit={save} novalidate>

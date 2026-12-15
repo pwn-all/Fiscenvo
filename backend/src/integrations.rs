@@ -383,6 +383,8 @@ const CRITICAL_VERBS: &[&str] = &[
     "correct",
     "reissue",
     "peppol-check",
+    // An IBAN check asks the company's bank (`verify_iban`), which counts every call.
+    "iban-check",
     "fetch",
     // A write-off claims VAT back in the return; its notice is emailed to the customer.
     "write-offs",

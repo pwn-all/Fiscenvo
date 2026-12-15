@@ -128,6 +128,9 @@ struct FeedData {
     /// The account a sync cut short by its time budget had not finished: the next one starts there, so a
     /// slow first account cannot keep the others waiting forever.
     next_account: Option<String>,
+    /// Capabilities the bank answered `not_supported` for this client (its service is off), with the Unix time:
+    /// hidden for a day, then asked again.
+    refused: BTreeMap<String, i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -878,6 +881,97 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         }
     }
     Ok(json!({ "imported": imported }))
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities other modules call (docs/BANK-CONNECTORS.md "Capabilities")
+// ---------------------------------------------------------------------------
+
+/// The connection a capability goes through.
+pub struct Offer {
+    pub connection_id: Uuid,
+    /// The provider's name as the bridge lists it.
+    pub provider: String,
+    /// A bank's test environment: its answers are test data.
+    pub sandbox: bool,
+}
+
+/// The first connected connection whose provider lists `feature` and whose bank has not refused it in the last day;
+/// `None` without one, or while the bridge cannot be reached.
+pub async fn offer(st: &AppState, ctx: &CompanyCtx, feature: &str) -> AppResult<Option<Offer>> {
+    match find_offer(st, ctx, feature).await {
+        Err(Fail::Bridge(_)) => Ok(None),
+        r => r.map_err(AppError::from),
+    }
+}
+
+async fn find_offer(st: &AppState, ctx: &CompanyCtx, feature: &str) -> Result<Option<Offer>, Fail> {
+    if bridge(st, ctx).await.is_err() {
+        return Ok(None); // no bridge any more: its connections offer nothing
+    }
+    let rows = sqlx::query(
+        "SELECT id, provider, status, created_by, created_at, last_sync_at, last_error, data FROM bank_feeds \
+         WHERE company_id = $1 AND status IN ('connected', 'error') ORDER BY created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await
+    .map_err(AppError::from)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let list = providers(st, ctx).await?;
+    let day_ago = time::OffsetDateTime::now_utc().unix_timestamp() - 86_400;
+    for r in &rows {
+        let f = decode(ctx, r)?;
+        let Some(p) = list.iter().find(|p| p["id"].as_str() == Some(f.provider.as_str())) else { continue };
+        let listed = p["features"].as_array().is_some_and(|a| a.iter().any(|x| x == feature));
+        if listed && f.data.refused.get(feature).is_none_or(|at| *at < day_ago) {
+            let provider = p["name"].as_str().unwrap_or(&f.provider).chars().take(100).collect();
+            return Ok(Some(Offer { connection_id: f.id, provider, sandbox: p["sandbox"] == true }));
+        }
+    }
+    Ok(None)
+}
+
+/// Calls `feature` (`POST /v1/<feature>`) with `request` (the body besides `provider` and `connection`) through the
+/// connection that offers it: the bridge's answer and that offer. `409 bank_not_supported` without one, `502
+/// bank_unavailable` while the bridge cannot be reached; one call per connection at a time with its syncs (`409
+/// sync_running`), since a renewed connection is saved.
+pub async fn capability(st: &AppState, ctx: &CompanyCtx, feature: &str, request: Value) -> AppResult<(Value, Offer)> {
+    let offer = find_offer(st, ctx, feature).await?.ok_or(Fail::Bridge("not_supported"))?;
+    let lease = sync_lease(st, offer.connection_id).await?;
+    let res = capability_locked(st, ctx, offer.connection_id, feature, request).await;
+    lease.release().await; // on errors too: the next call may follow at once
+    res.map(|v| (v, offer))
+}
+
+async fn capability_locked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    feature: &str,
+    mut body: Value,
+) -> AppResult<Value> {
+    let mut f = load(st, ctx, id).await?;
+    (body["provider"], body["connection"]) = (json!(f.provider), json!(connected(&f)?));
+    match call(st, ctx, Method::POST, &format!("/v1/{feature}"), Some(&body)).await {
+        Ok(v) => {
+            if v["connection"].as_str().is_some_and(|c| !c.is_empty()) {
+                refresh(&mut f.data, &v);
+                save(st, ctx, &f).await?;
+            }
+            Ok(v)
+        }
+        Err(Fail::Bridge("not_supported")) => {
+            f.data.refused.insert(feature.into(), time::OffsetDateTime::now_utc().unix_timestamp());
+            save(st, ctx, &f).await?;
+            Err(Fail::Bridge("not_supported").into())
+        }
+        // The connection needs the user; any other failure belongs to this call, not to the connection.
+        Err(e @ Fail::Bridge("consent_expired" | "invalid_credentials")) => Err(failed(st, ctx, &mut f, e).await),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------

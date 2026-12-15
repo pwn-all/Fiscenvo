@@ -1708,6 +1708,7 @@ async fn api_token_scopes() {
         "correct",
         "reissue",
         "peppol-check",
+        "iban-check",
     ];
     let settings_put =
         ["", "logo", "einvoicing", "tax-settings", "ct-profile", "payment-settings", "filing-provider", "ai"];

@@ -855,6 +855,9 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
     let total: Decimal = claims.iter().filter_map(|c| c["amount"].as_str()?.parse::<Decimal>().ok()).sum();
     j["reimbursements"] = json!(claims);
     j["totals"]["reimbursements"] = json!(round2(total));
+    // Before the WPS file: lines whose IBAN the bank did not confirm as the employee's (docs/PAYROLL.md).
+    let lines: Vec<(Uuid, &str)> = run.data.lines.iter().map(|l| (l.employee_id, l.iban.as_str())).collect();
+    j["iban_warnings"] = json!(crate::verification::iban_warnings(st, ctx, &lines).await?);
     if run.status == "draft" && !imported(run) && run.kind == "regular" {
         let suggested = attendance_suggestions(st, ctx, run, &load_runs(st, ctx).await?).await?;
         j["attendance"] =
@@ -2002,11 +2005,15 @@ pub(crate) async fn remove_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -
             "Employees with attendance or leave records cannot be deleted; set an end date",
         ));
     }
-    sqlx::query("DELETE FROM employees WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&st.db)
-        .await?;
+    // Their IBAN checks go too: never paid, there is nothing for them to evidence (UAE PDPL Art. 5(7)).
+    sqlx::query(
+        "WITH gone AS (DELETE FROM employees WHERE id = $1 AND company_id = $2 RETURNING id) \
+         DELETE FROM iban_checks WHERE company_id = $2 AND subject = 'employee' AND subject_id IN (SELECT id FROM gone)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .execute(&st.db)
+    .await?;
     Ok(())
 }
 

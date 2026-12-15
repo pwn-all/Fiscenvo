@@ -2258,6 +2258,46 @@ mod feeds {
 }
 
 // ---------------------------------------------------------------------------
+// A bank bridge's answer to an IBAN check (verification.rs, docs/BANK-CONNECTORS.md "IBAN verification")
+// ---------------------------------------------------------------------------
+
+mod iban_answers {
+    use super::*;
+
+    /// Whatever the bridge sends: kept only as an answer about the IBAN asked, with a result of the protocol and
+    /// short one-line texts.
+    #[test]
+    fn fuzz_iban_answers() {
+        let s = seeds(&[
+            r#"{"iban":"AE070331234567890123456","valid":true,"result":"matched","account_title":"FalXXX TraXXX","bank_name":"Demo Bank","bic":"DEMOAEAD","reference":"R-20261214-1","checked_at":"2026-12-14T18:20:40.852997916Z"}"#,
+            r#"{"iban":"AE070331234567890123456","valid":false,"result":"not_matched","checked_at":"2026-12-14T10:00:00Z","connection":"c2"}"#,
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"result\":",
+            b"\"matched\"",
+            b"\"not_matched\"",
+            b"\"unknown\"",
+            b"\"valid\":",
+            b"null",
+            b"\"iban\":",
+            b"9999-12-31T23:59:59Z",
+            b"\\n",
+            b"\\u0000",
+        ];
+        fuzz("iban answers", s, D, nasty_texts(), 3000, |b| {
+            let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+            let Some(c) = crate::verification::IbanCheck::from_bridge(&v, "AE070331234567890123456") else { return };
+            assert!(crate::verification::IBAN_RESULTS.contains(&c.result.as_str()), "{c:?}");
+            assert_eq!(c.iban, "AE070331234567890123456");
+            for t in [&c.account_title, &c.bank_name, &c.bic, &c.reference].into_iter().flatten() {
+                assert!(!t.is_empty() && t.chars().count() <= 200 && !t.chars().any(char::is_control), "{c:?}");
+            }
+            assert!(time::OffsetDateTime::parse(&c.checked_at, &time::format_description::well_known::Rfc3339).is_ok());
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Stripe balance transactions (the statement of the Stripe clearing account, B062)
 // ---------------------------------------------------------------------------
 

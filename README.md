@@ -412,6 +412,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Bank** ([details](docs/BANK.md)):
   - statement import: CSV with mapping, MT940, CAMT.053, OFX, QIF, or live bank feeds through a separately
     deployed bank bridge ([details](docs/BANK-CONNECTORS.md));
+  - **Verify with your bank**: a supplier's or an employee's UAE IBAN checked through the bank connection (whether it
+    has an account and whose it is), kept as evidence for the supplier checks; a mismatch warns on the supplier's
+    purchases and before the WPS file, and never blocks anything
+    ([details](docs/BANK-CONNECTORS.md#iban-verification-verify_iban));
   - **credit card accounts** on a liability ledger code, reconciled like bank lines and paid from the bank;
   - **payment provider accounts** for Stripe, payment plugins and the till's card terminal: card payments booked
     there from a switch date, Stripe's balance read as their statement, fees booked as purchases (reverse charge for

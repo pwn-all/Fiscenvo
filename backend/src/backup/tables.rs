@@ -67,6 +67,7 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("bank_facilities", "bank"),
     ("cheque_books", "bank"),
     ("cheques", "bank"),
+    ("iban_checks", "bank"),
     ("items", "items"),
     ("stock_locations", "items"),
     ("stock_movements", "items"),
