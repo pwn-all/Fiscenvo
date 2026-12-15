@@ -710,7 +710,8 @@ in by the host, not trusted:
   - **What it cannot:** believe anything in a webhook but which document (the status is the provider's answer to the
     server's own request); reach a document of another company (the document is looked up in the company of the
     address only); act for an admin's or an API token's decision (only the owner, in a session of their own, grants
-    it); survive revoking, another provider or account, a replaced `PLUGIN_KEY` or the owner leaving.
+    it); survive revoking, another provider or account, a replaced `PLUGIN_KEY`, or the granting owner leaving the
+    company or stepping down from owner (the grant is deleted then, with its sealed copy, and the key rotates).
   - **Checks before any work:** the per-company address carries a secret derived from `PLUGIN_KEY` and the grant
     (compared in constant time; unknown, guessed or revoked addresses answer `404`); then Flick's HMAC-SHA256
     signature over the raw body, or A-Cube's shared token (it signs nothing for its UAE service), against the

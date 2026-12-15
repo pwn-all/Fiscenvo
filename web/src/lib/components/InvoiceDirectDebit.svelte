@@ -56,14 +56,14 @@
 	const mandate = $derived(active.find((m) => m.id === mandateId));
 	const earliest = $derived(mandate && mandate.start_date > today ? mandate.start_date : today);
 	const counts = $derived(mandate ? debitCounts(invoice.totals.due, mandate) : []);
-	const monthly = $derived(counts.filter((n) => n > 1));
+	const several = $derived(counts.filter((n) => n > 1));
 	let how = $state('once');
 	let count = $state(1);
 	const instalments = $derived(mandate && first >= earliest ? plan(invoice.totals.due, how === 'once' ? 1 : count, first, mandate) : []);
 
 	function resetPlan() {
 		how = counts.includes(1) ? 'once' : 'plan';
-		count = monthly[0];
+		count = several[0];
 		first = earliest;
 		errs = {};
 	}
@@ -212,12 +212,12 @@
 		{:else}
 			<div class="tabs" role="tablist" aria-label={t('ddb.how')}>
 				{#each ['once', 'plan'] as h (h)}
-					<button type="button" role="tab" aria-selected={how === h} disabled={h === 'once' ? !counts.includes(1) : !monthly.length} onclick={() => (how = h)}>{tc('ddb.how', h)}</button>
+					<button type="button" role="tab" aria-selected={how === h} disabled={h === 'once' ? !counts.includes(1) : !several.length} onclick={() => (how = h)}>{tc('ddb.how', h)}</button>
 				{/each}
 			</div>
 			<div class="grid2">
 				{#if how === 'plan'}
-					<Field id="dd-count" label={t('ddb.count')} bind:value={count} options={monthly.map((n) => ({ value: n, label: String(n) }))} />
+					<Field id="dd-count" label={t('ddb.count')} bind:value={count} options={several.map((n) => ({ value: n, label: String(n) }))} />
 				{/if}
 				<Field id="dd-first" label={t('ddb.first_date')} type="date" bind:value={first} min={earliest} max={mandate?.expiry_date ?? undefined} error={errs['instalments.0.date']} />
 			</div>

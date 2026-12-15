@@ -935,9 +935,11 @@ live provider is set up; a live transmission is final (`409 Already submitted`).
     document a webhook names, asking the provider and recording the answer. Audited as `einvoice.webhook_granted`,
     `einvoice.webhook_secret_updated` and `einvoice.webhook_revoked` (identifiers only).
   - **Ends.** Turning it off deletes the sealed copy and rotates the company key. Another provider, endpoint URL or
-    account revokes it as well (`reason: provider_changed`), a replaced `PLUGIN_KEY` revokes it at start-up, and it
-    stops working when the owner who granted it leaves the company. A rotated company key keeps it (the sealed
-    copy is re-sealed, as every token's); a backup does not carry it (restored companies grant it again).
+    account revokes it as well (`reason: provider_changed`), a replaced `PLUGIN_KEY` revokes it at start-up, and so
+    does the owner who granted it leaving the company, stepping down from owner (`reason: owner_left`, the company
+    key rotates) or being made to change their password (`reason: password_change`): the setting then shows it off,
+    for another owner to grant again. A rotated company key keeps it (the sealed copy is re-sealed, as every token's);
+    a backup does not carry it (restored companies grant it again).
   - **Address and secret.** The settings show the address to give the provider:
     `https://<server>/api/einvoice-hooks/<flick|acube>/<company>/<secret>`, where the secret is derived from
     `PLUGIN_KEY` and the grant (a new grant makes a new address; only owners and admins see it). The owner pastes the
@@ -965,8 +967,9 @@ live provider is set up; a live transmission is final (`409 Already submitted`).
   - **Finding the document.** Both providers deliver at least once: an event `id` is taken once per company (kept
     30 days). The document is found by the provider's reference, through a SHA-256 of it kept next to the sealed
     document (`invoices.einvoice_ref_hash`), in the company of the address only; a document of another company or
-    of none is ignored and logged without content. Documents handed over before this release get that hash at their
-    next check. The document is first marked for the next automation run, then checked at once in the background
+    of none is ignored and logged without content. Turning the webhooks on fills that hash in for every document
+    already at the provider (the owner's session has the key; counted in `einvoice.webhook_granted` as `indexed`), so
+    one handed over before is found at once too. The document is first marked for the next automation run, then checked at once in the background
     (the provider is answered without waiting): whatever stops the check (the provider down, the document busy, the
     granting owner gone), the automation run asks.
 - **Several at once.** Invoices → filter *E-invoices to send* → **Send n e-invoices** (`POST

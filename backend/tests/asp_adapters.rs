@@ -1499,6 +1499,66 @@ async fn status_webhooks_apply_at_once() {
     assert_eq!(post(&url3, &ev, &[("x-auth-token", token)]).await, StatusCode::OK, "taken once");
     assert_eq!(next_at(&fourth).await, planned);
 
+    // --- A document handed over before webhooks were taken in is found as soon as the owner turns them on -------------
+    ceo.ok("PUT", &hook, Some(json!({ "on": false }))).await;
+    let (fifth, fifth_ref) = sent(&mut ceo, &base, &customer).await;
+    sqlx::query("UPDATE invoices SET einvoice_ref_hash = NULL WHERE id = $1::uuid")
+        .bind(&fifth)
+        .execute(&db)
+        .await
+        .unwrap();
+    let on = ceo.ok("PUT", &hook, Some(json!({ "on": true, "secret": token }))).await;
+    let url3 = path_of(&on).unwrap();
+    let ev5 = json!({ "eventId": "01a0ab23-2611-7c3e-9d41-5b7e8f0a1c23", "eventType": "invoice.outbound",
+                      "status": "accepted", "invoiceUuid": fifth_ref })
+    .to_string();
+    assert_eq!(post(&url3, &ev5, &[("x-auth-token", token)]).await, StatusCode::ACCEPTED);
+    settled(&mut ceo, &format!("{base}/invoices/{fifth}"), "accepted").await;
+
+    // --- The owner who granted it stops being one: revoked at once (sealed key gone, audited), shown off ------------
+    let email = format!("hook-owner-{run}@falcon.ae");
+    let invite = ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": "admin" }))).await;
+    let mut partner = Browser::new(&app);
+    partner.register("Mariam", &email, pw).await;
+    partner.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let members = ceo.ok("GET", &format!("{base}/members"), None).await;
+    let aisha =
+        members["members"].as_array().unwrap().iter().find(|m| m["email"] == format!("hook-{run}@falcon.ae")).unwrap()
+            ["user_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let mariam = members["members"].as_array().unwrap().iter().find(|m| m["email"] == email).unwrap()["user_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("PUT", &format!("{base}/members/{mariam}/role"), Some(json!({ "role": "owner", "password": pw }))).await;
+    let v1 = version(&cid).await;
+    let role = json!({ "role": "admin", "password": pw });
+    partner.ok("PUT", &format!("{base}/members/{aisha}/role"), Some(role)).await;
+    assert_eq!(partner.ok("GET", &hook, None).await["on"], false, "shown as it is");
+    assert_eq!((sealed_copies().await, version(&cid).await), (0, v1 + 1));
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT details->>'reason' FROM audit_log WHERE company_id = $1::uuid AND action = 'einvoice.webhook_revoked' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(reason.as_deref(), Some("owner_left"));
+    assert_eq!(post(&url3, &ev5, &[("x-auth-token", token)]).await, StatusCode::NOT_FOUND);
+    // The partner grants it again; removed from the company, the grant goes with them.
+    let on = partner.ok("PUT", &hook, Some(json!({ "on": true, "secret": token }))).await;
+    let url3 = path_of(&on).unwrap();
+    partner.ok("PUT", &format!("{base}/members/{aisha}/role"), Some(json!({ "role": "owner", "password": pw }))).await;
+    assert_eq!(ceo.call("DELETE", &format!("{base}/members/{mariam}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(ceo.ok("GET", &hook, None).await["on"], false);
+    assert_eq!(audited("einvoice.webhook_revoked").await, 5, "by hand twice, the provider, stepping down, leaving");
+    assert_eq!(post(&url3, &ev5, &[("x-auth-token", token)]).await, StatusCode::NOT_FOUND);
+    ceo.ok("PUT", &hook, Some(json!({ "on": true, "secret": token }))).await;
+    let url3 = path_of(&ceo.ok("GET", &hook, None).await).unwrap();
+
     // --- A replaced PLUGIN_KEY revokes it at start-up --------------------------------------------------------
     sqlx::query("UPDATE einvoice_grants SET key_fp = '\\x00' WHERE company_id = $1::uuid")
         .bind(&cid)

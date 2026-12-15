@@ -133,6 +133,7 @@ export const en = {
 	'err.collection_at_bank': 'The bank has (or may have) an instalment of this collection.',
 	'err.invoice_owes_less': 'The invoice no longer owes this: cancel the collection.',
 	'v.above_due': 'This is more than the invoice still owes',
+	'v.too_frequent': 'Sooner than the mandate allows after the debit before',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -268,4 +269,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.collection_at_bank': 'قد يكون لدى البنك (أو قد يكون لديه) قسط من هذا التحصيل.',
 	'err.invoice_owes_less': 'لم يعد هذا المبلغ مستحقًا على الفاتورة: قم بإلغاء التحصيل.',
 	'v.above_due': 'هذا المبلغ يزيد عن المبلغ المتبقي المستحق على الفاتورة',
+	'v.too_frequent': 'Sooner than the mandate allows after the debit before',
 };

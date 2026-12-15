@@ -407,19 +407,34 @@ fn take_mandate(status: &mut String, d: &mut MandateData, v: &Value) {
 }
 
 /// Whether a mandate (of any status) names `file` as its signed form: the payer's authorisation is kept with it, so the
-/// file is not deleted (`files::remove`).
+/// file is not deleted (`files::remove`), nor purged from the trash (`trash::purge`).
 pub(crate) async fn form_in_use(st: &AppState, ctx: &CompanyCtx, file: Uuid) -> AppResult<bool> {
-    let rows =
-        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {MANDATE_COLUMNS} FROM dd_mandates WHERE company_id = $1")))
-            .bind(ctx.id)
-            .fetch_all(&st.db)
-            .await?;
+    index_forms(st, ctx).await?;
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM dd_mandates WHERE company_id = $1 AND form_file_id = $2)")
+        .bind(ctx.id)
+        .bind(file)
+        .fetch_one(&st.db)
+        .await?)
+}
+
+/// Copies the form's id out of the sealed record of mandates recorded before it was kept beside it (migration 0316).
+async fn index_forms(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {MANDATE_COLUMNS} FROM dd_mandates WHERE company_id = $1 AND NOT form_indexed"
+    )))
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
     for r in &rows {
-        if decode_mandate(ctx, r)?.data.form_file_id == Some(file) {
-            return Ok(true);
-        }
+        let m = decode_mandate(ctx, r)?;
+        sqlx::query("UPDATE dd_mandates SET form_file_id = $3, form_indexed = true WHERE id = $1 AND company_id = $2")
+            .bind(m.id)
+            .bind(ctx.id)
+            .bind(m.data.form_file_id)
+            .execute(&st.db)
+            .await?;
     }
-    Ok(false)
+    Ok(())
 }
 
 /// The signed form for the bank: a PDF, JPEG or PNG in Files this member may open, at most 1 MiB.
@@ -530,13 +545,15 @@ async fn store_and_send(
     };
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
-        "INSERT INTO dd_mandates (id, company_id, customer_id, status, created_by, data) VALUES ($1, $2, $3, 'unknown', $4, $5)",
+        "INSERT INTO dd_mandates (id, company_id, customer_id, status, created_by, data, form_file_id) \
+         VALUES ($1, $2, $3, 'unknown', $4, $5, $6)",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(customer)
     .bind(ctx.auth.user_id)
     .bind(seal_doc(&ctx.dek, "dd_mandates", id, &data))
+    .bind(data.form_file_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -803,8 +820,13 @@ async fn save_collection(st: &AppState, ctx: &CompanyCtx, c: &mut Collection) ->
     Ok(())
 }
 
+/// The day instalments fall due on: today, or in tests the day `Config::dd_days_ahead` after it.
+fn due_day(st: &AppState) -> time::Date {
+    invoices::today() + time::Duration::days(st.cfg.dd_days_ahead)
+}
+
 async fn collection_json(st: &AppState, ctx: &CompanyCtx, c: &Collection) -> AppResult<Value> {
-    let today = invoices::today();
+    let today = due_day(st);
     let list: Vec<Value> = c
         .data
         .instalments
@@ -866,8 +888,22 @@ struct CollectionIn {
     instalments: Vec<InstalmentIn>,
 }
 
-/// The instalments a mandate allows for what the invoice still owes: 1 to 24, from today, within the mandate's dates
-/// and limits, adding up to no more than `due`.
+/// The earliest day after a debit on `last` that a mandate signed for `frequency` allows the next one: the payer agreed to
+/// be debited at most that often (`FREQUENCIES`).
+fn next_debit(last: time::Date, frequency: &str) -> time::Date {
+    let months = |n| crate::expenses::add_months(last, n);
+    match frequency {
+        "daily" => last.next_day().unwrap_or(last),
+        "weekly" => last + time::Duration::days(7),
+        "quarterly" => months(3),
+        "half_yearly" => months(6),
+        "yearly" => months(12),
+        _ => months(1),
+    }
+}
+
+/// The instalments a mandate allows for what the invoice still owes: 1 to 24, from today, at most as often as its
+/// frequency (`422 instalments.<n>.date: too_frequent`), within its dates and limits, adding up to no more than `due`.
 fn check_instalments(list: &[InstalmentIn], m: &MandateData, due: Decimal, today: time::Date) -> Errors {
     let mut e = Errors::default();
     if list.is_empty() || list.len() > MAX_INSTALMENTS {
@@ -885,6 +921,7 @@ fn check_instalments(list: &[InstalmentIn], m: &MandateData, due: Decimal, today
             Some(d) if d < today || d < start || expiry.is_some_and(|x| d > x) || last.is_some_and(|l| d < l) => {
                 e.add(f("date"), "out_of_range")
             }
+            Some(d) if last.is_some_and(|l| d < next_debit(l, &m.frequency)) => e.add(f("date"), "too_frequent"),
             Some(d) => last = Some(d),
         }
         let Some(a) = i.amount else {
@@ -1271,7 +1308,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
         return Err(mode_changed());
     }
     let m = load_mandate(st, ctx, c.mandate_id).await?;
-    let today = invoices::today();
+    let today = due_day(st);
     let Some(mandate) = usable(&m, route, today) else {
         return Err(AppError::conflict("mandate_not_active", "The customer's mandate is not active at this bank"));
     };
@@ -1300,7 +1337,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
     let (mut failure, mut went): (Option<AppError>, usize) = (None, 0);
     for n in due {
         // None leaves once the connection's lease may run out before its answer: the rest stay due.
-        if started.elapsed() > bankfeeds::SYNC_BUDGET {
+        if started.elapsed() > st.cfg.bank_budget {
             break;
         }
         // Each is stored `unknown`, with its own time, just before it leaves: an answer that never comes leaves it
@@ -1495,6 +1532,7 @@ async fn put_settings(
 /// When a member opens the company: the bank's statuses of collections it has (or may have) and of mandates waiting
 /// for the payer's bank, a few per run. Statuses only: nothing is ever sent from here.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    index_forms(st, ctx).await?;
     if ctx.role < Role::Accountant || !settings(st, ctx).await?.enabled {
         return Ok(json!({}));
     }
@@ -1691,6 +1729,31 @@ mod tests {
         let many: Vec<InstalmentIn> =
             (0..25).map(|_| InstalmentIn { date: "2026-12-20".into(), amount: Some(d("100")) }).collect();
         assert_eq!(fields(check_instalments(&many, &m, d("1000000"), today)), ["instalments:out_of_range"]);
+    }
+
+    #[test]
+    fn instalments_follow_the_mandates_frequency() {
+        let today = date!(2026 - 12 - 15);
+        let check = |frequency: &str, dates: &[&str]| {
+            let m = MandateData { frequency: frequency.into(), expiry_date: None, ..mandate_data("variable") };
+            let list: Vec<(&str, &str)> = dates.iter().map(|d| (*d, "100")).collect();
+            fields(check_instalments(&plan(&list), &m, d("5000"), today))
+        };
+        let soon = ["instalments.1.date:too_frequent"];
+        for (frequency, too_soon, fine) in [
+            ("daily", "2026-12-15", "2026-12-16"),
+            ("weekly", "2026-12-21", "2026-12-22"),
+            ("monthly", "2027-01-14", "2027-01-15"),
+            ("quarterly", "2027-03-14", "2027-03-15"),
+            ("half_yearly", "2027-06-14", "2027-06-15"),
+            ("yearly", "2027-12-14", "2027-12-15"),
+        ] {
+            assert_eq!(check(frequency, &["2026-12-15", too_soon]), soon, "{frequency}: a day early");
+            assert!(check(frequency, &["2026-12-15", fine]).is_empty(), "{frequency}: on the day");
+        }
+        // A month from the 31st is the month's last day; the next one counts from the day it fell on.
+        assert!(check("monthly", &["2027-01-31", "2027-02-28", "2027-03-28"]).is_empty());
+        assert_eq!(check("monthly", &["2027-01-31", "2027-02-27"]), soon);
     }
 
     fn instalment(status: &str) -> Instalment {

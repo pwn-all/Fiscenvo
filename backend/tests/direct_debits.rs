@@ -269,7 +269,7 @@ async fn direct_debits_through_the_bank() {
     sqlx::migrate!().run(&db).await.unwrap();
     let (bridge_url, fake) = fake_bridge().await;
     let mut cfg = test_config(url.clone());
-    cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+    cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
     let app = app(AppState::new(db.clone(), cfg));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -386,7 +386,7 @@ async fn direct_debits_through_the_bank() {
     ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(rules)).await;
     let inv = invoice(&mut ceo, &base, &customer, "1000").await;
     let collections = format!("{dd}/collections");
-    let plan = |a: &str, b: &str| json!({ "invoice_id": inv, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": a }, { "date": day(30), "amount": b }] });
+    let plan = |a: &str, b: &str| json!({ "invoice_id": inv, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": a }, { "date": day(31), "amount": b }] });
     assert_eq!(viewer.call("POST", &collections, Some(plan("500", "550"))).await.0, StatusCode::FORBIDDEN);
     let (s, e) = acc.call("POST", &collections, Some(plan("500", "550.01"))).await;
     assert_eq!(
@@ -606,10 +606,32 @@ async fn direct_debits_through_the_bank() {
     let queue = adm.ok("GET", &format!("{base}/approvals"), None).await;
     assert!(!queue["requests"].as_array().unwrap().iter().any(|r| r["record_id"] == c5.as_str()), "out of the queue");
 
-    // --- Two instalments due at once: each is marked sent only as it leaves ---------------------------------------------
+    // --- Two instalments due at once (the first not sent on its day): each is marked sent only as it leaves ------------
+    // A month apart, as the monthly mandate allows; sent a month later (a server whose instalments fall due then).
+    let month_later = |from: &Browser, budget: std::time::Duration| {
+        let mut cfg = test_config(url.clone());
+        cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
+        (cfg.dd_days_ahead, cfg.bank_budget) = (31, budget);
+        let mut b = from.clone();
+        b.app = fiscenvo::app(AppState::new(db.clone(), cfg));
+        b
+    };
+    let mut later = month_later(&ceo, fiscenvo::bankfeeds::SYNC_BUDGET);
     let inv7 = invoice(&mut ceo, &base, &customer, "200").await;
     let both = json!({ "invoice_id": inv7, "mandate_id": mid,
-                       "instalments": [{ "date": day(0), "amount": "100" }, { "date": day(0), "amount": "110" }] });
+                       "instalments": [{ "date": day(0), "amount": "100" }, { "date": day(31), "amount": "110" }] });
+    let (s, e) = ceo
+        .call(
+            "POST",
+            &collections,
+            Some(json!({ "invoice_id": inv7, "mandate_id": mid,
+        "instalments": [{ "date": day(0), "amount": "100" }, { "date": day(0), "amount": "110" }] })),
+        )
+        .await;
+    assert_eq!(
+        (s, e["fields"]["instalments.1.date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("too_frequent"))
+    );
     let c7 = id(&ceo.ok("POST", &collections, Some(both)).await);
     let seen: Arc<Mutex<Value>> = Arc::default();
     let (mut v, into, list) = (viewer.clone(), seen.clone(), format!("{collections}?invoice_id={inv7}"));
@@ -617,17 +639,30 @@ async fn direct_debits_through_the_bank() {
         let now = v.ok("GET", &list, None).await[0]["instalments"].clone();
         *into.lock().unwrap() = now;
     });
-    let c = ceo.ok("POST", &format!("{collections}/{c7}/send"), Some(json!({ "live": false }))).await;
+    let c = later.ok("POST", &format!("{collections}/{c7}/send"), Some(json!({ "live": false }))).await;
     let statuses = |l: &Value| -> Vec<String> {
         l.as_array().unwrap().iter().map(|i| i["status"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(statuses(&seen.lock().unwrap()), ["unknown", "scheduled"], "the second waits while the first leaves");
     assert_eq!(statuses(&c["instalments"]), ["pending", "pending"]);
+    // Out of time (the connection's lease would end before an answer): no call starts after the run's budget, and what
+    // did not go stays due for the next send.
+    let mut late = month_later(&ceo, std::time::Duration::from_secs(2));
+    let inv = invoice(&mut ceo, &base, &customer, "200").await;
+    let both = json!({ "invoice_id": inv, "mandate_id": mid,
+                       "instalments": [{ "date": day(0), "amount": "100" }, { "date": day(31), "amount": "110" }] });
+    let c = id(&ceo.ok("POST", &collections, Some(both)).await);
+    let sent = || fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/direct_debits/collections").count();
+    let before = sent();
+    meanwhile(&fake, "/v1/direct_debits/collections", tokio::time::sleep(std::time::Duration::from_secs(3)));
+    let c = late.ok("POST", &format!("{collections}/{c}/send"), Some(json!({ "live": false }))).await;
+    assert_eq!(statuses(&c["instalments"]), ["pending", "scheduled"], "{c}");
+    assert_eq!((sent() - before, &c["instalments"][1]["due"], &c["can_send"]), (1, &json!(true), &json!(true)), "{c}");
 
     // --- Its bank line matched by hand while the bank's "paid" is being recorded: recorded once ---------------------------
     let inv8 = invoice(&mut ceo, &base, &customer, "1000").await;
     let plan8 = json!({ "invoice_id": inv8, "mandate_id": mid,
-                        "instalments": [{ "date": day(0), "amount": "500" }, { "date": day(30), "amount": "550" }] });
+                        "instalments": [{ "date": day(0), "amount": "500" }, { "date": day(31), "amount": "550" }] });
     let c8 = id(&ceo.ok("POST", &collections, Some(plan8)).await);
     ceo.ok("POST", &format!("{collections}/{c8}/send"), Some(json!({ "live": false }))).await;
     let k8 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
@@ -721,6 +756,35 @@ async fn direct_debits_through_the_bank() {
     // Its signed form stays in Files, as the payer's authorisation.
     let (s, e) = ceo.call("DELETE", &format!("{base}/files/{}", id(&form)), None).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("file_in_use")));
+    // A form trashed before that refusal existed is not purged either. A mandate recorded before its form was kept
+    // beside it holds the company's whole trash until a member's visit reads it.
+    let spare = ceo.ok("POST", &format!("{base}/files"), Some(json!({ "filename": "spare.png", "file": PNG }))).await;
+    assert_eq!(ceo.call("DELETE", &format!("{base}/files/{}", id(&spare)), None).await.0, StatusCode::NO_CONTENT);
+    for f in [id(&form), id(&spare)] {
+        sqlx::query("UPDATE files SET deleted_at = now() - interval '31 days' WHERE id = $1::uuid")
+            .bind(f)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE dd_mandates SET form_file_id = NULL, form_indexed = false WHERE id = $1::uuid")
+        .bind(&mid2)
+        .execute(&db)
+        .await
+        .unwrap();
+    let left = |db: sqlx::PgPool, f: String| async move {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM files WHERE id = $1::uuid)")
+            .bind(f)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    fiscenvo::trash::purge(&db).await.unwrap();
+    assert!(left(db.clone(), id(&form)).await && left(db.clone(), id(&spare)).await, "the form is not known yet");
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    fiscenvo::trash::purge(&db).await.unwrap();
+    assert!(left(db.clone(), id(&form)).await, "the payer's signed form stays");
+    assert!(!left(db.clone(), id(&spare)).await, "the rest of the trash goes");
 
     // --- The bank turns direct debits off for this client: hidden until the accounts are loaded again ---------------------
     fake.lock().unwrap().off = true;
@@ -780,5 +844,5 @@ async fn direct_debits_through_the_bank() {
         .fetch_one(&db)
         .await
         .unwrap();
-    assert_eq!(kept, 8, "the mandate and its collections outlive the purge");
+    assert_eq!(kept, 9, "the mandate and its collections outlive the purge");
 }

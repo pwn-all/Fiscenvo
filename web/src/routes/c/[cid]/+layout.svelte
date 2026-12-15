@@ -270,6 +270,8 @@
 
 	// Every section's name shows when they all fit beside the company's; else only the open one's (the others keep their
 	// icon, the name is its tooltip). Measured with the names, again on any change of width, sections, language or page.
+	// Narrower still, the sections scroll within their own bar, the open one in view: the bar never widens the page (in
+	// Arabic it would scroll sideways), and the bell and the account menu stay on screen.
 	let topBar = $state<HTMLElement>();
 	let compact = $state(true);
 	async function fit() {
@@ -277,9 +279,12 @@
 		compact = false;
 		await tick();
 		// The company's button gives way first: its name cut short below its own limit (260px) is squeezed too.
-		const [company, name] = ['.company', '.cname'].map((s) => topBar!.querySelector<HTMLElement>(s));
+		const [company, name, pills] = ['.company', '.cname', '.pills'].map((s) => topBar!.querySelector<HTMLElement>(s));
 		const squeezed = !!name && name.scrollWidth > name.clientWidth && (company?.clientWidth ?? 0) < 250;
-		compact = topBar.scrollWidth > topBar.clientWidth || squeezed;
+		const crowded = !!pills && pills.scrollWidth > pills.clientWidth;
+		compact = topBar.scrollWidth > topBar.clientWidth || crowded || squeezed;
+		await tick();
+		topBar.querySelector('.pills [aria-current="page"], .pills .on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 	}
 	$effect(() => {
 		[nav, i18n.locale, page.url.pathname];
@@ -566,7 +571,7 @@
 		display: flex;
 		align-items: center;
 		gap: 10px;
-		min-width: 0;
+		min-width: 52px;
 		max-width: 260px;
 		padding: 4px 10px 4px 4px;
 		border: 0;
@@ -591,10 +596,15 @@
 		white-space: nowrap;
 	}
 	.pills {
+		/* Holds the hidden names (absolute) too, so they scroll with it instead of widening the page. */
+		position: relative;
 		display: flex;
 		gap: 2px;
+		min-width: 0;
 		margin-inline: auto;
 		padding: 5px;
+		overflow-x: auto;
+		scrollbar-width: none;
 		border-radius: 999px;
 		background: var(--surface);
 		border: 1px solid var(--border);
@@ -642,6 +652,7 @@
 	}
 	.actions {
 		display: flex;
+		flex: none;
 		align-items: center;
 		gap: 10px;
 	}
@@ -724,8 +735,9 @@
 		}
 	}
 	@media (max-width: 1023px) {
+		/* The company's mark stays (it opens the switcher); its name and arrow go. */
 		.cname,
-		.company :global(svg) {
+		.company :global(svg:not(:first-child)) {
 			display: none;
 		}
 		.top {
@@ -824,7 +836,7 @@
 			display: none;
 		}
 		.cname,
-		.company :global(svg) {
+		.company :global(svg:not(:first-child)) {
 			display: initial;
 		}
 		.company {

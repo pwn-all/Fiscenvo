@@ -1098,6 +1098,51 @@ async fn apply_hook(st: AppState, provider: &str, company: Uuid, id: Uuid, docum
     }
 }
 
+/// Documents handed over before webhooks were taken in have no `invoices.einvoice_ref_hash` until their next check:
+/// the owner turning them on (a session holding the key) indexes them all, so a webhook finds them at once. A document
+/// written meanwhile keeps the index its own save set.
+async fn index_refs(st: &AppState, ctx: &CompanyCtx) -> AppResult<u64> {
+    let rows = sqlx::query(
+        "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices \
+         WHERE company_id = $1 AND einvoice_status IS NOT NULL AND einvoice_ref_hash IS NULL AND deleted_at IS NULL",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut n = 0;
+    for r in &rows {
+        let s = invoices::decode(ctx, r)?;
+        let Some(hash) = s.doc.einvoice.ref_hash() else { continue };
+        n += sqlx::query(
+            "UPDATE invoices SET einvoice_ref_hash = $3 WHERE id = $1 AND company_id = $2 AND updated_at = $4 \
+             AND einvoice_ref_hash IS NULL",
+        )
+        .bind(s.id)
+        .bind(ctx.id)
+        .bind(hash.as_slice())
+        .bind(s.updated_at)
+        .execute(&st.db)
+        .await?
+        .rows_affected();
+    }
+    Ok(n)
+}
+
+/// The e-invoice webhook grant of `user`, who is leaving the company or stops being an owner (`team.rs`): only an owner
+/// grants it (`put_hook`), so it is revoked with its token and sealed copy of the key, as it would be by hand. True when
+/// there was one: the caller audits it and rotates the company key (revoking a member rotates it anyway).
+pub(crate) async fn grantor_left(tx: &mut sqlx::PgConnection, company: Uuid, user: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query(
+        "DELETE FROM api_tokens WHERE user_id = $2 AND id IN (SELECT token_id FROM einvoice_grants WHERE company_id = $1)",
+    )
+    .bind(company)
+    .bind(user)
+    .execute(tx)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
 /// Settings → E-invoicing, "Apply provider status at once": whether the grant exists, the provider's secret is set,
 /// and (to owners and admins) the address to give the provider.
 async fn hook_out(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
@@ -1169,8 +1214,12 @@ async fn put_hook(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input
     }
     tx.commit().await?;
     let ctx = if rotated { CompanyCtx::load(&st, ctx.auth.clone(), ctx.id).await? } else { ctx };
+    let indexed = if !had && req.on { index_refs(&st, &ctx).await? } else { 0 };
     match (had, req.on) {
-        (false, true) => ctx.audit(&st.db, "einvoice.webhook_granted", json!({ "secret": secret.is_some() })).await,
+        (false, true) => {
+            ctx.audit(&st.db, "einvoice.webhook_granted", json!({ "secret": secret.is_some(), "indexed": indexed }))
+                .await
+        }
         (true, false) => ctx.audit(&st.db, "einvoice.webhook_revoked", json!({ "reason": "owner" })).await,
         (true, true) if secret.is_some() => ctx.audit(&st.db, "einvoice.webhook_secret_updated", json!({})).await,
         _ => {}

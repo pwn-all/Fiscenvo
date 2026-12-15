@@ -49,15 +49,17 @@ On an issued invoice with something due, whose customer has an active mandate in
 **Direct debits** card offers **Collect by direct debit** (accountants up):
 
 - **In one payment**: what is due, on a day (today or later).
-- **In instalments**: 2 to 24 monthly debits. Any spare cents go on the last debit or, if that would exceed
-  the maximum, are shared across the last debits.
+- **In instalments**: 2 to 24 debits, as often as the mandate allows: one a day, a week, a month, a quarter, half a
+  year or a year after the one before, by the mandate's **How often** (a month after the 31st is the month's last
+  day). Any spare cents go on the last debit or, if that would exceed the maximum, are shared across the last debits.
 
 The form offers only counts that cover the full balance within the amount limits. It checks every date before
 you can request collection. For example, a fixed AED 1,000 mandate allows two debits for AED 2,000. For AED 2,500,
 choose another mandate or payment method.
 
-Each debit must stay within the mandate: its dates and limits (a fixed mandate takes its amount only), and together
-they never exceed what the invoice owes (`422 instalments: above_due`). One collection per invoice is in progress at a
+Each debit must stay within the mandate: its dates and limits (a fixed mandate takes its amount only), never sooner
+after the debit before than its frequency allows (`422 instalments.<n>.date: too_frequent`; two on one day never), and
+together they never exceed what the invoice owes (`422 instalments: above_due`). One collection per invoice is in progress at a
 time (`409 collection_open`).
 
 **Approval.** The request is a `dd_collection` in **Approvals → Documents** when the company's rule asks for one; an
@@ -108,7 +110,10 @@ instalment (`409 collection_at_bank`).
   as it was (not confirmed, or at the bank) for the next **Check status**. Backups carry them
   (a restored company knows what the bank already has, and the idempotency keys stay the same). A deleted customer
   with mandates stays in the trash rather than being purged after 30 days, so what banks were told is never lost; the
-  signed form a mandate names is not deleted from Files (`409 file_in_use`), whatever the mandate's status.
+  signed form a mandate names is not deleted from Files (`409 file_in_use`), whatever the mandate's status, and one
+  already in the trash is never purged (nor the folders holding it): the mandate keeps the form's id beside its sealed
+  record (`dd_mandates.form_file_id`). A mandate recorded before that column existed keeps the company's whole trash
+  from being purged until a member's next visit copies its form's id there.
 - The audit trail holds ids and counts only: `direct_debit.mandate_sent`, `direct_debit.mandate_status`,
   `direct_debit.mandate_cancelled`, `direct_debit.requested`, `direct_debit.sent`, `direct_debit.paid`,
   `direct_debit.unpaid`, `direct_debit.cancelled`, `direct_debit.settings_saved`, and the approvals' own rows.

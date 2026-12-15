@@ -1448,4 +1448,32 @@ async fn loyalty_points_are_earned_redeemed_and_taken_back() {
         "{row}"
     );
     let _ = s1;
+    // Balances read from a checkpoint sealed with the company key (no decrypted points kept in the server's memory
+    // between requests): re-sealed by a key rotation, counted again when missing, unreadable or out of step.
+    let sealed = async || {
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM pos_loyalty WHERE company_id = $1::uuid")
+            .bind(&cid)
+            .fetch_optional(&db)
+            .await
+            .unwrap()
+    };
+    let blob = sealed().await.expect("kept with the company's data");
+    assert!(!String::from_utf8_lossy(&blob).contains(&maryam), "sealed");
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    assert_ne!(sealed().await.as_ref(), Some(&blob), "re-sealed with the new key");
+    let now = ("2100".to_string(), "105.00".to_string());
+    assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), now);
+    sqlx::query("UPDATE pos_loyalty SET data = $2 WHERE company_id = $1::uuid")
+        .bind(&cid)
+        .bind(&blob)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), now, "sealed under the old key: counted again");
+    sqlx::query("DELETE FROM pos_loyalty WHERE company_id = $1::uuid").bind(&cid).execute(&db).await.unwrap();
+    assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), now, "missing: counted again");
+    assert!(sealed().await.is_some());
+    // A counted document gone (the second sale): 105 − 99 taken back by the refund, + 2,100 given back as points.
+    sqlx::query("DELETE FROM pos_sales WHERE invoice_id = $1::uuid").bind(s2_id).execute(&db).await.unwrap();
+    assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), ("2106".into(), "105.30".into()));
 }

@@ -417,8 +417,16 @@ async fn change_role(
     .bind(json!(access).to_string())
     .execute(&mut *tx)
     .await?;
+    // An owner's own grants go when they stop being one: the e-invoice webhook grant is an owner's decision.
+    let revoked = new != Role::Owner && crate::einvoices::grantor_left(&mut tx, ctx.id, uid).await?;
+    if revoked {
+        rotate(&mut tx, &ctx).await?;
+    }
     tx.commit().await?;
     ctx.audit(&st.db, "member.role_changed", json!({ "user_id": uid, "role": new.as_str() })).await;
+    if revoked {
+        ctx.audit(&st.db, "einvoice.webhook_revoked", json!({ "reason": "owner_left", "user_id": uid })).await;
+    }
     Ok(Json(json!({ "user_id": uid, "role": new.as_str() })))
 }
 
@@ -460,10 +468,14 @@ async fn revoke(
         .bind(uid)
         .execute(&mut *tx)
         .await?;
+    let webhooks = crate::einvoices::grantor_left(&mut tx, ctx.id, uid).await?;
     crate::integrations::drop_orphans(&mut tx).await?;
     let version = rotate(&mut tx, &ctx).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "member.revoked", json!({ "user_id": uid, "role": role.as_str(), "key_version": version })).await;
+    if webhooks {
+        ctx.audit(&st.db, "einvoice.webhook_revoked", json!({ "reason": "owner_left", "user_id": uid })).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -505,9 +517,13 @@ async fn require_password_change(
     .bind(uid)
     .execute(&mut *tx)
     .await?;
+    let webhooks = crate::einvoices::grantor_left(&mut tx, ctx.id, uid).await?;
     crate::integrations::drop_orphans(&mut tx).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "member.password_change_required", json!({ "user_id": uid, "role": role.as_str() })).await;
+    if webhooks {
+        ctx.audit(&st.db, "einvoice.webhook_revoked", json!({ "reason": "password_change", "user_id": uid })).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

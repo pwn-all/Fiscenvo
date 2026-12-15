@@ -50,6 +50,12 @@ pub const ROTATED: &[Rotated] = &[
         select: "SELECT invoice_id AS id, data FROM pos_sales WHERE company_id = $1",
         update: "UPDATE pos_sales SET data = $2 WHERE invoice_id = $1",
     },
+    Rotated {
+        column: "pos_loyalty.data",
+        aad: "pos_loyalty",
+        select: "SELECT company_id AS id, data FROM pos_loyalty WHERE company_id = $1",
+        update: "UPDATE pos_loyalty SET data = $2 WHERE company_id = $1",
+    },
 ];
 
 const MAX: i64 = 1_000_000_000;
@@ -2858,7 +2864,7 @@ async fn terminal_refund(
 /// expected cash in 1000 Cash, on the closing day (Gulf time).
 /// A loyalty movement of one customer's POS document (B155): points earned (or taken back by a refund), points redeemed
 /// (or given back), the AED value of a point then.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PointsEvent {
     pub id: Uuid,
     pub date: time::Date,
@@ -2908,90 +2914,147 @@ pub fn points(
     (lots.iter().map(|l| l.1).sum(), expired)
 }
 
-/// What one POS document holds for loyalty, as read when its invoice was last written (`status`, `updated_at`): its
-/// customer and movement, if any.
-#[derive(Clone)]
-struct Seen {
-    issued: bool,
-    updated_at: OffsetDateTime,
-    event: Option<(Uuid, PointsEvent)>,
+/// One counted POS document's loyalty movement: its customer, when the till wrote it (`pos_sales.created_at`) and what
+/// it moved.
+#[derive(Serialize, Deserialize, Clone)]
+struct Movement {
+    customer: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    at: OffsetDateTime,
+    event: PointsEvent,
 }
 
-/// The POS documents' loyalty facts per company, by document: an issued sale or refund never changes, so a balance opens
-/// only the documents written since the last one (each POS document is decrypted once per process, not on every
-/// balance). Rebuilt from the documents on each read, so removed ones drop out.
-// shortcut: in memory, about 150 bytes a POS document; a sealed points ledger per customer (a table) when shops with
-// millions of sales use loyalty.
-type SeenCache = std::sync::Mutex<HashMap<Uuid, HashMap<Uuid, Seen>>>;
-static SEEN: std::sync::LazyLock<SeenCache> = std::sync::LazyLock::new(Default::default);
+/// The loyalty facts of the issued POS documents counted so far, sealed with the company key (`pos_loyalty`): every one
+/// up to `last` in the till's order (`created_at`, id) and those after it in `beyond` (issued while an earlier sale was
+/// still being issued), `counted` in all. An issued sale or refund never changes (its `pos_sales` row and its
+/// customer, date and points are fixed), so a balance opens only the documents written since; one that went (a
+/// restore, a damaged row) makes the count differ and everything is counted again.
+#[derive(Serialize, Deserialize, Default)]
+struct Checkpoint {
+    #[serde(with = "time::serde::rfc3339::option")]
+    last_at: Option<OffsetDateTime>,
+    last_id: Option<Uuid>,
+    beyond: std::collections::BTreeSet<Uuid>,
+    counted: i64,
+    events: Vec<Movement>,
+}
 
 /// Every customer's loyalty movements from the POS documents (issued sales and refunds that name one); with
 /// `pending`, also the points that sales not issued yet redeem (a sale is issued after its lock is released, so a
-/// second till must count them to never spend the same points twice).
+/// second till must count them to never spend the same points twice). Decrypts only the documents written since the
+/// checkpoint, which it moves on in `db` (the sale's own transaction when a till redeems points).
 async fn points_events(
     db: &mut PgConnection,
     ctx: &CompanyCtx,
     pending: bool,
 ) -> AppResult<HashMap<Uuid, Vec<PointsEvent>>> {
-    // Which documents there are and when each was last written: no sealed data.
-    let rows: Vec<(Uuid, String, OffsetDateTime)> = sqlx::query_as(
-        "SELECT p.invoice_id, i.status, i.updated_at FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
-         WHERE p.company_id = $1 AND (i.status = 'issued' OR ($2 AND i.status = 'draft')) \
-         ORDER BY p.created_at, p.invoice_id",
+    let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM pos_loyalty WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&mut *db)
+        .await?;
+    // One sealed under a key rotated meanwhile opens no more: counted again.
+    let mut cp: Checkpoint =
+        stored.and_then(|d| open_doc(&ctx.dek, "pos_loyalty", ctx.id, &d).ok()).unwrap_or_default();
+    let beyond: Vec<Uuid> = cp.beyond.iter().copied().collect();
+    let still: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id WHERE p.company_id = $1 \
+         AND i.status = 'issued' AND ((p.created_at, p.invoice_id) <= ($2, $3) OR p.invoice_id = ANY($4))",
     )
     .bind(ctx.id)
-    .bind(pending)
+    .bind(cp.last_at)
+    .bind(cp.last_id)
+    .bind(&beyond)
+    .fetch_one(&mut *db)
+    .await?;
+    if still != cp.counted {
+        cp = Checkpoint::default();
+    }
+    // Which documents came since and whether each is issued yet: no sealed data.
+    let rows: Vec<(Uuid, String, OffsetDateTime)> = sqlx::query_as(
+        "SELECT p.invoice_id, i.status, p.created_at FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
+         WHERE p.company_id = $1 AND i.status IN ('issued', 'draft') \
+         AND ($2::timestamptz IS NULL OR (p.created_at, p.invoice_id) > ($2, $3)) ORDER BY p.created_at, p.invoice_id",
+    )
+    .bind(ctx.id)
+    .bind(cp.last_at)
+    .bind(cp.last_id)
     .fetch_all(&mut *db)
     .await?;
-    let known = SEEN.lock().expect("points cache").get(&ctx.id).cloned().unwrap_or_default();
-    let fresh = |id: &Uuid, status: &str, at: &OffsetDateTime| {
-        known.get(id).is_some_and(|k| k.issued == (status == "issued") && k.updated_at == *at)
-    };
-    let stale: Vec<Uuid> = rows.iter().filter(|(id, st, at)| !fresh(id, st, at)).map(|r| r.0).collect();
-    let mut seen: HashMap<Uuid, Seen> = HashMap::with_capacity(rows.len());
-    if !stale.is_empty() {
-        let opened = sqlx::query(
-            "SELECT p.invoice_id, p.data, i.data AS doc, i.status, i.updated_at FROM pos_sales p \
+    let open: Vec<Uuid> = rows
+        .iter()
+        .filter(|(id, status, _)| if status == "issued" { !cp.beyond.contains(id) } else { pending })
+        .map(|r| r.0)
+        .collect();
+    let mut opened: HashMap<Uuid, Option<Movement>> = HashMap::with_capacity(open.len());
+    if !open.is_empty() {
+        let found = sqlx::query(
+            "SELECT p.invoice_id, p.data, p.created_at, i.data AS doc, i.status FROM pos_sales p \
              JOIN invoices i ON i.id = p.invoice_id WHERE p.company_id = $1 AND p.invoice_id = ANY($2)",
         )
         .bind(ctx.id)
-        .bind(&stale)
+        .bind(&open)
         .fetch_all(&mut *db)
         .await?;
-        for r in opened {
+        for r in found {
             let id: Uuid = r.get("invoice_id");
-            let issued = r.get::<String, _>("status") == "issued";
             let mut sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-            if !issued {
+            if r.get::<String, _>("status") != "issued" {
                 (sale.points, sale.redeemed) = (Decimal::ZERO, sale.redeemed.max(Decimal::ZERO));
             }
-            let mut event = None;
+            let mut counted = None;
             if !(sale.points.is_zero() && sale.redeemed.is_zero()) {
                 let doc: InvoiceDoc = open_doc(&ctx.dek, "invoices", id, r.get::<Vec<u8>, _>("doc").as_slice())?;
-                if let (Some(c), Some(date)) =
+                if let (Some(customer), Some(date)) =
                     (doc.input.customer_id, crate::validate::parse_date(&doc.input.issue_date))
                 {
-                    let e =
+                    let event =
                         PointsEvent { id, date, earned: sale.points, redeemed: sale.redeemed, value: sale.point_value };
-                    event = Some((c, e));
+                    counted = Some(Movement { customer, at: r.get("created_at"), event });
                 }
             }
-            seen.insert(id, Seen { issued, updated_at: r.get("updated_at"), event });
+            opened.insert(id, counted);
         }
     }
-    let mut out: HashMap<Uuid, Vec<PointsEvent>> = HashMap::new();
+    let (mut moved, mut waiting, mut drafts) = (false, false, Vec::new());
     for (id, status, at) in &rows {
-        let s = match seen.get(id) {
-            Some(s) => s.clone(),
-            None if fresh(id, status, at) => known[id].clone(),
-            None => continue, // gone since the first read
-        };
-        if let Some((c, e)) = &s.event {
-            out.entry(*c).or_default().push(e.clone());
+        if status != "issued" {
+            waiting = true; // the checkpoint stops before it until it is issued or dropped
+            drafts.extend(opened.remove(id).flatten());
+            continue;
         }
-        seen.insert(*id, s);
+        if !cp.beyond.contains(id) {
+            let Some(found) = opened.remove(id) else {
+                waiting = true; // gone between the two reads: next time
+                continue;
+            };
+            cp.events.extend(found);
+            (cp.counted, moved) = (cp.counted + 1, true);
+            cp.beyond.insert(*id);
+        }
+        if !waiting {
+            (cp.last_at, cp.last_id, moved) = (Some(*at), Some(*id), true);
+            cp.beyond.remove(id);
+        }
     }
-    SEEN.lock().expect("points cache").insert(ctx.id, seen);
+    // Never waits: a sale's transaction holds other locks (the session's, a customer's), and another writer moving the
+    // checkpoint meanwhile leaves this one to the next read.
+    if moved {
+        sqlx::query(
+            "INSERT INTO pos_loyalty (company_id, data) SELECT $1, $2 \
+             WHERE pg_try_advisory_xact_lock(hashtextextended('pos_loyalty:' || $1::text, 0)) \
+             ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
+        )
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "pos_loyalty", ctx.id, &cp))
+        .execute(&mut *db)
+        .await?;
+    }
+    let mut all: Vec<&Movement> = cp.events.iter().chain(&drafts).collect();
+    all.sort_by_key(|c| (c.at, c.event.id));
+    let mut out: HashMap<Uuid, Vec<PointsEvent>> = HashMap::new();
+    for c in all {
+        out.entry(c.customer).or_default().push(c.event.clone());
+    }
     Ok(out)
 }
 

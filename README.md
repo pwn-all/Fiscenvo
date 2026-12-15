@@ -179,7 +179,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   FTA-approved percentage can replace it ([details](docs/TAX-FILING.md#partial-exemption)).
 - **VAT groups and special periods**: the representative company of the VAT group prepares a single VAT return and a
   single FTA Audit File from the books of all its member companies. Sales between the member companies are outside the
-  scope of VAT and stay out of e-invoicing until 2028. VAT periods assigned by the FTA (first, final and annual) are
+  scope of VAT and stay out of e-invoicing until 2028. Input VAT used for both kinds of supply is recovered at the
+  group's percentage, and once a group return is approved each member's own books and bills follow it. VAT periods assigned by the FTA (first, final and annual) are
   supported, and a shorter tax year gets a proportional actual-use threshold. E-commerce supplies above AED 100
   million are reported per emirate of receipt ([details](docs/TAX-FILING.md#vat-groups)).
 - **Receipt scanning on the device.** A photo of a receipt fills the expense form: supplier, TRN, date, number,
@@ -375,7 +376,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   number to customers who agreed; open invoices and bills at a cut-over imported from a spreadsheet
   ([details](docs/STATEMENTS.md)).
 - **Direct debits** through the company's bank connection: customers' mandates registered with their banks, and
-  invoices collected in one payment or in monthly instalments after the approval rule, sent by an owner or admin
+  invoices collected in one payment or in instalments as often as the mandate allows after the approval rule, sent by an owner or admin
   after a confirmation that says sandbox or live, never twice; a paid debit is recorded on the invoice, a debit
   returned unpaid lets the payment reminders go on ([details](docs/DIRECT-DEBITS.md)).
 - **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running

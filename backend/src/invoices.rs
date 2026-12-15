@@ -1313,7 +1313,7 @@ impl Stored {
     }
 }
 
-fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
+pub(crate) fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
     let id: Uuid = r.get("id");
     Ok(Stored {
         id,

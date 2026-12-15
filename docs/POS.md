@@ -345,8 +345,12 @@ customer so two tills never spend the same points.
   point then) and a customer's balance is worked out from its issued POS documents: sending the same sale again
   finds its receipt (as every sale's `client_id`), so it never earns twice. Points are used oldest first and expire
   `expiry_months` after they were earned (none without it); `GET /pos/loyalty?customer=` gives the balance and its
-  worth for the till. A balance opens only the POS documents written since the server last read them (their loyalty
-  facts are kept in memory by document and the time it was last written; a restart reads each once again).
+  worth for the till. A balance opens only the POS documents written since the last one counted: what the issued
+  ones hold for loyalty is kept with the company's data, sealed with the company key (`pos_loyalty`, one checkpoint
+  per company), moved on by the read that counts them (the sale's own transaction when a till redeems points) and
+  re-sealed by a key rotation; nothing decrypted stays in the server's memory between requests. An issued sale or
+  refund never changes, so the checkpoint holds; when it is missing, unreadable or out of step with the documents (one
+  gone), every document is counted again. It is left out of backups and counted again after a restore.
 - **Refunds.** A refund takes back the points its share of the sale earned, never more than the sale earned less
   earlier refunds, nor more than the customer has left (points spent already stay spent). A sale to a named customer
   can be refunded **as points** (`method: "loyalty"`): the amount comes back as points at the value of a point.

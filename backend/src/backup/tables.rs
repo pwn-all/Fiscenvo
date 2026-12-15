@@ -187,6 +187,7 @@ pub const EXCLUDED: &[(&str, &str, &str)] = &[
     ("payroll_reminders", "transient", "Payroll due reminders already emailed: the current ones are sent again"),
     ("plugin_jobs", "transient", "Plugins' queued work"),
     ("einvoice_webhook_events", "transient", "Status webhooks of the e-invoicing provider already taken"),
+    ("pos_loyalty", "transient", "Loyalty points counted from the POS documents: counted again from them"),
     ("data_migrations", "transient", "Moves from other apps in progress, with their sign-in tokens"),
     ("crm_imports", "transient", "CRM imports in progress, with their sign-in tokens"),
     ("outreach_mailbox_state", "transient", "The read position in the company mailbox"),
@@ -320,6 +321,7 @@ pub const SKIPPED_COLUMNS: &[(&str, &str, &str)] = &[
     ("companies.rotate_requested", "keys", KEYS),
     ("companies.filed_seq", "transient", "A counter of filings that keeps writes out of a period being filed"),
     ("companies.vat_group_enc", "keys", VAT_GROUP),
+    ("companies.vat_group_shares_enc", "keys", VAT_GROUP),
     ("companies.vat_group_from", "keys", VAT_GROUP),
     ("companies.vat_group_until", "keys", VAT_GROUP),
     (
