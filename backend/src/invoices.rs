@@ -3758,10 +3758,8 @@ async fn record_payment_to(
     let mut rate = req.rate;
     if let Some(d) = v::parse_date(&req.date) {
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // payments post on their date
-        // Unsaid, a foreign-currency payment is worth the day's rate of the company's provider (IAS 21.21-22; the
-        // Central Bank's unless it chose another, docs/FX-RATES.md): not a tax document's rate.
-        if rate.is_none() && currency != "AED" {
-            rate = crate::fx::lookup(st, ctx, false, &currency, d).await.ok().map(|q| q.rate);
+        if rate.is_none() {
+            rate = crate::fx::settlement_rate(st, ctx, &currency, d).await;
         }
     }
     let pid = Uuid::now_v7();

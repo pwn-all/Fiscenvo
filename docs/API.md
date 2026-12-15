@@ -2292,6 +2292,7 @@ type OnlinePayment = {
 // Customer (GET) gains: overpaid: { invoice_id, number, currency, amount }[]
 type OnlineRefund = { id: string /* refund_id */; credit_note_id: string | null /* null: an overpayment */;
   date?: string | null /* an overpayment refunded: booked on the invoice on this date */;
+  rate?: string /* AED per unit at refund, defaulting to the document rate */;
   payment_id: string; provider: string;
   payment_reference: string; amount: string; status: "pending" | "refunded" | "failed";
   reference: string | null /* the provider's */; message: string | null; created_at: string;

@@ -914,6 +914,58 @@ async fn each_payment_link_is_checked_with_its_own_provider() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn online_payments_and_refunds_use_their_settlement_rates() {
+    let Some(mut w) = world(|cfg| {
+        cfg.fx.provider = Some("openexchangerates".into());
+        cfg.fx.api_key = Some("fixture".into());
+    })
+    .await
+    else {
+        return;
+    };
+    let base = w.base.clone();
+    let granted = ["ui.extend", "payments.provider", "payments.refund", "net:pay.probe.test"];
+    let mut m = probe("1.0.0", &granted[1..]);
+    m["provides"]["payment"]["currencies"] = json!(["EUR"]);
+    let id = w.install(&m, PROBE, &TRUSTED, &granted).await;
+    let customer = w.customer().await;
+    let day = fiscenvo::invoices::today();
+    let receipt_day = day - time::Duration::days(1);
+    sqlx::query(
+        "INSERT INTO fx_rates (provider, date, base, currency, rate)
+                 VALUES ($1, $2, 'EUR', 'AED', 4.1), ($1, $3, 'EUR', 'AED', 4.2)",
+    )
+    .bind(format!("openexchangerates:{}", w.cid))
+    .bind(receipt_day)
+    .bind(day)
+    .execute(&w.db)
+    .await
+    .unwrap();
+    let doc = json!({ "kind":"invoice", "customer_id":customer, "issue_date":receipt_day.to_string(),
+        "currency":"EUR", "exchange_rate":"4", "payment_means":"30", "transaction_flags":"00000000",
+        "lines":[{"description":"Consulting","item_type":"S","quantity":"1","unit_code":"C62",
+                  "unit_price":"100","tax_category":"S"}] });
+    let draft = w.owner.ok("POST", &format!("{base}/invoices"), Some(doc)).await;
+    let invoice = format!("{base}/invoices/{}", draft["id"].as_str().unwrap());
+    w.owner.ok("POST", &format!("{invoice}/issue"), None).await;
+    w.owner.ok("POST", &format!("{invoice}/payment-link"), Some(json!({"provider":id}))).await;
+    *w.fake.date.lock().unwrap() = receipt_day.to_string();
+    w.fake.paid.store(true, Ordering::SeqCst);
+    let paid = w.owner.ok("GET", &invoice, None).await;
+    assert_eq!(paid["payments"][0]["rate"], "4.1");
+    assert_eq!(paid["totals"]["tax_inclusive_aed"], "420.00");
+    let credit = w.owner.ok("POST", &format!("{invoice}/credit-note"), None).await;
+    let cn = format!("{base}/invoices/{}", credit["id"].as_str().unwrap());
+    w.owner.ok("POST", &format!("{cn}/issue"), None).await;
+    let refund = json!({"payment_id": paid["payments"][0]["id"], "amount":"105"});
+    let done = w.owner.ok("POST", &format!("{cn}/refunds"), Some(refund)).await;
+    assert_eq!(done["payments"][0]["rate"], "4.2");
+    let tb = w.owner.ok("GET", &format!("{base}/ledger/reports/trial-balance"), None).await;
+    let fx = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "7300").unwrap();
+    assert_eq!(fx["debit"], "10.50");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_payment_is_refunded_through_its_provider() {
     let Some(mut w) = world(|_| {}).await else { return };
     let base = w.base.clone();

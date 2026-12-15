@@ -988,19 +988,38 @@ fn deposits(s: &Stored, basis: Basis) -> Vec<Posting> {
 /// Money paid beyond an invoice's total and refunded to the original payment (docs/API.md "Online
 /// payments"): it leaves the bank and clears the customer's credit; sales and VAT never had it. The same
 /// on either basis; after the cut-over only for an imported invoice.
-fn overpayment_refunds(s: &Stored, after: Option<Date>) -> Vec<Posting> {
-    let reference = s.number.clone().unwrap_or_default();
-    let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
+fn overpayment_money(s: &Stored, after: Option<Date>) -> impl Iterator<Item = Money<'_>> {
     let fx = s.doc.fx();
     s.doc
         .overpayment_refunds()
-        .filter_map(|r| Some((v::parse_date(r.date.as_deref()?)?, round2(r.amount * fx), r)))
-        .filter(|(d, ..)| after.is_none_or(|c| *d > c))
-        .map(|(d, aed, r)| {
-            // Paid back from the provider's clearing account when the refund was booked there (B062).
-            let from = r.account.as_deref().filter(|c| crate::bank::bank_code_ok(c)).unwrap_or(acct::BANK);
-            let lines = vec![PostLine::debit(acct::RECEIVABLES, aed), PostLine::credit(from, aed)];
-            entry(d, "refund", s.id, &reference, &format!("Overpayment refunded: {who}"), lines)
+        .filter_map(move |r| {
+            let date = v::parse_date(r.date.as_deref()?)?;
+            let aed = round2(r.amount * fx);
+            Some(Money {
+                date,
+                aed,
+                money: r.rate.map_or(aed, |rate| round2(r.amount * rate)),
+                account: r.account.as_deref().filter(|c| crate::bank::bank_code_ok(c)).unwrap_or(acct::BANK),
+                amount: r.amount,
+                deposit: None,
+                cheque: false,
+            })
+        })
+        .filter(move |m| after.is_none_or(|c| m.date > c))
+}
+
+fn overpayment_refunds(s: &Stored, after: Option<Date>) -> Vec<Posting> {
+    let reference = s.number.clone().unwrap_or_default();
+    let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
+    let currency = &s.doc.input.currency;
+    overpayment_money(s, after)
+        .map(|m| {
+            let lines = vec![
+                PostLine::debit(acct::RECEIVABLES, m.aed).fcy(currency, m.amount),
+                PostLine::credit(m.account, m.money).fcy(currency, m.amount),
+                m.fx_line(false),
+            ];
+            entry(m.date, "refund", s.id, &reference, &format!("Overpayment refunded: {who}"), lines)
         })
         .collect()
 }
@@ -3054,6 +3073,9 @@ fn realised_fx(src: &Sources) -> Vec<FxItem> {
             let gain = if invoice { m.money - m.aed } else { m.aed - m.money };
             let kind = if invoice { "payment" } else { "refund" };
             out.push((m.date, currency.clone(), kind, s.id, number.clone(), m.amount, gain));
+        }
+        for m in overpayment_money(s, s.imported) {
+            out.push((m.date, currency.clone(), "refund", s.id, number.clone(), m.amount, m.aed - m.money));
         }
         for p in applied_fx(s, s.imported) {
             let gain: Decimal =

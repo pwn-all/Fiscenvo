@@ -2663,7 +2663,7 @@ async fn add_payment(
     let rate = match (req.rate, bill.data.currency.as_str()) {
         (_, "AED") => None,
         (Some(r), _) => Some(r),
-        (None, c) => crate::fx::lookup(&st, &ctx, false, c, date).await.ok().map(|q| q.rate),
+        (None, c) => crate::fx::settlement_rate(&st, &ctx, c, date).await,
     }
     .filter(|r| *r != bill.data.fx());
     let pid = Uuid::now_v7();

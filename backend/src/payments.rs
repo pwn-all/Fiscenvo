@@ -117,6 +117,9 @@ pub struct OnlineRefund {
     /// which is booked on the invoice itself on `date`.
     pub credit_note_id: Option<Uuid>,
     pub date: Option<String>,
+    /// AED per unit on the day the money was paid back, when a quote was available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<Decimal>,
     /// The payment refunded (on this invoice), its provider and the provider's reference of it.
     pub payment_id: Uuid,
     pub provider: String,
@@ -832,9 +835,12 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
                 }
             }
         }
-        if let Some(d) = crate::validate::parse_date(&date) {
+        let rate = if let Some(d) = crate::validate::parse_date(&date) {
             date = crate::filings::first_open_day(&locked, d).to_string();
-        }
+            crate::fx::settlement_rate(st, ctx, &s.doc.input.currency, d).await
+        } else {
+            None
+        };
         let id = Uuid::now_v7();
         let account = clearing.as_ref().and_then(|c| c.code(&provider, &date));
         s.doc.payments.push(Payment {
@@ -848,7 +854,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             payout: payout.map(Box::new),
             applied_with: None,
             account,
-            rate: None,
+            rate,
             deposit: None,
             cheque: None,
             reverse_settlement: false,
@@ -1376,9 +1382,9 @@ async fn stripe_refund(
 /// the books can tell. If a VAT return covering today was already filed (filed early), the first day after
 /// the closed period instead: the refund happened and must be recorded, refusing it would leave it pending
 /// for good, and a filed period's books stay as they were filed.
-async fn confirmed_on(st: &AppState, ctx: &CompanyCtx) -> AppResult<String> {
+async fn confirmed_on(st: &AppState, ctx: &CompanyCtx, settlement: time::Date) -> AppResult<String> {
     let closed = crate::filings::filed_vat_periods(&st.db, ctx.id).await?;
-    Ok(crate::filings::first_open_day(&closed, invoices::today()).to_string())
+    Ok(crate::filings::first_open_day(&closed, settlement).to_string())
 }
 
 /// Stores the answer about `r` on a fresh copy of its invoice and, once refunded, records the refund on
@@ -1392,9 +1398,10 @@ async fn store_refund(
     r: &OnlineRefund,
     date: Option<&str>,
 ) -> AppResult<()> {
+    let settlement = date.and_then(crate::validate::parse_date).unwrap_or_else(invoices::today);
     let date = match (date, r.status == "refunded") {
         (Some(d), _) => d.to_string(),
-        (None, true) => confirmed_on(st, ctx).await?,
+        (None, true) => confirmed_on(st, ctx, settlement).await?,
         (None, false) => String::new(),
     };
     // Paid back out of the provider's clearing account from its switch date (B062).
@@ -1407,7 +1414,12 @@ async fn store_refund(
         let Some(i) = inv.doc.online_refunds.iter().position(|x| x.id == r.id && x.status == "pending") else {
             return Ok(());
         };
-        inv.doc.online_refunds[i] = OnlineRefund { account: account.clone(), ..r.clone() };
+        let rate = if r.status == "refunded" {
+            crate::fx::settlement_rate(st, ctx, &inv.doc.input.currency, settlement).await
+        } else {
+            None
+        };
+        inv.doc.online_refunds[i] = OnlineRefund { account: account.clone(), rate, ..r.clone() };
         let mut ids = json!({ "credit_note_id": r.credit_note_id, "invoice_id": inv_id, "refund_id": r.id });
         let saved = if let (Some(cn_id), "refunded") = (r.credit_note_id, r.status.as_str()) {
             let pid = Uuid::now_v7();
@@ -1423,7 +1435,7 @@ async fn store_refund(
                 provider: Some(r.provider.clone()),
                 applied_with: None,
                 account: account.clone(),
-                rate: None,
+                rate,
                 deposit: None,
                 cheque: None,
                 payout: None,

@@ -95,7 +95,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Exchange rates** filled in for the document's date: the Central Bank of the UAE's rate on tax documents,
   as VAT law requires (Decree-Law 8/2017 Art. 69), with its source recorded; the ECB, Open Exchange Rates,
   ExchangeRate-API, Fixer or currencylayer for bank accounts and projects ([details](docs/FX-RATES.md)).
-- **Exchange differences**: each payment at the day's rate with the realised gain or loss booked, credit applied
+- **Exchange differences** on payments, including online receipts and refunds, at the settlement day's rate, credit applied
   across rates, period-end revaluation of open invoices, bills and foreign-currency balances reversed the next day, an
   exchange differences report and the general ledger in the document's currency
   ([details](docs/FX-RATES.md#exchange-differences)).

@@ -886,7 +886,8 @@ original invoice and the reason, and counts in the VAT return of the period of i
 
 Accountants, admins and owners can remove a recorded payment. The removal is recorded in the audit log as
 `invoice.payment_removed`. Online card payments (Stripe or a payment plugin) are recorded
-automatically when the provider reports them paid. Checking a pending refund cannot send it again.
+automatically when the provider reports them paid. Foreign card payments and refunds use the company's
+exchange rate provider for the day the money moved, falling back to the document rate if unavailable. Checking a pending refund cannot send it again.
 If a day passes without an answer, an owner or admin can check the provider's dashboard and record the
 outcome with a note. Replacing a plugin link can leave the old one payable at the provider. Cancel it
 there too. The app keeps checking it for late payments until the provider confirms a final status.

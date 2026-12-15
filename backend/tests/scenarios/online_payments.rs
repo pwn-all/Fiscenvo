@@ -75,6 +75,80 @@ fn at(date: &str) -> i64 {
 }
 
 #[tokio::test]
+async fn foreign_card_receipts_and_an_excess_refund_balance_in_both_books() {
+    let paid = Arc::new(Mutex::new(Vec::new()));
+    let stripe = fake_stripe(paid.clone(), Arc::new(Mutex::new(Vec::new()))).await;
+    let Some(mut co) = Co::start_with(
+        "Layla Haddad",
+        profile("Souk Online LLC", "سوق أونلاين ذ.م.م", "100123456700003"),
+        |cfg| {
+            cfg.stripe_api_url = stripe;
+            cfg.plugins.key = None;
+            cfg.fx.provider = Some("openexchangerates".into());
+            cfg.fx.api_key = Some("fixture".into());
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let day = today();
+    let sale = day - time::Duration::days(1);
+    sqlx::query(
+        "INSERT INTO fx_rates (provider, date, base, currency, rate)
+                 VALUES ($1, $2, 'EUR', 'AED', 4.1), ($1, $3, 'EUR', 'AED', 4.2)",
+    )
+    .bind(format!("openexchangerates:{}", co.cid))
+    .bind(sale)
+    .bind(day)
+    .execute(&co.db)
+    .await
+    .unwrap();
+    co.owner.put(&co.p("payment-settings"), json!({ "provider": "stripe", "secret_key": "rk_test_123" })).await;
+    let customer = co
+        .owner
+        .post(
+            &co.p("customers"),
+            json!({ "kind": "individual", "name": "Online customer", "address": { "street":"Online", "city":"Dubai",
+               "country":"AE", "emirate":"DXB" } }),
+        )
+        .await;
+    let draft = co
+        .owner
+        .post(
+            &co.p("invoices"),
+            json!({ "kind":"invoice", "customer_id":customer["id"], "issue_date":sale.to_string(),
+          "currency":"EUR", "exchange_rate":"4", "payment_means":"54", "transaction_flags":"00000000",
+          "lines":[{"description":"Order","item_type":"S","quantity":"1","unit_code":"C62",
+                    "unit_price":"100","tax_category":"S"}] }),
+        )
+        .await;
+    let inv = co.p(&format!("invoices/{}", id(&draft)));
+    co.owner.post(&format!("{inv}/issue"), json!({})).await;
+    co.owner.post(&format!("{inv}/payment-link"), json!({})).await;
+    for (n, amount) in [10_500, 1_000].into_iter().enumerate() {
+        paid.lock().unwrap().push(json!({"id":format!("cs_{n}"),"payment_link":"plink_1","payment_status":"paid",
+            "status":"complete","amount_total":amount,"currency":"eur","payment_intent":format!("pi_{n}"),
+            "created":at(&sale.to_string())}));
+    }
+    let receipts = co.owner.get(&inv).await;
+    let extra = receipts["payments"].as_array().unwrap().iter().find(|p| p["reference"] == "pi_1").unwrap();
+    let done = co.owner.post(&format!("{inv}/refunds"), json!({"payment_id":id(extra),"amount":"10"})).await;
+    assert_eq!(done["overpaid"], "0.00");
+    let end = day.to_string();
+    let report = co.owner.get(&co.p(&format!("ledger/reports/fx?from={sale}&to={end}"))).await;
+    assert_eq!(report["total"], "9.50", "the refund loss is included in realised FX");
+    let accrual = check_books(&mut co.owner, &co.base, &end, "foreign card refund", Expect::default()).await;
+    let cash = tb_basis(&mut co.owner, &co.base, &end, "cash").await;
+    for books in [accrual, cash] {
+        assert_eq!(books.get("1010"), dec("429.50"), "115 at 4.10 less 10 at 4.20");
+        assert_eq!(books.get("7300"), dec("-9.50"), "11.50 gain less 2.00 loss");
+        assert_eq!(books.get("1100"), Decimal::ZERO);
+        assert_eq!(books.get("2100"), dec("-20.00"), "the original VAT conversion is unchanged");
+    }
+}
+
+#[tokio::test]
 async fn web_shop_paid_through_stripe() {
     let (paid, balance) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
     let stripe = fake_stripe(paid.clone(), balance.clone()).await;

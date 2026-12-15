@@ -752,6 +752,15 @@ async fn effective(st: &AppState, ctx: &CompanyCtx) -> AppResult<(&'static Provi
     })
 }
 
+/// IAS 21.21–22, 28: use the settlement day's quote for cash and keep the original VAT conversion.
+/// With no quote, the ledger falls back to the rate on the document.
+pub(crate) async fn settlement_rate(st: &AppState, ctx: &CompanyCtx, currency: &str, date: Date) -> Option<Decimal> {
+    if currency == "AED" {
+        return None;
+    }
+    lookup(st, ctx, false, currency, date).await.ok().map(|q| q.rate)
+}
+
 /// The rate for a conversion: VAT ones (`vat`) at the Central Bank's, the rest at the company's provider.
 pub async fn lookup(st: &AppState, ctx: &CompanyCtx, vat: bool, currency: &str, date: Date) -> AppResult<Quote> {
     let (p, key) = if vat { (&PROVIDERS[0], None) } else { effective(st, ctx).await.map(|(p, k, _)| (p, k))? };
