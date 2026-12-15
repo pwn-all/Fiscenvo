@@ -993,4 +993,25 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     let f = ceo.ok("PUT", &ct27, Some(json!({ "adjustments": {}, "ct": { "loss_continuity": true } }))).await;
     assert_eq!(used(&f), expected);
     assert_eq!(f["ct"]["loss_continuity"], json!({ "holds": true, "register": false }));
+
+    // 2026 filed, then corrected down by 125,000 by a voluntary disclosure: no tax, and the credit is not refunded (MD
+    // 24/2026 Art. 2(2)): the 11,250 it paid is carried forward again, so 2027 uses all 108,000.
+    let filed = json!({ "reference": "CT-26", "filed_at": "2026-12-01" });
+    ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(filed)).await;
+    let body = json!({ "rows": [{ "box": "taxable_income", "amount": "-125000" }], "reason": "Salaries left out",
+                       "aware_on": "2026-12-01" });
+    let vd = ceo.ok("POST", &format!("{ct26}/disclosures"), Some(body)).await;
+    assert_eq!(
+        (vd["after"]["tax_due"].as_str(), vd["after"]["payable"].as_str(), vd["difference"].as_str()),
+        (Some("0.00"), Some("0.00"), Some("0.00")),
+        "{}",
+        vd["after"]
+    );
+    let vid = vd["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
+    let submit = json!({ "reference": "VD-CT-26", "submitted_on": "2026-12-01" });
+    let vd = ceo.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit)).await;
+    assert_eq!(vd["status"], "submitted");
+    let restored = (Some("108000.00".to_string()), Some("108000.00".to_string()), Some("173250.00".to_string()));
+    assert_eq!(used(&ceo.ok("GET", &ct27, None).await), restored);
 }

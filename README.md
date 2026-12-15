@@ -164,10 +164,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Bills stay open until paid**: due dates from each supplier's payment terms, overdue bills, part payments by
   hand, by bank lines or in payment batches, supplier credit notes and advances applied to a bill, and the cash
   basis recognising each payment line by line ([details](docs/PURCHASING.md#bills-and-payments)).
-- **Input VAT that follows the payments**: a bill unpaid six months after its due date gives its input VAT back in the
-  right return and recovers it when it is paid, and so does a supplier's bad-debt notice; from 1 January 2027 a supply
-  of more than AED 100,000 paid in cash recovers none, the AED 1,000,000 limit of 12 months is watched, and a cash
-  payments report shows the FTA how each purchase was paid. The VAT return also flags input VAT without its tax
+- **Input VAT that follows the payments**: six months after the due date or on a supplier's bad-debt notice, a bill
+  gives back the VAT recovered on its unpaid share, including apportioned VAT. Payment restores that credit.
+  From 1 January 2027 a supply of more than AED 100,000 paid in cash recovers none. The app tracks the
+  AED 1,000,000 limit over 12 months and reports how each purchase was paid. The VAT return also flags input VAT without its tax
   invoice on file, typed in instead of the supplier's e-invoice, or without the documents of a reverse charge or an
   import ([details](docs/TAX-FILING.md#unpaid-bills-and-cash-payments)).
 - **Imported goods by customs treatment**: VAT declared in the return (reverse charge), paid at customs, or
@@ -278,9 +278,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     applies Small Business Relief, becomes a Qualifying Free Zone Person or stops being taxable.
 - **After filing**: an **FTA account** with what each return owes, payments (recorded or from the bank line), the
   late-payment penalty estimate (14% a year, monthly), credits with their five-year lapse, the FTA's offsets and refund
-  applications; **voluntary disclosures** prepared from the filed figures with the 20-business-day deadline, the
-  penalty and sealed exports; corrections of earlier Corporate Tax and Excise returns up to AED 10,000; each filed
-  period's audit file and return files kept in a retained **tax archive**
+  applications. **Voluntary disclosures** start from the last declared figures and include recalculated Corporate Tax
+  credits, the 20-business-day deadline, the penalty and sealed exports. Earlier Corporate Tax and Excise returns
+  can be corrected up to AED 10,000. The **tax archive** keeps each filed period's audit file and return files
   ([details](docs/TAX-FILING.md#fta-account)).
 - **Compliance monitors**: the VAT registration and deregistration thresholds over 12 months, the Exempt Person's
   application date, and an optional hold on input VAT until the supplier and the supply are verified (FTA Decision

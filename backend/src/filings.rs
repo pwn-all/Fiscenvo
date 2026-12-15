@@ -478,6 +478,7 @@ struct Inputs {
     /// Input tax apportionment (VAT returns of a company with exempt supplies; `vat_inputs`). Boxed: these inputs
     /// live in futures the assistant and MCP nest deeply.
     recovery: Option<Box<recovery::Figures>>,
+    residual: recovery::Residual,
     /// Income booked straight from bank lines dated in the period (`vat_inputs`).
     income: Vec<crate::bank::Income>,
     /// Corrections of earlier returns reported in this one.
@@ -577,6 +578,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         pending,
         others,
         recovery: None,
+        residual: Default::default(),
         income: Vec::new(),
         corrections: Vec::new(),
         late: Vec::new(),
@@ -801,6 +803,8 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
     let docs =
         recovery::Docs { invoices, expenses: &expenses, disposals: &disposals, capital: &capital, income: &income };
     inp.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
+    let history = recovery::Docs { expenses: &inp.history, ..docs };
+    inp.residual = Box::pin(residual_bills(st, ctx, &s, &cal, &history)).await?;
     Ok(inp)
 }
 
@@ -824,6 +828,7 @@ fn claimed_late(cal: &Settings, expenses: &[StoredExpense], p: &Period) -> Vec<U
 /// The documents and VAT figures a return for `[start, end]` uses, so other exports (the FTA Audit
 /// File) select exactly the same documents and can reconcile with it.
 pub(crate) struct VatSnapshot {
+    pub residual: recovery::Residual,
     pub invoices: Vec<Stored>,
     pub expenses: Vec<StoredExpense>,
     pub income: Vec<crate::bank::Income>,
@@ -866,6 +871,7 @@ pub(crate) async fn snapshot(
     inp.corrections = corrections.iter().map(|(_, c)| c.clone()).collect();
     let (figures, _) = vat_figures(&ctx.profile(&st.db).await?, &inp, &BTreeMap::new(), false);
     Ok(VatSnapshot {
+        residual: inp.residual,
         drafts: inp.drafts.len(),
         pending: inp.pending.len(),
         figures,
@@ -916,7 +922,15 @@ pub(crate) async fn filed_figures(
         .map_err(|_| AppError::internal(format!("cannot decrypt {aad}")))?;
     let data: FilingData =
         serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?;
-    let a = data.approved.ok_or_else(not_filed)?;
+    let mut a = data.approved.ok_or_else(not_filed)?;
+    // Older single-amount claims kept the foreign tax paid in adjustments, only the capped
+    // credit in the result. Supply the original amount on the disclosure's working copy.
+    if kind == "ct"
+        && let Some(paid) = data.adjustments.get("foreign_tax_credit")
+        && a.figures["inputs"]["foreign_tax"].as_array().is_none_or(Vec::is_empty)
+    {
+        a.figures["inputs"]["foreign_tax"] = json!([{ "tax_paid": paid }]);
+    }
     Ok((a.figures, Period { start, end, due }))
 }
 
@@ -969,6 +983,63 @@ async fn stored_returns<'a>(
         out.push((to, data));
     }
     Ok(out)
+}
+
+/// Use the recovery approved for the original VAT period. A legacy return may also have
+/// been filed without the reduction. Do not book it retrospectively or recover it a second time.
+pub(crate) async fn residual_bills(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &recovery::Settings,
+    cal: &Settings,
+    docs: &recovery::Docs<'_>,
+) -> AppResult<recovery::Residual> {
+    let Some(first) = docs
+        .expenses
+        .iter()
+        .filter(|e| {
+            e.is_bill() && e.imported.is_none() && !e.data.credit_note && !e.data.totals().residual_vat_aed.is_zero()
+        })
+        .filter_map(|e| e.data.tax_point())
+        .min()
+    else {
+        return Ok(Default::default());
+    };
+    let mut frozen = BTreeMap::new();
+    let mut filed = BTreeMap::new();
+    for (end, data) in stored_returns(&st.db, ctx, "vat", vat_period(cal, first).start, Date::MAX).await? {
+        let Some(a) = data.approved else { continue };
+        let percent = a.figures["recovery"]["percent"].as_str().and_then(|v| v.parse().ok()).unwrap_or_default();
+        frozen.insert(end, percent);
+        if data.filing.as_ref().is_some_and(|f| f.filed_at.is_some()) {
+            filed.insert(end, a.figures["input_vat"]["changes"].clone());
+        }
+    }
+    let mut recovered = recovery::residual_bills(s, cal, docs, &frozen);
+    for e in docs.expenses {
+        let Some(&amounts) = recovered.get(&e.id) else { continue };
+        if filed.is_empty() {
+            break;
+        }
+        let direct = e.input_vat_changes();
+        for c in e.input_vat_changes_with(amounts) {
+            let Some(rows) = filed.get(&vat_period(cal, c.date).end) else { continue };
+            if direct.contains(&c) {
+                continue;
+            }
+            let recorded = rows.as_array().into_iter().flatten().any(|r| {
+                r["expense_id"] == json!(e.id)
+                    && r["date"] == c.date.to_string()
+                    && r["box9"] == json!(c.box9)
+                    && r["box10"] == json!(c.box10)
+            });
+            if !recorded {
+                recovered.remove(&e.id);
+                break;
+            }
+        }
+    }
+    Ok(recovered)
 }
 
 fn vat_figures(
@@ -1071,7 +1142,12 @@ fn vat_figures(
     let mut changes: Vec<(&StoredExpense, expenses::InputVatChange)> = inp
         .history
         .iter()
-        .flat_map(|e| e.input_vat_changes().into_iter().filter(|c| in_period(c.date)).map(move |c| (e, c)))
+        .flat_map(|e| {
+            e.input_vat_changes_with(inp.residual.get(&e.id).copied().unwrap_or_default())
+                .into_iter()
+                .filter(|c| in_period(c.date))
+                .map(move |c| (e, c))
+        })
         .collect();
     changes.sort_by_key(|(e, c)| (c.date, e.id));
     let (auto9, auto10) = changes.iter().fold((zero(), zero()), |(a, b), (_, c)| (a + c.box9, b + c.box10));
@@ -1623,11 +1699,16 @@ pub(crate) fn vat_accounts(
 /// [`vat_accounts`] of a VAT return: its figures as shown against the books on the company's basis.
 async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value, inp: &Inputs) -> AppResult<Value> {
     let basis = ledger::settings(st, ctx).await?.basis;
-    let books = Box::pin(ledger::Books::load(st, ctx)).await?;
+    let mut books = Box::pin(ledger::Books::load(st, ctx)).await?;
+    let group = crate::vat_group::participants(st, ctx, f.period.start, f.period.end).await?;
+    if group.is_some() {
+        books.group_residual(&inp.residual);
+    }
     let (mut accrual, mut held) = (books.postings(ledger::Basis::Accrual), books.postings(basis));
-    if let Some((_, members)) = crate::vat_group::participants(st, ctx, f.period.start, f.period.end).await? {
+    if let Some((_, members)) = group {
         for c in members.iter().filter(|c| c.id != ctx.id) {
-            let b = Box::pin(ledger::Books::load(st, c)).await?;
+            let mut b = Box::pin(ledger::Books::load(st, c)).await?;
+            b.group_residual(&inp.residual);
             accrual.extend(b.postings(ledger::Basis::Accrual));
             held.extend(b.postings(basis));
         }
@@ -1723,11 +1804,19 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // shortcut: only the 8 periods replayed here are read; a chain of failures older than that is not seen (CT
     // started in June 2023, so not before about 2035). Store the status per period when such histories appear.
     let mut failed: Vec<Option<&'static str>> = Vec::new();
+    // Submitted disclosures supersede the computation for carry-forward only. Approved and
+    // filed returns continue to display exactly what was approved.
+    let corrected: BTreeMap<_, _> = crate::disclosures::load_all(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|d| d.kind == "ct" && d.status == "submitted")
+        .filter_map(|d| Some((d.period_start, d.data.figures?)))
+        .collect();
     for q in &earlier {
         let q = *q;
         let past = load(st, ctx, "ct", q).await?;
         let approved = past.data.approved.as_ref().map(|a| &a.figures);
-        let snapshot = approved.map(|a| &a["ct_result"]).filter(|r| r.is_object());
+        let snapshot = corrected.get(&q.start).or(approved).map(|a| &a["ct_result"]).filter(|r| r.is_object());
         let result: corporate_tax::Result = match snapshot.and_then(|r| serde_json::from_value(r.clone()).ok()) {
             Some(r) => r,
             None => {
@@ -1800,11 +1889,13 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     for (period, increase) in &by_period {
         let earlier = match v::parse_date(period) {
-            Some(d) => load(st, ctx, "ct", ct_period(&s, d)).await?.data.approved,
+            Some(d) => match corrected.get(&d) {
+                Some(figures) => Some(figures.clone()),
+                None => load(st, ctx, "ct", ct_period(&s, d)).await?.data.approved.map(|a| a.figures),
+            },
             None => None,
         };
-        let result =
-            earlier.and_then(|a| serde_json::from_value::<corporate_tax::Result>(a.figures["ct_result"].clone()).ok());
+        let result = earlier.and_then(|a| corporate_tax::Result::deserialize(&a["ct_result"]).ok());
         let impact = match &result {
             Some(r) => corporate_tax::tax_impact(r, *increase),
             None => round2(*increase * corporate_tax::RATE), // not filed here: the full rate, the safe side
@@ -2571,7 +2662,8 @@ async fn group_inputs(
     let mut all = vat_inputs(st, ctx, p).await?;
     let cal = require_settings(st, ctx).await?;
     let s = recovery::load(st, ctx).await?;
-    let from = recovery::tax_year(&s, &cal, p.start.previous_day().unwrap_or(p.start)).0;
+    // An unpaid bill may be older than the wash-up year. Pool its original period too.
+    let from = g.members.iter().filter_map(|m| v::parse_date(&m.joined)).min().unwrap_or(p.start);
     let (mut expenses, mut disposals, mut capital, mut income) = (vec![], vec![], vec![], vec![]);
     for m in &g.members {
         let joined = v::parse_date(&m.joined).unwrap();
@@ -2637,6 +2729,7 @@ async fn group_inputs(
         income: &income,
     };
     all.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
+    all.residual = Box::pin(residual_bills(st, ctx, &s, &cal, &docs)).await?;
     Ok(all)
 }
 
@@ -2758,6 +2851,14 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
     if kind == "ct" {
         if let (Some(l), Some(a)) = (live.as_object_mut(), approved.as_object()) {
             l.retain(|k, _| a.contains_key(k));
+        }
+        // The breakdown of credits used was absent on older approvals. The totals still compare.
+        for path in ["/rd", "/ct_result/rd"] {
+            if approved.pointer(path).is_some_and(|s| s.get("used_from").is_none())
+                && let Some(s) = live.pointer_mut(path).and_then(Value::as_object_mut)
+            {
+                s.remove("used_from");
+            }
         }
         for v in [&mut live, &mut approved] {
             if let Some(rd) = v.get_mut("rd").and_then(Value::as_object_mut) {

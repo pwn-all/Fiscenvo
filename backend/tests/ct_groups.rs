@@ -735,7 +735,9 @@ async fn group_apportions_residual_input_tax_over_all_members() {
     };
     b.ok("POST", &format!("/api/companies/{a}/expenses"), Some(buy("2026-04-10", "2000", "100", "taxable"))).await;
     b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(buy("2026-04-11", "6000", "300", "exempt"))).await;
-    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(buy("2026-05-02", "4000", "200", "residual"))).await;
+    let mut bill = buy("2026-05-02", "4000", "200", "residual");
+    bill["due_date"] = json!("2026-06-30");
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(bill)).await;
     let f = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-04-01"), None).await;
     let r = &f["vat"]["recovery"];
     // 100 / (100 + 300) = 25% over both members, of the member's 200 residual = 50.
@@ -743,6 +745,12 @@ async fn group_apportions_residual_input_tax_over_all_members() {
     assert_eq!([&r["percent"], &r["input_tax"]["residual"], &r["recoverable"]].map(d), ["25", "200", "50"], "{r}");
     let box9 = f["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
     assert_eq!(d(&box9["vat"]), "150", "100 + 25% of 200");
+    // Due 30 June and unpaid when its six months end on 30 December: the group's 25% of it is taken back on the 31st.
+    let later = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-10-01"), None).await;
+    assert_eq!(d(&later["vat"]["input_vat"]["box9"]), "-50", "use the group percentage for the unpaid bill");
+    assert_eq!(later["vat_accounts"]["ok"], true, "{}", later["vat_accounts"]);
+    let faf = b.ok("GET", &format!("/api/companies/{a}/faf/check?from=2026-10-01&to=2026-12-31"), None).await;
+    assert_eq!(faf["vat_accounts"]["ok"], true, "{}", faf["vat_accounts"]);
 }
 
 /// Transfer pricing values and the local file (CT Law Art. 34, 36, 55; MD 97/2023), a Connected Person tested with
