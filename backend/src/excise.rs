@@ -1239,12 +1239,15 @@ pub async fn figures(
     let tax = categories.values().map(|t| t.1).sum::<Decimal>();
     rows.insert("5", (a("5_value") + value, a("5") + tax));
     // Errors of earlier months corrected here, in the box they belong to (B096; Executive Regulation of the Tax
-    // Procedures Law Art. 10(1)(b): up to AED 10,000 of tax for one month, else a voluntary disclosure).
-    let mut by_month: std::collections::BTreeMap<&str, Decimal> = std::collections::BTreeMap::new();
+    // Procedures Law Art. 10(1)(b): up to AED 10,000 of tax for one month either way, else a voluntary disclosure, as
+    // `filings::correction_checks`). By month: rows saved before `filings::update` asked for its first day.
+    let mut by_month: std::collections::BTreeMap<String, Decimal> = std::collections::BTreeMap::new();
     for c in corrections {
         if let Some(r) = rows.get_mut(c.box_id.as_str()) {
             (r.0, r.1) = (r.0 + c.amount, r.1 + c.vat);
-            *by_month.entry(&c.period).or_default() += if c.box_id == "7" { -c.vat } else { c.vat };
+            let month = v::parse_date(&c.period).and_then(|d| d.replace_day(1).ok()).map(|d| d.to_string());
+            *by_month.entry(month.unwrap_or_else(|| c.period.clone())).or_default() +=
+                if c.box_id == "7" { -c.vat } else { c.vat };
         }
     }
     let total = ["1", "2", "3", "4", "5"]
@@ -1283,7 +1286,7 @@ pub async fn figures(
         events.iter().filter(|e| e.missing).map(|e| e.source_id.to_string()).collect(),
     );
     let limit = Decimal::from(10_000);
-    let over: Vec<String> = by_month.iter().filter(|(_, t)| **t > limit).map(|(m, _)| m.to_string()).collect();
+    let over: Vec<String> = by_month.iter().filter(|(_, t)| t.abs() > limit).map(|(m, _)| m.to_string()).collect();
     check("excise_correction_needs_voluntary_disclosure", "error", over);
     let in_period = |d: &str| v::parse_date(d).is_some_and(|d| p.start <= d && d <= p.end);
     let has_excise = |s: &Stored| s.doc.input.lines.iter().any(|l| l.item_id.is_some_and(|i| b.excise(i).is_some()));

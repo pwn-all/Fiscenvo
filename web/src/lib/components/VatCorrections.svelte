@@ -12,7 +12,7 @@
 		excise = false
 	}: { corrections: VatCorrection[]; errors: Record<string, string>; editable: boolean; excise?: boolean } = $props();
 
-	const BOXES = ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '3', '4', '5', '6', '9', '10'];
+	const BOXES = ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '3', '4', '5', '9', '10'];
 	// An excise return's corrections of earlier months (docs/EXCISE.md): boxes 1-5 and 7, value and tax.
 	const boxes = $derived(
 		excise

@@ -880,7 +880,7 @@ export type ExpenseInput = {
 };
 /** A change of a bill's input VAT after its tax point, in box 9 or 10's adjustment column of the return of `date`
  * (docs/TAX-FILING.md "Unpaid bills and cash payments"). */
-export type InputVatChange = { date: string; reason: 'unpaid' | 'bad_debt' | 'paid' | 'cash'; box9: string; box10: string };
+export type InputVatChange = { date: string; reason: 'unpaid' | 'bad_debt' | 'paid' | 'cash' | 'deferred' | 'released'; box9: string; box10: string };
 export type Expense = ExpenseInput & {
 	/** The cash limit took its input VAT at its tax point (Executive Regulation Art. 54(3)). */
 	cash_blocked?: boolean;

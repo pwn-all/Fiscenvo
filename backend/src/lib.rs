@@ -470,6 +470,10 @@ async fn housekeeping_round(st: &AppState) {
     .await;
     let _ =
         sqlx::query("DELETE FROM messenger_updates WHERE seen_at < now() - interval '2 days'").execute(&st.db).await;
+    // Flick's event ids taken (it retries an event three times, then stops).
+    let _ = sqlx::query("DELETE FROM einvoice_webhook_events WHERE received_at < now() - interval '30 days'")
+        .execute(&st.db)
+        .await;
     // Call tokens of calls whose stream never arrived (the call ends without them otherwise).
     let _ = sqlx::query("DELETE FROM api_tokens WHERE kind = 'call' AND expires_at < now()").execute(&st.db).await;
     if let Err(e) = calls::expire_stale(st).await {

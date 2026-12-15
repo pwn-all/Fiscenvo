@@ -637,6 +637,22 @@ To connect your ASP (owner or admin):
 4. Tick **Bring in the e-invoices the provider receives for you** so your suppliers' e-invoices arrive in
    **Purchases → Incoming e-invoices** (5.6).
 
+**Status at once (optional, Flick and A-Cube, owner only).** Without it, the app checks each invoice's status
+with the provider by itself while someone has it open. To have the provider's answer applied the moment it
+changes, the owner turns on **Apply provider status at once** in **Settings → E-invoicing**. This lets the
+server open the company on its own, with your company key sealed for this purpose only: when the provider says
+an invoice changed, the server asks the provider about that invoice and records the answer, nothing else. It
+needs the server's background key (otherwise the switch says it is not available). Then:
+
+1. Copy the address shown and register it with your provider: in Flick, a webhook subscription for
+   *document.completed* and *document.failed*; in A-Cube, an event destination for *invoice.outbound* and
+   *credit_note.outbound* with *authType* `header`, *authKey* `X-Auth-Token` and a token you choose.
+2. Paste Flick's signing secret (shown once when you create the subscription), or the same A-Cube token, and
+   save. Requests without it are refused.
+
+Turning it off, choosing another provider or account, or the owner leaving the company ends it; turning it off
+also replaces the company key. Admins see the setting and the address but cannot turn it on.
+
 To send an issued invoice yourself:
 
 1. Open the invoice.
@@ -1083,8 +1099,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   offers one payment or monthly instalments that cover the full balance within the mandate’s limits. If no split
   fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
   **Send to the bank** and confirms (the confirmation says **Sandbox**, no real money, or **Live**). A paid debit is
-  recorded on the invoice and its bank line matches it; a debit returned unpaid leaves the invoice open and its
-  reminders go on. Sending again never collects twice.
+  recorded on the invoice and its bank line matches it; a debit returned unpaid, or a send the bank refused before
+  taking it, leaves the invoice open and its reminders go on. Sending again never collects twice.
 - **A virtual account per customer.** When your bank connection offers virtual accounts (Bank page → Bank feeds),
   an owner or admin opens one on the customer's **Statement of account** tab: choose the bank account the payments
   arrive in, check whether it says **Sandbox** (test data) or **Live**, and confirm. Once the bank has opened it, its
@@ -1441,8 +1457,9 @@ holding the first day after those six months, and recovers it in the return of t
 Regulation Art. 54(2)). When a supplier tells you it wrote a bill off as a bad debt, open the bill and, under
 **Payments → Input VAT**, choose **Record the supplier's bad-debt notice** with the notice's date and the amount
 written off: its input VAT is taken back in that return and recovered when you pay (Decree-Law Art. 64(2)). The
-bill lists changes to directly recoverable VAT by date. For purchases used for both taxable and exempt supplies,
-check the VAT return for the adjustment to residual VAT. It uses the percentage recovered in the original period.
+bill lists these changes by date. For purchases used for both taxable and exempt supplies (residual VAT), they use
+what the original period recovered. A bill to be paid in cash that you then pay by bank recovers its residual VAT at
+that period's percentage in the return of the payment.
 Fiscenvo calculates these changes from the bill's due date and payments, so keep them
 up to date ([TAX-FILING.md](../TAX-FILING.md#unpaid-bills-and-cash-payments)).
 
@@ -1650,17 +1667,19 @@ booked to 2100 against box 12 and the input VAT booked to 1300 against box 13. F
 in another period (a date of supply in an earlier period; on the cash basis, sales and purchases not paid yet).
 **Reconciled** means nothing is left unexplained; otherwise check the period's documents.
 
-**Corrections of earlier returns.** An error in a return already filed that raises its payable tax by AED
-10,000 or less is corrected in the first return not yet due when you find it. Under **Corrections of earlier
-returns** choose **Add a correction** and enter the first day of the return corrected, the box, the day you found
+**Corrections of earlier returns.** An error in a return already filed that changes its payable tax by AED
+10,000 or less, either way, is corrected in the first return not yet due when you find it. Under **Corrections of
+earlier returns** choose **Add a correction** and enter the first day of the return corrected (another day of it is
+refused: the corrections of one return are added up), the box, the day you found
 the error (optional), the net amount and the VAT of the correction (both negative to reduce), and what was wrong.
 The amounts go into the box's Amount and VAT columns, as the FTA's returns guide asks; the FTA Audit File codes them
 `OA` (output figures) or `IA` (boxes 9 and 10). The data checks route each period's corrections as the law does:
 
 - more than AED 10,000 of extra payable tax: a voluntary disclosure within 20 business days, not this return;
+- more than AED 10,000 less payable tax: not this return either; a voluntary disclosure is the way to claim it;
 - supplies moved between emirates, or zero-rated or exempt supplies corrected, with no tax difference: a voluntary
   disclosure too (FTA Decision 8/2024);
-- a lower tax: a voluntary disclosure is optional (information);
+- a lower tax of AED 10,000 or less: this return takes it, a voluntary disclosure is optional (information);
 - found while an earlier return was not due yet: it belongs in that return.
 
 The return cannot be approved while a correction needs a voluntary disclosure: remove it and disclose it on
@@ -1956,6 +1975,10 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
 
 A Corporate Tax disclosure recalculates the foreign tax and R&D credits. If the corrected tax uses less R&D credit,
 the unused amount carries forward. You can submit a change to the tax even when credits keep the payable at zero.
+It also works out the tax losses again: a correction that turns income into a loss, or changes a loss or the losses
+used, shows the corrected losses and carries them into the next open return, even when the tax does not change. If
+a later return was already filed with the old losses, the next open return names it in a warning: it may need its
+own disclosure.
 A second disclosure starts from the last submitted figures.
 
 Tax → **Disclosures** lists them all.

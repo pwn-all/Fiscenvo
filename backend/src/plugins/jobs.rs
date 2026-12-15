@@ -24,7 +24,7 @@ pub const HOOK_BODY_MAX: usize = 256 * 1024;
 /// Attempts of an event or webhook job before it is given up.
 const ATTEMPTS: i32 = 3;
 
-fn plugin_key(st: &AppState) -> AppResult<&Secret32> {
+pub(crate) fn plugin_key(st: &AppState) -> AppResult<&Secret32> {
     st.cfg
         .plugins
         .key
@@ -40,7 +40,7 @@ fn wrap_aad(token: Uuid) -> Vec<u8> {
 fn key_fp(key: &Secret32) -> Secret32 {
     crypto::hkdf32(key.as_slice(), b"", b"fiscenvo plugin key fingerprint")
 }
-fn hook_secret(key: &Secret32, salt: &[u8]) -> String {
+pub(crate) fn hook_secret(key: &Secret32, salt: &[u8]) -> String {
     crypto::b64u(crypto::hkdf32(key.as_slice(), salt, b"fiscenvo plugin hook").as_slice())
 }
 fn payload_key(key: &Secret32, job: Uuid) -> Secret32 {
@@ -179,30 +179,53 @@ pub async fn plugin_ctx(st: &AppState, install: Uuid) -> AppResult<CompanyCtx> {
     grant_ctx(st, &row).await
 }
 
-/// The company context of Stripe's public pay page (docs/API.md "Online payments"): a grant like a
-/// plugin's, made when an owner or admin saved Stripe as the provider.
-pub async fn stripe_ctx(st: &AppState, company: Uuid) -> AppResult<CompanyCtx> {
-    let row =
-        sqlx::query("SELECT token_id, wrapped_secret, key_fp, company_id FROM stripe_grants WHERE company_id = $1")
-            .bind(company)
-            .fetch_optional(&st.db)
-            .await?
-            .ok_or_else(AppError::not_found)?;
+/// A company-wide grant made like a plugin's, for one purpose only: Stripe's public pay page (docs/API.md "Online
+/// payments", made when an owner or admin saves Stripe) or applying the e-invoicing provider's status webhooks
+/// (docs/E-INVOICING.md "Status webhooks", an owner's choice). Only the code of that purpose opens it.
+#[derive(Clone, Copy)]
+pub enum Grant {
+    Stripe,
+    Einvoice,
+}
+
+impl Grant {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Stripe => "stripe_grants",
+            Self::Einvoice => "einvoice_grants",
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stripe => "Stripe pay page",
+            Self::Einvoice => "E-invoice status webhooks",
+        }
+    }
+}
+
+/// The company context of a company-wide grant; `404` without one.
+pub async fn company_ctx(st: &AppState, grant: Grant, company: Uuid) -> AppResult<CompanyCtx> {
+    let sql =
+        format!("SELECT token_id, wrapped_secret, key_fp, company_id FROM {} WHERE company_id = $1", grant.table());
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(company)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
     grant_ctx(st, &row).await
 }
 
-/// Makes or deletes the company's Stripe grant (`wants`: Stripe is the provider and PLUGIN_KEY is set).
-/// Returns whether the company key was rotated (a grant deleted).
-pub async fn sync_stripe_grant(
+/// Makes or deletes the company's `grant` (`wants`). Making one needs PLUGIN_KEY (`409 background_unavailable`).
+/// Returns whether the company key was rotated (a grant deleted, its sealed copy of the key with it).
+pub async fn sync_company_grant(
     tx: &mut sqlx::PgConnection,
     st: &AppState,
     ctx: &CompanyCtx,
+    grant: Grant,
     wants: bool,
 ) -> AppResult<bool> {
-    let has: Option<Uuid> = sqlx::query_scalar("SELECT token_id FROM stripe_grants WHERE company_id = $1")
-        .bind(ctx.id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let sql = format!("SELECT token_id FROM {} WHERE company_id = $1", grant.table());
+    let has: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(ctx.id).fetch_optional(&mut *tx).await?;
     match (wants, has) {
         (true, None) => {
             let key = plugin_key(st)?;
@@ -211,7 +234,7 @@ pub async fn sync_stripe_grant(
                 &ctx.auth,
                 ctx.id,
                 std::slice::from_ref(ctx),
-                "Stripe pay page",
+                grant.name(),
                 Scope::Full,
                 None,
                 None,
@@ -219,18 +242,21 @@ pub async fn sync_stripe_grant(
                 "plugin",
             )
             .await?;
-            sqlx::query(
-                "INSERT INTO stripe_grants (company_id, token_id, wrapped_secret, key_fp) VALUES ($1, $2, $3, $4)",
-            )
-            .bind(ctx.id)
-            .bind(token)
-            .bind(crypto::encrypt(&wrap_key(key, token), &wrap_aad(token), secret.as_slice()))
-            .bind(key_fp(key).as_slice())
-            .execute(&mut *tx)
-            .await?;
+            let sql = format!(
+                "INSERT INTO {} (company_id, token_id, wrapped_secret, key_fp) VALUES ($1, $2, $3, $4)",
+                grant.table()
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(ctx.id)
+                .bind(token)
+                .bind(crypto::encrypt(&wrap_key(key, token), &wrap_aad(token), secret.as_slice()))
+                .bind(key_fp(key).as_slice())
+                .execute(&mut *tx)
+                .await?;
             Ok(false)
         }
         (false, Some(token)) => {
+            // The grant's row goes with its token (ON DELETE CASCADE).
             sqlx::query("DELETE FROM api_tokens WHERE id = $1").bind(token).execute(&mut *tx).await?;
             crate::team::rotate(&mut *tx, ctx).await?;
             Ok(true)
@@ -298,9 +324,11 @@ pub async fn revoke_stale(st: &AppState) -> AppResult<u64> {
     let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT token_id, company_id FROM plugin_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
          UNION SELECT token_id, company_id FROM stripe_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
+         UNION SELECT token_id, company_id FROM einvoice_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
          UNION SELECT t.id, k.company_id FROM api_tokens t JOIN token_company_keys k ON k.token_id = t.id \
          WHERE t.kind = 'plugin' AND NOT EXISTS (SELECT 1 FROM plugin_grants g WHERE g.token_id = t.id) \
-         AND NOT EXISTS (SELECT 1 FROM stripe_grants s WHERE s.token_id = t.id)",
+         AND NOT EXISTS (SELECT 1 FROM stripe_grants s WHERE s.token_id = t.id) \
+         AND NOT EXISTS (SELECT 1 FROM einvoice_grants e WHERE e.token_id = t.id)",
     )
     .bind(&fp)
     .fetch_all(&mut *tx)

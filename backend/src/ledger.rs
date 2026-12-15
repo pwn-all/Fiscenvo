@@ -2625,6 +2625,8 @@ pub(crate) async fn insert_journal_in(
 /// The source data the books are derived from, loaded once for any number of bases.
 pub struct Sources {
     residual: crate::recovery::Residual,
+    /// `residual` is a VAT group return's (`InGroup`).
+    group: bool,
     closed_capital_vat: BTreeMap<Uuid, Decimal>,
     invoices: Vec<Stored>,
     expenses: Vec<StoredExpense>,
@@ -2645,9 +2647,27 @@ pub struct Sources {
 }
 
 pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
+    sources_in_group(st, ctx, None).await
+}
+
+/// A VAT group member's books as its group's return reads them (`Books::load_in_group`): the representative filing it,
+/// the member's membership and the return's allocation of residual input tax (`filings::group_inputs`).
+pub(crate) type InGroup<'a> = (&'a CompanyCtx, &'a crate::vat_group::Member, &'a crate::recovery::Residual);
+
+/// `sources` for a VAT group member when loaded by its representative (`group`): deferred input VAT uses the group's
+/// setting and filed returns (`filings::deferrals`), and residual input tax the group's allocation, not the member's own
+/// percentage: later changes, the period-end move to 7260 and the share capitalised
+/// (`recovery::postings_net_of_assets`, `register`).
+pub(crate) async fn sources_in_group(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    group: Option<InGroup<'_>>,
+) -> AppResult<Sources> {
     let LedgerSettings { accounts: custom, closed_capital_vat, .. } = settings(st, ctx).await?;
-    // Input VAT deferred until verified sits in 1310 until released (B177; `filings::deferrals`).
-    let windows = Box::pin(crate::filings::deferrals(st, ctx)).await?;
+    // Input VAT deferred until verified sits in 1310 until released (B177; `filings::deferrals`). The representative's
+    // own periods in the group are its own.
+    let filer = group.map(|(rep, m, _)| (rep, m)).filter(|(rep, _)| rep.id != ctx.id);
+    let windows = Box::pin(crate::filings::deferrals(st, ctx, filer)).await?;
     let booked = |list: Vec<StoredExpense>| {
         list.into_iter()
             .map(|mut e| {
@@ -2663,6 +2683,7 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
     module.extend(leases::postings(st, ctx, &custom).await?.into_iter().map(|p| (Some(Basis::Accrual), p)));
     let mut src = Sources {
         residual: Default::default(),
+        group: false,
         closed_capital_vat,
         runs,
         fx_accounts,
@@ -2686,20 +2707,54 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
         })
         .await?,
     };
-    if let Some((cal, s, income)) = src.recovery.as_deref()
-        && src.expenses.iter().any(|e| e.is_bill() && !e.data.totals().residual_vat_aed.is_zero())
-    {
-        let sales = disposals(&assets(&src.assets, &src.expenses));
-        let docs = crate::recovery::Docs {
-            invoices: src.invoices.iter().filter(|i| crate::filings::in_returns(i)).collect(),
-            expenses: &src.expenses,
-            disposals: &sales,
-            capital: &[],
-            income,
-        };
-        src.residual = Box::pin(crate::filings::residual_bills(st, ctx, s, cal, &docs)).await?;
+    if let Some((_, _, residual)) = group {
+        (src.residual, src.group) = (residual.clone(), true);
+    } else if let Some((cal, s, income)) = src.recovery.as_deref() {
+        src.residual =
+            Box::pin(residual_of(st, ctx, (cal, s, income), &src.invoices, &src.expenses, &src.assets)).await?;
     }
     Ok(src)
+}
+
+/// What each purchase's own VAT period recovered of its residual input tax, as the books use it (`sources`): for the
+/// input VAT changes a purchase shows (`expenses::vat_context`), its deferrals `windows` set.
+pub(crate) async fn residual(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    windows: &HashMap<Uuid, expenses::Deferral>,
+) -> AppResult<crate::recovery::Residual> {
+    let Some(cal) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(Default::default()) };
+    let s = crate::recovery::load(st, ctx).await?;
+    let income = crate::bank::income(st, ctx).await?;
+    let invoices: Vec<Stored> = invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect();
+    let mut expenses = expenses::load_range(st, ctx, None, None).await?;
+    for e in &mut expenses {
+        e.deferral = windows.get(&e.id).copied();
+    }
+    let stored = load_assets(st, ctx).await?;
+    Box::pin(residual_of(st, ctx, (&cal, &s, &income), &invoices, &expenses, &stored)).await
+}
+
+async fn residual_of(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    (cal, s, income): (&crate::filings::Settings, &crate::recovery::Settings, &[crate::bank::Income]),
+    invoices: &[Stored],
+    expenses: &[StoredExpense],
+    stored: &[StoredAsset],
+) -> AppResult<crate::recovery::Residual> {
+    if expenses.iter().all(|e| e.data.residual_by_box() == [Decimal::ZERO; 2]) {
+        return Ok(Default::default());
+    }
+    let sales = disposals(&assets(stored, expenses));
+    let docs = crate::recovery::Docs {
+        invoices: invoices.iter().filter(|i| crate::filings::in_returns(i)).collect(),
+        expenses,
+        disposals: &sales,
+        capital: &[],
+        income,
+    };
+    crate::filings::residual_bills(st, ctx, s, cal, &docs).await
 }
 
 // IAS 16.16(a): only acquisition-period residual VAT is part of cost. Later scheme and wash-up entries stay on 7260.
@@ -2722,14 +2777,16 @@ fn register(src: &Sources) -> Vec<Asset> {
         }
         let Some(a) = list.iter_mut().find(|a| a.id == e.id) else { continue };
         let p = crate::filings::vat_period(cal, a.acquired);
-        let percent = percentages
-            .entry(p.start)
-            .or_insert_with(|| crate::recovery::period(s, cal, &docs, p.start, p.end).percent);
-        a.capital_vat = src
-            .closed_capital_vat
-            .get(&e.id)
-            .copied()
-            .unwrap_or_else(|| residual - round2(residual * *percent / Decimal::ONE_HUNDRED));
+        let mut percent = || {
+            *percentages
+                .entry(p.start)
+                .or_insert_with(|| crate::recovery::period(s, cal, &docs, p.start, p.end).percent)
+        };
+        // In a VAT group's books, what the group's return recovered of it.
+        let pooled = src.residual.recovered.get(&e.id).filter(|_| src.group).map(|(box9, box10)| box9 + box10);
+        a.capital_vat = src.closed_capital_vat.get(&e.id).copied().unwrap_or_else(|| {
+            residual - pooled.unwrap_or_else(|| round2(residual * percent() / Decimal::ONE_HUNDRED))
+        });
         a.cost += a.capital_vat;
     }
     list
@@ -2742,7 +2799,7 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     let with_vat = |e: &StoredExpense| {
         let mut p = expense_postings(e, basis);
         if basis == Basis::Accrual {
-            p.extend(input_vat_postings_with(e, &suspended, src.residual.get(&e.id).copied().unwrap_or_default()));
+            p.extend(input_vat_postings_with(e, &suspended, src.residual.of(e.id)));
         }
         p
     };
@@ -2788,7 +2845,15 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
             capital: &capital,
             income,
         };
-        out.extend(crate::recovery::postings_net_of_assets(s, cal, &docs, crate::filings::today(), &capitalised));
+        let group = src.group.then_some(&src.residual);
+        out.extend(crate::recovery::postings_net_of_assets(
+            s,
+            cal,
+            &docs,
+            crate::filings::today(),
+            &capitalised,
+            group,
+        ));
     }
     // Unrealised exchange differences are an accrual measure (IAS 21.23): the cash basis books money only.
     if basis == Basis::Accrual {
@@ -3200,7 +3265,13 @@ pub struct Books {
 
 impl Books {
     pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
-        Ok(Self { chart: Chart::load(st, ctx).await?, src: sources(st, ctx).await? })
+        Self::load_in_group(st, ctx, None).await
+    }
+
+    /// Only the representative preparing the group return has the keys to apportion over every member: its return's
+    /// allocation goes into each member's books, its own too (`sources_in_group`).
+    pub(crate) async fn load_in_group(st: &AppState, ctx: &CompanyCtx, group: Option<InGroup<'_>>) -> AppResult<Self> {
+        Ok(Self { chart: Chart::load(st, ctx).await?, src: sources_in_group(st, ctx, group).await? })
     }
 
     pub fn profit_and_loss(&self, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
@@ -3210,12 +3281,6 @@ impl Books {
 
 /// Building blocks for reports over many periods or companies (budgets, consolidation).
 impl Books {
-    /// Only the representative preparing the group return has the keys to apportion over
-    /// every member. Use that allocation for each member's entries in the pooled books.
-    pub(crate) fn group_residual(&mut self, residual: &crate::recovery::Residual) {
-        self.src.residual.clone_from(residual);
-    }
-
     pub fn postings(&self, basis: Basis) -> Vec<Posting> {
         derive(&self.src, basis)
     }
@@ -6106,6 +6171,7 @@ mod tests {
     fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {
         Sources {
             residual: Default::default(),
+            group: false,
             closed_capital_vat: BTreeMap::new(),
             invoices,
             expenses,
