@@ -235,6 +235,7 @@ pub const TOOLS: &[Tool] = &[
                     "debit_note": { "type": "boolean", "description": "a supplier debit note (an extra invoice raising an earlier one)" },
                     "original_document": { "type": "string", "description": "the supplier invoice a credit or debit note adjusts" },
                     "permit_no": { "type": "string", "description": "customs declaration number, for import_goods" },
+                    "import_value": { "type": "string", "description": "VAT base for import_goods including freight, insurance, duties and import Excise in document currency, defaults to net_amount" },
                     "customs": { "type": "string", "enum": expenses::CUSTOMS, "description": "import_goods only: reverse_charge (registered importer, VAT in the return), paid_at_customs, suspended (customs warehouse, temporary admission, transit, designated zone: no VAT yet)" },
                     "customs_release": { "type": "boolean", "description": "import_goods released from a suspension or designated zone: books only the import VAT, the goods were booked on arrival" },
                     "attribution": { "type": "string", "enum": expenses::ATTRIBUTIONS, "description": "what the input tax is used for when the company also makes exempt supplies: taxable (default), exempt, residual (both)" },

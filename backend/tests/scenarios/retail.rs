@@ -147,7 +147,7 @@ async fn a_dubai_shop_sells_at_the_till() {
             &co.p("expenses"),
             json!({ "date": "2026-10-02", "supplier_name": "Gulf Beverages LLC", "supplier_country": "OM",
                     "document_number": "GB-4471", "description": "48 Volt Energy, 20 Falcon Gold", "category": "cost_of_sales",
-                    "currency": "AED", "net_amount": "312", "vat_amount": "15.60", "treatment": "import_goods",
+                    "currency": "AED", "net_amount": "312", "import_value": "792", "vat_amount": "39.60", "treatment": "import_goods",
                     "customs": "reverse_charge", "permit_no": "IMP-2026-118", "paid_at": due }),
         )
         .await["id"]
@@ -182,7 +182,9 @@ async fn a_dubai_shop_sells_at_the_till() {
     assert_eq!(t.get("1200"), dec("1100") + dec("600") + dec("432") + dec("360.84"), "{:?}", t.bal);
     assert_eq!(t.get("2000"), dec("-312"), "the import bill is owed");
     let oct = check_vat(&mut co.owner, &base, "2026-10-01", "2026-10-31", "October imports").await;
-    assert_eq!(vat_box(&oct, "6").1, dec("15.60"), "import VAT, reverse charge");
+    // Import value includes Excise of 48 × 5 + 20 × 12, paid separately from the supplier.
+    assert_eq!(vat_box(&oct, "6").0, dec("792"));
+    assert_eq!(vat_box(&oct, "6").1, dec("39.60"), "import VAT, reverse charge");
     let excise = co.owner.get(&co.p("faf/excise/check?from=2026-10-01&to=2026-10-31")).await;
     assert_eq!(excise["ok"], true, "{excise}");
 

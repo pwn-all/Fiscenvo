@@ -1392,6 +1392,7 @@ type ExpenseInput = {
   credit_note?: boolean;        // a supplier credit note: amounts as printed, every total counts negative
   debit_note?: boolean;         // a supplier debit note (an extra invoice raising an earlier one); not with credit_note
   original_document?: string;   // the supplier invoice a credit or debit note adjusts (≤ 100); dropped otherwise
+  import_value?: string;        // import_goods, also per line. Art. 35 VAT base in document currency, defaults to net_amount
   permit_no?: string;           // customs declaration (import permit) number, ≤ 20, import_goods only: FAF PermitNo
   // import_goods only (TAX-FILING.md "Imported goods"): "reverse_charge" (default, boxes 6 and 10),
   // "paid_at_customs" (box 9, VAT paid with the goods), "suspended" (customs suspension or designated zone: VAT 0)

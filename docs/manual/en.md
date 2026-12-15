@@ -1426,7 +1426,10 @@ Record the remaining payment on the purchase when you pay the supplier.
 
 ### 5.7 Imported goods and customs
 
-For **Imported goods (customs)**, choose how the **Import VAT** is met:
+For **Imported goods (customs)** enter the supplier price as the net. When the customs declaration shows
+a different VAT base, enter **Import value for VAT** in the document currency. Include insurance, freight,
+customs fees and Excise paid at import. Check the VAT amount against the declaration and record separate
+charges only once. Choose how you pay the **Import VAT**.
 
 | Choice | Use it when | VAT return |
 | ------ | ----------- | ---------- |

@@ -2110,3 +2110,17 @@ async fn rent_waits_for_lease_removal() {
     let (status, err) = save.await;
     assert_eq!((status, err["fields"]["lease_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
 }
+
+#[tokio::test]
+async fn import_vat_includes_excise_without_increasing_the_supplier_bill() {
+    let Some((mut b, base)) = setup().await else { return };
+    let goods = import("2026-10-02", "400", "45", "reverse_charge", "IMP-1", json!({"import_value": "900"}));
+    let bill = b.ok("POST", &format!("{base}/expenses"), Some(goods)).await;
+    assert_eq!(n(&bill["totals"]["total_aed"]), "400");
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    for id in ["6", "10"] {
+        assert_eq!(vat_box(&f, id), ("900".into(), "45".into(), String::new()));
+    }
+    assert_eq!(balance(&mut b, &base, "5000", "2026-12-31").await, dec("400"));
+    assert_eq!(balance(&mut b, &base, "2100", "2026-12-31").await, dec("-45"));
+}

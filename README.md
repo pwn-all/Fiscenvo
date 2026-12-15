@@ -177,6 +177,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Imported goods by customs treatment**: VAT declared in the return (reverse charge), paid at customs, or
   suspended in a customs warehouse, transit or a designated zone until the goods are released into the UAE
   ([details](docs/TAX-FILING.md#imported-goods)).
+  The import VAT base includes duties and Excise separately from the supplier price.
 - **Partial exemption** for companies with exempt supplies: each purchase says what it is used for, the VAT return
   computes the recovery percentage per period and the yearly correction (Executive Regulation Art. 55), and an
   FTA-approved percentage can replace it ([details](docs/TAX-FILING.md#partial-exemption)).

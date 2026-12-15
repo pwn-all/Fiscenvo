@@ -783,6 +783,7 @@ export type PurchaseLine = {
 	net_amount: string;
 	vat_amount: string;
 	treatment: ExpenseTreatment;
+	import_value?: string;
 	customs?: (typeof IMPORT_CUSTOMS)[number];
 	recoverable_percent: string;
 	attribution?: (typeof EXPENSE_ATTRIBUTIONS)[number];
@@ -846,6 +847,7 @@ export type ExpenseInput = {
 	permit_no?: string;
 	attribution?: (typeof EXPENSE_ATTRIBUTIONS)[number];
 	/** Imported goods only. */
+	import_value?: string;
 	customs?: (typeof IMPORT_CUSTOMS)[number];
 	/** Imported goods released from a customs suspension: books only the VAT. */
 	customs_release?: boolean;

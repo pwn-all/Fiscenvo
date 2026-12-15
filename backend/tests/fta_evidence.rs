@@ -802,9 +802,9 @@ async fn fta_evidence_pack() {
                 "RPB-2026-41",
                 "Volt Energy 250 ml x 100",
                 "cost_of_sales",
-                ("400", "20"),
+                ("400", "45"),
                 "import_goods",
-                json!({ "supplier_country": "AT", "permit_no": "IMP-2026-778" }),
+                json!({ "import_value": "900", "supplier_country": "AT", "permit_no": "IMP-2026-778" }),
             )),
         )
         .await;
@@ -841,6 +841,10 @@ async fn fta_evidence_pack() {
     admin.ok("POST", &format!("{q4}/approve"), None).await;
     let filing = viewer.ok("GET", &q4, None).await;
     assert_eq!(filing["status"], "approved");
+    for (id, value, vat) in [("6", "20900.00", "1045.00"), ("10", "21267.25", "1063.36")] {
+        let row = filing["vat"]["boxes"].as_array().unwrap().iter().find(|r| r["box"] == id).unwrap();
+        assert_eq!((&row["amount"], &row["vat"]), (&json!(value), &json!(vat)));
+    }
     pack.json(
         "vat-return/2026Q4-approved.json",
         &filing,

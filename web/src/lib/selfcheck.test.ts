@@ -143,6 +143,7 @@ test('expense helpers: VAT suggestion, recoverable share, sums', () => {
 	assert.equal(suggestVat('1000', 'standard'), '50.00');
 	assert.equal(suggestVat('10.10', 'reverse_charge'), '0.51'); // 0.505 → 0.51
 	assert.equal(suggestVat('1000', 'import_goods'), '50.00');
+	assert.equal(suggestVat('400', 'import_goods', 'reverse_charge', '900'), '45.00');
 	assert.equal(suggestVat('1000', 'exempt'), '0.00');
 	assert.equal(suggestVat('1000', 'import_goods', 'paid_at_customs'), '50.00');
 	assert.equal(suggestVat('1000', 'import_goods', 'suspended'), '0.00');

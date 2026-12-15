@@ -674,7 +674,7 @@ impl Docs<'_> {
                 // Only residual input tax is apportioned (Art. 55(6)(c)): a purchase without any (zero-rated, out of
                 // scope, margin goods) keeps its value out of box 9, as under "taxable".
                 "residual" if !t.residual_vat_aed.is_zero() => {
-                    let net = round2(t.net_aed * d.recoverable_percent / Decimal::ONE_HUNDRED);
+                    let net = round2(d.vat_base_aed() * d.recoverable_percent / Decimal::ONE_HUNDRED);
                     out.residual += t.residual_vat_aed;
                     out.net += net;
                     if d.self_assessed() {

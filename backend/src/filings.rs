@@ -1402,16 +1402,16 @@ fn vat_figures(
             // Import VAT paid at customs is recovered like VAT on a tax invoice: no FTA text names its box; box 9 follows
             // VATP012, where the statement of VAT paid at import is "recovered via Box 9".
             ("standard", _) | ("import_goods", "paid_at_customs") if !t.recoverable_vat_aed.is_zero() => {
-                add("9", round2(t.net_aed * direct), t.recoverable_vat_aed)
+                add("9", round2(d.vat_base_aed() * direct), t.recoverable_vat_aed)
             }
             ("reverse_charge", _) => {
                 add("3", t.net_aed, t.vat_aed);
-                add("10", round2(t.net_aed * direct), t.recoverable_vat_aed);
+                add("10", round2(d.vat_base_aed() * direct), t.recoverable_vat_aed);
             }
             // A registered importer's reverse charge (Decree-Law Art. 48(1); Executive Regulation Art. 48(1)).
             ("import_goods", "reverse_charge") => {
-                add("6", t.net_aed, t.vat_aed);
-                add("10", round2(t.net_aed * direct), t.recoverable_vat_aed);
+                add("6", d.vat_base_aed(), t.vat_aed);
+                add("10", round2(d.vat_base_aed() * direct), t.recoverable_vat_aed);
             }
             // Goods bought to resell under the profit margin scheme: their price in box 9, without VAT, in the
             // period they are bought (VATGPM1 section 6.3).
@@ -4372,8 +4372,8 @@ impl Thresholds {
         for e in expenses {
             let Some(month) = e.data.tax_point().map(month_index) else { continue };
             for d in e.data.parts() {
-                // `totals` is signed already: a supplier credit note lowers them.
-                let net = d.totals().net_aed;
+                // A supplier credit note lowers the signed purchase value.
+                let net = d.vat_base_aed();
                 // Goods under a customs suspension are not imported yet (Executive Regulation Art. 47(1)): their
                 // release, an import of its own, counts.
                 let imported = d.treatment == "import_goods" && d.customs != "suspended";

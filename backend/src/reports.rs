@@ -1067,7 +1067,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                         ("number", opt(&x.document_number)),
                         ("party", t(&x.supplier_name)),
                         ("category", t(&x.treatment)),
-                        ("taxable_aed", n(tot.net_aed)),
+                        ("taxable_aed", n(x.vat_base_aed())),
                         ("vat_aed", n(tot.vat_aed)),
                         ("recoverable_vat_aed", n(tot.recoverable_vat_aed)),
                     ]));

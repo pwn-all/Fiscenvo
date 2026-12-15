@@ -159,6 +159,9 @@ pub struct PurchaseLine {
     pub vat_amount: Decimal,
     pub treatment: String,
     pub customs: String,
+    /// VAT Decree-Law Art. 35 import value in document currency, when different from the supplier's net.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_value: Option<Decimal>,
     pub recoverable_percent: Decimal,
     pub attribution: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,6 +185,7 @@ impl Default for PurchaseLine {
             vat_amount: Decimal::ZERO,
             treatment: "standard".into(),
             customs: "reverse_charge".into(),
+            import_value: None,
             recoverable_percent: Decimal::ONE_HUNDRED,
             attribution: "taxable".into(),
             project_id: None,
@@ -438,6 +442,9 @@ pub struct ExpenseData {
     pub attribution: String,
     /// Imported goods only, `CUSTOMS`.
     pub customs: String,
+    /// VAT Decree-Law Art. 35 import value in document currency, when different from the supplier's net.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_value: Option<Decimal>,
     /// Imported goods released from a customs suspension or a designated zone: their cost was booked when they
     /// arrived (`customs: suspended`), so this entry books only the import VAT now due.
     pub customs_release: bool,
@@ -563,6 +570,7 @@ impl Default for ExpenseData {
             permit_no: None,
             attribution: "taxable".into(),
             customs: "reverse_charge".into(),
+            import_value: None,
             customs_release: false,
             project_id: None,
             fx_source: None,
@@ -651,6 +659,7 @@ impl ExpenseData {
                 vat_amount: l.vat_amount,
                 treatment: l.treatment.clone(),
                 customs: l.customs.clone(),
+                import_value: l.import_value,
                 recoverable_percent: l.recoverable_percent,
                 attribution: l.attribution.clone(),
                 project_id: l.project_id.or(self.project_id),
@@ -785,6 +794,16 @@ impl ExpenseData {
             && cash <= CASH_LIMIT
             && self.value_aed() > CASH_LIMIT
             && !self.claimable_vat_aed().is_zero()
+    }
+
+    /// Art. 35 includes freight, insurance, customs fees and import Excise. These may be paid separately
+    /// from the goods, so the supplier payable and cost continue to use the invoice amounts.
+    pub fn vat_base_aed(&self) -> Decimal {
+        if !self.lines.is_empty() {
+            return self.parts().iter().map(Self::vat_base_aed).sum();
+        }
+        let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+        sign * round2(self.import_value.unwrap_or(self.net_amount) * self.fx())
     }
 
     /// The document's totals: its lines' added up, each line rounded in AED as the VAT return reports it.
@@ -949,6 +968,7 @@ impl ExpenseData {
                 (l.treatment, l.customs, l.recoverable_percent, l.attribution);
             (self.project_id, self.deductibility, self.employee_benefit) =
                 (l.project_id.or(self.project_id), l.deductibility, l.employee_benefit);
+            self.import_value = l.import_value;
             if !l.dims.is_empty() {
                 self.dims = l.dims;
             }
@@ -958,6 +978,9 @@ impl ExpenseData {
             l.account = l.account.take().filter(|a| !a.is_empty());
             if l.treatment != "import_goods" {
                 l.customs = "reverse_charge".into();
+            }
+            if l.treatment != "import_goods" || l.customs == "suspended" {
+                l.import_value = None;
             }
             benefit_rule(&l.category, &mut l.employee_benefit, &mut l.recoverable_percent, point, days);
         }
@@ -979,7 +1002,8 @@ impl ExpenseData {
         if self.treatment != "import_goods" {
             self.customs = "reverse_charge".into();
         }
-        if self.treatment != "import_goods" || self.customs == "suspended" {
+        if !self.lines.is_empty() || self.treatment != "import_goods" || self.customs == "suspended" {
+            self.import_value = None;
             self.customs_release = false;
         }
         for s in [
@@ -1025,10 +1049,12 @@ impl ExpenseData {
         }
         for l in &mut d.lines {
             (l.project_id, l.deductibility, l.employee_benefit) = (None, None, None);
+            l.import_value = l.import_value.map(|v| v.normalize());
             for x in [&mut l.net_amount, &mut l.vat_amount, &mut l.recoverable_percent] {
                 *x = x.normalize();
             }
         }
+        d.import_value = d.import_value.map(|v| v.normalize());
         d.exchange_rate = d.exchange_rate.map(|r| r.normalize());
         let mut posted = serde_json::to_value(d).expect("expense serialises");
         // How it is paid is settlement, except where the cash limit then takes its input tax on its tax point.
@@ -1209,6 +1235,12 @@ impl ExpenseData {
         e.opt(&f("account"), &self.account, is_code, "invalid");
         e.decimal(&f("net_amount"), self.net_amount, min, max, 2);
         e.decimal(&f("vat_amount"), self.vat_amount, min, max, 2);
+        if let Some(value) = self.import_value {
+            e.decimal(&f("import_value"), value, min, max, 2);
+            if value.is_sign_negative() != self.net_amount.is_sign_negative() && !value.is_zero() {
+                e.add(f("import_value"), "out_of_range");
+            }
+        }
         if (!self.claims_vat() && !self.vat_amount.is_zero())
             || (self.vat_amount.is_sign_negative() != self.net_amount.is_sign_negative() && !self.vat_amount.is_zero())
         {
@@ -2033,6 +2065,7 @@ fn same_supply(a: &ExpenseData, b: &ExpenseData) -> bool {
         && a.currency == b.currency
         && a.exchange_rate == b.exchange_rate
         && a.net_amount == b.net_amount
+        && a.import_value == b.import_value
         && a.vat_amount == b.vat_amount
         && a.treatment == b.treatment
         && a.credit_note == b.credit_note
@@ -2045,6 +2078,7 @@ fn same_supply(a: &ExpenseData, b: &ExpenseData) -> bool {
         && a.lines.iter().zip(&b.lines).all(|(x, y)| {
             x.description == y.description
                 && x.net_amount == y.net_amount
+                && x.import_value == y.import_value
                 && x.vat_amount == y.vat_amount
                 && x.treatment == y.treatment
         })
