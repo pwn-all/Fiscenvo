@@ -96,7 +96,7 @@ PayPal refunds that payment ([Refunds](../PLUGINS.md#refunds-to-the-original-pay
   are granted. The sandbox page host `www.sandbox.paypal.com` is inferred.
 - PayPal's docs do not say whether Invoicing is available to every UAE business account.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at PayPal; Fiscenvo
-  keeps checking it for a day. Cancel that invoice at PayPal if needed.
+  keeps checking it until the provider reports a final status. Cancel that invoice at PayPal if needed.
 - Refunds are not tested against PayPal either. PayPal's docs do not say that an invoice's `payment_id`
   is a capture id the Payments API refunds (if it is not, PayPal answers `404` and the refund fails with
   nothing refunded), nor how long PayPal keeps a `PayPal-Request-Id` for refunds: a refund whose call ended

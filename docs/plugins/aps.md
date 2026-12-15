@@ -108,5 +108,5 @@ integration; the merchant's use of the API is governed by its merchant agreement
 - The refund is sent by the link's `merchant_reference`; APS' docs show `CHECK_STATUS` and `REFUND` by the
   original transaction's `merchant_reference` but do not spell out that a link's payment carries the link's.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not closed at APS; Fiscenvo keeps
-  checking it for a day. Close it in the APS dashboard (*Invoice Management*) if needed.
+  checking it until the provider reports a final status. Close it in the APS dashboard (*Invoice Management*) if needed.
 - Invoices without a customer email cannot get a link (APS requires one and blocks made-up addresses).

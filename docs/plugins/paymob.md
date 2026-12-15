@@ -96,7 +96,7 @@ truth.
 - Use a sale (not authorisation-only) integration: an authorisation is not recorded. After a capture in
   Paymob's dashboard the inquiry's last transaction should be the capture and count as paid (untested).
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at Paymob; Fiscenvo
-  keeps checking it for a day. Cancel it in Paymob's dashboard if needed.
+  keeps checking it until the provider reports a final status. Cancel it in Paymob's dashboard if needed.
 - **Refunds not tested against Paymob**: the tests use the examples of Paymob's refund docs. That the
   transaction inquiry's last transaction is the refund after one, and that a pending refund counts in
   `refunded_amount_cents`, are not documented.

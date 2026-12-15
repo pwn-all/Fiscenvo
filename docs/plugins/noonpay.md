@@ -105,6 +105,6 @@ the source of truth.
   19012; press *Pay online* again.
 - An order the merchant captures manually (`AUTHORIZED`) is not recorded until it is captured.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at noon; Fiscenvo
-  keeps checking it for a day.
+  keeps checking it until the provider reports a final status.
 - **Refunds not tested against noon payments**: the tests use the examples of noon's refund and order
   docs.

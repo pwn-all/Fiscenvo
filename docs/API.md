@@ -2339,8 +2339,8 @@ credit on the credit note cannot use it. Audit: `payments.refund_started`, `paym
 payment_refused` when Stripe refused the request (a 400 or 402: nothing was made).
 
 `GET /api/companies/:cid/invoices/:id` also syncs that invoice's link, at most once a minute. Recording a
-manual payment deactivates a link whose amount no longer matches the amount due. A replaced or deactivated
-link is still synced for 24 hours (a Checkout session opened on it can still be paid) and until one check
+manual payment deactivates a link whose amount no longer matches the amount due. A replaced plugin link is monitored for at least 24 hours and until the provider reports a final status. A replaced or deactivated
+Stripe link is still synced for 24 hours (a Checkout session opened on it can still be paid) and until one check
 that started after that window succeeds; while such a link cannot be checked, creating a new link fails
 with `424 payment_error`. A replaced link Stripe no longer knows (another account or mode since) is no
 longer checked: it is written to the audit log as `payments.link_unreadable` for manual reconciliation.

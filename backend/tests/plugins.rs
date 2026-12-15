@@ -864,6 +864,30 @@ async fn each_payment_link_is_checked_with_its_own_provider() {
     let path = format!("{base}/invoices/{inv}/payment-link");
     w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
     w.owner.ok("POST", &path, Some(json!({ "provider": b }))).await;
+    // A direct payment link can still be payable several days after it was replaced.
+    async fn age_links(
+        axum::extract::State(st): axum::extract::State<AppState>,
+        ctx: CompanyCtx,
+    ) -> Result<axum::Json<Value>, AppError> {
+        for mut s in fiscenvo::invoices::load_all(&st, &ctx).await? {
+            let Some(link) = &mut s.doc.online_payment else { continue };
+            for r in &mut link.retired {
+                r.at = fiscenvo::rfc3339(time::OffsetDateTime::now_utc() - time::Duration::days(2));
+            }
+            link.last_checked_at = None;
+            fiscenvo::invoices::save(&st, &ctx, &mut s).await?;
+        }
+        Ok(axum::Json(json!({})))
+    }
+    let mut clock = w.owner.clone();
+    clock.app = Router::new()
+        .route("/api/companies/{cid}/links-age-test", post(age_links))
+        .route_layer(axum::middleware::from_fn_with_state(w.state.clone(), fiscenvo::auth::require_session))
+        .with_state(w.state.clone());
+    clock.ok("POST", &format!("{base}/links-age-test"), None).await;
+    let still_live = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(still_live["online_payment"]["retired"][0]["link_id"], "L-1");
+    clock.ok("POST", &format!("{base}/links-age-test"), None).await;
     // B cannot read A's link (here: it lost its site); A's link is still checked through A.
     let grant = |install: &str, granted: &[&str]| {
         (format!("{base}/plugins/{install}/permissions"), json!({ "granted": granted }))

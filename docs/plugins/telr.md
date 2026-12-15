@@ -84,7 +84,7 @@ and the Remote API authentication key.
   XML request and answer of the remote e-invoice but not its content type (the plugin sends `text/xml`)
   nor which recipient fields are mandatory.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at Telr; Fiscenvo
-  keeps checking it for a day. Cancel it in Telr's administration if needed.
+  keeps checking it until the provider reports a final status. Cancel it in Telr's administration if needed.
 - A paid answer without a readable transaction date is not recorded (the server log says so).
 - Refunds are not tested against Telr either: the Remote API documents a refund request but no refund
   answer (the plugin reads it like the documented payment answer), and whether it takes several partial

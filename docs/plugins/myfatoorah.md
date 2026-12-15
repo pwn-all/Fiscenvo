@@ -103,7 +103,7 @@ permissions (`webhooks.receive`, `jobs.background` and the critical `payments.re
 - An invoice without a due date gets the link expiry of your MyFatoorah profile; with one, the link lasts
   until the due date and at least 30 days, even if your profile's expiry is longer.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at MyFatoorah;
-  Fiscenvo keeps checking it for a day.
+  Fiscenvo keeps checking it until the provider reports a final status.
 - **Refunds not tested against MyFatoorah**: the tests use the examples of MyFatoorah's refund docs.
   What `GetRefundStatus` answers for an invoice without refunds is not documented; the plugin reads a `400`
   as "none". It is only asked after a first request whose answer was lost.

@@ -888,7 +888,8 @@ Accountants, admins and owners can remove a recorded payment. The removal is rec
 `invoice.payment_removed`. Online card payments (Stripe or a payment plugin) are recorded
 automatically when the provider reports them paid. Checking a pending refund cannot send it again.
 If a day passes without an answer, an owner or admin can check the provider's dashboard and record the
-outcome with a note.
+outcome with a note. Replacing a plugin link can leave the old one payable at the provider. Cancel it
+there too. The app keeps checking it for late payments until the provider confirms a final status.
 
 **Card payments paid out later (Stripe, the till's card terminal).** An owner or admin adds a **Payment provider
 balance** account in **Bank → Add account**, chooses the provider, how its fees are taxed (reverse charge for Stripe,

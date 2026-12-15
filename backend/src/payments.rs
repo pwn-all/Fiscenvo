@@ -49,8 +49,7 @@ pub struct OnlinePayment {
     pub active: bool,
     pub created_at: String,
     pub last_checked_at: Option<String>,
-    /// Links switched off in the last day: a Checkout session opened on one before can still be paid
-    /// (sessions live 24 h), so they are still reconciled.
+    /// Earlier links or sessions that may still receive a payment at the provider.
     pub retired: Vec<RetiredLink>,
     /// An on-demand provider's link: `url` is our pay page with `token`; `link_id`, `session_url`,
     /// `session_at` and `amount` are those of the last session a click made (none before the first).
@@ -88,8 +87,7 @@ impl OnlinePayment {
         }
     }
 
-    /// An on-demand link's current session ends (still checked for a day, as a retired link); the link
-    /// stays and the next click makes a new session.
+    /// Keep monitoring the previous session when a click needs a new one.
     fn end_session(&mut self) {
         if !self.link_id.is_empty() {
             let at = rfc3339(OffsetDateTime::now_utc());
@@ -101,7 +99,7 @@ impl OnlinePayment {
     }
 }
 
-/// Whether a retired link could still receive a payment at `at`. A link past that window is still
+/// Whether a link's first day after retirement is still running. A link past that window is still
 /// checked once more by a sync that starts after it closed, and only then forgotten.
 fn retired_recently(r: &RetiredLink, at: OffsetDateTime) -> bool {
     OffsetDateTime::parse(&r.at, &time::format_description::well_known::Rfc3339)
@@ -599,7 +597,7 @@ async fn remove_link(
     Ok(Json(s.to_json(None)))
 }
 
-/// Records paid Checkout Sessions of the invoice's active link and of links retired in the last day.
+/// Records receipts from the current link and any earlier links still being reconciled.
 /// Returns how many payments were added. `force = false` checks at most once a minute per invoice;
 /// `force = true` (before a new link is offered) also fails, after recording what it found, while an
 /// earlier link could not be checked, so the amount due is never taken from an inconclusive check. An
@@ -631,7 +629,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     // Paid (or authorised) receipts, from Stripe or a plugin.
     let started = OffsetDateTime::now_utc();
     let mut found: Vec<Receipt> = Vec::new();
-    let (mut unread, mut gone) = (HashSet::new(), HashSet::new());
+    let (mut unread, mut gone, mut finished) = (HashSet::new(), HashSet::new(), HashSet::new());
     // An unread link that may still have been paid: a new link must wait for it.
     let mut inconclusive = false;
     // The active Stripe link's error, returned once what the other links reported is saved.
@@ -663,8 +661,15 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
                     unread.insert((provider, link_id));
                 }
                 Ok((status, paid, settlement)) => {
+                    let terminal = matches!(
+                        status.as_str(),
+                        "expired" | "cancelled" | "canceled" | "rejected" | "closed" | "voided" | "declined" | "failed"
+                    );
+                    if terminal || paid.as_ref().is_some_and(|p| !p.3) {
+                        finished.insert((provider.clone(), link_id.clone()));
+                    }
                     closed |= link.on_demand
-                        && status != "pending"
+                        && terminal
                         && paid.is_none()
                         && (&provider, &link_id) == (&link.provider, &link.link_id);
                     found.extend(paid.map(|(reference, amount, date, authorized)| Receipt {
@@ -863,7 +868,12 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         // Forgotten only after a read that started once its payment window had closed.
         l.retired.retain(|r| {
             let key = (r.provider.clone(), r.link_id.clone());
-            !gone.contains(&key) && (retired_recently(r, started) || unread.contains(&key))
+            // Keep the first day for additional receipts even after a paid answer. A plugin
+            // link can remain payable for weeks, so a pending answer extends that window.
+            !gone.contains(&key)
+                && (retired_recently(r, started)
+                    || unread.contains(&key)
+                    || (r.provider.starts_with("plugin:") && !finished.contains(&key)))
         });
     }
     // The amount due changed (or the link was paid): switch off a link that no longer matches it.
@@ -1711,8 +1721,7 @@ pub fn retire_stale_link(s: &mut Stored) -> Option<String> {
         return (link.provider == "stripe" && session.starts_with("cs_")).then_some(session);
     }
     link.retire();
-    // shortcut: a plugin's link is only retired here (no cancel export yet); its provider keeps it
-    // payable, and a late payment is still found while the link is checked (a day).
+    // Plugins have no cancel export. Keep polling their links until the provider confirms closure.
     (link.provider == "stripe").then(|| link.link_id.clone())
 }
 

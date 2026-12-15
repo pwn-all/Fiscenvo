@@ -105,7 +105,7 @@ Mamo refunds that payment ([Refunds](../PLUGINS.md#refunds-to-the-original-payme
   number). Mamo's `Idempotency-Key` answers a repeat with `409` instead of the first link, so it would not
   help here and is not sent.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not deleted at Mamo; Fiscenvo
-  keeps checking it for a day. Delete it in the Mamo dashboard if needed.
+  keeps checking it until the provider reports a final status. Delete it in the Mamo dashboard if needed.
 - Refunds are not tested against Mamo either. Mamo reports one refund status per payment, not per
   refund: with several refunds on a payment, the plugin records ours on `success`, fails it only when it
   is the payment's one refund, and otherwise leaves it pending (check it in the Mamo dashboard). Mamo

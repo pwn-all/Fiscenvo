@@ -105,5 +105,5 @@ what it connects to, with no Tap logo. Tap publishes its own WooCommerce and Mag
 - After the expiry (30 days past the due date) the link answers `expired`: press *Pay online* again for a
   new one.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at Tap; Fiscenvo
-  keeps checking it for a day. Cancel it in Tap's dashboard if needed.
+  keeps checking it until the provider reports a final status. Cancel it in Tap's dashboard if needed.
 - A refund stays pending while Tap reports it `UNKNOWN` or `TIMED_OUT`; check it in Tap's dashboard.

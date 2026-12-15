@@ -86,7 +86,7 @@ On a credit note for an invoice paid through PayTabs: *Record refund* → *Refun
   sends a number with at most two, as the invoice examples do, so only two-decimal currencies are offered.
 - When the invoice has no customer email, PayTabs asks the payer for the billing details it misses.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at PayTabs; Fiscenvo
-  keeps checking it for a day. Cancel it in the PayTabs dashboard if needed.
+  keeps checking it until the provider reports a final status. Cancel it in the PayTabs dashboard if needed.
 - A paid invoice whose transaction has no readable amount or time is not recorded (the server log says so).
 - Refunds are not tested against PayTabs either. Its docs do not say what a query by a cart with no
   transactions answers; if it is an error, a refund whose first answer was lost stays pending until PayTabs

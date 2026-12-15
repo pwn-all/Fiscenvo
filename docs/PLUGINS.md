@@ -511,7 +511,7 @@ Stripe works the same way where `PLUGIN_KEY` is set, under the company's id inst
   A rejected, expired or cancelled session allows a new one. A `partially_captured` answer blocks
   replacement until the provider closes the transaction and reports the amount actually captured.
   A session made for an amount that is no longer due (a manual payment, a credit note) ends: it is still
-  checked for a day, and what it took beyond the amount due is never captured (audit
+  checked until the provider reports a final status, and an authorisation above the amount due is never captured (audit
   `payments.overpayment_skipped`).
 - **Limits.** 60 requests an hour per address to the pay page, 10 new sessions an hour per invoice, 30
   forced provider checks an hour per invoice from the page.
@@ -555,7 +555,8 @@ type Install = { id: string; plugin_id: string; name: string; version: string; d
 
 Limitations: compiled modules are cached per package (32 at most per instance), instances are not; a
 plugin's payment link (or an on-demand session) is not cancelled at its provider when a newer one replaces
-it (it is still checked for a day, like Stripe's); an authorised payment above the amount due is left
+it. Fiscenvo keeps checking until the provider reports a final status. Cancel old links at the provider
+to prevent further payments. An authorised payment above the amount due is left
 uncaptured for the admin to cancel at the provider; an action that stopped for a confirmation runs again from the start
 once confirmed, so its earlier, non-critical steps run twice; a refund stays `pending` (holding its amount)
 while its provider cannot be asked (switched off, uninstalled): after a day an owner or admin closes it by

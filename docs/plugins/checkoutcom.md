@@ -99,7 +99,7 @@ Checkout.com's own errors leave it pending and it is asked again.
 - Creating a link is not idempotent at Checkout.com: if the answer is lost, the retry makes a second link
   that nobody receives and that expires unpaid.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at Checkout.com;
-  Fiscenvo keeps checking it for a day. It expires on its own after 60 days.
+  Fiscenvo keeps checking it until the provider reports a final status. It expires on its own after 60 days.
 - A link that expires unpaid stays on the invoice: press *Pay online* again for a new one.
 
 ## Terms check
