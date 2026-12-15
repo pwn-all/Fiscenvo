@@ -7,7 +7,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime } from '#lib/format.ts';
 	import { downloadBlob } from '#lib/api.ts';
-	import { accept, ACCEPT, fileOf, link, LinkError, openLink, previewable, sha256Hex, size, upload, uploadProblem, type Link, type OpenLink, type SentFile } from '#lib/files.ts';
+	import { accept, ACCEPT, fileOf, link, LinkError, openLink, previewable, sha256Hex, size, uaepassBack, uaepassKey, upload, uploadProblem, type Link, type OpenLink, type SentFile } from '#lib/files.ts';
 	import LangSwitch from '#lib/components/LangSwitch.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
@@ -34,14 +34,34 @@
 		}
 	}
 
+	// Back from UAE PASS (`finish_callback_url` is this page, without the key): the key kept for this tab, the
+	// status passed on to the server, and the address made the link again.
+	let uaepassStatus = $state<string | null>(null);
 	onMount(async () => {
+		const q = new URLSearchParams(location.search);
+		const back = q.get('status') && q.get('signer_process_id');
+		const fragment = location.hash.slice(1) || (back ? (sessionStorage.getItem(uaepassKey(page.params.id!)) ?? '') : '');
 		try {
-			l = await link(page.params.id!, location.hash.slice(1));
+			l = await link(page.params.id!, fragment);
 		} catch {
 			return void (problem = 'bad');
 		}
+		if (back) {
+			history.replaceState(null, '', `${location.pathname}#${fragment}`);
+			try {
+				uaepassStatus = await uaepassBack(l, q.get('status')!, q.get('signer_process_id')!);
+				if (uaepassStatus === 'accepted') sessionStorage.removeItem(uaepassKey(page.params.id!));
+			} catch (e) {
+				if (!(e instanceof LinkError && e.code === 'signed')) uaepassStatus = 'error';
+			}
+		}
 		load();
 	});
+
+	function toUaepass(url: string) {
+		sessionStorage.setItem(uaepassKey(page.params.id!), location.hash.slice(1));
+		location.href = url;
+	}
 
 	function unlock(e: SubmitEvent) {
 		e.preventDefault();
@@ -198,7 +218,11 @@
 				{#if acceptedAt}
 					<div class="alert ok" role="status">{t('fl.pub.accepted', { date: dateTime(acceptedAt), company: p.company })}</div>
 				{:else if opened.status !== 'open'}
-					<div class="alert ok" role="status">{t('fl.pub.already', { date: dateTime(opened.done_at) })}</div>
+					<div class="alert ok" role="status">{p.uaepass_url ? t('fl.pub.uaepass_done', { company: p.company }) : t('fl.pub.already', { date: dateTime(opened.done_at) })}</div>
+				{:else if p.uaepass_url}
+					{#if uaepassStatus && uaepassStatus !== 'accepted'}<div class="alert warn" role="alert">{t('fl.pub.uaepass_not_done')}</div>{/if}
+					<p class="small muted">{t('fl.pub.uaepass_note')}</p>
+					<div class="row end"><button class="btn primary" onclick={() => toUaepass(p.uaepass_url!)}><Icon name="pen" size={18} />{t('fl.pub.uaepass_sign')}</button></div>
 				{:else}
 					<form class="stack" onsubmit={sign}>
 						<label class="stack tight" for="typed">{t('fl.pub.typed')}</label>

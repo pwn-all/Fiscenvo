@@ -182,8 +182,9 @@ async fn certification(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult
     let closed: Option<time::Date> = r.get("books_closed_until");
     let items = [
         ("adjusting_entries_only", r.get::<bool, _>("adjusting_entries_only"), "/accounting?tab=settings"),
-        ("official_build", crate::version::official() && sha.is_some(), "/settings?tab=security"),
-        ("vendor_metadata", vendor, "/settings?tab=security"),
+        // Settings → Preferences shows which build runs (About) and the key that signs return files.
+        ("official_build", crate::version::official() && sha.is_some(), "/settings?tab=preferences"),
+        ("vendor_metadata", vendor, "/settings?tab=preferences"),
         ("tax_calendar", r.get::<bool, _>("calendar"), "/settings?tab=tax"),
         ("trn", !profile.vat_registered || profile.trn.is_some(), "/settings?tab=company"),
         ("recent_backup", r.get::<bool, _>("backup"), "/settings?tab=data"),

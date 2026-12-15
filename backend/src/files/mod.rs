@@ -910,15 +910,25 @@ pub(crate) async fn archive_file(
 ) -> AppResult<Uuid> {
     let by = ctx.auth.name.clone();
     let version = VersionData { filename: name.into(), uploaded_by: by.clone(), signature: None };
-    if let Some(f) = load_all(st, ctx).await?.into_iter().find(|f| f.folder_id == Some(folder) && f.data.name == name) {
-        let mut tx = ctx.begin(&st.db).await?;
-        add_version_in(&mut tx, ctx, f.id, bytes, mime, &version).await?;
-        tx.commit().await?;
-        return Ok(f.id);
-    }
-    let date = Some(crate::invoices::today().to_string());
-    let data = FileData { name: name.into(), date, uploaded_by: by, ..Default::default() };
-    insert(st, ctx, Some(folder), &data, bytes, mime, &version).await
+    // Under the archive's lock (`archive_folder`), held to the commit: two copies at once make one file, two versions.
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tax-archive:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let id = match load_all(st, ctx).await?.into_iter().find(|f| f.folder_id == Some(folder) && f.data.name == name) {
+        Some(f) => {
+            add_version_in(&mut tx, ctx, f.id, bytes, mime, &version).await?;
+            f.id
+        }
+        None => {
+            let date = Some(crate::invoices::today().to_string());
+            let data = FileData { name: name.into(), date, uploaded_by: by, ..Default::default() };
+            insert_in(&mut tx, ctx, Some(folder), &data, bytes, mime, &version).await?
+        }
+    };
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// A bank file exactly as it left for the bank (a payment batch's pain.001 or CSV, a payroll run's WPS salary file in
@@ -1871,25 +1881,6 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         crate::audit(&st.db, Some(company), None, "file.expiry_reminder", json!({ "files": n }), "").await;
     }
     Ok(sent)
-}
-
-/// Stores a signed PDF as the file's newest version. The signature evidence is sealed on that version.
-pub async fn add_signed_version(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    file: Uuid,
-    bytes: &[u8],
-    signature: Value,
-) -> AppResult<Uuid> {
-    ctx.require(Role::Accountant)?;
-    let tree = Tree::load(st, ctx, false).await?;
-    let _ = load(st, ctx, &tree, file, true).await?;
-    let version =
-        VersionData { filename: "signed.pdf".into(), uploaded_by: ctx.auth.name.clone(), signature: Some(signature) };
-    let mut tx = ctx.begin(&st.db).await?;
-    let vid = add_version_in(&mut tx, ctx, file, bytes, "application/pdf", &version).await?;
-    tx.commit().await?;
-    Ok(vid)
 }
 
 #[cfg(test)]

@@ -118,7 +118,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - An ASP connector: a built-in sandbox, native adapters for A-Cube and Flick Network (accredited ASPs with
   public APIs), plus a [vendor-neutral HTTP bridge](docs/E-INVOICING.md#bridge-protocol-http-provider)
   with idempotent retries. Optionally (owner's choice) Flick's signed and A-Cube's status webhooks are applied
-  at once: the server only learns which document changed and asks the provider itself.
+  at once: the server only learns which document changed and asks the provider itself. With A-Cube, the
+  company's registration there (status, the registry data A-Cube holds, Peppol capabilities) is shown and its
+  capabilities can be published again.
 - **Transmission on record**: e-invoices are sent as they are issued, queued and sent again while the provider
   does not answer, and checked until they are delivered to the buyer and reported to the FTA (two separate
   tracks); refused ones are corrected under their number, accepted ones are cancelled by a credit note and
@@ -148,7 +150,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Your phase and deadlines**: the go-live date follows the revenue of your last financial year in the books (or
   as entered), with government, consumer-only, voluntary and pilot cases and a readiness checklist; every
   e-invoice gets its deadline (14 days, 14 business days if not registered), with a worklist of late documents
-  and the penalties at stake under Cabinet Decision 173/2026
+  and the penalties at stake under Cabinet Decision 173/2026; the ASP appointment and go-live dates of your phase
+  are reminded on the dashboard and by email 90, 30 and 7 days before
   ([details](docs/E-INVOICING.md#your-phase-and-go-live)).
 - **Excluded transactions** (MD 197/2026: within your VAT group until 2028, exempt financial services, airline
   and sovereign cases) are not sent unless you choose to, and changes of registered data get their FTA and ASP
@@ -179,9 +182,13 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   FTA-approved percentage can replace it ([details](docs/TAX-FILING.md#partial-exemption)).
 - **VAT groups and special periods**: the representative company of the VAT group prepares a single VAT return and a
   single FTA Audit File from the books of all its member companies. Sales between the member companies are outside the
-  scope of VAT and stay out of e-invoicing until 2028. VAT periods assigned by the FTA (first, final and annual) are
+  scope of VAT and stay out of e-invoicing until 2028. Companies can join later, and a member can join or leave on a
+  day the FTA sets within a period (its own return takes the rest); the representative's input VAT deferral setting
+  applies to every member. VAT periods assigned by the FTA (first, final and annual) are
   supported, and a shorter tax year gets a proportional actual-use threshold. E-commerce supplies above AED 100
-  million are reported per emirate of receipt ([details](docs/TAX-FILING.md#vat-groups)).
+  million are reported per emirate of receipt. Members with other owners can grant the representative a revocable
+  access for the group return, so it is prepared without every owner signed in
+  ([details](docs/TAX-FILING.md#vat-groups)).
 - **Receipt scanning on the device.** A photo of a receipt fills the expense form: supplier, TRN, date, number,
   net amount, VAT, category and VAT treatment, with 5% and net + VAT = total checks.
   - Open-source OCR (Tesseract.js) runs in the browser, plus Chrome's built-in AI when it is available.
@@ -225,8 +232,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Files** for the company's documents: folders limited to an area or to named people, versions, tags,
   search, links to customers, invoices, expenses, employees, projects, deals and contracts (shown on the
   record), retention per folder (5, 7, 10 or 15 years) that blocks deletion, encrypted share links with
-  expiry and password, simple e-signature requests with a signed copy and audit trail, and document
-  requests with deadlines and reminders ([details](docs/FILES.md)).
+  expiry and password, simple e-signature requests with a signed copy and audit trail, qualified signatures
+  with UAE PASS for PDFs (the company's own UAE PASS client), and document requests with deadlines and reminders
+  ([details](docs/FILES.md)).
 - A **VAT 201 return prefilled** in EmaraTax box order (1a–14), with adjustments, automatic data checks and an
   **accountant checklist**. "Request review" emails the team asking them to confirm everything is in place;
   approval freezes a snapshot; *Mark as filed* locks the period, serialised with every write into it. Excel (XLSX),
@@ -288,7 +296,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     Tax Group's aggregated statements; Excel and PDF, sealed; a warning when audited statements are required (MD
     84/2025).
 - **After filing**: an **FTA account** with what each return owes, payments (recorded or from the bank line), the
-  late-payment penalty estimate (14% a year, monthly), credits with their five-year lapse, the FTA's offsets and refund
+  late-payment penalty estimate (14% a year, monthly; the earlier 2% and 4% a month before 14 April 2026, as for a
+  disclosure's penalty), credits with their five-year lapse, the FTA's offsets and refund
   applications. **Voluntary disclosures** start from the last declared figures and include recalculated Corporate Tax
   credits, the 20-business-day deadline, the penalty and sealed exports. Earlier Corporate Tax and Excise returns
   can be corrected up to AED 10,000. The **tax archive** keeps each filed period's audit file and return files
@@ -506,7 +515,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - UBL / PINT AE import with arithmetic and buyer checks (a failed one is booked only with a reason) and
     duplicate detection;
   - converted line by line, each line in the VAT box of its category, with the recipient's VAT on reverse-charge
-    lines and the received date deciding the VAT period;
+    lines and the received date deciding the VAT period; lines are matched to your items by GTIN or supplier item
+    code and bill that item's purchase order line;
   - a **sealed inbox** for providers that the server cannot read until a member opens it.
 
 **AI everywhere, with full control**
@@ -660,7 +670,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   branding.
 - Roles: owner, admin, accountant, viewer, cashier (point of sale only), employee (own expense claims only).
   Invite by link; revoke instantly.
-- **Access per area**: owners and admins narrow one member's access to each of 13 areas (sales, bank,
+- **Access per area**: owners and admins narrow one member's access to each of 17 areas (sales, bank,
   payroll, tax…) to view only or no access, never above the role. Enforced on the server for the app, API
   tokens, AI connectors and the assistant; audited ([details](docs/SECURITY-MODEL.md#access-per-area)).
 - **Your own mail server**: owners and admins can send the company's mail through its SMTP server, with

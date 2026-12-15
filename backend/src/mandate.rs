@@ -371,19 +371,27 @@ fn base_date(s: &Stored) -> Option<Date> {
 }
 
 /// The last day to issue and transmit `s` as an e-invoice (MD 243/2025 Art. 6(4)-(5) as amended by MD 197/2026). A
-/// registrant (and a self-billed document, both parties being registrants: Art. 9) within the VAT law's timeline: a tax
-/// invoice 14 days from its date of supply (Decree-Law Art. 67(1)), a summary one 14 days after the month of supply
-/// (Executive Regulation Art. 59(13)(b)), a tax credit note 14 days from the event it records (Art. 62(2)). Anyone else
-/// 14 Business Days from the Date of Business Transaction, the earlier of the transaction and its payment.
+/// registrant's tax document (and a self-billed one, both parties being registrants: Art. 9) within the VAT law's
+/// timeline: a tax invoice 14 days from its date of supply (Decree-Law Art. 67(1)), a summary one 14 days after the
+/// month of supply (Executive Regulation Art. 59(13)(b)), a tax credit note 14 days from the event it records (Art.
+/// 62(2)). The VAT law sets no timeline for a document that is no tax document (480, 81: only exempt or out-of-scope
+/// lines), so it, and anyone else's, is due 14 Business Days from the Date of Business Transaction, the earlier of the
+/// transaction and its payment (14 days before MD 197/2026 came into force on 1 October 2026).
 pub fn deadline(s: &Stored, h: &Holidays) -> Option<Date> {
     let base = base_date(s)?;
+    let tax_document = !matches!(s.doc.type_code.as_deref(), Some("480" | "81"));
     let registrant = s.kind == "self_billed" || s.doc.seller.as_ref().is_some_and(|p| p.vat_registered);
-    if registrant {
+    if registrant && tax_document {
         let summary = !s.doc.input.credit() && s.doc.input.flag(pint_ae::FLAG_SUMMARY);
         return Some(if summary { month_end(base) } else { base } + Duration::days(14));
     }
     let paid = s.doc.payments.iter().filter(|p| p.applied_with.is_none()).filter_map(|p| v::parse_date(&p.date)).min();
-    Some(filings::business_days_after(h, paid.map_or(base, |p| p.min(base)), 14))
+    let transaction = paid.map_or(base, |p| p.min(base));
+    Some(if transaction < date!(2026 - 10 - 01) {
+        transaction + Duration::days(14)
+    } else {
+        filings::business_days_after(h, transaction, 14)
+    })
 }
 
 /// The days a tax invoice or tax credit note was issued after the VAT law's period (Decree-Law Art. 67(1), 62(2);
@@ -928,6 +936,71 @@ async fn readiness(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
     Ok(Json(json!({ "checklist": checklist, "company": own, "customers": customers, "items": items })))
 }
 
+/// The provider and go-live dates of the company's phase still ahead on `today`, the provider's until it is appointed:
+/// the dashboard's notices and the reminder emails. The provider's notice says whose date it is (MD 244/2025 Art.
+/// 5(1)(a)-(c) as amended by MD 66/2026); the second phase keeps the original code.
+fn deadlines(p: &Profile, s: &Scope, today: Date) -> Vec<(&'static str, Date)> {
+    let mut out = Vec::new();
+    if let Some(by) = s.asp_by.filter(|by| today <= *by && p.asp_appointed_on.is_none()) {
+        let code = match s.phase {
+            "large" => "einvoicing_asp_deadline_large",
+            "government" => "einvoicing_asp_deadline_government",
+            _ => "einvoicing_asp_deadline",
+        };
+        out.push((code, by));
+    }
+    out.extend(s.mandatory_from.filter(|d| today <= *d).map(|d| ("einvoicing_golive", d)));
+    out
+}
+
+/// The reminder due `today` for a date: 90, 30 and 7 days before it, each stage once (`automate`).
+fn stage(due: Date, today: Date) -> Option<&'static str> {
+    let left = (due - today).whole_days();
+    [(7, "due_7"), (30, "due_30"), (90, "due_90")].into_iter().find(|(t, _)| (0..=*t).contains(&left)).map(|(_, s)| s)
+}
+
+/// Emails owners and admins of the provider and go-live dates ahead (`deadlines`) 90, 30 and 7 days before each, once
+/// per stage (`reminder_log`), unless the company turned reminders off (Settings → Tax). Runs in `automation/run`:
+/// the profile is sealed.
+pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let today = filings::today();
+    let on: bool =
+        sqlx::query_scalar("SELECT reminders FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    if st.mailer.is_none() || !on || today > date!(2027 - 10 - 01) {
+        return Ok(json!({ "sent": 0 }));
+    }
+    let p = load(st, ctx).await?;
+    if p.phase == "b2c_only" {
+        return Ok(json!({ "sent": 0 }));
+    }
+    let s = decide(&p, if p.phase == "auto" { Some(recent_revenue(st, ctx, &p).await?) } else { None });
+    let mut sent = 0;
+    for (code, due) in deadlines(&p, &s, today) {
+        let Some(stage) = stage(due, today) else { continue };
+        let fresh = sqlx::query(
+            "INSERT INTO reminder_log (company_id, kind, period_start, stage) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        )
+        .bind(ctx.id)
+        .bind(code)
+        .bind(due)
+        .bind(stage)
+        .execute(&st.db)
+        .await?
+        .rows_affected()
+            == 1;
+        if !fresh {
+            continue;
+        }
+        let link = format!("{}/c/{}/settings?tab=einvoicing", st.cfg.public_url, ctx.id);
+        let (subject, body) = crate::mail::einvoicing_deadline(code, &due.to_string(), &link);
+        crate::mail::send_later(st, crate::tax_account::admins(&st.db, ctx.id).await?, subject, body);
+        ctx.audit(&st.db, "einvoicing.reminder_sent", json!({ "kind": code, "date": due.to_string(), "stage": stage }))
+            .await;
+        sent += 1;
+    }
+    Ok(json!({ "sent": sent }))
+}
+
 /// The dashboard's e-invoicing notices (`filings::overview_data`): the provider and go-live dates until they pass,
 /// for a company subject to the mandate; and each change of registered data to report, with its deadline.
 pub async fn notices(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<Vec<Value>> {
@@ -936,11 +1009,8 @@ pub async fn notices(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<
     // The last of these dates is a Government Entity's go-live: past it, the phase is not read at all.
     if today <= date!(2027 - 10 - 01) && p.phase != "b2c_only" {
         let s = decide(&p, if p.phase == "auto" { Some(recent_revenue(st, ctx, &p).await?) } else { None });
-        if let Some(by) = s.asp_by.filter(|by| today <= *by && p.asp_appointed_on.is_none()) {
-            out.push(json!({ "code": "einvoicing_asp_deadline", "date": by.to_string() }));
-        }
-        if let Some(live) = s.mandatory_from.filter(|d| today <= *d) {
-            out.push(json!({ "code": "einvoicing_golive", "date": live.to_string() }));
+        for (code, d) in deadlines(&p, &s, today) {
+            out.push(json!({ "code": code, "date": d.to_string() }));
         }
     }
     let open: Vec<&DataChange> = p.changes.iter().filter(|c| c.asp_notified_on.is_none()).collect();
@@ -994,6 +1064,46 @@ mod tests {
         let early = Profile { voluntary_from: Some("2026-09-01".into()), ..Default::default() };
         let s = decide(&early, revenue("10000000"));
         assert_eq!((s.live_from, s.mandatory_from), (Some(date!(2026 - 09 - 01)), Some(date!(2027 - 07 - 01))));
+    }
+
+    /// The provider's notice and email name the phase whose date it is; each date is reminded of 90, 30 and 7 days
+    /// before, and nothing after it.
+    #[test]
+    fn deadlines_name_the_phase_and_remind_in_stages() {
+        let gov = Profile { phase: "government".into(), ..Default::default() };
+        let today = date!(2026 - 12 - 15);
+        assert_eq!(
+            deadlines(&gov, &decide(&gov, None), today),
+            [
+                ("einvoicing_asp_deadline_government", date!(2027 - 03 - 31)),
+                ("einvoicing_golive", date!(2027 - 10 - 01))
+            ]
+        );
+        let auto = Profile::default();
+        let standard = decide(&auto, revenue("49999999.99"));
+        assert_eq!(deadlines(&auto, &standard, today)[0], ("einvoicing_asp_deadline", date!(2027 - 03 - 31)));
+        let large = decide(&auto, revenue("50000000.00"));
+        assert_eq!(
+            deadlines(&auto, &large, date!(2026 - 10 - 30)),
+            [("einvoicing_asp_deadline_large", date!(2026 - 10 - 30)), ("einvoicing_golive", date!(2027 - 01 - 01))]
+        );
+        assert_eq!(deadlines(&auto, &large, date!(2026 - 10 - 31)), [("einvoicing_golive", date!(2027 - 01 - 01))]);
+        let appointed = Profile { asp_appointed_on: Some("2026-12-01".into()), ..gov.clone() };
+        assert_eq!(
+            deadlines(&appointed, &decide(&appointed, None), today),
+            [("einvoicing_golive", date!(2027 - 10 - 01))]
+        );
+
+        let due = date!(2027 - 03 - 31);
+        let on = |d: Date| stage(due, d);
+        assert_eq!(on(due - Duration::days(91)), None);
+        assert_eq!(on(due - Duration::days(90)), Some("due_90"));
+        assert_eq!(on(due - Duration::days(31)), Some("due_90"));
+        assert_eq!(on(due - Duration::days(30)), Some("due_30"));
+        assert_eq!(on(due - Duration::days(8)), Some("due_30"));
+        assert_eq!(on(due - Duration::days(7)), Some("due_7"));
+        assert_eq!(on(due), Some("due_7"));
+        assert_eq!(on(due + Duration::days(1)), None);
     }
 
     #[test]
@@ -1061,6 +1171,18 @@ mod tests {
         let mut paid = unregistered.clone_for_test();
         paid.doc.payments.push(Payment { date: "2027-03-16".into(), ..Default::default() });
         assert_eq!(deadline(&paid, &Holidays::default()), Some(date!(2027 - 04 - 05)));
+        // A registrant's invoice that is no tax invoice (only exempt lines, 480) or its credit note (81): Business
+        // Days too, as the VAT law sets no timeline for it.
+        let mut exempt = doc("invoice", "2027-03-18", None, true);
+        exempt.doc.type_code = Some("480".into());
+        assert_eq!(deadline(&exempt, &h), Some(date!(2027 - 04 - 08)));
+        exempt.doc.type_code = Some("380".into());
+        assert_eq!(deadline(&exempt, &h), Some(date!(2027 - 04 - 01)));
+        // Before 1 October 2026 (MD 197/2026) the 14 days were calendar days.
+        let early = doc("invoice", "2026-09-30", None, false);
+        assert_eq!(deadline(&early, &h), Some(date!(2026 - 10 - 14)));
+        let first = doc("invoice", "2026-10-01", None, false);
+        assert_eq!(deadline(&first, &Holidays::default()), Some(date!(2026 - 10 - 21)));
     }
 
     impl Stored {

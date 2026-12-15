@@ -35,6 +35,30 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/invoices/{id}/einvoice/correct", post(correct))
         .route("/api/companies/{cid}/invoices/{id}/reissue", post(reissue))
         .route("/api/companies/{cid}/einvoicing/webhook", get(get_hook).put(put_hook))
+        .route("/api/companies/{cid}/einvoicing/registration", get(get_registration))
+        .route("/api/companies/{cid}/einvoicing/registration/sync", post(sync_registration))
+}
+
+/// Settings → E-invoicing, "Registration at the provider" (docs/E-INVOICING.md "A-Cube"): the company as the provider
+/// has it registered (A-Cube's legal entity: onboarding status, registry data, Peppol capabilities), read on request.
+/// `{ "provider", "registration": null }` when the provider's API shows none.
+async fn get_registration(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let s = load_asp(&st, &ctx).await?;
+    let registration = crate::asp::registration(&st, &s, &ctx.profile(&st.db).await?).await?;
+    Ok(Json(json!({ "provider": s.provider, "registration": registration })))
+}
+
+/// Has the provider publish the company's Peppol capabilities again (A-Cube's `sync`), e.g. once a change of
+/// registered data is confirmed. Audited `einvoicing.capabilities_published`.
+async fn sync_registration(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let s = load_asp(&st, &ctx).await?;
+    let profile = ctx.profile(&st.db).await?;
+    crate::asp::republish(&st, &s, &profile).await?;
+    ctx.audit(&st.db, "einvoicing.capabilities_published", json!({ "provider": s.provider })).await;
+    let registration = crate::asp::registration(&st, &s, &profile).await?;
+    Ok(Json(json!({ "provider": s.provider, "registration": registration })))
 }
 
 /// Attempts kept on a document (the oldest go first).

@@ -163,7 +163,7 @@
 	{:else}
 		<div class="page-head">
 			<div class="stack tight">
-				<a href="/c/{cid}/supplier-payments" class="small">← {t('spay.title')}</a>
+				<a href="/c/{cid}/supplier-payments" class="small"><span class="back-arrow">←</span> {t('spay.title')}</a>
 				<div class="row">
 					<h1 class="mono">{batch.number}</h1>
 					<span class="badge {tone(batch.status)}">{tc('spay.st', batch.status)}</span>

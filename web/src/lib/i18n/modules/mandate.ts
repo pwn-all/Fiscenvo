@@ -126,11 +126,17 @@ export const en = {
 	'notice.einvoice_late': 'E-invoices past their deadline and not transmitted: {n}.',
 	'notice.einvoicing_fta_update': 'Deadline {date}: report the change of your registered data to the Federal Tax Authority.',
 	'notice.einvoicing_asp_update': 'Deadline {date}: tell your e-invoicing provider about the change the Federal Tax Authority confirmed.',
+	'notice.einvoicing_asp_deadline_large': 'Appoint an e-invoicing service provider (ASP) by {date} (businesses with Revenue of AED 50M or more).',
+	'notice.einvoicing_asp_deadline_government': 'Appoint an e-invoicing service provider (ASP) by {date} (Government Entities).',
 	'chk.invoice_issued_late': 'Tax invoices issued more than 14 days after the date of supply (AED 2,500 a case)',
 	'chk.credit_note_issued_late': 'Tax credit notes issued more than 14 days after the event they record (AED 2,500 a case)',
 	'chk.expense_reverse_charge_no_vat': 'Reverse-charge purchases without the VAT you account for',
 	'err.blocking_checks': 'The checks of this e-invoice failed: give a reason for recording it anyway.',
 	'err.excluded': 'This transaction is excluded from e-invoicing; send it voluntarily if you want to.',
+	'mnd.submit_q': 'Send this e-invoice to your provider?',
+	'mnd.submit_body': 'Your provider transmits it to the buyer and reports its tax data to the FTA. Live transmission cannot be undone.',
+	'mnd.voluntary_q': 'Send this excluded transaction as an e-invoice?',
+	'mnd.voluntary_body': 'Once sent, it follows the e-invoicing rules like a required e-invoice, without the penalties (Ministerial Decision 243/2025, Article 4(3)). Sending cannot be undone.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -259,9 +265,15 @@ export const ar: Record<keyof typeof en, string> = {
 	'notice.einvoice_late': 'الفواتير الإلكترونية التي تجاوزت موعدها النهائي ولم يتم إرسالها: {n}.',
 	'notice.einvoicing_fta_update': 'الموعد النهائي {date}: أبلغ الهيئة الاتحادية للضرائب بتغيير بياناتك المسجلة.',
 	'notice.einvoicing_asp_update': 'الموعد النهائي {date}: أبلغ مزود خدمة الفواتير الإلكترونية الخاص بك بالتغيير الذي أكدته هيئة الضرائب الاتحادية.',
+	'notice.einvoicing_asp_deadline_large': 'Appoint an e-invoicing service provider (ASP) by {date} (businesses with Revenue of AED 50M or more).',
+	'notice.einvoicing_asp_deadline_government': 'Appoint an e-invoicing service provider (ASP) by {date} (Government Entities).',
 	'chk.invoice_issued_late': 'الفواتير الضريبية الصادرة بعد مرور أكثر من 14 يومًا على تاريخ التوريد (2,500 درهم إماراتي لكل حالة)',
 	'chk.credit_note_issued_late': 'إشعارات دائنة للائتمان الضريبي الصادرة بعد مرور أكثر من 14 يومًا على الحدث الذي تسجله (2,500 درهم إماراتي لكل حالة)',
 	'chk.expense_reverse_charge_no_vat': 'مشتريات بنظام العكس الضريبي بدون ضريبة القيمة المضافة التي تقوم بإدراجها في حساباتك',
 	'err.blocking_checks': 'فشلت عمليات التحقق الخاصة بهذه الفاتورة الإلكترونية: أدخل سببًا لتسجيلها على أي حال.',
 	'err.excluded': 'هذه المعاملة مستثناة من الفواتير الإلكترونية؛ يمكنك إرسالها طواعيةً إذا رغبت في ذلك.',
+	'mnd.submit_q': 'Send this e-invoice to your provider?',
+	'mnd.submit_body': 'Your provider transmits it to the buyer and reports its tax data to the FTA. Live transmission cannot be undone.',
+	'mnd.voluntary_q': 'Send this excluded transaction as an e-invoice?',
+	'mnd.voluntary_body': 'Once sent, it follows the e-invoicing rules like a required e-invoice, without the penalties (Ministerial Decision 243/2025, Article 4(3)). Sending cannot be undone.',
 };

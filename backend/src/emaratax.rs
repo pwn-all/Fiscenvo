@@ -71,8 +71,8 @@ const QUESTIONS: [(&str, &str, [Button; 2]); 2] = [
 
 /// `template` (the blank VAT 201 template from EmaraTax) with every box's amount, VAT and adjustment from `figures` (an
 /// approved return in its current form, `filings::current_form`) and the refund and profit margin scheme answers. Only
-/// the input cells, the answers' buttons and the workbook's "recalculate on open" change: every other part stays byte
-/// for byte. `422 file: template_unrecognised` for any other file; `409 template_out_of_range` for a figure the
+/// the input cells, the totals' cached values, the answers' buttons and the workbook's "recalculate on open" change:
+/// every other part stays byte for byte. `422 file: template_unrecognised` for any other file; `409 template_out_of_range` for a figure the
 /// template's own validation refuses.
 pub fn fill_vat201(template: &[u8], figures: &Value) -> AppResult<Vec<u8>> {
     let writes = writes(figures)?;
@@ -209,12 +209,76 @@ fn fill_sheet(sheet: &str, strings: Option<&str>, styles: &str, writes: &[(Strin
         let s = c.attribute("s").map(|_| format!(" s=\"{style}\"")).unwrap_or_default();
         edits.push((c.range(), format!("<c r=\"{r}\"{s}><v>{v}</v></c>")));
     }
+    // The totals' cached values, so a reader that does not recalculate sees them too (Excel recalculates on open).
+    let written: HashMap<&str, Decimal> =
+        writes.iter().filter_map(|(r, v)| Some((r.as_str(), v.parse().ok()?))).collect();
+    for c in cells.values() {
+        let Some(f) = c.children().find(|n| n.has_tag_name("f")).and_then(|f| f.text()) else { continue };
+        let (Some(v), Some(x)) = (c.children().find(|n| n.has_tag_name("v")), evaluate(f, &cells, &written, 0)) else {
+            continue;
+        };
+        edits.push((v.range(), format!("<v>{}</v>", round2(x))));
+    }
     edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
     let mut out = sheet.to_string();
     for (range, cell) in edits {
         out.replace_range(range, &cell);
     }
     Some(out)
+}
+
+/// The value of formula `f`, when it only adds and subtracts cells (`H54-H56`, `-(O13+O15)`): a cell is what `written`
+/// puts there, its own formula's value, or its number (an empty or missing cell 0). `None` for anything else, a text
+/// cell or a chain deeper than ten formulas: its cached value then stays as it was.
+fn evaluate(
+    f: &str,
+    cells: &HashMap<&str, roxmltree::Node>,
+    written: &HashMap<&str, Decimal>,
+    depth: u8,
+) -> Option<Decimal> {
+    if depth > 10 {
+        return None;
+    }
+    let cell = |r: &str| -> Option<Decimal> {
+        if let Some(x) = written.get(r) {
+            return Some(*x);
+        }
+        let Some(c) = cells.get(r) else { return Some(Decimal::ZERO) };
+        if let Some(f) = c.children().find(|n| n.has_tag_name("f")).and_then(|f| f.text()) {
+            return evaluate(f, cells, written, depth + 1);
+        }
+        if c.attribute("t").is_some_and(|t| t != "n") {
+            return None;
+        }
+        c.children()
+            .find(|n| n.has_tag_name("v"))
+            .and_then(|v| v.text())
+            .map_or(Some(Decimal::ZERO), |v| v.trim().parse().ok())
+    };
+    // Terms with their signs: a leading `-(…)` negates the sum inside it.
+    let (negated, body) = match f.trim().strip_prefix("-(").and_then(|b| b.strip_suffix(')')) {
+        Some(b) => (true, b),
+        None => (false, f.trim()),
+    };
+    let reference = |t: &str| {
+        let letters = t.bytes().take_while(u8::is_ascii_uppercase).count();
+        (1..=3).contains(&letters) && t.len() > letters && t.bytes().skip(letters).all(|b| b.is_ascii_digit())
+    };
+    let (mut total, mut sign, mut term) = (Decimal::ZERO, Decimal::ONE, String::new());
+    for (i, ch) in body.chars().chain(['+']).enumerate() {
+        match ch {
+            '+' | '-' if term.is_empty() && !(i == 0 && ch == '-') => return None,
+            '+' | '-' => {
+                if !term.is_empty() {
+                    total += sign * if reference(&term) { cell(&term)? } else { return None };
+                }
+                (sign, term) = (if ch == '-' { -Decimal::ONE } else { Decimal::ONE }, String::new());
+            }
+            c if c.is_ascii_alphanumeric() => term.push(c),
+            _ => return None,
+        }
+    }
+    Some(if negated { -total } else { total })
 }
 
 /// A part name as Office writes them (`xl/_rels/workbook.xml.rels`, `[Content_Types].xml`): relative, no `..`, no
@@ -398,14 +462,31 @@ mod tests {
         for (r, v) in want {
             assert_eq!(new[r].1.as_deref(), Some(v), "{r}");
         }
-        // Boxes 2 and 6 (EmaraTax's), box 10's adjustment and the totals' formulas are left as they were.
+        // The totals' formulas stay; their cached values are what they add up to (boxes 2 and 6 and box 10's
+        // adjustment, EmaraTax's or absent, count as the template has them: 0).
+        let totals = [
+            ("H39", "80572.50"),
+            ("K39", "928.63"),
+            ("N39", "-40.01"),
+            ("H49", "7872.50"),
+            ("K49", "393.63"),
+            ("N49", "-25.50"),
+            ("H54", "888.62"),
+            ("H56", "368.13"),
+            ("H58", "520.49"),
+        ];
+        for (r, v) in totals {
+            assert_eq!(new[r].1.as_deref(), Some(v), "{r}");
+            assert!(after[new[r].0.clone()].contains("<f>") && before[old[r].0.clone()].contains("<v>0</v>"), "{r}");
+        }
+        // Boxes 2 and 6 (EmaraTax's) and box 10's adjustment are left as they were.
         for (r, (_, v)) in &old {
-            if !want.iter().any(|(w, _)| w == r) {
+            if !want.iter().chain(&totals).any(|(w, _)| w == r) {
                 assert_eq!(&new[r].1, v, "{r}");
             }
         }
         let mut restored = after.clone();
-        let mut written: Vec<&str> = want.iter().map(|(r, _)| *r).collect();
+        let mut written: Vec<&str> = want.iter().chain(&totals).map(|(r, _)| *r).collect();
         written.sort_by_key(|r| std::cmp::Reverse(new[*r].0.start));
         for r in written {
             restored.replace_range(new[r].0.clone(), &before[old[r].0.clone()]);
@@ -425,6 +506,24 @@ mod tests {
         }
         // A filled file filled again with the same return: the same parts.
         assert_eq!(parts(&fill_vat201(&filled, &figures(false, false)).unwrap()), parts(&filled));
+    }
+
+    /// Only sums and differences of cells are worked out; anything else, a text cell or a loop keeps its cached value.
+    #[test]
+    fn totals_are_worked_out_from_cells_only() {
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1"><v>2.5</v></c><c r="B1" t="s"><v>0</v></c>
+            <c r="C1"><f>C2+A1</f><v>0</v></c></row><row r="2"><c r="C2"><f>C1</f><v>0</v></c></row></sheetData></worksheet>"#;
+        let doc = roxmltree::Document::parse(sheet).unwrap();
+        let cells: HashMap<&str, roxmltree::Node> =
+            doc.descendants().filter(|n| n.has_tag_name("c")).map(|c| (c.attribute("r").unwrap(), c)).collect();
+        let written = HashMap::from([("D1", Decimal::new(100, 0))]);
+        let eval = |f: &str| evaluate(f, &cells, &written, 0);
+        assert_eq!(eval("A1+D1-Z9"), Some(Decimal::new(1025, 1)), "a missing cell is 0");
+        assert_eq!(eval("-(A1+D1)"), Some(Decimal::new(-1025, 1)));
+        assert_eq!(eval("-A1"), Some(Decimal::new(-25, 1)));
+        for f in ["A1*2", "SUM(A1)", "A1+5", "A1--D1", "A1+", "$A$1", "B1+A1", "C1", ""] {
+            assert_eq!(eval(f), None, "{f}");
+        }
     }
 
     /// The refund and profit margin scheme answers: the linked cell and the checked button, in the control part and in

@@ -4,7 +4,7 @@
 	// the data e-invoices still miss, and changes of registered data to report to the FTA and the provider.
 	import { onMount } from 'svelte';
 	import { get, put } from '#lib/api.ts';
-	import { fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
@@ -74,13 +74,16 @@
 		told = Object.fromEntries(p.changes.map((c) => [c.id, { fta: c.fta_confirmed_on ?? '', asp: c.asp_notified_on ?? '', evidence: c.evidence ?? '' }]));
 	}
 
+	let failed = $state('');
 	async function load() {
 		try {
 			const [p, r] = await Promise.all([get<{ profile: Profile; scope: Scope }>(`${base}/einvoicing/profile`), get<Readiness>(`${base}/einvoicing/readiness`)]);
 			fill(p);
 			ready = r;
+			failed = '';
 		} catch (e) {
-			toastError(e);
+			if (scope) toastError(e);
+			else failed = errorText(e);
 		}
 	}
 	onMount(load);
@@ -140,7 +143,9 @@
 		<h2>{t('mnd.title')}</h2>
 		<p class="small muted">{t('mnd.intro')}</p>
 	</div>
-	{#if !scope}
+	{#if failed}
+		<div class="alert danger row between wrap" role="alert">{failed}<button class="btn sm" onclick={load}>{t('common.retry')}</button></div>
+	{:else if !scope}
 		<div class="skeleton" style="height: 96px"></div>
 	{:else}
 		<div class="facts">

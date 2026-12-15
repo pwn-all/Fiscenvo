@@ -56,12 +56,14 @@ removed.
 
 **Unrealised profit on stock (accrual basis).** Goods one member sells to another stay inside the group until the
 buyer sells them on. When the buyer receives them into stock with a receipt linked to its purchase of the seller's
-invoice (same document number, and receipts covering the purchase's whole net amount), the report puts the seller's
-cost of sales back and takes the margin still held in the buyer's stock out of inventory and profit. Each sale or
-delivery by the buyer outside the group releases its weighted-average share of that margin. Example (scenario test
+invoice (same document number, receipts up to the purchase's net amount), the report puts the seller's cost of sales
+back and takes the margin still held in the buyer's stock out of inventory and profit; a purchase received in part
+traces each receipt's share of the seller's cost, and what is not received yet stays out of the group's profit and
+stock (goods on their way, among the elimination differences) until its receipt. Each sale or delivery by the buyer outside the group releases its weighted-average share of that
+margin. Example (scenario test
 `intercompany_margin_follows_the_billed_receipt_until_resale`): goods costing AED 80 sold to the other member for
 AED 100 carry at AED 80 in the group's stock and no profit; when the buyer resells them outside the group, the group's
-profit includes the AED 20 in that period. Not traced: a purchase only partly received into stock, returns, and goods
+profit includes the AED 20 in that period. Not traced: receipts beyond the purchase's net amount, returns, and goods
 sold on to a third member (their margin stays deferred).
 
 **Intercompany reconciliation.** On the group page, **Intercompany reconciliation** (as at the report's end date)

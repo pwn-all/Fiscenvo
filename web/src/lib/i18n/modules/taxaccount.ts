@@ -130,6 +130,8 @@ export const en = {
 	'vd.penalty': 'Penalty',
 	'vd.penalty_line': '{months} months or part at 1%{audit}: {amount}',
 	'vd.penalty_audit': ' and 15%',
+	'vd.penalty_2021': '{rate}% of the difference, by the years since the due date (the rule before 14 April 2026): {amount}',
+	'vd.penalty_2021_audit': '50% and {months} months or part at 4%, after an audit notice (the rule before 14 April 2026): {amount}',
 	'vd.payment_due': 'Tax due by',
 	'vd.route.required': 'A voluntary disclosure is required.',
 	'vd.route.optional': 'The return overstated the tax: a disclosure is optional.',
@@ -160,6 +162,7 @@ export const en = {
 	'def.line': '{deferred} kept out of box 9 · {released} recovered after verification',
 	'def.setting': 'Keep input VAT out of box 9 until the supplier and the supply are verified',
 	'def.setting_hint': 'FTA Decision 13/2026: purchases from 1 October 2026 that need checks. The VAT stays in 1310 Input VAT suspended and goes into the first open return due after the checks are complete; a filed return never changes. Turning it off releases what is deferred into the next open return.',
+	'def.setting_group': 'Your VAT group decides this: the representative member sets it for every member, as the group files one return.',
 	'cte.title': 'Errors of earlier Tax Periods',
 	'cte.hint': 'Errors with a tax impact of AED 10,000 or less are corrected here (return fields 9.5.1-9.5.4): they add to this period’s taxable income. Larger ones go to the FTA as a voluntary disclosure.',
 	'cte.period': 'Tax Period starting',
@@ -231,6 +234,8 @@ export const en = {
 	'lg.src.disclosure': 'Voluntary disclosure',
 	'lg.tab.close': 'Close',
 	'vd.rd_overused': 'Later returns used R&D tax credit that this disclosure takes away: {periods}. Each of them needs its own voluntary disclosure (Cabinet Decision 215/2025 Art. 6).',
+	'vd.approve_q': 'Approve this disclosure?',
+	'vd.approve_body': 'The figures and the reason as shown are saved and approved. Then submit the disclosure on EmaraTax and record the submission here.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -361,6 +366,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'vd.penalty': 'غرامة',
 	'vd.penalty_line': '{months} أشهر أو جزء منها بنسبة 1%{audit}: {amount}',
 	'vd.penalty_audit': ' و15%',
+	'vd.penalty_2021': '{rate}% of the difference, by the years since the due date (the rule before 14 April 2026): {amount}',
+	'vd.penalty_2021_audit': '50% and {months} months or part at 4%, after an audit notice (the rule before 14 April 2026): {amount}',
 	'vd.payment_due': 'الموعد النهائي لسداد الضريبة بحلول',
 	'vd.route.required': 'يلزم الإفصاح الطوعي.',
 	'vd.route.optional': 'أظهرت الإقرار الضريبي مبلغًا زائدًا عن الضريبة: الإفصاح عن ذلك اختياري.',
@@ -391,6 +398,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'def.line': '{deferred} تم استبعاده من المربع 9 · {released} تم استعادته بعد التحقق',
 	'def.setting': 'لا تدخل ضريبة القيمة المضافة المدفوعة في الخانة 9 حتى يتم التحقق من المورد والتوريد',
 	'def.setting_hint': 'قرار هيئة الضرائب 13/2026: المشتريات اعتبارًا من 1 أكتوبر 2026 التي تتطلب فحصًا. تظل ضريبة القيمة المضافة في الحساب 1310 «ضريبة القيمة المضافة المدفوعة مؤقتًا» وتُدرج في أول إقرار ضريبي مفتوح مستحق بعد اكتمال الفحوصات؛ ولا يتغير الإقرار المقدم أبدًا. يؤدي إلغاء تفعيل هذه الميزة إلى تحرير المبلغ المؤجل وإدراجه في الإقرار الضريبي المفتوح التالي.',
+	'def.setting_group': 'Your VAT group decides this: the representative member sets it for every member, as the group files one return.',
 	'cte.title': 'أخطاء الفترات الضريبية السابقة',
 	'cte.hint': 'يتم هنا تصحيح الأخطاء التي يبلغ تأثيرها الضريبي 10,000 درهم أو أقل (حقول الإقرار 9.5.1-9.5.4): حيث تُضاف إلى الدخل الخاضع للضريبة لهذه الفترة. أما الأخطاء الأكبر من ذلك، فتُحال إلى الهيئة الاتحادية للضرائب كإفصاح طوعي.',
 	'cte.period': 'بداية الفترة الضريبية',
@@ -462,4 +470,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'lg.src.disclosure': 'الإفصاح الطوعي',
 	'lg.tab.close': 'إغلاق',
 	'vd.rd_overused': 'Later returns used R&D tax credit that this disclosure takes away: {periods}. Each of them needs its own voluntary disclosure (Cabinet Decision 215/2025 Art. 6).',
+	'vd.approve_q': 'Approve this disclosure?',
+	'vd.approve_body': 'The figures and the reason as shown are saved and approved. Then submit the disclosure on EmaraTax and record the submission here.',
 };

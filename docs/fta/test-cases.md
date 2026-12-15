@@ -183,8 +183,9 @@ printed in the company table.
 
 All 32 elements are mapped in [FAF.md → Key data elements](../FAF.md#key-data-elements-certification-guidelines-test-case-7).
 Interpretations to know: element 7 (reverse charges) does not apply to excise; element 23 ("open stock
-balances when Excise Tax law was implemented") is given as the balance at the start of the requested
-period; the stock file has no quantity column, so the quantity is in `MovementDetails`; codes `S` and `P`
+balances when Excise Tax law was implemented") is given as the stock held on the excise registration date
+(`Opening stock at registration`, and on 1 January 2026 for sweetened drinks) and the balance at the start of the
+requested period; the stock file has no quantity column, so the quantity is in `MovementDetails`; codes `S` and `P`
 are Fiscenvo's ([FAF.md → Excise open points](../FAF.md#excise-open-points)).
 
 **Evidence.** `faf/100234567800003_ExciseFAF_2026-10-01_2026-12-31.csv` (an energy drink import with its

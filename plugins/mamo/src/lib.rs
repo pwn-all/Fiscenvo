@@ -93,9 +93,12 @@ fn link_status(reference: &str, link: &Value) -> Value {
     };
     let amount = amount_minor(&c["amount"]);
     let currency = c["amount_currency"].as_str().or(link["amount_currency"].as_str());
+    // `settlement_amount` is a string with thousands separators ("1,356.42", "0.00" until settled) and
+    // `settlement_date` an expected date ("-" until scheduled): the host keeps only a payout it can read.
+    let net = c["settlement_amount"].as_str().map(|n| n.replace(',', ""));
     json!({ "status": "paid", "amount": amount.map(decimal), "currency": currency,
             "date": c["created_date"].as_str().and_then(mamo_date), "reference": reference,
-            "payout": {"date":c["settlement_date"],"net":c["settlement_amount"],"currency":c["settlement_currency"]} })
+            "payout": {"date":c["settlement_date"],"net":net,"currency":c["settlement_currency"]} })
 }
 
 /// Mamo's payment time "2023-05-31-11-18-57" (UAE time) → "2023-05-31".
@@ -470,6 +473,10 @@ mod tests {
             json!({ "status": "paid", "amount": "100.00", "currency": "AED", "date": "2023-05-31", "reference": REF,
                 "payout": {"date":"2023-06-05","net":"356.42","currency":"AED"} })
         );
+        // Mamo writes the settlement with thousands separators (its charge object: "1,356.42").
+        let mut big = with_charge("captured", json!(1500));
+        big["charges"][0]["settlement_amount"] = json!("1,356.42");
+        assert_eq!(link_status(REF, &big)["payout"]["net"], "1356.42");
         assert_eq!(link_status(REF, &with_charge("captured", json!(33.99)))["amount"], "33.99");
         assert_eq!(link_status(REF, &with_charge("captured", json!("1050.5")))["amount"], "1050.50");
         for status in ["confirmation_required", "processing", "authorized", "card_verified", "failed", "voided"] {

@@ -12,7 +12,7 @@
 <div class="page">
 	<div class="page-head">
 		<div class="stack tight">
-			<a href="/c/{cid}/purchase-orders" class="small">← {t('po.title')}</a>
+			<a href="/c/{cid}/purchase-orders" class="small"><span class="back-arrow">←</span> {t('po.title')}</a>
 			<h1>{t('po.new')}</h1>
 		</div>
 	</div>

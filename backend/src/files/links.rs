@@ -60,6 +60,9 @@ pub struct LinkData {
     pub notify: bool,
     /// A request's first upload became a file and automation rules heard of it (`request_fulfilled`, once).
     pub fulfilled: bool,
+    /// A UAE PASS signature: the signer process UAE PASS created for it (`uaepass::start`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uaepass: Option<crate::uaepass::Process>,
 }
 
 pub fn routes() -> Router<AppState> {
@@ -77,6 +80,7 @@ pub fn public_routes() -> Router<AppState> {
         .route("/api/file-links/{id}", get(public_view))
         .route("/api/file-links/{id}/items/{item}", get(public_item))
         .route("/api/file-links/{id}/accept", post(public_accept))
+        .route("/api/file-links/{id}/uaepass", post(public_uaepass))
         .route("/api/file-links/{id}/upload", post(public_upload))
 }
 
@@ -132,6 +136,7 @@ async fn password_ok(st: &AppState, stored: &[u8], password: &str) -> AppResult<
 // ---------------------------------------------------------------------------
 
 struct NewLink {
+    id: Uuid,
     kind: &'static str,
     file_id: Option<Uuid>,
     folder_id: Option<Uuid>,
@@ -146,7 +151,7 @@ struct NewLink {
 }
 
 async fn create(st: &AppState, ctx: &CompanyCtx, n: NewLink) -> AppResult<Value> {
-    let id = Uuid::new_v4();
+    let id = n.id;
     let key = crypto::random_key();
     let has_password = n.password.is_some();
     let password = match n.password {
@@ -261,6 +266,7 @@ pub(crate) async fn sales_pdfs(
         st,
         ctx,
         NewLink {
+            id: Uuid::new_v4(),
             kind: "share",
             file_id: None,
             folder_id: None,
@@ -295,6 +301,7 @@ async fn share_file(
                        "files": [sent(item, &name, &mime, bytes.len())], "created_at": rfc3339(OffsetDateTime::now_utc()) });
     let data = LinkData { requested_by: ctx.auth.name.clone(), ..Default::default() };
     let n = NewLink {
+        id: Uuid::new_v4(),
         kind: "share",
         file_id: Some(id),
         folder_id: None,
@@ -353,6 +360,7 @@ async fn share_folder(
                        "created_at": rfc3339(OffsetDateTime::now_utc()) });
     let data = LinkData { requested_by: ctx.auth.name.clone(), ..Default::default() };
     let n = NewLink {
+        id: Uuid::new_v4(),
         kind: "share",
         file_id: None,
         folder_id: Some(id),
@@ -420,9 +428,19 @@ async fn sign(
     }
     let hash = crypto::hex(&crypto::sha256(&bytes));
     let item = Uuid::new_v4();
+    let link_id = Uuid::new_v4();
+    // UAE PASS signs PDFs: the signer process is created now, with the document, while the company key is at hand.
+    let uaepass = req.method.as_deref() == Some("uaepass");
+    if uaepass && mime != "application/pdf" {
+        return Err(AppError::conflict("file_type", "UAE PASS signs PDF documents only"));
+    }
+    let process = if uaepass { Some(crate::uaepass::start(&st, &ctx, link_id, &bytes).await?) } else { None };
     let company = ctx.profile(&st.db).await?.display_name().to_string();
-    let page = json!({ "v": 1, "kind": "signature", "company": company, "name": f.data.name, "signer": name,
+    let mut page = json!({ "v": 1, "kind": "signature", "company": company, "name": f.data.name, "signer": name,
                        "message": message, "sha256": hash, "files": [sent(item, &download_name(&f.data, &ver), &mime, bytes.len())] });
+    if let Some((_, sign_url)) = &process {
+        page["uaepass_url"] = json!(sign_url);
+    }
     let data = LinkData {
         name: Some(name.clone()),
         email: email.clone(),
@@ -431,9 +449,11 @@ async fn sign(
         hash: Some(hash),
         requested_by: ctx.auth.name.clone(),
         notify: req.send,
+        uaepass: process.as_ref().map(|(p, _)| p.clone()),
         ..Default::default()
     };
     let n = NewLink {
+        id: link_id,
         kind: "signature",
         file_id: Some(id),
         folder_id: None,
@@ -446,15 +466,16 @@ async fn sign(
         items: vec![(item, bytes)],
     };
     let mut out = create(&st, &ctx, n).await?;
-    if req.method.as_deref() == Some("uaepass") {
-        if let Some(link) = out["id"].as_str().and_then(|s| s.parse::<Uuid>().ok()) {
-            sqlx::query("UPDATE file_links SET sign_method = 'uaepass' WHERE id = $1 AND company_id = $2")
-                .bind(link)
-                .bind(ctx.id)
-                .execute(&st.db)
-                .await?;
-            out["method"] = json!("uaepass");
-        }
+    if let Some((p, _)) = &process {
+        sqlx::query(
+            "UPDATE file_links SET sign_method = 'uaepass', uaepass_process = $3 WHERE id = $1 AND company_id = $2",
+        )
+        .bind(link_id)
+        .bind(ctx.id)
+        .bind(crate::uaepass::process_hash(&p.id))
+        .execute(&st.db)
+        .await?;
+        out["method"] = json!("uaepass");
     }
     if let (true, Some(to)) = (req.send, email) {
         let (subject, body) = mail_sign(&company, &f.data.name, out["url"].as_str().unwrap_or_default());
@@ -569,6 +590,7 @@ pub async fn create_request(st: &AppState, ctx: &CompanyCtx, req: RequestIn) -> 
         ..Default::default()
     };
     let n = NewLink {
+        id: Uuid::new_v4(),
         kind: "request",
         file_id: None,
         folder_id: req.folder_id,
@@ -734,8 +756,8 @@ struct Answer {
 /// transaction that stores it, so two members opening the company at once do not both store it.
 pub async fn absorb(st: &AppState, ctx: &CompanyCtx) -> AppResult<u64> {
     let rows = sqlx::query(
-        "SELECT id, kind, file_id, folder_id, key_enc, data, answer, answer_ip, answer_agent, done_at, created_at \
-         FROM file_links l WHERE company_id = $1 AND ((kind = 'signature' AND status = 'accepted') \
+        "SELECT id, kind, sign_method, file_id, folder_id, key_enc, data, answer, answer_ip, answer_agent, done_at, \
+         created_at FROM file_links l WHERE company_id = $1 AND ((kind = 'signature' AND status = 'accepted') \
          OR (kind = 'request' AND EXISTS (SELECT 1 FROM file_link_items i WHERE i.link_id = l.id AND i.incoming)))",
     )
     .bind(ctx.id)
@@ -749,7 +771,9 @@ pub async fn absorb(st: &AppState, ctx: &CompanyCtx) -> AppResult<u64> {
         let one = async {
             let key = link_key(ctx, id, &r.get::<Vec<u8>, _>("key_enc"))?;
             let data: LinkData = open_doc(&ctx.dek, "file_links", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-            if r.get::<String, _>("kind") == "signature" {
+            if r.get::<String, _>("kind") == "signature" && r.get::<String, _>("sign_method") == "uaepass" {
+                uaepass_copy(st, ctx, &r, data).await
+            } else if r.get::<String, _>("kind") == "signature" {
                 signed_copy(st, ctx, &r, &key, data).await
             } else {
                 receive(st, ctx, id, r.get("folder_id"), &key, &data).await
@@ -849,6 +873,64 @@ async fn signed_copy(
     let vid = super::add_version_in(&mut tx, ctx, file, &pdf, "application/pdf", &version).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "file.signed", json!({ "file_id": file, "link_id": id, "version_id": vid })).await;
+    Ok(1)
+}
+
+/// A UAE PASS signature the signer finished (`public_uaepass`): the signed PDF fetched from UAE PASS with the company's
+/// client becomes the file's newest version once it is the document sent plus UAE PASS's signature
+/// (`uaepass::signs`). UAE PASS no longer holding it, or a different document, opens the link for signing again.
+async fn uaepass_copy(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    r: &sqlx::postgres::PgRow,
+    mut data: LinkData,
+) -> AppResult<u64> {
+    let id: Uuid = r.get("id");
+    let file: Uuid =
+        r.get::<Option<Uuid>, _>("file_id").ok_or_else(|| AppError::internal("signature without a file"))?;
+    let (_, _, ver, original) = super::version_bytes(st, ctx, file, data.version_id).await?;
+    let process = data.uaepass.clone().unwrap_or_default();
+    let signed = match crate::uaepass::fetch_signed(st, ctx, &process).await? {
+        Some(pdf) if crate::uaepass::signs(&original, &pdf) => pdf,
+        _ => {
+            sqlx::query("UPDATE file_links SET status = 'open', done_at = NULL WHERE id = $1 AND status = 'accepted'")
+                .bind(id)
+                .execute(&st.db)
+                .await?;
+            ctx.audit(&st.db, "file.signature_invalid", json!({ "link_id": id, "method": "uaepass" })).await;
+            return Ok(0);
+        }
+    };
+    let base = crate::uaepass::base_url(st, ctx).await?.unwrap_or_default();
+    let mut evidence = crate::uaepass::evidence(&base, &process, &original, &signed);
+    let accepted: OffsetDateTime =
+        r.get::<Option<OffsetDateTime>, _>("done_at").unwrap_or_else(OffsetDateTime::now_utc);
+    evidence["signer"] = json!(data.name);
+    evidence["signed_at"] = json!(rfc3339(accepted));
+    evidence["document"] = json!(ver.filename);
+    evidence["requested_by"] = json!(data.requested_by);
+    evidence["link_id"] = json!(id);
+    data.evidence = Some(evidence.clone());
+    let stem = ver.filename.rsplit_once('.').map_or(ver.filename.as_str(), |(s, _)| s).to_string();
+    let mut tx = ctx.begin(&st.db).await?;
+    let claimed =
+        sqlx::query("UPDATE file_links SET status = 'signed', data = $2 WHERE id = $1 AND status = 'accepted'")
+            .bind(id)
+            .bind(seal_doc(&ctx.dek, "file_links", id, &data))
+            .execute(&mut *tx)
+            .await?;
+    if claimed.rows_affected() == 0 {
+        return Ok(0); // another member's visit stored it
+    }
+    let version = VersionData {
+        filename: format!("{stem} (signed with UAE PASS).pdf"),
+        uploaded_by: data.name.clone().unwrap_or_default(),
+        signature: Some(evidence),
+    };
+    let vid = super::add_version_in(&mut tx, ctx, file, &signed, "application/pdf", &version).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "file.signed", json!({ "file_id": file, "link_id": id, "version_id": vid, "method": "uaepass" }))
+        .await;
     Ok(1)
 }
 
@@ -1281,6 +1363,66 @@ async fn public_accept(
         None,
         "file.signature_accepted",
         json!({ "link_id": id, "file_id": file }),
+        &meta.ip,
+    )
+    .await;
+    Ok(private(json!({ "status": "accepted", "done_at": rfc3339(done.get("done_at")) })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UaepassBack {
+    status: String,
+    signer_process_id: String,
+}
+
+/// The signer is back from UAE PASS (`finish_callback_url` is the link's page, with `status` and `signer_process_id`):
+/// for this link's own process, `finished` marks it signed, to be fetched at a member's next visit (the signed PDF is
+/// UAE PASS's to hand over, with the company's client). Any other status changes nothing: the page shows it.
+async fn public_uaepass(
+    State(st): State<AppState>,
+    meta: ReqMeta,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Input(req): Input<UaepassBack>,
+) -> AppResult<Response> {
+    let r = authorize(&st, &meta, &headers, id).await?;
+    let hash: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT uaepass_process FROM file_links WHERE id = $1 AND sign_method = 'uaepass'")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?
+            .flatten();
+    let ours = hash.is_some_and(|h| {
+        req.signer_process_id.len() <= 100 && crypto::ct_eq(&h, &crate::uaepass::process_hash(&req.signer_process_id))
+    });
+    if r.get::<String, _>("kind") != "signature" || !ours {
+        return Err(AppError::not_found());
+    }
+    if !["finished", "failed", "failed_documents", "canceled"].contains(&req.status.as_str()) {
+        return Err(AppError::field("status", "invalid"));
+    }
+    if req.status != "finished" {
+        return Ok(private(json!({ "status": req.status })));
+    }
+    let agent: String = meta.user_agent.chars().take(300).collect();
+    let done = sqlx::query(
+        "UPDATE file_links SET status = 'accepted', done_at = now(), answer_ip = $2, answer_agent = $3 \
+         WHERE id = $1 AND status = 'open' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) \
+         RETURNING done_at",
+    )
+    .bind(id)
+    .bind(&meta.ip)
+    .bind(agent)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(|| AppError::conflict("already_signed", "This document was already signed"))?;
+    crate::audit(
+        &st.db,
+        Some(r.get("company_id")),
+        None,
+        "file.signature_accepted",
+        json!({ "link_id": id, "file_id": r.get::<Option<Uuid>, _>("file_id"), "method": "uaepass" }),
         &meta.ip,
     )
     .await;

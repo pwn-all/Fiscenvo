@@ -9,6 +9,7 @@
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import type { Account } from '#lib/ledger.ts';
 	import type { Disclosure, DisclosureRow } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -18,7 +19,8 @@
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
 	const isNew = $derived(id === 'new');
-	let kind = $state(page.url.searchParams.get('kind') ?? 'vat');
+	const asked = page.url.searchParams.get('kind');
+	let kind = $state(asked === 'excise' || asked === 'ct' ? asked : 'vat');
 	let start = $state(page.url.searchParams.get('start') ?? '');
 	let d = $state<Disclosure | null>(null);
 	let error = $state('');
@@ -46,12 +48,13 @@
 	] as const;
 	const ctValue = (f: Record<string, unknown>, path: string) =>
 		String(path.split('.').reduce<unknown>((v, k) => (v as Record<string, unknown> | undefined)?.[k], f) ?? '0');
-	const editable = $derived(canWrite() && (isNew || (d?.status ?? 'draft') !== 'submitted'));
+	const editable = $derived(canWrite() && (isNew || (!!d && d.status !== 'submitted')));
 
 	$effect(() => {
 		const [c, i] = [cid, id];
 		untrack(async () => {
 			error = '';
+			d = null;
 			try {
 				accounts = await get<Account[]>(`/api/companies/${c}/ledger/accounts`).catch(() => []);
 				if (i === 'new') {
@@ -74,8 +77,9 @@
 		...accounts.filter((a) => a.type === 'expense').map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))
 	]);
 	const kindLabel = (k: string) => (k === 'vat' ? t('tx.vat_return') : k === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
+	const dec = (v: string) => decimalInput(v.trim() || '0').trim();
 	const body = () => ({
-		rows: form.rows.map((r) => ({ ...r, amount: r.amount.trim() || '0', vat: kind === 'ct' ? '0' : r.vat.trim() || '0', note: r.note.trim() })),
+		rows: form.rows.map((r) => ({ ...r, amount: dec(r.amount), vat: kind === 'ct' ? '0' : dec(r.vat), note: r.note.trim() })),
 		reason: form.reason,
 		aware_on: form.aware_on,
 		audit_notified: form.audit_notified,
@@ -83,7 +87,8 @@
 		book_to: form.book_to || undefined
 	});
 
-	async function save() {
+	/** Saves the form: `true` when saved. */
+	async function save(quiet = false) {
 		busy = 'save';
 		errors = {};
 		try {
@@ -93,17 +98,24 @@
 				await goto(`/c/${cid}/tax/disclosures/${made.id}`, { replaceState: true });
 			} else {
 				d = await put<Disclosure>(`/api/companies/${cid}/disclosures/${id}`, body());
-				toast(t('vd.saved'));
+				if (!quiet) toast(t('vd.saved'));
 			}
+			return true;
 		} catch (e) {
 			errors = fieldErrors(e);
 			if (!Object.keys(errors).length) toastError(e);
+			return false;
 		} finally {
 			busy = '';
 		}
 	}
 
 	async function act(what: 'approve' | 'submit') {
+		if (what === 'approve') {
+			if (!(await ask({ title: t('vd.approve_q'), body: t('vd.approve_body'), confirm: t('vd.approve') }))) return;
+			// What is approved is what the form shows: edits not saved yet are saved first.
+			if (editable && !(await save(true))) return;
+		}
 		busy = what;
 		errors = {};
 		try {
@@ -150,7 +162,7 @@
 <div class="page narrow">
 	<div class="page-head">
 		<div class="stack tight">
-			<a class="small" href="/c/{cid}/tax?tab=disclosures">← {t('vd.title')}</a>
+			<a class="small" href="/c/{cid}/tax?tab=disclosures"><span class="back-arrow">←</span> {t('vd.title')}</a>
 			<h1>{isNew ? t('vd.new_title') : t('fa.disclosure')}</h1>
 			{#if start}<p class="muted small">{t('vd.of', { kind: kindLabel(kind), from: date(start), to: date(d?.period_end ?? start) })}</p>{/if}
 		</div>
@@ -159,6 +171,8 @@
 
 	{#if error}
 		<div class="alert danger" role="alert">{error}</div>
+	{:else if !isNew && !d}
+		<div class="stack">{#each [1, 2] as i (i)}<div class="skeleton" style="height: 160px"></div>{/each}</div>
 	{:else}
 		<div class="stack loose">
 			{#if d}
@@ -180,7 +194,11 @@
 							<dd>{date(d.deadline)}</dd>
 						{/if}
 						<dt>{t('vd.penalty')}</dt>
-						<dd>{t('vd.penalty_line', { months: d.penalty.months, audit: d.penalty.audit ? t('vd.penalty_audit') : '', amount: money(d.penalty.amount) })}</dd>
+						{#if d.penalty.rule === '2021'}
+							<dd>{d.penalty.audit ? t('vd.penalty_2021_audit', { months: d.penalty.months, amount: money(d.penalty.amount) }) : t('vd.penalty_2021', { rate: Math.round(Number(d.penalty.rate) * 100), amount: money(d.penalty.amount) })}</dd>
+						{:else}
+							<dd>{t('vd.penalty_line', { months: d.penalty.months, audit: d.penalty.audit ? t('vd.penalty_audit') : '', amount: money(d.penalty.amount) })}</dd>
+						{/if}
 					</dl>
 				</section>
 
@@ -256,7 +274,7 @@
 				{/if}
 				{#if editable}
 					{#if d && d.status !== 'submitted'}<button class="btn ghost" onclick={remove}>{t('vd.delete')}</button>{/if}
-					<button class="btn {d?.status === 'draft' && isAdmin() ? '' : 'primary'}" onclick={save} disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('vd.save')}</button>
+					<button class="btn {d?.status === 'draft' && isAdmin() ? '' : 'primary'}" onclick={() => save()} disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('vd.save')}</button>
 				{/if}
 				{#if isAdmin() && d?.status === 'draft'}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
 				{#if isAdmin() && d?.status === 'approved'}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }}>{t('vd.submit')}</button>{/if}
@@ -268,7 +286,7 @@
 <Modal bind:open={submitOpen} title={t('vd.submit_title')}>
 	<div class="stack">
 		{#if errors.submit}<div class="alert danger" role="alert">{errors.submit}</div>{/if}
-		<Field id="vd-ref" label={t('vd.reference')} bind:value={sub.reference} maxlength={60} error={errors.reference} />
+		<Field id="vd-ref" label={t('vd.reference')} bind:value={sub.reference} maxlength={60} dir="ltr" error={errors.reference} />
 		<Field id="vd-on" label={t('vd.submitted_on')} type="date" bind:value={sub.submitted_on} error={errors.submitted_on} />
 		<div class="row end">
 			<button class="btn" onclick={() => (submitOpen = false)}>{t('common.cancel')}</button>

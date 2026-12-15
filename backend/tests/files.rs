@@ -1087,3 +1087,210 @@ async fn evidence_links_to_entries_and_runs() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(names(&omar.ok("GET", &at(&format!("files?link=journal:{journal}")), None).await), ["audit-quote.png"]);
 }
+
+/// A one-page PDF with a correct cross-reference table (the PDF reader's probe takes it).
+fn tiny_pdf() -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend(b"xref\n0 4\n0000000000 65535 f \n");
+    for o in offsets {
+        out.extend(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend(format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    out
+}
+
+/// What the fake UAE PASS saw and serves: the PDF it was given, whether it hands back another document, and how
+/// many processes were deleted.
+#[derive(Default)]
+struct UaePass {
+    document: Vec<u8>,
+    tamper: bool,
+    deleted: usize,
+}
+
+/// UAE PASS's signing API as docs.uaepass.ae describes it: a client-credentials token, a signer process created
+/// with the PDF (multipart `process` and `document`), the signed document's content, the process deleted.
+fn uaepass_fake(base: String, state: std::sync::Arc<std::sync::Mutex<UaePass>>) -> axum::Router {
+    use axum::response::IntoResponse;
+    use axum::routing::{delete, get, post};
+    let (s1, s2, s3) = (state.clone(), state.clone(), state);
+    axum::Router::new()
+        .route(
+            "/trustedx-authserver/oauth/main-as/token",
+            post(|h: axum::http::HeaderMap, body: String| async move {
+                let basic = base64::engine::general_purpose::STANDARD.encode("client:secret-value");
+                let ok = h.get("authorization").is_some_and(|v| v == format!("Basic {basic}").as_str())
+                    && body.contains("grant_type=client_credentials")
+                    && body.contains("scope=urn%3Asafelayer%3Aeidas%3Asign%3Aprocess%3Adocument");
+                if ok {
+                    axum::Json(json!({ "access_token": "t-1", "token_type": "Bearer", "expires_in": 600 })).into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
+            }),
+        )
+        .route(
+            "/trustedx-resources/esignsp/v2/signer_processes",
+            post(move |h: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let (state, base) = (s1.clone(), base.clone());
+                async move {
+                    assert_eq!(h.get("authorization").unwrap(), "Bearer t-1");
+                    assert!(h.get("content-type").unwrap().to_str().unwrap().starts_with("multipart/form-data; boundary="));
+                    let text = String::from_utf8_lossy(&body);
+                    assert!(text.contains("name=\"process\"") && text.contains("urn:safelayer:eidas:processes:document:sign:esigp"));
+                    assert!(text.contains("\"finish_callback_url\":\"https://books.test/f/"), "{text}");
+                    let start = text.find("%PDF").unwrap();
+                    let end = text.rfind("%%EOF\n").unwrap() + 6;
+                    state.lock().unwrap().document = body[start..end].to_vec();
+                    let out = json!({ "id": "sp_c4eed0a1", "type": "SignerProcess",
+                        "tasks": { "pending": [{ "type": "UserBrowserTask", "url": format!("{base}/trustedx-resources/esignsp/v2/ui?signerProcessId=sp_c4eed0a1") }] },
+                        "documents": [{ "url": format!("{base}/trustedx-resources/esignsp/v2/documents/dc_1") }] });
+                    (StatusCode::CREATED, axum::Json(out))
+                }
+            }),
+        )
+        .route(
+            "/trustedx-resources/esignsp/v2/documents/dc_1/content",
+            get(move |h: axum::http::HeaderMap| {
+                let state = s2.clone();
+                async move {
+                    assert_eq!(h.get("authorization").unwrap(), "Bearer t-1");
+                    let s = state.lock().unwrap();
+                    // Tampered: another document (a larger page).
+                    let other = || String::from_utf8(tiny_pdf()).unwrap().replace("200 200", "300 300").into_bytes();
+                    let mut pdf = if s.tamper { other() } else { s.document.clone() };
+                    pdf.extend(b"4 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached >>\nendobj\n%%EOF\n");
+                    ([("content-type", "application/pdf")], pdf)
+                }
+            }),
+        )
+        .route(
+            "/trustedx-resources/esignsp/v2/signer_processes/sp_c4eed0a1",
+            delete(move || {
+                let state = s3.clone();
+                async move {
+                    state.lock().unwrap().deleted += 1;
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        )
+}
+
+/// A PDF signed with UAE PASS (docs/COMPLIANCE.md "UAE PASS signatures"): the signer process is created with the
+/// document when a member asks; the signer comes back with UAE PASS's status, which only this link's process may
+/// carry; a member's next visit fetches the signed PDF, keeps it only when it is the document sent with a signature
+/// added, and deletes the process. Not configured, or not a PDF: refused.
+#[tokio::test]
+async fn uaepass_signs_a_pdf_through_its_signer_process() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let state = std::sync::Arc::new(std::sync::Mutex::new(UaePass::default()));
+    let router = uaepass_fake(fake_url.clone(), state.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Nora", &format!("pass-{run}@falcon.ae"), PW).await;
+    let profile = json!({ "legal_name": "Sign LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": false, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let at = |p: &str| format!("/api/companies/{cid}/{p}");
+    let pdf = tiny_pdf();
+    let deed = sid(&ceo
+        .ok("POST", &at("files"), Some(json!({ "filename": "deed.pdf", "file": data_url("application/pdf", &pdf) })))
+        .await);
+    let photo = sid(&ceo
+        .ok("POST", &at("files"), Some(json!({ "filename": "photo.png", "file": data_url("image/png", PNG) })))
+        .await);
+    let ask = json!({ "name": "Khalid Nasser", "method": "uaepass" });
+    let (status, err) = ceo.call("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_configured")));
+    let (status, err) =
+        ceo.call("PUT", &at("uaepass/settings"), Some(json!({ "base_url": "https://uaepass.example", "client_id": "client", "client_secret": "secret-value" }))).await;
+    assert_eq!(
+        (status, err["fields"]["base_url"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+        "only UAE PASS's hosts"
+    );
+    ceo.ok(
+        "PUT",
+        &at("uaepass/settings"),
+        Some(json!({ "base_url": fake_url, "client_id": "client", "client_secret": "secret-value" })),
+    )
+    .await;
+    let (status, err) = ceo.call("POST", &at(&format!("files/{photo}/signature")), Some(ask.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("file_type")));
+
+    let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
+    assert_eq!(sign["method"], "uaepass");
+    assert_eq!(state.lock().unwrap().document, pdf, "UAE PASS got the document itself");
+    let sl = link_of(sign["url"].as_str().unwrap());
+    let spath = format!("/api/file-links/{}", sl.id);
+    let mut visitor = Browser::new(&app);
+    let (_, page) = public(&mut visitor, "GET", &spath, &sl.proof, None, None).await;
+    let snapshot: Value = serde_json::from_slice(&open(&sl, &format!("files-link:{}", sl.id), &page)).unwrap();
+    assert_eq!(
+        snapshot["uaepass_url"].as_str(),
+        Some(format!("{fake_url}/trustedx-resources/esignsp/v2/ui?signerProcessId=sp_c4eed0a1").as_str())
+    );
+    let back = |status: &str, process: &str| json!({ "status": status, "signer_process_id": process });
+    let uae = format!("{spath}/uaepass");
+    let (status, _) = public(&mut visitor, "POST", &uae, &sl.proof, None, Some(back("finished", "sp_other"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another process");
+    let (status, _) = public(&mut visitor, "POST", &uae, "AAAA", None, Some(back("finished", "sp_c4eed0a1"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "without the link's key");
+    let (_, r) = public(&mut visitor, "POST", &uae, &sl.proof, None, Some(back("canceled", "sp_c4eed0a1"))).await;
+    assert_eq!(r["status"], "canceled");
+    let (_, r) = public(&mut visitor, "POST", &uae, &sl.proof, None, Some(back("finished", "sp_c4eed0a1"))).await;
+    assert_eq!(r["status"], "accepted", "{r}");
+    let (status, _) = public(&mut visitor, "POST", &uae, &sl.proof, None, Some(back("finished", "sp_c4eed0a1"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "once");
+
+    ceo.ok("GET", &at("files/links"), None).await; // a member's visit fetches the signed PDF
+    let signed = ceo.ok("GET", &at(&format!("files/{deed}")), None).await;
+    let newest = &signed["history"][0];
+    assert_eq!(
+        (signed["versions"].as_i64(), newest["filename"].as_str()),
+        (Some(2), Some("deed (signed with UAE PASS).pdf"))
+    );
+    let e = &newest["signature"];
+    assert_eq!(
+        (e["method"].as_str(), e["level"].as_str(), e["environment"].as_str(), e["sha256"].as_str()),
+        (Some("uaepass"), Some("qualified"), Some("staging"), Some(crypto::hex(&crypto::sha256(&pdf)).as_str()))
+    );
+    let copy = bytes(&ceo, &at(&format!("files/{deed}/content"))).await.1;
+    assert!(copy.starts_with(&pdf) && copy.len() > pdf.len(), "the document sent, with the signature added");
+    assert_eq!(state.lock().unwrap().deleted, 1, "the process is deleted at UAE PASS");
+
+    // UAE PASS hands back another document: not kept, the link opens for signing again.
+    state.lock().unwrap().tamper = true;
+    let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask)).await;
+    let sl = link_of(sign["url"].as_str().unwrap());
+    let uae = format!("/api/file-links/{}/uaepass", sl.id);
+    public(&mut visitor, "POST", &uae, &sl.proof, None, Some(back("finished", "sp_c4eed0a1"))).await;
+    ceo.ok("GET", &at("files/links"), None).await;
+    assert_eq!(ceo.ok("GET", &at(&format!("files/{deed}")), None).await["versions"], 2);
+    let reopened: String = sqlx::query_scalar("SELECT status FROM file_links WHERE id = $1")
+        .bind(Uuid::parse_str(&sl.id).unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(reopened, "open");
+}

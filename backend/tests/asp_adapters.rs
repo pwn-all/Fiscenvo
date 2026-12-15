@@ -37,6 +37,7 @@ struct Fake {
     deny: bool,
     flick: Vec<Value>,
     flick_posts: usize,
+    acube_syncs: usize,
     detail: Option<Value>,
     lose: bool,
     garble: bool,
@@ -61,7 +62,7 @@ fn xml_in(h: &HeaderMap) -> bool {
 /// A-Cube (docs.acubeapi.com/openapi/gov-ae-api.json): JWT sign-in, then bearer calls on the API host.
 fn acube(fake: Shared) -> axum::Router {
     let authed = |h: &HeaderMap| h.get("authorization").is_some_and(|v| v == "Bearer jwt-1");
-    let (f0, f1, f2, f3, f4) = (fake.clone(), fake.clone(), fake.clone(), fake.clone(), fake);
+    let (f0, f1, f2, f3, f4, f5) = (fake.clone(), fake.clone(), fake.clone(), fake.clone(), fake.clone(), fake);
     axum::Router::new()
         .route(
             "/login",
@@ -163,7 +164,30 @@ fn acube(fake: Shared) -> axum::Router {
                 (StatusCode::UNPROCESSABLE_ENTITY, Json(v))
             }),
         )
-        .route("/legal-entities", get(|| async { Json(json!([{ "uuid": "le-1", "tin": TIN, "status": "Active" }])) }))
+        .route(
+            "/legal-entities",
+            get(|| async {
+                Json(json!([{ "uuid": "le-0", "tin": "1009990001", "status": "Reserved" },
+                    { "uuid": "le-1", "tin": TIN, "status": "Active", "nameEn": "Falcon Trading L.L.C",
+                      "vatTrn": "100123456700003", "isEnabled": true, "smpSyncAt": "2026-12-01T10:00:00+00:00",
+                      "registrySyncAt": null,
+                      "enabledCapabilities": [{ "key": "billing.invoice" }, { "key": "billing.credit_note" }] }]))
+            }),
+        )
+        .route(
+            "/legal-entities/{uuid}/sync",
+            post(move |h: HeaderMap, Path(uuid): Path<String>| {
+                let fake = f5.clone();
+                async move {
+                    assert!(authed(&h));
+                    if uuid != "le-1" {
+                        return StatusCode::NOT_FOUND;
+                    }
+                    fake.lock().unwrap().acube_syncs += 1;
+                    StatusCode::ACCEPTED
+                }
+            }),
+        )
 }
 
 /// Flick (developer.flick.network uae-api-references.yaml): every call scoped to the participant.
@@ -338,6 +362,19 @@ async fn acube_and_flick_adapters() {
         .await;
     assert_eq!(saved["has_api_key"], true);
     assert_eq!(ceo.ok("POST", &format!("{einv}/test"), None).await["ok"], true);
+    // The company as A-Cube has it registered (its legal entity, found by TIN among the account's): onboarding status,
+    // the registry data A-Cube took from EmaraTax (its legal name differs from the profile's) and the capabilities it
+    // publishes; asked, A-Cube publishes them on Peppol again.
+    let reg = ceo.ok("GET", &format!("{einv}/registration"), None).await;
+    assert_eq!(
+        reg["registration"],
+        json!({ "found": true, "id": "le-1", "status": "Active", "enabled": true, "name_en": "Falcon Trading L.L.C",
+                "vat_trn": "100123456700003", "capabilities": ["billing.invoice", "billing.credit_note"],
+                "smp_sync_at": "2026-12-01T10:00:00+00:00", "registry_sync_at": null, "differs": ["legal_name"] }),
+        "{reg}"
+    );
+    assert_eq!(ceo.ok("POST", &format!("{einv}/registration/sync"), None).await["registration"]["status"], "Active");
+    assert_eq!(fake.lock().unwrap().acube_syncs, 1);
 
     // --- A-Cube: the answer to the filing is lost; the retry finds the document instead of filing it again
     // Meanwhile 149 newer documents were filed: the lost one is 150th, on the list's second page.
