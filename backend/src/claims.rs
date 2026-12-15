@@ -305,6 +305,7 @@ struct Claim {
     claimant_name: Option<String>,
     status: String,
     payroll_run_id: Option<Uuid>,
+    in_draft: bool,
     doc: ClaimDoc,
     receipts: Vec<StoredReceipt>,
     created_at: OffsetDateTime,
@@ -378,8 +379,10 @@ struct Filter<'a> {
 // shortcut: lists stop at the newest 500 claims; page them when a company keeps more.
 async fn load(st: &AppState, ctx: &CompanyCtx, f: Filter<'_>, all: bool) -> AppResult<Vec<Claim>> {
     let rows = sqlx::query(
-        "SELECT c.id, c.number, c.claimant, u.name AS claimant_name, c.status, c.payroll_run_id, c.data, c.created_at, c.updated_at \
+        "SELECT c.id, c.number, c.claimant, u.name AS claimant_name, c.status, c.payroll_run_id, c.data, c.created_at, c.updated_at, \
+                COALESCE(r.status = 'draft', false) AS in_draft \
          FROM expense_claims c LEFT JOIN users u ON u.id = c.claimant \
+         LEFT JOIN payroll_runs r ON r.id = c.payroll_run_id AND r.company_id = c.company_id \
          WHERE c.company_id = $1 AND ($2::uuid IS NULL OR c.id = $2) AND ($3 OR c.claimant = $4) \
          AND ($5::uuid IS NULL OR c.payroll_run_id = $5) AND ($6::text IS NULL OR c.status = $6) \
          ORDER BY c.created_at DESC LIMIT 500",
@@ -421,6 +424,7 @@ async fn load(st: &AppState, ctx: &CompanyCtx, f: Filter<'_>, all: bool) -> AppR
                 claimant_name: r.get("claimant_name"),
                 status: r.get("status"),
                 payroll_run_id: r.get("payroll_run_id"),
+                in_draft: r.get("in_draft"),
                 doc: open_doc(&ctx.dek, "expense_claims", id, r.get::<Vec<u8>, _>("data").as_slice())?,
                 receipts: receipts.remove(&id).unwrap_or_default(),
                 created_at: r.get("created_at"),
@@ -977,7 +981,7 @@ pub(crate) async fn payable(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppRes
         .await?
         .pop()
         .ok_or_else(AppError::not_found)?;
-    if c.status != "approved" || c.payroll_run_id.is_some() {
+    if c.status != "approved" || c.in_draft {
         return Err(AppError::field("links", "claim_not_payable"));
     }
     Ok((label(&c), c.total()))
@@ -995,7 +999,7 @@ pub(crate) async fn open_for_bank(
     Ok(load(st, ctx, Filter { status: Some("approved"), ..Default::default() }, true)
         .await?
         .into_iter()
-        .filter(|c| c.payroll_run_id.is_none())
+        .filter(|c| !c.in_draft)
         .map(|c| {
             let day = c.doc.decision.as_ref().and_then(|d| d.at.get(..10)).and_then(v::parse_date).unwrap_or(Date::MIN);
             (c.id, c.claimant_name.clone().unwrap_or_default(), c.number.clone(), c.total(), day)
@@ -1013,16 +1017,17 @@ async fn settle(
     source: Uuid,
 ) -> AppResult<()> {
     let (from, to) = if paid.is_some() { ("approved", "reimbursed") } else { ("reimbursed", "approved") };
-    // A claim in a payroll run is paid by that run only; one a bank line paid has none.
+    // A draft reserves its claims. After approval a separate transfer can pay them.
     let rows = sqlx::query(
         "SELECT id, data FROM expense_claims WHERE company_id = $1 AND id = ANY($2) AND status = $3 \
-         AND (payroll_run_id IS NULL OR payroll_run_id = $4) FOR UPDATE",
+         AND (payroll_run_id IS NULL OR payroll_run_id = $4 OR EXISTS ( \
+             SELECT 1 FROM payroll_runs r WHERE r.company_id = $1 AND r.id = expense_claims.payroll_run_id \
+             AND r.status IN ('approved', 'paid'))) FOR UPDATE",
     )
     .bind(ctx.id)
     .bind(ids)
     .bind(from)
-    // An undo by a bank line finds no claim of a run (no run has a line's id); one by a run (`unsettle_run`) its own.
-    .bind(paid.map_or(source, |p| p.source_id))
+    .bind(source)
     .fetch_all(&mut *conn)
     .await?;
     if paid.is_some() && rows.len() != ids.len() {
@@ -1109,8 +1114,7 @@ pub(crate) async fn settle_run(
     Ok(ids.len())
 }
 
-/// A payroll run's payment was moved or undone (a bank match, `payroll::settle_bank`): the claims it reimbursed are
-/// approved again, to be settled with its payment as it is now.
+/// Undo the claim payments made by a legacy salary match. Keep independent bank payments intact.
 pub(crate) async fn unsettle_run(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: Uuid) -> AppResult<usize> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM expense_claims WHERE company_id = $1 AND payroll_run_id = $2 AND status = 'reimbursed'",

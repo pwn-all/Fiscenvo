@@ -251,7 +251,9 @@ async fn expense_claims_end_to_end() {
         .await;
     let csv = "Date;Description;Reference;Debit;Credit\n\
                05/12/2026;TRANSFER LINA EC-00001;T1;12,967.50;\n\
-               06/12/2026;TRANSFER LINA;T2;100.00;\n";
+               06/12/2026;TRANSFER LINA;T2;100.00;\n\
+               28/01/2027;WPS PAYROLL;T3;6000.00;\n\
+               29/01/2027;TRANSFER SARA;T4;20.00;\n";
     ceo.ok(
         "POST",
         &format!("{bank}/accounts/{}/import", id(&acct)),
@@ -363,6 +365,27 @@ async fn expense_claims_end_to_end() {
     ceo.ok("DELETE", &format!("{base}/payroll/runs/{}", id(&jan)), None).await;
     let c3 = sara.ok("GET", &format!("{claims}/{c3_id}"), None).await;
     assert_eq!((c3["status"].as_str(), c3["payroll_run_id"].is_null()), (Some("approved"), true));
+
+    // The WPS debit contains only salary. Sara's transfer is a separate payment.
+    let jan = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2027-01" }))).await;
+    let to_jan = json!({ "run_id": jan["id"], "employee_id": employee["id"] });
+    ceo.ok("PUT", &format!("{claims}/{c3_id}/payroll"), Some(to_jan)).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/payroll/runs/{}/approve", id(&jan)),
+        Some(json!({ "updated_at": jan["updated_at"] })),
+    )
+    .await;
+    let wps = json!({ "links": [{ "kind": "payroll_run", "id": jan["id"] }] });
+    ceo.ok("POST", &format!("{bank}/transactions/{}/match", line("T3")), Some(wps)).await;
+    assert_eq!(sara.ok("GET", &format!("{claims}/{c3_id}"), None).await["status"], "approved");
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2027-01-28"), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::from(20));
+    let claim = json!({ "links": [{ "kind": "claim", "id": c3_id }] });
+    ceo.ok("POST", &format!("{bank}/transactions/{}/match", line("T4")), Some(claim)).await;
+    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", line("T3")), None).await;
+    let c3 = sara.ok("GET", &format!("{claims}/{c3_id}"), None).await;
+    assert_eq!(c3["reimbursement"]["date"], "2027-01-29");
 }
 
 /// The `employee` role reaches the company's name and their own claims, nothing else.

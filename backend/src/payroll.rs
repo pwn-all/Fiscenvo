@@ -525,6 +525,8 @@ pub struct BankPayment {
     pub line: Uuid,
     /// The payment date and account before the match moved them; `None`: the match marked the run paid.
     pub before: Option<(String, String)>,
+    /// Older matches implicitly reimbursed claims. Undo must still reverse that effect.
+    pub salary_only: bool,
 }
 
 /// A bank line of a salary returned (`amount` > 0: back in 2200, owed again) or paid again (< 0).
@@ -2624,8 +2626,8 @@ async fn get_scheme(
 }
 
 /// A bank line paid the run (`Some((date, account))`) or that match was undone (`None`), from the bank module's
-/// `payroll_run` match: an approved run becomes paid on the line's date from its account, as "Mark as paid" does
-/// (with the expense claims paid with it); a run paid on another date or account moves its payment to the line's.
+/// `payroll_run` match: an approved run becomes paid on the line's date from its account.
+/// A match moves only the salary payment. Claims outside the SIF have separate bank debits.
 /// The undo puts back what the match changed. Both dates must be open.
 pub(crate) async fn settle_bank(
     st: &AppState,
@@ -2655,6 +2657,7 @@ async fn settle_bank_held(
 ) -> AppResult<()> {
     let mut run = load_run(st, ctx, id).await?;
     let from = run.status.clone();
+    let mut undo_legacy_claims = false;
     let mut dates: Vec<Date> = run.data.paid_on.as_deref().and_then(v::parse_date).into_iter().collect();
     match paid {
         Some((date, account)) => {
@@ -2662,7 +2665,7 @@ async fn settle_bank_held(
                 return Err(AppError::field("links", "run_not_payable"));
             }
             let before = run.data.paid_on.clone().zip(run.data.paid_from.clone());
-            run.data.bank = Some(BankPayment { line, before });
+            run.data.bank = Some(BankPayment { line, before, salary_only: true });
             run.status = "paid".into();
             run.data.paid_on = Some(date.to_string());
             run.data.paid_from = Some(account.to_string());
@@ -2671,6 +2674,7 @@ async fn settle_bank_held(
         }
         None => {
             let Some(b) = run.data.bank.take().filter(|b| b.line == line) else { return Ok(()) };
+            undo_legacy_claims = !b.salary_only;
             match b.before {
                 Some((on, account)) => {
                     dates.extend(v::parse_date(&on));
@@ -2693,16 +2697,15 @@ async fn settle_bank_held(
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
     let mut tx = ctx.begin(&st.db).await?;
     save_run_in(&mut tx, ctx, &run, &from).await?;
-    // The claims paid with the run follow its payment (`post_paid`).
-    let claims = crate::claims::unsettle_run(&mut tx, ctx, id).await?;
-    if let (Some(on), Some(account)) = (run.data.paid_on.as_deref().and_then(v::parse_date), run.data.paid_from.clone())
-    {
-        crate::claims::settle_run(&mut tx, ctx, id, on, &account).await?;
+    if undo_legacy_claims {
+        crate::claims::unsettle_run(&mut tx, ctx, id).await?;
+        if let (Some(on), Some(account)) = (run.data.paid_on.as_deref().and_then(v::parse_date), &run.data.paid_from) {
+            crate::claims::settle_run(&mut tx, ctx, id, on, account).await?;
+        }
     }
     tx.commit().await?;
     let undone = paid.is_none();
-    ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "via": "bank", "undone": undone, "claims": claims }))
-        .await;
+    ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "via": "bank", "undone": undone })).await;
     Ok(())
 }
 

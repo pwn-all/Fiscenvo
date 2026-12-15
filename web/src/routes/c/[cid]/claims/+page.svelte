@@ -322,8 +322,12 @@
 				<section class="card soft stack tight">
 					<h3>{t('ecl.pay_title')}</h3>
 					{#if c.payroll_run_id}
-						<p class="small">{t('ecl.in_run', { month: runMonth })}</p>
-						<div><button class="btn sm" onclick={() => setRun(false)} disabled={busy}>{t('ecl.remove_from_run')}</button></div>
+						{#if runMonth}
+							<p class="small">{t('ecl.in_run', { month: runMonth })}</p>
+							<div><button class="btn sm" onclick={() => setRun(false)} disabled={busy}>{t('ecl.remove_from_run')}</button></div>
+						{:else if runDetail?.id === c.payroll_run_id}
+							<p class="small">{t('ecl.pay_bank')}</p>
+						{/if}
 					{:else}
 						<p class="small">{t('ecl.pay_bank')}</p>
 						<span class="label">{t('ecl.pay_payroll')}</span>

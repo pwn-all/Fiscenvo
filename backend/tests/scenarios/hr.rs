@@ -714,10 +714,7 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
         .await;
     let lines = fatima.get(&p(&format!("bank/transactions?account_id={wps_acc}"))).await;
     let (wps_oct, dewa) = (line_id(&lines, "WPS1028"), line_id(&lines, "DEWA1"));
-    // The claims' transfer is booked by the run's payment (Cr 1011 from the claim): kept, not posted again.
-    fatima
-        .post(&p(&format!("bank/transactions/{}/ignore", line_id(&lines, "CLM1028"))), json!({ "ignored": true }))
-        .await;
+    let claim_line = line_id(&lines, "CLM1028");
     let suggested = fatima.get(&p(&format!("bank/transactions/{wps_oct}/suggestions"))).await;
     assert_eq!(
         (suggested[0]["kind"].as_str(), suggested[0]["id"].as_str()),
@@ -752,7 +749,14 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
         (Some("paid"), Some("2026-10-28"), Some("1011"))
     );
     let after_oct = opening - net - dec("105") - dec("1250");
-    // The claim paid with the run is reimbursed with it, on the line's date.
+    let t =
+        check_books(&mut fatima, &base, &now, "Only WPS matched", Expect { payroll_clear: true, ..Default::default() })
+            .await;
+    assert_eq!(t.get("2210"), dec("-105"));
+    assert_eq!(t.get("1011"), after_oct + dec("105"));
+    fatima
+        .post(&p(&format!("bank/transactions/{claim_line}/match")), json!({"links":[{"kind":"claim","id":claim}]}))
+        .await;
     let reimbursed = claim_status(fatima.get(&p(&format!("claims/{claim}"))).await);
     assert_eq!(reimbursed, (Some("reimbursed".into()), Some("2026-10-28".into())));
     check_books(&mut fatima, &base, &now, "October matched", Expect { payroll_clear: true, ..Default::default() })
@@ -765,10 +769,10 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     assert_eq!(t.get("2200"), -net);
     assert_eq!(
         claim_status(fatima.get(&p(&format!("claims/{claim}"))).await).0.as_deref(),
-        Some("approved"),
-        "owed again"
+        Some("reimbursed"),
+        "the separate transfer is still matched"
     );
-    assert_eq!(t.get("2210"), dec("-105"));
+    assert_eq!(t.get("2210"), dec("0"));
     fatima.post(&p(&format!("bank/transactions/{wps_oct}/match")), pay).await;
     check_bank(&mut fatima, &base, &wps_acc, &now, after_oct, "October matched again").await;
 

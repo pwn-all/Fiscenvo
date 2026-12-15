@@ -834,7 +834,7 @@
 						{#each run.reimbursements as c (c.claim_id)}
 							<li class="row between">
 								<a href="/c/{cid}/claims?open={c.claim_id}"><span class="mono">{c.number}</span> · {run.lines.find((l) => l.employee_id === c.employee_id)?.name ?? c.claimant_name}</a>
-								<span class="num">{amt(c.amount)}</span>
+								<span class="row"><span class="badge" class:ok={c.status === 'reimbursed'}>{t(`ecls.${c.status}`)}</span><span class="num">{amt(c.amount)}</span></span>
 							</li>
 						{/each}
 						<li class="row between strong"><span>{t('ecl.prl.total')}</span><span class="num">{amt(run.totals.reimbursements ?? '0')}</span></li>

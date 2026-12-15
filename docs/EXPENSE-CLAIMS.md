@@ -178,7 +178,7 @@ Pay the claim's total, then match the bank line to the claim in **Bank → Recon
   - the line, converted to AED at the account's rate, to equal the total of the claims it pays
     (`422 links: allocations_must_equal_amount`);
   - only claims, never claims mixed with invoices or expenses (`422 links: claims_only`).
-- The claim must be approved, not reimbursed yet, and not in a payroll run
+- The claim must be approved, not reimbursed yet, and outside any draft payroll run
   (`422 links: claim_not_payable`).
 - One transfer can pay several claims.
 - Undoing the match makes the claims owed again (approved).
@@ -192,9 +192,11 @@ An approver picks a **draft** payroll run and the employee on it, in the claim's
 - **Outside the WPS file.** Under the Wage Protection System the salary information file (SIF) carries
   wages. A reimbursement is not wages, so the SIF and the run's net pay leave it out
   ([PAYROLL.md](PAYROLL.md)).
-  - The run page lists the claims under "Expense claims paid with this run", with their total.
+  - The run page lists the claims under "Expense claims linked to this run", with their total.
   - Transfer them separately, with the salary batch.
-- **Marking the run paid** marks its claims reimbursed in the same transaction. The payment date is
+- **Matching the salary debit** leaves claims outstanding. After run approval, match the separate claim
+  transfers in Bank. Undoing a salary match leaves these transfers in place.
+- **Marking the run paid** manually marks its outstanding claims reimbursed in the same transaction. The payment date is
   the run's, and the account is the payroll payment account (default 1010 Bank).
 - **Taking a claim out of a run** works while the run is a draft. Deleting a draft run, or replacing it
   with an import, gives its claims back as approved.

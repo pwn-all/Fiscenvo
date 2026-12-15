@@ -125,8 +125,8 @@ A WPS transfer leaves the bank as one debit for the run's net pay
 
 - **Pay run** (`{ links: [{ kind: "payroll_run", id }] }`, money out): the line must be exactly the run's net pay
   in AED (`422 links: allocations_must_equal_amount`) of an approved or paid run, matched once. An approved run
-  becomes paid on the line's date from the line's account, as **Mark as paid** does (with the expense claims paid
-  with it). A run marked paid on another date or from another account moves its payment to the line's: the old
+  becomes paid on the line's date from the line's account. Match reimbursements on their own bank lines.
+  A run marked paid on another date or from another account moves only the salary payment. The old
   and the new dates must be open (`409 period_locked`). Undoing the match puts back what it changed (an approved
   run is approved again and its net owed in 2200); a run that would become unpaid while a salary of it is
   returned keeps the match until that return is undone (`409 salary_returned`).
