@@ -7,6 +7,8 @@ license = "AGPL-3.0-or-later"
 description = "Open-source accounting and UAE e-invoicing (PINT AE) server with per-company encryption"
 repository = "https://github.com/pwn-all/Fiscenvo"
 publish = false
+# Integration tests are listed below (see tests/it/main.rs): one program for most of them.
+autotests = false
 
 [dependencies]
 argon2 = "0.6"
@@ -101,3 +103,30 @@ rustybuzz = { opt-level = 3 }
 # Its string parser recurses once per digit: unoptimised, a long run of zeros in an amount overflows the stack.
 rust_decimal = { opt-level = 3 }
 
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[[test]]
+name = "scenarios"
+path = "tests/scenarios.rs"
+
+[[test]]
+name = "security_sweep"
+path = "tests/security_sweep.rs"
+
+[[test]]
+name = "fuzz_api"
+path = "tests/fuzz_api.rs"
+
+[[test]]
+name = "live_ai"
+path = "tests/live_ai.rs"
+
+[[test]]
+name = "live_smtp"
+path = "tests/live_smtp.rs"
+
+[[test]]
+name = "live_bank_bridge"
+path = "tests/live_bank_bridge.rs"

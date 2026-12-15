@@ -13,7 +13,7 @@ use fiscenvo::{AppState, app, config::Config, crypto};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use crate::common::{Browser, test_config};
+use super::common::{Browser, test_config};
 
 pub const PW: &str = "correct horse battery staple";
 
