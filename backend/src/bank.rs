@@ -905,7 +905,10 @@ pub(crate) async fn clearing_account(
 pub(crate) async fn book_disputes(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<usize> {
     let a = load_account(st, ctx, id).await?;
     let mut n = 0;
-    for mut t in load_txs(st, ctx, Some(id), Some("unmatched")).await? {
+    let mut lines = load_txs(st, ctx, Some(id), Some("unmatched")).await?;
+    // Oldest first, a day's chargebacks before its disputes won: each recovery pays back what an earlier one took.
+    lines.sort_by_key(|t| (t.date, t.data.amount));
+    for mut t in lines {
         if t.data.description != "Stripe dispute" || t.data.counterparty.as_deref() != Some("Stripe") {
             continue;
         }
@@ -944,13 +947,7 @@ async fn match_chargeback(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Accou
     let done = async {
         let mut tx = ctx.begin(&st.db).await?;
         let mut s = invoices::load_in(&mut tx, ctx, found.id).await?;
-        // What the charge holds on the invoice now: its receipt, less chargebacks, plus disputes won (each a payment a
-        // line of this intent recorded, `payment_reference`).
-        let ours = |p: &&invoices::Payment| {
-            receipt(p) || p.reference.as_deref().is_some_and(|r| r.starts_with(&format!("{intent} · ")))
-        };
-        let paid: Decimal = s.doc.payments.iter().filter(|p| receipt(p)).map(|p| p.amount).sum();
-        let holds: Decimal = s.doc.payments.iter().filter(ours).map(|p| p.amount).sum();
+        let (paid, holds) = charge_holds(&s.doc.payments, &intent);
         let amount = t.data.amount;
         if holds + amount < Decimal::ZERO || holds + amount > paid || amount > s.doc.totals().due {
             return Err(AppError::field("links", "amount_exceeds_due"));
@@ -973,6 +970,9 @@ async fn match_chargeback(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Accou
         if !s.doc.bad_debts().consistent {
             return Err(AppError::field("date", "before_write_off"));
         }
+        // An overpayment refunded from it is money given back: the invoice's totals do not see it, so a chargeback
+        // into it would show the invoice paid while the customer owes; left for review.
+        crate::payments::ensure_refunds_covered(&s)?;
         invoices::save_in(&mut tx, ctx, &mut [&mut s]).await?;
         let label = s.number.clone().unwrap_or_default();
         t.data.links = vec![Link {
@@ -993,6 +993,18 @@ async fn match_chargeback(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Accou
     .await;
     lease.release().await;
     done
+}
+
+/// What a Stripe charge (payment intent `intent`) holds on an invoice's `payments`: `(paid, holds)`, its receipt, and
+/// that less chargebacks plus disputes won (each a payment a line of this intent recorded, `payment_reference`).
+fn charge_holds(payments: &[invoices::Payment], intent: &str) -> (Decimal, Decimal) {
+    let receipt = |p: &invoices::Payment| {
+        p.provider.as_deref() == Some("stripe") && p.reference.as_deref() == Some(intent) && p.amount > Decimal::ZERO
+    };
+    let dispute =
+        |p: &invoices::Payment| p.reference.as_deref().is_some_and(|r| r.starts_with(&format!("{intent} · ")));
+    let paid = payments.iter().filter(|p| receipt(p)).map(|p| p.amount).sum();
+    (paid, payments.iter().filter(|p| receipt(p) || dispute(p)).map(|p| p.amount).sum())
 }
 
 /// Books the provider fees on a clearing account's statement (including refunds, not
@@ -1827,7 +1839,11 @@ pub(crate) async fn feed_import(
     let mut seen = HashSet::new();
     let mut fresh: Vec<(&Line, &Vec<u8>)> = Vec::new();
     let mut fresh_refs = Vec::new();
-    for ((l, k), r) in same.iter().zip(&keys).zip(&refkeys) {
+    // Lines under a waiting notified line's own id first: another line with its reference and amount must not take it.
+    let mut order: Vec<usize> = (0..same.len()).collect();
+    order.sort_by_key(|&i| !waiting.contains(&keys[i]));
+    for i in order {
+        let (l, k, r) = (same[i], &keys[i], &refkeys[i]);
         let own = waiting.contains(k);
         if (existing.contains(k) && !own) || !seen.insert(k.clone()) {
             continue;
@@ -3740,10 +3756,22 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         };
         // No id: the match was interrupted before saving it, and its payment (if any) names the line.
         let mine = |p: &invoices::Payment| l.payment_id.map_or_else(|| recorded_by(p, line), |id| p.id == id);
-        let Some(pid) = inv.doc.payments.iter().find(|p| mine(p)).map(|p| p.id) else { continue };
-        inv.doc.payments.retain(|p| p.id != pid);
+        let Some(removed) = inv.doc.payments.iter().find(|p| mine(p)).cloned() else { continue };
+        inv.doc.payments.retain(|p| p.id != removed.id);
         crate::payments::ensure_refunds_covered(&inv)?;
-        payments.push((l.id, pid));
+        // A Stripe dispute's line (`match_chargeback`): what its charge holds stays between nothing and its receipt, so
+        // a chargeback is not undone under the dispute won after it (the invoice would be paid twice).
+        let intent = removed.reference.as_deref().and_then(|r| r.split_once(" · ")).map(|(i, _)| i);
+        if let Some(intent) = intent.filter(|i| i.starts_with("pi_")) {
+            let (paid, holds) = charge_holds(&inv.doc.payments, intent);
+            if holds < Decimal::ZERO || holds > paid {
+                return Err(AppError::conflict(
+                    "dispute_order",
+                    "A later line of this card payment's dispute depends on this one: reset that line first",
+                ));
+            }
+        }
+        payments.push((l.id, removed.id));
     }
     let paid: Vec<&Link> = links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())).collect();
     // A crash between the payment and the final link leaves only the line id on the payment.
@@ -3798,6 +3826,9 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
                     Ok(())
                 })
                 .await?;
+                if let Some(batch) = l.batch {
+                    crate::supplier_payments::reopen_in(&mut tx, ctx, batch).await?;
+                }
                 tx.commit().await?;
                 Ok(())
             }
@@ -3840,10 +3871,12 @@ async fn match_tx(
 async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     need_areas(ctx, t.data.links.iter().map(|l| l.kind.as_str()).chain(t.data.payout.map(|_| "payout")))?;
-    reconcilable(st, ctx, t).await?;
+    // The lease first: a sign-off refuses while it is held (`reconciliation::save`), and `reconcilable` waits for one
+    // being saved and sees it.
     let lease = lock_line(st, t.id).await?;
     let mut undone = Vec::new();
     let done: AppResult<()> = async {
+        reconcilable(st, ctx, t).await?;
         // The undo is of the links as they are now: a match may have completed since the line was read.
         if load_tx(st, ctx, t.id).await?.updated_at != t.updated_at {
             return Err(AppError::conflict("already_reconciled", "This line was just reconciled elsewhere; reload it"));

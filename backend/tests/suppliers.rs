@@ -2523,3 +2523,55 @@ async fn batch_to_an_account_abroad_needs_the_explanation() {
     ceo.ok("PUT", &format!("{base}/expenses/{covered}/verification"), Some(supply)).await;
     ceo.ok("POST", &batches, Some(pay(&[&covered]))).await;
 }
+
+/// Undoing the bank line that paid a batch takes the batch's bills back in the write that takes their payment off:
+/// a batch made meanwhile finds the bill still paid, never free for a second payment instruction.
+#[tokio::test]
+async fn undone_batch_line_keeps_its_bills_from_another_batch() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut owner, base, account) = bills_company(&app, "batch-undo").await;
+    let profile = owner
+        .ok("POST", &format!("{base}/suppliers"), Some(json!({"name":"Paper Mill","iban":"AE070331234567890123456"})))
+        .await;
+    let bill = owner.ok("POST",&format!("{base}/expenses"),Some(json!({"date":day(-1),"supplier_name":"Paper Mill",
+        "supplier_id":profile["id"],"description":"Paper","document_number":"PM-51","category":"office","currency":"AED",
+        "net_amount":"100","vat_amount":"0","treatment":"standard","due_date":day(1)}))).await;
+    let bill_id = bill["id"].as_str().unwrap().to_string();
+    let batches = format!("{base}/payment-batches");
+    let make = json!({"account_id":account,"expense_ids":[bill_id]});
+    let first = owner.ok("POST", &batches, Some(make.clone())).await["id"].as_str().unwrap().to_string();
+    owner.ok("POST", &format!("{batches}/{first}/mark-sent"), None).await;
+    let bank = format!("{base}/bank");
+    let entry = json!({"date":day(0),"description":"Paper Mill","amount":"-100"});
+    let line = owner.ok("POST", &format!("{bank}/accounts/{account}/entries"), Some(entry)).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let to_batch = json!({ "links": [{ "kind": "batch", "id": first }] });
+    owner.ok("POST", &format!("{bank}/transactions/{line}/match"), Some(to_batch)).await;
+    assert_eq!(owner.ok("GET", &format!("{batches}/{first}"), None).await["status"], "paid");
+
+    // The undo waits on the paid batch; another batch is asked for the bill meanwhile.
+    let mut gate = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM payment_batches WHERE id = $1::uuid FOR UPDATE")
+        .bind(&first)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let mut tab = owner.clone();
+    let reset = format!("{bank}/transactions/{line}/reset");
+    let (undone, second) = tokio::join!(tab.call("POST", &reset, None), async {
+        common::wait_blocked(&db, 1, "FROM payment_batches").await;
+        let second = owner.call("POST", &batches, Some(make.clone())).await;
+        gate.commit().await.unwrap();
+        second
+    });
+    assert_eq!(undone.0, StatusCode::OK, "{undone:?}");
+    assert!(!second.0.is_success(), "the bill is paid or reserved: {second:?}");
+    assert_eq!(owner.ok("GET", &format!("{batches}/{first}"), None).await["status"], "sent");
+    let (status, err) = owner.call("POST", &batches, Some(make)).await;
+    assert_eq!((status, err["fields"]["expense_ids.0"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("in_batch")));
+}

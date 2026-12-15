@@ -883,7 +883,9 @@ which charges no VAT once it has your TRN) and the date from which its payments 
 earlier stay where they were. For Stripe, Fiscenvo reads Stripe's balance as that account's statement: each card
 payment is matched with its invoice, each fee is booked as a purchase from Stripe, and the payout is offered as a
 transfer when it arrives in your bank. A chargeback reopens the invoice it took back (the customer owes it again; a
-dispute you win pays it again); if the money never comes back, write the invoice off as a bad debt.
+dispute you win pays it again); if the money never comes back, write the invoice off as a bad debt. To undo a
+chargeback whose dispute you won, undo the line of the win first. A chargeback of a payment whose overpayment you
+already refunded stays unmatched in the Stripe balance account for you to review.
 
 **Receipt vouchers.** The receipt icon next to a payment downloads its receipt voucher (RV) in English and Arabic:
 who paid, the amount in figures and words, how, and the invoices it settled with what is left of each. It gets its
@@ -1427,7 +1429,9 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
    Decision 13/2026 Art. 4(2)(a)). Open credit notes of those suppliers (entered with **Pay later**) are set against their bills, oldest
    first, up to what they owe (a larger one in part, the rest stays to come back): the batch lists them as
    negative lines and pays the rest. A supplier whose credit notes cover its bills gets no transfer: they are
-   applied to each other when you mark the batch sent (no money moves; cancelling the batch takes that back).
+   applied to each other when you mark the batch sent (no money moves; cancelling the batch takes that back). When
+   credit notes cover every bill of the batch, its page offers no bank file and no sending through the bank: only
+   **Mark sent**, which sets the credit off.
 4. If the owner set an amount under **Payment rules** and the batch is above it, another admin or the owner
    approves it first.
 5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules; each download is kept as
@@ -1532,7 +1536,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - **Reconciliation statement.** Select a bank account → **Reconciliation statement**: enter the statement's closing
   balance for a date. The ledger balance is reconciled to it through the entries not on the statement yet and the lines
   not in the books. With no difference, **Sign off**: the lines up to that date are locked until the owner reopens it
-  (the reopening is in the audit log). Download it as PDF or Excel for your auditor.
+  (the reopening is in the audit log). Download it as PDF or Excel for your auditor. If someone is matching or undoing
+  one of those lines at that moment, the sign-off asks you to try again.
 - **Bank notifications.** When your bank connection offers them (Bank → Bank feeds), a credit or debit appears as soon
   as the bank announces it, marked **Notified**, and you can reconcile it at once (bank rules and automatic matching
   wait for the statement). When the statement brings the same posting (the bank's reference and the amount), the line

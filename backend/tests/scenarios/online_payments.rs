@@ -437,3 +437,113 @@ async fn earlier_stripe_opening_backfills_once() {
     assert_eq!(co.owner.post(&sync, json!({})).await["imported"], 1);
     assert_eq!(co.owner.post(&sync, json!({})).await["imported"], 0);
 }
+
+/// Stripe disputes against card receipts recorded on invoices (B062). A chargeback and the dispute won after it, read
+/// together, are booked in their order, so the invoice ends paid; the chargeback cannot be undone under the dispute
+/// won (the invoice would be paid twice and its excess offered for refund) until that line is undone first. A
+/// chargeback of a charge whose overpayment was already refunded is left for review: booked, the invoice would show
+/// paid while the customer owes it. The books balance throughout.
+#[tokio::test]
+async fn stripe_disputes_follow_their_charges() {
+    let (paid, balance) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+    let stripe = fake_stripe(paid.clone(), balance.clone()).await;
+    let Some(mut co) = Co::start_with(
+        "Layla Haddad",
+        profile("Souk Online LLC", "سوق أونلاين ذ.م.م", "100123456700003"),
+        |cfg| {
+            cfg.stripe_api_url = stripe;
+            cfg.plugins.key = None;
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let bank = co.p("bank");
+    let now = today();
+    let ago = |n: i64| (now - time::Duration::days(n)).to_string();
+    let end = now.to_string();
+    co.owner.put(&co.p("payment-settings"), json!({ "provider": "stripe", "secret_key": "rk_test_123" })).await;
+    let clearing = json!({ "name": "Stripe balance", "kind": "clearing", "provider": "stripe", "fee_vat": "reverse_charge",
+                           "opening_date": ago(20) });
+    let stripe_id = id(&co.owner.post(&format!("{bank}/accounts"), clearing).await);
+    let customer = co
+        .owner
+        .post(&co.p("customers"), json!({ "kind": "individual", "name": "Web shop customers", "address": { "street": "Online", "city": "Dubai", "country": "AE", "emirate": "DXB" } }))
+        .await;
+    let mut invoices = Vec::new();
+    for n in 0..2 {
+        let draft = co
+            .owner
+            .post(
+                &co.p("invoices"),
+                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": ago(15), "currency": "AED",
+                        "payment_means": "54", "transaction_flags": "00000000",
+                        "lines": [{ "description": format!("Order {n}"), "item_type": "G", "quantity": "1", "unit_code": "H87",
+                                    "unit_price": "100", "tax_category": "S" }] }),
+            )
+            .await;
+        let inv = co.owner.post(&co.p(&format!("invoices/{}/issue", id(&draft))), json!({})).await;
+        co.owner.post(&co.p(&format!("invoices/{}/payment-link", id(&inv))), json!({})).await;
+        invoices.push(co.p(&format!("invoices/{}", id(&inv))));
+    }
+    // The first invoice paid once; the second twice through its link (the customer paid again).
+    for (n, (link, intent)) in [("plink_1", "pi_a"), ("plink_2", "pi_b"), ("plink_2", "pi_c")].iter().enumerate() {
+        paid.lock().unwrap().push(json!({ "id": format!("cs_{n}"), "payment_link": link, "payment_status": "paid",
+            "status": "complete", "amount_total": 10_500, "currency": "aed", "payment_intent": intent,
+            "created": at(&ago(12)) + n as i64 }));
+    }
+    assert_eq!(co.owner.post(&co.p("payments/sync"), json!({})).await["recorded"], 3);
+    // The second invoice's extra payment is refunded as an overpayment.
+    let inv = co.owner.get(&invoices[1]).await;
+    assert_eq!(d(&inv["totals"]["paid"]), dec("210.00"), "{inv}");
+    let extra = inv["payments"].as_array().unwrap().iter().find(|p| p["reference"] == "pi_c").unwrap()["id"].clone();
+    co.owner.post(&format!("{}/refunds", invoices[1]), json!({ "payment_id": extra, "amount": "105" })).await;
+    let before = check_books(&mut co.owner, &base, &end, "card payments", Expect::default()).await;
+    let due = async |co: &mut Co, inv: &str| d(&co.owner.get(inv).await["totals"]["due"]);
+
+    // A chargeback on day 10 and the dispute won on day 5, read by one sync: both booked, oldest first.
+    let dispute = |n: i64, kind: &str, amount: i64, intent: &str, day: &str| {
+        json!({"id":format!("txn_d{n}"),"type":kind,"source":{"id":format!("dp_{intent}"),"object":"dispute",
+               "payment_intent":intent},"currency":"aed","created":at(day) + n,"amount":amount,"fee":0})
+    };
+    {
+        let mut b = balance.lock().unwrap();
+        b.push(dispute(1, "dispute", -10_500, "pi_a", &ago(10)));
+        b.push(dispute(2, "dispute_reversal", 10_500, "pi_a", &ago(5)));
+    }
+    assert_eq!(co.owner.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 2);
+    assert_eq!(due(&mut co, &invoices[0]).await, Decimal::ZERO, "taken back and paid again");
+    let won = check_books(&mut co.owner, &base, &end, "dispute won", Expect::default()).await;
+    assert_eq!((won.get("1100"), won.get("1011")), (before.get("1100"), before.get("1011")));
+
+    // Undone out of order: refused; the dispute won first, then the chargeback; read again, both again.
+    let lines = co.owner.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
+    let line = |amount: &str| {
+        let l = lines["items"].as_array().unwrap().iter().find(|l| l["amount"] == amount && l["reference"] == "pi_a");
+        format!("{bank}/transactions/{}/reset", id(l.unwrap_or_else(|| panic!("{lines}"))))
+    };
+    let err = co.owner.fails(axum::http::StatusCode::CONFLICT, "POST", &line("-105.00"), None).await;
+    assert_eq!(err["error"], "dispute_order");
+    assert_eq!(due(&mut co, &invoices[0]).await, Decimal::ZERO);
+    co.owner.post(&line("105.00"), json!({})).await;
+    assert_eq!(due(&mut co, &invoices[0]).await, dec("105.00"));
+    co.owner.post(&line("-105.00"), json!({})).await;
+    assert_eq!(due(&mut co, &invoices[0]).await, Decimal::ZERO);
+    assert_eq!(co.owner.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 2);
+    assert_eq!(due(&mut co, &invoices[0]).await, Decimal::ZERO);
+    let again = check_books(&mut co.owner, &base, &end, "undone and booked again", Expect::default()).await;
+    assert_eq!(again.get("1100"), won.get("1100"));
+
+    // The second invoice's first charge is disputed after its overpayment was refunded.
+    let mut late = dispute(3, "dispute", -10_500, "pi_b", &ago(1));
+    late["created"] = json!(time::OffsetDateTime::now_utc().unix_timestamp() - 60); // within the hour read again
+    balance.lock().unwrap().push(late);
+    assert_eq!(co.owner.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 0);
+    let lines = co.owner.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
+    let left = lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == "pi_b").unwrap();
+    assert_eq!(left["status"], "unmatched", "left for review: {left}");
+    assert_eq!(co.owner.get(&invoices[1]).await["payments"].as_array().unwrap().len(), 2);
+    check_books(&mut co.owner, &base, &end, "chargeback left for review", Expect::default()).await;
+}

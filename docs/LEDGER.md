@@ -749,8 +749,9 @@ change in cash to the fils (`ledger::statements::flows`):
   received are investing and interest paid (finance costs, with the accrued interest 2620 they settle) financing;
   operating activities start from **operating profit** (IAS 7.18(b) as IFRS 18 amends it), so interest and dividends
   are already outside them. They are received when an entry brings in money with them: accrued against a receivable,
-  or a dividend taken in shares, nothing is received and the receivable or the shares are a non-cash investing item
-  (IAS 7.43); cash that later clears such a receivable (a current asset) by a journal or a bank line is the interest
+  or a dividend taken in shares, nothing is received and the part of the receivable or the shares the interest or
+  dividend makes is a non-cash investing item (IAS 7.43); the rest of the same entry (a sale booked on the same
+  receivable) stays a working-capital change; cash that later clears such a receivable (a current asset) by a journal or a bank line is the interest
   received, up to what was accrued on it and not collected yet, in investing; a customer's payment of a document on
   the same account stays operating (test `accrued_interest_is_not_received_cash`).
 

@@ -911,6 +911,37 @@ pub async fn settle_batches(st: &AppState, ctx: &CompanyCtx, ids: &HashSet<Uuid>
     Ok(())
 }
 
+/// A bank line that paid batch `id` is undone (`bank::undo_links`): a paid batch is sent again and takes its bills
+/// back inside `tx`, the transaction that takes a bill's payment off, so no other batch can take the bill in between.
+pub(crate) async fn reopen_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    let mut b = match load_for_update(tx, ctx, id).await {
+        Err(AppError::Api { code: "not_found", .. }) => return Ok(()),
+        other => other?,
+    };
+    if b.status != "paid" {
+        return Ok(());
+    }
+    let covered = covered(&b.data.items);
+    let bills: Vec<Uuid> =
+        b.data.items.iter().filter(|i| reserves(i, "sent", &covered)).map(|i| i.expense_id).collect();
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM payment_batch_items WHERE company_id = $1 AND live AND batch_id <> $2 \
+         AND expense_id = ANY($3))",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .bind(&bills)
+    .fetch_one(&mut *tx)
+    .await?;
+    if taken {
+        return Err(AppError::conflict(
+            "in_batch",
+            "Another payment batch pays a bill this line paid: cancel that batch first, then undo the line",
+        ));
+    }
+    transition_tx(tx, ctx, &mut b, &["paid"], "sent").await
+}
+
 // ---------------------------------------------------------------------------
 // Files
 // ---------------------------------------------------------------------------
