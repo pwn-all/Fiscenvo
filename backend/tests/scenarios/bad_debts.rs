@@ -69,3 +69,57 @@ async fn bad_debts_written_off_and_partly_recovered() {
     let october = check_vat(u, &base, "2026-10-01", "2026-10-31", "October").await;
     assert_eq!(vat_box(&october, "1b"), (dec("0"), dec("250"), dec("0")), "October: the VAT of the 5,250 is due again");
 }
+
+/// Retention withheld upfront (B151) and a bad debt: of 10,500 with 1,000 held back, the 9,500 owed is written off in
+/// July (VAT 452.38 relieved). 1,000 paid in October while the retention is still held recovers 1,000 of it (VAT 47.62
+/// due again): 1100 stays at what the customer owes, the retention waits in 1105.
+#[tokio::test]
+async fn a_payment_while_retention_is_held_recovers_the_bad_debt() {
+    let Some(mut co) =
+        Co::start("Huda Karim", profile("Falcon Contracting LLC", "فالكون للمقاولات ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 }),
+    )
+    .await;
+    let oasis = id(&u
+        .post(
+            &p("customers"),
+            json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                    "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } }),
+        )
+        .await);
+    let works = json!({ "kind": "invoice", "customer_id": oasis, "issue_date": "2026-01-10", "currency": "AED",
+                        "payment_means": "30", "transaction_flags": "00000000", "retention": { "percent": "10", "vat": "upfront" },
+                        "lines": [{ "description": "Fit-out works", "item_type": "S", "quantity": "1", "unit_code": "LS",
+                                    "unit_price": "10000", "tax_category": "S" }] });
+    let a = id(&u.post(&p("invoices"), works).await);
+    let issued = u.post(&p(&format!("invoices/{a}/issue")), json!({})).await;
+    assert_eq!(d(&issued["totals"]["due"]), dec("9500"));
+    check_books(u, &base, "2026-01-31", "January", Expect::default()).await;
+    file_vat(u, &base, "2026-01-01", "FTA-JAN", "2026-02-20").await;
+
+    let off = json!({ "date": "2026-07-15", "notified_on": "2026-07-14", "reason": "Insolvent" });
+    u.post(&p(&format!("invoices/{a}/write-offs")), off).await;
+    let t = check_books(u, &base, "2026-07-31", "July", Expect::default()).await;
+    assert_eq!((t.get("1100"), t.get("1105"), t.get("6950")), (Decimal::ZERO, dec("1000"), dec("9047.62")));
+    let july = check_vat(u, &base, "2026-07-01", "2026-07-31", "July").await;
+    assert_eq!(vat_box(&july, "1b"), (dec("0"), dec("0"), dec("-452.38")), "July: the VAT of the 9,500 relieved");
+
+    u.post(&p(&format!("invoices/{a}/payments")), json!({ "date": "2026-10-05", "amount": "1000", "method": "30" }))
+        .await;
+    let t = check_books(u, &base, "2026-10-31", "October", Expect::default()).await;
+    assert_eq!((t.get("1100"), t.get("1105"), t.get("6950")), (Decimal::ZERO, dec("1000"), dec("8095.24")));
+    let october = check_vat(u, &base, "2026-10-01", "2026-10-31", "October").await;
+    assert_eq!(
+        vat_box(&october, "1b"),
+        (dec("0"), dec("47.62"), dec("0")),
+        "October: the VAT of the 1,000 is due again"
+    );
+}

@@ -275,8 +275,8 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
             expenses::load_range_all(st, ctx, None, None).await?.into_iter().filter(|x| x.imported.is_some()).collect();
         let profiles = suppliers::load_all(st, ctx).await?;
         for x in &existing {
-            let open = x.open_balance() * x.data.fx();
-            brought += round2(if x.data.credit_note { -open } else { open });
+            // At the cut-over, as the opening journal holds it: later payments do not change it.
+            brought += round2(crate::statements::purchase_open(x, cutover) * x.data.fx());
         }
         for (i, r) in rows.iter().enumerate() {
             let same = |x: &&expenses::StoredExpense| {

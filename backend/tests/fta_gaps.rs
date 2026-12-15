@@ -1772,7 +1772,7 @@ async fn the_fta_account_follows_payments_credits_and_refunds() {
         (Some("5000.00"), Some("2031-03-31"))
     );
 
-    // A refund of 2,000: requested, decided, paid; more than the credit is refused.
+    // A refund of 2,000: requested, paid, then its decision recorded; more than the credit is refused.
     let entry = |e: &str, amount: &str, on: &str| json!({ "entry": e, "kind": "vat", "amount": amount, "on_date": on });
     let mut too_much = entry("refund_requested", "5000.01", "2026-08-01");
     too_much["reference"] = json!("VAT311-1");
@@ -1793,8 +1793,15 @@ async fn the_fta_account_follows_payments_credits_and_refunds() {
             .as_deref(),
         Some("above_requested")
     );
-    b.ok("POST", &entries, Some(answer("refund_decided", "2000", "2026-09-01"))).await;
-    let a = b.ok("POST", &entries, Some(answer("refund_paid", "2000", "2026-09-10"))).await;
+    // Paid before its decision was recorded: a decision for less than was paid would make a credit of money paid out.
+    b.ok("POST", &entries, Some(answer("refund_paid", "2000", "2026-08-20"))).await;
+    assert_eq!(
+        refused(b.call("POST", &entries, Some(answer("refund_decided", "1999.99", "2026-09-01"))).await, "amount")
+            .1
+            .as_deref(),
+        Some("below_paid")
+    );
+    let a = b.ok("POST", &entries, Some(answer("refund_decided", "2000", "2026-09-01"))).await;
     assert_eq!(
         (a["refunds"][0]["status"].as_str(), a["lots"][0]["remaining"].as_str()),
         (Some("paid"), Some("3000.00"))

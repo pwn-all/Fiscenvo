@@ -1167,6 +1167,14 @@ async fn opening_items_at_cutover() {
     let (status, err) =
         ceo.call("POST", &format!("{base}/opening-items/preview"), Some(body("bills", &bills, &day(-41)))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cutover_fixed")));
+    // Paid in part after the cut-over, the bill still counts what was open at the cut-over (700).
+    let list = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    let gp = list.as_array().unwrap().iter().find(|x| x["document_number"] == "GP-77").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let part = json!({ "date": day(-30), "amount": "400", "method": "cash" });
+    ceo.ok("POST", &format!("{base}/expenses/{gp}/payments"), Some(part)).await;
     // Two suppliers may use one number: the bill already here counts once, the other one is new.
     let more = json!([bills[0], { "number": "GP-77", "date": day(-50), "contact": "Desert Supplies", "open": "300" }]);
     let p = ceo.ok("POST", &format!("{base}/opening-items/preview"), Some(body("bills", &more, &cut))).await;
@@ -1203,7 +1211,8 @@ async fn opening_items_at_cutover() {
     let ap = ceo.ok("GET", &format!("{base}/ledger/reports/aged-payables"), None).await;
     assert_eq!(
         (dec(&ap["total"]), dec(&ap["reconciliation"]["difference"])),
-        (dec(&json!("700")), rust_decimal::Decimal::ZERO)
+        (dec(&json!("300")), rust_decimal::Decimal::ZERO),
+        "700 less the 400 paid"
     );
     let list = ceo.ok("GET", &format!("{base}/invoices"), None).await;
     let first = list.as_array().unwrap().iter().find(|i| i["number"] == "INV-00042").unwrap()["id"]

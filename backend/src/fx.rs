@@ -1059,7 +1059,7 @@ async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, [date, date.next_day().unwrap_or(date)]).await?;
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     crate::ledger::role_code_for(&custom, crate::ledger::acct::FX_UNREALISED)?;
-    let books = Box::pin(crate::ledger::Books::load(&st, &ctx)).await?;
+    let books = Box::pin(crate::ledger::Books::load_for_revaluation(&st, &ctx)).await?;
     let mut data = RunData { by: Some(ctx.auth.user_id), ..Default::default() };
     let mut e = Errors::default();
     for currency in books.foreign_currencies(date) {

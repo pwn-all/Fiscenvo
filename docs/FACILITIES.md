@@ -11,7 +11,7 @@ date its reminders read stay in plaintext (`bank_facilities`).
 
 | Kind | What it holds | Posts |
 | ---- | ------------- | ----- |
-| `line` | A credit line: bank, limit, review date | Nothing. Its loans, credits and guarantees count against the limit (`utilised`, `available`). |
+| `line` | A credit line: bank, limit, review date | Nothing. Its loans, credits and guarantees count against the limit (`utilised`, `available`, in AED: a limit in another currency at its `rate`). |
 | `loan` | Principal (AED), drawn on (`start`), maturity (`expiry`), interest (`loan.rate`, % a year), repayment (`loan.method`), `every` months, day count | Interest accrued (below). Drawdown and instalments come from bank lines. |
 | `lc` | Letter of credit: amount and currency (`rate` AED per unit), opened, expiry, supplier, purchase order, cash margin % | Nothing itself: margin and charges are bank lines; a trust receipt makes a loan. |
 | `guarantee` | `direction` `issued` (for the company: performance, advance payment, tender, retention, financial, customs, labour) or `received` (from a supplier or subcontractor), amount, issued, expiry, claim expiry, beneficiary, margin %, commission % a year every `commission_months` | An invocation's use of the margin. A received guarantee never posts. |
@@ -100,7 +100,7 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 
 | Method | Path | Body | Result |
 | ------ | ---- | ---- | ------ |
-| GET | `` | – | `Facility[]` with figures: loans `schedule` (`paid`), `drawn`, `repaid`, `outstanding`, `current`, `non_current`, `accrued_interest`; lines `utilised`, `available`; credits and guarantees `open_amount`, `drawn`; all `margin_held`, `lines`, `status` |
+| GET | `` | – | `Facility[]` with figures: loans `schedule` (`paid`), `drawn`, `repaid`, `outstanding`, `current`, `non_current`, `accrued_interest`; lines `utilised`, `available` (AED); credits and guarantees `open_amount`, `drawn`; all `margin_held`, `lines`, `status` |
 | POST / PUT | `[/:id]` | `{ kind, name, bank, reference?, account_id?, line_id?, currency?, rate?, amount, start, expiry?, notes?, loan?: { rate, method, every, day_count, schedule? }, supplier?, purchase_order_id?, direction?, guarantee_kind?, counterparty?, claim_expiry?, link?: { kind, id }, margin_percent?, commission_percent?, commission_months? }` (`kind` fixed once made) | `Facility`; `422` field errors (loans in AED: `currency: invalid`; `loan.schedule: invalid`; `amount: terms_locked` once lines are matched); `409 period_locked` |
 | DELETE | `/:id` | – | `204`; `409 facility_used` while lines, events or other facilities refer to it |
 | POST | `/:id/events` | `{ kind, date, amount?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open`, `expense_id: required \| invalid`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in a closed period (`409 period_locked`) |

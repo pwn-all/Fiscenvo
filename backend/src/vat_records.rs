@@ -159,6 +159,10 @@ async fn write_off(
         notice_file_id: req.notice_file_id,
         account,
     });
+    // More than was owed on its date (retention released only later, B151): not written off then.
+    if !s.doc.bad_debts().consistent {
+        return Err(AppError::field("amount", "out_of_range"));
+    }
     let stale = crate::payments::retire_stale_link(&mut s);
     invoices::save(&st, &ctx, &mut s).await?;
     crate::payments::switch_off(&st, &ctx, stale).await;
@@ -869,7 +873,7 @@ mod tests {
     use time::macros::date;
     use uuid::Uuid;
 
-    use crate::invoices::{ExportEvidence, InvoiceDoc, Line, Payment, Stored, WriteOff};
+    use crate::invoices::{ExportEvidence, InvoiceDoc, Line, Payment, Retention, RetentionEvent, Stored, WriteOff};
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
@@ -951,6 +955,42 @@ mod tests {
         usd.doc.write_offs = vec![off("2027-08-01", "105")];
         let e = &usd.doc.bad_debts().events[0];
         assert_eq!((e.aed, e.vat), (d("385.61"), d("18.36")));
+    }
+
+    /// B151 with Art. 64: 1,000 + 50 VAT withholding 100 upfront, its 950 due written off. 100 paid while the retention
+    /// is held recovers 100 of the bad debt (4.76 VAT due again): nothing else is due. Released later, the retention is
+    /// due on its day and the next 100 settles it, recovering nothing.
+    #[test]
+    fn a_payment_while_retention_is_held_recovers_the_bad_debt() {
+        let mut s = sale("1000", "S", "S");
+        s.doc.input.retention = Some(Retention { percent: d("10"), vat: "upfront".into(), ..Default::default() });
+        s.doc.write_offs = vec![off("2027-08-01", "950")];
+        s.doc.payments = vec![paid("2027-09-01", "100")];
+        let b = s.doc.bad_debts();
+        let events: Vec<(bool, Decimal, Decimal)> = b.events.iter().map(|e| (e.written_off, e.amount, e.vat)).collect();
+        assert_eq!(events, [(true, d("950"), d("45.24")), (false, d("100"), d("4.76"))]);
+        assert!(b.consistent);
+        assert_eq!((b.unrecovered, s.doc.totals().due), (d("850"), d("0")));
+        assert_eq!(crate::statements::invoice_open(&s, date!(2027 - 09 - 30)), Decimal::ZERO, "nothing left open");
+        let release = RetentionEvent {
+            id: Uuid::new_v4(),
+            date: "2027-10-01".into(),
+            amount: d("100"),
+            kind: "release".into(),
+            ..Default::default()
+        };
+        s.doc.retention_events = vec![release];
+        assert_eq!(s.doc.totals().due, d("100"));
+        s.doc.payments.push(paid("2027-10-05", "100"));
+        let b = s.doc.bad_debts();
+        assert_eq!((b.events.len(), b.unrecovered, s.doc.totals().due), (2, d("850"), d("0")));
+        // Released before the write-off, the retention is written off with the rest; the day before, it was not owed.
+        s.doc.payments.clear();
+        s.doc.write_offs = vec![off("2027-10-02", "1050")];
+        let b = s.doc.bad_debts();
+        assert_eq!((b.consistent, b.events[0].vat), (true, d("50.00")));
+        s.doc.write_offs = vec![off("2027-09-30", "1050")];
+        assert!(!s.doc.bad_debts().consistent);
     }
 
     /// Executive Regulation Art. 30(1), (7), (9): supplied on 10 January 2027, the goods leave by 10 April; flagged

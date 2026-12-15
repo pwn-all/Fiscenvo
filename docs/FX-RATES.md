@@ -171,14 +171,15 @@ or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
 
 At a period end, accountants revalue what the books hold in other currencies (Accounting → Settings → Exchange
 revaluation; `POST /ledger/fx-revaluations { date, rates? }`): open invoices, credit notes, bills and supplier credit
-notes, and foreign-currency bank, card and payment-provider accounts (their opening balance and the lines matched or
-posted: a line still to reconcile is not in the books, and the invoice it may pay is revalued instead). Each currency's
-closing rate is the one typed, else the Central Bank of the UAE's for that day. The difference is unrealised (7310) and
-reversed the next day; the run keeps its rates and their source (sealed with the company key, `fx_revaluations`; its
-date in plaintext for the period lock). One run a day; a run in a closed period cannot be made or undone. The report
-`GET /ledger/reports/fx` shows the realised and unrealised differences of a period per currency. Corporate Tax treats
-them as any accounting income; the realisation election for unrealised amounts (Ministerial Decision 134/2023 Art.
-20(3)) is not offered yet.
+notes (what is written off as a bad debt is no longer open; retention withheld upfront is restated in 1105), and
+foreign-currency bank, card and payment-provider accounts, also in a company's first run (their opening balance and the
+lines matched or posted, each carried at the rate it was posted at: a line still to reconcile is not in the books, and
+the invoice it may pay is revalued instead). Each currency's closing rate is the one typed, else the Central Bank of
+the UAE's for that day. The difference is unrealised (7310) and reversed the next day; the run keeps its rates and their
+source (sealed with the company key, `fx_revaluations`; its date in plaintext for the period lock). One run a day; a run
+in a closed period cannot be made or undone. The report `GET /ledger/reports/fx` shows the realised and unrealised
+differences of a period per currency. Corporate Tax treats them as any accounting income; the realisation election for
+unrealised amounts (Ministerial Decision 134/2023 Art. 20(3)) is not offered yet.
 
 ## API and assistant
 
@@ -216,6 +217,6 @@ through the app's own code, and prints the latest USD rate of each. The other te
 - The point of sale's rates are filled in by a button, not refreshed automatically: an admin still saves the
   day's rates (the till refuses a rate older than the day before the sale).
 - Employee expense claims keep the card statement's rate and the receipt's tax rate as typed.
-- A revaluation restates a bank account's balance from the account's own rate, not line by line at the rates its lines
-  were categorised at; payments made in a currency other than both the document's and the account's are matched by
-  hand.
+- A revaluation carries a bank account's lines at the account's rate when they were categorised or matched: a line
+  matched to a payment recorded by hand at another rate counts at the account's. Payments made in a currency other
+  than both the document's and the account's are matched by hand.

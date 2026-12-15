@@ -1051,4 +1051,19 @@ async fn retention_on_release_is_invoiced_with_its_vat_and_bills_hold_retention_
     assert_eq!(dec(&released["open_balance"]), d("52500"));
     let tb = trial(&mut b, &base).await;
     assert_eq!((account(&tb, "2000"), account(&tb, "2010")), (d("-52500"), d("0")));
+    // The hold a release drew on stays while the release does (2010 never holds a debit); the release may go.
+    let (hold, release) = (released["payments"][0]["id"].clone(), released["payments"][1]["id"].clone());
+    let payment = |id: &Value| format!("{base}/expenses/{e}/payments/{}", id.as_str().unwrap());
+    let (status, err) = b.call("DELETE", &payment(&hold), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("retention_released")), "{err}");
+    b.ok("DELETE", &payment(&release), None).await;
+    let tb = trial(&mut b, &base).await;
+    assert_eq!((account(&tb, "2000"), account(&tb, "2010")), (d("-47500"), d("-5000")));
+    // Two releases of all of it at once (two tabs): one releases it, the other is refused.
+    let path = format!("{base}/expenses/{e}/retention/release");
+    let mut tab = b.clone();
+    let (x, y) = tokio::join!(b.call("POST", &path, Some(json!({}))), tab.call("POST", &path, Some(json!({}))));
+    assert_eq!([x.0, y.0].iter().filter(|s| s.is_success()).count(), 1, "{x:?} {y:?}");
+    let tb = trial(&mut b, &base).await;
+    assert_eq!((account(&tb, "2000"), account(&tb, "2010")), (d("-52500"), d("0")));
 }

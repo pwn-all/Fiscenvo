@@ -435,8 +435,9 @@ money out the other way round. A line on an income account also carries its VAT 
 (exempt, the default: deposit interest), box 4 (zero-rated) or no box (out of scope) of the VAT return
 ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)). Accounts in another currency convert at the account's AED rate, the
 rate of the day the line was categorised: changing the account's rate later converts only lines
-categorised after it (posted lines, filed periods included, keep theirs). A transfer between two own
-accounts posts once, from the money-out side, when both legs are categorised; when the legs differ in
+categorised after it (posted lines, filed periods included, keep theirs; a revaluation restates the lines matched or
+categorised and the opening balance from the rates they had, [FX-RATES.md](FX-RATES.md#revaluation)). A transfer
+between two own accounts posts once, from the money-out side, when both legs are categorised; when the legs differ in
 AED (two currencies, the bank's spread) the money-in side posts the difference to 7300 FX differences,
 so each account shows what really left and arrived.
 
