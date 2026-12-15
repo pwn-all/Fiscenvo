@@ -1553,6 +1553,19 @@ async fn customers_self_billed_reverse_charge_and_group_sales() {
         "unit_code": "H87", "unit_price": "20000", "tax_category": "AE", "rc_goods_type": "DL8.48.8.2",
         "gtin": "12345678" });
     let reverse = raised(&mut ceo, "SB-RC-1", phones).await;
+    // A sister member raising Copper's sale: taxed as the buyer wrote it, and out of scope (O) as issuing writes it.
+    let mut east_customer = contact("Copper East", Some(group_trn));
+    let east_id = add_contact(&mut ceo, &copper, east_customer.clone()).await;
+    let taxed = raised(&mut ceo, "SB-GRP-1", work("2000")).await.replace("100123456700003", group_trn);
+    let draft = json!({ "kind": "invoice", "customer_id": east_id, "issue_date": "2027-01-15", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "lines": [work("3000")] });
+    let id = ceo.ok("POST", &format!("{copper}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    let issued = ceo.ok("POST", &format!("{copper}/invoices/{id}/issue"), None).await;
+    assert_eq!(issued["intra_group"], true, "{issued}");
+    let internal = xml_of(&mut ceo, &copper, &id)
+        .await
+        .replace(issued["number"].as_str().unwrap(), "SB-GRP-2")
+        .replace(">480</cbc:InvoiceTypeCode>", ">389</cbc:InvoiceTypeCode>");
     let mut refuse = rc;
     refuse["rc_declarations"] = json!("refuse");
     ceo.ok("PUT", &format!("{copper}/tax-settings"), Some(refuse)).await;
@@ -1593,6 +1606,22 @@ async fn customers_self_billed_reverse_charge_and_group_sales() {
         "{s}"
     );
     assert_eq!((num(&s["totals"]["tax_total"]), num(&s["totals"]["tax_inclusive"])), (dec("0"), dec("20000")));
+
+    // Between members the supply is disregarded (Decree-Law Art. 14(4)): VAT the buyer charged on it is refused, one
+    // out of scope is booked as issuing books it, outside the VAT return.
+    east_customer["self_billed_by"] = json!({ "agreed_on": "2026-01-01" });
+    ceo.ok("PUT", &format!("{copper}/customers/{east_id}"), Some(east_customer)).await;
+    let convert = upload(&mut ceo, &taxed).await;
+    let (status, err) = ceo.call("POST", &convert, Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_group_internal")), "{err}");
+    let convert = upload(&mut ceo, &internal).await;
+    let done = ceo.ok("POST", &convert, Some(json!({}))).await;
+    let s = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (s["intra_group"].as_bool(), s["customer_id"].as_str(), num(&s["totals"]["tax_total"])),
+        (Some(true), Some(east_id.as_str()), dec("0")),
+        "{s}"
+    );
 }
 
 /// Continuous supplies and summary invoices (B106): a summary invoice covers one calendar month (Executive Regulation

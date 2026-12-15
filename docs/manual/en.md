@@ -812,7 +812,9 @@ never sent from Fiscenvo (your customer sends it). Without a recorded agreement 
 reverse-charge sale (for example mobile phones or gold to a registered buyer) is booked only once the customer's
 declarations and verified registration are on its record, as when you issue one yourself (unless you chose to be
 warned in the VAT return instead); metal scrap, declared supply by supply, is then recorded by hand with its
-declaration date. The
+declaration date. Record by hand too a document whose amount due the customer rounded or reduced by a payment it
+already made, and one from another member of your VAT group that charges VAT (a supply inside the group is not
+subject to VAT; one without VAT is booked like the invoices you issue inside the group). The
 dashboard reminds you 30 days before any self-billing agreement ends; on the supplier's side you can also record
 the agreement's last day and whether it covers credit notes (**Self-billing agreement**).
 
