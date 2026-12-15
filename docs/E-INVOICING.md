@@ -476,15 +476,23 @@ arrangements with customers".
 - **The agreement** is recorded on the customer: *This customer raises your tax invoices* (`self_billed_by`: agreed
   on, until, tax invoices only), with its TRN.
 - **Received** (uploaded, in the inbox or fetched from the provider), such a document is recognised: its type is
-  `389`/`261` and its seller's TRN or TIN is the company's. It is marked *Raised by buyer*; no purchase is
+  `389`/`261` and its seller's TRN or TIN is the company's. A VAT group member's TRN is the group's on the
+  document's date as well; as every member keeps its own TIN (MoF guidelines §13.2), the group's TRN with another
+  member's TIN is that member's document (`buyer_not_us`), not this one's. It is marked *Raised by buyer*; no purchase is
   previewed and `buyer_not_us` does not apply. Without an agreement of that customer covering its date (and, for a
   credit note, credit notes) it shows the blocking check `self_billing_agreement_missing`: book it only with a
   reason, as any blocking check.
 - **Book as a sale** (`POST …/inbound/{id}/convert`) makes it an issued sales document of your books: an invoice
   or a credit note of that customer (found by TRN, else TIN; add the customer first), with the buyer's lines
   (their quantity and price when these give the line's amount, else one unit at it), its discounts and charges, its
-  dates, currency and rate, its UUID and type code, and the customer's number with its TRN as the number
-  (`SB-00001/100123456700003`: customers' series overlap). Its totals must come out of your VAT rules exactly as the
+  dates (a due date or date of supply that is not a date is left out), currency and rate, its UUID and type code,
+  and the customer's number with its TRN as the number (`SB-00001/100123456700003`: customers' series overlap). A
+  VAT group member's sale keeps the group's TRN as its seller's, as one it issues does. A domestic reverse-charge
+  line (`AE`) keeps its goods type (`NatureCode`, BTAE-09) and GTIN, and the supply needs what issuing one needs
+  (the customer's declarations and verified registration, [TAX-FILING.md](TAX-FILING.md#domestic-reverse-charge)):
+  without them it is refused (`422 lines.N.tax_category: rc_conditions_unmet`) unless the company chose to be
+  warned in its VAT return instead; metal scrap is declared supply by supply, so under the default it is recorded by
+  hand with its declaration date. Its totals must come out of your VAT rules exactly as the
   buyer stated them (`409 totals_differ`: record it by hand). It books receivables, revenue and output VAT (VAT 201
   box 1, or 4 and 5) on its date; a credit note names the sale it corrects when that was booked here and is applied
   to it. One commit books the sale and marks the received document converted; the number refuses the same
@@ -795,8 +803,9 @@ free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandb
   company's legal entity as A-Cube holds it, found by TIN among the account's (`GET /legal-entities`, the OpenAPI's
   `LegalEntityOutput`): its onboarding status (`Reserved`, `Pending`, `Active`, `Inactive`), whether it is enabled,
   the legal name and VAT TRN A-Cube took from EmaraTax, the Peppol capabilities it publishes for receiving, and when
-  it last published them. A legal name or TRN that differs from the company profile is named: after a change of
-  registered data the FTA confirmed, it shows whether A-Cube has it. *Publish on Peppol again*
+  it last published them. A legal name or TRN that differs from the company profile is named (a VAT TRN A-Cube
+  lacks while the company is registered too; a VAT group member's is compared with the group's TRN, which its
+  e-invoices carry): after a change of registered data the FTA confirmed, it shows whether A-Cube has it. *Publish on Peppol again*
   (`POST …/einvoicing/registration/sync`, an admin, token `full`, audited `einvoicing.capabilities_published`)
   calls A-Cube's `POST /legal-entities/{uuid}/sync`, which pushes the current capabilities to the Peppol SMP.
   A-Cube's API offers no way to send it changed registered data: those reach it from EmaraTax.
@@ -972,7 +981,8 @@ live provider is set up; a live transmission is final (`409 Already submitted`).
     `PLUGIN_KEY` and the grant (a new grant makes a new address; only owners and admins see it). The owner pastes the
     provider's webhook secret, which is write-only and kept encrypted under `PLUGIN_KEY` so it is checked before the
     company is opened. Unknown or revoked addresses answer `404`, a bad signature or token `401`, anything else
-    `202` (or `200` for an event already taken); bodies above 64 KiB are refused, 120 calls a minute per company.
+    `202` (or `200` for an event already taken); bodies above 64 KiB are refused, 120 calls a minute per company to its address (calls to another address use none
+    of them).
   - **Flick** signs each delivery: `X-Flick-Signature: sha256=<hex HMAC-SHA256 of the raw body>` under the
     subscription's signing secret (`whsec_…`, shown once when the subscription is made or its key rotated:
     [API reference](https://developer.flick.network/api-references/regional/uae/reference), *Webhooks*). In Flick,
@@ -1067,8 +1077,9 @@ track is still pending may yet reach the buyer or the FTA, and Flick keeps the d
 both tracks have ended, so it waits for that (`409 not_correctable`), and is not sent again as it is either.
 The seller's (a VAT group member's with the group's TRN, as on issue), buyer's and principal's details are taken
 again from their records (fix the customer's TIN or address there first), and so are a self-billed invoice's
-supplier account (its supplier profile's IBAN, for a credit transfer) and the payment means rules (a deemed
-supply is paid by no means); each line's item name, type, HS code and GTIN and the references can be changed,
+supplier account (its supplier profile's IBAN, for a credit transfer), an invoice's payee account (the customer's
+virtual account when it has an active one, [VIRTUAL-ACCOUNTS.md](VIRTUAL-ACCOUNTS.md), else the company's IBAN) and
+the payment means rules (a deemed supply is paid by no means); each line's item name, type, HS code and GTIN and the references can be changed,
 and amounts, quantities, prices, tax categories and dates stay as issued (`422
 as_issued`, the totals are checked equal). It gets a new UUID (BTAE-07) and is sent again at once. The previous
 version stays in the amendment history and its XML in the record. A provider that holds the number already

@@ -6263,4 +6263,72 @@ mod tests {
         assert_eq!(split_vat(d("10000.00"), "reverse_charge"), (d("10000.00"), d("500.00")));
         assert_eq!(split_vat(d("10000.00"), "import_goods"), (d("10000.00"), d("500.00")));
     }
+
+    #[test]
+    fn rule_conditions_read_each_field_and_bad_rules_are_refused() {
+        let cond = |field: &str, op: &str, value: &str| Condition {
+            field: field.into(),
+            op: op.into(),
+            value: value.into(),
+            to: None,
+        };
+        let t = TxData {
+            amount: d("-250.00"),
+            description: "SALIK TOPUP".into(),
+            reference: Some("REF-77".into()),
+            counterparty: Some("Salik PJSC".into()),
+            ..Default::default()
+        };
+        assert!(cond("amount", "equals", "250").holds(&t) && !cond("amount", "equals", "250.01").holds(&t));
+        assert!(!cond("amount", "between", "200").holds(&t), "a range needs its upper bound");
+        assert!(cond("reference", "equals", " ref-77 ").holds(&t) && !cond("reference", "equals", "REF-7").holds(&t));
+        assert!(
+            cond("counterparty", "ends_with", "pjsc").holds(&t) && !cond("counterparty", "equals", "SALIK").holds(&t)
+        );
+        assert!(cond("text", "contains", "ref-77").holds(&t), "text is the description, counterparty and reference");
+        assert!(!cond("description", "matches", "SALIK").holds(&t), "an unknown test never holds");
+
+        // Every way a rule can be wrong is named, so nothing is posted by a rule nobody could have meant.
+        let chart: Vec<(String, String)> =
+            ["4000", "4100", "6100", "6200", "1300"].iter().map(|c| (c.to_string(), String::new())).collect();
+        let own = Uuid::from_u128(1);
+        let errors = |mut r: RuleData| -> BTreeMap<String, &'static str> {
+            rule_errors(&mut r, &chart, &[own], &[]).0.into_iter().collect()
+        };
+        let base = RuleData { contains: "SALIK".into(), account: Some("6100".into()), ..Default::default() };
+        assert_eq!(errors(base.clone()), BTreeMap::new());
+        let amount = RuleData { conditions: vec![cond("amount", "equals", "250.00")], ..base.clone() };
+        assert_eq!(errors(amount), BTreeMap::new(), "an exact amount is a condition");
+        let many = RuleData { conditions: vec![cond("text", "contains", "SALIK"); 11], ..base.clone() };
+        assert_eq!(errors(many).get("conditions"), Some(&"too_long"));
+        let other = RuleData { account_ids: vec![own, Uuid::from_u128(2)], priority: 1001, ..base.clone() };
+        let e = errors(other);
+        assert_eq!((e.get("account_ids"), e.get("priority")), (Some(&"invalid"), Some(&"out_of_range")));
+        let vat_on_cost = RuleData { vat: Some("zero".into()), ..base.clone() };
+        assert_eq!(errors(vat_on_cost).get("vat"), Some(&"invalid"), "VAT treatments are for income only");
+        let split = |account: &str, percent: Option<&str>, amount: Option<&str>, vat: Option<&str>| RuleSplit {
+            account: account.into(),
+            percent: percent.map(d),
+            amount: amount.map(d),
+            vat: vat.map(str::to_string),
+            dims: Default::default(),
+        };
+        let splits = RuleData {
+            account: None,
+            splits: vec![split("6100", Some("50"), Some("10"), Some("zero")), split("4000", None, None, Some("zero"))],
+            ..base.clone()
+        };
+        let e = errors(splits);
+        assert_eq!((e.get("splits.0.vat"), e.get("splits.0.amount")), (Some(&"invalid"), Some(&"one_of")), "{e:?}");
+        assert_eq!(e.get("splits.1.vat"), None, "zero-rated income is a treatment");
+        let expense = RuleData {
+            contains: "SALIK".into(),
+            direction: "out".into(),
+            supplier: Some("Salik".into()),
+            category: Some("vehicles".into()),
+            treatment: Some("charged".into()),
+            ..Default::default()
+        };
+        assert_eq!(errors(expense).get("treatment"), Some(&"invalid"));
+    }
 }

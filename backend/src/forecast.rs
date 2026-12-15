@@ -240,16 +240,15 @@ async fn flows(st: &AppState, ctx: &CompanyCtx, q: &ForecastQuery, today: Date, 
         }
     }
     let (runs, last) = crate::payroll::forecast(st, ctx).await?;
-    let mut paid_months: Vec<Date> = Vec::new();
     for (date, net, label) in runs {
-        paid_months.push(crate::payroll::month_bounds(date).0);
         out.push(Flow { date: date.max(today), amount: -net, source: "payroll", label, id: None });
     }
     // The months to come at the latest run's net, paid on the 1st of the next month (Ministerial Resolution 340/2026).
+    // Only months after the latest approved or paid regular run: none of them has a run of its own to count twice.
     if let Some((month, net)) = last {
         let mut m = crate::sales::add_months(month, 1).unwrap_or(to);
         while let Some(pay) = crate::payroll::month_bounds(m).1.next_day().filter(|d| *d <= to) {
-            if pay >= today && !paid_months.contains(&crate::payroll::month_bounds(m).0) {
+            if pay >= today {
                 out.push(Flow {
                     date: pay,
                     amount: -net,

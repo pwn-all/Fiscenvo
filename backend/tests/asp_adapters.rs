@@ -785,6 +785,16 @@ fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
                 }
             }),
         )
+        // The participant lookup: TIN 1007654321 is on Peppol, 1009999999 meets a proxy's error page.
+        .route(
+            "/participants/{id}",
+            get(|Path(id): Path<String>| async move {
+                if id.ends_with("1009999999") {
+                    return (StatusCode::BAD_GATEWAY, "<html>proxy error</html>").into_response();
+                }
+                Json(json!({ "is_registered": id.ends_with("1007654321") })).into_response()
+            }),
+        )
 }
 
 /// Only a live transmission counts (B012); sending on issue, the queue across an outage and a restart, B2C left
@@ -1413,6 +1423,10 @@ async fn status_webhooks_apply_at_once() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await["einvoice"]["status"], "submitted");
+    // Calls to a wrong address (the company id is no secret) never use up the real address's limit of 120 a minute.
+    for _ in 0..121 {
+        assert_eq!(post(&wrong_address, &body, &[]).await, StatusCode::NOT_FOUND);
+    }
     // Signed: accepted at once, and the status comes from Flick (the body's own status is not read).
     assert_eq!(post(&url, &body, &[("x-flick-signature", &sign(secret, &body))]).await, StatusCode::ACCEPTED);
     let now = settled(&mut ceo, &format!("{base}/invoices/{inv}"), "accepted").await;
@@ -1625,4 +1639,282 @@ async fn status_webhooks_apply_at_once() {
 
 fn app_for(state: AppState) -> axum::Router {
     app(state)
+}
+
+/// The hand-over at its edges, where a document could be sent twice, left out or lost: nothing goes without a provider
+/// or before issue; a file an e-invoice embeds that is gone stops its XML instead of being left out of it; the bridge
+/// looks a buyer up on Peppol; an outage skips the rest of a bulk send and of the automation run; a queued document
+/// that is no e-invoice leaves the queue; a correction while the provider is down waits in the queue; a credit and
+/// re-issue whose credit note is refused leaves the invoice as it was, so it can be re-issued once.
+#[tokio::test]
+async fn hand_over_edges_lose_nothing() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let fake = Arc::new(Mutex::new(Bridge::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = bridge(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("edges-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
+    let customer = async |b: &mut Browser, body: Value| {
+        b.ok("POST", &format!("{base}/customers"), Some(body)).await["id"].as_str().unwrap().to_string()
+    };
+    let address = json!({ "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" });
+    let business = customer(
+        &mut ceo,
+        json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                "address": address }),
+    )
+    .await;
+    let unreachable = customer(
+        &mut ceo,
+        json!({ "kind": "business", "name": "Gulf Build", "legal_name": "Gulf Build LLC", "trn": "100999999900003",
+                "address": address }),
+    )
+    .await;
+    let consumer = customer(
+        &mut ceo,
+        json!({ "kind": "individual", "name": "Mariam", "address": { "street": "Marina", "city": "Dubai", "emirate": "DXB", "country": "AE" } }),
+    )
+    .await;
+    let draft = |customer: &str| {
+        json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2027-01-05", "currency": "AED",
+        "payment_means": "30", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1",
+        "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] })
+    };
+    let issue = async |b: &mut Browser, body: Value| {
+        let id = b.ok("POST", &format!("{base}/invoices"), Some(body)).await["id"].as_str().unwrap().to_string();
+        b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await
+    };
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let einv = format!("{base}/einvoicing");
+    let many = format!("{base}/einvoices/submit");
+    let live =
+        |auto: bool| json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "k", "auto_submit": auto });
+
+    // --- No provider: a bulk send is refused as a whole; more than 100 at once never --------------------------------
+    let first = id(&issue(&mut ceo, draft(&business)).await);
+    let (status, err) = ceo.call("POST", &many, Some(json!({ "ids": [first] }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("conflict")), "{err}");
+    assert!(err["message"].as_str().unwrap().contains("No e-invoicing provider"), "{err}");
+    let ids: Vec<String> = (0..101).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    let (status, err) = ceo.call("POST", &many, Some(json!({ "ids": ids }))).await;
+    assert_eq!((status, err["fields"]["ids"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("too_long")));
+    ceo.ok("PUT", &einv, Some(live(false))).await;
+
+    // --- A draft is no e-invoice yet --------------------------------------------------------------------------------
+    let unissued = id(&ceo.ok("POST", &format!("{base}/invoices"), Some(draft(&business))).await);
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{unissued}/submit"), None).await;
+    assert_eq!(
+        (status, err["message"].as_str()),
+        (StatusCode::CONFLICT, Some("Issue the document before submitting it")),
+        "{err}"
+    );
+
+    // --- A file embedded on issue (IBG-24) that is gone since: the XML is refused, never made without it ------------
+    use base64::Engine as _;
+    let pdf =
+        format!("data:application/pdf;base64,{}", base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4\n%%EOF"));
+    let file = ceo.ok("POST", &format!("{base}/files"), Some(json!({ "filename": "note.pdf", "file": pdf }))).await;
+    let mut with_file = draft(&business);
+    with_file["attachments"] = json!([file["id"]]);
+    let attached = id(&issue(&mut ceo, with_file).await);
+    assert_eq!(ceo.call("GET", &format!("{base}/invoices/{attached}/xml"), None).await.0, StatusCode::OK);
+    sqlx::query("DELETE FROM file_versions WHERE file_id = $1::uuid")
+        .bind(file["id"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let (status, err) = ceo.call("GET", &format!("{base}/invoices/{attached}/xml"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("attachment_missing")), "{err}");
+
+    // --- The bridge looks buyers up on Peppol; an answer that is no answer changes nothing ---------------------------
+    let found = ceo.ok("POST", &format!("{base}/customers/{business}/peppol-check"), None).await;
+    assert_eq!((found["registered"].as_bool(), found["einvoicing_status"].as_str()), (Some(true), Some("on_peppol")));
+    let (status, err) = ceo.call("POST", &format!("{base}/customers/{unreachable}/peppol-check"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")), "{err}");
+    let kept = ceo.ok("GET", &format!("{base}/customers/{unreachable}"), None).await;
+    assert_ne!(kept["einvoicing_status"], "not_onboarded", "{kept}");
+
+    // --- An outage: the first of a bulk send is queued, the rest skipped (sent later, never lost) -------------------
+    let (a, b) = (id(&issue(&mut ceo, draft(&business)).await), id(&issue(&mut ceo, draft(&business)).await));
+    fake.lock().unwrap().down = true;
+    let out = ceo.ok("POST", &many, Some(json!({ "ids": [a, b] }))).await;
+    let results = out["results"].as_array().unwrap();
+    assert_eq!((results[0]["error"].as_str(), results[1]["error"].as_str()), (Some("asp_error"), Some("skipped")));
+    assert_eq!(results[1]["message"], results[0]["message"], "{out}");
+    let status_of = async |b: &mut Browser, i: &str| {
+        b.ok("GET", &format!("{base}/invoices/{i}"), None).await["einvoice"]["status"].as_str().unwrap().to_string()
+    };
+    assert_eq!((status_of(&mut ceo, &a).await, status_of(&mut ceo, &b).await), ("queued".into(), "not_sent".into()));
+
+    // --- The automation run: the first queued one fails, the next is not even tried while the provider is down -------
+    ceo.ok("PUT", &einv, Some(live(true))).await;
+    let (c, d) = (id(&issue(&mut ceo, draft(&business)).await), id(&issue(&mut ceo, draft(&business)).await));
+    let due = "UPDATE invoices SET einvoice_next_at = now() - interval '1 second' WHERE id = ANY($1::uuid[])";
+    sqlx::query(due).bind(vec![c.clone(), d.clone()]).execute(&db).await.unwrap();
+    let automate =
+        async |b: &mut Browser| b.ok("POST", &format!("{base}/automation/run"), None).await["einvoices"].clone();
+    assert_eq!(automate(&mut ceo).await, json!({ "submitted": 0, "checked": 0, "failed": 1 }));
+    let next_at = async |i: &str| -> bool {
+        sqlx::query_scalar("SELECT einvoice_next_at <= now() FROM invoices WHERE id = $1::uuid")
+            .bind(i)
+            .fetch_one(&db)
+            .await
+            .unwrap_or(false)
+    };
+    assert!(!next_at(&c).await, "tried: it waits for its next turn");
+    assert!(next_at(&d).await, "skipped: still due");
+    // A consumer's invoice found in the queue (it is no e-invoice): it leaves the queue rather than block it.
+    let b2c = id(&issue(&mut ceo, draft(&consumer)).await);
+    sqlx::query("UPDATE invoices SET einvoice_status = 'queued', einvoice_next_at = now() WHERE id = $1::uuid")
+        .bind(&b2c)
+        .execute(&db)
+        .await
+        .unwrap();
+    fake.lock().unwrap().down = false;
+    assert_eq!(automate(&mut ceo).await, json!({ "submitted": 1, "checked": 0, "failed": 0 }));
+    assert_eq!(status_of(&mut ceo, &d).await, "submitted");
+    let left: Option<bool> =
+        sqlx::query_scalar("SELECT einvoice_next_at IS NOT NULL FROM invoices WHERE id = $1::uuid")
+            .bind(&b2c)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(left, Some(false), "out of the queue");
+
+    // --- A refused document corrected while the provider is down: queued, not lost --------------------------------
+    fake.lock().unwrap().refuse = true;
+    let refused = issue(&mut ceo, draft(&business)).await;
+    assert_eq!(refused["einvoice"]["status"], "rejected", "{refused}");
+    let refused = id(&refused);
+    fake.lock().unwrap().refuse = false;
+    let correct = format!("{base}/invoices/{refused}/einvoice/correct");
+    let (status, err) = ceo.call("POST", &correct, Some(json!({ "lines": [] }))).await;
+    assert_eq!((status, err["fields"]["lines"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("as_issued")));
+    fake.lock().unwrap().down = true;
+    let fixed = ceo.ok("POST", &correct, Some(json!({}))).await;
+    assert_eq!(fixed["einvoice"]["status"], "queued", "{fixed}");
+    fake.lock().unwrap().down = false;
+
+    // --- Credit and re-issue: a credit note refused leaves no mark and no copy; the invoice is re-issued once -------
+    let drafts = async |b: &mut Browser| {
+        let all = b.ok("GET", &format!("{base}/invoices"), None).await;
+        all.as_array().unwrap().iter().filter(|i| i["status"] == "draft").count()
+    };
+    let before = drafts(&mut ceo).await;
+    let reissue = format!("{base}/invoices/{d}/reissue");
+    let (status, err) = ceo.call("POST", &reissue, Some(json!({ "reason_code": "NOT-A-CODE" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{d}"), None).await["reissued_as"], Value::Null);
+    assert_eq!(drafts(&mut ceo).await, before, "the copy went to the trash");
+    let out = ceo.ok("POST", &reissue, Some(json!({}))).await;
+    assert_eq!(out["credit_note"]["status"], "issued", "{out}");
+    assert_eq!(drafts(&mut ceo).await, before + 1);
+}
+
+/// A-Cube takes no idempotency key: a retry after a lost answer looks for the document among the issuer's documents.
+/// When 50 pages of other documents of that day hide it, the retry refuses rather than risk filing the number twice;
+/// a company A-Cube has no legal entity for gets "not found", and nothing to publish again.
+#[tokio::test]
+async fn acube_retry_that_cannot_check_files_nothing() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let fake = Shared::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = acube(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pages-{run}@falcon.ae"), "correct horse battery staple").await;
+    let company = async |b: &mut Browser, trn: &str| {
+        let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+            "legal_id_authority": "DET", "vat_registered": true, "trn": trn,
+            "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+            "bank": { "iban": "AE070331234567890123456" } });
+        let cid = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let base = format!("/api/companies/{cid}");
+        let calendar =
+            json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+        b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+        b.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
+        let settings =
+            json!({ "provider": "acube", "endpoint_url": fake_url, "account": "ops@falcon.ae", "api_key": "pw" });
+        b.ok("PUT", &format!("{base}/einvoicing"), Some(settings)).await;
+        base
+    };
+    // Another company of the account, under a TIN A-Cube has no legal entity for.
+    let other = company(&mut ceo, "100765432100003").await;
+    let reg = ceo.ok("GET", &format!("{other}/einvoicing/registration"), None).await;
+    assert_eq!(reg["registration"], json!({ "found": false }), "{reg}");
+    let (status, err) = ceo.call("POST", &format!("{other}/einvoicing/registration/sync"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")), "{err}");
+    assert!(err["message"].as_str().unwrap().contains("no legal entity"), "{err}");
+    assert_eq!(fake.lock().unwrap().acube_syncs, 0);
+
+    let base = company(&mut ceo, "100123456700003").await;
+    let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC",
+        "trn": "100765432100003", "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer =
+        ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].as_str().unwrap().to_string();
+    let invoice = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2027-01-05", "currency": "AED",
+        "payment_means": "30", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
+        "unit_price": "100", "tax_category": "S" }] });
+    let inv = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    fake.lock().unwrap().lose = true;
+    let (status, _) = ceo.call("POST", &format!("{base}/invoices/{inv}/submit"), None).await;
+    assert_eq!(status, StatusCode::FAILED_DEPENDENCY);
+    // 5,000 documents of the same day filed since: the lost one is on page 51, past what a retry reads.
+    {
+        let mut f = fake.lock().unwrap();
+        for n in 0..5000 {
+            let other = json!({ "uuid": format!("other-{n}"), "status": "accepted", "invoiceNumber": format!("OTHER-{n}"),
+                                "direction": "outgoing", "invoiceDate": "2027-01-05T00:00:00+00:00" });
+            f.acube.insert(0, other);
+        }
+        f.acube_pages = 0;
+    }
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{inv}/submit"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")), "{err}");
+    assert!(err["message"].as_str().unwrap().contains("could not check that this number was not filed"), "{err}");
+    let (posts, pages) = {
+        let f = fake.lock().unwrap();
+        (f.acube_posts, f.acube_pages)
+    };
+    assert_eq!((posts, pages), (1, 50), "filed once, 50 pages read");
+    let queued = ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(queued["einvoice"]["status"], "queued", "{queued}");
 }

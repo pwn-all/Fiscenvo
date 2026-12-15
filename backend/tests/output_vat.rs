@@ -454,6 +454,9 @@ async fn exports_need_evidence_within_90_days() {
         (field(&res, "kind").as_deref(), field(&res, "exported_on").as_deref()),
         (Some("invalid"), Some("out_of_range"))
     );
+    // The evidence files are the company's own.
+    let stray = json!({ "kind": "direct", "exported_on": "2026-08-01", "files": [uuid::Uuid::now_v7()] });
+    assert_eq!(field(&owner.call("PUT", &ev, Some(stray)).await, "files").as_deref(), Some("invalid"));
     let half = json!({ "kind": "direct", "exported_on": "2026-08-01", "customs_declaration": "101-24681357-26" });
     owner.ok("PUT", &ev, Some(half)).await;
     assert!(refs(&owner.ok("GET", &q4, None).await, "export_evidence_missing").contains(&first));
@@ -559,6 +562,91 @@ async fn margin_scheme_links_purchases_and_keeps_a_stock_book() {
     assert!(status.is_success() && pdf.as_str().is_some_and(|p| p.starts_with("%PDF")), "{status}");
     let res = owner.call("GET", &format!("{base}/expenses/{transport}/margin-purchase-invoice"), None).await;
     assert_eq!(res.1["error"], "not_margin_goods");
+}
+
+/// A margin sale's purchase links are checked (a purchase that does not exist, only costs without the goods); a sale
+/// with its purchase price typed is in the stock book as typed; a registered seller issues its own invoice. Inside the
+/// e-commerce window an online margin sale goes to the delivery emirate's online row at the selling price less the VAT
+/// on the margin (ER Art. 72; VATGPM1 6.2). Only our own issued sales are written off, with a notice kept in Files.
+#[tokio::test]
+async fn margin_sales_check_their_purchases_and_split_online() {
+    let Some((_, mut owner, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut owner, &base, json!({})).await;
+    let spend = |description: &str, net: &str, treatment: &str, trn: Option<&str>| {
+        json!({ "date": "2026-03-01", "supplier_name": "Private seller", "supplier_trn": trn, "supplier_country": "AE",
+                "description": description, "category": "cost_of_sales", "currency": "AED", "net_amount": net,
+                "vat_amount": "0", "treatment": treatment, "recoverable_percent": "100" })
+    };
+    let mut buy = async |b: Value| id(&owner.ok("POST", &format!("{base}/expenses"), Some(b)).await);
+    let fee = buy(spend("Agent's fee (not registered)", "1000", "standard", None)).await;
+    let dealer = buy(spend("Used Range Rover from a dealer", "90000", "margin_goods", Some("100222333400003"))).await;
+    let sale = |price: &str, sources: Value, typed: Option<&str>, flags: &str| {
+        let mut l = line("Used car", "G", price, "N");
+        l["margin_sources"] = sources;
+        if let Some(p) = typed {
+            l["purchase_price"] = json!(p);
+        }
+        let mut b = invoice(&buyer, "2026-03-20", json!([l]));
+        (b["transaction_flags"], b["margin_confirmed"]) = (json!(flags), json!(true));
+        b
+    };
+    let issue = async |owner: &mut Browser, body: Value| {
+        let draft = id(&owner.ok("POST", &format!("{base}/invoices"), Some(body)).await);
+        owner.call("POST", &format!("{base}/invoices/{draft}/issue"), None).await
+    };
+    let res = issue(&mut owner, sale("95000", json!([dealer, uuid::Uuid::now_v7()]), None, "00100000")).await;
+    assert_eq!(field(&res, "lines.0.margin_sources").as_deref(), Some("invalid"), "{}", res.1);
+    let res = issue(&mut owner, sale("50000", json!([fee]), None, "00100000")).await;
+    assert_eq!(field(&res, "lines.0.margin_sources").as_deref(), Some("no_purchase"), "{}", res.1);
+    let res = owner.call("GET", &format!("{base}/expenses/{dealer}/margin-purchase-invoice"), None).await;
+    assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("registered_seller")));
+
+    // Online, delivered to Sharjah, in a year after taxable supplies passed AED 100m: 1,000 of margin, 47.62 of VAT.
+    let recovery =
+        json!({ "ecommerce": [{ "exceeded_on": "2025-12-10", "taxable": "100000000.01", "qualifying": true }] });
+    owner.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(recovery)).await;
+    let mut online = sale("21000", json!([]), Some("20000"), "00100010");
+    online["delivery"] =
+        json!({ "address": { "street": "Al Wahda St", "city": "Sharjah", "country": "AE", "emirate": "SHJ" } });
+    let res = issue(&mut owner, online).await;
+    assert!(res.0.is_success(), "{}", res.1);
+    assert_eq!(res.1["totals"]["margin_vat"], "47.62", "{}", res.1["totals"]);
+    let q1 = owner.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    let rows = q1["vat"]["emirate_split"].as_array().unwrap_or_else(|| panic!("{}", q1["vat"]));
+    let row = rows.iter().find(|x| x["box"] == "1c_online").unwrap();
+    assert_eq!((row["amount"].as_str(), row["vat"].as_str()), (Some("20952.38"), Some("47.62")), "{row}");
+    assert_eq!(vat_box(&q1, "1c"), ("20952.38".into(), "47.62".into(), "0.00".into()));
+    // The stock book shows the typed purchase price of a sale without links.
+    let book =
+        owner.ok("GET", &format!("{base}/reports/vat-registers/margin?from=2026-01-01&to=2026-12-31"), None).await;
+    let typed = book["rows"].as_array().unwrap().iter().find(|r| r[8] == "typed").unwrap().clone();
+    assert_eq!((typed[3].as_str(), typed[7].as_str()), (Some("20000.00"), Some("47.62")), "{book}");
+    assert_eq!(owner.call("GET", &format!("{base}/reports/vat-registers/nope"), None).await.0, StatusCode::NOT_FOUND);
+
+    // Write-offs: a draft is not ours to write off; a notice file must be the company's.
+    let draft = id(&owner
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(invoice(&buyer, "2026-01-10", json!([line("Repair", "S", "100", "S")]))),
+        )
+        .await);
+    let w = json!({ "date": "2026-07-11", "notified_on": "2026-07-11", "reason": "Customer insolvent" });
+    let res = owner.call("POST", &format!("{base}/invoices/{draft}/write-offs"), Some(w.clone())).await;
+    assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("not_writable")));
+    let sold =
+        id(&issued(&mut owner, &base, invoice(&buyer, "2026-01-10", json!([line("Repair", "S", "100", "S")]))).await);
+    let mut stray = w.clone();
+    stray["notice_file_id"] = json!(uuid::Uuid::now_v7());
+    let res = owner.call("POST", &format!("{base}/invoices/{sold}/write-offs"), Some(stray)).await;
+    assert_eq!(field(&res, "notice_file_id").as_deref(), Some("invalid"), "{}", res.1);
+    let notice = format!("{base}/invoices/{sold}/bad-debt-notice");
+    let many: Vec<String> = (0..11).map(|i| format!("ap{i}@oasis.ae")).collect();
+    let res = owner.call("POST", &notice, Some(json!({ "to": many }))).await;
+    assert_eq!(field(&res, "to").as_deref(), Some("too_long"));
+    // Emailing it needs the company's mail server.
+    let res = owner.call("POST", &notice, Some(json!({ "email": true }))).await;
+    assert_eq!(res.0, StatusCode::CONFLICT, "{}", res.1);
 }
 
 /// Decree-Law Art. 51 and the MoF e-invoicing guidelines §10.4 scenario 1: a supply to or from a party in a designated

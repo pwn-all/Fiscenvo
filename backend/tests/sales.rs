@@ -1661,3 +1661,206 @@ async fn a_downgrade_credits_the_invoice_of_its_period() {
         "{cn}"
     );
 }
+
+/// A run made by an accountant follows the company's approval rules as the accountant would: the recurring invoice
+/// waits as an unnumbered draft, the booked recurring bill and the journal wait unposted (nothing reaches the books)
+/// until approved; a journal without a reversal posts once. A recurring bill is never a supplier advance or a credit.
+#[tokio::test]
+async fn an_accountants_run_waits_for_approval() {
+    let Some((app, _db, inbox, mut ceo, base, run)) = company("rcap").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let start = month_start(0);
+    let cust = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    let template = json!({ "kind": "invoice", "customer_id": cust, "issue_date": start.to_string(), "currency": "AED",
+                           "payment_means": "30", "transaction_flags": "00000000",
+                           "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                       "unit_price": "1000", "tax_category": "S" }] });
+    let inv = ceo
+        .ok(
+            "POST",
+            &format!("{base}/recurring"),
+            Some(json!({ "template": template, "frequency": "monthly", "start_date": start.to_string(), "max_runs": 1,
+                         "auto_issue": true, "name": "Retainer" })),
+        )
+        .await;
+    let bill = json!({ "supplier_name": "Gulf Paper Trading LLC", "supplier_trn": "100222333444003", "description": "Paper",
+                       "category": "office", "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard" });
+    let bills = format!("{base}/recurring-bills");
+    for category in ["supplier_advance"] {
+        let mut b = bill.clone();
+        b["category"] = json!(category);
+        let (status, err) = ceo
+            .call("POST", &bills, Some(json!({ "frequency": "monthly", "start_date": start.to_string(), "bill": b })))
+            .await;
+        assert_eq!(
+            (status, err["fields"]["bill.category"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+        );
+    }
+    let booked = ceo
+        .ok(
+            "POST",
+            &bills,
+            Some(json!({ "frequency": "monthly", "start_date": start.to_string(), "max_runs": 1, "book": true, "bill": bill })),
+        )
+        .await;
+    let expected = ceo
+        .ok(
+            "POST",
+            &bills,
+            Some(json!({ "frequency": "monthly", "start_date": start.to_string(), "max_runs": 1, "bill": bill })),
+        )
+        .await;
+    let journals = format!("{base}/ledger/recurring-journals");
+    let journal = ceo
+        .ok(
+            "POST",
+            &journals,
+            Some(json!({ "frequency": "monthly", "start_date": start.to_string(), "max_runs": 1, "reverse": false,
+                         "journal": { "memo": "Office rent", "lines": [{ "account": "6100", "debit": "3000", "credit": "0" },
+                                                                       { "account": "2500", "debit": "0", "credit": "3000" }] } })),
+        )
+        .await;
+    let mut rules = ceo.ok("GET", &format!("{base}/approvals"), None).await["settings"].clone();
+    rules["enabled"] = json!(true);
+    rules["invoices"] = json!({ "enabled": true, "threshold_aed": null });
+    rules["journals"] = json!({ "enabled": true, "threshold_aed": null });
+    ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(rules)).await;
+
+    let mut acct = member(&app, &inbox, &mut ceo, &base, "accountant", &run).await;
+    let ran = acct.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(
+        (ran["sales"]["recurring"]["created"].as_i64(), ran["sales"]["recurring"]["issued"].as_i64()),
+        (Some(4), Some(0)),
+        "{ran}"
+    );
+    let history = |d: &Value| d["history"][0].clone();
+    let i = history(&ceo.ok("GET", &format!("{base}/recurring/{}", inv["id"].as_str().unwrap()), None).await);
+    assert_eq!((i["status"].as_str(), i["number"].as_str()), (Some("draft"), None), "waits unnumbered: {i}");
+    let b = history(&ceo.ok("GET", &format!("{bills}/{}", booked["id"].as_str().unwrap()), None).await);
+    assert_eq!(b["status"], "pending", "{b}");
+    let j = history(&ceo.ok("GET", &format!("{journals}/{}", journal["id"].as_str().unwrap()), None).await);
+    assert_eq!(j["status"], "pending", "{j}");
+    // The supplier's invoice confirms the expected bill: as the accountant's own purchase it waits too, and a
+    // confirmation of a version since changed is refused.
+    let e = history(&ceo.ok("GET", &format!("{bills}/{}", expected["id"].as_str().unwrap()), None).await);
+    let e_url = format!("{base}/expenses/{}", e["document_id"].as_str().unwrap());
+    let confirm = |at: &str| json!({ "document_number": "GP-77", "date": start.to_string(), "updated_at": at });
+    let (status, err) = acct.call("POST", &format!("{e_url}/confirm"), Some(confirm("2020-01-01T00:00:00Z"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("expense_changed")), "{err}");
+    let at = ceo.ok("GET", &e_url, None).await["updated_at"].as_str().unwrap().to_string();
+    let confirmed = acct.ok("POST", &format!("{e_url}/confirm"), Some(confirm(&at))).await;
+    assert_eq!(
+        (confirmed["approval"].as_str(), confirmed["document_number"].as_str()),
+        (Some("pending"), Some("GP-77"))
+    );
+    let end = month_start(-1).previous_day().unwrap().to_string();
+    for code in ["1100", "1300", "2000", "6100", "2500"] {
+        assert_eq!(control(&mut ceo, &base, code, &end).await, rust_decimal::Decimal::ZERO, "{code} waits");
+    }
+
+    // Approved by the owner: the journal posts once, never reversed; the bill is booked with its VAT.
+    let jid = j["document_id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/ledger/journals/{jid}/approve"), Some(json!({}))).await;
+    let bid = b["document_id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/expenses/{bid}/approve"), Some(json!({}))).await;
+    let j = history(&ceo.ok("GET", &format!("{journals}/{}", journal["id"].as_str().unwrap()), None).await);
+    assert_eq!(j["status"], "posted", "{j}");
+    let far = month_start(-3).to_string();
+    assert_eq!(
+        (control(&mut ceo, &base, "6100", &far).await, control(&mut ceo, &base, "2500", &far).await),
+        (rust_decimal::Decimal::from(3000), rust_decimal::Decimal::from(-3000)),
+        "no reversal"
+    );
+    assert_eq!(
+        (control(&mut ceo, &base, "1300", &end).await, control(&mut ceo, &base, "2000", &end).await),
+        (rust_decimal::Decimal::from(50), rust_decimal::Decimal::from(-1050))
+    );
+}
+
+/// Sales settings are checked as one: at most six reminder levels, at least one when reminders are on, a credit
+/// control mode of off, warn or block. Payment reminders are paused only on issued invoices.
+#[tokio::test]
+async fn sales_settings_and_reminder_pauses_are_checked() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("rset").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let settings = format!("{base}/sales/settings");
+    let level = |days: i32| json!({ "days": days });
+    for (body, f, code) in [
+        (json!({ "reminders": { "levels": (1..=7).map(level).collect::<Vec<_>>() } }), "reminders.levels", "too_long"),
+        (json!({ "reminders": { "enabled": true, "offsets": [], "levels": [] } }), "reminders.levels", "required"),
+        (json!({ "credit": { "mode": "maybe" } }), "credit.mode", "invalid"),
+    ] {
+        let (status, err) = ceo.call("PUT", &settings, Some(body.clone())).await;
+        assert_eq!(
+            (status, err["fields"][f].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+            "{body}: {err}"
+        );
+    }
+    let cust = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    let draft = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": cust, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+                         "transaction_flags": "00000000",
+                         "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] })),
+        )
+        .await;
+    let (status, err) = ceo
+        .call(
+            "PUT",
+            &format!("{base}/invoices/{}/reminders", draft["id"].as_str().unwrap()),
+            Some(json!({ "pause": { "until": day(10) } })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_issued")), "{err}");
+    // Only a quote or an order goes out as a proforma invoice: an invoice is the tax invoice itself.
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/invoices/{}/email", draft["id"].as_str().unwrap()),
+            Some(json!({ "to": ["ap@oasis.ae"], "proforma": true })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["proforma"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+        "{err}"
+    );
+}
+
+/// A prorated plan change in the period not invoiced yet waits on the subscription for its first run: the cash-flow
+/// forecast counts that run at the new price less the days before the change (an allowance of 500 × 15 / N, with its
+/// VAT), and the runs after it at the new price.
+#[tokio::test]
+async fn a_pending_plan_change_moves_the_forecast_of_its_first_run() {
+    use rust_decimal::{Decimal, RoundingStrategy};
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subfc").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let start = month_start(-1);
+    let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), start, None).await;
+    let change =
+        json!({ "lines": [plan_line("1500", "S")], "date": (start + Duration::days(15)).to_string(), "prorate": true });
+    ceo.ok("POST", &format!("{base}/recurring/{id}/change"), Some(change)).await;
+    let detail = ceo.ok("GET", &format!("{base}/recurring/{id}"), None).await;
+    assert_eq!(detail["subscription"]["pending_on"], start.to_string(), "{detail}");
+
+    let f = ceo.ok("GET", &format!("{base}/ledger/reports/cash-forecast?months=6"), None).await;
+    let mut runs: Vec<(String, Decimal)> = f["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["source"] == "recurring")
+        .map(|x| (x["date"].as_str().unwrap().to_string(), dec(&x["amount"])))
+        .collect();
+    runs.sort();
+    let round = |x: Decimal| x.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    let n = Decimal::from(time::util::days_in_month(start.month(), start.year()));
+    let allowance = Decimal::from(500) - round(Decimal::from(500) * (n - Decimal::from(15)) / n);
+    let net = Decimal::from(1500) - allowance;
+    let first = net + round(net * Decimal::new(5, 2));
+    assert!(runs.len() >= 2, "{f}");
+    assert_eq!((runs[0].1, runs[1].1), (first, Decimal::new(157500, 2)), "{runs:?}");
+}

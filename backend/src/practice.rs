@@ -477,4 +477,18 @@ mod tests {
         assert_eq!(super::next_due(&periods)["period_start"], "2026-04-01", "the overdue unfiled one comes first");
         assert_eq!(super::next_due(&json!([])), serde_json::Value::Null);
     }
+
+    #[test]
+    fn due_dates_roll_over_the_year() {
+        use time::macros::date;
+        assert_eq!(super::next_gpssa(date!(2026 - 12 - 15)), date!(2026 - 12 - 15));
+        assert_eq!(super::next_gpssa(date!(2026 - 12 - 16)), date!(2027 - 01 - 15));
+        assert_eq!(super::next_gpssa(date!(2026 - 06 - 30)), date!(2026 - 07 - 15));
+        assert_eq!(super::month_end(date!(2026 - 12 - 01)), date!(2026 - 12 - 31));
+        assert_eq!(super::month_end(date!(2028 - 02 - 10)), date!(2028 - 02 - 29));
+        let (period, due, title) = super::job_of("close", &json!({}), date!(2026 - 12 - 15)).unwrap();
+        assert_eq!((period.as_str(), due, title.as_str()), ("2026-12", date!(2026 - 12 - 31), "Monthly close"));
+        assert!(super::job_of("vat", &json!({ "vat": [] }), date!(2026 - 12 - 15)).is_none(), "nothing due");
+        assert!(super::job_of("audit", &json!({}), date!(2026 - 12 - 15)).is_none());
+    }
 }

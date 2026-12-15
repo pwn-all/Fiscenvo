@@ -681,7 +681,8 @@ If the provider does not answer, the invoice is **queued** and sent again automa
 under **Attempts**); the bell shows how many are waiting. If the provider **refuses** an invoice (the bell and an
 email to owners and admins tell you), fix the customer's or your company's details in their record, then choose
 **Correct and resubmit** on the invoice: the same number, dates and amounts go out again with the corrected
-details (you can also fix each line's item name, type, HS code and GTIN, and the references). A transmission
+details (you can also fix each line's item name, type, HS code and GTIN, and the references); a customer with a
+virtual account is still asked to pay into it. A transmission
 that **failed** while its delivery to the buyer or its report to the FTA is still under way waits until the
 provider has finished with both: until then it can be neither corrected nor sent again. If the provider still
 holds the number with the version sent before, the corrected invoice is marked refused and says so: then use
@@ -805,7 +806,11 @@ Some customers issue the tax invoices for what you sell them. Open the customer,
 agreement with this customer** and enter the date (and the end, if the agreement has one). When its e-invoice
 arrives in **Purchases → Incoming e-invoices** it is marked **Raised by buyer**: choose **Book as a sale**. It
 becomes your invoice (or credit note) with the customer's number, in your sales, receivables and VAT return, and is
-never sent from Fiscenvo (your customer sends it). Without a recorded agreement it is held for review. The
+never sent from Fiscenvo (your customer sends it). Without a recorded agreement it is held for review. A
+reverse-charge sale (for example mobile phones or gold to a registered buyer) is booked only once the customer's
+declarations and verified registration are on its record, as when you issue one yourself (unless you chose to be
+warned in the VAT return instead); metal scrap, declared supply by supply, is then recorded by hand with its
+declaration date. The
 dashboard reminds you 30 days before any self-billing agreement ends; on the supplier's side you can also record
 the agreement's last day and whether it covers credit notes (**Self-billing agreement**).
 
