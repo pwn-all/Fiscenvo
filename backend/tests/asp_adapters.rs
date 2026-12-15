@@ -1413,6 +1413,10 @@ async fn status_webhooks_apply_at_once() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await["einvoice"]["status"], "submitted");
+    // Calls to a wrong address (the company id is no secret) never use up the real address's limit of 120 a minute.
+    for _ in 0..121 {
+        assert_eq!(post(&wrong_address, &body, &[]).await, StatusCode::NOT_FOUND);
+    }
     // Signed: accepted at once, and the status comes from Flick (the body's own status is not read).
     assert_eq!(post(&url, &body, &[("x-flick-signature", &sign(secret, &body))]).await, StatusCode::ACCEPTED);
     let now = settled(&mut ceo, &format!("{base}/invoices/{inv}"), "accepted").await;
