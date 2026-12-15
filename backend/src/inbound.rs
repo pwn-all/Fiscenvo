@@ -155,6 +155,16 @@ pub struct Parsed {
     pub checks: Vec<String>,
 }
 
+impl Parsed {
+    /// Its date of supply (IBT-007) when an invoice states one before its issue date; a credit note counts on its own
+    /// date (Decree-Law Art. 62-63).
+    pub fn supply_date(&self) -> Option<&str> {
+        self.tax_point
+            .as_deref()
+            .filter(|d| self.kind != "credit_note" && v::parse_date(d).is_some() && *d < self.issue_date.as_str())
+    }
+}
+
 fn el<'a, 'i>(n: Node<'a, 'i>, ns: &str, name: &str) -> Option<Node<'a, 'i>> {
     n.children().find(|c| c.is_element() && c.tag_name().name() == name && c.tag_name().namespace() == Some(ns))
 }
@@ -255,6 +265,13 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
     let lines: Vec<ParsedLine> = els(root, CAC, line_tag)
         .map(|l| {
             let tax = at(l, "cac:Item/cac:ClassifiedTaxCategory");
+            // Item classification is 0..n (UBL 2.1; PINT AE BTAE-09, BTAE-13, IBT-158): each code from whichever has it.
+            let class = |name: &str| {
+                at(l, "cac:Item")
+                    .into_iter()
+                    .flat_map(|i| els(i, CAC, "CommodityClassification"))
+                    .find_map(|c| text(el(c, CBC, name)))
+            };
             ParsedLine {
                 description: text(at(l, "cac:Item/cbc:Name"))
                     .or_else(|| text(at(l, "cac:Item/cbc:Description")))
@@ -266,13 +283,13 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
                 net: amount(at(l, "cbc:LineExtensionAmount")).unwrap_or_default(),
                 tax_category: tax.and_then(|t| text(at(t, "cbc:ID"))),
                 tax_percent: tax.and_then(|t| percent(at(t, "cbc:Percent"))),
-                item_type: text(at(l, "cac:Item/cac:CommodityClassification/cbc:CommodityCode")),
+                item_type: class("CommodityCode"),
                 exemption_code: tax.and_then(|t| text(at(t, "cbc:TaxExemptionReasonCode"))),
                 seller_item_id: text(at(l, "cac:Item/cac:SellersItemIdentification/cbc:ID")),
                 gtin: at(l, "cac:Item/cac:StandardItemIdentification/cbc:ID")
                     .filter(|n| n.attribute("schemeID").is_none_or(|s| s == "0160"))
                     .and_then(|n| text(Some(n))),
-                rc_goods_type: text(at(l, "cac:Item/cac:CommodityClassification/cbc:NatureCode")),
+                rc_goods_type: class("NatureCode"),
             }
         })
         .collect();
@@ -411,12 +428,20 @@ pub struct Us {
     pub(crate) tin: Option<String>,
     /// VAT group TRN and this company's membership window, when registered in a group (Decree-Law Art. 14).
     pub(crate) vat_group: Option<(String, crate::vat_group::Member)>,
+    /// `trn` is its VAT group's, the other members kept outside these books (`CompanyProfile::vat_group`).
+    pub(crate) trn_is_group: bool,
     pub(crate) customers: Vec<crate::customers::Customer>,
 }
 
 impl Us {
     pub fn of(p: &crate::company::CompanyProfile) -> Self {
-        Self { trn: p.trn.clone(), tin: p.tin.clone(), vat_group: None, customers: Vec::new() }
+        Self {
+            trn: p.trn.clone(),
+            tin: p.tin.clone(),
+            vat_group: None,
+            trn_is_group: p.vat_group,
+            customers: Vec::new(),
+        }
     }
 
     /// `of` the company's profile, with its VAT group membership and customers.
@@ -427,12 +452,18 @@ impl Us {
         Ok(Self { customers, vat_group, ..Self::of(&ctx.profile(&st.db).await?) })
     }
 
-    /// TRNs identifying this company on `issue_date`: its own, plus its VAT group's while a member covers that day.
-    fn trns_on<'a>(&'a self, issue_date: &str) -> impl Iterator<Item = &'a str> {
-        let group = v::parse_date(issue_date)
+    /// TRNs identifying this company on document `p`: its own, plus its VAT group's while a member covers its date of
+    /// supply (Decree-Law Art. 14: the group makes and receives the supplies of that day, whenever invoiced).
+    fn trns_on<'a>(&'a self, p: &Parsed) -> impl Iterator<Item = &'a str> {
+        let group = v::parse_date(p.supply_date().unwrap_or(&p.issue_date))
             .and_then(|on| self.vat_group.as_ref().filter(|(_, m)| m.covers(on)))
             .map(|(trn, _)| trn.as_str());
         self.trn.as_deref().into_iter().chain(group)
+    }
+
+    /// A VAT group's TRN, shared with other members.
+    fn group_trn(&self, t: &str) -> bool {
+        self.vat_group.as_ref().is_some_and(|(g, _)| g == t) || (self.trn_is_group && self.trn.as_deref() == Some(t))
     }
 
     /// The customer a document names as its buyer: by TRN, else by TIN; of several records with it (branches), the
@@ -452,8 +483,8 @@ impl Us {
 /// own TIN (MoF e-invoicing guidelines §13.2): with another member's TIN it is that member's document.
 pub fn raised_by_buyer(p: &Parsed, us: &Us) -> bool {
     let other_tin = p.supplier.tin.as_ref().zip(us.tin.as_ref()).is_some_and(|(a, b)| a != b);
-    let sister = |t: &str| other_tin && us.vat_group.as_ref().is_some_and(|(g, _)| g == t);
-    let ours_trn = p.supplier.trn.as_deref().is_some_and(|t| !sister(t) && us.trns_on(&p.issue_date).any(|u| u == t));
+    let sister = |t: &str| other_tin && us.group_trn(t);
+    let ours_trn = p.supplier.trn.as_deref().is_some_and(|t| !sister(t) && us.trns_on(p).any(|u| u == t));
     let ours_tin = p.supplier.tin.is_some() && p.supplier.tin == us.tin;
     matches!(p.type_code.as_deref(), Some("389" | "261")) && (ours_trn || ours_tin)
 }
@@ -468,7 +499,7 @@ pub fn checks(p: &Parsed, us: &Us) -> Vec<String> {
     };
     let differs_trn = |theirs: &Option<String>| {
         theirs.as_deref().is_some_and(|t| {
-            let mut ours = us.trns_on(&p.issue_date).peekable();
+            let mut ours = us.trns_on(p).peekable();
             ours.peek().is_some() && !ours.any(|u| u == t)
         })
     };
@@ -840,6 +871,13 @@ impl InboundDoc {
         let later = |p: &Parsed| {
             (p.lines.iter().all(|l| l.rc_goods_type.is_none()) && self.xml.contains("NatureCode"))
                 || (p.rounding.is_zero() && self.xml.contains("PayableRoundingAmount"))
+                // Read before every item classification was: its code may sit in a later one.
+                || p.lines.iter().any(|l| {
+                    (l.item_type.is_none() && self.xml.contains("CommodityCode"))
+                        || (l.tax_category.as_deref() == Some("AE")
+                            && l.rc_goods_type.is_none()
+                            && self.xml.contains("NatureCode"))
+                })
         };
         if status == "ready"
             && self.parsed.as_ref().is_some_and(|p| {
@@ -2408,6 +2446,57 @@ mod tests {
         assert_eq!((input.due_date, input.supply_date), (None, None));
     }
 
+    /// A buyer's self-billed document as our sale: each code from whichever item classification has it (0..n), a
+    /// seller's code that is no GTIN left off a line that needs none, and a payable the buyer rounded or reduced by what
+    /// it paid already refused, as our sale's amount due is its total.
+    #[test]
+    fn received_sale_reads_every_classification_and_owes_its_total() {
+        use crate::invoices::received_input;
+        let xml = SAMPLE.replace(">380<", ">389<").replace(
+            "<cac:Item><cbc:Name>Cloud hosting subscription</cbc:Name>",
+            r#"<cac:Item><cbc:Name>Smartphones</cbc:Name><cac:StandardItemIdentification><cbc:ID>SKU-9001</cbc:ID></cac:StandardItemIdentification><cac:CommodityClassification><cbc:ItemClassificationCode listID="HS">851713</cbc:ItemClassificationCode></cac:CommodityClassification><cac:CommodityClassification><cbc:CommodityCode>G</cbc:CommodityCode></cac:CommodityClassification><cac:CommodityClassification><cbc:NatureCode>DL8.48.8.2</cbc:NatureCode></cac:CommodityClassification>"#,
+        );
+        let p = parse_ubl(&xml).unwrap();
+        let l = &p.lines[0];
+        assert_eq!(
+            (l.item_type.as_deref(), l.rc_goods_type.as_deref(), l.gtin.as_deref()),
+            (Some("G"), Some("DL8.48.8.2"), Some("SKU-9001"))
+        );
+        let input = received_input(&p, Uuid::now_v7(), None, None).unwrap();
+        assert_eq!((input.lines[0].item_type.as_str(), input.lines[0].gtin.as_deref()), ("G", None));
+        // A reverse-charge line needs a GTIN: the SKU stays and is refused as one.
+        let rc = parse_ubl(&xml.replace(
+            "<cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:ClassifiedTaxCategory>",
+            "<cbc:ID>AE</cbc:ID><cbc:Percent>5</cbc:Percent></cac:ClassifiedTaxCategory>",
+        ))
+        .unwrap();
+        let Err(AppError::Validation(fields)) = received_input(&rc, Uuid::now_v7(), None, None) else { panic!() };
+        assert!(fields.contains(&("lines.0.gtin".into(), "invalid")), "{fields:?}");
+        // A ready row read when only the first classification was: read again.
+        let mut old = InboundDoc::new(xml.clone(), None);
+        old.parsed.as_mut().unwrap().lines[0].item_type = None;
+        assert_eq!(old.refresh("ready").parsed.unwrap().lines[0].item_type.as_deref(), Some("G"));
+        for (tag, amount, payable) in
+            [("PayableRoundingAmount", "-0.02", "1259.98"), ("PrepaidAmount", "500.00", "760.00")]
+        {
+            let stated = xml.replace(
+                r#"<cbc:PayableAmount currencyID="AED">1260.00"#,
+                &format!(
+                    r#"<cbc:{tag} currencyID="AED">{amount}</cbc:{tag}><cbc:PayableAmount currencyID="AED">{payable}"#
+                ),
+            );
+            let p = parse_ubl(&stated).unwrap();
+            assert!(p.checks.is_empty(), "{tag}: {:?}", p.checks);
+            assert!(
+                matches!(
+                    received_input(&p, Uuid::now_v7(), None, None),
+                    Err(AppError::Api { code: "unsupported", .. })
+                ),
+                "{tag}"
+            );
+        }
+    }
+
     #[test]
     fn a_sale_our_customer_raised_needs_that_customers_agreement() {
         let mut p = parse_ubl(&SAMPLE.replace(">380<", ">389<")).unwrap();
@@ -2449,6 +2538,7 @@ mod tests {
             tin: Some("1007654321".into()),
             vat_group: Some(("100999999900003".into(), member)),
             customers: us.customers.clone(),
+            ..Default::default()
         };
         let mut sister = p.clone();
         (sister.supplier.trn, sister.supplier.tin) = (Some("100999999900003".into()), Some("1002222222".into()));
@@ -2460,6 +2550,37 @@ mod tests {
         assert!(raised_by_buyer(&sister, &group));
         (sister.supplier.trn, sister.supplier.tin) = (group.trn.clone(), Some("1002222222".into()));
         assert!(raised_by_buyer(&sister, &group));
+        // A member whose profile holds the group's TRN, the other members kept elsewhere: the same.
+        let standalone = Us {
+            trn: Some("100999999900003".into()),
+            tin: Some("1007654321".into()),
+            trn_is_group: true,
+            customers: us.customers.clone(),
+            ..Default::default()
+        };
+        sister.supplier.trn = standalone.trn.clone();
+        assert!(!raised_by_buyer(&sister, &standalone));
+        assert_eq!(blocking(&checks(&sister, &standalone)), ["buyer_not_us"]);
+        sister.supplier.tin = standalone.tin.clone();
+        assert!(raised_by_buyer(&sister, &standalone));
+        // Membership is by the date of supply, the invoice issued after leaving (an invoice's only: a credit note's own
+        // date counts).
+        let left = Us {
+            vat_group: Some((
+                "100999999900003".into(),
+                crate::vat_group::Member { left: Some("2026-11-15".into()), ..group.vat_group.clone().unwrap().1 },
+            )),
+            ..group
+        };
+        sister.supplier.tin = None;
+        assert!(!raised_by_buyer(&sister, &left), "issued 20 November");
+        sister.tax_point = Some("2026-11-12".into());
+        assert!(raised_by_buyer(&sister, &left));
+        let mut bill = parse_ubl(SAMPLE).unwrap();
+        (bill.buyer.trn, bill.tax_point) = (Some("100999999900003".into()), Some("2026-11-12".into()));
+        assert!(checks(&bill, &left).is_empty());
+        bill.kind = "credit_note".into();
+        assert_eq!(blocking(&checks(&bill, &left)), ["buyer_not_us"]);
     }
 
     /// A hostile document within the size limit: 800 lines of 10^13 at a rate of 10^13% and a calculation rate of

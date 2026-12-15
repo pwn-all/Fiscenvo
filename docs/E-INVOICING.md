@@ -477,8 +477,10 @@ arrangements with customers".
   on, until, tax invoices only), with its TRN.
 - **Received** (uploaded, in the inbox or fetched from the provider), such a document is recognised: its type is
   `389`/`261` and its seller's TRN or TIN is the company's. A VAT group member's TRN is the group's on the
-  document's date as well; as every member keeps its own TIN (MoF guidelines §13.2), the group's TRN with another
-  member's TIN is that member's document (`buyer_not_us`), not this one's. It is marked *Raised by buyer*; no purchase is
+  document's date of supply as well (an invoice's `TaxPointDate`, else its issue date); as every member keeps its own
+  TIN (MoF guidelines §13.2), the group's TRN with another member's TIN is that member's document (`buyer_not_us`),
+  not this one's, also when the company profile holds the group's TRN (*We are a member of a VAT group*) and the other
+  members are not kept here. It is marked *Raised by buyer*; no purchase is
   previewed and `buyer_not_us` does not apply. Without an agreement of that customer covering its date (and, for a
   credit note, credit notes) it shows the blocking check `self_billing_agreement_missing`: book it only with a
   reason, as any blocking check.
@@ -487,13 +489,20 @@ arrangements with customers".
   (their quantity and price when these give the line's amount, else one unit at it), its discounts and charges, its
   dates (a due date or date of supply that is not a date is left out), currency and rate, its UUID and type code,
   and the customer's number with its TRN as the number (`SB-00001/100123456700003`: customers' series overlap). A
-  VAT group member's sale keeps the group's TRN as its seller's, as one it issues does. A domestic reverse-charge
-  line (`AE`) keeps its goods type (`NatureCode`, BTAE-09) and GTIN, and the supply needs what issuing one needs
+  VAT group member's sale keeps the group's TRN as its seller's, as one it issues does. A sale to another member of
+  the group on its date of supply (a note: as the invoice it corrects) is disregarded (Decree-Law Art. 14(4)): booked
+  out of scope like one you issue when every line, discount and charge is in category `O`, else refused
+  (`409 vat_group_internal`: the buyer corrects it, or record it by hand). Each item code is read from whichever
+  `CommodityClassification` carries it (0..n). A
+  domestic reverse-charge line (`AE`) keeps its goods type (`NatureCode`, BTAE-09) and GTIN (another line keeps a
+  `StandardItemIdentification` only when it is a GTIN, 8 to 14 digits), and the supply needs what issuing one needs
   (the customer's declarations and verified registration, [TAX-FILING.md](TAX-FILING.md#domestic-reverse-charge)):
   without them it is refused (`422 lines.N.tax_category: rc_conditions_unmet`) unless the company chose to be
   warned in its VAT return instead; metal scrap is declared supply by supply, so under the default it is recorded by
   hand with its declaration date. Its totals must come out of your VAT rules exactly as the
-  buyer stated them (`409 totals_differ`: record it by hand). It books receivables, revenue and output VAT (VAT 201
+  buyer stated them (`409 totals_differ`: record it by hand), and what it owes is its total: a payable the buyer
+  rounded (`PayableRoundingAmount`, IBT-114) or reduced by an amount paid (`PrepaidAmount`, IBT-113) is refused
+  (`409 unsupported`: record it by hand and apply the payment). It books receivables, revenue and output VAT (VAT 201
   box 1, or 4 and 5) on its date; a credit note names the sale it corrects when that was booked here and is applied
   to it. One commit books the sale and marks the received document converted; the number refuses the same
   document twice (`409 duplicate`), so neither side books a transaction twice: the buyer has its purchase, you your

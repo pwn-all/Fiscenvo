@@ -364,7 +364,8 @@ out of 2000 Accounts payable on the day the money left, from the right bank acco
 same on the same date (the credit comes back into that account), so the bills and credit notes of the batch leave
 nothing in 2000 and the bank shows the net transfer. A bank that lists each transfer separately: match each line
 to the bills and credit notes of that transfer (each for what the batch pays it, a credit note negative). When all
-its bills and credit notes are matched the batch is **paid**; undoing a match removes those payments (the bills
+its bills and credit notes are matched the batch is **paid** (read under the batch's lock, which an undo holds while it
+takes a bill's payment off: a match finishing during an undo of another of its lines leaves the batch sent); undoing a match removes those payments (the bills
 are owed again) and the batch is sent again, in the same transaction that takes each bill's payment off, so no
 other batch can take the bill meanwhile (another batch that already holds one: `409 in_batch`, cancel it first). A bill in a batch waiting for its approval cannot be matched (`422 links:
 in_payment_batch`), nor from another account (`wrong_account`), nor for another amount

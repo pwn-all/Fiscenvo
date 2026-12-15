@@ -1474,6 +1474,8 @@ async fn payroll_through_the_bank() {
     // Who may send: owners and admins in a session, or a token with the full scope.
     let submit = |id: &str| format!("{base}/payroll/runs/{id}/bank/submit");
     let body = json!({ "mode": "sandbox" });
+    // Sending an unanswered file again names it.
+    let resend = |f: &Value| json!({ "mode": "sandbox", "file_id": f["id"] });
     let (mut acc, _) = join(&app, &mut ceo, &base, &format!("acc-{run}@paybank.ae"), "accountant").await;
     let (mut viewer, _) = join(&app, &mut ceo, &base, &format!("view-{run}@paybank.ae"), "viewer").await;
     for b in [&mut acc, &mut viewer] {
@@ -1570,7 +1572,7 @@ async fn payroll_through_the_bank() {
     assert_eq!(f["status"], "unknown");
     let n = sent(&bank).len();
     bank.lock().unwrap().status = Some(json!({ "status": "processing", "reference": "REF-2" }));
-    let f2 = ceo.ok("POST", &submit(&oct), Some(body.clone())).await;
+    let f2 = ceo.ok("POST", &submit(&oct), Some(resend(&f))).await;
     assert_eq!((f2["id"].clone(), f2["status"].as_str(), sent(&bank).len()), (f["id"].clone(), Some("processing"), n));
     let asked = bank.lock().unwrap().calls.iter().rev().find(|c| c.0 == "status").unwrap().1.clone();
     assert_eq!(asked["idempotency_key"], f["id"]);
@@ -1591,13 +1593,13 @@ async fn payroll_through_the_bank() {
     assert_eq!(f["status"], "unknown");
     bank.lock().unwrap().status = Some(json!({ "status": "not_found", "reference": "REF-3" }));
     let n = sent(&bank).len();
-    let (s, e) = ceo.call("POST", &submit(&jul), Some(body.clone())).await;
+    let (s, e) = ceo.call("POST", &submit(&jul), Some(resend(&f))).await;
     assert_eq!((s, e["error"].as_str(), sent(&bank).len()), (StatusCode::CONFLICT, Some("bank_file_unconfirmed"), n));
     let earlier = "UPDATE payroll_bank_files SET sent_at = now() - interval '20 minutes' WHERE run_id = $1::uuid";
     sqlx::query(earlier).bind(&jul).execute(&db).await.unwrap();
     // A copy the bank refuses leaves the file as it was: the refusal may answer a duplicate of a first one it paid.
     bank.lock().unwrap().sends.push_back((400, json!({ "error": "invalid_request", "message": "duplicate" })));
-    let (s, e) = ceo.call("POST", &submit(&jul), Some(body.clone())).await;
+    let (s, e) = ceo.call("POST", &submit(&jul), Some(resend(&f))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bank_invalid_request")));
     assert_eq!(ceo.ok("GET", &format!("{base}/payroll/runs/{jul}"), None).await["bank_file"]["status"], "unknown");
     let refused: Vec<Value> = sqlx::query_scalar(
@@ -1613,10 +1615,10 @@ async fn payroll_through_the_bank() {
         [json!({ "run_id": jul, "file_id": f["id"], "status": "unknown", "refused": "bank_invalid_request" })],
         "the refused copy is audited"
     );
-    let (s, e) = ceo.call("POST", &submit(&jul), Some(body.clone())).await;
+    let (s, e) = ceo.call("POST", &submit(&jul), Some(resend(&f))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_unconfirmed")), "just sent again");
     sqlx::query(earlier).bind(&jul).execute(&db).await.unwrap();
-    let f2 = ceo.ok("POST", &submit(&jul), Some(body.clone())).await;
+    let f2 = ceo.ok("POST", &submit(&jul), Some(resend(&f))).await;
     assert_eq!((f2["id"].clone(), f2["status"].as_str()), (f["id"].clone(), Some("processing")));
     let copies: Vec<Value> = sent(&bank).into_iter().filter(|c| c["idempotency_key"] == f["id"]).collect();
     assert_eq!(copies.len(), 3, "the first, the refused copy and the one taken");
@@ -1852,6 +1854,27 @@ async fn a_stale_bank_confirmation_sends_nothing_else() {
     // Confirmed as it stands: a new file.
     let f2 = w.ceo.ok("POST", &submit, Some(json!({ "mode": "sandbox", "account": "acc-aed" }))).await;
     assert_eq!((f2["status"].as_str(), f2["id"] != f["id"]), (Some("processing"), true), "{f2}");
+
+    // A new file's dialog is open while another member's file goes unanswered. Confirmed a day later, the bank having
+    // nothing under that file's key: nothing goes, neither a new instruction nor that file of another member's day.
+    let oct = approved_run(&mut w.ceo, &w.base, "2026-10").await;
+    let other = w.lost(&oct).await;
+    sqlx::query("UPDATE payroll_bank_files SET sent_at = now() - interval '1 day' WHERE id = $1::uuid")
+        .bind(other["id"].as_str().unwrap())
+        .execute(&w.db)
+        .await
+        .unwrap();
+    w.bank.lock().unwrap().status = Some(json!({ "status": "not_found" }));
+    let n = sent(&w.bank).len();
+    let submit = w.runs(&format!("{oct}/bank/submit"));
+    let fresh =
+        json!({ "mode": "sandbox", "account": "acc-aed", "value_date": fiscenvo::invoices::today().to_string() });
+    let (s, e) = w.ceo.call("POST", &submit, Some(fresh)).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_changed")), "{e}");
+    assert_eq!(sent(&w.bank).len(), n, "nothing sent");
+    // Confirmed for that file: it goes again, under its key.
+    let again = w.ceo.ok("POST", &submit, Some(json!({ "mode": "sandbox", "file_id": other["id"] }))).await;
+    assert_eq!((&again["id"], sent(&w.bank).len()), (&other["id"], n + 1), "{again}");
 }
 
 /// A WPS file whose archived copy could not be kept never left: nothing records it downloaded, and the run may still go
@@ -1980,7 +2003,8 @@ async fn bank_answers_are_audited() {
         .unwrap();
     w.bank.lock().unwrap().status = Some(json!({ "status": "not_found" }));
     w.bank.lock().unwrap().sends.push_back((400, json!({ "error": "invalid_request", "message": "duplicate" })));
-    let (s, e) = w.ceo.call("POST", &w.runs(&format!("{apr}/bank/submit")), Some(sandbox())).await;
+    let again = json!({ "mode": "sandbox", "file_id": f["id"] });
+    let (s, e) = w.ceo.call("POST", &w.runs(&format!("{apr}/bank/submit")), Some(again)).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bank_invalid_request")), "{e}");
     let refused = json!({ "run_id": apr, "file_id": f["id"], "status": "unknown", "refused": "bank_invalid_request" });
     assert!(logged("payroll.bank_file_sent").await.contains(&refused), "{refused}");

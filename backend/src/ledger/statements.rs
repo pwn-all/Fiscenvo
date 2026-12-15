@@ -499,7 +499,8 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
         let has_cash = accounts.iter().any(cash);
         // Interest or a dividend accrued (a receivable, shares): nothing received, a non-cash investing item (IAS 7.43).
         // Only the interest is: taken from the assets the entry debits, in order, the rest (a sale on the same
-        // receivable) stays a working-capital change.
+        // receivable) stays a working-capital change. An accrual reversed (interest debited) is the same item with
+        // the other sign, taken from the assets the entry credits: no cash moved either way.
         let accrued = !has_cash && accounts.iter().any(interest_received);
         let mut interest: Decimal = p
             .lines
@@ -510,8 +511,12 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
             .sum();
         let mut accrual = vec![Decimal::ZERO; p.lines.len()];
         for (i, (l, a)) in p.lines.iter().zip(&accounts).enumerate() {
-            if a.kind == AccountType::Asset && !cash(a) && interest > Decimal::ZERO {
-                accrual[i] = (l.debit - l.credit).min(interest).max(Decimal::ZERO);
+            if a.kind == AccountType::Asset && !cash(a) && !interest.is_zero() {
+                let moved = l.debit - l.credit;
+                accrual[i] = match interest > Decimal::ZERO {
+                    true => moved.min(interest).max(Decimal::ZERO),
+                    false => moved.max(interest).min(Decimal::ZERO),
+                };
                 interest -= accrual[i];
             }
         }
@@ -523,7 +528,9 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
                 continue;
             }
             if accrued {
-                *accrued_on.entry(a.code.clone()).or_default() += accrual[i];
+                // A reversal leaves less to collect as interest (never below nothing).
+                let open = accrued_on.entry(a.code.clone()).or_default();
+                *open = (*open + accrual[i]).max(Decimal::ZERO);
             } else if has_cash
                 && ["journal", "bank"].contains(&p.source)
                 && let Some(open) = accrued_on.get_mut(&a.code).filter(|o| **o > Decimal::ZERO)
@@ -1442,6 +1449,25 @@ mod tests {
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!(got, (d("100"), d("70")), "{full:?}");
         assert_eq!(amount(&full, "net_change", 0), d("170"));
+        // The accrual reversed the next month: no cash moved, so operating stays nil and the change in cash is the 30
+        // received.
+        let mut reversed = postings.clone();
+        reversed.push(post("2027-02-15", "journal", &[("4150", "100"), ("1100", "-100")]));
+        let full = cash_flow(&c, &reversed, &q1, &Investing::default(), true);
+        let got = (amount(&full, "operating_activities", 0), amount(&full, "1100", 0), amount(&full, "net_change", 0));
+        assert_eq!(got, (Decimal::ZERO, Decimal::ZERO, d("30")), "{full:?}");
+        // 40 of it reversed: a later bank line on the receivable collects only the 60 left as interest.
+        let mut partly = postings.clone();
+        partly.push(post("2027-02-15", "journal", &[("4150", "40"), ("1100", "-40")]));
+        let full = cash_flow(&c, &partly, &q1, &Investing::default(), true);
+        assert_eq!(
+            (amount(&full, "operating_activities", 0), amount(&full, "net_change", 0)),
+            (Decimal::ZERO, d("30"))
+        );
+        partly.push(post("2027-04-10", "bank", &[("1010", "120"), ("1100", "-120")]));
+        let full = cash_flow(&c, &partly, &q2, &Investing::default(), true);
+        let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
+        assert_eq!(got, (d("60"), d("60")), "{full:?}");
 
         // One journal books a sale and the interest on the same receivable: only the interest's 100 is the non-cash
         // investing item; the sale's 1,000 stays a working-capital change, so operating nets to nil with no cash.

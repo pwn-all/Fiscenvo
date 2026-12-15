@@ -1485,7 +1485,7 @@ pub async fn save(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<
 }
 
 /// The row changed after it was loaded: a write based on it would undo that change.
-fn changed() -> AppError {
+pub(crate) fn changed() -> AppError {
     AppError::conflict("invoice_changed", "The invoice changed meanwhile; reload and try again")
 }
 
@@ -1745,6 +1745,11 @@ pub fn normalize(input: &mut InvoiceInput) {
             input.lines.extend(extra);
         }
     }
+}
+
+/// A GTIN as scheme 0160 carries it: 8 to 14 digits.
+fn is_gtin(g: &str) -> bool {
+    (8..=14).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn validate(input: &InvoiceInput) -> AppResult<()> {
@@ -2019,9 +2024,7 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             }
         }
         // A GTIN goes out under scheme 0160 on any line (`StandardItemIdentification`): 8 to 14 digits wherever given.
-        if let Some(g) = &l.gtin
-            && (!(8..=14).contains(&g.len()) || !g.bytes().all(|b| b.is_ascii_digit()))
-        {
+        if l.gtin.as_deref().is_some_and(|g| !is_gtin(g)) {
             e.add(f("gtin"), "invalid");
         }
     }
@@ -3157,6 +3160,14 @@ pub fn received_input(
     if let Some(o) = original.filter(|_| credit) {
         ensure_creditable(o)?;
     }
+    // Our sale's amount due is its total: a payable the buyer rounded (IBT-114) or reduced by what it says it paid
+    // already (IBT-113) would leave the difference open on the customer's account.
+    if !round2(p.rounding).is_zero() || !round2(p.prepaid).is_zero() {
+        return Err(AppError::conflict(
+            "unsupported",
+            "The buyer rounded the amount payable or deducted an amount paid: record this sale by hand",
+        ));
+    }
     let mut lines = Vec::with_capacity(p.lines.len());
     for (i, l) in p.lines.iter().enumerate() {
         if l.net < Decimal::ZERO {
@@ -3180,7 +3191,8 @@ pub fn received_input(
             exemption_code: l.exemption_code.clone(),
             // A domestic reverse charge names its goods and their GTIN (ibr-166/174-ae).
             rc_goods_type: l.rc_goods_type.clone(),
-            gtin: l.gtin.clone(),
+            // Another standard identifier (an SKU without a scheme) is no GTIN; a reverse-charge line needs a GTIN.
+            gtin: l.gtin.clone().filter(|g| is_gtin(g) || l.tax_category.as_deref() == Some("AE")),
             ..Default::default()
         });
     }
@@ -3209,7 +3221,7 @@ pub fn received_input(
         customer_id: Some(customer),
         issue_date: p.issue_date.clone(),
         due_date: date(&p.due_date).filter(|d| !credit && *d >= p.issue_date),
-        supply_date: date(&p.tax_point).filter(|d| !credit && *d < p.issue_date),
+        supply_date: p.supply_date().map(str::to_string),
         currency: p.currency.clone(),
         exchange_rate: p.exchange_rate.or(exchange_rate).filter(|_| p.currency != "AED"),
         credit_note: credit.then(|| CreditNoteRef {
@@ -3262,6 +3274,25 @@ pub async fn received_sale(
     let on = v::parse_date(input.supply_date.as_deref().unwrap_or(&input.issue_date))
         .ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
     let seller = seller_on(st, ctx, on).await?;
+    // A supply to another member of its VAT group is disregarded (Decree-Law Art. 14(4)): out of scope, as issuing
+    // books it (a note as the invoice it corrects); one the buyer taxed is for it to correct.
+    let intra_group = match &original {
+        Some(o) => o.doc.intra_group,
+        None => {
+            let noted =
+                input.credit_note.as_ref().and_then(|c| c.original_issue_date.as_deref()).and_then(v::parse_date);
+            let trn = customer.data.trn.as_deref();
+            crate::vat_group::load(st, ctx).await?.is_some_and(|g| g.internal(ctx.id, trn, noted.unwrap_or(on)))
+        }
+    };
+    let mut categories =
+        input.lines.iter().map(|l| &l.tax_category).chain(input.adjustments.iter().map(|a| &a.tax_category));
+    if intra_group && categories.any(|c| c != "O") {
+        return Err(AppError::conflict(
+            "vat_group_internal",
+            "A supply between members of a VAT group is not subject to VAT: the buyer raises it in category O, or record it by hand",
+        ));
+    }
     // The establishment that made the supply, frozen as on issue (Executive Regulation Art. 72(2): its box 1 row).
     input.emirate = seller.address.emirate.clone();
     let (type_code, trn) = (p.type_code.clone(), customer.data.trn.clone().or(customer.data.tin.clone()));
@@ -3277,6 +3308,7 @@ pub async fn received_sale(
         export_evidence_required: true,
         moves_goods: Some(false),
         raised_by_buyer: Some(RaisedByBuyer { number: p.number.clone(), inbound_id }),
+        intra_group,
         ..Default::default()
     };
     let t = doc.totals();
@@ -3646,18 +3678,19 @@ pub async fn record_payment_on(st: &AppState, ctx: &CompanyCtx, s: Stored, req: 
     Ok(s)
 }
 
-/// Records a payment, in the same write taking out `replacing` (a payment it supersedes, such as one an
-/// interrupted bank match left with another amount): both happen or neither does. Returns the Stripe
-/// link it retired, for the caller to switch off ([`crate::payments::switch_off`]) outside any lock.
+/// Records a payment on the version `s` the caller loaded and checked (409 `invoice_changed` if it changed since), in
+/// the same write taking out `replacing` (a payment it supersedes, such as one an interrupted bank match left with
+/// another amount): both happen or neither does. Returns the Stripe link it retired, for the caller to switch off
+/// ([`crate::payments::switch_off`]) outside any lock.
 pub async fn record_payment_replacing(
     st: &AppState,
     ctx: &CompanyCtx,
-    id: Uuid,
+    s: Stored,
     req: PaymentIn,
     replacing: Option<Uuid>,
 ) -> AppResult<(Stored, Option<String>)> {
     ctx.require(Role::Accountant)?;
-    record_payment_to(st, ctx, load(st, ctx, id).await?, req, replacing).await
+    record_payment_to(st, ctx, s, req, replacing).await
 }
 
 async fn record_payment_to(
@@ -3972,8 +4005,11 @@ pub(crate) async fn remove_payment_locked(
         return Err(AppError::conflict("pos_payment", "A payment taken at the till is corrected with a POS refund"));
     }
     let removed = payment.applied_with;
+    let gone = payment.clone();
     s.doc.payments.retain(|p| p.id != pid);
     crate::payments::ensure_refunds_covered(&s)?;
+    // On the version saved: a dispute won recorded since the bank reset checked it would leave the charge paid twice.
+    crate::bank::dispute_order(&s.doc.payments, &gone)?;
     // Applied credit is one entry on two documents: remove it from both.
     match removed {
         Some(other) => {

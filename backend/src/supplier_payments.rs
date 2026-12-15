@@ -872,26 +872,37 @@ pub async fn batch_bills(st: &AppState, ctx: &CompanyCtx, id: Uuid, account: Uui
     Ok(b.data.items.iter().filter(|i| !covered.contains(&i.end_to_end)).map(|i| (i.expense_id, i.amount)).collect())
 }
 
+/// Whether batch `b` changes now that bank lines matched or released its bills: `Some(true)` it is paid (all its bills
+/// matched), `Some(false)` sent again (one released), `None` it stays as it is.
+async fn settlement(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Option<bool>> {
+    let covered = covered(&b.data.items);
+    let links = crate::bank::batch_links(st, ctx, b.id).await?;
+    let all = b
+        .data
+        .items
+        .iter()
+        .filter(|i| !covered.contains(&i.end_to_end))
+        .all(|i| links.get(&i.expense_id) == Some(&Some(i.amount)));
+    let from: &[&str] = if all { &["approved", "sent"] } else { &["paid"] };
+    Ok(from.contains(&b.status.as_str()).then_some(all))
+}
+
 /// After a bank line matched or released bills of these batches: a batch whose bills are all matched is
-/// paid, one with a bill released is sent again. Each batch in one transaction under its row lock.
+/// paid, one with a bill released is sent again. Each batch in one transaction under its row lock, decided again under
+/// it: a reset takes a bill's payment off holding that lock (`reopen_in`), so what is read under it is what stands.
 pub async fn settle_batches(st: &AppState, ctx: &CompanyCtx, ids: &HashSet<Uuid>) -> AppResult<()> {
     if ids.is_empty() {
         return Ok(());
     }
     for id in ids {
-        let mut b = load_batch(st, ctx, *id).await?;
-        let covered = covered(&b.data.items);
-        let links = crate::bank::batch_links(st, ctx, *id).await?;
-        let all = b
-            .data
-            .items
-            .iter()
-            .filter(|i| !covered.contains(&i.end_to_end))
-            .all(|i| links.get(&i.expense_id) == Some(&Some(i.amount)));
-        let (from, to): (&[&str], &str) = if all { (&["approved", "sent"], "paid") } else { (&["paid"], "sent") };
-        if from.contains(&b.status.as_str()) {
-            let mut tx = ctx.begin(&st.db).await?;
-            lock(&mut tx, ctx, &b).await?;
+        // Most matches change nothing of their batch: only one that may is locked.
+        if settlement(st, ctx, &load_batch(st, ctx, *id).await?).await?.is_none() {
+            continue;
+        }
+        let mut tx = ctx.begin(&st.db).await?;
+        let mut b = load_for_update(&mut tx, ctx, *id).await?;
+        if let Some(all) = settlement(st, ctx, &b).await? {
+            let (from, to): (&[&str], &str) = if all { (&["approved", "sent"], "paid") } else { (&["paid"], "sent") };
             if all && b.status == "approved" {
                 set_off(st, &mut tx, ctx, &b).await?; // paid before it was marked sent
             }
