@@ -2485,10 +2485,10 @@ pub struct Journal {
 }
 
 /// Every journal, posted or not (`posted_journals`).
-async fn all_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal>> {
+async fn all_journals(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Vec<Journal>> {
     let rows = sqlx::query("SELECT id, data, created_at FROM journals WHERE company_id = $1 ORDER BY created_at")
         .bind(ctx.id)
-        .fetch_all(&st.db)
+        .fetch_all(db)
         .await?;
     rows.iter()
         .map(|r| {
@@ -2505,8 +2505,11 @@ async fn all_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal>
 /// The journals in the books: not those waiting for approval or rejected (`approvals::unposted`), nor the automatic
 /// reversal of one of them (a recurring accrual's), which posts with it.
 async fn load_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal>> {
-    let unposted = crate::approvals::unposted(&st.db, ctx.id).await?;
-    let mut all = all_journals(st, ctx).await?;
+    // The request and any automatic reversal are inserted with the journal. See all three or none.
+    let mut tx = ctx.snapshot(&st.db).await?;
+    let unposted = crate::approvals::unposted(&mut tx, ctx.id).await?;
+    let mut all = all_journals(&mut *tx, ctx).await?;
+    tx.commit().await?;
     if !unposted.is_empty() {
         all.retain(|j| !unposted.contains(&j.id) && !j.data.reverses.is_some_and(|r| unposted.contains(&r)));
     }
@@ -2515,7 +2518,7 @@ async fn load_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal
 
 /// The days a journal posts on: its own and its automatic reversal's (approving it posts both).
 pub(crate) async fn journal_dates(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<Date>> {
-    let all = all_journals(st, ctx).await?;
+    let all = all_journals(&st.db, ctx).await?;
     if !all.iter().any(|j| j.id == id) {
         return Err(AppError::not_found());
     }
@@ -3994,9 +3997,8 @@ fn journal_json(j: &Journal) -> Value {
 /// Every journal, newest first, with its approval when it had one (`approval`: pending, approved, rejected; one
 /// pending or rejected is not in the books).
 async fn list_journals(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
-    let mut all = all_journals(&st, &ctx).await?;
+    let mut all = all_journals(&st.db, &ctx).await?;
     all.sort_by(|a, b| b.data.date.cmp(&a.data.date).then(b.created_at.cmp(&a.created_at)));
-    let unposted = crate::approvals::unposted(&st.db, ctx.id).await?;
     let reversed: Vec<Uuid> = all.iter().filter_map(|j| j.data.reverses).collect();
     let requests = crate::approvals::latest(&st, &ctx, &["journal"]).await?;
     Ok(Json(
@@ -4008,10 +4010,7 @@ async fn list_journals(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult
                     .get(&j.id)
                     .or_else(|| j.data.reverses.filter(|_| j.data.auto_reversal).and_then(|r| requests.get(&r)));
                 out["approval"] = json!(own.map(|r| r.summary()));
-                out["posted"] = json!(
-                    !unposted.contains(&j.id)
-                        && !j.data.reverses.is_some_and(|r| unposted.contains(&r) && j.data.auto_reversal)
-                );
+                out["posted"] = json!(own.is_none_or(|r| r.status == "approved"));
                 out
             })
             .collect(),
@@ -4059,9 +4058,9 @@ async fn reverse_journal(
 
 async fn reverse_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, body: ReverseIn) -> AppResult<(Uuid, bool)> {
     // Posted journals only; a reversal waiting for approval counts (it is not made twice), a rejected one does not.
+    let all = all_journals(&st.db, ctx).await?;
     let requests = crate::approvals::latest(st, ctx, &["journal"]).await?;
     let state = |j: Uuid| requests.get(&j).map(|r| r.status.as_str());
-    let all = all_journals(st, ctx).await?;
     let j = all.iter().find(|j| j.id == id).ok_or_else(AppError::not_found)?;
     if matches!(state(id), Some("pending" | "rejected")) {
         return Err(AppError::conflict(

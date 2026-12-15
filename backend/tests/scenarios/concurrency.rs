@@ -351,3 +351,41 @@ async fn invoice_sale_serializes_with_register_and_purchase_changes() {
         check_books(&mut co.owner, &base, &now, &format!("asset sales {round}"), Expect::default()).await;
     }
 }
+
+#[tokio::test]
+async fn journal_and_approval_share_a_snapshot() {
+    let Some((mut co, mut accountant)) = company().await else { return };
+    co.owner.put(&co.p("approvals/settings"), json!({ "journals": { "enabled": true } })).await;
+    let pending = accountant
+        .post(
+            &co.p("ledger/journals"),
+            json!({
+                "date": "2026-03-31", "memo": "March rent", "lines": [
+                    {"account": "6900", "debit": "100000"}, {"account": "2500", "credit": "100000"}
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(pending["approval"], "pending");
+    let id: uuid::Uuid = id(&pending).parse().unwrap();
+
+    // Replay the commit of the two sealed rows just as the report starts reading journals.
+    let mut conn = co.db.acquire().await.unwrap();
+    for sql in [
+        "CREATE TEMP TABLE saved_journal AS WITH j AS (DELETE FROM journals WHERE id=$1 RETURNING *) SELECT * FROM j",
+        "CREATE TEMP TABLE saved_request AS WITH r AS (DELETE FROM approval_requests WHERE record_id=$1 RETURNING *) SELECT * FROM r",
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut *conn).await.unwrap();
+    }
+    let mut gate = sqlx::Connection::begin(&mut *conn).await.unwrap();
+    sqlx::query("LOCK TABLE journals IN ACCESS EXCLUSIVE MODE").execute(&mut *gate).await.unwrap();
+    sqlx::query("INSERT INTO journals SELECT * FROM saved_journal").execute(&mut *gate).await.unwrap();
+    sqlx::query("INSERT INTO approval_requests SELECT * FROM saved_request").execute(&mut *gate).await.unwrap();
+    let (during, ()) = tokio::join!(tb(&mut co.owner, &co.base, "2026-03-31"), async {
+        crate::common::wait_blocked(&co.db, 1, "FROM journals").await;
+        gate.commit().await.unwrap();
+    });
+    assert_eq!(during.get("6900"), Decimal::ZERO);
+    co.owner.post(&co.p(&format!("ledger/journals/{id}/approve")), json!({})).await;
+    assert_eq!(tb(&mut co.owner, &co.base, "2026-03-31").await.get("6900"), dec("100000"));
+}

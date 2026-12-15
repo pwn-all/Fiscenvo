@@ -209,7 +209,7 @@ pub async fn state_of(st: &AppState, ctx: &CompanyCtx, kind: &str, record: Uuid)
 }
 
 /// Records of `kind` whose latest decision is not an approval: pending or rejected (`HAVING`: none approved).
-async fn undecided(db: &sqlx::PgPool, company: Uuid, kind: &str) -> AppResult<HashSet<Uuid>> {
+async fn undecided(db: impl sqlx::PgExecutor<'_>, company: Uuid, kind: &str) -> AppResult<HashSet<Uuid>> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT record_id FROM approval_requests WHERE company_id = $1 AND kind = $2 \
          GROUP BY record_id HAVING NOT bool_or(status = 'approved')",
@@ -227,7 +227,7 @@ pub async fn held(db: &sqlx::PgPool, company: Uuid) -> AppResult<HashSet<Uuid>> 
 }
 
 /// Journals that do not post: waiting for approval, or rejected.
-pub async fn unposted(db: &sqlx::PgPool, company: Uuid) -> AppResult<HashSet<Uuid>> {
+pub async fn unposted(db: &mut sqlx::PgConnection, company: Uuid) -> AppResult<HashSet<Uuid>> {
     undecided(db, company, "journal").await
 }
 
