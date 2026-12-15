@@ -11,6 +11,10 @@ use super::archive::Excluded;
 use crate::error::AppResult;
 use crate::registry;
 
+/// Tables whose row id is the idempotency key the bank knows an instruction by: a restore gives the row a new id and
+/// keeps the old one as the key (`data.key`), so the bank is asked about, and sent, the same instruction.
+pub const KEYED: &[&str] = &["virtual_accounts", "payroll_bank_files"];
+
 /// Company tables in the backup and the module their rows are counted under. The import order follows the
 /// foreign keys (`import_order`), not this list.
 pub const EXPORTED: &[(&str, &str)] = &[

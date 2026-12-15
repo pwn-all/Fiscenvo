@@ -368,15 +368,30 @@ connection changed meanwhile, nothing is sent (`409 bank_mode_changed`).
   Only while the run is approved: a run marked paid meanwhile (paid another way) is never sent again
   (`409 not_approved`), as the bank might then pay it twice. After a rejection of a first send nothing was paid, and
   **Send a new file** makes a new instruction. The files are in the full backup, so a restored run shows what went
-  to the bank and is never sent a second time (the restored company's bank connection is a new one).
+  to the bank and is never sent a second time: a restored file keeps the key the bank knows it by (the old id, in its
+  sealed data), and once the bank is connected again (a new connection of the same provider, the same kind of bank,
+  listing the file's account) it is asked about, and sent again, under that key. The same goes for a connection
+  removed and made again. The confirmation of **Send again** shows the file as it was sent (its account, kind of
+  bank and payment date), not today's settings.
+- **The WPS file or the bank, never both.** Downloading the run's WPS file records it on the run (`sif_at`, before the
+  file leaves): the run is then never sent through the bank (`409 sif_downloaded`; pay it with the file and mark it
+  paid). A run downloaded before that record existed counts through the audit log's `payroll.sif_created`, and a run
+  restored from a full backup without the record counts as downloaded (the audit log stays on the old server). The
+  other way round, a run the bank has, or may have, a file of (any but `rejected`) gives no WPS file
+  (`409 bank_file_sent`). Both take the run's lease, so a download and a send at once cannot both pass.
 - **Who.** Owners and admins in a session, and API tokens with the `full` scope; never automation or the assistant
-  (there is no tool for it). One send or check per run at a time (`409 bank_file_busy`).
+  (there is no tool for it). One send or check per run at a time (`409 bank_file_busy`), and **Mark as paid** or a
+  bank line's match waits for it too (`409 bank_file_busy`): a run is never marked paid while its file is on its way
+  to the bank. The bank's answer is written under the company key the request holds; after a key rotation meanwhile
+  it is refused (`409 key_rotated`) and the file stays as stored, to ask about again.
 - **Following it.** `unknown` (sent, no answer), `processing`, `completed`, `partial` (the bank names the records it
   did not pay: the run shows those employees, to be paid another way) or `rejected` (with the bridge's or the bank's
   code). **Check status** asks the bank; automation asks again every 15 minutes for 30 days about files that are not
   final, and never sends. Marking the run paid stays a person's step (or the bank line's match): the transfer is
   booked on the day it shows on the statement.
-- **Audit**: `payroll.bank_file_sent` with the run, the file and the status only, never an amount, a name or an IBAN.
+- **Audit**: `payroll.bank_file_sent` with the run, the file and the status only (a copy the bank refused adds the
+  app's error code), and `payroll.bank_file_status` whenever the bank's answer changes a file's status (the run, the
+  file, the status and the one before); never an amount, a name or an IBAN.
 
 **The ministry's answers** (Payroll → WPS):
 - **WPS status**: the employer's WPS status by salary month, as MOHRE reports it (**Check now**). The months show in
@@ -458,11 +473,14 @@ The SIF is plain text with comma-separated fields, one `EDR` line per employee, 
 line last. Lines end with CRLF.
 
 ```
-EDR,<person id, 14 digits>,<agent routing code, 9 digits>,<IBAN or salary card>,<pay start YYYY-MM-DD>,<pay end YYYY-MM-DD>,<days in period>,<fixed income>,<variable income>,<unpaid leave days>
+EDR,<person id, 14 digits>,<agent routing code, 9 digits>,<UAE IBAN or salary card>,<pay start YYYY-MM-DD>,<pay end YYYY-MM-DD>,<days in period>,<fixed income>,<variable income>,<unpaid leave days>
 SCR,<employer id, 13 digits>,<employer bank routing code>,<creation date YYYY-MM-DD>,<creation time HHMM>,<salary month MMYYYY>,<EDR count>,<total salary>,AED,<employer reference>
 ```
 
 - **IDs.** Person and employer IDs are left-padded with zeros to 14 and 13 digits.
+- **Accounts.** WPS pays into an account at the UAE bank the routing code names, or onto an exchange house's
+  salary card: an employee's `iban` is a UAE IBAN (`AE`, 23 characters) or a 14 to 16 digit card number; a foreign
+  IBAN is refused (`422 iban: invalid_iban`), on the employee and again before a run goes to the bank.
 - **Amounts.** Amounts have two decimals. The total is the exact sum of fixed plus variable over all
   `EDR` lines.
 - **Deductions.** The SIF has no deduction field. Deductions come off the variable part first, then
@@ -485,7 +503,8 @@ SCR,<employer id, 13 digits>,<employer bank routing code>,<creation date YYYY-MM
 
 **Not verified — check with your bank or exchange house (the WPS agent) before the first upload:**
 - Some agents expect the `SCR` line first instead of last.
-- Some accept an extra `EVP` line for allowances.
+- Some accept an extra `EVP` line for allowances (one bank's guide asks for it after an `EDR` with variable pay;
+  no CBUAE source we could check makes it mandatory, so the app does not write it).
 - Some limit the reference field differently.
 - Some reject `NONE` as a reference.
 

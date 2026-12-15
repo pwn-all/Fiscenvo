@@ -620,3 +620,182 @@ async fn supplier_payments_through_the_bank() {
         .await;
     assert_eq!((s, e["fields"]["method"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bank_unavailable")));
 }
+
+/// A company whose current account is connected to the fake bank, payments through it allowed by the owner:
+/// (owner, base, account id, recovery key).
+async fn connected(app: &Router, run: &str) -> (Browser, String, String, String) {
+    let mut ceo = Browser::new(app);
+    ceo.register("Aisha", &format!("retry-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let main = id(&ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Current", "iban": "AE950210000000693123456" })),
+        )
+        .await);
+    connect(&mut ceo, &base, &main).await;
+    let settings = format!("{base}/payment-batches/settings");
+    let mut rules = ceo.ok("GET", &settings, None).await;
+    rules["bank_payments"] = json!(true);
+    ceo.ok("PUT", &settings, Some(rules)).await;
+    (ceo, base, main, made["recovery_key"].as_str().unwrap().to_string())
+}
+
+/// Connects the fake bank and maps its account to `main`.
+async fn connect(ceo: &mut Browser, base: &str, main: &str) {
+    let feeds = format!("{base}/bank-feeds");
+    let feed =
+        id(&ceo.ok("POST", &feeds, Some(json!({ "provider": "paybank", "credentials": { "client_id": "c" } }))).await);
+    ceo.ok("POST", &format!("{feeds}/{feed}/accounts"), None).await;
+    ceo.ok("PUT", &format!("{feeds}/{feed}/mapping"), Some(json!({ "mapping": { "ext-aed": main } }))).await;
+}
+
+/// Rewrites a batch's sealed data with the company key its recovery key opens: what the app wrote a while ago.
+async fn edit_batch(db: &sqlx::PgPool, base: &str, recovery: &str, batch: &str, edit: impl FnOnce(&mut Value)) {
+    let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let wrapped: Vec<u8> = sqlx::query_scalar("SELECT recovery_wrapped_dek FROM companies WHERE id = $1")
+        .bind(cid)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let raw = crypto::parse_recovery_key(recovery).unwrap();
+    let aad = fiscenvo::company::recovery_aad(cid, 1);
+    let dek = crypto::open_sealed_key(&crypto::recovery_secret(&raw), &aad, &wrapped).unwrap();
+    let id: uuid::Uuid = batch.parse().unwrap();
+    let sealed: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM payment_batches WHERE id = $1").bind(id).fetch_one(db).await.unwrap();
+    let mut data: Value = fiscenvo::company::open_doc(&dek, "payment_batches", id, &sealed).unwrap();
+    edit(&mut data);
+    sqlx::query("UPDATE payment_batches SET data = $2 WHERE id = $1")
+        .bind(id)
+        .bind(fiscenvo::company::seal_doc(&dek, "payment_batches", id, &data))
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// The fake bank and a connected company with two suppliers: (database, bank, owner, base, account, recovery key).
+async fn bank_company() -> Option<(sqlx::PgPool, Shared, Browser, String, String, String)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, fake) = fake_bridge().await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let (mut ceo, base, main, recovery) = connected(&app, &run).await;
+    for (name, iban) in [("Gulf Paper", "AE580260001015333439201"), ("Desert Ink", "AE070331234567890123456")] {
+        ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({ "name": name, "iban": iban }))).await;
+    }
+    Some((db, fake, ceo, base, main, recovery))
+}
+
+/// A transfer the bank had nothing of (`not_sent`) sent again: `unknown` until the bank answers, so a lost answer
+/// leaves it held from a cancel and asked about.
+#[tokio::test]
+async fn bank_retry_after_not_sent() {
+    let Some((db, fake, mut ceo, base, main, recovery)) = bank_company().await else { return };
+    let batches = format!("{base}/payment-batches");
+    let g = id(&ceo.ok("POST", &format!("{base}/expenses"), Some(bill("Gulf Paper", "GP-1", "100", "5"))).await);
+    let b = id(&ceo.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [g] }))).await);
+    let send = format!("{batches}/{b}/bank-send");
+    fake.lock().unwrap().fail_next = Some(("provider_unavailable", false));
+    assert_eq!(ceo.call("POST", &send, Some(json!({ "live": false }))).await.0, StatusCode::BAD_GATEWAY);
+    edit_batch(&db, &base, &recovery, &b, |d| d["bank"]["attempts"] = json!(["2026-01-01T00:00:00Z"])).await;
+    let asked = ceo.ok("POST", &format!("{batches}/{b}/bank-status"), None).await;
+    assert_eq!(asked["bank"]["payments"][0]["status"], "not_sent", "{asked}");
+    // The bank takes the copy; its answer is lost.
+    fake.lock().unwrap().fail_next = Some(("provider_unavailable", true));
+    assert_eq!(ceo.call("POST", &send, Some(json!({ "live": false }))).await.0, StatusCode::BAD_GATEWAY);
+    let held = ceo.ok("GET", &format!("{batches}/{b}"), None).await;
+    assert_eq!(
+        (held["bank"]["payments"][0]["status"].as_str(), held["bank"]["live"].as_bool()),
+        (Some("unknown"), Some(true)),
+        "{held}"
+    );
+    let (s, e) = ceo.call("POST", &format!("{batches}/{b}/cancel"), None).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_batch")), "the bank may pay it");
+    let asked = ceo.ok("POST", &format!("{batches}/{b}/bank-status"), None).await;
+    assert_eq!(
+        (asked["status"].as_str(), asked["bank"]["payments"][0]["status"].as_str()),
+        (Some("sent"), Some("pending"))
+    );
+}
+
+/// Every payment rejected while a transfer its credit notes cover is left: that one is set off and the batch paid,
+/// never left approved with nothing to do.
+#[tokio::test]
+async fn all_payments_rejected_with_a_covered_transfer() {
+    let Some((_db, _fake, mut ceo, base, main, _)) = bank_company().await else { return };
+    let (batches, exp) = (format!("{base}/payment-batches"), format!("{base}/expenses"));
+    let g = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper", "GP-2", "200", "10"))).await);
+    let mut credit = bill("Gulf Paper", "GP-C1", "200", "10");
+    credit["credit_note"] = json!(true);
+    let c = id(&ceo.ok("POST", &exp, Some(credit)).await);
+    let d = id(&ceo.ok("POST", &exp, Some(bill("Desert Ink", "DI-1", "12.50", "0.63"))).await);
+    let mixed = ceo.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [g, d] }))).await;
+    assert_eq!((mixed["total"].as_str(), mixed["credit_notes"].as_u64()), (Some("13.13"), Some(1)), "{mixed}");
+    let out = ceo.ok("POST", &format!("{batches}/{}/bank-send", id(&mixed)), Some(json!({ "live": false }))).await;
+    assert_eq!(out["bank"]["payments"][0]["status"], "rejected", "{out}");
+    assert_eq!(out["status"], "paid", "the covered transfer is settled: {out}");
+    for e in [&g, &c] {
+        assert_eq!(ceo.ok("GET", &format!("{exp}/{e}"), None).await["open_balance"], "0.00", "set off");
+    }
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{d}"), None).await["open_balance"], "13.13", "open again");
+}
+
+/// A batch restored from a backup without a record of its file (one downloaded before batches kept it: only the old
+/// server's audit log tells, and it stays there) is never sent through the bank: it may have been paid with the file.
+/// A batch made after the restore is.
+#[tokio::test]
+async fn restored_batch_without_its_file_record() {
+    let Some((db, _fake, mut ceo, base, main, _)) = bank_company().await else { return };
+    let g = id(&ceo.ok("POST", &format!("{base}/expenses"), Some(bill("Gulf Paper", "GP-1", "100", "5"))).await);
+    let old = ceo
+        .ok("POST", &format!("{base}/payment-batches"), Some(json!({ "account_id": main, "expense_ids": [g] })))
+        .await;
+    sqlx::query(
+        "INSERT INTO audit_log (company_id, action, details) \
+         VALUES ($1::uuid, 'payment_batch.exported', jsonb_build_object('batch_id', $2::text, 'format', 'csv'))",
+    )
+    .bind(base.rsplit('/').next().unwrap())
+    .bind(id(&old))
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let profile = json!({ "legal_name": "Falcon Copy LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let copy = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let copy = format!("/api/companies/{}", copy["company"]["id"].as_str().unwrap());
+    common::backup_into(&mut ceo, &base, &copy, "correct horse battery staple").await;
+    let accounts = ceo.ok("GET", &format!("{copy}/bank/accounts"), None).await;
+    let main2 = id(accounts["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "Current").unwrap());
+    connect(&mut ceo, &copy, &main2).await;
+    let batches = format!("{copy}/payment-batches");
+    let list = ceo.ok("GET", &batches, None).await;
+    let restored = list["batches"].as_array().unwrap().iter().find(|b| b["number"] == old["number"]).unwrap().clone();
+    assert_eq!(restored["status"], "approved");
+    let detail = ceo.ok("GET", &format!("{batches}/{}", id(&restored)), None).await;
+    assert_eq!(detail["bank_route"]["file_downloaded"], true, "{detail}");
+    let (s, e) =
+        ceo.call("POST", &format!("{batches}/{}/bank-send", id(&restored)), Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("batch_file_downloaded")));
+    // Cancelled, its bill goes in a new batch, which the bank pays.
+    ceo.ok("POST", &format!("{batches}/{}/cancel", id(&restored)), None).await;
+    let bill2 =
+        ceo.ok("GET", &format!("{copy}/payment-batches/bills?account_id={main2}"), None).await["bills"][0]["id"]
+            .clone();
+    let fresh = ceo.ok("POST", &batches, Some(json!({ "account_id": main2, "expense_ids": [bill2] }))).await;
+    let sent = ceo.ok("POST", &format!("{batches}/{}/bank-send", id(&fresh)), Some(json!({ "live": false }))).await;
+    assert_eq!(sent["status"], "sent", "{sent}");
+}

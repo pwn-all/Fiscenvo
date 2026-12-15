@@ -406,6 +406,15 @@ impl BankSend {
         self.payments.iter().any(|p| matches!(p.status.as_str(), "unknown" | "pending" | "completed"))
     }
 
+    /// Another attempt at `at`: what the bank did not receive (`not_sent`) goes again, so it is `unknown` until the
+    /// bank answers, as on the first send (a lost answer must not leave it cancellable or unasked).
+    fn resend(&mut self, at: String) {
+        self.attempts.push(at);
+        for p in self.payments.iter_mut().filter(|p| p.status == "not_sent") {
+            p.status = "unknown".into();
+        }
+    }
+
     /// The batch key its instructions went under, from their keys: a restored backup gives the batch a new id but keeps
     /// the keys, and the bank knows the batch by the first.
     fn batch_key(&self) -> &str {
@@ -1804,19 +1813,13 @@ fn through_bank(b: &Batch) -> AppResult<()> {
 }
 
 /// Whether the batch's bank file was downloaded (it may be paid with it): recorded on the batch; for one downloaded
-/// before that record existed, the audit log's `payment_batch.exported`.
+/// before that record existed, the audit log's `payment_batch.exported`; a batch restored from a backup without the
+/// record counts as downloaded (its audit log stayed behind).
 async fn file_downloaded(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<bool> {
     if b.data.file_at.is_some() {
         return Ok(true);
     }
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = 'payment_batch.exported' \
-         AND details->>'batch_id' = $2)",
-    )
-    .bind(ctx.id)
-    .bind(b.id.to_string())
-    .fetch_one(&st.db)
-    .await?)
+    crate::backup::logged_or_restored(st, ctx, "payment_batch.exported", "batch_id", b.id, b.created_at).await
 }
 
 fn file_downloaded_error() -> AppError {
@@ -2025,7 +2028,7 @@ async fn send_locked(
         // Sent again only where it was first sent: the same provider, the same sandbox or live.
         Some(s) if s.provider != route.provider => return Err(no_route()),
         Some(s) if s.sandbox != route.sandbox => return Err(mode_changed()),
-        Some(s) => s.attempts.push(now),
+        Some(s) => s.resend(now),
     }
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, ctx, &b).await?;
@@ -2101,7 +2104,8 @@ pub(crate) fn take_answer(s: &mut BankSend, items: &mut Vec<Item>, answer: &Valu
 
 /// What the bank said, applied under the batch's row lock: statuses recorded (a final one stays); a rejected payment's
 /// bills and credit notes leave the batch, open again; the batch is sent once the bank has any of it, and cancelled
-/// when it refused all of it. Bills are paid only by the bank line, as for a file.
+/// when it refused all of it, unless transfers its credit notes cover are left: those are set off, and the batch paid.
+/// Bills are paid only by the bank line, as for a file.
 async fn apply(st: &AppState, ctx: &CompanyCtx, id: Uuid, answer: &Value) -> AppResult<Batch> {
     let now = OffsetDateTime::now_utc();
     let mut tx = ctx.begin(&st.db).await?;
@@ -2155,8 +2159,9 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, id: Uuid, answer: &Value) -> App
     if !released.is_empty() || to != from {
         touch_portals(st, ctx, &b).await;
     }
-    if !released.is_empty() && b.status == "sent" {
-        // What is left may be only transfers its credit notes cover: nothing for a bank line.
+    if !released.is_empty() && matches!(b.status.as_str(), "approved" | "sent") {
+        // What is left may be only transfers its credit notes cover: nothing for a bank line, nor for the bank (every
+        // payment of a batch still approved was rejected), so they are set off and the batch is paid.
         settle_batches(st, ctx, &HashSet::from([id])).await?;
         b = load_batch(st, ctx, id).await?;
     }
@@ -2642,6 +2647,11 @@ pub(crate) mod tests {
         };
         assert!(sendable(&b) && !b.data.bank.as_ref().unwrap().live(), "sent again, or cancelled");
         assert!(through_bank(&b).is_err(), "no file or \"mark sent\": the instruction could then go twice");
+        // Sent again: unknown until the bank answers, so never cancelled meanwhile; a rejection stays.
+        let mut again = b.data.bank.clone().unwrap();
+        again.resend("2026-12-15T10:00:00Z".into());
+        assert_eq!((again.payments[0].status.as_str(), again.payments[1].status.as_str()), ("unknown", "rejected"));
+        assert!(again.live() && again.attempts.len() == 1);
         b.status = "cancelled".into();
         assert!(!sendable(&b), "a cancelled batch's bills may be paid another way by now");
         b.data.bank.as_mut().unwrap().payments[0].status = "rejected".into();

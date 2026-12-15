@@ -92,6 +92,12 @@ fn digits(s: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Where WPS pays a salary: an account at the UAE bank its routing code names (an AE IBAN), or an exchange house's
+/// salary card (14 to 16 digits, not an IBAN). A foreign IBAN is no WPS account.
+fn wps_account(s: &str) -> bool {
+    (s.starts_with("AE") && v::is_iban(s)) || digits(s, 14, 16)
+}
+
 impl EmployeeData {
     pub(crate) fn normalize(&mut self) {
         self.emirates_id = self.emirates_id.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
@@ -146,8 +152,7 @@ impl EmployeeData {
         if !digits(&self.routing_code, 9, 9) {
             e.add("routing_code", if self.routing_code.is_empty() { "required" } else { "invalid" });
         }
-        // Salary cards of exchange houses are not IBANs: accept 14-16 digit card numbers too.
-        if !(v::is_iban(&self.iban) || digits(&self.iban, 14, 16)) {
+        if !wps_account(&self.iban) {
             e.add("iban", if self.iban.is_empty() { "required" } else { "invalid_iban" });
         }
         let max = Decimal::from(10_000_000);
@@ -478,6 +483,10 @@ pub struct RunData {
     /// Salaries the bank returned, and their payment again (`payroll_return` matches).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<Returned>,
+    /// When its WPS file was first downloaded: it may be paid with that file, so it is never sent through the bank as
+    /// well (`bank::submit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sif_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -547,6 +556,7 @@ impl Run {
             "due_on": self.due_on().to_string(), "late_days": self.late_days(), "under_85": under, "under_85_lawful": lawful,
             "settlement": self.data.settlement, "minimum_wage_override": self.data.minimum_wage_override,
             "bank_line": self.data.bank.as_ref().map(|b| b.line), "returns": self.data.returns,
+            "sif_at": self.data.sif_at,
         })
     }
 
@@ -2354,7 +2364,15 @@ async fn post_paid(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let date = v::parse_date(&req.date).ok_or_else(|| AppError::field("date", "invalid_date"))?;
-    let mut run = load_run(&st, &ctx, id).await?;
+    // Never while its salary file is being sent to the bank or asked about (`bank::lease`).
+    let lease = bank::lease(&st, id).await?;
+    let res = paid_held(&st, &ctx, id, date).await;
+    lease.release().await; // on errors too
+    res
+}
+
+async fn paid_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Date) -> AppResult<Json<Value>> {
+    let mut run = load_run(st, ctx, id).await?;
     if run.status != "approved" {
         return Err(AppError::conflict("not_approved", "Approve the run before marking it paid"));
     }
@@ -2362,35 +2380,73 @@ async fn post_paid(
     run.status = "paid".into();
     run.data.paid_on = Some(date.to_string());
     run.data.paid_by = Some(ctx.auth.name.clone());
-    let account = load_settings(&st, &ctx).await?.payment_account.unwrap_or_else(|| acct::BANK.into());
+    let account = load_settings(st, ctx).await?.payment_account.unwrap_or_else(|| acct::BANK.into());
     run.data.paid_from = Some(account.clone());
     // The expense claims paid with the run are reimbursed in the same transaction.
     let mut tx = ctx.begin(&st.db).await?;
-    save_run_in(&mut tx, &ctx, &run, "approved").await?;
-    let claims = crate::claims::settle_run(&mut tx, &ctx, id, date, &account).await?;
+    save_run_in(&mut tx, ctx, &run, "approved").await?;
+    let claims = crate::claims::settle_run(&mut tx, ctx, id, date, &account).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "date": date, "claims": claims })).await;
-    Ok(Json(run_json(&st, &ctx, &run).await?))
+    Ok(Json(run_json(st, ctx, &run).await?))
 }
 
+/// The run's WPS file, under the run's lease (`bank::lease`): never once the bank has, or may have, a file of the
+/// run (it could be paid twice); the first download is recorded on the run before the file leaves, so the run is then
+/// never sent through the bank as well.
 async fn get_sif(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
-    let run = load_run(&st, &ctx, id).await?;
-    if run.status == "draft" {
-        return Err(AppError::conflict("not_approved", "Approve the run before creating the salary file"));
+    let lease = bank::lease(&st, id).await?;
+    let res = async {
+        let mut run = load_run(&st, &ctx, id).await?;
+        if run.status == "draft" {
+            return Err(AppError::conflict("not_approved", "Approve the run before creating the salary file"));
+        }
+        let settings = load_settings(&st, &ctx).await?;
+        if settings.validate().is_err() {
+            return Err(AppError::conflict(
+                "payroll_settings_missing",
+                "Add the employer WPS details in payroll settings",
+            ));
+        }
+        if bank::with_bank(&st, &ctx, id).await? {
+            return Err(AppError::conflict(
+                "bank_file_sent",
+                "This run's salaries were sent through the bank: no WPS file for it (it could be paid twice)",
+            ));
+        }
+        if run.data.sif_at.is_none() {
+            run.data.sif_at = Some(rfc3339(OffsetDateTime::now_utc()));
+            let status = run.status.clone();
+            save_run(&st, &ctx, &run, &status).await?;
+        }
+        Ok(sif(&settings, run.month, &run.data.lines, uae_now()))
     }
-    let settings = load_settings(&st, &ctx).await?;
-    if settings.validate().is_err() {
-        return Err(AppError::conflict("payroll_settings_missing", "Add the employer WPS details in payroll settings"));
-    }
-    let (content, name) = sif(&settings, run.month, &run.data.lines, uae_now());
+    .await;
+    lease.release().await; // on errors too
+    let (content, name) = res?;
     ctx.audit(&st.db, "payroll.sif_created", json!({ "run_id": id })).await; // the name holds the employer id
     // JSON, because the file name carries the creation time and must match the SCR record.
     Ok(Json(json!({ "name": name, "content": content })).into_response())
+}
+
+/// Whether the run's WPS file was downloaded: recorded on the run; for one downloaded before that record existed, the
+/// audit log's `payroll.sif_created`; a run restored from a backup without the record counts as downloaded.
+async fn sif_downloaded(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<bool> {
+    if run.data.sif_at.is_some() {
+        return Ok(true);
+    }
+    let created: OffsetDateTime =
+        sqlx::query_scalar("SELECT created_at FROM payroll_runs WHERE id = $1 AND company_id = $2")
+            .bind(run.id)
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    crate::backup::logged_or_restored(st, ctx, "payroll.sif_created", "run_id", run.id, created).await
 }
 
 /// The run's pension contributions per employee, by scheme, for the funds' monthly schedules. `payable` (the
@@ -2477,6 +2533,25 @@ async fn get_scheme(
 /// (with the expense claims paid with it); a run paid on another date or account moves its payment to the line's.
 /// The undo puts back what the match changed. Both dates must be open.
 pub(crate) async fn settle_bank(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    line: Uuid,
+    paid: Option<(Date, &str)>,
+) -> AppResult<()> {
+    // Never paid while its salary file is being sent to the bank or asked about (`bank::lease`).
+    let lease = match paid {
+        Some(_) => Some(bank::lease(st, id).await?),
+        None => None,
+    };
+    let res = settle_bank_held(st, ctx, id, line, paid).await;
+    if let Some(lease) = lease {
+        lease.release().await; // on errors too
+    }
+    res
+}
+
+async fn settle_bank_held(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,

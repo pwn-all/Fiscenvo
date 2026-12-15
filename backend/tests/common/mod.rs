@@ -543,3 +543,43 @@ pub async fn fake_imap(user: &'static str, pass: &'static str) -> (u16, Mails) {
     });
     (port, mails)
 }
+
+/// A full backup of company `from` restored into the new, empty company `to` by `b`, the owner of both, whose
+/// password is `password` (docs/BACKUP.md); returns the finished restore job.
+pub async fn backup_into(b: &mut Browser, from: &str, to: &str, password: &str) -> Value {
+    use base64::Engine;
+    let zip = "Tawny owl over the harbour 2026";
+    let done = async |b: &mut Browser, base: &str, id: &str| {
+        for _ in 0..600 {
+            let j = b.ok("GET", &format!("{base}/backup/jobs/{id}"), None).await;
+            if !["running", "checking", "restoring"].contains(&j["status"].as_str().unwrap()) {
+                return j;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("backup job {id} did not finish");
+    };
+    let body = json!({ "password": password, "zip_password": zip, "part_size_mb": 64 });
+    let job = b.ok("POST", &format!("{from}/backup/export"), Some(body)).await["id"].as_str().unwrap().to_string();
+    let ready = done(b, from, &job).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    let restore = b.ok("POST", &format!("{to}/backup/restore"), None).await["id"].as_str().unwrap().to_string();
+    for (i, p) in ready["info"]["parts"].as_array().unwrap().iter().enumerate() {
+        let req = b.request("GET", &format!("{from}/backup/jobs/{job}/parts/{}", p["n"]), "", true);
+        let res = b.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let part = res.into_body().collect().await.unwrap().to_bytes();
+        for (seq, c) in part.chunks(3 << 20).enumerate() {
+            let data = base64::engine::general_purpose::STANDARD.encode(c);
+            let chunk = json!({ "file": i + 1, "seq": seq, "data": data });
+            b.ok("POST", &format!("{to}/backup/jobs/{restore}/chunks"), Some(chunk)).await;
+        }
+    }
+    for dry in [true, false] {
+        let run = json!({ "password": zip, "dry_run": dry });
+        b.ok("POST", &format!("{to}/backup/jobs/{restore}/run"), Some(run)).await;
+        let j = done(b, to, &restore).await;
+        assert_eq!(j["status"], if dry { "checked" } else { "restored" }, "{j}");
+    }
+    done(b, to, &restore).await
+}
