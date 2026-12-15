@@ -37,6 +37,7 @@ use crate::{AppState, registry};
 
 mod assets;
 mod leases;
+pub(crate) use leases::hold_lease;
 pub mod statements;
 pub use assets::Class;
 pub use statements::{Statement, default_subtype, subtypes};

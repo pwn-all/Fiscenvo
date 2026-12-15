@@ -177,7 +177,8 @@ async fn change(
     Input(req): Input<ChangeIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
-    let r = crate::sales::load_one_recurring(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let r = crate::sales::lock_recurring(&mut tx, &ctx, id, "invoice").await?;
     let mut d = r.data.clone();
     let Some(mut sub) = d.subscription.clone().filter(|s| s.cancelled_on.is_none()) else {
         return Err(AppError::conflict("not_subscription", "This schedule is no active subscription"));
@@ -206,8 +207,6 @@ async fn change(
     d.subscription = Some(sub.clone());
     let mut d = crate::sales::checked_invoice_schedule(&st, &ctx, d).await?;
     let mrr = monthly(net(&d.template).1, &d.frequency, d.interval);
-    let mut tx = ctx.begin(&st.db).await?;
-    r.lock(&mut tx, &ctx).await?;
     let mut documents = Vec::new();
     if req.prorate {
         let period = crate::sales::period_of(&d, date).ok_or_else(|| AppError::field("date", "out_of_range"))?;
@@ -239,11 +238,11 @@ async fn change(
         sub.changes.last_mut().expect("recorded change").credit_id = Some(*credit);
     }
     d.subscription = Some(sub);
+    for doc in &documents {
+        ctx.audit_tx(&mut tx, "invoice.draft_created", json!({ "invoice_id": doc, "recurring_id": id })).await?;
+    }
     r.save_subscription(&mut tx, &ctx, &d).await?;
     tx.commit().await?;
-    for doc in &documents {
-        ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": doc, "recurring_id": id })).await;
-    }
     ctx.audit(&st.db, "subscription.changed", json!({ "recurring_id": id, "document_id": document })).await;
     crate::portal::touch(&st, &ctx, d.template.customer_id).await;
     let mut out = crate::sales::recurring_json(&st, &ctx, id).await?;
@@ -397,7 +396,8 @@ async fn cancel(
     Input(req): Input<CancelIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let r = crate::sales::load_one_recurring(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let r = crate::sales::lock_recurring(&mut tx, &ctx, id, "invoice").await?;
     let mut d = r.data.clone();
     let Some(mut sub) = d.subscription.clone().filter(|s| s.cancelled_on.is_none()) else {
         return Err(AppError::conflict("not_subscription", "This schedule is no active subscription"));
@@ -421,8 +421,6 @@ async fn cancel(
     sub.cancel_reason = req.reason.clone();
     sub.record(date, Decimal::ZERO, req.reason, None);
     d.subscription = Some(sub);
-    let mut tx = ctx.begin(&st.db).await?;
-    r.lock(&mut tx, &ctx).await?;
     r.save_subscription(&mut tx, &ctx, &d).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "subscription.cancelled", json!({ "recurring_id": id })).await;

@@ -1798,6 +1798,7 @@ pub(crate) async fn insert_row(
     data.plan_as_bill(crate::invoices::today());
     // Recorded afterwards only (`change_payments`, `record_notice`, `vouchers.rs`), never taken from a body.
     (data.payments, data.bad_debt_notice, data.voucher) = (Some(Vec::new()), None, None);
+    crate::ledger::hold_lease(conn, ctx, &data).await?;
     crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
     let id = Uuid::now_v7();
     // Every version of a purchase goes into the posting chain (B159).
@@ -1995,6 +1996,7 @@ pub async fn update(
     let resubmit = !claimed && !frozen && !expected && purchasing::approval_needed(&st, &ctx, &data).await?;
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
+    crate::ledger::hold_lease(&mut tx, &ctx, &data).await?;
     // Also a kept link: a bill reopened (unpaid again) must not keep, or race the delete of, a profile.
     crate::suppliers::hold(&mut tx, &ctx, std::slice::from_mut(&mut data)).await?;
     if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
@@ -2092,6 +2094,7 @@ async fn confirm(
     crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
     let approval = purchasing::approval_needed(&st, &ctx, &data).await?.then(|| "pending".to_string());
     let mut tx = ctx.begin(&st.db).await?;
+    crate::ledger::hold_lease(&mut tx, &ctx, &data).await?;
     if !req.allow_duplicate {
         ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }

@@ -5798,12 +5798,20 @@ mod tests {
             );
             assert_eq!(auto_pick(&c).map(|x| x.id), Some(Uuid::from_u128(1)), "{text}");
         }
-        let c =
-            suggest(&line("500.00", "BENE ACCT:000012345678"), (Uuid::nil(), day("2026-12-05")), (Uuid::nil(), "AED", "1010"), &b);
+        let c = suggest(
+            &line("500.00", "BENE ACCT:000012345678"),
+            (Uuid::nil(), day("2026-12-05")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!(c[0].id, Uuid::from_u128(1), "a part payment is still that customer's");
         assert!(auto_pick(&c).is_none(), "but not matched by itself");
-        let c =
-            suggest(&line("1050.00", "000012345678 INV-00005"), (Uuid::nil(), day("2026-12-05")), (Uuid::nil(), "AED", "1010"), &b);
+        let c = suggest(
+            &line("1050.00", "000012345678 INV-00005"),
+            (Uuid::nil(), day("2026-12-05")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert!(auto_pick(&c).is_none(), "the account of one customer, the invoice of another: a person decides");
         assert!(
             suggest(&line("1050.00", "INV-00004"), (Uuid::nil(), day("2026-12-05")), (Uuid::nil(), "USD", "1010"), &b)

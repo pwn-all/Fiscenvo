@@ -181,6 +181,8 @@ of a month): its start (new), each change of plan and its cancellation.
   - Enter changes in date order. Proration cannot precede the latest recorded plan change or go beyond
     the next run's period. A backdated change adjusts only the selected period. Review subsequent invoices
     already created at the old price separately. Editing prices directly records MRR from today without proration.
+  - The plan, its pending adjustments and any prorated drafts are saved together, under the schedule's lock.
+    A simultaneous repeat of the same price change sees the updated price and adds no second draft or allowance.
 - **Cancel** (`POST /recurring/:id/cancel { date, reason? }`): no run on or after `date` (the schedule ends the day
   before); the log records the churn.
 - **Report** (`GET /reports/mrr?from=YYYY-MM&to=YYYY-MM&format=`; *Recurring → Subscriptions*): MRR and ARR at each

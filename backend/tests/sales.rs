@@ -1358,7 +1358,7 @@ async fn receipt_and_payment_vouchers() {
 /// subscription.
 #[tokio::test]
 async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
-    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subs").await else { return };
+    let Some((_app, db, _inbox, mut ceo, base, _run)) = company("subs").await else { return };
     let cust = customer(&mut ceo, &base, "Oasis", Some("ap@oasis.ae"), "100765432100003").await;
     let line = |price: &str| {
         json!({ "description": "Analytics plan", "item_type": "S", "quantity": "1", "unit_code": "C62",
@@ -1395,22 +1395,32 @@ async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
         (Some("0"), 1),
         "the log is the app's: it starts with the schedule (no MRR before 1 January)"
     );
-    let up = ceo
-        .ok(
-            "POST",
-            &format!("{base}/recurring/{id}/change"),
-            Some(json!({ "lines": [line("1500")], "plan": "Analytics Pro",
-               "date": "2027-01-16", "prorate": true, "reason": "More dashboards" })),
-        )
-        .await;
-    assert!(up["prorated_document_id"].is_null(), "January's own invoice takes the difference: {up}");
-    let allowance = &up["subscription"]["pending"][0];
+    // Two simultaneous upgrades wait for the schedule: the second sees the new price and adds nothing.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM recurring WHERE id=$1::uuid FOR UPDATE").bind(&id).execute(&mut *tx).await.unwrap();
+    let mut second = ceo.clone();
+    let path = format!("{base}/recurring/{id}/change");
+    let change = json!({ "lines": [line("1500")], "plan": "Analytics Pro",
+               "date": "2027-01-16", "prorate": true, "reason": "More dashboards" });
+    let (up, two, ()) =
+        tokio::join!(ceo.ok("POST", &path, Some(change.clone())), second.ok("POST", &path, Some(change)), async {
+            common::wait_blocked(&db, 2, "recurring").await;
+            tx.commit().await.unwrap();
+        });
+    for done in [&up, &two] {
+        assert!(done["prorated_document_id"].is_null(), "January's own invoice takes the difference: {done}");
+    }
+    let saved = ceo.ok("GET", &format!("{base}/recurring/{id}"), None).await;
+    let pending = saved["subscription"]["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "one allowance, not two: {saved}");
+    let allowance = &pending[0];
     assert_eq!(
         (allowance["amount"].as_str(), allowance["charge"].as_bool(), allowance["tax_category"].as_str()),
         (Some("241.94"), Some(false), Some("S")),
-        "{up}"
+        "{saved}"
     );
     assert!(allowance["reason"].as_str().unwrap().contains("15 of 31 days"));
+    assert!(ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().is_empty());
     assert_eq!(up["template"]["lines"][0]["unit_price"], "1500", "the next runs bill the new plan");
     let mrr = ceo.ok("GET", &format!("{base}/reports/mrr?from=2027-01&to=2027-04"), None).await;
     let jan = &mrr["months"][0];

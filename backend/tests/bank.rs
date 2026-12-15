@@ -1854,7 +1854,7 @@ async fn bank_reset_recovers_interrupted_bill_payment() {
     let matching = format!("{path}/match");
     // Save the planned link, then simulate interruption just after committing the payment.
     let (_, planned) = tokio::join!(ceo.ok("POST", &matching, Some(body.clone())), async {
-        common::wait_blocked(&db, 1, "FROM expenses WHERE id").await;
+        common::wait_blocked(&db, 1, "FROM expenses WHERE").await;
         let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM bank_transactions WHERE id=$1::uuid")
             .bind(line)
             .fetch_one(&db)

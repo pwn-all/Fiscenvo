@@ -166,13 +166,16 @@ async fn update(
         return Err(access::restricted());
     }
     ctx.require(Role::Accountant)?;
-    let row = sqlx::query("SELECT data, open FROM review_items WHERE company_id = $1 AND kind = $2 AND record_id = $3")
-        .bind(ctx.id)
-        .bind(&kind)
-        .bind(id)
-        .fetch_optional(&st.db)
-        .await?
-        .ok_or_else(AppError::not_found)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let row = sqlx::query(
+        "SELECT data, open FROM review_items WHERE company_id = $1 AND kind = $2 AND record_id = $3 FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(&kind)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
     let mut data: Data = open_doc(&ctx.dek, "review_items", id, row.get::<Vec<u8>, _>("data").as_slice())?;
     let mut e = Errors::default();
     if let Some(text) = req.note.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -197,8 +200,9 @@ async fn update(
         .bind(id)
         .bind(seal_doc(&ctx.dek, "review_items", id, &data))
         .bind(open)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     if req.reviewed == Some(true) {
         ctx.audit(&st.db, "review.reviewed", json!({ "kind": kind, "record_id": id })).await;
     }

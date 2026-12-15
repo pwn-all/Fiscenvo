@@ -161,6 +161,15 @@ struct CaseData {
     sources: Vec<String>,
 }
 
+/// Serialize even the first two receipts, when there is no case row to lock yet.
+async fn lock_group(tx: &mut sqlx::PgConnection, company: Uuid, contact: Uuid, report: &str) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('aml:' || $1, 0))")
+        .bind(format!("{company}:{contact}:{report}"))
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 /// Stores the movement (its AED value) and opens or joins one case when the linked window reaches the threshold:
 /// the same contact's counted movements within `window_days`. A movement without a contact is never linked to
 /// another. The same source is stored once; saved again (a deal edited) while in no case, it takes the new amount.
@@ -175,6 +184,12 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
     if !counts(&s.profile, entity, &ev.method) {
         return Ok(());
     }
+    let report = if s.profile == "broker" { "rear" } else { "dpmsr" };
+    // The movement is already committed: a return filed or books closed since then must not fail it with a 409.
+    let mut tx = ctx.refreshed(&st.db).await?.begin(&st.db).await?;
+    if let Some(contact) = ev.contact_id {
+        lock_group(&mut tx, ctx.id, contact, report).await?;
+    }
     let id = Uuid::now_v7();
     let inserted = sqlx::query(
         "INSERT INTO aml_events (id, company_id, contact_id, occurred_on, method, source_kind, source_id, data) \
@@ -188,19 +203,19 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
     .bind(&ev.source_kind)
     .bind(ev.source_id)
     .bind(seal_doc(&ctx.dek, "aml_events", id, &Amount { amount: ev.amount }))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     let id = if inserted == 1 {
         id
     } else {
         let Some(existing) = sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM aml_events WHERE company_id = $1 AND source_kind = $2 AND source_id = $3 AND case_id IS NULL",
+            "SELECT id FROM aml_events WHERE company_id = $1 AND source_kind = $2 AND source_id = $3 AND case_id IS NULL FOR UPDATE",
         )
         .bind(ctx.id)
         .bind(&ev.source_kind)
         .bind(ev.source_id)
-        .fetch_optional(&st.db)
+        .fetch_optional(&mut *tx)
         .await?
         else {
             return Ok(()); // already in a case
@@ -210,11 +225,10 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
             .bind(ev.contact_id)
             .bind(&ev.method)
             .bind(seal_doc(&ctx.dek, "aml_events", existing, &Amount { amount: ev.amount }))
-            .execute(&st.db)
+            .execute(&mut *tx)
             .await?;
         existing
     };
-    let report = if s.profile == "broker" { "rear" } else { "dpmsr" };
     let window = Duration::days(i64::from(s.window_days));
     // The first window holding this movement that reaches the threshold: each ends on this movement or on a later one
     // already recorded (a movement recorded late completes the window of those dated after it).
@@ -229,7 +243,7 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
             .bind(contact)
             .bind(ev.on - window)
             .bind(ev.on + window)
-            .fetch_all(&st.db)
+            .fetch_all(&mut *tx)
             .await?;
             let mut moves = Vec::with_capacity(rows.len());
             for r in &rows {
@@ -245,18 +259,21 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
             })
         }
     };
-    let Some(end) = end else { return Ok(()) };
+    let Some(end) = end else {
+        tx.commit().await?;
+        return Ok(());
+    };
     let open: Option<Uuid> = match ev.contact_id {
         None => None,
         Some(contact) => {
             sqlx::query_scalar(
                 "SELECT id FROM aml_cases WHERE company_id = $1 AND contact_id = $2 AND report_kind = $3 \
-                 AND status = 'open' ORDER BY created_at LIMIT 1",
+                 AND status = 'open' ORDER BY created_at LIMIT 1 FOR UPDATE",
             )
             .bind(ctx.id)
             .bind(contact)
             .bind(report)
-            .fetch_optional(&st.db)
+            .fetch_optional(&mut *tx)
             .await?
         }
     };
@@ -275,9 +292,9 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
             .bind(report)
             .bind(due)
             .bind(seal_doc(&ctx.dek, "aml_cases", cid, &CaseData::default()))
-            .execute(&st.db)
+            .execute(&mut *tx)
             .await?;
-            ctx.audit(&st.db, "aml.case_opened", json!({ "case_id": cid, "report": report })).await;
+            ctx.audit_tx(&mut tx, "aml.case_opened", json!({ "case_id": cid, "report": report })).await?;
             cid
         }
     };
@@ -292,8 +309,9 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
     .bind(ev.contact_id)
     .bind(end - window)
     .bind(end)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -403,17 +421,6 @@ struct CaseIn {
     evidence: Option<String>,
 }
 
-async fn load_case(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(String, String, Date, CaseData)> {
-    let r = sqlx::query("SELECT report_kind, status, due_on, data FROM aml_cases WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .fetch_optional(&st.db)
-        .await?
-        .ok_or_else(AppError::not_found)?;
-    let data: CaseData = open_doc(&ctx.dek, "aml_cases", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-    Ok((r.get("report_kind"), r.get("status"), r.get("due_on"), data))
-}
-
 async fn update_case(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -422,7 +429,13 @@ async fn update_case(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     ctx.need(crate::access::Area::Aml, true)?;
-    let (report, mut status, due, mut data) = load_case(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let row = sqlx::query("SELECT report_kind, contact_id, status, due_on, data FROM aml_cases WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(id).bind(ctx.id).fetch_optional(&mut *tx).await?.ok_or_else(AppError::not_found)?;
+    let report: String = row.get("report_kind");
+    let due: Date = row.get("due_on");
+    let mut status: String = row.get("status");
+    let mut data: CaseData = open_doc(&ctx.dek, "aml_cases", id, row.get::<Vec<u8>, _>("data").as_slice())?;
     let goaml_ref = req.goaml_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let mut e = Errors::default();
     e.opt_text("evidence", &req.evidence, 2000);
@@ -441,6 +454,18 @@ async fn update_case(
         if s == "filed" && data.evidence.is_empty() {
             return Err(AppError::conflict("evidence_required", "A filed report needs its evidence"));
         }
+        if s == "open"
+            && status != "open"
+            && let Some(contact) = row.get::<Option<Uuid>, _>("contact_id")
+        {
+            lock_group(&mut tx, ctx.id, contact, &report).await?;
+            let other: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM aml_cases WHERE company_id=$1 AND contact_id=$2 AND report_kind=$3 AND status='open')"
+            ).bind(ctx.id).bind(contact).bind(&report).fetch_one(&mut *tx).await?;
+            if other {
+                return Err(AppError::conflict("case_open", "Another case is open for this contact and report"));
+            }
+        }
         status = s.to_string();
     }
     sqlx::query(
@@ -451,8 +476,9 @@ async fn update_case(
     .bind(&status)
     .bind(&goaml_ref)
     .bind(seal_doc(&ctx.dek, "aml_cases", id, &data))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "aml.case_updated", json!({ "case_id": id, "status": status })).await;
     Ok(Json(
         json!({ "id": id, "status": status, "report_kind": report, "due_on": due.to_string(), "evidence": data.evidence.len() }),
@@ -511,7 +537,12 @@ async fn case_events(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec
 async fn goaml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     ctx.need(crate::access::Area::Aml, false)?;
-    let (report, _, _, _) = load_case(&st, &ctx, id).await?;
+    let report: String = sqlx::query_scalar("SELECT report_kind FROM aml_cases WHERE id=$1 AND company_id=$2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
     let events = case_events(&st, &ctx, id).await?;
     let mut xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<report type=\"{report}\"><case>{id}</case>");
     for (kind, source, amount, day) in &events {

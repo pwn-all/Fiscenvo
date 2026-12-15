@@ -266,3 +266,24 @@ async fn the_sealing_key_is_public_and_checks_exports() {
         assert_eq!(out["status"], "unchanged", "{format}: {out}");
     }
 }
+
+#[tokio::test]
+async fn integrity_sees_one_snapshot_during_a_posting() {
+    let Some(w) = world().await else { return };
+    let (mut owner, base, cid, _) = company(&w, "snapshot").await;
+    // Commit a journal removal together with its chain entry between the hash and document reads.
+    let mut tx = w.db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE journals IN ACCESS EXCLUSIVE MODE").execute(&mut *tx).await.unwrap();
+    let id: Uuid = sqlx::query_scalar("DELETE FROM journals WHERE company_id=$1 RETURNING id")
+        .bind(cid)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    fiscenvo::chain::record(&mut tx, cid, "journals", &id.to_string(), None).await.unwrap();
+    let (during, ()) = tokio::join!(check(&mut owner, &base, ""), async {
+        common::wait_blocked(&w.db, 1, "SELECT id, data FROM journals WHERE company_id").await;
+        tx.commit().await.unwrap();
+    });
+    assert_eq!(during["ok"], true);
+    assert_eq!(check(&mut owner, &base, "").await["ok"], true);
+}

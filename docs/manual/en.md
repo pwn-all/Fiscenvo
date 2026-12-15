@@ -1330,7 +1330,8 @@ in its place (5.6). Tick **Book each bill as it is made** for bills that need no
 **Bills by email.** Under **Settings → Email server → Mailbox for bills**, connect a mailbox (or folder) where
 suppliers send bills. Each time a member opens the app, PDFs and photos go to the document inbox and e-invoice XML to
 the incoming e-invoices (marked **Email copy**), with the sender. You can accept mail only from listed senders. A PDF
-with active content is refused.
+with active content is refused. If the mailbox is busy, wait for the check to finish before changing
+its settings. A new account or folder starts at its oldest message.
 
 ### 5.6 Incoming e-invoices
 
@@ -2459,6 +2460,10 @@ The restored company has every record and file of the backup, with the same docu
 details and XML; the ledger and the VAT figures are the same as in the original. Numbering continues
 after the restored documents. Afterwards enter the passwords of connected services again (Settings) and
 invite the members.
+
+A returned cheque brings back both the receipt and its reversal. When restoring a full backup made
+before the app tracked bill payments separately, check the open bills. Planned bank transfers still
+due after the restore date remain open until you record payment.
 
 A backup is refused, and nothing is restored, when the password is wrong, a part is missing, a file was
 changed or damaged, or the company already has records. Each refusal is recorded in the audit log as

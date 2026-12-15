@@ -297,7 +297,8 @@ Remeasure on a later payment-period boundary with replacement terms for the rema
 stay intact. Handle scope reductions, variable consideration and irregular payments separately. A lease entered
 by mistake can be deleted with its entries while no purchase is linked to it, none of its entries is in a closed
 period and corrections by adjusting entries only is off (`409 lease_in_use`, `period_locked`,
-`adjusting_entries_only`).
+`adjusting_entries_only`). Saving or restoring a rent purchase locks its lease until the purchase is
+recorded. If removal finishes first, the purchase is refused with `422 lease_id: invalid`.
 
 ### Selling a fixed asset
 

@@ -174,7 +174,9 @@ reads up to 20 new messages:
 
 Use a mailbox or folder for bills only: it is read from its oldest message. The sign-in is sealed with the company key
 (`companies.bills_imap_enc`, re-encrypted on key rotation, not in backups); IMAP over TLS only. The mailbox is read
-only while a member's request holds the company key.
+only while a member's request holds the company key. While a fetch is running, saving or deleting the
+settings returns `409 mailbox_busy`. Retry after the check finishes. Changing the server, port, account
+or folder resets the read position. Each message and its read position are saved together.
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |

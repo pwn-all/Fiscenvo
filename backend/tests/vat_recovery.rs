@@ -1962,3 +1962,36 @@ async fn lease_in_arrears_keeps_invoice_vat_and_runs_off() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
     assert_eq!(b.ok("GET", &url, None).await.as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn rent_waits_for_lease_removal() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({"framework":"ifrs"}))).await;
+    let lease = b
+        .ok(
+            "POST",
+            &format!("{base}/ledger/leases"),
+            Some(json!({
+                "name":"Warehouse","start":"2026-01-01","term_months":60,"payment":"100000","annual_rate":"6"
+            })),
+        )
+        .await;
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("DELETE FROM leases WHERE id=$1::uuid")
+        .bind(lease["id"].as_str().unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let rent = purchase("2026-12-31", "100000", "5000", "taxable", json!({"category":"rent","lease_id":lease["id"]}));
+    let path = format!("{base}/expenses");
+    let save = b.call("POST", &path, Some(rent));
+    tokio::pin!(save);
+    tokio::select! {
+        _ = common::wait_blocked(&db,1,"FROM leases") => (),
+        (status,_) = &mut save => panic!("purchase finished before lease removal: {status}"),
+    }
+    tx.commit().await.unwrap();
+    let (status, err) = save.await;
+    assert_eq!((status, err["fields"]["lease_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+}
