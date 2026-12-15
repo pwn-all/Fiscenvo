@@ -2197,6 +2197,9 @@ async fn read(
         _ => None,
     };
     let mut out = s.to_json(live.as_ref());
+    if s.doc.input.retention.is_some() && s.issued() {
+        out = crate::retention::with_state(out, &s, &load_all(&st, &ctx).await?);
+    }
     // A draft names its principal as it is now (the issued document keeps its own copy).
     if let (None, Some(p)) = (&s.doc.principal, s.doc.input.principal_id) {
         out["principal"] = json!(customers::load(&st.db, &ctx, p).await.ok());

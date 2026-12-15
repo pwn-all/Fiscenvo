@@ -2309,6 +2309,110 @@ async fn historical_match_does_not_pay_new_batch() {
     assert_eq!(ceo.ok("GET", &format!("{batches}/{partial}"), None).await["status"], "paid");
 }
 
+/// Rewrites one sealed row (`table`, `id`) as an older version of the app wrote it, with the company key its recovery
+/// key opens.
+async fn edit_sealed(
+    db: &sqlx::PgPool,
+    base: &str,
+    recovery: &str,
+    table: &str,
+    id: &str,
+    edit: impl FnOnce(&mut Value),
+) {
+    let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let wrapped: Vec<u8> = sqlx::query_scalar("SELECT recovery_wrapped_dek FROM companies WHERE id = $1")
+        .bind(cid)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let raw = crypto::parse_recovery_key(recovery).unwrap();
+    let dek =
+        crypto::open_sealed_key(&crypto::recovery_secret(&raw), &fiscenvo::company::recovery_aad(cid, 1), &wrapped)
+            .unwrap();
+    let id: uuid::Uuid = id.parse().unwrap();
+    let sealed: Vec<u8> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT data FROM {table} WHERE id = $1")))
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let mut data: Value = fiscenvo::company::open_doc(&dek, table, id, &sealed).unwrap();
+    edit(&mut data);
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET data = $2 WHERE id = $1")))
+        .bind(id)
+        .bind(fiscenvo::company::seal_doc(&dek, table, id, &data))
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// A batch whose first bill a line paid under the public release (before bills had payments: the link has no payment
+/// id, the bill is paid by its date) is paid once its other bill is matched now.
+#[tokio::test]
+async fn batch_matched_partly_before_bill_payments_is_paid_by_the_rest() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut ceo = Browser::new(&app);
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    ceo.register("Aisha", &format!("legacy-batch-{run}@falcon.ae"), "correct horse battery staple").await;
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": {
+        "legal_name": "Falcon Legacy LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100765432100003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } } }))).await;
+    let (cid, recovery) = (made["company"]["id"].as_str().unwrap(), made["recovery_key"].as_str().unwrap().to_string());
+    let base = format!("/api/companies/{cid}");
+    let main = json!({ "name": "Current", "iban": "AE950210000000693123456" });
+    let main_id =
+        ceo.ok("POST", &format!("{base}/bank/accounts"), Some(main)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({"name":"Pi Paper","iban":"AE580260001015333439201"})))
+        .await;
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let mut bills = Vec::new();
+    for (number, amount) in [("PI-A", "100"), ("PI-B", "25")] {
+        let bill = json!({"date":day(-4),"supplier_name":"Pi Paper","document_number":number,"description":"Paper",
+            "category":"office","currency":"AED","net_amount":amount,"vat_amount":"0","treatment":"standard","due_date":day(1)});
+        bills.push(id(&ceo.ok("POST", &format!("{base}/expenses"), Some(bill)).await));
+    }
+    let batches = format!("{base}/payment-batches");
+    let batch = id(&ceo.ok("POST", &batches, Some(json!({"account_id":main_id,"expense_ids":bills}))).await);
+    ceo.ok("POST", &format!("{batches}/{batch}/mark-sent"), None).await;
+    let bank = format!("{base}/bank");
+    let pay_line = async |ceo: &mut Browser, bill: &str, amount: &str| {
+        let entry = ceo
+            .ok(
+                "POST",
+                &format!("{bank}/accounts/{main_id}/entries"),
+                Some(json!({"date":day(0),"description":"Pi Paper","amount":amount})),
+            )
+            .await;
+        ceo.ok(
+            "POST",
+            &format!("{bank}/transactions/{}/match", id(&entry)),
+            Some(json!({"links":[{"kind":"expense","id":bill}]})),
+        )
+        .await;
+        id(&entry)
+    };
+    let first = pay_line(&mut ceo, &bills[0], "-100").await;
+    // As the public release stored them: the link without a payment id, the bill paid by its date.
+    edit_sealed(&db, &base, &recovery, "bank_transactions", &first, |d| d["links"][0]["payment_id"] = Value::Null)
+        .await;
+    let code = ceo.ok("GET", &format!("{bank}/accounts"), None).await["accounts"][0]["ledger_code"].clone();
+    edit_sealed(&db, &base, &recovery, "expenses", &bills[0], |d| {
+        let o = d.as_object_mut().unwrap();
+        o.remove("payments");
+        o.remove("due_date");
+        o.insert("paid_at".into(), json!(day(0)));
+        o.insert("payment_method".into(), json!("bank_transfer"));
+        o.insert("paid_account".into(), code);
+    })
+    .await;
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{batch}"), None).await["status"], "sent");
+    pay_line(&mut ceo, &bills[1], "-25").await;
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{batch}"), None).await["status"], "paid");
+}
+
 #[tokio::test]
 async fn bill_payment_and_batch_compete_under_the_bill_lock() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };

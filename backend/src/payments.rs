@@ -1495,8 +1495,12 @@ pub(crate) fn balance_lines(page: &Value) -> Vec<crate::bank::FeedLine> {
         let kind: String = x["type"].as_str().unwrap_or("adjustment").chars().take(40).collect();
         let source = &x["source"];
         let source_id = source.as_str().or(source["id"].as_str()).unwrap_or(id);
+        // A charge, and a dispute of one (its chargeback reverses the receipt recorded under that intent, B062), go by
+        // the payment intent; the rest by their own id.
+        let dispute = source["object"] == "dispute" || source_id.starts_with("dp_");
         let reference = match kind.as_str() {
             "charge" | "payment" => source["payment_intent"].as_str().unwrap_or(source_id),
+            _ if dispute => source["payment_intent"].as_str().unwrap_or(source_id),
             _ => source_id,
         };
         let line = |key: String, amount: i64, description: String, reference: &str| crate::bank::FeedLine {
@@ -1518,9 +1522,7 @@ pub(crate) fn balance_lines(page: &Value) -> Vec<crate::bank::FeedLine> {
             "payout" => "Stripe payout".to_string(),
             "dispute" | "dispute_reversal" => "Stripe dispute".into(),
             "adjustment"
-                if source["object"] == "dispute"
-                    || source_id.starts_with("dp_")
-                    || matches!(x["reporting_category"].as_str(), Some("dispute" | "dispute_reversal")) =>
+                if dispute || matches!(x["reporting_category"].as_str(), Some("dispute" | "dispute_reversal")) =>
             {
                 "Stripe dispute".into()
             }

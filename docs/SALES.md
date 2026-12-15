@@ -31,7 +31,8 @@ own counter. It never counts as revenue or VAT. `due_date` is the date it is val
 active one with the current document (same key, new nonce, expiry extended to 90 days from now).
 Invoices must be issued, sales orders confirmed and delivery notes delivered (`/sales-orders/:id/share`,
 `/delivery-notes/:id/share`, same design; a delivery note's snapshot has no prices). The link is
-`PUBLIC_URL/s/{id}#{key}`.
+`PUBLIC_URL/s/{id}#{key}`. A quote's or order's proforma invoice has a link of its own (`?proforma=1`, snapshot
+`proforma: true`, `doc_kind` `proforma`; [SALES-ORDERS.md](SALES-ORDERS.md#proforma-invoices)).
 
 - The snapshot (document, seller, logo, pay-online URL) holds what the customer may see: the contact's notes,
   the payment provider's state and errors, refund handling, e-invoice messages and a margin-scheme sale's
@@ -103,7 +104,8 @@ the PDF and the printed view alike (`words.rs`; the documents' JSON carries `tot
 e-invoice XML is unchanged. English uses thousands, millions and billions with the British "and", closed by "Only": "One
 Million Two Hundred and Thirty-Four Thousand Five Hundred and Sixty-Seven Dirhams and Eighty-Nine Fils Only". Arabic
 is framed «فقط … لا غير» and counts its noun as Arabic does: «درهم واحد», «درهمان», «ثلاثة دراهم», «أحد عشر درهماً»,
-«مائة درهم», «ألفا درهم». AED reads dirhams and fils; USD, EUR, GBP, SAR, QAR, OMR, KWD, BHD (a thousand fils) and INR
+«مائة درهم», «ألفا درهم»; a hundred or thousand and one or two joins the noun itself, «مائة ودرهم», «ألف ودرهمان»
+(al-Radi, Sharh al-Kafiya: «مئة ورجل، ألف ورجلان»). AED reads dirhams and fils; USD, EUR, GBP, SAR, QAR, OMR, KWD, BHD (a thousand fils) and INR
 their own units; any other currency keeps its code and prints its minor part as a fraction of 100. Vouchers and
 cheques always print the amount in words.
 
