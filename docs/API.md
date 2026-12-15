@@ -1613,7 +1613,8 @@ Account-level, like consolidation, and only in a browser session (API tokens: `4
 - `PUT /api/groups/:id/vat-group` with `VatGroup` (an owner of every member): records the registration in every member,
   or a member's last day. `422` field errors: `trn: invalid_trn`, `members: vat_group_members` (not exactly the
   consolidation group's companies, or fewer than two), `representative: invalid`, and per member
-  `members.<company>.joined` (`invalid_date`, `not_period_start`, `period_locked`), `.left` (`invalid_date`,
+  `members.<company>.joined` (`invalid_date`, `not_period_start`, `period_locked`: in a period the member, or for a
+  company new to the group the representative, filed or closed), `.left` (`invalid_date`,
   `not_period_end`: not the last day of one of its own VAT periods and of the representative's, unless `fta_set`;
   `same_period`: joined and left within one period; `required` once the representative left, `deregistered`,
   `period_locked`), `.fta_set` (`invalid` for the representative), `.tin`
@@ -1842,7 +1843,7 @@ still owing is `due`, then `overdue`), and the overview a `registration` block:
 | POST | `…/:kind/:start/ai-review` | – | accountant+ | runs the AI reviewer, stores `ai_review` (not on a `filed` return: `409 conflict`) |
 | POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed (`409 checklist_incomplete`, also for an item a check adds) → freezes a snapshot, status `approved`; `409 voluntary_disclosure_required` while a check `correction_needs_voluntary_disclosure`, `correction_no_tax_difference`, `excise_correction_needs_voluntary_disclosure` or `ct_correction_needs_voluntary_disclosure` is raised. Audited `filing.approved` in the same transaction |
 | POST | `…/:kind/:start/reopen` | – | admin+ | back to `open` (not after `filed`); a `submitted` return's integrator reference is kept in the audit entry `filing.reopened` (`submission`) |
-| POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http` or a filing plugin) → `submitted`/`filed` (a plugin's `filed` stays `submitted` until confirmed with `mark-filed`), keeping `filing.figures_sha256`; `manual` → `409` |
+| POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http` or a filing plugin) → `submitted`/`filed` (a plugin's `filed` stays `submitted` until confirmed with `mark-filed`), keeping `filing.figures_sha256`; `manual` → `409`; Corporate Tax: `409 rd_claim_late` after the due date, as `mark-filed` (nothing is sent) |
 | POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?, accept_changes?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock"). VAT and Excise: holds the company row and counts the filing, so a write into the period that began before is refused (`409 period_locked`); when the books changed after approval, `409 changed_since_approval` unless `accept_changes: true` (the approved figures were filed; audited `filing.filed` with `accepted_changes`); `409 filing_changed` when the approved figures are not those an integrator was sent (`filing.figures_sha256`); Corporate Tax: `409 rd_claim_late` when `filed_at` is after the due date and the approved figures claim an R&D tax credit the FTA has not accepted late (`ct.rd.accepted_late`; CD 215/2025 Art. 9(3)). Confirms a filing plugin's `filed` answer |
 | POST | `…/:kind/:start/archive` | – | admin+ | a filed VAT or Excise return's audit file, seal, return files and audit trail kept again in Files → Tax archive (versions); answers the archive (`409 not_filed`) |
 | GET | `/api/companies/:cid/filings/archive` | – | all (Tax) | `{folder_id, retention_years, periods: [{folder_id, name, files: FileItem[]}]}`; `null` before anything was archived and for a member the folder is closed to (owners and admins only: it holds the audit trail) |
@@ -1912,8 +1913,8 @@ reference are sealed, the dates plaintext.
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/disclosures` | – | all (Tax) | `Disclosure[]`, newest first |
-| GET, POST | `/api/companies/:cid/filings/:kind/:start/disclosures` | `{rows, reason, aware_on, audit_notified?, notes?, book_to?}` | POST accountant+ | the return's `Disclosure[]`; `201 Disclosure` (`409 not_filed` for a return not filed here) |
-| GET | `/api/companies/:cid/disclosures/:id` | – | all (Tax) | `Disclosure` (Corporate Tax: `rd_overused: [{period_start, amount}]`, later filed returns that used R&D credit it takes away) |
+| GET, POST | `/api/companies/:cid/filings/:kind/:start/disclosures` | `{rows, reason, aware_on, audit_notified?, assessment_on?, notes?, book_to?}` (`assessment_on`: the day the tax assessment after an audit notice was received, `422 assessment_on: invalid_date \| out_of_range` without `audit_notified` or after today) | POST accountant+ | the return's `Disclosure[]`; `201 Disclosure` (`409 not_filed` for a return not filed here); its `penalty.provisional` is `true` while a disclosure under the 2021 rule after an audit notice has no `assessment_on` |
+| GET | `/api/companies/:cid/disclosures/:id` | – | all (Tax) | `Disclosure` (Corporate Tax: `rd_overused: [{period_start, amount}]`, later filed returns that used R&D credit it takes away; `transfers_reduced: [{company, name, trn, filed, corrected}]`, receivers of a Tax Loss transfer it shrinks) |
 | PUT | `/api/companies/:cid/disclosures/:id` | as POST | accountant+ | `Disclosure` (an approved one goes back to draft; `409 submitted`) |
 | DELETE | `/api/companies/:cid/disclosures/:id` | – | accountant+ | `204` (`409 submitted`) |
 | POST | `/api/companies/:cid/disclosures/:id/approve` | – | admin+ | draft → `approved` |

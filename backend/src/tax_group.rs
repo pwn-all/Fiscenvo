@@ -265,6 +265,7 @@ pub async fn validate(st: &AppState, auth: &Auth, companies: &[Uuid], tg: &mut T
 /// One member's figures for a period: on its own (accrual basis, its return's adjustments) and the
 /// intercompany income and costs the group removes.
 pub struct MemberIn {
+    pub company: Uuid,
     pub figures: BasisFigures,
     pub eliminated_income: Decimal,
     pub eliminated_costs: Decimal,
@@ -285,6 +286,9 @@ pub struct MemberIn {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct MemberOut {
+    /// The member; lines filed before it was recorded are by position (`named`).
+    #[serde(skip_serializing_if = "Uuid::is_nil")]
+    pub company: Uuid,
     pub revenue: Decimal,
     pub accounting_income: Decimal,
     /// Add-backs the group keeps (those of intercompany costs go with the costs).
@@ -329,6 +333,7 @@ pub fn compute(
             // Rounded once on what the group keeps: two rounded totals can differ by a cent from it.
             let kept = round2(f.add_backs.unrounded() - m.eliminated_add_backs);
             MemberOut {
+                company: m.company,
                 revenue: round2(f.revenue),
                 accounting_income: round2(f.accounting_income),
                 add_backs: kept,
@@ -478,14 +483,30 @@ async fn put_tax_group(
 
 async fn delete_tax_group(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<StatusCode> {
     session_only(&auth)?;
-    let mut g = load_group(&st, &auth, id).await?;
+    let g = load_group(&st, &auth, id).await?;
     let all = members(&st, &auth, &g.companies).await?;
-    g.tax_group = None;
-    consolidation::store(&st, &auth, id, &g).await?;
+    consolidation::update_locked(&st, &auth, id, |g| {
+        filed_kept(g)?;
+        g.tax_group = None;
+        Ok(())
+    })
+    .await?;
     for m in all {
         m.ctx.audit(&st.db, "tax_group.removed", json!({ "group_id": id })).await;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `409 tax_group_filed` while the group has returns marked filed: they are what the FTA holds and what later periods
+/// replay from, taken back one by one (`unfile_period`; a disclosed one stays).
+pub(crate) fn filed_kept(g: &consolidation::GroupData) -> AppResult<()> {
+    if g.tax_group.as_ref().is_some_and(|tg| !tg.filed.is_empty()) {
+        return Err(AppError::conflict(
+            "tax_group_filed",
+            "The Tax Group has returns marked filed: take the marks back first (a return with a voluntary disclosure stays filed)",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]
@@ -552,11 +573,32 @@ fn filed_at<'a>(tg: &'a TaxGroup, p: &Period) -> Option<&'a GroupFiling> {
     tg.filed.iter().find(|f| v::parse_date(&f.start) == Some(p.start))
 }
 
+/// A filed return's lines, each naming its member: the members it was filed with, whatever the group's members and
+/// their order now. Lines filed before they named one are those of `ids` (the members) at their place.
+fn named(lines: &[MemberOut], ids: impl IntoIterator<Item = Uuid>) -> Vec<MemberOut> {
+    let mut lines = lines.to_vec();
+    for (l, id) in lines.iter_mut().zip(ids).filter(|(l, _)| l.company.is_nil()) {
+        l.company = id;
+    }
+    lines
+}
+
+/// Names the lines of returns filed before lines named their member by their place among `companies`, the order they
+/// were filed in, before that order changes (`consolidation::update`).
+pub(crate) fn name_lines(tg: &mut TaxGroup, companies: &[Uuid]) {
+    for f in &mut tg.filed {
+        f.lines = named(&f.lines, companies.iter().copied());
+        for d in &mut f.disclosures {
+            d.lines = named(&d.lines, companies.iter().copied());
+        }
+    }
+}
+
 /// The group's computation of period `idx`: a filed period as it was filed; otherwise replayed (`replay`).
 async fn compute_period(st: &AppState, l: &Loaded, idx: usize) -> AppResult<Computed> {
     if let Some(f) = filed_at(&l.tg, &l.all[idx]) {
         let balances = l.ms.iter().map(|m| f.balances.get(&m.id).copied().unwrap_or_default()).collect();
-        let (result, lines, filed) = (f.result.clone(), f.lines.clone(), Some(f.clone()));
+        let (result, lines, filed) = (f.result.clone(), named(&f.lines, l.ms.iter().map(|m| m.id)), Some(f.clone()));
         return Ok(Computed { result, lines, mismatches: vec![], balances, filed, changed: vec![] });
     }
     replay(st, l, idx).await?.1.ok_or_else(AppError::not_found)
@@ -633,12 +675,20 @@ async fn replay(st: &AppState, l: &Loaded, idx: usize) -> AppResult<(Carry, Opti
         if let Some(f) = filed(p) {
             // A filed return keeps what it used; what an earlier disclosure changed since passes through it.
             let (r, _, lines) = f.latest();
+            let lines = named(lines, ms.iter().map(|m| m.id));
             let (pool, mut fits) = corporate_tax::losses_through(r, &c.pool, p.end);
             let lost = r.continuity_failed || !r.losses_forfeited.is_zero();
-            for (b, line) in c.balances.iter_mut().zip(lines) {
+            // Pre-grouping losses go first within the 75%, each up to its member's income, and must be used (Art. 37(2),
+            // (4), 42(5); MD 301/2024 Art. 7): the return used too little when more of them reach it now.
+            let mut usable = Decimal::ZERO;
+            for (b, m) in c.balances.iter_mut().zip(ms) {
+                let Some(line) = lines.iter().find(|l| l.company == m.id) else { continue };
+                usable += (*b).min(line.standalone_income.max(Decimal::ZERO));
                 fits &= lost || line.pre_grouping_used <= *b;
                 *b = if lost { Decimal::ZERO } else { (*b - line.pre_grouping_used).max(Decimal::ZERO) };
             }
+            let room = round2(r.income_before_losses * Decimal::new(75, 2));
+            fits &= lost || r.sbr_applied || r.pre_grouping_used >= round2(usable.min(room));
             if !fits {
                 c.changed.push(p.start.to_string());
             }
@@ -683,6 +733,7 @@ async fn replay(st: &AppState, l: &Loaded, idx: usize) -> AppResult<(Carry, Opti
                 claim.projects.retain(|x| rd_projects[i].contains(&x.project_id));
             }
             inputs.push(MemberIn {
+                company: m.id,
                 figures: input.accrual,
                 eliminated_income: elim[i].0,
                 eliminated_costs: elim[i].1,
@@ -759,7 +810,7 @@ async fn report(
     }
     let names: Vec<(Uuid, String)> = ms.iter().map(|m| (m.id, m.name.clone())).collect();
     if let Some(format) = q.format.as_deref() {
-        let (header, rows) = table(&names, l.parent, tg, &c);
+        let (header, rows) = table(&names, tg, &c);
         let notes = vec![
             format!("Tax Period {} to {}", p.start, p.end),
             "CT Law Art. 40-42, Ministerial Decision 301/2024. Prepared for review by your tax adviser.".into(),
@@ -783,7 +834,11 @@ async fn report(
         f.disclosures
             .iter()
             .enumerate()
-            .map(|(i, d)| disclosure_json(&p, if i == 0 { &f.result } else { &f.disclosures[i - 1].result }, d, &h))
+            .map(|(i, d)| {
+                let mut v = disclosure_json(&p, if i == 0 { &f.result } else { &f.disclosures[i - 1].result }, d, &h);
+                v["rd_overused"] = rd_overused(&l, idx, &d.result);
+                v
+            })
             .collect()
     });
     Ok(Json(json!({
@@ -791,12 +846,12 @@ async fn report(
         "period": { "start": p.start.to_string(), "end": p.end.to_string(), "due": p.due.to_string() },
         "periods": l.all.iter().map(|p| json!({ "start": p.start.to_string(), "end": p.end.to_string(),
             "filed": tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(p.start)) })).collect::<Vec<_>>(),
-        "members": c.lines.iter().zip(ms).map(|(l, m)| {
+        "members": c.lines.iter().map(|l| {
             let mut v = json!(l);
-            v["company"] = json!(m.id);
-            v["name"] = json!(m.name);
-            v["parent"] = json!(m.id == tg.parent);
-            v["ownership"] = json!(tg.ownership.get(&m.id));
+            v["company"] = json!(l.company);
+            v["name"] = json!(ms.iter().find(|m| m.id == l.company).map(|m| &m.name));
+            v["parent"] = json!(l.company == tg.parent);
+            v["ownership"] = json!(tg.ownership.get(&l.company));
             v
         }).collect::<Vec<_>>(),
         "result": c.result,
@@ -929,7 +984,7 @@ async fn pre_grouping_changed(st: &AppState, l: &Loaded) -> AppResult<Vec<Value>
         if m.settings.is_none() {
             continue;
         }
-        let Some(pool) = filings::ct_carried_in(st, &m.ctx, first).await? else { continue };
+        let Some((pool, _)) = filings::ct_carried_in(st, &m.ctx, first).await? else { continue };
         let (now, declared) = (
             round2(pool.iter().map(|b| b.amount).sum()),
             round2(l.tg.pre_grouping_losses.get(&m.id).copied().unwrap_or_default()),
@@ -961,20 +1016,22 @@ fn group_corrected(
     carry: Option<&Carry>,
 ) -> (corporate_tax::Result, Vec<MemberOut>, BTreeMap<Uuid, Decimal>) {
     let (filed, _, lines) = base;
-    let mut lines = lines.to_vec();
+    let mut lines = named(lines, ms.iter().map(|m| m.id));
     let mut usable = Vec::with_capacity(lines.len());
-    for (i, (line, m)) in lines.iter_mut().zip(ms).enumerate() {
-        let change: Decimal = rows.iter().filter(|r| r.company == m.id).map(|r| r.amount).sum();
+    for line in &mut lines {
+        let change: Decimal = rows.iter().filter(|r| r.company == line.company).map(|r| r.amount).sum();
         line.standalone_income += change;
         line.contribution += change;
-        if let Some(c) = carry {
+        if let Some(c) = carry
+            && let Some(i) = ms.iter().position(|m| m.id == line.company)
+        {
             line.pre_grouping_available = c.balances[i];
         }
         usable.push(line.pre_grouping_available.min(line.standalone_income.max(Decimal::ZERO)));
     }
     let delta: Decimal = rows.iter().map(|r| r.amount).sum();
-    let pool = carry.map(|c| c.pool.clone());
-    let after = crate::disclosures::ct_corrected(&figures_of(filed), delta, end, pool, Some(usable.iter().sum()));
+    let carried = carry.map(|c| (c.pool.clone(), c.rd.clone()));
+    let after = crate::disclosures::ct_corrected(&figures_of(filed), delta, end, carried, Some(usable.iter().sum()));
     let mut r: corporate_tax::Result =
         serde_json::from_value(after["ct_result"].clone()).unwrap_or_else(|_| filed.clone());
     let kept = !r.continuity_failed && r.losses_forfeited.is_zero();
@@ -985,13 +1042,31 @@ fn group_corrected(
     }
     // The 75% cap (Art. 37(2)) is shared: members use it in their order, as `compute` does.
     let (mut left, mut balances) = (r.pre_grouping_used, BTreeMap::new());
-    for ((line, u), m) in lines.iter_mut().zip(usable).zip(ms) {
+    for (line, u) in lines.iter_mut().zip(usable) {
         line.pre_grouping_used = u.min(left);
         left -= line.pre_grouping_used;
         let balance = if kept { line.pre_grouping_available - line.pre_grouping_used } else { Decimal::ZERO };
-        balances.insert(m.id, round2(balance));
+        balances.insert(line.company, round2(balance));
     }
     (r, lines, balances)
+}
+
+/// Later group returns marked filed that used R&D credit the return of period `idx`, as `r` leaves it, no longer leaves
+/// them, each with the credit it used beyond what is left: each needs its own disclosure (CD 215/2025 Art. 6;
+/// `disclosures::rd_overused` for a company's). Their figures are their last disclosure's, else as filed; a period not
+/// marked filed ends the chain (it is computed from the books).
+fn rd_overused(l: &Loaded, idx: usize, r: &corporate_tax::Result) -> Value {
+    let (mut carry, mut out) = (r.rd_after.clone(), Vec::new());
+    for p in &l.all[idx + 1..] {
+        let Some(f) = filed_at(&l.tg, p) else { break };
+        let (later, _, _) = f.latest();
+        let short = corporate_tax::rd_shortfall(later, &carry, p.end);
+        if short > Decimal::ZERO {
+            out.push(json!({ "period_start": p.start.to_string(), "amount": short }));
+        }
+        carry = corporate_tax::rd_through(later, &carry, p.end);
+    }
+    json!(out)
 }
 
 /// A group disclosure as the API shows it, after `before` (the return as filed or its previous disclosure's result): the
@@ -1001,7 +1076,7 @@ fn disclosure_json(p: &Period, before: &corporate_tax::Result, d: &GroupDisclosu
     let difference = round2(d.result.payable - before.payable);
     let submitted = v::parse_date(&d.submitted_on);
     let on = submitted.unwrap_or_else(filings::today);
-    let penalty = crate::disclosures::penalty("ct", difference, p.due, on, d.audit_notified);
+    let penalty = crate::disclosures::penalty("ct", difference, p.due, on, d.audit_notified, None);
     let aware = v::parse_date(&d.aware_on).unwrap_or(on);
     json!({
         "period_start": p.start.to_string(), "period_end": p.end.to_string(), "return_due": p.due.to_string(),
@@ -1010,7 +1085,7 @@ fn disclosure_json(p: &Period, before: &corporate_tax::Result, d: &GroupDisclosu
         "deadline": filings::business_days_after(h, aware, 20).to_string(),
         "payment_due": submitted.map(|x| filings::business_days_after(h, x, 20).to_string()),
         "before": figures_of(before), "after": figures_of(&d.result), "lines": d.lines,
-        "difference": difference, "route": crate::disclosures::route("ct", difference, &[]),
+        "difference": difference, "route": crate::disclosures::route("ct", difference, &[], true),
         "penalty": { "months": penalty.months, "rate": penalty.rate, "rule": penalty.rule, "audit": d.audit_notified,
                      "amount": penalty.amount },
     })
@@ -1070,8 +1145,10 @@ async fn disclose(
         e.add("rows", "too_long");
     }
     let max = Decimal::from(1_000_000_000_000i64);
+    // Only the members the return was filed with: a company that joined later has no line in it.
+    let filed_with = named(f.latest().2, l.ms.iter().map(|m| m.id));
     for (i, r) in req.rows.iter().enumerate() {
-        if !l.ms.iter().any(|m| m.id == r.company) {
+        if !filed_with.iter().any(|x| x.company == r.company) {
             e.add(format!("rows.{i}.company"), "invalid");
         }
         e.decimal(&format!("rows.{i}.amount"), r.amount, -max, max, 2);
@@ -1119,7 +1196,8 @@ async fn disclose(
         lines,
     };
     let h = filings::holidays(&st.db, l.ms[l.parent].id).await?;
-    let view = disclosure_json(&p, before.0, &d, &h);
+    let mut view = disclosure_json(&p, before.0, &d, &h);
+    view["rd_overused"] = rd_overused(&l, idx, &d.result);
     if q.preview {
         return Ok(Json(view));
     }
@@ -1338,7 +1416,7 @@ async fn transfers_json(st: &AppState, auth: &Auth, companies: &[Uuid], start: &
 }
 
 /// The computation as table rows: one line per member, then the group's result.
-fn table(names: &[(Uuid, String)], parent: usize, tg: &TaxGroup, c: &Computed) -> (Vec<String>, Vec<Vec<String>>) {
+fn table(names: &[(Uuid, String)], tg: &TaxGroup, c: &Computed) -> (Vec<String>, Vec<Vec<String>>) {
     let header = [
         "Member",
         "Ownership %",
@@ -1355,12 +1433,12 @@ fn table(names: &[(Uuid, String)], parent: usize, tg: &TaxGroup, c: &Computed) -
     let mut rows: Vec<Vec<String>> = c
         .lines
         .iter()
-        .zip(names)
-        .enumerate()
-        .map(|(i, (l, (id, name)))| {
+        .map(|l| {
+            let name =
+                names.iter().find(|(id, _)| *id == l.company).map_or_else(|| l.company.to_string(), |n| n.1.clone());
             vec![
-                if i == parent { format!("{name} (Parent)") } else { name.clone() },
-                tg.ownership.get(id).map(Decimal::to_string).unwrap_or_default(),
+                if l.company == tg.parent { format!("{name} (Parent)") } else { name },
+                tg.ownership.get(&l.company).map(Decimal::to_string).unwrap_or_default(),
                 l.accounting_income.to_string(),
                 l.add_backs.to_string(),
                 (l.exempt_income + l.other_deductions).to_string(),
@@ -1406,6 +1484,7 @@ mod tests {
 
     fn member(profit: &str, revenue: &str, sold_inside: &str, bought_inside: &str, pre: &str) -> MemberIn {
         MemberIn {
+            company: Uuid::nil(),
             figures: BasisFigures { revenue: d(revenue), accounting_income: d(profit), ..Default::default() },
             eliminated_income: d(sold_inside),
             eliminated_costs: d(bought_inside),
@@ -1416,6 +1495,29 @@ mod tests {
             interest_excluded: false,
             rd: None,
         }
+    }
+
+    /// Lines filed before they named their member are named by their place in the order they were filed in, once: the
+    /// group's companies listed in another order later leave them with theirs.
+    #[test]
+    fn lines_filed_before_they_named_their_member_are_named_by_place() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let line = |company| MemberOut { company, ..Default::default() };
+        let disclosure = GroupDisclosure { lines: vec![line(Uuid::nil()), line(b)], ..Default::default() };
+        let filing = GroupFiling {
+            lines: vec![line(Uuid::nil()), line(Uuid::nil())],
+            disclosures: vec![disclosure],
+            ..Default::default()
+        };
+        let mut tg = TaxGroup { filed: vec![filing], ..Default::default() };
+        let companies = |lines: &[MemberOut]| lines.iter().map(|l| l.company).collect::<Vec<_>>();
+        name_lines(&mut tg, &[a, b]);
+        assert_eq!(
+            (companies(&tg.filed[0].lines), companies(&tg.filed[0].disclosures[0].lines)),
+            (vec![a, b], vec![a, b])
+        );
+        name_lines(&mut tg, &[b, a]);
+        assert_eq!(companies(&tg.filed[0].lines), [a, b]);
     }
 
     /// Interest between members nets out; a bank member's interest stays out (MD 126/2023 Art. 12(5)); above AED 12m

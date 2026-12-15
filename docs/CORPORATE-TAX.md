@@ -362,11 +362,15 @@ foreign tax credit.
 - **Late claims** (CD215 Art. 9(3)): a claim submitted after the return's due date is not considered unless the FTA
   accepts it in exceptional circumstances. A return still open after its due date (it can only be submitted from
   today) earns nothing (`claimed_after_due_date`) until you tick *The FTA accepted this claim after the due date*
-  (`ct.rd.accepted_late`; test `rd_claim_after_the_due_date_needs_the_ftas_acceptance`). Marking a return with a
+  (`ct.rd.accepted_late`; test `rd_claim_after_the_due_date_needs_the_ftas_acceptance`). An earlier return still open
+  after its due date counts the same way in a later return's figures: its credit reaches them only once the box is
+  ticked (test `a_late_claim_in_an_earlier_open_return_carries_nothing`). Marking a return with a
   credit filed after its due date answers `409 rd_claim_late` unless that box is ticked: reopen it and remove the claim
-  or confirm the FTA's acceptance. A Tax Group return marked filed late is refused the same way unless a member's
-  return confirms it (test `a_late_rd_claim_in_a_group_return_needs_the_ftas_acceptance`, with the Parent's short
-  first Tax Period set in the test database).
+  or confirm the FTA's acceptance. Sending such a return to the integrator after its due date (*Submit*, `POST
+  …/filings/ct/:start/submit`) is refused the same way before the integrator has it (test
+  `an_integrator_is_not_sent_a_late_rd_claim`). A Tax Group return marked filed late is refused the same way unless a
+  member's return confirms it (test `a_late_rd_claim_in_a_group_return_needs_the_ftas_acceptance`, with the Parent's
+  short first Tax Period set in the test database).
 - **Use and carry-forward.** The credit reduces the tax left after the foreign tax credit. Credits carried in go
   first, the oldest first, then the period's own (CD215 Art. 6(1)-(2)). The rest is carried forward without a time
   limit (Art. 6(3)) and never refunded (MD24 Art. 2(2)). The return shows `ct.rd` (per project `lines`, `tiers`,
@@ -378,10 +382,17 @@ foreign tax credit.
   ([TAX-FILING.md](TAX-FILING.md#voluntary-disclosures); test `a_corporate_tax_disclosure_never_refunds_a_credit`).
   A return approved or filed in between keeps the credit it used, oldest first, and its own claim; what the
   disclosure restored passes through it (`corporate_tax::rd_through`; test `rd_tax_credit_from_projects_to_the_return`:
-  2026 corrected after 2027 was approved, the 11,250 restored reaches 2028). A disclosure that takes credit away
-  (more tax of its period uses more of it) while a later filed return used that credit lists that return
-  (`rd_overused`: its period and the amount it used beyond what is left; *Later returns used R&D tax credit…* on the
-  disclosure): that return needs its own disclosure (`corporate_tax::rd_shortfall`).
+  2026 corrected after 2027 was approved, the 11,250 restored reaches 2028), unless that return lost what it carried
+  in: ownership continuity failed or a claw-back applied (`ct.rd.carried_lost`: `continuity` or `clawback`, recorded
+  even when nothing was carried in then), so a credit restored since is lost there too, and after a claw-back the
+  credit used counts afresh (MD24 Art. 5(1), 16(2); test `rd_through_a_period_that_lost_what_it_carried`). A
+  disclosure that takes credit away (more tax of its period uses more of it) while a later filed return used that
+  credit lists that return (`rd_overused`: its period and the amount it used beyond what is left; *Later returns used
+  R&D tax credit…* on the disclosure; a group disclosure lists the group's later returns the same way): that return
+  needs its own disclosure (`corporate_tax::rd_shortfall`). That disclosure starts from the credits that reach the
+  return now (`filings::ct_carried_in`, `corporate_tax::rd_rebase`), not those it was filed with: in the test, 2026
+  corrected again leaves 2027 18,000 of the 96,750 it used, and 2027's disclosure, its income unchanged, pays 78,750
+  more.
   Examples:
   - test `rd_credit_after_the_foreign_tax_credit`: taxable income 2,000,000 (tax 146,250), a foreign tax credit of
     10,000 and one project with AED 600,000 of consumables and 2 R&D Staff: 90,000 off, 46,250 payable;
@@ -476,7 +487,12 @@ first, then the received ones within what is left of 75% of its taxable income (
 lost (CTGTXR1 17.3.4; `ct_loss_transfer_unused`). Example (test `losses_transferred_between_companies`): A has
 1,000,000 of losses, B 800,000 of taxable income: 600,000 moves, B's taxable income is 200,000 (tax nil) and A keeps
 400,000. The returns show schedules 17.2 and 17.3 (`ct.loss_transfers`). Not under Small Business Relief
-(`ct_loss_transfer_under_sbr`).
+(`ct_loss_transfer_under_sbr`). A voluntary disclosure of the transferor's filed return that leaves it less to give
+shows schedule 17.3 as corrected (the transfers in order, up to what is left) and lists each receiver whose transfer
+shrank (`transfers_reduced`: `{ company, name, trn, filed, corrected }`; test
+`a_disclosure_that_shrinks_a_transferred_loss_reduces_the_transfer`): the receiver used more than it was given and
+corrects its own return. *Shortcut:* the receiver's return is the other company's: the app does not change it, and
+while the transferor's return stays filed the transfer recorded in a receiver's open return is not changed either.
 
 ## Exempt Persons
 
@@ -584,7 +600,14 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    the last disclosure, through the group returns filed after it, which keep what they used
    (`corporate_tax::losses_through`); one that used more losses or pre-grouping losses than now reach it, or less than
    it had to, is listed in the report (`losses_changed`) for a disclosure of its own, and a later return's own
-   disclosure starts from what reaches it now. Like the group return, a disclosure books nothing: book its tax and
+   disclosure starts from what reaches it now. So is one that used fewer pre-grouping losses than now reach it within
+   the 75% and its members' incomes: they go first and must be used (Art. 37(4), 42(5); MD301 Art. 7; test
+   `filed_group_returns_keep_their_members_and_must_use_pre_grouping_losses`). Each member's line of a filed return
+   names its member (`company`), so the consolidation group's companies listed in another order or one removed later
+   leave the lines with theirs (lines filed before they named it are taken by position). A disclosure row is for a
+   member the return was filed with. The Tax Group, and its consolidation group, is not removed while it has returns
+   marked filed (`409 tax_group_filed`): take the marks back first; one with a disclosure stays. Like the group return,
+   a disclosure books nothing: book its tax and
    penalty in the Parent's books. Test `a_group_return_is_corrected_by_a_voluntary_disclosure`: 2025 filed on 1,200,000
    (the Subsidiary's 200,000 using 200,000 of its 500,000 pre-grouping losses) and corrected by +400,000 for the Parent
    and -150,000 for the Subsidiary (1,450,000) is taxed on 1,400,000 (92,250, 36,000 more, penalty 1,080); the Subsidiary uses
@@ -790,11 +813,11 @@ predates MD229.
 | GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file, sealed like every return file ([TAX-FILING.md](TAX-FILING.md#return-files)) |
 | GET | `/api/companies/:cid/filings/ct/:start/local-file?format=csv\|xlsx\|pdf` | read | the local file's transactions (MD97 Art. 2(2)-(3)), sealed |
 | GET | `/api/companies/:cid/filings/ct/:start/qfzp-evidence?format=csv\|xlsx\|pdf` | read (tax, sales, purchases) | a Designated Zone distributor's evidence, sealed |
-| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED } }` |
+| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED } }`; DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
 | GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[] }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future); DELETE `?start=` → 204 (409 `disclosed`) |
-| POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount } }`; `preview=true` records nothing and needs no reference or date (a valid `submitted_on` dates the penalty, else today) |
+| POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount }, rd_overused: { period_start, amount }[] }`; a row's `company` must be a member the return was filed with; `preview=true` records nothing and needs no reference or date (a valid `submitted_on` dates the penalty, else today) |
 | GET / PUT | `/api/groups/:id/loss-transfers` | owner of both companies, session | GET `?start=` → `{ period_start, transfers: { from, to, amount, ownership }[] }`; PUT `{ from, to, period_start, amount, ownership, confirmed }` (amount 0 takes it back) → the same |
 
 ```ts

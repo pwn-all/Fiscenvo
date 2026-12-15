@@ -66,7 +66,11 @@ struct Item {
 /// `409 reconciliation_locked` when a signed-off reconciliation of the account covers `date` (B078): its lines stay as
 /// they were signed off until an owner reopens it.
 pub(super) async fn ensure_open(st: &AppState, ctx: &CompanyCtx, account: Uuid, date: Date) -> AppResult<()> {
-    ensure_open_in(&mut *st.db.acquire().await?, ctx, account, date).await
+    // Under the company row's shared lock: a sign-off in progress (`save`, exclusive) is waited for and then seen.
+    let mut tx = ctx.begin(&st.db).await?;
+    ensure_open_in(&mut tx, ctx, account, date).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub(super) async fn ensure_open_in(
@@ -107,6 +111,8 @@ struct Stand {
     exact: bool,
     aed: Decimal,
     used: bool,
+    /// The line that booked it.
+    line: Uuid,
 }
 
 /// The reconciliation of account `id` as at `date` (AED accounts: the ledger is in dirhams).
@@ -136,12 +142,13 @@ async fn compute(
     // one line matched leave the other outstanding.
     let mut stands: HashMap<Uuid, Vec<Stand>> = HashMap::new();
     for t in &booked {
-        stands.entry(t.id).or_default().push(Stand { date: t.date, exact: false, aed: Decimal::ZERO, used: false });
+        let stand = Stand { date: t.date, exact: false, aed: Decimal::ZERO, used: false, line: t.id };
+        stands.entry(t.id).or_default().push(stand);
         for l in &t.data.links {
             let exact = matches!(l.kind.as_str(), "invoice" | "payment" | "payroll_return")
                 || (l.kind == "expense" && l.settled);
             let aed = l.rate.map_or(l.amount, |r| round2(l.amount * r)).abs();
-            stands.entry(l.id).or_default().push(Stand { date: t.date, exact, aed, used: false });
+            stands.entry(l.id).or_default().push(Stand { date: t.date, exact, aed, used: false, line: t.id });
         }
     }
     // This account's leg of a transfer whose other leg posts it (`build_postings`): the other account's code, the AED.
@@ -168,8 +175,18 @@ async fn compute(
     // Two cheques against the same invoice can clear on the same day. Only the payment carrying this statement line is
     // reconciled, even on the cash basis.
     let clearing = |p: &ledger::Posting| p.lines.iter().filter(|l| l.account == code).find_map(|l| l.bank_line);
-    let mut linked: Vec<bool> =
-        entries.iter().map(|(p, _)| clearing(p).is_some_and(|l| stands.contains_key(&l))).collect();
+    let mut linked = Vec::with_capacity(entries.len());
+    for (p, _) in &entries {
+        let line = clearing(p).filter(|l| stands.contains_key(l));
+        // The entry its line deposited is what that line stands for on the document: no other entry of it takes that.
+        if let Some(line) = line
+            && let Some(v) = p.source_id.and_then(|id| stands.get_mut(&id))
+            && let Some(s) = v.iter_mut().find(|s| !s.used && s.line == line)
+        {
+            s.used = true;
+        }
+        linked.push(line.is_some());
+    }
     // The other entries by their document: first those of the AED a line moved, then any other of that day.
     for same_amount in [true, false] {
         for (i, (p, amount)) in entries.iter().enumerate() {
@@ -299,6 +316,23 @@ async fn save(
     .await?;
     if last.is_some_and(|l| date <= l) {
         return Err(AppError::field("date", "not_after_last"));
+    }
+    // A line being matched or undone now (`bank::lock_line`) writes its documents before the line: signed off in
+    // between, the line would keep what its documents no longer hold. Its writer re-checks the lock under its lease.
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM bank_transactions t JOIN job_leases l ON l.key = 'bank-line:' || t.id::text \
+         WHERE t.company_id = $1 AND t.account_id = $2 AND t.date <= $3 AND l.until > now())",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .bind(date)
+    .fetch_one(&mut *tx)
+    .await?;
+    if busy {
+        return Err(AppError::conflict(
+            "line_in_progress",
+            "A line of this statement is being reconciled right now; try again",
+        ));
     }
     let mut s = compute(&st, &ctx, id, date, q.statement_balance).await?;
     if !s.difference.is_zero() {

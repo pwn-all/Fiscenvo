@@ -260,6 +260,7 @@ export const en = {
 	'tg.losses_changed': 'Filed group returns ({periods}) used more losses than now reach them after a voluntary disclosure of an earlier one, or less than the 75% they now had to: each needs a voluntary disclosure of its own.',
 	'tg.pre_grouping_changed': '{name}: a voluntary disclosure of its own return before joining changed the losses it brings into the group to {amount}, while {declared} is declared. Update its pre-grouping losses in the Tax Group (Art. 42(3)).',
 	'err.disclosed': 'A group return with a voluntary disclosure stays filed.',
+	'err.tax_group_filed': 'The Tax Group has returns marked filed: take the marks back first (a return with a voluntary disclosure stays filed).',
 	'ctp.regulated': 'Under the regulatory oversight of a competent authority in the UAE (e.g. licensed by the Central Bank or the SCA): payments to connected persons are not limited to market value (Art. 36(6))',
 	'chk.ct_connected_excess_exempt': 'The add-back for payments to connected persons above market value is not applied: Art. 36(1) does not apply to a listed or regulated company (Art. 36(6))',
 };
@@ -524,6 +525,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'tg.losses_changed': 'الإقرارات الجماعية المودعة ({periods}) استخدمت خسائر أكثر مما تصل إليه الآن بعد الإفصاح الطوعي عن إقرار سابق، أو أقل من نسبة 75% التي يتعين عليهم دفعها حالياً: فكل منها يحتاج إلى إفصاح طوعي خاص به.',
 	'tg.pre_grouping_changed': '{name}: أدى الإفصاح الطوعي عن إقرارها الضريبي قبل الانضمام إلى تغيير الخسائر التي تجلبها إلى المجموعة إلى {amount}، في حين تم الإعلان عن {declared}. قم بتحديث خسائرها السابقة للانضمام إلى المجموعة الضريبية (المادة 42(3)).',
 	'err.disclosed': 'تظل الإقرارات الجماعية المصحوبة بإفصاح طوعي مقدمة.',
+	'err.tax_group_filed': 'The Tax Group has returns marked filed: take the marks back first (a return with a voluntary disclosure stays filed).',
 	'ctp.regulated': 'تحت الإشراف التنظيمي لسلطة مختصة في الإمارات العربية المتحدة (مثل ترخيص من البنك المركزي أو هيئة الرقابة المالية): لا تقتصر المدفوعات إلى الأشخاص المرتبطين على القيمة السوقية (المادة 36(6))',
 	'chk.ct_connected_excess_exempt': 'لا يُطبق إعادة إضافة المدفوعات إلى الأشخاص المرتبطين التي تتجاوز قيمتها السوقية: لا تنطبق المادة 36(1) على الشركات المدرجة في البورصة أو الخاضعة للرقابة (المادة 36(6))',
 };

@@ -280,6 +280,8 @@ export type GroupDisclosureView = {
 	after: DisclosedCt;
 	difference: string;
 	route: 'required' | 'optional' | 'next_return';
+	/** Later filed group returns that used R&D credit this disclosure takes away, each needing its own. */
+	rd_overused?: { period_start: string; amount: string }[];
 	penalty: { months: number; rate: string; rule: '2026' | '2021'; audit: boolean; amount: string };
 };
 

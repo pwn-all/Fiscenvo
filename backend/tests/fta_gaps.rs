@@ -2441,6 +2441,22 @@ async fn disclosures_in_the_taxpayers_favour_and_their_checks() {
 
 /// B096: errors of an earlier Corporate Tax period in the next return (fields 9.5.1-9.5.4) up to AED 10,000 of tax,
 /// and of earlier Excise months, boxes and audit file included.
+/// Deregistered, its final return filed: no later return can correct an error of AED 10,000 or less, so the disclosure
+/// is required (Tax Procedures Executive Regulation Art. 10(1)(b)(2)).
+#[tokio::test]
+async fn without_a_return_left_a_small_error_needs_a_disclosure() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    sell(&mut b, &base, "2026-02-10", None, "1000").await;
+    let last = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12,
+                       "vat_final_period_end": "2026-03-31" });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(last)).await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let rows = json!([{ "box": "1b", "amount": "2000", "vat": "100", "note": "A sale left out" }]);
+    let body = json!({ "rows": rows, "reason": "A sale left out", "aware_on": "2026-05-10" });
+    let vd = b.ok("POST", &format!("{base}/filings/vat/2026-01-01/disclosures"), Some(body)).await;
+    assert_eq!((vd["difference"].as_str(), vd["route"].as_str()), (Some("100.00"), Some("required")), "{vd}");
+}
+
 #[tokio::test]
 async fn corrections_of_earlier_corporate_tax_and_excise_returns() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
@@ -2869,6 +2885,54 @@ async fn input_vat_deferred_until_verified() {
     let mut accountant = member(&app, &mut b, &base, "accountant", &run).await;
     let off = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": false });
     assert_eq!(accountant.call("PUT", &format!("{base}/tax-settings"), Some(off)).await.0, StatusCode::FORBIDDEN);
+}
+
+/// B177 with the cash limit: a bill of AED 120,000 to be paid in cash recovers nothing at its tax point (Executive
+/// Regulation Art. 54(3)); paid by bank transfer while its supplier is not verified, the input tax it claims that day is
+/// at risk and deferred from then under "defer input VAT until verified" (FTA Decision 13/2026), and the next return
+/// releases it once verified.
+#[tokio::test]
+async fn a_cash_blocked_bill_paid_by_bank_waits_for_verification() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let dubai = json!({ "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let supplier = json!({ "name": "Echo Trading", "trn": "100000000005003", "address": dubai });
+    let echo = id(&b.ok("POST", &format!("{base}/suppliers"), Some(supplier)).await);
+    let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": true });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    let body = json!({ "date": "2027-01-15", "supplier_name": "Echo Trading", "supplier_trn": "100000000005003",
+        "description": "Goods", "category": "cost_of_sales", "currency": "AED", "net_amount": "120000", "vat_amount": "6000",
+        "treatment": "standard", "document_number": "E-C1", "due_date": "2027-02-15", "intended_payment_method": "cash" });
+    let bill = id(&b.ok("POST", &format!("{base}/expenses"), Some(body)).await);
+    let paid = json!({ "date": "2027-02-10", "amount": "126000", "method": "bank_transfer" });
+    b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(paid)).await;
+    let adjustment = |r: &Value| {
+        let row = r["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
+        row["adjustment"].as_str().unwrap().to_string()
+    };
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert_eq!(
+        (adjustment(&q1).as_str(), q1["deferred_input_tax"].as_str()),
+        ("0.00", Some("6000.00")),
+        "{}",
+        q1["vat"]
+    );
+    assert!(refs_of(&q1, "input_tax_supplier_unverified").unwrap().1.contains(&bill));
+    assert_eq!(balance(&mut b, &base, "2027-03-31", "1310").await, "6000.00");
+    file_vat(&mut b, &base, "2027-01-01", "2027-04-15").await;
+    let check = json!({ "performed_on": fiscenvo::filings::today().to_string(), "person": "legal", "incorporation": true,
+                        "identity_document": true, "premises": "visit", "premises_fit": true });
+    b.ok("POST", &format!("{base}/suppliers/{echo}/checks"), Some(check)).await;
+    let supply = json!({ "commercial_reason": "Our regular wholesaler", "market_price": true, "licensed_activity": true, "goods_origin": true });
+    b.ok("PUT", &format!("{base}/expenses/{bill}/verification"), Some(supply)).await;
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2027-04-01"), None).await;
+    assert_eq!(
+        (adjustment(&q2).as_str(), q2["released_input_tax"].as_str()),
+        ("6000.00", Some("6000.00")),
+        "{}",
+        q2["vat"]
+    );
+    assert_eq!(q2["vat_accounts"]["ok"], true, "{}", q2["vat_accounts"]);
+    assert_eq!(balance(&mut b, &base, "2027-04-01", "1310").await, "0.00");
 }
 
 /// Input tax deferred until verified and never released by the two returns that could take it is listed in every later

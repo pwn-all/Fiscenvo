@@ -539,6 +539,9 @@
 				<dt>{t('vd.penalty')}</dt><dd>{t('vd.penalty_line', { months: x.penalty.months, audit: x.penalty.audit ? t('vd.penalty_audit') : '', amount: money(x.penalty.amount) })}</dd>
 			</dl>
 			<p class="small">{tc('vd.route', x.route)}</p>
+			{#if x.rd_overused?.length}
+				<div class="alert warn" role="status">{t('vd.rd_overused', { periods: x.rd_overused.map((o) => `${date(o.period_start)} (${money(o.amount)})`).join(', ') })}</div>
+			{/if}
 			<p class="small muted">{t('tg.vd_books')}</p>
 			<div class="grid c2">
 				<Field id="tgvd-ref" label={t('vd.reference')} bind:value={vd.reference} maxlength={60} dir="ltr" error={vdErrs.reference} />

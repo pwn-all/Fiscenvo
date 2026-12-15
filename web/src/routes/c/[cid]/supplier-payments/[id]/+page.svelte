@@ -140,6 +140,8 @@
 	const is = (...s: string[]) => !!batch && s.includes(batch.status);
 	// Sent through the bank: no "mark sent" or file (it could be paid twice); no cancel while the bank has (or may have) any.
 	const viaBank = $derived(batch?.method === 'biller' || !!bank);
+	// Supplier credit covers every bill: no money to send, marking it sent sets the credit off (no file, no bank send).
+	const nothing = $derived(!bank && Number(batch?.total) === 0);
 	// Bills of one supplier account travel as one transfer (`end_to_end`).
 	const transfers = $derived(
 		batch?.items
@@ -180,11 +182,11 @@
 							<Icon name="approve" size={18} />{t('spay.approve')}
 						</button>
 					{/if}
-					{#if is('approved') && route?.enabled && !route.file_downloaded && isAdmin() && !bank}
+					{#if is('approved') && route?.enabled && !route.file_downloaded && isAdmin() && !bank && !nothing}
 						<button class="btn primary" onclick={confirmSend} disabled={!!busy}><Icon name="send" size={18} />{t('bpay.send')}</button>
 					{/if}
 					{#if is('approved') && !viaBank}
-						<button class="btn" class:primary={!route?.enabled} onclick={() => act('sent', () => post<Batch>(`${base}/mark-sent`), 'spay.sent_toast')} disabled={!!busy}>
+						<button class="btn" class:primary={!route?.enabled || nothing} onclick={() => act('sent', () => post<Batch>(`${base}/mark-sent`), 'spay.sent_toast')} disabled={!!busy}>
 							<Icon name="check" size={18} />{batch.method === 'cheque' ? t('chq.batch_issue') : t('spay.mark_sent')}
 						</button>
 					{/if}
@@ -243,7 +245,7 @@
 						</div>
 					{/if}
 					<p class="small muted">{t('bpay.reconcile_hint')}</p>
-				{:else if route && is('approved')}
+				{:else if route && is('approved') && !nothing}
 					<div class="row between wrap">
 						<h2>{t('bpay.title')}</h2>
 						<span class="badge {route.sandbox ? 'info' : 'danger'}">{route.sandbox ? t('bpay.sandbox') : t('bpay.live')}</span>
@@ -266,6 +268,8 @@
 					<h2>{t('chq.batch_cheque')}</h2>
 					<p class="small muted">{is('paid') ? t('chq.batch_issued', { n: batch.cheques?.length ?? 0 }) : t('chq.batch_cheque_hint')}</p>
 					{#if is('paid')}<a class="btn" href="/c/{cid}/bank?view=cheques"><Icon name="printer" size={18} />{t('chq.open_register')}</a>{/if}
+				{:else if nothing}
+					<p class="alert small" role="status">{t('spay.nothing_to_pay')}</p>
 				{:else if !bank}
 					<h2>{t('spay.file')}</h2>
 					<p class="small muted">{t('spay.file_hint')}</p>

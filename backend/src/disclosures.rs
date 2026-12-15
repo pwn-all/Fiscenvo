@@ -71,6 +71,9 @@ pub struct Data {
     pub reason: String,
     /// Made after the FTA notified a tax audit (Table 1 item 12).
     pub audit_notified: bool,
+    /// The day the FTA's tax assessment was received after that notice: the 2021 rule's monthly penalty runs to it
+    /// (`penalty`).
+    pub assessment_on: Option<String>,
     pub notes: Option<String>,
     /// The account the tax difference is booked against on submission (an expense or asset of the chart); `None`: the
     /// books already hold it (a return filed with the approved figures although the books changed).
@@ -200,9 +203,9 @@ fn num(v: &Value) -> Decimal {
 }
 
 /// `figures` (a return's approved figures, or a disclosure's) with `rows` added: the boxes, the totals and the payable;
-/// for Corporate Tax the losses too, of the period ending `end`, from the losses it brought in (`carried`: what a
-/// disclosure of an earlier period left it, `filings::ct_carried_in`; `None`: its own).
-pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: Option<Vec<LossBlock>>) -> Value {
+/// for Corporate Tax the losses and R&D credits too, of the period ending `end`, from those it brought in (`carried`:
+/// what a disclosure of an earlier period left it, `filings::ct_carried_in`; `None`: its own).
+pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: Option<Carried>) -> Value {
     let mut out = figures.clone();
     match kind {
         "vat" => {
@@ -288,15 +291,19 @@ pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: 
     out
 }
 
+/// The losses and R&D credits a disclosure of an earlier period left a Corporate Tax return.
+pub(crate) type Carried = (Vec<LossBlock>, crate::corporate_tax::RdCarry);
+
 /// A Corporate Tax return's `figures` with taxable income before losses changed by `delta` and the loss relief worked
 /// out again (`corporate_tax::relieve_again`) from the losses it brought in (`carried`: what a disclosure of an earlier
 /// period left it; `None`: its own) and, for a Tax Group, its members' pre-grouping losses usable (`None`: as filed); the
-/// tax by `corporate_tax::tax_impact` from the filed result.
+/// tax by `corporate_tax::tax_impact` from the filed result, less the credits, the R&D credits used again from what
+/// reaches it (`corporate_tax::rd_rebase`).
 pub(crate) fn ct_corrected(
     figures: &Value,
     delta: Decimal,
     end: Date,
-    carried: Option<Vec<LossBlock>>,
+    carried: Option<Carried>,
     pre_grouping: Option<Decimal>,
 ) -> Value {
     use crate::corporate_tax as ct;
@@ -317,14 +324,35 @@ pub(crate) fn ct_corrected(
     };
     // Older disclosures updated only the outer figures. Apply the full change since the embedded result, then carry
     // this corrected result into the next disclosure.
-    let pool = carried.unwrap_or_else(|| ct::brought_in(&filed, end));
+    let (pool, rd) = carried.unzip();
+    let pool = pool.unwrap_or_else(|| ct::brought_in(&filed, end));
     let pre = pre_grouping.unwrap_or(filed.pre_grouping_used);
     let mut r = ct::relieve_again(&filed, income - filed.taxable_income, end, pool, pre);
     let impact = ct::tax_impact(&filed, r.taxable_income - filed.taxable_income);
     r.tax = round2((r.tax + impact).max(Decimal::ZERO));
+    if let Some(rd) = &rd {
+        ct::rd_rebase(&mut r, rd, end);
+    }
     let sources = serde_json::from_value(figures["inputs"]["foreign_tax"].clone()).unwrap_or_default();
     ct::resettle(&mut r, sources);
     shown(&mut out, &r);
+    // Return schedule 17.3 as corrected: the transfers made, in order, up to what the period has to give now (Art.
+    // 38(2)(c)); a receiver whose transfer shrinks needs its own disclosure (`transfers_reduced`).
+    // shortcut: the receiver's returns are another company's (its own key): named, not changed; change them too if
+    // transfers get a correction flow of their own.
+    if let Some(t) = out.get_mut("loss_transfers").and_then(Value::as_object_mut) {
+        let mut left = r.losses_transferred;
+        for l in t.get_mut("lines").and_then(Value::as_array_mut).into_iter().flatten() {
+            if l["direction"] == "out" {
+                let amount = num(&l["amount"]).min(left);
+                left -= amount;
+                l["amount"] = json!(amount);
+            }
+        }
+        t.insert("transferred".into(), json!(r.losses_transferred));
+        t.insert("received_used".into(), json!(r.losses_received));
+        t.insert("received_unused".into(), json!(r.losses_received_unused));
+    }
     if let Some(rd) = &r.rd {
         let projects = out["rd"]["projects"].clone();
         out["rd"] = json!(rd);
@@ -334,6 +362,21 @@ pub(crate) fn ct_corrected(
     }
     out["ct_result"] = json!(r);
     out
+}
+
+/// The Tax Losses transferred (return schedule 17.3) that a Corporate Tax disclosure (`after`) reduced from `before`:
+/// each receiver used more than it was given and needs its own disclosure (Art. 38).
+pub(crate) fn transfers_reduced(before: &Value, after: &Value) -> Vec<Value> {
+    let lines = |f: &Value| f["loss_transfers"]["lines"].as_array().cloned().unwrap_or_default();
+    lines(before)
+        .iter()
+        .zip(lines(after))
+        .filter(|(b, a)| b["direction"] == "out" && num(&a["amount"]) < num(&b["amount"]))
+        .map(|(b, a)| {
+            json!({ "company": b["company"], "name": b["name"], "trn": b["trn"], "filed": b["amount"],
+                    "corrected": a["amount"] })
+        })
+        .collect()
 }
 
 /// The figures a Corporate Tax disclosure shows of a result: taxable income before and after losses, the losses, the
@@ -357,19 +400,45 @@ pub(crate) fn shown(out: &mut Value, r: &crate::corporate_tax::Result) {
 /// How the law routes the difference (Art. 10(1); FTA Decision 8/2024): `required` above AED 10,000, or with no
 /// difference in tax but supplies moved between emirates or zero-rated or exempt supplies misreported; `optional` for a
 /// difference in the taxpayer's favour; `next_return` up to AED 10,000 (a later return may correct it).
-pub fn route(kind: &str, difference: Decimal, rows: &[Row]) -> &'static str {
+/// As a return's own corrections are routed (`filings::correction_checks`): supplies moved between emirates (their VAT
+/// nets to nil) need a disclosure whatever else changes; a nil box 4 or 5 row is no error. Without a return left to take
+/// it (`return_left`: `no_return_left`), up to AED 10,000 is a disclosure too (Art. 10(1)(b)(2)).
+pub fn route(kind: &str, difference: Decimal, rows: &[Row], return_left: bool) -> &'static str {
     let emirates: Vec<&Row> = rows.iter().filter(|r| r.box_id.starts_with('1') && r.box_id.len() == 2).collect();
     let moved = kind == "vat"
         && emirates.iter().any(|r| r.amount > Decimal::ZERO)
-        && emirates.iter().any(|r| r.amount < Decimal::ZERO);
-    let zero_or_exempt = kind == "vat" && rows.iter().any(|r| r.box_id == "4" || r.box_id == "5");
-    if difference > LIMIT || (difference.is_zero() && (moved || zero_or_exempt)) {
+        && emirates.iter().any(|r| r.amount < Decimal::ZERO)
+        && emirates.iter().map(|r| r.vat).sum::<Decimal>().is_zero();
+    let zero_or_exempt =
+        kind == "vat" && rows.iter().any(|r| (r.box_id == "4" || r.box_id == "5") && !r.amount.is_zero());
+    if difference > LIMIT || moved || (difference.is_zero() && zero_or_exempt) {
         "required"
     } else if difference < Decimal::ZERO {
         "optional"
+    } else if !return_left {
+        "required"
     } else {
         "next_return"
     }
+}
+
+/// No VAT return is left to correct an error of `d`'s return in (Art. 10(1)(b)(2)): the registration ended (a final
+/// period) and its final return is filed, or was due, by the day the error was found.
+async fn no_return_left(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<bool> {
+    let cal = filings::settings(&st.db, ctx.id).await?;
+    let Some((cal, last)) = cal.and_then(|c| c.vat_final.map(|last| (c, last))).filter(|_| d.kind == "vat") else {
+        return Ok(false);
+    };
+    let p = filings::vat_period(&cal, last);
+    let filed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2 \
+         AND status = 'filed')",
+    )
+    .bind(ctx.id)
+    .bind(p.start)
+    .fetch_one(&st.db)
+    .await?;
+    Ok(filed || d.aware_on > p.due)
 }
 
 /// What disclosing costs: the months or part counted, the rate (a month's, or the fixed one of the rule before 14 April
@@ -380,6 +449,8 @@ pub struct Penalty {
     pub rate: Decimal,
     pub rule: &'static str,
     pub amount: Decimal,
+    /// An estimate until the day the tax assessment is received is recorded (the 2021 rule after an audit notice).
+    pub provisional: bool,
 }
 
 /// The penalty for disclosing a Tax Difference of `difference` (positive: tax understated) of a `kind` return due `due`,
@@ -388,20 +459,37 @@ pub struct Penalty {
 /// part from the day after the due date, and 15% more after an audit notice (Table 1 items 11-12). Before, for VAT and
 /// Excise (Cabinet Decision 49/2021 Table 1 items 11-12): 5%, 10%, 20%, 30% or 40% as the disclosure falls within the
 /// first, second, third, fourth year after the due date or later; after an audit notice 50% and 4% for each month or
-/// part from the due date. The fixed AED 1,000/2,000 of the older item 10 is not estimated, as the newer AED 500.
-pub fn penalty(kind: &str, difference: Decimal, due: Date, on: Date, audit_notified: bool) -> Penalty {
+/// part from the due date to the receipt of the tax assessment (`assessed`; item 12(2)(a), estimated to the disclosure
+/// until it is known). A disclosure on or before the due date corrects the return before it is due (2021 item 10(3),
+/// 2026 item 10(1)), before the percentages' years from the due date begin: nothing without an audit notice, as the
+/// monthly rule's no month. The fixed AED 1,000/2,000 of the older
+/// item 10 is not estimated, as the newer AED 500.
+pub fn penalty(
+    kind: &str,
+    difference: Decimal,
+    due: Date,
+    on: Date,
+    audit_notified: bool,
+    assessed: Option<Date>,
+) -> Penalty {
     let old = kind != "ct" && on < crate::tax_account::RULE_2026;
     let rule = if old { "2021" } else { "2026" };
     if difference <= Decimal::ZERO {
-        return Penalty { months: 0, rate: Decimal::ZERO, rule, amount: round2(Decimal::ZERO) };
+        return Penalty { months: 0, rate: Decimal::ZERO, rule, amount: round2(Decimal::ZERO), provisional: false };
     }
-    let months = due.next_day().map_or(0, |first| crate::tax_account::months_or_part(first, on));
+    let until = match (old && audit_notified, assessed) {
+        (true, Some(day)) => day,
+        _ => on,
+    };
+    let provisional = old && audit_notified && assessed.is_none();
+    let months = due.next_day().map_or(0, |first| crate::tax_account::months_or_part(first, until));
     let (rate, total) = match (old, audit_notified) {
         (false, audit) => {
             let month = Decimal::new(1, 2);
             (month, month * Decimal::from(months) + if audit { Decimal::new(15, 2) } else { Decimal::ZERO })
         }
         (true, true) => (Decimal::new(4, 2), Decimal::new(50, 2) + Decimal::new(4, 2) * Decimal::from(months)),
+        (true, false) if on <= due => (Decimal::ZERO, Decimal::ZERO),
         (true, false) => {
             // Within the nth year: on or before the nth anniversary of the due date (a 29 February's on 1 March).
             let years = crate::tax_account::monthly(due).step_by(12).skip(1).take(4).take_while(|d| *d < on).count();
@@ -409,7 +497,7 @@ pub fn penalty(kind: &str, difference: Decimal, due: Date, on: Date, audit_notif
             (rate, rate)
         }
     };
-    Penalty { months, rate, rule, amount: round2(difference * total) }
+    Penalty { months, rate, rule, amount: round2(difference * total), provisional }
 }
 
 /// The return's approved figures and due date, or the last submitted disclosure's figures before `id`.
@@ -426,9 +514,9 @@ async fn base(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<(Value, 
     Ok((figures, period.due, period.end))
 }
 
-/// The losses a Corporate Tax disclosure's return carries in now, when a submitted disclosure of an earlier return
-/// changed them (`filings::ct_carried_in`).
-async fn carried_in(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Option<Vec<LossBlock>>> {
+/// The losses and R&D credits a Corporate Tax disclosure's return carries in now, when a submitted disclosure of an
+/// earlier return changed them (`filings::ct_carried_in`).
+async fn carried_in(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Option<Carried>> {
     if d.kind != "ct" {
         return Ok(None);
     }
@@ -452,7 +540,8 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
         rd_overused.iter().map(|(p, a)| json!({ "period_start": p.to_string(), "amount": a })).collect();
     let h = filings::holidays(&st.db, ctx.id).await?;
     let on = d.submitted_on.unwrap_or_else(filings::today);
-    let penalty = penalty(&d.kind, difference, due, on, d.data.audit_notified);
+    let assessed = d.data.assessment_on.as_deref().and_then(v::parse_date);
+    let penalty = penalty(&d.kind, difference, due, on, d.data.audit_notified, assessed);
     let paid = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, filings::today())
         .obligations
         .into_iter()
@@ -466,11 +555,13 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
         "rows": d.data.rows, "reason": d.data.reason, "audit_notified": d.data.audit_notified, "notes": d.data.notes,
         "book_to": d.data.book_to, "reference": d.data.reference,
         "approved": d.data.approved_by.as_ref().map(|by| json!({ "by": by, "at": d.data.approved_at })),
-        "before": before, "after": after, "difference": difference, "route": route(&d.kind, difference, &d.data.rows),
+        "before": before, "after": after, "difference": difference, "route": route(&d.kind, difference, &d.data.rows, !no_return_left(st, ctx, d).await?),
         "penalty": { "months": penalty.months, "rate": penalty.rate, "rule": penalty.rule, "audit": d.data.audit_notified,
-                     "amount": penalty.amount },
+                     "amount": penalty.amount, "provisional": penalty.provisional },
+        "assessment_on": d.data.assessment_on,
         "outstanding": paid.as_ref().map(|o| o.outstanding), "paid": paid.as_ref().is_some_and(|o| o.state == "paid"),
         "rd_overused": rd_overused,
+        "transfers_reduced": transfers_reduced(&before, &after),
     }))
 }
 
@@ -499,8 +590,8 @@ pub(crate) async fn rd_overused(
         .collect();
     let (mut carry, mut out) = (r.rd_after, Vec::new());
     for (approved, p) in later {
-        let Ok(r) = ct::Result::deserialize(&corrected.get(&p.start).unwrap_or(&approved)["ct_result"]) else { break };
-        let short = ct::rd_shortfall(&r, &carry);
+        let Some(r) = filings::ct_result(corrected.get(&p.start).unwrap_or(&approved)) else { break };
+        let short = ct::rd_shortfall(&r, &carry, p.end);
         if short > Decimal::ZERO {
             out.push((p.start, short));
         }
@@ -537,7 +628,8 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>
                 lines.extend([PostLine::debit(payable, -difference), PostLine::credit(account, -difference)]);
             }
         }
-        let penalty = penalty(&d.kind, difference, due, on, d.data.audit_notified).amount;
+        let assessed = d.data.assessment_on.as_deref().and_then(v::parse_date);
+        let penalty = penalty(&d.kind, difference, due, on, d.data.audit_notified, assessed).amount;
         if penalty > Decimal::ZERO {
             lines.extend([PostLine::debit(&penalties, penalty), PostLine::credit(payable, penalty)]);
         }
@@ -607,6 +699,7 @@ struct DisclosureIn {
     reason: String,
     aware_on: String,
     audit_notified: bool,
+    assessment_on: Option<String>,
     notes: Option<String>,
     book_to: Option<String>,
 }
@@ -647,6 +740,12 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, kind: &str, req: DisclosureIn)
     }
     e.text("reason", req.reason.trim(), 1, 2000);
     e.opt_text("notes", &req.notes, 4000);
+    let assessment_on = req.assessment_on.as_deref().map(str::trim).filter(|x| !x.is_empty());
+    match assessment_on.map(v::parse_date) {
+        Some(None) => e.add("assessment_on", "invalid_date"),
+        Some(Some(d)) if d > filings::today() || !req.audit_notified => e.add("assessment_on", "out_of_range"),
+        _ => {}
+    }
     e.finish()?;
     let book_to = req.book_to.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
     if let Some(code) = &book_to {
@@ -671,6 +770,7 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, kind: &str, req: DisclosureIn)
         rows,
         reason: req.reason.trim().into(),
         audit_notified: req.audit_notified,
+        assessment_on: assessment_on.map(str::to_string),
         notes: req.notes,
         book_to,
         ..Default::default()
@@ -846,10 +946,15 @@ async fn submit(
     });
     if let Some(x) = last {
         let day = x.submitted_on.map(|x| x.to_string()).unwrap_or_default();
-        return Err(AppError::conflict(
-            "disclosure_order",
-            format!("A disclosure of this return was submitted on {day}: date this one on or after it"),
-        ));
+        // On the same day the one recorded first goes first (`base`).
+        let message = if x.submitted_on == Some(on) {
+            format!(
+                "A disclosure of this return recorded after this one was submitted on {day}: date this one after it"
+            )
+        } else {
+            format!("A disclosure of this return was submitted on {day}: date this one on or after it")
+        };
+        return Err(AppError::conflict("disclosure_order", message));
     }
     let (before, _, end) = base(&st, &ctx, &d).await?;
     let after = corrected(&d.kind, &before, &d.data.rows, end, carried_in(&st, &ctx, &d).await?);
@@ -859,7 +964,7 @@ async fn submit(
         && ["/tax_due", "/losses/created", "/losses/carried_forward"]
             .iter()
             .any(|p| num(after.pointer(p).unwrap_or(&Value::Null)) != num(before.pointer(p).unwrap_or(&Value::Null)));
-    if difference.is_zero() && !ct_change && route(&d.kind, difference, &d.data.rows) != "required" {
+    if difference.is_zero() && !ct_change && route(&d.kind, difference, &d.data.rows, true) != "required" {
         return Err(AppError::conflict("no_difference", "This disclosure changes nothing the FTA needs to know"));
     }
     (d.data.figures, d.data.reference, d.data.submitted_by) =
@@ -985,7 +1090,7 @@ mod tests {
     #[test]
     fn penalty_is_one_percent_a_month_or_part() {
         let p = |difference: &str, due, on, audit| {
-            let x = penalty("vat", d(difference), due, on, audit);
+            let x = penalty("vat", d(difference), due, on, audit, None);
             (x.months, x.amount)
         };
         // 10,001 against a return due 28 April 2026, disclosed 1 July: three months, 300.03.
@@ -1000,7 +1105,7 @@ mod tests {
     #[test]
     fn before_14_april_2026_the_earlier_schedule_applies() {
         let due = date!(2024 - 04 - 28);
-        let p = |kind: &str, on, audit| penalty(kind, d("10000"), due, on, audit);
+        let p = |kind: &str, on, audit| penalty(kind, d("10000"), due, on, audit, None);
         // Disclosed on 13 April 2026, within the second year after the due date: 10% (Cabinet Decision 49/2021).
         assert_eq!(
             (p("vat", date!(2026 - 04 - 13), false).rule, p("vat", date!(2026 - 04 - 13), false).amount),
@@ -1015,28 +1120,55 @@ mod tests {
         assert_eq!(year(date!(2025 - 04 - 28)), d("0.05"));
         assert_eq!(year(date!(2025 - 04 - 29)), d("0.10"));
         assert_eq!(year(date!(2026 - 04 - 13)), d("0.10"));
-        let early = |on| penalty("vat", d("10000"), date!(2021 - 07 - 28), on, false).rate;
+        let early = |on| penalty("vat", d("10000"), date!(2021 - 07 - 28), on, false, None).rate;
         assert_eq!((early(date!(2024 - 07 - 28)), early(date!(2024 - 07 - 29))), (d("0.20"), d("0.30")));
         assert_eq!((early(date!(2025 - 07 - 28)), early(date!(2025 - 07 - 29))), (d("0.30"), d("0.40")));
         // After an audit notice: 50% and 4% for each month or part from the due date, 24 to 13 April 2026.
         let audit = p("vat", date!(2026 - 04 - 13), true);
         assert_eq!((audit.months, audit.amount), (24, d("14600.00")));
+        // On or before the due date the return is corrected within its deadline: nothing; the day after, 5%.
+        for (on, amount) in [(date!(2024 - 04 - 20), "0.00"), (due, "0.00"), (date!(2024 - 04 - 29), "500.00")] {
+            assert_eq!((p("vat", on, false).rule, p("vat", on, false).amount), ("2021", d(amount)), "{on}");
+        }
+        assert_eq!(p("vat", due, true).amount, d("5000.00"), "an audit notice: 50% whatever the day");
+        // After an audit notice the 4% a month runs to the tax assessment's receipt: 10,000 due 28 January 2025,
+        // disclosed 10 February, assessed 10 April: three months, 6,200; until then an estimate to the disclosure.
+        let audited =
+            |assessed| penalty("vat", d("10000"), date!(2025 - 01 - 28), date!(2025 - 02 - 10), true, assessed);
+        let (known, guess) = (audited(Some(date!(2025 - 04 - 10))), audited(None));
+        assert_eq!((known.months, known.amount, known.provisional), (3, d("6200.00"), false));
+        assert_eq!((guess.months, guess.amount, guess.provisional), (1, d("5400.00"), true));
+        assert!(!penalty("vat", d("10000"), due, date!(2026 - 05 - 01), true, None).provisional, "the 2026 rule");
         // Corporate Tax had the monthly rule from its start (Cabinet Decision 75/2023).
         assert_eq!(p("ct", date!(2026 - 04 - 13), false).amount, d("2400.00"));
+    }
+
+    fn route_vat(difference: Decimal, rows: &[Row]) -> &'static str {
+        route("vat", difference, rows, true)
     }
 
     #[test]
     fn the_law_routes_the_difference() {
         let row = |b: &str, amount: &str| Row { box_id: b.into(), amount: d(amount), ..Default::default() };
-        assert_eq!(route("vat", d("10000.01"), &[row("1b", "1")]), "required");
-        assert_eq!(route("vat", d("10000.00"), &[row("1b", "1")]), "next_return");
-        assert_eq!(route("vat", d("-20000"), &[row("9", "1")]), "optional");
-        assert_eq!(
-            route("vat", Decimal::ZERO, &[row("1b", "-5"), row("1a", "5")]),
-            "required",
-            "moved between emirates"
-        );
-        assert_eq!(route("vat", Decimal::ZERO, &[row("4", "100")]), "required", "zero-rated misreported");
+        assert_eq!(route_vat(d("10000.01"), &[row("1b", "1")]), "required");
+        assert_eq!(route_vat(d("10000.00"), &[row("1b", "1")]), "next_return");
+        assert_eq!(route_vat(d("-20000"), &[row("9", "1")]), "optional");
+        assert_eq!(route_vat(Decimal::ZERO, &[row("1b", "-5"), row("1a", "5")]), "required", "moved between emirates");
+        assert_eq!(route_vat(Decimal::ZERO, &[row("4", "100")]), "required", "zero-rated misreported");
+        assert_eq!(route_vat(Decimal::ZERO, &[row("4", "0")]), "next_return", "a nil row misreports nothing");
+        // Moved between emirates with a difference of its own: a disclosure, as in a return (`correction_checks`).
+        let shifted = |vat: &str| {
+            [
+                Row { box_id: "1a".into(), amount: d("1000"), vat: d("50"), ..Default::default() },
+                Row { box_id: "1b".into(), amount: d("-1000"), vat: d(vat), ..Default::default() },
+                Row { box_id: "9".into(), amount: d("-200"), vat: d("-10"), ..Default::default() },
+            ]
+        };
+        assert_eq!(route_vat(d("10"), &shifted("-50")), "required");
+        assert_eq!(route_vat(d("35"), &shifted("-25")), "next_return", "partly a new supply: a plain correction");
+        // Deregistered, its final return filed: no return is left to take AED 10,000.
+        assert_eq!(route("vat", d("10000.00"), &[row("1b", "1")], false), "required");
+        assert_eq!(route("vat", d("-500"), &[row("1b", "-1")], false), "optional");
     }
 
     #[test]
@@ -1169,6 +1301,37 @@ mod tests {
         });
         let down = corrected("ct", &sbr, &ct_rows("-400000"), YEAR, None);
         assert_eq!(shown(&down), ["-300000.00", "0.00", "0.00", "200000.00", "0.00", "0.00"]);
+    }
+
+    /// A transfer of a Tax Loss is at most what the corrected period has to give (Art. 38(2)(c)): a loss of 600,000, all
+    /// transferred, corrected by +400,000 leaves 200,000; the schedule says so and names the receiver, whose return
+    /// needs its own disclosure.
+    #[test]
+    fn a_disclosure_that_shrinks_a_transferred_loss_reduces_the_transfer() {
+        let r = crate::corporate_tax::Result {
+            taxable_person: true,
+            income_before_losses: d("-600000.00"),
+            loss_created: d("600000.00"),
+            losses_transferred: d("600000.00"),
+            zero_rate_band: d("375000.00"),
+            ..Default::default()
+        };
+        let mut filed = ct_filed(r);
+        let to = Uuid::now_v7();
+        let line = json!({ "direction": "out", "company": to, "name": "Falcon East LLC", "trn": null, "amount": "600000.00",
+                           "ownership": "100.00" });
+        filed["loss_transfers"] = json!({ "lines": [line], "received_used": "0", "received_unused": "0",
+                                          "transferred": "600000.00" });
+        let after = corrected("ct", &filed, &ct_rows("400000"), YEAR, None);
+        let t = &after["loss_transfers"];
+        assert_eq!(
+            (t["transferred"].as_str(), t["lines"][0]["amount"].as_str()),
+            (Some("200000.00"), Some("200000.00"))
+        );
+        let reduced = json!({ "company": to, "name": "Falcon East LLC", "trn": null, "filed": "600000.00",
+                              "corrected": "200000.00" });
+        assert_eq!(transfers_reduced(&filed, &after), [reduced]);
+        assert_eq!(transfers_reduced(&filed, &filed), Vec::<Value>::new());
     }
 
     /// R&D Tax Credits are never refunded (MD 24/2026 Art. 2(2)): 500,000 taxed 11,250, all of it paid by the credit,

@@ -397,7 +397,11 @@ from which the provider's receipts go to it, and archive the old one.
 - **Disputes.** A chargeback of a card payment recorded on an invoice (the dispute names the payment intent the
   receipt was recorded under) reopens the invoice: the line records a negative payment on it on the dispute's day
   (Dr 1100 Receivables / Cr clearing, "Payment reversed"), so the customer owes it again (reminders, statements,
-  ageing); undoing the line removes it. A dispute won pays it again the same way. It is not a credit note: the sale and
+  ageing); undoing the line removes it. A dispute won pays it again the same way. Each sync books disputes oldest
+  first (a day's chargebacks before its wins), so a chargeback and its win read together both book. A charge never
+  holds less than nothing nor more than its receipt: a chargeback whose dispute was won is undone only after the win's
+  line (`409 dispute_order`), and a chargeback of a charge whose overpayment was already refunded is left unmatched for
+  review (booked, the invoice would show paid while the customer owes it). It is not a credit note: the sale and
   its VAT stand (a debt never recovered is written off as a bad debt, [TAX-FILING.md](TAX-FILING.md)). A dispute of a
   charge with no such receipt (before the switch date, another currency) debits other expenses (7900) against
   clearing, and its win reverses that entry.
@@ -529,11 +533,11 @@ All under `/api/companies/:cid/bank`.
 | POST | `/accounts/:id/entries` | `{ date, amount, description, counterparty?, reference?, account? \| lines? \| expense? \| transfer_account_id? \| facility?, vat?, note?, einvoice_reason? }` | line (`201`) |
 | POST | `/accounts/:id/count` | `{ date, counted }` | `{ date, book, counted, difference, line }` (floats; `422 account: not_cash`) |
 | GET | `/accounts/:id/reconciliation?date&statement_balance` | – | the statement ([Reconciliation statements](#reconciliation-statements)); `422 account: aed_only \| cash_count` |
-| POST | `/accounts/:id/reconciliations` | `{ date, statement_balance }` | signed-off statement; `422 statement_balance: difference`, `date: not_after_last` |
+| POST | `/accounts/:id/reconciliations` | `{ date, statement_balance }` | signed-off statement; `422 statement_balance: difference`, `date: not_after_last`; `409 line_in_progress` |
 | GET | `/reconciliations?account_id`, `/reconciliations/:id?format` | – | statements / one (or its PDF, XLSX, CSV) |
 | POST | `/reconciliations/:id/reopen` | – | owner; `409 not_locked` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |
-| POST | `/transactions/:id/reset` | – | line (undoes payments); `409 already_reconciled` \| `period_locked` |
+| POST | `/transactions/:id/reset` | – | line (undoes payments); `409 already_reconciled` \| `period_locked` \| `reconciliation_locked` \| `dispute_order` \| `in_batch` |
 | POST | `/transactions/:id/ai` | – | `{ kind, account, expense?, confidence, notes }` |
 | POST | `/accept-suggestions` | `{ account_id? }` | `{ matched }` |
 | GET / POST / PUT / DELETE | `/rules[/:id]` | `{ contains, direction, conditions?: [{ field, op, value, to? }], any?, account_ids?, priority?, account?, vat?, dims? \| splits?: [{ account, percent? \| amount?, vat?, dims? }] \| supplier, supplier_id?, category, treatment, auto }` (`422 dims: invalid \| archived`, `splits.N.dims`) | rules (highest priority first) |
@@ -561,7 +565,11 @@ The cheque register and cheque books ([API.md](API.md#cheques)):
 | GET | `/bank/cheque-books/:id/calibration` | – | PDF |
 
 Sign-off calculates the reconciliation under the company write lock. A new line on or before that date rejects
-the whole import or feed batch (`409 reconciliation_locked`). Ask an owner to reopen before retrying.
+the whole import or feed batch (`409 reconciliation_locked`). Ask an owner to reopen before retrying. A sign-off
+waits for no line: while a line it covers is being matched or undone it answers `409 line_in_progress` (try again),
+and an undo that started while a sign-off covering its line was being saved stops with `409 reconciliation_locked`
+before it changes any document. A receipt in hand that a line deposited is the one entry that line stands for on its
+invoice: another receipt of the same invoice booked to the bank that day stays outstanding until its own line.
 
 ## Limits
 

@@ -329,7 +329,16 @@ async fn release(
             account: None,
             reason: req.reason,
         };
+        let before = s.doc.bad_debts().events;
         s.doc.retention_events.push(event);
+        // Dated before a payment, it makes that payment settle it instead of recovering a bad debt (or the reverse):
+        // the return of each day that moves must be open too, as when one is cancelled (Art. 64).
+        let after = s.doc.bad_debts().events;
+        let moved = |a: &[invoices::BadDebt], b: &[invoices::BadDebt]| {
+            a.iter().filter(|e| !b.contains(e)).map(|e| e.date).collect::<Vec<_>>()
+        };
+        let days = moved(&before, &after).into_iter().chain(moved(&after, &before));
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await?;
         invoices::save(&st, &ctx, &mut s).await?;
         ctx.audit(&st.db, "invoice.retention_released", json!({ "invoice_id": id, "event_id": eid })).await;
         return Ok(Json(with_state(s.to_json(None), &s, &docs)).into_response());

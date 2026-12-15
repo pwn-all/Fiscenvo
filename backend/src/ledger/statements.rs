@@ -498,7 +498,23 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
             p.lines.iter().zip(&accounts).filter(|(_, a)| cash(a)).map(|(l, _)| l.debit - l.credit).sum();
         let has_cash = accounts.iter().any(cash);
         // Interest or a dividend accrued (a receivable, shares): nothing received, a non-cash investing item (IAS 7.43).
+        // Only the interest is: taken from the assets the entry debits, in order, the rest (a sale on the same
+        // receivable) stays a working-capital change.
         let accrued = !has_cash && accounts.iter().any(interest_received);
+        let mut interest: Decimal = p
+            .lines
+            .iter()
+            .zip(&accounts)
+            .filter(|(_, a)| accrued && interest_received(a))
+            .map(|(l, _)| l.credit - l.debit)
+            .sum();
+        let mut accrual = vec![Decimal::ZERO; p.lines.len()];
+        for (i, (l, a)) in p.lines.iter().zip(&accounts).enumerate() {
+            if a.kind == AccountType::Asset && !cash(a) && interest > Decimal::ZERO {
+                accrual[i] = (l.debit - l.credit).min(interest).max(Decimal::ZERO);
+                interest -= accrual[i];
+            }
+        }
         // Cash that later clears such a receivable by journal or bank line is the interest received (investing), up to
         // what was accrued on it; a customer's payment of a document is not.
         let mut collected = vec![Decimal::ZERO; p.lines.len()];
@@ -507,7 +523,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
                 continue;
             }
             if accrued {
-                *accrued_on.entry(a.code.clone()).or_default() += l.debit - l.credit;
+                *accrued_on.entry(a.code.clone()).or_default() += accrual[i];
             } else if has_cash
                 && ["journal", "bank"].contains(&p.source)
                 && let Some(open) = accrued_on.get_mut(&a.code).filter(|o| **o > Decimal::ZERO)
@@ -532,8 +548,8 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
         let paid_asset = has_cash && p.source_id.is_some_and(|id| docs.purchases.contains(&id));
         let sold_asset = has_cash && p.source_id.is_some_and(|id| docs.sales.contains(&id));
         for (i, (l, a)) in p.lines.iter().zip(&accounts).enumerate() {
-            let v = l.credit - l.debit;
-            if cash(a) {
+            let v = l.credit - l.debit + accrual[i];
+            if cash(a) || (v.is_zero() && !accrual[i].is_zero()) {
                 continue;
             } else if !collected[i].is_zero() {
                 f.received += collected[i];
@@ -552,8 +568,6 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
                         f.received += v;
                     }
                 }
-            } else if accrued {
-                continue;
             } else if accrued_interest(a) {
                 f.paid_interest += v;
             } else if invested(a) {
@@ -1428,6 +1442,19 @@ mod tests {
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!(got, (d("100"), d("70")), "{full:?}");
         assert_eq!(amount(&full, "net_change", 0), d("170"));
+
+        // One journal books a sale and the interest on the same receivable: only the interest's 100 is the non-cash
+        // investing item; the sale's 1,000 stays a working-capital change, so operating nets to nil with no cash.
+        let mixed = vec![post("2027-01-31", "journal", &[("1100", "1100"), ("4000", "-1000"), ("4150", "-100")])];
+        let full = cash_flow(&c, &mixed, &q1, &Investing::default(), true);
+        let got = (amount(&full, "operating_activities", 0), amount(&full, "1100", 0), amount(&full, "net_change", 0));
+        assert_eq!(got, (Decimal::ZERO, d("-1000"), Decimal::ZERO), "{full:?}");
+        // Collected whole: the accrued 100 is interest received, the 1,000 the customer's payment.
+        let mut later = mixed.clone();
+        later.push(post("2027-04-10", "bank", &[("1010", "1100"), ("1100", "-1100")]));
+        let full = cash_flow(&c, &later, &q2, &Investing::default(), true);
+        let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
+        assert_eq!(got, (d("100"), d("1000")), "{full:?}");
     }
 
     /// A lease under IFRS 18 (IAS 7.17(e), 34A-34D as amended): the interest accrued on its liability each month and the

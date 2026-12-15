@@ -1067,8 +1067,32 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     let vd = ceo.ok("POST", &format!("{ct26}/disclosures"), Some(up)).await;
     assert_eq!(vd["difference"], "0.00", "{}", vd["after"]);
     assert_eq!(vd["rd_overused"], json!([{ "period_start": "2027-01-01", "amount": "78750.00" }]));
-    let (status, _) = ceo.call("DELETE", &format!("{base}/disclosures/{}", vd["id"].as_str().unwrap()), None).await;
-    assert!(status.is_success());
+    // Submitted, it leaves 2027 the 18,000: 2027's own disclosure, its income unchanged, uses that much and pays 78,750
+    // more; 2028 is left nothing.
+    let vid = vd["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
+    let submit = json!({ "reference": "VD-CT-26-2", "submitted_on": "2026-12-02" });
+    ceo.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit)).await;
+    let none = json!({ "rows": [{ "box": "taxable_income", "amount": "0" }], "reason": "R&D credit 2026 no longer leaves",
+                       "aware_on": "2026-12-02" });
+    let vd = ceo.ok("POST", &format!("{ct27}/disclosures"), Some(none)).await;
+    assert_eq!(
+        (
+            vd["after"]["rd"]["brought_forward"].as_str(),
+            vd["after"]["rd"]["used"].as_str(),
+            vd["after"]["payable"].as_str()
+        ),
+        (Some("18000.00"), Some("18000.00"), Some("263250.00")),
+        "{}",
+        vd["after"]
+    );
+    assert_eq!(vd["difference"], "78750.00");
+    let vid = vd["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
+    let submit = json!({ "reference": "VD-CT-27", "submitted_on": "2026-12-02" });
+    assert_eq!(ceo.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit)).await["status"], "submitted");
+    let none = (Some("0.00".to_string()), Some("0.00".to_string()), Some("281250.00".to_string()));
+    assert_eq!(used(&ceo.ok("GET", &ct28, None).await), none);
 }
 
 /// Submits a Corporate Tax disclosure changing the taxable income of the return at `ct` by `amount`, found and
