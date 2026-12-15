@@ -1673,10 +1673,11 @@ struct Range {
     to: Option<String>,
 }
 
-// Derived from the sealed membership on the tax point, so the client cannot set the flag.
+// Derived from the sealed membership on the supplier's date (`vat_group::Group::internal_purchase`), so the client
+// cannot set the flag.
 fn tagged(mut value: Value, ctx: &CompanyCtx, data: &ExpenseData, group: Option<&crate::vat_group::Group>) -> Value {
-    if let (Some(g), Some(day)) = (group, data.tax_point())
-        && g.internal(ctx.id, data.supplier_trn.as_deref(), day)
+    if let Some(g) = group
+        && g.internal_purchase(ctx.id, data)
     {
         value["intra_group"] = json!(true);
     }
@@ -2142,10 +2143,9 @@ pub(crate) async fn ensure_open(
     data: &ExpenseData,
     imported: Option<Date>,
 ) -> AppResult<()> {
-    if let Some(day) = data.tax_point()
-        && data.supplier_trn.is_some()
+    if data.supplier_trn.is_some()
         && data.parts().iter().any(|d| d.treatment != "out_of_scope")
-        && crate::vat_group::load(st, ctx).await?.is_some_and(|g| g.internal(ctx.id, data.supplier_trn.as_deref(), day))
+        && crate::vat_group::load(st, ctx).await?.is_some_and(|g| g.internal_purchase(ctx.id, data))
     {
         return Err(AppError::field("treatment", "out_of_scope"));
     }

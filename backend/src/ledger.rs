@@ -2365,9 +2365,19 @@ pub struct Sources {
 }
 
 pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
+    sources_in_group(st, ctx, None).await
+}
+
+/// `sources` for a VAT group member when loaded by its representative (`group`), so deferred input VAT uses the
+/// group's setting and filed returns (`filings::deferrals`).
+pub(crate) async fn sources_in_group(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    group: Option<(&CompanyCtx, &crate::vat_group::Member)>,
+) -> AppResult<Sources> {
     let LedgerSettings { accounts: custom, closed_capital_vat, .. } = settings(st, ctx).await?;
     // Input VAT deferred until verified sits in 1310 until released (B177; `filings::deferrals`).
-    let windows = Box::pin(crate::filings::deferrals(st, ctx)).await?;
+    let windows = Box::pin(crate::filings::deferrals(st, ctx, group)).await?;
     let booked = |list: Vec<StoredExpense>| {
         list.into_iter()
             .map(|mut e| {
@@ -2897,7 +2907,15 @@ pub struct Books {
 
 impl Books {
     pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
-        Ok(Self { chart: Chart::load(st, ctx).await?, src: sources(st, ctx).await? })
+        Self::load_in_group(st, ctx, None).await
+    }
+
+    pub(crate) async fn load_in_group(
+        st: &AppState,
+        ctx: &CompanyCtx,
+        group: Option<(&CompanyCtx, &crate::vat_group::Member)>,
+    ) -> AppResult<Self> {
+        Ok(Self { chart: Chart::load(st, ctx).await?, src: sources_in_group(st, ctx, group).await? })
     }
 
     pub fn profit_and_loss(&self, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {

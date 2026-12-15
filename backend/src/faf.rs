@@ -473,6 +473,8 @@ struct Built {
     snap: Option<VatSnapshot>,
     rows: Vec<Listed>,
     postings: Vec<ledger::Posting>,
+    /// A VAT group's file: every member whose documents it lists (`vat_group::participants`), else none.
+    members: Vec<CompanyCtx>,
 }
 
 /// A row of the purchase or supply listing: its listing (`PURC`, `SUPP`), invoice number and line as written, and its
@@ -511,12 +513,13 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         }
     }
     let mut result = build_for(st, ctx, from, to, group.as_ref()).await?;
-    if let Some((g, _)) = group {
+    if let Some((g, members)) = group {
         result.summary["group_trn"] = json!(g.trn);
         if summaries.iter().any(|m| m["summary"]["ok"] != true) {
             result.summary["ok"] = json!(false)
         }
         result.summary["members"] = json!(summaries);
+        result.members = members;
     }
     Ok(result)
 }
@@ -759,6 +762,8 @@ async fn build_for(
     // box 1 like the return. The relief itself is the return's adjustment column, which the listing does not carry.
     for r in snap.bad_debts.iter().filter(|r| !r.event.written_off) {
         (reported_vat, s_vat, s_count) = (reported_vat + r.event.vat, s_vat + r.event.vat, s_count + 1);
+        let number = text(&r.number, 50);
+        listed.push(Listed { listing: "SUPP", number, line: 1, source: Some(r.invoice), invoice_line: None });
         out += &row(vec![
             text(&r.customer, 100),
             text(r.trn.as_deref().unwrap_or(""), 15),
@@ -778,8 +783,8 @@ async fn build_for(
     out += &row(vec!["SuppDataEnd".into(), money(s_net), money(s_vat), s_count.to_string()]);
 
     // 4. General ledger.
-    let (gl, ledger, [accrual, postings]) =
-        gl_table(st, ctx, from, to, group.map(|(_, members)| members.as_slice())).await?;
+    let (gl, ledger, [accrual, postings], accrual_expenses) =
+        gl_table(st, ctx, from, to, group.map(|(g, members)| (g, members.as_slice()))).await?;
     out += &gl;
 
     // Reconciliation with the VAT return of the same dates and with the trial balance.
@@ -821,7 +826,9 @@ async fn build_for(
         json!({ "listed": round2(rc_vat), "return": round2(return_rc), "ok": round2(rc_vat) == round2(return_rc) });
     let ids = snap.invoices.iter().map(|s| s.id).chain(snap.expenses.iter().map(|e| e.id)).collect();
     let corrections: Vec<filings::Correction> = snap.corrections.iter().map(|(_, c)| c.clone()).collect();
-    let entered = filings::entered(&snap.figures, &corrections, ledger::settings(st, ctx).await?.basis);
+    let basis = ledger::settings(st, ctx).await?.basis;
+    let entered =
+        filings::entered(&snap.figures, &corrections, basis, snap.members_recovered, accrual_expenses.as_ref());
     let vat_accounts = filings::vat_accounts((&accrual, &postings), (from, to), &ids, &snap.figures, entered);
     let file_errors = verify(&out);
     let file_ok = file_errors.is_empty();
@@ -844,7 +851,7 @@ async fn build_for(
         "ok": supplies_ok && purchases_ok && ledger_ok && file_ok && reverse_charge["ok"] == true,
         "warnings": warnings,
     });
-    Ok(Built { csv: out, summary, snap: Some(snap), rows: listed, postings })
+    Ok(Built { csv: out, summary, snap: Some(snap), rows: listed, postings, members: Vec::new() })
 }
 
 /// A correction of an earlier return as a listing row (purchase listing when `purchase`), coded `OA` or `IA`.
@@ -904,15 +911,25 @@ async fn gl_table(
     ctx: &CompanyCtx,
     from: Date,
     to: Date,
-    members: Option<&[CompanyCtx]>,
-) -> AppResult<(String, Value, [Vec<ledger::Posting>; 2])> {
+    group: Option<(&crate::vat_group::Group, &[CompanyCtx])>,
+) -> AppResult<(String, Value, [Vec<ledger::Posting>; 2], Option<HashSet<Uuid>>)> {
     let (mut g_debit, mut g_credit, mut g_count) = (Decimal::ZERO, Decimal::ZERO, 0usize);
     let mut gl = Vec::new();
     let (mut all, mut held, mut balanced) = (vec![], vec![], true);
-    for (i, ctx) in members.unwrap_or(std::slice::from_ref(ctx)).iter().enumerate() {
-        let prefix = if members.is_some() { format!("M{}-", i + 1) } else { String::new() };
-        let books = Books::load(st, ctx).await?;
-        let basis = ledger::settings(st, ctx).await?.basis;
+    let rep_basis = ledger::settings(st, ctx).await?.basis;
+    let (mut mixed, mut accrual_expenses) = (false, HashSet::new());
+    let list = group.map_or(std::slice::from_ref(ctx), |(_, members)| members);
+    for (i, c) in list.iter().enumerate() {
+        let prefix = if group.is_some() { format!("M{}-", i + 1) } else { String::new() };
+        let filer = group.and_then(|(g, _)| g.member(c.id)).filter(|_| c.id != ctx.id).map(|m| (ctx, m));
+        let books = Books::load_in_group(st, c, filer).await?;
+        let basis = ledger::settings(st, c).await?.basis;
+        if basis != rep_basis {
+            mixed = true;
+        }
+        if basis == ledger::Basis::Accrual {
+            accrual_expenses.extend(books.expenses().iter().map(|e| e.id));
+        }
         let postings = books.postings(basis);
         // Reversed purchases too: the General Ledger keeps their entries and the reversal.
         let purchases = || books.expenses().iter().chain(books.reversed());
@@ -971,19 +988,31 @@ async fn gl_table(
     }
     out += &row(vec!["GLDataEnd".into(), money(g_debit), money(g_credit), g_count.to_string(), "AED".into()]);
     let ok = g_debit == g_credit && balanced;
-    Ok((out, json!({ "lines": g_count, "debit": round2(g_debit), "credit": round2(g_credit), "ok": ok }), [all, held]))
+    Ok((
+        out,
+        json!({ "lines": g_count, "debit": round2(g_debit), "credit": round2(g_credit), "ok": ok }),
+        [all, held],
+        mixed.then_some(accrual_expenses),
+    ))
 }
 
 /// The VAT (or Excise) audit file of `[from, to]`, its name and its seal, for the tax archive (`return_file::archive`).
+/// `own_books`: the company's own documents and ledger, a VAT group member's too (closing its books), rather than its
+/// group's return's (filing it: `build`).
 pub(crate) async fn file(
     st: &AppState,
     ctx: &CompanyCtx,
     from: Date,
     to: Date,
     excise: bool,
+    own_books: bool,
 ) -> AppResult<(String, String, String)> {
     let q = RangeIn { from: from.to_string(), to: to.to_string() };
-    let b = if excise { build_excise(st, ctx, &q).await? } else { build(st, ctx, &q).await? };
+    let b = match (excise, own_books) {
+        (true, _) => build_excise(st, ctx, &q).await?,
+        (false, true) => build_for(st, ctx, from, to, None).await?,
+        (false, false) => build(st, ctx, &q).await?,
+    };
     let trn = if excise {
         excise::load_profile(st, ctx).await?.trn
     } else {
@@ -1024,9 +1053,13 @@ async fn master_files(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Que
     let (from, to) = range(&q)?;
     let snap = b.snap.as_ref().expect("the VAT file");
     let profile = ctx.profile(&st.db).await?;
-    let profiles = crate::suppliers::load_all(&st, &ctx).await?;
-    let all_items: HashMap<Uuid, items::Item> =
-        items::load_items(&st, &ctx).await?.into_iter().map(|i| (i.id, i)).collect();
+    // A VAT group's file lists every member's documents: their suppliers and items too, under the group's TRN.
+    let (mut profiles, mut all_items) = (Vec::new(), HashMap::new());
+    for c in if b.members.is_empty() { std::slice::from_ref(&ctx) } else { b.members.as_slice() } {
+        profiles.extend(crate::suppliers::load_all(&st, c).await?);
+        all_items.extend(items::load_items(&st, c).await?.into_iter().map(|i| (i.id, i)));
+    }
+    let trn = b.summary["group_trn"].as_str().map(String::from).or(profile.trn.clone());
     // The general ledger's transaction ids as `gl_table` numbers them: every posting in order, from 1.
     let mut gl: HashMap<Uuid, Vec<String>> = HashMap::new();
     for (n, p) in b.postings.iter().enumerate() {
@@ -1128,7 +1161,7 @@ async fn master_files(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Que
             text(&entries, 250),
         ]));
     }
-    let mut out = company_table(&profile, profile.trn.as_deref(), from, to);
+    let mut out = company_table(&profile, trn.as_deref(), from, to);
     // Parties by name, then id; products by code, then id.
     let mut table = |start: &str, end: &str, rows: BTreeMap<String, Vec<String>>, sort: usize| {
         let mut rows: Vec<(String, Vec<String>)> = rows.into_iter().collect();
@@ -1154,7 +1187,7 @@ async fn master_files(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Que
         "suppliers": counts[0], "customers": counts[1], "products": counts[2], "rows": xref.len(),
         "file": { "ok": errors.is_empty(), "problems": errors.len(), "errors": errors.into_iter().take(50).collect::<Vec<_>>() },
     });
-    let trn = profile.trn.unwrap_or_else(|| "FAF".into());
+    let trn = trn.unwrap_or_else(|| "FAF".into());
     let name = format!("{trn}_FAF_master_{}_{}.csv", q.from.trim(), q.to.trim());
     ctx.audit(&st.db, "faf.master_files_exported", json!({ "from": q.from, "to": q.to })).await;
     let seal = crate::return_file::faf_seal(&crate::return_file::key(&st.db).await?, out.as_bytes());
@@ -1359,7 +1392,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
             + corrected_supplies;
 
     // 4. General ledger.
-    let (gl, ledger, _) = gl_table(st, ctx, from, to, None).await?;
+    let (gl, ledger, _, _) = gl_table(st, ctx, from, to, None).await?;
     out += &gl;
 
     // 5. Stock File: per excise good and location, the balance at the start of the period, then every
@@ -1510,7 +1543,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
         "ok": purchases_ok && supplies_ok && stock_ok && file_ok && ledger["ok"] == true,
         "warnings": warnings,
     });
-    Ok(Built { csv: out, summary, snap: None, rows: Vec::new(), postings: Vec::new() })
+    Ok(Built { csv: out, summary, snap: None, rows: Vec::new(), postings: Vec::new(), members: Vec::new() })
 }
 
 async fn excise_check(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<RangeIn>) -> AppResult<Json<Value>> {

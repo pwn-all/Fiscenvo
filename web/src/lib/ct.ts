@@ -1,5 +1,6 @@
 // Transfer pricing disclosure, Qualifying Free Zone Person revenue and Tax Groups
 // (docs/CORPORATE-TAX.md; backend transfer_pricing.rs, qfzp.rs, tax_group.rs).
+import { sumAmounts } from './calc.ts';
 
 export const TP_TYPES = ['goods', 'services', 'intellectual_property', 'interest', 'assets', 'liabilities', 'other', 'dividends'] as const;
 export type TpType = (typeof TP_TYPES)[number];
@@ -222,6 +223,17 @@ export type CtResult = {
 	payable: string;
 	warnings: string[];
 };
+/** A member's row of the group computation as the server works it out (tax_group.rs `compute`): what the group
+ * removes (intercompany costs less income) and its adjustments, the rest of its contribution (add-backs kept, exempt
+ * income, deductions, participations, the realisation basis, downward transfer pricing), so the row adds up. */
+export function memberRow(m: Pick<TaxGroupMember, 'accounting_income' | 'eliminated_income' | 'eliminated_costs' | 'contribution'>): { removed: string; adjustments: string } {
+	const neg = (x: string) => {
+		const s = x.trim();
+		return s.startsWith('-') ? s.slice(1) : `-${s}`;
+	};
+	const removed = sumAmounts([m.eliminated_costs, neg(m.eliminated_income)]);
+	return { removed, adjustments: sumAmounts([m.contribution, neg(m.accounting_income), neg(removed)]) };
+}
 export type TaxGroupReport = {
 	group: { id: string; name: string; companies: string[]; year_end_month: number; tax_group?: TaxGroupDef | null };
 	period: { start: string; end: string; due: string };
