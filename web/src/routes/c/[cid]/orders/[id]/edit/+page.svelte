@@ -42,7 +42,7 @@
 <div class="page">
 	<div class="page-head">
 		<div class="stack tight">
-			<a href="/c/{cid}/orders/{id}" class="small">← {order?.number ?? t('so.title')}</a>
+			<a href="/c/{cid}/orders/{id}" class="small"><span class="back-arrow">←</span> {order?.number ?? t('so.title')}</a>
 			<h1>{t('so.edit')}</h1>
 		</div>
 	</div>

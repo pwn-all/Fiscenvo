@@ -260,7 +260,7 @@
 	{:else}
 		<div class="page-head no-print">
 			<div class="stack tight">
-				<a href="/c/{cid}/orders" class="small">← {t('so.title')}</a>
+				<a href="/c/{cid}/orders" class="small"><span class="back-arrow">←</span> {t('so.title')}</a>
 				<div class="row wrap">
 					<h1 class="mono">{order.number}</h1>
 					<span class="badge {ORDER_TONE[order.status]}">{tc('sos', order.status)}</span>

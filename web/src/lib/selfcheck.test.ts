@@ -1954,3 +1954,16 @@ test('R&D claim: a line per pre-approved project, blanks as 0, nothing when all 
 	c.projects[0].subcontracting = '12.345';
 	assert.deepEqual(rdErrors(c, (v) => isDecimal(decimalInput(v), 2)), { 'ct.rd.projects.0.subcontracting': 'invalid_decimal' });
 });
+
+import { checkLinks } from './types.ts';
+test('return checks open what they list: bank lines, earlier excise months, purchases, sales; each once', () => {
+	const c = 'c1';
+	assert.deepEqual(checkLinks(c, 'bank_income_zero_rated', ['b1', 'b1', 'b2']), ['/c/c1/bank?line=b1', '/c/c1/bank?line=b2'], 'a split bank line once');
+	assert.deepEqual(checkLinks(c, 'bank_income', ['b1']), ['/c/c1/bank?line=b1']);
+	assert.deepEqual(checkLinks(c, 'excise_correction_needs_voluntary_disclosure', ['2026-05-01']), ['/c/c1/tax/excise/2026-05-01']);
+	assert.deepEqual(checkLinks(c, 'correction_needs_voluntary_disclosure', ['2026-01-01']), ['/c/c1/tax/vat/2026-01-01']);
+	assert.deepEqual(checkLinks(c, 'input_tax_recovered_late', ['e1']), ['/c/c1/expenses?open=e1']);
+	assert.deepEqual(checkLinks(c, 'excise_deduction_evidence_missing', ['i1', 'i1']), ['/c/c1/invoices/i1'], 'one link per document');
+	assert.deepEqual(checkLinks(c, 'income_outside_documents', ['j1', 'j2']), ['/c/c1/accounting?tab=journal']);
+	assert.equal(checkLinks(c, 'drafts_in_period', Array.from({ length: 12 }, (_, i) => `s${i}`)).length, 10);
+});

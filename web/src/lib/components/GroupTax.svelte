@@ -3,6 +3,7 @@
 	// "VAT groups"), and the intercompany reconciliation with purchase drafts for the buyer (docs/CONSOLIDATION.md).
 	import { get, post, put } from '#lib/api.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, date } from '#lib/format.ts';
 	import Field from './Field.svelte';
@@ -54,6 +55,8 @@
 	});
 
 	async function save() {
+		// The registration, its representative and each member's dates are kept as recorded (vat_group.rs `put`).
+		if (!(await ask({ title: t('vg.confirm_q'), body: t('vg.confirm_body', { trn: form.trn.trim(), name: nameOf(form.representative) }), confirm: t('common.save') }))) return;
 		busy = true;
 		errs = {};
 		try {

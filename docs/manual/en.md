@@ -1826,10 +1826,10 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
 3. Fiscenvo shows the figures previously declared and the corrected ones, the tax difference, the deadline and the
    penalty: 1% of the difference for each month or part since the return's due date, 15% more if the FTA had
    already notified a tax audit.
-4. An owner or admin approves it, you file it on EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then
-   choose **Record as submitted** with the EmaraTax reference. It is final from then on: its tax is due 20 business
-   days later and appears in the FTA account, the penalty is booked on 7370 Tax penalties, and a later return cannot
-   correct the same box again.
+4. An owner or admin approves it (after a confirmation; changes not saved yet are saved first), you file it on
+   EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then choose **Record as submitted** with the
+   EmaraTax reference. It is final from then on: its tax is due 20 business days later and appears in the FTA
+   account, the penalty is booked on 7370 Tax penalties, and a later return cannot correct the same box again.
 
 Tax → **Disclosures** lists them all.
 

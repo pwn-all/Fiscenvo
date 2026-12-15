@@ -464,6 +464,16 @@
 		if (await act(label, fn, okText)) loadRecord();
 		else await reload();
 	}
+	/** Live transmission to the ASP reaches the buyer and the FTA and cannot be undone: asked first. */
+	async function submitEinvoice() {
+		if (!(await ask({ title: t('mnd.submit_q'), body: t('mnd.submit_body'), confirm: t('view.submit') }))) return;
+		await einvoiceAct('submit', () => post<Invoice>(`${base}/submit`), t('view.submitted_toast'));
+	}
+	/** An excluded transaction sent by choice follows the e-invoicing rules from then on (MD 243/2025 Art. 4(3)): asked. */
+	async function sendVoluntarily() {
+		if (!(await ask({ title: t('mnd.voluntary_q'), body: t('mnd.voluntary_body'), confirm: t('mnd.send_voluntarily') }))) return;
+		await einvoiceAct('submit', () => post<Invoice>(`${base}/submit?voluntary=true`), t('view.submitted_toast'));
+	}
 	/** After a hand-over that failed the document changed all the same (queued, with the attempt): show it. */
 	async function reload() {
 		try {
@@ -560,9 +570,9 @@
 	{:else}
 		<div class="page-head no-print">
 			<div class="stack tight">
-				<a href="/c/{cid}/invoices{inv.kind === 'invoice' ? '' : `?kind=${inv.kind}`}" class="small">← {t('inv.title')}</a>
+				<a href="/c/{cid}/invoices{inv.kind === 'invoice' ? '' : `?kind=${inv.kind}`}" class="small"><span class="back-arrow">←</span> {t('inv.title')}</a>
 				<div class="row">
-					<h1 class="mono">{title}</h1>
+					<h1 class="mono" dir="ltr">{title}</h1>
 					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} debitNote={!!inv.debit_note} creditNote={sbCredit} deemed={inv.deemed} />
 					{#if inv.b2c}<span class="badge info">{t('b2c.badge')}</span>{/if}
 					{#if inv.deposit}<span class="badge accent">{t('dep.badge')}</span>{/if}
@@ -595,7 +605,7 @@
 							<button class="btn" onclick={() => note('credit')} disabled={!!busy}><Icon name="receipt" size={18} />{t('sb.credit_note')}</button>
 						{/if}
 						{#if canSubmit}
-							<button class="btn primary" onclick={() => einvoiceAct('submit', () => post<Invoice>(`${base}/submit`), t('view.submitted_toast'))} disabled={!!busy}>
+							<button class="btn primary" onclick={submitEinvoice} disabled={!!busy}>
 								<Icon name="send" size={18} />{busy === 'submit' ? t('common.loading') : t('view.submit')}
 							</button>
 						{/if}
@@ -678,7 +688,7 @@
 							<p class="small muted">{t('b2c.issued')}</p>
 						{:else if inv.raised_by_buyer}
 							<!-- Our customer raised it under self-billing: its e-invoice is the one received, sent by the customer. -->
-							<p class="row wrap small"><span class="badge accent">{t('ei.raised_badge')}</span><span class="muted mono">{inv.raised_by_buyer.number}</span></p>
+							<p class="row wrap small"><span class="badge accent">{t('ei.raised_badge')}</span><span class="muted mono" dir="ltr">{inv.raised_by_buyer.number}</span></p>
 						{:else}
 							{@const e = inv.einvoice}
 							<p class="row wrap small">
@@ -706,7 +716,7 @@
 									<span>{t('mnd.excluded_note', { reason: tc('mnd.excl', inv.einvoice_excluded ?? '') })}</span>
 									{#if canWrite() && !inv.imported_cutover}
 										<div class="row">
-											<button class="btn sm" onclick={() => einvoiceAct('submit', () => post<Invoice>(`${base}/submit?voluntary=true`), t('view.submitted_toast'))} disabled={!!busy}>
+											<button class="btn sm" onclick={sendVoluntarily} disabled={!!busy}>
 												{t('mnd.send_voluntarily')}
 											</button>
 										</div>
@@ -725,8 +735,8 @@
 						{/if}
 						{#if reportedOnly}<p class="alert info small" role="status">{reportedOnly}</p>{/if}
 						<dl class="kv small">
-							{#if inv.einvoice.asp_ref}<dt>{t('view.asp_ref')}</dt><dd class="mono">{inv.einvoice.asp_ref}</dd>{/if}
-							{#if inv.uuid}<dt>{t('view.uuid')}</dt><dd class="mono">{inv.uuid}</dd>{/if}
+							{#if inv.einvoice.asp_ref}<dt>{t('view.asp_ref')}</dt><dd class="mono"><span dir="ltr">{inv.einvoice.asp_ref}</span></dd>{/if}
+							{#if inv.uuid}<dt>{t('view.uuid')}</dt><dd class="mono"><span dir="ltr">{inv.uuid}</span></dd>{/if}
 							{#if inv.type_code}<dt>{t('view.type_code')}</dt><dd class="mono">{inv.type_code}</dd>{/if}
 							{#if inv.issued_at}<dt>{t('status.issued')}</dt><dd>{dateTime(inv.issued_at)}</dd>{/if}
 							{#if inv.replaces}<dt>{t('einv.replaces')}</dt><dd><a href="/c/{cid}/invoices/{inv.replaces}">{t('einv.open')}</a></dd>{/if}

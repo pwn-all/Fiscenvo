@@ -191,7 +191,7 @@ filing reference stay encrypted.
 | Box | Source in the app |
 | --- | ----------------- |
 | 1a–1g | Standard-rated (`S`) sales and credit notes, each in the box of the emirate of the establishment that made the supply ([Emirate of each sale](#emirate-of-each-sale)), sales of fixed assets on an invoice line included ([LEDGER.md](LEDGER.md#selling-a-fixed-asset); zero-rated ones in box 4, exempt ones in box 5). Credit notes reduce the amounts. Profit margin scheme sales (`N`): the selling price less the VAT on the margin in the amount column, that VAT in the VAT column (FTA guide VATGPM1, January 2026, section 6.2). Adjustment column: the [bad debt relief](#bad-debt-relief) of write-offs dated in the period (VAT only, negative, added by the app) plus your own entry (negative values only); the VAT of a bad debt recovered is in the VAT column. |
-| 2 | Tourist refunds. **Prefilled by EmaraTax** from the scheme's operator. A retailer in the Tax Refunds for Tourists Scheme (setting above) enters the amount and VAT as the portal shows them, zero or negative (`prefilled["2"]`); they lower boxes 8, 12 and 14. Without the setting box 2 is 0 and an entry is refused (`422 prefilled.2: invalid`). |
+| 2 | Tourist refunds. **Prefilled by EmaraTax** from the scheme's operator. A retailer in the Tax Refunds for Tourists Scheme (setting above) enters the amount and VAT as the portal shows them, zero or negative (`prefilled["2"]`); they lower boxes 8, 12 and 14. Without the setting box 2 is 0 and an entry is refused (`422 prefilled.2: invalid`); a figure entered while the setting was on stays on its return. |
 | 3 | Expenses with treatment *reverse charge* (imported services, domestic reverse-charge purchases): self-assessed VAT. |
 | 4 | Zero-rated (`Z`) sales, and income booked from a bank line as zero-rated ([Income outside invoices](#income-outside-invoices)). |
 | 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (the default, e.g. deposit interest). |
@@ -1087,7 +1087,8 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   12). 10,001 on a return due 28 April 2026, disclosed 1 July: three months, 300.03; 12,000 disclosed 20 August: four
   months, 480.
 - **Workflow.** Accountants prepare and change drafts; owners and admins approve and record the submission (EmaraTax
-  reference and date): it is final from then on. Its tax is due 20 Business Days after the submission and goes into
+  reference and date): it is final from then on. *Approve* asks first and saves the form as shown, so what is approved
+  is what was on screen. Its tax is due 20 Business Days after the submission and goes into
   the [FTA account](#fta-account), where late payment then runs.
 - **Books.** On its submission day the disclosure books the tax difference against the account it names (an expense
   account; none when the books already hold the right figures, as after filing approved figures that differed from

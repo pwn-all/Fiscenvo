@@ -133,7 +133,7 @@
 <div class="page stack">
 	<div class="page-head">
 		<div class="stack tight">
-			<a href="/c/{cid}/accounting" class="small">← {t('lg.title')}</a>
+			<a href="/c/{cid}/accounting" class="small"><span class="back-arrow">←</span> {t('lg.title')}</a>
 			<h1>{t('fc.title')}</h1>
 			<p class="muted small">{t('fc.intro')}</p>
 		</div>

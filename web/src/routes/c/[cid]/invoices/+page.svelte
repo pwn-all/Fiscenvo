@@ -97,10 +97,11 @@
 	// What is left to do about e-invoices and the penalties at stake (Cabinet Decision 173/2026), with the e-invoice filters.
 	type Worklist = { live_from: string | null; counts: Record<'to_send' | 'late' | 'refused' | 'unconfirmed', number>; exposure: { total_aed: string } };
 	let worklist = $state<Worklist | null>(null);
+	const loadWorklist = (id: string) => get<Worklist>(`/api/companies/${id}/einvoices/worklist`).then((w) => (worklist = w), () => (worklist = null));
 	$effect(() => {
 		const id = cid;
 		if (!filter.startsWith('einvoice_')) return;
-		untrack(() => get<Worklist>(`/api/companies/${id}/einvoices/worklist`).then((w) => (worklist = w), () => (worklist = null)));
+		untrack(() => loadWorklist(id));
 	});
 	/** Not sent yet, waiting in the queue, or only validated in a sandbox or test service. */
 	const sendable = (i: InvoiceSummary) =>
@@ -124,6 +125,7 @@
 		} finally {
 			sending = false;
 			load(cid, kind);
+			loadWorklist(cid);
 		}
 	}
 

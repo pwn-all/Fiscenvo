@@ -6,6 +6,7 @@
 	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
 	import type { InboundDetail, InboundSummary } from '#lib/inbound.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -84,7 +85,7 @@
 			if (conv.category) body.category = conv.category;
 			if (conv.treatment) body.treatment = conv.treatment;
 			if (detail.blocking?.length) body.confirm = conv.confirm.trim();
-			if (detail.parsed && detail.parsed.currency !== 'AED' && conv.exchange_rate) body.exchange_rate = conv.exchange_rate;
+			if (detail.parsed && detail.parsed.currency !== 'AED' && conv.exchange_rate.trim()) body.exchange_rate = decimalInput(conv.exchange_rate).trim();
 			if (detail.purchase_order && conv.bill_po) body.purchase_order_id = detail.purchase_order.id;
 			// A document our customer raised for us is booked as our sale: no purchase options apply.
 			if (detail.raised_by_buyer) for (const k of ['category', 'treatment', 'exchange_rate', 'purchase_order_id']) delete body[k];
@@ -101,7 +102,9 @@
 	}
 
 	async function dismiss() {
-		if (!detail) return;
+		// A dismissed document stays listed but can never be booked: no undo.
+		if (!detail || !(await ask({ title: t('inb.dismiss_q'), body: t('inb.dismiss_body'), confirm: t('inb.dismiss'), danger: true }))) return;
+		busy = 'dismiss';
 		try {
 			await post(`${base}/inbound/${detail.id}/dismiss`);
 			open = false;
@@ -109,6 +112,8 @@
 			await load();
 		} catch (e) {
 			toastError(e);
+		} finally {
+			busy = '';
 		}
 	}
 
@@ -211,7 +216,7 @@
 								<span class="grow stack tight">
 									<span class="strong">{d.supplier_name ?? d.filename ?? t('inbst.invalid')}</span>
 									<span class="small muted">
-										{#if d.number}<span class="mono">{d.number}</span>{' · '}{/if}{d.issue_date ? date(d.issue_date) : dateTime(d.received_at)}{' · '}{d.source === 'inbox' ? t('inb.source_inbox') : d.source === 'supplier' ? t('sup.from_portal') : d.source === 'asp' ? t('mnd.source_asp') : d.source === 'email' ? `${t('wf.in.email_copy')} · ${d.sender ?? ''}` : t('inb.source_upload')}
+										{#if d.number}<span class="mono" dir="ltr">{d.number}</span>{' · '}{/if}{d.issue_date ? date(d.issue_date) : dateTime(d.received_at)}{' · '}{d.source === 'inbox' ? t('inb.source_inbox') : d.source === 'supplier' ? t('sup.from_portal') : d.source === 'asp' ? t('mnd.source_asp') : d.source === 'email' ? `${t('wf.in.email_copy')} · ${d.sender ?? ''}` : t('inb.source_upload')}
 									</span>
 									<span class="row tight-row">
 										<span class="badge {tone[d.status]}">{tc('inbst', d.status)}</span>
@@ -371,7 +376,7 @@
 			<div class="row between">
 				<span class="row">
 					{#if detail.status !== 'invalid' || detail.error}<button class="btn ghost" onclick={downloadXml}><Icon name="download" size={18} />{t('inb.download')}</button>{/if}
-					{#if (detail.status === 'ready' || detail.status === 'invalid') && canWrite()}<button class="btn ghost" onclick={dismiss}>{t('inb.dismiss')}</button>{/if}
+					{#if (detail.status === 'ready' || detail.status === 'invalid') && canWrite()}<button class="btn ghost" onclick={dismiss} disabled={!!busy}>{t('inb.dismiss')}</button>{/if}
 				</span>
 				{#if detail.status === 'converted' && detail.expense_id}
 					<a class="btn primary" href="/c/{cid}/expenses?open={detail.expense_id}">{t('inb.open_expense')}</a>

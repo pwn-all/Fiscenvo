@@ -226,7 +226,9 @@ export const en = {
 	'exp.rematch_hint': 'A bank line paid this purchase. The corrected copy must keep its amount and supplier.',
 	'lg.role.7370': 'Tax penalties',
 	'lg.src.disclosure': 'Voluntary disclosure',
-	'lg.tab.close': 'Close'
+	'lg.tab.close': 'Close',
+	'vd.approve_q': 'Approve this disclosure?',
+	'vd.approve_body': 'The figures and the reason as shown are saved and approved. Then submit the disclosure on EmaraTax and record the submission here.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -453,5 +455,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'exp.rematch_hint': 'تم دفع ثمن هذا الشراء من حساب مصرفي. يجب أن تحتفظ النسخة المصححة بالمبلغ والمورد.',
 	'lg.role.7370': 'الغرامات الضريبية',
 	'lg.src.disclosure': 'الإفصاح الطوعي',
-	'lg.tab.close': 'إغلاق'
+	'lg.tab.close': 'إغلاق',
+	'vd.approve_q': 'Approve this disclosure?',
+	'vd.approve_body': 'The figures and the reason as shown are saved and approved. Then submit the disclosure on EmaraTax and record the submission here.',
 };

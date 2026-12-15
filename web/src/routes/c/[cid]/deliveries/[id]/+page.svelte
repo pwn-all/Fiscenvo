@@ -232,9 +232,9 @@
 		<div class="page-head no-print">
 			<div class="stack tight">
 				{#if note.sales_order_id}
-					<a href="/c/{cid}/orders/{note.sales_order_id}" class="small">← {note.order_number}</a>
+					<a href="/c/{cid}/orders/{note.sales_order_id}" class="small"><span class="back-arrow">←</span> {note.order_number}</a>
 				{:else}
-					<a href="/c/{cid}/deliveries" class="small">← {t('dlv.title')}</a>
+					<a href="/c/{cid}/deliveries" class="small"><span class="back-arrow">←</span> {t('dlv.title')}</a>
 				{/if}
 				<div class="row wrap">
 					<h1 class="mono">{note.number}</h1>

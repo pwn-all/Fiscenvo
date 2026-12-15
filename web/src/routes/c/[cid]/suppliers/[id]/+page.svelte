@@ -159,7 +159,7 @@
 	{:else}
 		<div class="page-head">
 			<div class="stack tight">
-				<a href="/c/{cid}/suppliers" class="small">← {t('sup.title')}</a>
+				<a href="/c/{cid}/suppliers" class="small"><span class="back-arrow">←</span> {t('sup.title')}</a>
 				<h1>{supplier.name}</h1>
 				<p class="muted small">{[supplier.trn, supplier.email].filter(Boolean).join(' · ')}</p>
 			</div>

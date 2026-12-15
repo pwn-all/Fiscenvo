@@ -2519,6 +2519,12 @@ async fn reverse_and_re_enter_a_reconciled_purchase() {
     let item =
         |r: &Value, k: &str| r["items"].as_array().unwrap().iter().find(|x| x["key"] == k).unwrap()["ok"].clone();
     assert_eq!((item(&r, "adjusting_entries_only"), r["conforming"].clone()), (json!(false), json!(false)));
+    // Each item links to the page showing it: the build and the signing key are on Settings → Preferences.
+    let href = |k: &str| r["items"].as_array().unwrap().iter().find(|x| x["key"] == k).unwrap()["href"].clone();
+    let company = base.replace("/api/companies/", "/c/");
+    for k in ["official_build", "vendor_metadata"] {
+        assert_eq!(href(k), json!(format!("{company}/settings?tab=preferences")), "{k}");
+    }
     b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
     assert_eq!(item(&b.ok("GET", &format!("{base}/certification"), None).await, "adjusting_entries_only"), json!(true));
     // A company created with it on (the web app's onboarding, for a registrant).

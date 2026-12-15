@@ -71,6 +71,8 @@ export const en = {
 	'inbchk.exchange_rate_missing': 'Foreign currency without an AED exchange rate: enter it when creating the expense.',
 	'err.not_ready': 'This e-invoice cannot be turned into an expense.',
 	'err.duplicate': 'This invoice looks like one that is already recorded.',
+	'inb.dismiss_q': 'Dismiss this received document?',
+	'inb.dismiss_body': 'It stays in the list as dismissed and can no longer be booked. Dismiss only a duplicate or a document that is not for you.',
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -145,4 +147,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'inbchk.exchange_rate_missing': 'عملة أجنبية دون سعر صرف إلى الدرهم: أدخله عند إنشاء المصروف.',
 	'err.not_ready': 'لا يمكن تحويل هذه الفاتورة الإلكترونية إلى مصروف.',
 	'err.duplicate': 'تبدو هذه الفاتورة مسجلة من قبل.',
+	'inb.dismiss_q': 'Dismiss this received document?',
+	'inb.dismiss_body': 'It stays in the list as dismissed and can no longer be booked. Dismiss only a duplicate or a document that is not for you.',
 };

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
+	import { ApiError, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -22,6 +22,7 @@
 	import EmaraTaxTemplate from '#lib/components/EmaraTaxTemplate.svelte';
 	import CtErrors from '#lib/components/CtErrors.svelte';
 	import {
+		checkLinks,
 		FTA_PREFILLED_BOXES,
 		NON_POSITIVE_ADJUSTMENT_BOXES,
 		VAT_ADJUSTABLE_BOXES,
@@ -167,14 +168,18 @@
 		return Number(sum) ? sum : null;
 	};
 
-	async function act(name: string, fn: () => Promise<Filing | void>, msg?: string) {
+	/** Runs an action on the return: `true` when done, else the error is shown (and passed to `onerror`). */
+	async function act(name: string, fn: () => Promise<Filing | void>, msg?: string, onerror?: (e: unknown) => void) {
 		busy = name;
 		try {
 			const next = await fn();
 			if (next) apply(next);
 			if (msg) toast(msg);
+			return true;
 		} catch (e) {
+			onerror?.(e);
 			toastError(e);
+			return false;
 		} finally {
 			busy = false;
 		}
@@ -184,9 +189,10 @@
 		const errs: Record<string, string> = {};
 		for (const [k, v] of Object.entries(adj)) {
 			if (!v?.trim()) continue;
+			const x = decimalInput(v);
 			// Excise box 7 may be corrected down (EXCISE.md); the server keeps the box at zero or more.
-			if (!isDecimal(v, 2, kind === 'vat' || (kind === 'excise' && k === '7'))) errs[k] = 'invalid_decimal';
-			else if ((k.endsWith('_online') || NON_POSITIVE_ADJUSTMENT_BOXES.includes(k as VatBoxId)) && Number(v) > 0) errs[k] = 'max_zero';
+			if (!isDecimal(x, 2, kind === 'vat' || (kind === 'excise' && k === '7'))) errs[k] = 'invalid_decimal';
+			else if ((k.endsWith('_online') || NON_POSITIVE_ADJUSTMENT_BOXES.includes(k as VatBoxId)) && Number(x) > 0) errs[k] = 'max_zero';
 		}
 		return errs;
 	}
@@ -197,14 +203,16 @@
 		const sent = Object.entries(adj).filter(([k]) =>
 			kind === 'ct' ? true : kind === 'excise' ? EXCISE_ADJUSTABLE.includes(k) : k.endsWith('_online') || VAT_ADJUSTABLE_BOXES.includes(k as VatBoxId)
 		);
-		const adjustments = Object.fromEntries(sent.map(([k, v]) => [k, decimalInput(v?.trim() || '0')]));
+		// Typed amounts as the server reads them: "." the only decimal point, commas and Arabic-Indic digits normalised.
+		const dec = (v?: string | null) => decimalInput(v?.trim() || '0').trim();
+		const adjustments = Object.fromEntries(sent.map(([k, v]) => [k, dec(v)]));
 		const body: Record<string, unknown> = { adjustments, notes: notes.trim() || undefined };
 		if (kind === 'ct') {
 			body.sbr_elected = sbr;
-			const amount = (v?: string | null) => (v?.trim() ? decimalInput(v) : null);
+			const amount = (v?: string | null) => (v?.trim() ? dec(v) : null);
 			body.ct = {
 				...ctIn,
-				turnover: ctIn.turnover?.trim() || null,
+				turnover: amount(ctIn.turnover),
 				foreign_tax: (ctIn.foreign_tax ?? [])
 					.filter((x) => x.country || x.tax_paid?.trim())
 					.map((x) => ({ ...x, income: amount(x.income), tax_paid: amount(x.tax_paid) ?? '0', evidence: x.evidence?.trim() || null })),
@@ -218,18 +226,17 @@
 				auditor: ctIn.audited ? ctIn.auditor?.trim() || null : null,
 				rd: rdBody(ctIn.rd, decimalInput)
 			};
-			body.ct_errors = ctErrors.map((x) => ({ ...x, increase: x.increase.trim() || '0', description: x.description.trim() }));
+			body.ct_errors = ctErrors.map((x) => ({ ...x, increase: dec(x.increase), description: x.description.trim() }));
 		}
-		if (kind === 'excise') body.stockpile = stockpile.map((r) => ({ ...r, previous_duty: decimalInput(r.previous_duty), excluded: decimalInput(r.excluded) }));
-		if (kind === 'excise') body.corrections = corrections.map((c) => ({ ...c, amount: c.amount.trim() || '0', vat: c.vat.trim() || '0', found_on: c.found_on || undefined }));
+		if (kind === 'excise') body.stockpile = stockpile.map((r) => ({ ...r, previous_duty: dec(r.previous_duty), excluded: dec(r.excluded) }));
+		if (kind === 'excise' || kind === 'vat') body.corrections = corrections.map((c) => ({ ...c, amount: dec(c.amount), vat: dec(c.vat), found_on: c.found_on || undefined }));
 		if (kind === 'vat' && payable < 0) body.refund_requested = refund;
 		if (kind === 'vat') {
-			body.corrections = corrections.map((c) => ({ ...c, amount: c.amount.trim() || '0', vat: c.vat.trim() || '0', found_on: c.found_on || undefined }));
-			const fig = (x: BoxFigure) => (x.amount.trim() || x.vat.trim() ? { amount: x.amount.trim() || '0', vat: x.vat.trim() || '0' } : null);
+			const fig = (x: BoxFigure) => (x.amount.trim() || x.vat.trim() ? { amount: dec(x.amount), vat: dec(x.vat) } : null);
 			body.prefilled = Object.fromEntries(Object.entries({ '2': fig(pre2), '6': fig(pre6) }).filter(([, v]) => v));
 			if (box7Dirty) {
 				delete adjustments['7'];
-				body.box7 = { amount: box7.amount.trim() || '0', vat: box7.vat.trim() || '0', reference: box7.reference?.trim() || undefined, note: box7.note.trim() };
+				body.box7 = { amount: dec(box7.amount), vat: dec(box7.vat), reference: box7.reference?.trim() || undefined, note: box7.note.trim() };
 			}
 		}
 		busy = 'save';
@@ -257,13 +264,32 @@
 	let noteError = $state('');
 
 	async function setConfirmed(item: string, confirmed: boolean, note?: string) {
-		await act('confirm', () => post<Filing>(`${base}/confirm`, { item, confirmed, note: note?.trim() || undefined }));
-		confirming = null;
+		const done = await act(
+			'confirm',
+			() => post<Filing>(`${base}/confirm`, { item, confirmed, note: note?.trim() || undefined }),
+			undefined,
+			(err) => {
+				noteError = fieldErrors(err).note ?? '';
+			}
+		);
+		if (done) confirming = null;
 	}
 
 	async function approve() {
 		if (!(await ask({ title: t('fw.approve_title'), body: t('fw.approve_body'), confirm: t('fw.approve') }))) return;
 		await act('approve', () => post<Filing>(`${base}/approve`), t('fw.approved_toast'));
+	}
+
+	// Sent to an integrator, a return may still be filed by it (docs/TAX-FILING.md "Reopening"): both asked first.
+	async function submit() {
+		if (!(await ask({ title: t('fw.submit_q'), body: t('fw.submit_body'), confirm: t('fw.submit') }))) return;
+		await act('submit', () => post<Filing>(`${base}/submit`), t('fw.submitted_toast'));
+	}
+	async function reopen() {
+		const body = f?.status === 'submitted' ? t('fw.reopen_submitted_body') : t('fw.reopen_body');
+		// A return in review has no approval to withdraw.
+		if (f?.status !== 'in_review' && !(await ask({ title: t('fw.reopen_q'), body, confirm: t('fw.reopen') }))) return;
+		await act('reopen', () => post<Filing>(`${base}/reopen`), t('fw.reopened'));
 	}
 
 	async function markFiled(e: SubmitEvent) {
@@ -273,7 +299,7 @@
 		if (!isDate(filed.filed_at)) filedErrors.filed_at = 'invalid_date';
 		if (filed.paid_at && !isDate(filed.paid_at)) filedErrors.paid_at = 'invalid_date';
 		if (Object.keys(filedErrors).length) return;
-		await act(
+		const done = await act(
 			'filed',
 			() =>
 				post<Filing>(`${base}/mark-filed`, {
@@ -282,9 +308,14 @@
 					paid_at: filed.paid_at || undefined,
 					accept_changes: f?.changed_since_approval && filed.accept_changes ? true : undefined
 				}),
-			t('fw.filed_toast')
+			t('fw.filed_toast'),
+			(err) => {
+				filedErrors = fieldErrors(err);
+				// The books changed since this page was opened: show it, with the box to confirm what was filed.
+				if (err instanceof ApiError && err.error === 'changed_since_approval') get<Filing>(base).then(apply, () => {});
+			}
 		);
-		filedOpen = false;
+		if (done) filedOpen = false;
 	}
 
 	async function exportAs(format: 'json' | 'csv' | 'xlsx' | 'xml' | 'pdf') {
@@ -295,22 +326,6 @@
 		}
 	}
 
-	// Check references point at expenses or invoices depending on the check.
-	const refHref = (code: string, id: string) =>
-		code.startsWith('expense_') ||
-		code.startsWith('input_tax_') ||
-		code.startsWith('cash_') ||
-		['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'input_tax_recovered_late'].includes(code)
-			? `/c/${cid}/expenses?open=${id}`
-			: code === 'bank_income'
-				? `/c/${cid}/bank`
-				: code.startsWith('correction_')
-					? `/c/${cid}/tax/vat/${id}`
-					: code === 'income_outside_documents'
-						? `/c/${cid}/accounting?tab=journal`
-						: code === 'excise_content_missing'
-							? `/c/${cid}/items?open=${id}`
-							: `/c/${cid}/invoices/${id}`;
 	const title = $derived(kind === 'vat' ? t('tx.vat_return') : kind === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const sevTone = { info: 'info', warning: 'warn', error: 'danger' } as const;
 	const show = (v: string | null | undefined) => (v === null || v === undefined ? '—' : money(v));
@@ -324,7 +339,7 @@
 {/snippet}
 
 <div class="page">
-	<a class="small back" href="/c/{cid}/tax">← {t('nav.tax')}</a>
+	<a class="small back" href="/c/{cid}/tax"><span class="back-arrow">←</span> {t('nav.tax')}</a>
 
 	{#if error}
 		<div class="alert danger" role="alert">{error}</div>
@@ -560,7 +575,7 @@
 								{#if c.code === 'input_tax_supplier_unverified' && f.unverified_input_tax}<span class="small muted">{t('vf.return_at_risk', { amount: money(f.unverified_input_tax) })}</span>{/if}
 								{#if c.refs.length && !c.code.startsWith('ct_') && c.code !== 'domestic_reverse_charge_sales'}
 									<span class="row refs">
-										{#each c.refs.slice(0, 10) as id, i (id)}<a class="small" href={refHref(c.code, id)}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
+										{#each checkLinks(cid, c.code, c.refs) as href, i (href)}<a class="small" {href}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
 									</span>
 								{/if}
 							</li>
@@ -651,15 +666,15 @@
 						</button>
 					{/if}
 					{#if isAdmin() && f.status === 'approved' && provider === 'http'}
-						<button class="btn primary" onclick={() => act('submit', () => post<Filing>(`${base}/submit`), t('fw.submitted_toast'))} disabled={!!busy}>
+						<button class="btn primary" onclick={submit} disabled={!!busy}>
 							<Icon name="send" size={18} />{t('fw.submit')}
 						</button>
 					{/if}
 					{#if isAdmin() && (f.status === 'approved' || f.status === 'submitted')}
-						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => (filedOpen = true)} disabled={!!busy}>{t('fw.mark_filed')}</button>
+						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => { filedErrors = {}; filedOpen = true; }} disabled={!!busy}>{t('fw.mark_filed')}</button>
 					{/if}
 					{#if isAdmin() && (f.status === 'in_review' || f.status === 'approved' || f.status === 'submitted')}
-						<button class="btn ghost" onclick={() => act('reopen', () => post<Filing>(`${base}/reopen`), t('fw.reopened'))} disabled={!!busy}>{t('fw.reopen')}</button>
+						<button class="btn ghost" onclick={reopen} disabled={!!busy}>{t('fw.reopen')}</button>
 					{/if}
 					<button class="btn ghost" onclick={() => exportAs('json')}><Icon name="download" size={18} />{t('fw.export_json')}</button>
 					<button class="btn ghost" onclick={() => exportAs('csv')}><Icon name="download" size={18} />{t('fw.export_csv')}</button>
