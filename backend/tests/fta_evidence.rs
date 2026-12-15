@@ -2,7 +2,7 @@
 //! company through the API, as its users would, and writes the files the self-review checklist and the
 //! test cases ask for (Certification Guidelines, Appendices 2 and 6) to `FTA_EVIDENCE_DIR`, with a
 //! `manifest.md`. Not run by default:
-//! `DATABASE_URL_TEST=postgres://… FTA_EVIDENCE_DIR=/path cargo test --test fta_evidence -- --ignored`
+//! `DATABASE_URL_TEST=postgres://… FTA_EVIDENCE_DIR=/path cargo test --test it -- --ignored fta_evidence::`
 mod common;
 
 use std::path::PathBuf;

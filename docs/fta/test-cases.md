@@ -103,9 +103,13 @@ The file EmaraTax itself takes is its offline VAT 201 template: Fiscenvo fills i
 (every box's input cells, the refund and profit margin scheme answers; the rest of the workbook byte for byte)
 and refuses any other layout ([TAX-FILING.md](../TAX-FILING.md#emaratax-offline-template); test
 `backend/tests/fta_gaps.rs` `the_emaratax_template_is_filled_from_the_approved_return`, golden test
-`backend/src/emaratax.rs` against the template in `backend/tests/fixtures/emaratax/`). **Upload to EmaraTax: not
-recorded yet**: it needs the company's own EmaraTax account; record the date, the period and EmaraTax's answer here
-once done.
+`backend/src/emaratax.rs` against the template in `backend/tests/fixtures/emaratax/`).
+
+**Upload to EmaraTax: done on 15 December 2026.** The VAT 201 offline template EmaraTax offered (marked "last
+updated 06/09/2022") was filled by Fiscenvo from the approved return of a demo company for August to October 2026
+and uploaded into EmaraTax, which read every box as filled: box 1b (Dubai) amount AED 44,900 and VAT 2,245, box 9
+amount 1,000 and VAT 50, box 14 (payable tax) 2,195. The company's EmaraTax account and the uploaded file are
+not in this repository.
 
 **Evidence.** `vat-return/2026Q4-export.csv`, `.xlsx` and `.xml` (one row or element per box: box,
 label, amount, VAT, adjustment); `vat-return/2026Q4-emaratax-template.xlsx`.
@@ -121,7 +125,7 @@ label, amount, VAT, adjustment); `vat-return/2026Q4-emaratax-template.xlsx`.
 | "Registration Number - a unique number which will be assigned to the vendor by the FTA at the time of certification and registration" | When set (`FTA_VENDOR_REGISTRATION`): `vendor_fta_registration` (JSON), `VendorFTARegistration` (XML); assigned only at certification |
 | "Company Name - tax accounting software vendor name" | When set (`FTA_VENDOR_NAME`): `vendor_name` (JSON, CSV), `VendorName` (XML), a line of the `.xlsx` header |
 | "Tax Accounting Software (TAS) name" | Yes: `generator` (JSON), row 2 of the `.xlsx` |
-| "Tax Accounting Software (TAS) version number" | Yes: `generator` (for example `Fiscenvo 0.1.0-beta.1 (official build …)`) |
+| "Tax Accounting Software (TAS) version number" | Yes: `generator` (for example `Fiscenvo 1.0.1-beta (official build …)`) |
 | "Tax Registration Number (TRN) for which the VAT return is generated" | Yes: `taxpayer.trn` (JSON), row 2 of the `.xlsx` |
 
 **Result: partly met**: sealed, not encrypted ([Gap 1](checklist.md#gaps)). The vendor's name and registration
@@ -132,8 +136,9 @@ number are written once set; the number is assigned at certification.
 > "System should automatically file VAT returns on the FTA's e-Tax portal (ITAS)."
 
 **Result: not met.** ITAS has been replaced by EmaraTax, which publishes no filing API for software
-vendors. The user types the approved figures into EmaraTax and records the FTA reference with **Mark as
-filed**, which locks the period. A bridge to an FTA-approved tax integrator is prepared
+vendors. The user types the approved figures into EmaraTax, or uploads EmaraTax's offline template that
+Fiscenvo filled from the approved return (tried on EmaraTax on 15 December 2026, case 3), and records the FTA
+reference with **Mark as filed**, which locks the period. A bridge to an FTA-approved tax integrator is prepared
 (**Settings → Tax & filing → Integrator**). The RD itself calls this integration "not an immediate need"
 (p. 13) ([Gap 2](checklist.md#gaps)).
 

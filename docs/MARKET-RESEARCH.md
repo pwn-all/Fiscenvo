@@ -165,17 +165,30 @@ differ, this section is newer.
 
 ### Fiscenvo, for the same rows
 
-- First public release 10 Dec 2026, version 0.1.0. Not on the FTA register and not an ASP.
+Updated on 15 December 2026 for version 1.0.1-beta.
+
+- Source published on 10 Dec 2026; the first build, `v0.1.0-beta.1`, tagged on 12 Dec 2026; the current version,
+  `1.0.1-beta`, is still a beta (a pre-release, [RELEASES.md](RELEASES.md)). Not on the FTA register and not an
+  ASP (both checked on 15 Dec 2026, below). The FTA's test data, which certification asks for, was requested on
+  15 Dec 2026 and has not been received ([FTA answer pack](fta/checklist.md#gaps), gap 14).
 - PINT AE is validated against the official Schematron in CI and handed to any ASP through a vendor-neutral
   bridge, or natively to A-Cube and Flick Network, two accredited ASPs with public APIs
-  ([E-INVOICING.md](E-INVOICING.md#connecting-an-asp)).
-- Live bank feeds need a separately deployed bank bridge ([BANK-CONNECTORS.md](BANK-CONNECTORS.md));
-  statement files work without one.
+  ([E-INVOICING.md](E-INVOICING.md#connecting-an-asp)); their status webhooks are applied at once if the owner
+  allows it.
+- VAT 201: no automatic filing, as there is no public EmaraTax filing API. The return is typed in, or EmaraTax's
+  offline template is filled from the approved return; one filled this way was uploaded into EmaraTax on 15 Dec
+  2026 and every box was read as filled ([TAX-FILING.md](TAX-FILING.md#emaratax-offline-template)).
+- Live bank feeds, payments sent to the bank, the WPS file sent to the bank, direct debits and virtual accounts
+  all need a separately deployed bank bridge whose provider adapters are distributed under their own terms
+  ([BANK-CONNECTORS.md](BANK-CONNECTORS.md)); statement files and payment files work without one.
 - 20 plugins ([plugins](plugins/)): 17 payment plugins plus Shopify, Amazon.ae and WooCommerce. With Stripe built in,
   that makes 17 payment providers (Adyen has two plugins: card terminals and Pay by Link). Zapier and Make apps are also available.
-- Corporate Tax: Tax Groups, transfer pricing disclosure and QFZP ([CORPORATE-TAX.md](CORPORATE-TAX.md)).
-  Point of sale with offline sales, terminals and printers ([POS.md](POS.md)). VAT and excise FAF and EX200
-  ([FAF.md](FAF.md), [EXCISE.md](EXCISE.md)).
+- Corporate Tax: Tax Groups, transfer pricing disclosure, QFZP, the R&D tax credit and voluntary disclosures, also
+  of a Tax Group's return ([CORPORATE-TAX.md](CORPORATE-TAX.md)). Point of sale with offline sales, terminals and
+  printers ([POS.md](POS.md)). VAT and excise FAF and EX200 ([FAF.md](FAF.md), [EXCISE.md](EXCISE.md)).
+- Not done: EmaraTax's voluntary disclosure template (no blank one to check against); goAML report files (no
+  public schema); UAE PASS long-term validation and hash signing ([FILES.md](FILES.md)); device-bound sessions
+  are tested with simulated requests only ([SECURITY-MODEL.md](SECURITY-MODEL.md)).
 - The encryption and session design ([SECURITY-MODEL.md](SECURITY-MODEL.md)) has not had an independent
   audit yet.
 
@@ -328,3 +341,42 @@ The README row stays as it is.
 - Xero: assumes the UAE uses the Global (-GL) help articles. The custom-fields source is Xero's ideas forum. Xero Central pages need JavaScript.
 - Odoo: Enterprise-only status of `account_sepa`, `account_batch_payment` and UAE payroll is inferred from the editions page plus absence from the Community repository. Whether UAE banks accept the generic ISO 20022 file was not checked.
 - Wafeq: which plan the Wio "Prepare Payments" flow needs. Help-centre pages return 403 to plain fetches and were read through the help centre's public API.
+
+## Re-check of 15 December 2026
+
+Only the two registers were checked again, on 15 December 2026, by reading every page. Nothing else in the sections
+above was re-checked; vendor prices and features are as of 11 and 12 December.
+
+### FTA tax accounting software register
+
+[Register](https://tax.gov.ae/en/tax.support/tax.accounting.software.vendors/accredited.tax.accounting.software.vendors.aspx):
+"46 Items found" on 4 pages, header "Page last updated: Tuesday, November 17, 2026", so no change since the
+12 December check. "Valid till" as the register shows it; a month before December 2026 has passed.
+
+| Vendor | Entry (company, software, version) | Valid till |
+| --- | --- | --- |
+| Zoho Books | Zoho Corporation Pte.Ltd., Zoho Books, release_Oct_14 | Nov 2026 (passed) |
+| QuickBooks | not listed | – |
+| Xero | Xero, Xero, 2026 | Mar 2027 |
+| Odoo | Odoo Middle East DMCC, Odoo, 17 | Jun 2025 (passed) |
+| Wafeq | Wafeq FZ-LLC, Wafeq, 26 | Aug 2026 (passed) |
+| TallyPrime | Tally Software Solutions FZCO, TallyPrime, 6.2; and Tally Solutions Private Limited, TallyPrime, 4.0 | Nov 2026 (passed); Aug 2025 (passed) |
+| Daftra | IZAM L.L.C-FZ, Daftra, 1 | May 2027 |
+| Naqood | Naqood LLC, Naqood - Free Accounting Software, 1.72 | Feb 2027 |
+| Fiscenvo | not listed | – |
+
+Change from the table at the top: TallyPrime 6.2's date (Nov 2026) has now passed too, as Zoho Books' has.
+
+### MoF ASP list
+
+[List](https://mof.gov.ae/en/about-us/initiatives/einvoicing/einvoicing-accredited-service-providers-asps/): 91
+providers, numbered 1 to 91; the list has no date of its own (the site footer says "Last updated on 14/12/2026").
+
+- Listed, with their accreditation numbers: Zoho Software Trading LLC (121988), Casim L.L.C-FZ (178533), Fonoa Gulf
+  Technology Services LLC (149104), Wafeq FZ-LLC (129932), Tally Software Solutions FZCO (162503), Tax Star L.L.C-FZ
+  (175257), Platform ACube Technologies LLC (A-Cube) (188961), Flick Network L.L.C (138271).
+- Not listed: Intuit or QuickBooks, Xero, Odoo, Daftra (nor IZAM), Naqood, Fiscenvo.
+- The list does not say which software vendor an ASP works with: Casim for Xero and Fonoa for QuickBooks come from
+  those vendors' own pages (11 December, above), not from the list.
+
+Unverified on 15 December: the Arabic pages of both registers.

@@ -1,7 +1,7 @@
 name: Release
 
 # The official build: the accredited product is what this workflow publishes (docs/RELEASES.md).
-# - Push a tag v<version from backend/Cargo.toml>, e.g. v0.1.0-beta.1, on a commit that passed CI: builds,
+# - Push a tag v<version from backend/Cargo.toml>, e.g. v1.0.1-beta, on a commit that passed CI: builds,
 #   signs and publishes the release (an official build only in pwn-all/Fiscenvo).
 # - Run it by hand (workflow_dispatch) to see the build: the same files as workflow artifacts, unsigned,
 #   community builds, no release.

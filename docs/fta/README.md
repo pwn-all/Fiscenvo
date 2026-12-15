@@ -26,7 +26,7 @@ guidelines' references follow an earlier numbering of the RD.
 
 ## How to use it
 
-1. **Check the product version.** The pack describes version `0.1.0-beta.1`. The accredited product
+1. **Check the product version.** The pack describes version `1.0.1-beta`. The accredited product
    is the official signed release and the vendor's hosted service ([RELEASES.md](../RELEASES.md),
    [HOSTING.md](../HOSTING.md)); a community build is not.
 2. **Regenerate the evidence** from a fresh sample company (about ten seconds after the build):
@@ -34,8 +34,10 @@ guidelines' references follow an earlier numbering of the RD.
    ```bash
    cd backend
    DATABASE_URL_TEST=postgres://… FTA_EVIDENCE_DIR=/path/to/fta-evidence \
-     cargo test --test fta_evidence -- --ignored
+     cargo test --test it -- --ignored fta_evidence::
    ```
+
+   The generator is one module of the combined integration test program `it` (`tests/it/main.rs`).
 
    The directory then holds the VAT and Excise FAF, the VAT return files, invoice PDFs and PINT AE XML,
    the period-lock, access-control and input-validation records, the amendment history, the backup and
@@ -53,6 +55,6 @@ guidelines' references follow an earlier numbering of the RD.
    close it before applying or to state it in the remarks column of the form, as the form asks ("If no,
    please describe the area(s) of non-compliance and state the reason(s)").
 5. **When the FTA sends its test data** (the guidelines ask for "a copy of the FAF generated using the
-   test data in Appendix 6"; the data is not published), book it the way `backend/tests/fta_faf.rs`
-   books the equivalent data, and compare the file with the FTA's expected output
-   ([FAF.md → FTA test data](../FAF.md#fta-test-data)).
+   test data in Appendix 6"; the data is not published; the vendor asked the FTA for it on 15 December 2026,
+   [Gap 14](checklist.md#gaps)), book it the way `backend/tests/fta_faf.rs` books the equivalent data, and
+   compare the file with the FTA's expected output ([FAF.md → FTA test data](../FAF.md#fta-test-data)).
