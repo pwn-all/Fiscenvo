@@ -798,7 +798,8 @@ A lease entered by mistake can be deleted while no rent purchase is linked to it
   per batch.
 - **A sale paid at the till** to a business: the e-invoice says it is paid, with nothing left due.
 - **Summary and continuous supplies.** A summary tax invoice covers one calendar month (its period cannot cross
-  into the next month) and is due 14 days after that month. On a continuous supply (rent, a retainer, a
+  into the next month) and is due 14 days after that month. Enter the date of supply within the covered
+  period so VAT falls in that month. Use separate invoices for different tax periods. On a continuous supply (rent, a retainer, a
   maintenance contract) you may state the period it bills, the **Billing frequency** and the **Contract reference**
   and value; a recurring invoice of a continuous supply fills in the period and frequency on each run, and an
   invoice linked to a customer contract in CRM takes its title and value when issued. With **Other** as the

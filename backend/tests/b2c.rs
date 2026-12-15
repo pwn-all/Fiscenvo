@@ -161,6 +161,7 @@ async fn consumer_sales_are_vat_documents_but_not_einvoices() {
     summary["transaction_flags"] = json!("00010000");
     summary["period_start"] = json!("2026-12-01");
     summary["period_end"] = json!("2026-12-31");
+    summary["supply_date"] = summary["period_end"].clone();
     let d = ceo.ok("POST", &format!("{base}/invoices"), Some(summary)).await;
     let id = d["id"].as_str().unwrap().to_string();
     ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;

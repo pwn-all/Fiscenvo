@@ -1859,7 +1859,7 @@ async fn checked_recurring(
     d.template.credit_note = None;
     d.template.issue_date = d.start_date.clone();
     d.template.due_date = None;
-    d.template.supply_date = None;
+    d.template.supply_date = d.template.flag(crate::pint_ae::FLAG_SUMMARY).then(|| d.start_date.clone());
     // A continuous supply's runs state the period each bills (`run_once`, B106): the template's is its first run's.
     if let Some(start) = v::parse_date(&d.start_date).filter(|_| d.template.flag(crate::pint_ae::FLAG_CONTINUOUS)) {
         d.template.period_start = Some(start.to_string());
@@ -2616,6 +2616,9 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
                 input.adjustments.extend_from_slice(sub.adjustments_on(date));
             }
             input.issue_date = date.to_string();
+            if input.flag(crate::pint_ae::FLAG_SUMMARY) {
+                input.supply_date = Some(date.to_string());
+            }
             // Facts of one supply never repeat: a scrap buyer's declarations, a customs declaration, a tax-free tag.
             (input.rc_declared_on, input.customs_declaration, input.tax_free_tag) = (None, None, None);
             input.issue_date_reason = None; // why one document kept another date

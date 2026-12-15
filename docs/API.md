@@ -736,7 +736,7 @@ type Invoice = {
   type_code: string | null;       // 380, 480, 381, 81 or (self-billed) 389 and 261 — assigned on issue
   customer_id: string;
   customer: Customer | null;      // snapshot frozen on issue; live record for drafts
-  issue_date: string; due_date?: string; supply_date?: string; // supply_date must be before issue_date; dropped
+  issue_date: string; due_date?: string; supply_date?: string; // supply_date must be on or before issue_date; dropped
                                   // on credit and debit notes, which count in the period of their own date
   currency: string;               // ISO 4217, default "AED"
   exchange_rate?: string;         // to AED, max 6 decimals; when currency != AED and left out, the Central
@@ -744,7 +744,7 @@ type Invoice = {
   transaction_flags: string;      // BTAE-02, 8 chars of 0/1, default "00000000"
   purchase_order?: string; buyer_reference?: string;
   period_start?: string; period_end?: string;            // required for summary invoices (flag 4), within one calendar
-                                  // month (422 period_end: not_same_month); with billing_frequency
+                                  // month (422 period_end: not_same_month). Summary invoices need supply_date in this period.
   billing_frequency?: "DLY" | "WKY" | "Q15" | "MTH" | "Q45" | "Q60" | "QTR" | "YRL" | "HYR" | "OTH"; // IBT-008 of a
                                   // continuous supply: needs the period; OTH needs notes (422 notes: required)
   contract?: { reference: string; value?: string }; // IBT-012 and BTAE-05 (up to 100 characters; the value in the

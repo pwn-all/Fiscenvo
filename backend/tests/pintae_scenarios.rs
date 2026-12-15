@@ -912,6 +912,7 @@ async fn payment_means_and_code_lists() {
     // A summary invoice is a VAT document (ibr-157-ae): refused when every line is exempt, before it is numbered.
     let mut summary = invoice(&oasis, "2027-01-31", "00010000", goods("100", "E"));
     (summary["period_start"], summary["period_end"]) = (json!("2027-01-01"), json!("2027-01-31"));
+    summary["supply_date"] = summary["period_end"].clone();
     let summary = draft(&mut ceo, &base, summary).await;
     assert_eq!(refused(&mut ceo, &base, &summary).await["transaction_flags"], "not_for_out_of_scope");
     let next = draft(&mut ceo, &base, invoice(&oasis, "2027-01-31", "00000000", work("1"))).await;
@@ -1632,7 +1633,7 @@ async fn customers_self_billed_reverse_charge_and_group_sales() {
 async fn continuous_supplies_state_frequency_period_and_contract() {
     let Some((_app, mut ceo, base)) = company("continuous").await else { return };
     let oasis = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
-    let mut summary = invoice(&oasis, &gst_day(0), "00010000", work("100"));
+    let mut summary = invoice(&oasis, "2027-01-31", "00010000", work("100"));
     (summary["period_start"], summary["period_end"]) = (json!("2027-01-01"), json!("2027-02-05"));
     let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(summary.clone())).await;
     assert_eq!(
@@ -1640,6 +1641,7 @@ async fn continuous_supplies_state_frequency_period_and_contract() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("not_same_month"))
     );
     summary["period_end"] = json!("2027-01-31");
+    summary["supply_date"] = summary["period_end"].clone();
     ceo.ok("POST", &format!("{base}/invoices"), Some(summary)).await;
 
     let mut retainer = invoice(&oasis, &gst_day(0), "00001000", work("5000"));

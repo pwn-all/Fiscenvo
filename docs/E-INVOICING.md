@@ -577,7 +577,9 @@ supply of a continuous supply is still the earliest of its invoice, payment or d
 **Summary tax invoice** (flag 4): it covers the supplies to one person in one calendar month (the PINT AE
 transaction-type list, Executive Regulation Art. 59(6)) and is issued within 14 days after that month (Art.
 59(13)(b)); a period that crosses a month is refused (`422 period_end: not_same_month`): 1 January to 5 February
-is two invoices.
+is two invoices. Enter the actual date of supply within that period, including when it equals the issue day.
+VAT, the ledger and the audit file use that date (Decree-Law Art. 25). Separate supplies that fall in
+different reporting periods or require different tax points.
 
 ## Retention in e-invoices
 

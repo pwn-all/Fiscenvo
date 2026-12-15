@@ -555,3 +555,23 @@ async fn deadlines_are_emailed_once_per_stage() {
         }
     }
 }
+
+#[tokio::test]
+async fn summary_requires_a_supply_date_in_the_month_it_covers() {
+    let Some((_, mut b)) = setup("summary").await else { return };
+    let base = company(&mut b, "Summary LLC", 12).await;
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    let mut body = draft(&buyer, "2026-04-05", None, service("10000"));
+    body["transaction_flags"] = json!("00010000");
+    body["period_start"] = json!("2026-03-01");
+    body["period_end"] = json!("2026-03-31");
+    for (date, code) in [(None, "required"), (Some("2026-04-01"), "out_of_range")] {
+        body["supply_date"] = json!(date);
+        let (status, err) = b.call("POST", &format!("{base}/invoices"), Some(body.clone())).await;
+        assert_eq!((status, err["fields"]["supply_date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)));
+    }
+    body["supply_date"] = json!("2026-03-31");
+    issue(&mut b, &base, body).await;
+    let f = b.ok("GET", &format!("{base}/faf?from=2026-01-01&to=2026-03-31"), None).await;
+    assert_eq!(f["summary"]["supplies"]["return_vat"], "500.00");
+}

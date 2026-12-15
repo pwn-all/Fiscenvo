@@ -1813,6 +1813,17 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     let start = opt_date(&mut e, "period_start", &input.period_start);
     let end = opt_date(&mut e, "period_end", &input.period_end);
     if input.transaction_flags.as_bytes().get(3) == Some(&b'1') {
+        // A summary may be issued in the next month, but VAT still belongs to the supplies
+        // (Decree-Law Art. 25, Executive Regulation Art. 59(6), 59(13)(b)). Notes adjust separately.
+        if !input.credit() && input.debit_note.is_none() {
+            match input.supply_date.as_deref().and_then(v::parse_date) {
+                None if input.supply_date.is_none() => e.add("supply_date", "required"),
+                Some(day) if start.is_some_and(|s| day < s) || end.is_some_and(|en| day > en) => {
+                    e.add("supply_date", "out_of_range");
+                }
+                _ => {}
+            }
+        }
         // Summary invoices must state the period they cover (ibr-138-ae).
         if start.is_none() {
             e.add("period_start", "required");
@@ -2580,6 +2591,9 @@ pub(crate) async fn issue_loaded(
     }
     if approved.is_some_and(|v| v != rfc3339(s.updated_at)) {
         return Err(changed());
+    }
+    if s.doc.input.flag(pint_ae::FLAG_SUMMARY) {
+        validate(&s.doc.input)?; // also drafts saved before the supply date became required
     }
     need_assets(ctx, &s.doc.input)?;
     let mut seller = ctx.profile(&st.db).await?;

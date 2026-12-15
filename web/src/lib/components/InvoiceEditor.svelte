@@ -485,8 +485,12 @@
 			customer_id: inv.customer_id ? null : 'required',
 			issue_date: isDate(inv.issue_date) ? null : 'invalid_date',
 			due_date: inv.due_date && !isDate(inv.due_date) ? 'invalid_date' : null,
-			supply_date:
-				inv.supply_date && (!isDate(inv.supply_date) || inv.supply_date >= inv.issue_date) ? 'invalid_date' : null,
+			supply_date: !inv.supply_date
+				? flags[3] && mode !== 'template' && !isDebit && !isCredit ? 'required' : null
+				: !isDate(inv.supply_date) || inv.supply_date > inv.issue_date
+					? 'invalid_date'
+					: flags[3] && ((inv.period_start && inv.supply_date < inv.period_start) || (inv.period_end && inv.supply_date > inv.period_end))
+						? 'out_of_range' : null,
 			currency: /^[A-Z]{3}$/.test(inv.currency) ? null : 'invalid',
 			exchange_rate: inv.currency !== 'AED' ? decimal(inv.exchange_rate, 6) : null,
 			period_start: (flags[3] || inv.billing_frequency) && !inv.period_start && mode !== 'template' ? 'required' : null,
@@ -707,8 +711,8 @@
 				{#if !isCredit && mode !== 'template' && !flags[DEEMED]}
 					<Field id="inv-due" label={mode === 'quote' ? t('sq.valid_until') : mode === 'order' ? t('so.deliver_by') : t('ed.due_date')} type="date" bind:value={inv.due_date} error={errors.due_date} oninput={() => (dueAuto = false)} />
 				{/if}
-				{#if mode === 'invoice' && !isDebit && !isCredit}
-					<Field id="inv-supply" label={t('ed.supply_date')} type="date" bind:value={inv.supply_date} optional hint={t('ed.supply_hint')} error={errors.supply_date} />
+				{#if (mode === 'invoice' || (mode !== 'template' && flags[3])) && !isDebit && !isCredit}
+					<Field id="inv-supply" label={t('ed.supply_date')} type="date" bind:value={inv.supply_date} optional={!flags[3]} hint={flags[3] ? t('cs.summary_supply') : t('ed.supply_hint')} error={errors.supply_date} />
 				{/if}
 				<Field id="inv-currency" label={t('ed.currency')} bind:value={inv.currency} options={currencyOpts} error={errors.currency} />
 				{#if inv.currency !== 'AED'}
