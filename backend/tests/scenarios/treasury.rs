@@ -5,6 +5,7 @@
 //! balance, 1100 and 2000 equal their documents, the VAT return equals the ledger and the FAF, and at the end the bank
 //! equals its statement.
 
+use axum::http::StatusCode;
 use serde_json::json;
 
 use crate::support::*;
@@ -74,6 +75,10 @@ async fn treasury_month_reconciles_to_the_books() {
         json!({ "links": links, "difference": { "account": "7100", "amount": "15" } }),
     )
     .await;
+    // A receipt the line recorded stays in both the receivables ledger and the bank until reset.
+    let paid = u.get(&p(&format!("invoices/{}", id(&a)))).await;
+    let receipt = p(&format!("invoices/{}/payments/{}", id(&a), id(&paid["payments"][0])));
+    assert_eq!(u.fails(StatusCode::CONFLICT, "DELETE", &receipt, None).await["error"], "payment_linked");
     let t = check_books(u, &base, "2026-11-30", "transfer short", Expect::default()).await;
     assert_eq!((t.get("1100"), t.get("7100")), (dec("0"), dec("15.00")));
 

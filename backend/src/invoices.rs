@@ -2367,9 +2367,22 @@ async fn vat_rate(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> 
 pub async fn insert_draft(
     st: &AppState,
     ctx: &CompanyCtx,
-    mut input: InvoiceInput,
+    input: InvoiceInput,
     member: bool,
 ) -> AppResult<(Stored, Customer)> {
+    let (draft, customer, tx) = insert_draft_tx(st, ctx, input, member).await?;
+    tx.commit().await?;
+    draft_inserted(st, ctx, &draft).await;
+    Ok((draft, customer))
+}
+
+/// Leave the transaction open so a bank line and its draft can be saved together.
+pub(crate) async fn insert_draft_tx(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut input: InvoiceInput,
+    member: bool,
+) -> AppResult<(Stored, Customer, sqlx::Transaction<'static, sqlx::Postgres>)> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
     need_purchases(ctx, &input.kind, true)?;
@@ -2393,11 +2406,6 @@ pub async fn insert_draft(
     .fetch_one(&mut *tx)
     .await?;
     crate::review::consider_in(&mut tx, ctx, "invoice", id, None).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": id, "kind": doc.input.kind })).await;
-    if doc.input.kind != "self_billed" {
-        crate::rules::emit(st, ctx.id, "invoice", id, "created", &[], &[]).await;
-    }
     let s = Stored {
         id,
         kind: doc.input.kind.clone(),
@@ -2408,7 +2416,14 @@ pub async fn insert_draft(
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     };
-    Ok((s, customer))
+    Ok((s, customer, tx))
+}
+
+pub(crate) async fn draft_inserted(st: &AppState, ctx: &CompanyCtx, draft: &Stored) {
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": draft.id, "kind": draft.kind })).await;
+    if draft.kind != "self_billed" {
+        crate::rules::emit(st, ctx.id, "invoice", draft.id, "created", &[], &[]).await;
+    }
 }
 
 /// A draft's new fields and the `updated_at` the editor read them at (optional).
@@ -2531,7 +2546,19 @@ pub async fn issue_with(
     approved: Option<&str>,
 ) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
-    let mut s = load_any(st, ctx, id, true).await?;
+    let draft = load_any(st, ctx, id, true).await?;
+    Box::pin(issue_loaded(st, ctx, draft, number, credit_override_reason)).await
+}
+
+/// Issue the version the caller checked. The conditional update rejects an intervening edit.
+pub(crate) async fn issue_loaded(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut s: Stored,
+    number: Option<&str>,
+    credit_override_reason: Option<&str>,
+) -> AppResult<Stored> {
+    let id = s.id;
     if s.issued() {
         return Err(AppError::conflict("conflict", "Already issued"));
     }
@@ -3776,9 +3803,23 @@ async fn remove_payment(
     Ok(Json(delete_payment(&st, &ctx, id, pid).await?.to_json(None)))
 }
 
-/// Removes one recorded payment (also used when a bank reconciliation is undone).
+/// Remove a payment by hand, holding the same lease a bank match takes before checking its links.
 pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
+    let lease = crate::bank::claim(st, pid).await?;
+    let result = remove_payment_locked(st, ctx, id, pid, false).await;
+    lease.release().await;
+    result
+}
+
+/// A bank reset holds the line lease and removes the payment its own match created.
+pub(crate) async fn remove_payment_locked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    pid: Uuid,
+    undo: bool,
+) -> AppResult<Stored> {
     let mut s = load(st, ctx, id).await?;
     let payment = s.doc.payments.iter().find(|p| p.id == pid).ok_or_else(AppError::not_found)?;
     // Money a payment provider took or gave back really moved: removed here, the next sync would record the
@@ -3793,9 +3834,9 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
     if payment.cheque.is_some() {
         return Err(AppError::conflict("cheque_payment", "A cheque of the register is this payment: change it there"));
     }
-    // Deposited by a bank line: the line's undo takes the deposit back first.
-    if payment.deposit.is_some() {
-        return Err(AppError::conflict("payment_linked", "A bank line deposited this payment: undo it there"));
+    // Moved transfers have no deposit. The sealed bank link owns them, including older matches.
+    if payment.deposit.is_some() || (!undo && crate::bank::reconciled_payments(st, ctx).await?.contains(id, payment)) {
+        return Err(AppError::conflict("payment_linked", "A bank line reconciled this payment: undo it there"));
     }
     let date = v::parse_date(&payment.date);
     // What was settled before a cut-over (on either document of applied credit) is part of the opening
