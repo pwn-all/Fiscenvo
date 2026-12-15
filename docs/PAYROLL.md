@@ -272,7 +272,10 @@ share (pro rata for part months) into 2340 Air ticket provision against 6340 Air
 paid with a run (`lines[].air_ticket`) comes out of 2340. A ticket of 2,400 every 12 months accrues 200 a month; paying
 it in the twelfth month clears 2340. The Labour Law itself owes only the ticket home at the end (Art. 13(12)).
 
-**Final settlement.** The unused leave and the ticket home come out of 2330 and 2340 where an approval measured them;
+**Final settlement.** Approval rechecks unused leave and days already encashed, including when a contractual
+balance was entered manually. If either changed, check the balance and recreate the draft
+(`409 leave_balance_changed`). Once settled, the paid leave is included in Attendance's encashed days
+and a regular run cannot encash leave again. The unused leave and the ticket home come out of 2330 and 2340 where an approval measured them;
 the difference is the settlement's cost (or release) in 6330 and 6340. Employees whose provisions no approval measured
 (runs approved before these provisions, or no Attendance) settle as before: leave in 6300, the ticket in 6400.
 

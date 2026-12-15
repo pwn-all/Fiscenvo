@@ -798,6 +798,9 @@ pub(crate) async fn leave_facts(
 ) -> AppResult<(Decimal, std::collections::HashMap<Uuid, Decimal>)> {
     let mut encashed = std::collections::HashMap::new();
     for r in load_runs(st, ctx).await?.iter().filter(|r| r.status != "draft") {
+        if let Some(s) = &r.data.settlement {
+            *encashed.entry(s.employee_id).or_default() += s.leave_days;
+        }
         for l in &r.data.lines {
             if let Some(x) = &l.leave_encashment {
                 *encashed.entry(l.employee_id).or_default() += x.days;
@@ -1215,6 +1218,10 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: O
             ));
         }
     }
+    if let Some(s) = &run.data.settlement {
+        let employee = employees.iter().find(|e| e.id == s.employee_id).ok_or_else(AppError::not_found)?;
+        settlement::check_leave(st, ctx, s, employee, &runs).await?;
+    }
     let mut e = Errors::default();
     loans::check(&loans::load(st, ctx, None).await?, &runs, &run, &mut e);
     let mut below = Vec::new();
@@ -1222,6 +1229,9 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: O
         let settings = load_settings(st, ctx).await?;
         let basis = settings.minimum_wage_basis.clone().unwrap_or_else(|| "basic".into());
         for (i, l) in run.data.lines.iter().enumerate() {
+            if l.leave_encashment.is_some() && settled(&runs, l.employee_id).is_some() {
+                e.add(format!("lines.{i}.leave_encashment_days"), "exceeds_leave_balance");
+            }
             if !l.within_art25() {
                 e.add(format!("lines.{i}.deductions"), "exceeds_legal_limit");
             }
@@ -1321,7 +1331,7 @@ async fn measure_provisions(
     for (i, l) in run.data.lines.iter_mut().enumerate() {
         let encashed = l.leave_encashment.as_ref().map_or(Decimal::ZERO, |x| x.days);
         let left = balances.as_ref().map(|b| b.get(&l.employee_id).copied().unwrap_or_default());
-        if left.is_some_and(|(b, _)| encashed > b) {
+        if encashed > Decimal::ZERO && left.is_some_and(|(b, _)| encashed > b) {
             e.add(format!("lines.{i}.leave_encashment_days"), "exceeds_leave_balance");
         }
         // Leave approved for later months is still unused at this month end.

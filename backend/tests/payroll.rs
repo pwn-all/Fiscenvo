@@ -1131,7 +1131,15 @@ async fn payslips_certificates_and_provisions() {
         "{err}"
     );
     ceo.ok("PUT", &p(&format!("attendance/people/{rid}")), Some(adjust("0"))).await;
+    // A final settlement drafted before November's approval still includes the four days.
+    let leaving = json!({ "employee_id": rid, "last_day": "2026-12-31", "reason": "resignation" });
+    let leaving = ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    let leaver = p(&format!("payroll/runs/{}", leaving["id"].as_str().unwrap()));
+    assert_eq!(dec(&leaving["settlement"]["leave_days"]), d("90.08"));
     let nov = ceo.ok("POST", &p(&format!("payroll/runs/{nov_id}/approve")), None).await;
+    let (status, err) = ceo.call("POST", &format!("{leaver}/approve"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("leave_balance_changed")));
+    assert!(ceo.call("DELETE", &leaver, None).await.0.is_success());
     let (_, l) = line_of(&nov, &ravi);
     let days = dec(&l["provision"]["leave_days"]);
     // 1,065 days of service: 30 × 1,065 / 365 = 87.53 unused at 30 November (January's 2 included), 4 encashed.

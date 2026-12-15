@@ -43,6 +43,11 @@ pub struct Settlement {
     pub gratuity: Decimal,
     pub leave_days: Decimal,
     pub leave_pay: Decimal,
+    /// Attendance at drafting, including when a contractual balance was entered instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leave_balance: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub already_encashed: Option<Decimal>,
     pub notice_days: u32,
     /// The worker left without serving the notice: its pay is deducted (`notice_pay` is then 0).
     pub notice_by_worker: bool,
@@ -153,15 +158,14 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
     if runs.iter().any(|r| r.data.settlement.as_ref().is_some_and(|s| s.employee_id == id)) {
         return Err(AppError::conflict("settlement_exists", "This employee already has a final settlement"));
     }
-    let leave_days = match req.leave_days {
-        Some(d) => d,
-        None => match crate::attendance::annual_balance(st, ctx, &e, last).await? {
-            Some(d) => d.max(Decimal::ZERO),
-            None => return Err(AppError::field("leave_days", "required")),
-        },
-    };
+    let balance = crate::attendance::annual_balance(st, ctx, &e, last).await?;
+    let leave_days = req
+        .leave_days
+        .or_else(|| balance.map(|d| d.max(Decimal::ZERO)))
+        .ok_or_else(|| AppError::field("leave_days", "required"))?;
     let terms = super::provisions::Terms::load(st, ctx).await?;
-    let s = compute(&e, &runs, &req, last, joining, leave_days, &terms);
+    let mut s = compute(&e, &runs, &req, last, joining, leave_days, &terms);
+    s.leave_balance = balance;
     let first = month_bounds(last).0;
     let mut line = new_line(&e, joining.max(first), last, &terms);
     (line.pension, line.scheme) = (None, None);
@@ -232,6 +236,8 @@ fn compute(
         gratuity,
         leave_days: round2(leave_days),
         leave_pay: days_of(e.data.basic, leave_days),
+        leave_balance: None,
+        already_encashed: Some(encashed(runs, e.id)),
         notice_days: req.notice_days,
         notice_by_worker: req.notice_by_worker,
         notice_pay: if req.notice_by_worker { round2(Decimal::ZERO) } else { notice },
@@ -239,6 +245,35 @@ fn compute(
         salary_days: req.salary_days,
         salary: round2(e.data.fixed() * Decimal::from(req.salary_days) / month_days),
     }
+}
+
+fn encashed(runs: &[Run], id: Uuid) -> Decimal {
+    runs.iter()
+        .filter(|r| r.status != "draft")
+        .flat_map(|r| &r.data.lines)
+        .filter(|l| l.employee_id == id)
+        .filter_map(|l| l.leave_encashment.as_ref().map(|x| x.days))
+        .sum()
+}
+
+/// Recheck under the employee lock. Never silently change reviewed pay (Art. 29(9)).
+pub(super) async fn check_leave(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Settlement,
+    employee: &Employee,
+    runs: &[Run],
+) -> AppResult<()> {
+    let current = crate::attendance::annual_balance(st, ctx, employee, s.last_day()).await?;
+    let changed = match s.already_encashed {
+        Some(paid) => paid != encashed(runs, employee.id) || s.leave_balance != current,
+        // A draft made before the balance was recorded cannot prove a manual override.
+        None => current.is_some_and(|days| s.leave_days > days.max(Decimal::ZERO)),
+    };
+    if changed {
+        return Err(AppError::conflict("leave_balance_changed", "Check unused leave and recreate the settlement"));
+    }
+    Ok(())
 }
 
 /// Approval ends the employment on the settlement's last day (People and Payroll show the leaver).
