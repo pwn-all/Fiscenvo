@@ -1426,9 +1426,11 @@ type Expense = ExpenseInput & {
   cash_blocked: boolean;        // the cash limit took its input tax at its tax point (recoverable_vat_aed is 0)
   // how the input tax the bill recovered changes after its tax point (`box9`, and `box10` for the reverse charge), each
   // in box 9's adjustment column of the return of `date` (TAX-FILING.md "Unpaid bills and cash payments"); future days
-  // while unpaid are what will happen unless it is paid by then. Residual VAT appears in the return's input_vat.
-  input_vat_changes: { date: string; reason: "unpaid" | "bad_debt" | "paid" | "cash"; box9: string; box10: string;
-                       suspended: string; cost: string }[];
+  // while unpaid are what will happen unless it is paid by then. Residual VAT counts at what its own period recovered,
+  // and input tax deferred until verified is held and released as the return does (company's own figures; a VAT
+  // group's return applies the group's percentage).
+  input_vat_changes: { date: string; reason: "unpaid" | "bad_debt" | "paid" | "cash" | "deferred" | "released";
+                       box9: string; box10: string; suspended: string; cost: string }[];
   // `reversal`, `corrects`, `payments` and `bad_debt_notice` are set by the server only (ignored in a body)
 };
 ```

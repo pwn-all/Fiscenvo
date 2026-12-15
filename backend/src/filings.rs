@@ -730,10 +730,9 @@ pub(crate) async fn deferrals(
     let assessor = crate::verification::Assessor::load(st, ctx, from).await?;
     for e in purchases.iter().filter(|e| e.imported.is_none() && !e.data.credit_note) {
         let a = assessor.assess(e.id, &e.data);
-        // Only the input tax the supplier charged on standard-rated lines, and only where the decision asks for checks.
-        let box9: Decimal =
-            e.data.parts().iter().filter(|p| p.treatment == "standard").map(|p| p.totals().recoverable_vat_aed).sum();
-        if a.need == crate::verification::Level::None || box9.is_zero() {
+        // Only the input tax the supplier charged on standard-rated lines, residual input tax too (`a.vat`), and only
+        // where the decision asks for checks.
+        if a.need == crate::verification::Level::None || a.vat.is_zero() {
             continue;
         }
         let Some(tp) = e.data.tax_point() else { continue };
@@ -985,8 +984,8 @@ async fn stored_returns<'a>(
     Ok(out)
 }
 
-/// Use the recovery approved for the original VAT period. A legacy return may also have
-/// been filed without the reduction. Do not book it retrospectively or recover it a second time.
+/// Use the recovery approved for the original VAT period (`recovery::residual_bills`). A legacy return may also have
+/// been filed without the reduction. Do not book it retrospectively or recover it a second time (`flag_legacy`).
 pub(crate) async fn residual_bills(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -994,19 +993,27 @@ pub(crate) async fn residual_bills(
     cal: &Settings,
     docs: &recovery::Docs<'_>,
 ) -> AppResult<recovery::Residual> {
-    let Some(first) = docs
-        .expenses
-        .iter()
-        .filter(|e| {
-            e.is_bill() && e.imported.is_none() && !e.data.credit_note && !e.data.totals().residual_vat_aed.is_zero()
-        })
-        .filter_map(|e| e.data.tax_point())
-        .min()
-    else {
+    let Some((frozen, filed)) = Box::pin(returned(st, ctx, cal, docs.expenses)).await? else {
         return Ok(Default::default());
     };
-    let mut frozen = BTreeMap::new();
-    let mut filed = BTreeMap::new();
+    let mut r = recovery::residual_bills(s, cal, docs, &frozen);
+    flag_legacy(cal, docs.expenses, &filed, &mut r, |_, _| true);
+    Ok(r)
+}
+
+/// From the first VAT period holding a purchase of `expenses` with residual input tax (`None`: there is none): the
+/// recovery percentage each approved return froze, and the input VAT changes each filed one reported.
+async fn returned(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    cal: &Settings,
+    expenses: &[StoredExpense],
+) -> AppResult<Option<(BTreeMap<Date, Decimal>, BTreeMap<Date, Value>)>> {
+    let residual = |e: &&StoredExpense| e.imported.is_none() && e.data.residual_by_box() != [Decimal::ZERO; 2];
+    let Some(first) = expenses.iter().filter(residual).filter_map(|e| e.data.tax_point()).min() else {
+        return Ok(None);
+    };
+    let (mut frozen, mut filed) = (BTreeMap::new(), BTreeMap::new());
     for (end, data) in stored_returns(&st.db, ctx, "vat", vat_period(cal, first).start, Date::MAX).await? {
         let Some(a) = data.approved else { continue };
         let percent = a.figures["recovery"]["percent"].as_str().and_then(|v| v.parse().ok()).unwrap_or_default();
@@ -1015,15 +1022,27 @@ pub(crate) async fn residual_bills(
             filed.insert(end, a.figures["input_vat"]["changes"].clone());
         }
     }
-    let mut recovered = recovery::residual_bills(s, cal, docs, &frozen);
-    for e in docs.expenses {
-        let Some(&amounts) = recovered.get(&e.id) else { continue };
-        if filed.is_empty() {
-            break;
-        }
+    Ok(Some((frozen, filed)))
+}
+
+/// Marks the purchases a filed return (`filed`, input VAT changes by period end) reported without the residual part of
+/// their later changes: those keep their direct changes only. `reports(e, day)`: this company's return of `day` reports
+/// `e`'s changes (a VAT group's reports a member's only while it is one).
+fn flag_legacy(
+    cal: &Settings,
+    purchases: &[StoredExpense],
+    filed: &BTreeMap<Date, Value>,
+    r: &mut recovery::Residual,
+    reports: impl Fn(&StoredExpense, Date) -> bool,
+) {
+    if filed.is_empty() {
+        return;
+    }
+    for e in purchases {
+        let Some(&amounts) = r.recovered.get(&e.id) else { continue };
         let direct = e.input_vat_changes();
         for c in e.input_vat_changes_with(amounts) {
-            let Some(rows) = filed.get(&vat_period(cal, c.date).end) else { continue };
+            let Some(rows) = filed.get(&vat_period(cal, c.date).end).filter(|_| reports(e, c.date)) else { continue };
             if direct.contains(&c) {
                 continue;
             }
@@ -1034,12 +1053,11 @@ pub(crate) async fn residual_bills(
                     && r["box10"] == json!(c.box10)
             });
             if !recorded {
-                recovered.remove(&e.id);
+                r.legacy.insert(e.id);
                 break;
             }
         }
     }
-    Ok(recovered)
 }
 
 fn vat_figures(
@@ -1143,7 +1161,7 @@ fn vat_figures(
         .history
         .iter()
         .flat_map(|e| {
-            e.input_vat_changes_with(inp.residual.get(&e.id).copied().unwrap_or_default())
+            e.input_vat_changes_with(inp.residual.of(e.id))
                 .into_iter()
                 .filter(|c| in_period(c.date))
                 .map(move |c| (e, c))
@@ -2693,6 +2711,11 @@ async fn group_inputs(
     let mut all = vat_inputs(st, ctx, p).await?;
     let cal = require_settings(st, ctx).await?;
     let s = recovery::load(st, ctx).await?;
+    // Whose each purchase is: the group's return reports a member's changes only while it is one.
+    let mut owner = std::collections::HashMap::new();
+    if let Some(me) = g.member(ctx.id) {
+        owner.extend(all.history.iter().map(|e| (e.id, me)));
+    }
     // An unpaid bill may be older than the wash-up year. Pool its original period too.
     let from = g.members.iter().filter_map(|m| v::parse_date(&m.joined)).min().unwrap_or(p.start);
     let (mut expenses, mut disposals, mut capital, mut income) = (vec![], vec![], vec![], vec![]);
@@ -2741,7 +2764,11 @@ async fn group_inputs(
         all.late.extend(x.late);
         all.unverified.extend(x.unverified);
         all.self_billed.extend(x.self_billed);
+        owner.extend(x.history.iter().map(|e| (e.id, m)));
         all.history.extend(x.history);
+        // A bill from before it joined keeps what its own return recovered.
+        all.residual.recovered.extend(x.residual.recovered);
+        all.residual.legacy.extend(x.residual.legacy);
         all.unreadable.extend(x.unreadable);
         all.bad_debts.extend(x.bad_debts);
         all.bad_debt_candidates.extend(x.bad_debt_candidates);
@@ -2760,7 +2787,15 @@ async fn group_inputs(
         income: &income,
     };
     all.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
-    all.residual = Box::pin(residual_bills(st, ctx, &s, &cal, &docs)).await?;
+    // Purchases of the membership take the group's allocation (Art. 55(7) over the pooled documents).
+    if let Some((frozen, filed)) = Box::pin(returned(st, ctx, &cal, &all.history)).await? {
+        for (id, amounts) in recovery::residual_bills(&s, &cal, &docs, &frozen).recovered {
+            all.residual.legacy.remove(&id);
+            all.residual.recovered.insert(id, amounts);
+        }
+        let reports = |e: &StoredExpense, d: Date| owner.get(&e.id).is_some_and(|m| m.covers(d));
+        flag_legacy(&cal, &all.history, &filed, &mut all.residual, reports);
+    }
     Ok(all)
 }
 

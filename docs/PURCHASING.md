@@ -310,7 +310,9 @@ change of its payments, so two releases at once never release it twice (`409 ret
 basis nothing moves until the money does. The input tax of the bill is not taken back for the retention held (its
 agreed payment date is its release, Executive Regulation Art. 54(2)); released, the six months of the rule run from
 the release, so retention still unpaid six months after it is released has its input tax taken back the next day and
-recovered when paid. The supplier's own retention invoice (when it invoices retention when released) is simply a
+recovered when paid. A supplier's bad-debt notice (Decree-Law Art. 64(2)) counts released retention as owed from the
+day it is released: a notice for the whole bill dated within those six months takes back all of its input tax on its
+day. The supplier's own retention invoice (when it invoices retention when released) is simply a
 later bill.
 
 ## Employee benefits

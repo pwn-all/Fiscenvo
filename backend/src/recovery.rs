@@ -781,42 +781,64 @@ pub fn period(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date)
     }
 }
 
-/// Residual VAT recovered per bill in boxes 9 and 10, before any later adjustments.
-pub(crate) type Residual = BTreeMap<Uuid, (Decimal, Decimal)>;
+/// Residual VAT each purchase's own VAT period recovered in boxes 9 and 10, before any later changes
+/// (`residual_bills`), and the bills whose later changes leave it out (`filings::residual_bills`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Residual {
+    pub recovered: BTreeMap<Uuid, (Decimal, Decimal)>,
+    pub legacy: BTreeSet<Uuid>,
+}
 
-/// Allocate the period's actual recovery (Art. 55(7)) in a stable order. Round the running totals
-/// as `Apportionment::boxes` does, so two one-fils bills at 50% give back one fils between them.
+impl Residual {
+    /// What the later input VAT changes of purchase `id` start from (`StoredExpense::input_vat_changes_with`).
+    pub(crate) fn of(&self, id: Uuid) -> (Decimal, Decimal) {
+        if self.legacy.contains(&id) {
+            Default::default()
+        } else {
+            self.recovered.get(&id).copied().unwrap_or_default()
+        }
+    }
+
+    /// What `purchases` (one VAT period's) did not recover of their residual input tax; `None` when one of them has no
+    /// allocation here.
+    fn not_recovered<'a>(&self, purchases: impl Iterator<Item = &'a StoredExpense>) -> Option<Decimal> {
+        let mut lost = Decimal::ZERO;
+        for e in purchases.filter(|e| !e.data.totals().residual_vat_aed.is_zero()) {
+            let (box9, box10) = self.recovered.get(&e.id)?;
+            lost += e.data.totals().residual_vat_aed - box9 - box10;
+        }
+        Some(lost)
+    }
+}
+
+/// Allocate each period's actual recovery (Art. 55(7)) over its purchases in a stable order. Round the running totals
+/// as `Apportionment::boxes` does, so two one-fils bills at 50% give back one fils between them. A purchase the cash
+/// limit took is out of its period's apportionment (`InputTax`); it gets what the period's percentage recovers of it,
+/// for when it is paid another way (Art. 54(3); `StoredExpense::input_vat_changes_with`).
 pub(crate) fn residual_bills(s: &Settings, cal: &Calendar, docs: &Docs, frozen: &BTreeMap<Date, Decimal>) -> Residual {
     let mut periods = BTreeMap::<Date, Vec<_>>::new();
     for e in docs.expenses.iter().filter(|e| e.imported.is_none()) {
         if let Some(tp) = e.data.tax_point()
-            && !e.data.totals().residual_vat_aed.is_zero()
+            && e.data.residual_by_box() != [Decimal::ZERO; 2]
         {
             periods.entry(filings::vat_period(cal, tp).end).or_default().push(e);
         }
     }
-    let mut out = Residual::new();
+    let mut out = Residual::default();
     for (end, mut purchases) in periods {
-        if !purchases.iter().any(|e| e.is_bill() && !e.data.credit_note) {
-            continue;
-        }
         let percent = frozen
             .get(&end)
             .copied()
             .unwrap_or_else(|| period(s, cal, docs, filings::vat_period(cal, end).start, end).percent);
         let share = |x: Decimal| round2(x * percent / Decimal::ONE_HUNDRED);
         purchases.sort_by_key(|e| e.id);
+        let (blocked, purchases): (Vec<_>, Vec<_>) = purchases.into_iter().partition(|e| e.data.cash_blocked());
+        for e in blocked {
+            let [box9, box10] = e.data.residual_by_box();
+            out.recovered.insert(e.id, (share(box9), share(box10)));
+        }
         // Box 10 rounds independently. Box 9 gets the difference from the rounded total.
-        let amounts: Vec<_> = purchases
-            .iter()
-            .map(|e| {
-                let mut vat = [Decimal::ZERO; 2];
-                for p in e.data.parts() {
-                    vat[usize::from(p.self_assessed())] += p.totals().residual_vat_aed;
-                }
-                vat
-            })
-            .collect();
+        let amounts: Vec<_> = purchases.iter().map(|e| e.data.residual_by_box()).collect();
         let mut totals = [amounts.iter().map(|v| v[1]).sum(), Decimal::ZERO];
         for (e, vat) in purchases.into_iter().zip(amounts) {
             let mut allocated = [Decimal::ZERO; 2];
@@ -825,9 +847,7 @@ pub(crate) fn residual_bills(s: &Settings, cal: &Calendar, docs: &Docs, frozen: 
                 totals[i] += vat[i];
                 allocated[i] = share(totals[i]) - before;
             }
-            if e.is_bill() && !e.data.credit_note {
-                out.insert(e.id, (allocated[0], allocated[1]));
-            }
+            out.recovered.insert(e.id, (allocated[0], allocated[1]));
         }
     }
     out
@@ -1143,16 +1163,21 @@ pub fn for_return(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: D
 /// to 7260 (a cost); once a tax year has ended, its wash-up and actual-use adjustments, and the capital assets scheme
 /// adjustments, on the day they are reported on (`reported_on`).
 pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<Posting> {
-    postings_net_of_assets(s, cal, docs, today, &Default::default())
+    postings_net_of_assets(s, cal, docs, today, &Default::default(), None)
 }
 
-/// Accrual books already credited 1300 with the capital purchases' share at acquisition (IAS 16.16(a)).
+/// Accrual books already credited 1300 with the capital purchases' share at acquisition (IAS 16.16(a)). `group`: the
+/// allocation of a VAT group's return (`Books::group_residual`), which recovers the pooled percentage: a member's
+/// periods it covers keep what their purchases were allocated, not the member's own percentage.
+// shortcut: in a VAT group the yearly wash-up and capital assets scheme entries stay at each member's own figures; post
+// the group's share once groups whose percentage moves within a tax year need it.
 pub(crate) fn postings_net_of_assets(
     s: &Settings,
     cal: &Calendar,
     docs: &Docs,
     today: Date,
     capitalised: &std::collections::BTreeMap<Date, Decimal>,
+    group: Option<&Residual>,
 ) -> Vec<Posting> {
     let entry = |date: Date, memo: String, amount: Decimal| {
         let (debit, credit) = if amount > Decimal::ZERO {
@@ -1181,9 +1206,14 @@ pub(crate) fn postings_net_of_assets(
     for start in starts {
         let p = filings::vat_period(cal, start);
         let a = period(s, cal, docs, p.start, p.end);
-        let lost = a.not_recoverable() - capitalised.get(&p.end).copied().unwrap_or_default();
+        let pooled = group.and_then(|r| r.not_recovered(docs.expenses(p.start, p.end)));
+        let lost = pooled.unwrap_or_else(|| a.not_recoverable()) - capitalised.get(&p.end).copied().unwrap_or_default();
         if !lost.is_zero() {
-            out.push(entry(p.end, format!("Residual input VAT not recovered ({}%)", a.percent), lost));
+            let memo = match pooled {
+                Some(_) => "Residual input VAT not recovered (VAT group)".to_string(),
+                None => format!("Residual input VAT not recovered ({}%)", a.percent),
+            };
+            out.push(entry(p.end, memo, lost));
         }
         years.insert(tax_year(s, cal, start));
     }
@@ -1357,13 +1387,36 @@ mod tests {
         }
         let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let approved = BTreeMap::from([(day("2026-06-30"), d("50"))]);
-        let amounts = residual_bills(&Settings::default(), &cal, &docs, &approved);
+        let amounts = residual_bills(&Settings::default(), &cal, &docs, &approved).recovered;
         assert_eq!(amounts.values().map(|v| v.0).sum::<Decimal>(), d("0.01"));
         assert_eq!(amounts.values().map(|v| v.1).sum::<Decimal>(), d("0.01"));
         for e in &expenses {
             let (nine, ten) = amounts[&e.id];
             assert_eq!(if e.data.self_assessed() { nine } else { ten }, Decimal::ZERO);
         }
+    }
+
+    /// A purchase the cash limit took stays out of its period's allocation and gets the period's share of its own; a
+    /// VAT group's books keep what the allocation gave a period's purchases, or their own percentage when one is missing.
+    #[test]
+    fn cash_blocked_and_pooled_residual_allocations() {
+        let cal = cal(3, "2027-01-01");
+        let mut blocked = expense("2027-01-10", "6000", "residual");
+        blocked.data.payment_method = Some("cash".into());
+        let paid = expense("2027-01-11", "50", "residual");
+        assert!(blocked.data.cash_blocked() && !paid.data.cash_blocked());
+        let expenses = [blocked.clone(), paid.clone()];
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
+        let r = residual_bills(&Settings::default(), &cal, &docs, &BTreeMap::from([(day("2027-03-31"), d("50"))]));
+        assert_eq!((r.of(blocked.id), r.of(paid.id)), ((d("3000"), d("0")), (d("25"), d("0"))));
+        assert_eq!(docs.input_tax(day("2027-01-01"), day("2027-03-31")).residual, d("50"), "the blocked one is out");
+        let quarter = || docs.expenses(day("2027-01-01"), day("2027-03-31"));
+        assert_eq!(r.not_recovered(quarter()), Some(d("25")));
+        let mut missing = r.clone();
+        missing.recovered.remove(&paid.id);
+        assert_eq!(missing.not_recovered(quarter()), None);
+        missing.legacy.insert(blocked.id);
+        assert_eq!(missing.of(blocked.id), Default::default(), "a legacy bill's changes leave it out");
     }
 
     /// The worked example of VATGIT1 2.4 ("Company A"), quarter by quarter, then the wash-up and the ledger.

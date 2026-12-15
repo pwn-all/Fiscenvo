@@ -285,7 +285,8 @@ day of the six months leaves nothing to reduce; one on the first day after reduc
 - For [partial exemption](#partial-exemption), the reduction uses the amount recovered in the original VAT period
   (Executive Regulation Art. 55(7)). A bill due 31 March with AED 50 residual VAT recovered at 50% gives back AED 25
   in the return covering 1 October. Paying the full bill restores AED 25. For a VAT group, the original group
-  percentage applies. The annual wash-up still covers all residual input tax for the year.
+  percentage applies; a bill from before the company joined keeps what its own return recovered, and the group's
+  return takes that back or recovers it again. The annual wash-up still covers all residual input tax for the year.
 - A tax invoice received after the six months already ended is recovered and taken back in the same return.
 - The due date is the bill's (`due_date`; a bill saved to pay later without one is due on the supplier's payment
   terms, else on its date). Payments are every one recorded on the bill: bank lines, payment batches, by hand, and a
@@ -339,7 +340,10 @@ recovered; when the value is above it but the cash share is not, the input tax i
   how it is to be paid.
 - **Later payments** change it in the return of their day: a bill to be paid in cash and paid by bank transfer recovers
   its input tax then (Dr 1300 / Cr its cost), one paid in cash above the limit after its tax point gives it back
-  then; the return of the tax point keeps what it showed.
+  then; the return of the tax point keeps what it showed. Residual input tax ([partial exemption](#partial-exemption))
+  recovers what the percentage of the tax point's VAT period gives it: AED 6,000 of residual VAT on a bill of AED
+  120,000 to be paid in cash, paid by bank in the next quarter, recovers AED 3,000 there at 50%. The tax point's
+  period leaves it out of its apportionment.
 - **Twelve months (Art. 3(2)).** The decision says neither how the months are counted nor which supplies lose recovery
   once AED 1,000,000 is passed, so nothing is disallowed silently: the error `input_tax_cash_over_aggregate` names the
   supplies of the return whose cash value takes the cash supplies of the twelve consecutive months ending on their date
@@ -888,7 +892,9 @@ day end its tax year (Art. 55(4)(b)-(c)) for partial exemption and the capital a
 a period in the group answers `409 vat_representative`, and its tax calendar and reminders skip those periods. The
 return pools the period's documents of every member without the supplies between them: box 1 by each member's
 emirate, input tax, the checks and the reconciliation with all members' ledgers. Residual input tax is apportioned
-over the whole group with the representative's partial exemption settings. Filing it closes the period in every
+over the whole group with the representative's partial exemption settings; the reconciliation and the group's audit
+file give each member's books the share the group recovered of its own purchases (the rest moves to 7260 at the
+period's end), not its own percentage's. Filing it closes the period in every
 member as if each had filed (`vat_group_periods`). The return file carries the group TRN.
 
 **FTA Audit File.** Exported from the representative for dates within one membership (otherwise
@@ -1157,7 +1163,8 @@ Decree-Law Art. 54 (bis) lets the FTA deny what was not verified; the setting ma
 - A purchase dated from 1 October 2026 that the decision wants checked (not under the AED 10,000 exception of Art. 6),
   with input tax on standard-rated lines, keeps that tax out of box 9 of its return while its supplier check or its
   supply check is missing: box 9's adjustment column takes it out, and the books move it from 1300 to 1310 Input VAT
-  suspended on its tax point.
+  suspended on its tax point. Residual input tax on those lines ([partial exemption](#partial-exemption)) counts too:
+  what the period's percentage recovers of it is kept out the same way, for a bill and a purchase paid when bought.
 - Its own return takes it after all when the checks are complete by that return's due date. Otherwise the first
   return not yet filed whose due date is on or after the day the checks were complete takes it, on that day (within
   that return's period): box 9's adjustment column and 1310 back to 1300. A check completed on 29 January 2027 for a

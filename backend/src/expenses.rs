@@ -723,6 +723,16 @@ impl ExpenseData {
         self.split().iter().map(ExpenseData::claimable_vat_aed).sum()
     }
 
+    /// Residual input tax in boxes 9 and 10 before the cash limit: a supply it took still has it to recover when paid
+    /// another way (`StoredExpense::input_vat_changes_with`).
+    pub(crate) fn residual_by_box(&self) -> [Decimal; 2] {
+        let mut vat = [Decimal::ZERO; 2];
+        for p in self.split() {
+            vat[usize::from(p.self_assessed())] += p.totals().residual_vat_aed;
+        }
+        vat
+    }
+
     /// Paid partly in cash, the value above `CASH_LIMIT` and the part paid in cash not: the app recovers the input tax
     /// (the cash share counts), and the adviser decides (`cash_part_paid`).
     pub fn cash_part_paid(&self) -> bool {
@@ -1323,7 +1333,8 @@ impl StoredExpense {
 
     /// For lock checks include potential residual changes even before the period's rate is known.
     fn vat_dates_at_risk(&self) -> Vec<InputVatChange> {
-        self.input_vat_changes_with((self.data.totals().residual_vat_aed, Decimal::ZERO))
+        let [box9, box10] = self.data.residual_by_box();
+        self.input_vat_changes_with((box9, box10))
     }
 
     /// How the input tax a bill recovered at its tax point changes later, each change in the return of its day (docs/
@@ -1370,22 +1381,24 @@ impl StoredExpense {
             return Vec::new();
         }
         // A cheque counts when the bank pays it; returned, neither it nor its return does. Retention held back (B151)
-        // is not due until released: released, it is unpaid for this rule only six months after its release, as the
-        // rest is after the due date (the agreed date for payment of the retained part is its release).
-        let dated = |p: &BillPayment| match p.method.as_str() {
-            "retention" if p.amount < Decimal::ZERO => v::parse_date(&p.date).map(unpaid_reduced_on),
+        // is not due until released: released, it is unpaid for the six-month rule only six months after its release,
+        // as the rest is after the due date (the agreed date for payment of the retained part is its release). A
+        // supplier's write-off counts it as owed from its release (Decree-Law Art. 64(2)).
+        let dated = |p: &BillPayment, six: bool| match p.method.as_str() {
+            "retention" if six && p.amount < Decimal::ZERO => v::parse_date(&p.date).map(unpaid_reduced_on),
             _ => p.money_day(),
         };
-        let unpaid = |t: Date| {
-            let paid: Decimal = d.paid().iter().filter(|p| dated(p).is_some_and(|x| x <= t)).map(|p| p.amount).sum();
+        let unpaid = |t: Date, six: bool| {
+            let paid: Decimal =
+                d.paid().iter().filter(|p| dated(p, six).is_some_and(|x| x <= t)).map(|p| p.amount).sum();
             (payable - paid).max(Decimal::ZERO)
         };
         let reduced_on = d.due_date.as_deref().and_then(v::parse_date).map(unpaid_reduced_on);
         let notice = d.bad_debt_notice.as_ref().and_then(|n| Some((v::parse_date(&n.date)?, n.amount)));
         // The share of the input tax taken back on `t`, and whether the cash limit takes it then.
         let unpaid_share = |t: Date| {
-            let six = if reduced_on.is_some_and(|r| t >= r) { unpaid(t) } else { Decimal::ZERO };
-            let written_off = notice.filter(|(on, _)| t >= *on).map_or(Decimal::ZERO, |(_, a)| a.min(unpaid(t)));
+            let six = if reduced_on.is_some_and(|r| t >= r) { unpaid(t, true) } else { Decimal::ZERO };
+            let written_off = notice.filter(|(on, _)| t >= *on).map_or(Decimal::ZERO, |(_, a)| a.min(unpaid(t, false)));
             six.max(written_off) / payable
         };
         let recovers = |t: Date| if d.cash_value_aed(Some(t)) > CASH_LIMIT { Decimal::ZERO } else { Decimal::ONE };
@@ -1398,7 +1411,7 @@ impl StoredExpense {
             [Some(tp), reduced_on, notice.map(|n| n.0), deferred_from, released_on]
                 .into_iter()
                 .flatten()
-                .chain(d.paid().iter().filter_map(dated))
+                .chain(d.paid().iter().flat_map(|p| [dated(p, true), dated(p, false)]).flatten())
                 .map(|t| t.max(tp))
                 .collect();
         // What 1310 holds and what moved from the cost to 1300, by box: changes are their differences, so the rounding
@@ -1636,7 +1649,8 @@ pub struct ExpenseIn {
 
 /// `frozen`: corrections by adjusting entries only applies to it (posted, the setting on): only the fields
 /// `ExpenseData::posted` leaves out can change.
-fn out(e: &StoredExpense, locked: bool, frozen: bool) -> Value {
+/// `residual`: what the purchase's own VAT period recovered of its residual input tax (`vat_context`).
+fn out(e: &StoredExpense, residual: (Decimal, Decimal), locked: bool, frozen: bool) -> Value {
     let mut v = serde_json::to_value(&e.data).expect("expense serialises");
     let o = v.as_object_mut().expect("object");
     o.insert("id".into(), json!(e.id));
@@ -1646,7 +1660,7 @@ fn out(e: &StoredExpense, locked: bool, frozen: bool) -> Value {
     o.insert("tax_point".into(), json!(e.data.tax_point().map(|d| d.to_string())));
     // The cash limit took its input tax at the tax point; later changes of what it recovers (`input_vat_changes`).
     o.insert("cash_blocked".into(), json!(e.data.cash_blocked()));
-    o.insert("input_vat_changes".into(), json!(e.input_vat_changes()));
+    o.insert("input_vat_changes".into(), json!(e.input_vat_changes_with(residual)));
     if e.is_bill() {
         // A bill's paid date is the payment that settled it, and the account it left from.
         let settled = e.settled_on();
@@ -1713,10 +1727,12 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Range
     let (from, to) = (parse(&q.from, "from")?, parse(&q.to, "to")?);
     let locked_until = filings::locked_until(&st.db, ctx.id).await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
-    let all = load_range_all(&st, &ctx, from, to).await?;
+    let mut all = load_range_all(&st, &ctx, from, to).await?;
+    let residual = vat_context(&st, &ctx, &mut all).await?;
     let locked = |e: &StoredExpense| locked_until.is_some_and(|l| e.data.tax_point().is_some_and(|d| d <= l));
     let g = crate::vat_group::load(&st, &ctx).await?;
-    Ok(Json(all.iter().map(|e| tagged(out(e, locked(e), frozen), &ctx, &e.data, g.as_ref())).collect()))
+    let shown = |e: &StoredExpense| tagged(out(e, residual.of(e.id), locked(e), frozen), &ctx, &e.data, g.as_ref());
+    Ok(Json(all.iter().map(shown).collect()))
 }
 
 pub async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<StoredExpense> {
@@ -1736,9 +1752,9 @@ async fn read(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
-    let e = load_one(&st, &ctx, id).await?;
+    let mut e = load_one(&st, &ctx, id).await?;
     let locked = filings::is_locked(&st.db, ctx.id, e.data.tax_point()).await?;
-    let v = out(&e, locked, filings::adjusting_only(&st.db, ctx.id).await?);
+    let v = shown(&st, &ctx, &mut e, locked, filings::adjusting_only(&st.db, ctx.id).await?).await?;
     Ok(Json(tagged(v, &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())))
 }
 
@@ -1842,12 +1858,39 @@ pub async fn inserted(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) {
 }
 
 pub fn to_json(e: &StoredExpense) -> Value {
-    out(e, false, false)
+    out(e, Default::default(), false, false)
 }
 
 /// `to_json` with the company's "corrections by adjusting entries only" setting, for a purchase that may be posted.
 pub async fn to_json_for(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Value> {
-    Ok(out(e, false, filings::adjusting_only(&st.db, ctx.id).await?))
+    shown(st, ctx, &mut e.clone(), false, filings::adjusting_only(&st.db, ctx.id).await?).await
+}
+
+/// Sets each purchase's deferral until verified (`filings::deferrals`) and returns the residual input tax each one's
+/// own VAT period recovered, so its later input VAT changes are the ones the return and the books work out.
+// shortcut: a member of a VAT group sees its own percentage's residual changes here (the group's return uses the
+// group's), and the residual map is worked out from all purchases on each read; show the group's and keep the map with
+// the books once members are read together outside the return or purchase lists get slow.
+async fn vat_context(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    list: &mut [StoredExpense],
+) -> AppResult<crate::recovery::Residual> {
+    let windows = Box::pin(filings::deferrals(st, ctx)).await?;
+    for e in list.iter_mut() {
+        e.deferral = windows.get(&e.id).copied();
+    }
+    let changes = |e: &StoredExpense| e.is_bill() || e.deferral.is_some();
+    if !list.iter().any(|e| changes(e) && e.data.residual_by_box() != [Decimal::ZERO; 2]) {
+        return Ok(Default::default());
+    }
+    Box::pin(crate::ledger::residual(st, ctx, &windows)).await
+}
+
+/// `out` with the input VAT changes the return and the books work out (`vat_context`).
+async fn shown(st: &AppState, ctx: &CompanyCtx, e: &mut StoredExpense, locked: bool, frozen: bool) -> AppResult<Value> {
+    let residual = vat_context(st, ctx, std::slice::from_mut(e)).await?;
+    Ok(out(e, residual.of(e.id), locked, frozen))
 }
 
 /// A purchase paid from a cash float (B080, docs/BANK.md "Cash floats"): its payment leaves the float's code, in cash
@@ -1879,7 +1922,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     let date = data.validate()?;
     crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
     crate::ledger::purchase_dims(&st, &ctx, &mut data, true).await?;
-    let e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
+    let mut e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
     crate::review::consider(&st, &ctx, "expense", e.id, None).await?;
     // A purchase paid when bought, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
     if let Some(m) = e.data.payment_method.as_deref() {
@@ -1896,10 +1939,8 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
         crate::aml::after_save(&st, &ctx, &ev).await?;
     }
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(tagged(out(&e, false, frozen), &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())),
-    )
+    let v = shown(&st, &ctx, &mut e, false, frozen).await?;
+    Ok((StatusCode::CREATED, Json(tagged(v, &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())))
         .into_response())
 }
 
@@ -2040,7 +2081,8 @@ pub async fn update(
             crate::rules::emit(&st, ctx.id, "expense", id, "submitted", &[], &[]).await;
         }
     }
-    Ok(Json(tagged(out(&e, false, frozen), &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())))
+    let v = shown(&st, &ctx, &mut e, false, frozen).await?;
+    Ok(Json(tagged(v, &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())))
 }
 
 /// The expense changed after the edit started: saving would undo that change (FTA checklist 2.20).
@@ -2506,7 +2548,7 @@ async fn add_payment(
         foreign: false,
     };
     let mut tx = ctx.begin(&st.db).await?;
-    let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |b, list| {
+    let (_, mut after) = change_payments(&st, &mut tx, &ctx, id, false, |b, list| {
         ensure_payable_on(b, date)?;
         if req.amount > b.open_balance() {
             return Err(AppError::field("amount", "amount_exceeds_due"));
@@ -2528,7 +2570,7 @@ async fn add_payment(
     crate::aml::after_save(&st, &ctx, &pay).await?;
     ctx.audit(&st.db, "expense.payment_recorded", json!({ "expense_id": id, "payment_id": pid })).await;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
-    Ok((StatusCode::CREATED, Json(out(&after, false, frozen))).into_response())
+    Ok((StatusCode::CREATED, Json(shown(&st, &ctx, &mut after, false, frozen).await?)).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -2629,7 +2671,7 @@ async fn retention_entry(
     let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::RETENTION_PAYABLE)?;
     let pid = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
-    let (_, after) = change_payments(st, &mut tx, ctx, id, false, |b, list| {
+    let (_, mut after) = change_payments(st, &mut tx, ctx, id, false, |b, list| {
         ensure_payable(b)?;
         if b.data.tax_point().is_some_and(|t| date < t) || b.imported.is_some_and(|c| date <= c) {
             return Err(AppError::field("date", "out_of_range"));
@@ -2652,7 +2694,7 @@ async fn retention_entry(
     let action = if release { "expense.retention_released" } else { "expense.retention_held" };
     ctx.audit(&st.db, action, json!({ "expense_id": id, "payment_id": pid })).await;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
-    Ok((StatusCode::CREATED, Json(out(&after, false, frozen))).into_response())
+    Ok((StatusCode::CREATED, Json(shown(st, ctx, &mut after, false, frozen).await?)).into_response())
 }
 
 /// Removes a payment recorded by hand, or credit applied (from both documents). One a bank line or a payment batch
@@ -2666,7 +2708,7 @@ async fn delete_payment(
     let other = load_one(&st, &ctx, id).await?.data.paid().iter().find(|p| p.id == pid).and_then(|p| p.applied_with);
     let mut tx = ctx.begin(&st.db).await?;
     lock_rows(&mut tx, &ctx, &[Some(id), other].into_iter().flatten().collect::<Vec<_>>()).await?;
-    let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |_, list| {
+    let (_, mut after) = change_payments(&st, &mut tx, &ctx, id, false, |_, list| {
         let p = list.iter().find(|p| p.id == pid).ok_or_else(AppError::not_found)?;
         if p.cheque.is_some() {
             return Err(AppError::conflict(
@@ -2698,7 +2740,7 @@ async fn delete_payment(
     tx.commit().await?;
     crate::aml::forget(&st, &ctx, pid).await?;
     ctx.audit(&st.db, "expense.payment_deleted", json!({ "expense_id": id, "payment_id": pid })).await;
-    Ok(Json(out(&after, false, filings::adjusting_only(&st.db, ctx.id).await?)))
+    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -2789,7 +2831,7 @@ async fn apply_credit(
         rate: None,
         ..on_bill.clone()
     };
-    let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |_, list| {
+    let (_, mut after) = change_payments(&st, &mut tx, &ctx, id, false, |_, list| {
         list.push(on_bill);
         Ok(())
     })
@@ -2802,7 +2844,7 @@ async fn apply_credit(
     tx.commit().await?;
     ctx.audit(&st.db, "expense.credit_applied", json!({ "expense_id": id, "credit_id": credit_id, "payment_id": pid }))
         .await;
-    Ok(Json(out(&after, false, filings::adjusting_only(&st.db, ctx.id).await?)))
+    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -2834,7 +2876,7 @@ async fn record_notice(
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     crate::ledger::role_code_for(&custom, crate::ledger::acct::VAT_SUSPENDED)?;
     let mut tx = ctx.begin(&st.db).await?;
-    let (_, after) = change_settlement(&st, &mut tx, &ctx, id, false, |b, d| {
+    let (_, mut after) = change_settlement(&st, &mut tx, &ctx, id, false, |b, d| {
         ensure_payable(b)?;
         if d.credit_note || b.imported.is_some() || d.category == "supplier_advance" {
             return Err(AppError::conflict("not_applicable", "Only a bill recorded here takes a bad-debt notice"));
@@ -2859,7 +2901,7 @@ async fn record_notice(
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "expense.bad_debt_notice_recorded", json!({ "expense_id": id })).await;
-    Ok(Json(out(&after, false, filings::adjusting_only(&st.db, ctx.id).await?)))
+    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 
 /// Removes a supplier's bad-debt notice recorded by mistake; its day must still be open.
@@ -2870,13 +2912,13 @@ async fn remove_notice(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
-    let (_, after) = change_settlement(&st, &mut tx, &ctx, id, false, |_, d| {
+    let (_, mut after) = change_settlement(&st, &mut tx, &ctx, id, false, |_, d| {
         d.bad_debt_notice.take().map(|_| ()).ok_or_else(AppError::not_found)
     })
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "expense.bad_debt_notice_removed", json!({ "expense_id": id })).await;
-    Ok(Json(out(&after, false, filings::adjusting_only(&st.db, ctx.id).await?)))
+    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 
 /// Links the expense to supplier profile `supplier` if it is still the version read at `version`; returns whether
@@ -3079,8 +3121,9 @@ async fn reverse(
         inserted(&st, &ctx, c).await;
     }
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
-    let body = json!({ "reversed": out(reversed.as_ref().unwrap_or(&e), false, frozen),
-                       "replacement": copy.as_ref().map(|c| out(c, false, frozen)) });
+    let none = Default::default();
+    let body = json!({ "reversed": out(reversed.as_ref().unwrap_or(&e), none, false, frozen),
+                       "replacement": copy.as_ref().map(|c| out(c, none, false, frozen)) });
     Ok((StatusCode::CREATED, Json(body)).into_response())
 }
 
@@ -4186,6 +4229,22 @@ mod tests {
         assert_eq!(
             changes(&late),
             [("2028-09-11".into(), "unpaid", d("-5.00")), ("2028-12-01".into(), "paid", d("5.00"))]
+        );
+    }
+
+    /// Decree-Law Art. 64(2): a supplier's write-off takes back the input tax on what it wrote off, retention released
+    /// before its notice included; the six months from a release are Executive Regulation Art. 54(2)'s only.
+    #[test]
+    fn a_bad_debt_notice_counts_retention_released_before_it() {
+        let mut bill = unpaid_bill(
+            "1000",
+            "2027-01-31",
+            &[("2027-01-15", "105", "retention"), ("2027-05-01", "-105", "retention")],
+        );
+        bill.data.bad_debt_notice = Some(BadDebtNotice { date: "2027-09-01".into(), amount: d("1050") });
+        assert_eq!(
+            changes(&bill),
+            [("2027-08-01".into(), "unpaid", d("-45.00")), ("2027-09-01".into(), "bad_debt", d("-5.00"))]
         );
     }
 

@@ -768,12 +768,60 @@ async fn group_apportions_residual_input_tax_over_all_members() {
     assert_eq!([&r["percent"], &r["input_tax"]["residual"], &r["recoverable"]].map(d), ["25", "200", "50"], "{r}");
     let box9 = f["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
     assert_eq!(d(&box9["vat"]), "150", "100 + 25% of 200");
+    // The member's books keep the 50 the group recovered and expense the other 150, not its own 0%'s 200.
+    assert_eq!(f["vat_accounts"]["ok"], true, "{}", f["vat_accounts"]);
+    let faf = b.ok("GET", &format!("/api/companies/{a}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(faf["vat_accounts"]["ok"], true, "{}", faf["vat_accounts"]);
     // Due 30 June and unpaid when its six months end on 30 December: the group's 25% of it is taken back on the 31st.
     let later = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-10-01"), None).await;
     assert_eq!(d(&later["vat"]["input_vat"]["box9"]), "-50", "use the group percentage for the unpaid bill");
     assert_eq!(later["vat_accounts"]["ok"], true, "{}", later["vat_accounts"]);
     let faf = b.ok("GET", &format!("/api/companies/{a}/faf/check?from=2026-10-01&to=2026-12-31"), None).await;
     assert_eq!(faf["vat_accounts"]["ok"], true, "{}", faf["vat_accounts"]);
+}
+
+/// A bill from before the company joined: its own Q1 return recovered 25 of its 50 residual VAT at 50%; unpaid when its
+/// six months end on 30 September, the group's Q4 return takes back those 25 (Executive Regulation Art. 54(2)).
+#[tokio::test]
+async fn joining_a_group_keeps_the_residual_vat_recovered_before() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let mut b = Browser::new(&app);
+    b.register("Owner", &format!("vgj-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon Homes LLC", "100765432100003").await;
+    b.ok("PUT", &format!("/api/companies/{c}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let buy = |date: &str, attribution: &str| {
+        json!({ "date": date, "supplier_name": "Gulf Supplies LLC", "supplier_trn": "100999888700003",
+            "supplier_country": "AE", "description": "Purchase", "category": "office", "currency": "AED",
+            "net_amount": "1000", "vat_amount": "50", "treatment": "standard", "recoverable_percent": "100",
+            "attribution": attribution })
+    };
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(buy("2026-01-10", "taxable"))).await;
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(buy("2026-01-11", "exempt"))).await;
+    let mut bill = buy("2026-02-02", "residual");
+    bill["due_date"] = json!("2026-03-31");
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(bill)).await;
+    let q1 = format!("/api/companies/{c}/filings/vat/2026-01-01");
+    let r = b.ok("GET", &q1, None).await;
+    let d = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap().normalize().to_string();
+    assert_eq!(d(&r["vat"]["recovery"]["recoverable"]), "25", "{}", r["vat"]["recovery"]);
+    for item in r["checklist"].as_array().unwrap() {
+        b.ok("POST", &format!("{q1}/confirm"), Some(json!({"item":item["item"],"confirmed":true,"note":"Reviewed"})))
+            .await;
+    }
+    b.ok("POST", &format!("{q1}/approve"), None).await;
+    b.ok("POST", &format!("{q1}/mark-filed"), Some(json!({"reference":"VAT-C","filed_at":"2026-04-20"}))).await;
+    let g = b.ok("POST", "/api/groups", Some(json!({"name":"Trading","companies":[a,c]}))).await;
+    let registration = json!({"trn":"100444444400003","representative":a,"members":[
+        {"company":a,"joined":"2026-04-01"},{"company":c,"joined":"2026-04-01"}]});
+    b.ok("PUT", &format!("/api/groups/{}/vat-group", g["id"].as_str().unwrap()), Some(registration)).await;
+    let q4 = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-10-01"), None).await;
+    let box9 = q4["vat"]["input_vat"]["box9"].as_str().map(|x| d(&json!(x)));
+    assert_eq!(box9.as_deref(), Some("-25"), "{}", q4["vat"]);
+    assert_eq!(q4["vat_accounts"]["ok"], true, "{}", q4["vat_accounts"]);
 }
 
 /// Transfer pricing values and the local file (CT Law Art. 34, 36, 55; MD 97/2023), a Connected Person tested with

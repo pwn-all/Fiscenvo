@@ -1414,8 +1414,9 @@ holding the first day after those six months, and recovers it in the return of t
 Regulation Art. 54(2)). When a supplier tells you it wrote a bill off as a bad debt, open the bill and, under
 **Payments → Input VAT**, choose **Record the supplier's bad-debt notice** with the notice's date and the amount
 written off: its input VAT is taken back in that return and recovered when you pay (Decree-Law Art. 64(2)). The
-bill lists changes to directly recoverable VAT by date. For purchases used for both taxable and exempt supplies,
-check the VAT return for the adjustment to residual VAT. It uses the percentage recovered in the original period.
+bill lists these changes by date. For purchases used for both taxable and exempt supplies (residual VAT), they use
+what the original period recovered. A bill to be paid in cash that you then pay by bank recovers its residual VAT at
+that period's percentage in the return of the payment.
 Fiscenvo calculates these changes from the bill's due date and payments, so keep them
 up to date ([TAX-FILING.md](../TAX-FILING.md#unpaid-bills-and-cash-payments)).
 
