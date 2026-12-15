@@ -370,7 +370,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'spay.own_batch_hint': 'يقوم مسؤول آخر أو المالك بالموافقة على الدفعة التي قمت بإنشائها.',
 	'spay.file': 'الملف المصرفي',
 	'spay.file_hint': 'قم بتحميل الملف عبر الخدمة المصرفية الإلكترونية الخاصة بمصرفك، ثم ضع علامة على «تم إرسال الدفعة».',
-	'spay.nothing_to_pay': 'Supplier credit notes cover every bill: nothing goes to the bank. Mark the batch sent to set the credit off.',
+	'spay.nothing_to_pay': 'تغطي إشعارات الدائنين الصادرة عن الموردين جميع الفواتير: ولا يتم تحويل أي مبلغ إلى البنك. ضع علامة على الدفعة المرسلة لإلغاء الائتمان.',
 	'spay.download_pain': 'ISO 20022 pain.001',
 	'spay.download_csv': 'CSV',
 	'spay.mark_sent': 'تعليم كمرسلة',

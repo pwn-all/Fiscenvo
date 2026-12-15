@@ -217,7 +217,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'ddb.collect': 'التحصيل عن طريق الخصم المباشر',
 	'ddb.collect_intro': '{customer} لديها تفويض ساري المفعول: تحصيل المستحقات من حسابها المصرفي.',
 	'ddb.no_mandate': 'لا توجد تفويضات سارية لهذا العميل. قم بتسجيل تفويض على صفحة العميل، ضمن قسم «كشف الحساب».',
-	'ddb.other_bank': 'This customer\'s active mandates are with another bank, or in the other mode (sandbox or live), than the collection account\'s connection. Register one through that bank on the customer\'s page.',
+	'ddb.other_bank': 'التفويضات النشطة لهذا العميل مسجلة لدى بنك آخر، أو في وضع مختلف (بيئة اختبار أو بيئة تشغيل حقيقية)، عن اتصال حساب التحصيل. قم بتسجيل تفويض جديد عبر ذلك البنك من خلال صفحة العميل.',
 	'ddb.mandate': 'التفويض',
 	'ddb.how': 'كيف',
 	'ddb.how.once': 'دفعة واحدة',
