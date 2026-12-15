@@ -499,6 +499,32 @@ async fn settlement_consumes_only_the_presented_credits_margin() {
     assert_eq!(err["fields"]["links"], "exceeds_margin");
     u.ok("POST", &format!("{}/reset", path("S")), None).await;
     assert_eq!(u.ok("GET", &url, None).await["margin_held"], "100.00");
+    // A bill no credit presented takes nothing from a margin, nor does one presented after the line's day.
+    let other=u.ok("POST",&format!("{base}/expenses"),Some(json!({"date":"2026-09-02","supplier_name":"Parts","description":"Bolts","category":"cost_of_sales","currency":"AED","net_amount":"1000","vat_amount":"0","treatment":"out_of_scope","due_date":"2026-10-01"}))).await;
+    u.ok("POST", &format!("{url}/events"), Some(json!({"kind":"amended","date":"2026-09-05","amount":"2000"}))).await;
+    u.ok(
+        "POST",
+        &format!("{url}/events"),
+        Some(json!({"kind":"documents","expense_id":other["id"],"amount":"1000","date":"2026-09-05"})),
+    )
+    .await;
+    let more = statement(
+        &mut u,
+        &base,
+        &acc,
+        "04/09/2026;Settlement other;U;900.00;
+",
+    )
+    .await;
+    let unpresented = json!({"links":[{"kind":"expense","id":other["id"],"amount":"1000"}],"difference":{"account":"1190","amount":"100"}});
+    let (status, err) =
+        u.call("POST", &format!("{base}/bank/transactions/{}/match", more["U"]), Some(unpresented)).await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("facility_part")),
+        "{err}"
+    );
+    assert_eq!(balance(&mut u, &base, "2026-09-30", "1190").await, dec("100"), "the margin stays");
 }
 
 /// A custom schedule whose first instalment is interest only: before any repayment nothing is paid; its repayment
@@ -726,4 +752,429 @@ async fn a_century_long_loan_at_a_high_rate_has_a_schedule() {
         .await;
     let rows = loan["schedule"].as_array().unwrap();
     assert_eq!((rows.len(), dec(rows[0]["principal"].as_str().unwrap())), (100, dec("1000")), "{loan}");
+}
+
+/// A field error's code.
+fn field<'a>(err: &'a Value, f: &str) -> Option<&'a str> {
+    err["fields"][f].as_str()
+}
+
+/// What a facility may be: each term checked on its own (one change from a valid loan or credit), and the record it
+/// secures only one of this company's that this member sees: another company's supplier is not found.
+#[tokio::test]
+async fn facility_terms_are_checked_one_by_one() {
+    let Some((_, _, mut ceo, base, _)) = setup("fv").await else { return };
+    let Some((_, _, mut other, other_base, _)) = setup("fv-other").await else { return };
+    let theirs = other.ok("POST", &format!("{other_base}/suppliers"), Some(json!({ "name": "Their Steel" }))).await;
+    let ours = ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({ "name": "Gulf Steel" }))).await;
+    let facilities = format!("{base}/bank/facilities");
+    let loan = json!({ "kind": "loan", "name": "Term", "bank": "ADCB", "amount": "10000", "start": "2026-01-01",
+                       "expiry": "2027-01-01", "loan": { "rate": "5", "method": "equal", "every": 1 } });
+    let lc = json!({ "kind": "lc", "name": "LC", "bank": "ADCB", "amount": "1000", "start": "2026-01-01", "expiry": "2026-06-30" });
+    let random = uuid::Uuid::now_v7().to_string();
+    let with = |base: &Value, k: &str, v: Value| {
+        let mut x = base.clone();
+        match v {
+            Value::Null => x.as_object_mut().unwrap().remove(k),
+            v => x.as_object_mut().unwrap().insert(k.into(), v),
+        };
+        x
+    };
+    let with_terms = |k: &str, v: Value| {
+        let mut x = loan.clone();
+        x["loan"][k] = v;
+        x
+    };
+    let custom = json!([{ "date": "2026-06-01", "principal": "4000", "interest": "0" },
+                        { "date": "2027-01-01", "principal": "5000", "interest": "0" }]);
+    let guarantee = json!({ "kind": "guarantee", "direction": "issued", "guarantee_kind": "performance", "name": "Bond",
+                            "bank": "ADCB", "amount": "1000", "start": "2026-01-01", "expiry": "2026-06-30",
+                            "commission_percent": "1", "commission_months": 13 });
+    let cases = [
+        (with(&lc, "currency", json!("USD")), "rate", "required"),
+        (with(&loan, "expiry", json!("2025-12-31")), "expiry", "before_start"),
+        (guarantee, "commission_months", "out_of_range"),
+        (with(&lc, "account_id", json!(random)), "account_id", "invalid"),
+        (with(&lc, "line_id", json!(random)), "line_id", "invalid"),
+        (with(&loan, "loan", Value::Null), "loan", "required"),
+        (with_terms("method", json!("balloon")), "loan.method", "invalid"),
+        (with_terms("day_count", json!("act/366")), "loan.day_count", "invalid"),
+        (
+            with(
+                &with_terms("method", json!("custom")),
+                "loan",
+                json!({ "rate": "5", "method": "custom", "schedule": custom }),
+            ),
+            "loan.schedule",
+            "invalid",
+        ),
+        (with(&lc, "purchase_order_id", json!(random)), "purchase_order_id", "invalid"),
+        (with(&lc, "link", json!({ "kind": "invoice", "id": random })), "link", "invalid"),
+        (with(&lc, "link", json!({ "kind": "supplier", "id": theirs["id"] })), "link", "not_found"),
+    ];
+    for (body, f, code) in cases {
+        let (status, err) = ceo.call("POST", &facilities, Some(body.clone())).await;
+        assert_eq!((status, field(&err, f)), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{body}: {err}");
+    }
+    assert_eq!(ceo.ok("GET", &facilities, None).await, json!([]), "nothing was saved");
+    let secured =
+        ceo.ok("POST", &facilities, Some(with(&lc, "link", json!({ "kind": "supplier", "id": ours["id"] })))).await;
+    assert_eq!(
+        (secured["link"]["id"].clone(), secured["link"]["label"].as_str()),
+        (ours["id"].clone(), Some("Gulf Steel"))
+    );
+}
+
+/// Interest by actual days over 365 (act/365): AED 36,500 at 10% accrues 310.00 in January's 31 days and 256.67 on
+/// the 33,458.33 left in February's 28. The cash-flow forecast counts an open loan's unpaid instalments (an overdue
+/// one today), never a cancelled loan's.
+#[tokio::test]
+async fn act_365_interest_and_the_forecast_counts_unpaid_instalments() {
+    let Some((_, _, mut ceo, base, _)) = setup("f365").await else { return };
+    let facilities = format!("{base}/bank/facilities");
+    let terms = json!({ "rate": "10", "method": "equal", "every": 1, "day_count": "act/365" });
+    let loan = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({ "kind": "loan", "name": "Act 365", "bank": "ADCB", "amount": "36500", "start": "2026-01-01",
+                         "expiry": "2027-01-01", "loan": terms })),
+        )
+        .await;
+    let rows = loan["schedule"].as_array().unwrap();
+    let row = |i: usize| (rows[i]["principal"].as_str().unwrap(), rows[i]["interest"].as_str().unwrap());
+    assert_eq!((rows.len(), row(0), row(1)), (12, ("3041.67", "310.00"), ("3041.67", "256.67")), "{loan}");
+
+    // A loan started 45 days ago repays 1,000 a month without interest: every instalment up to the forecast's end is
+    // an outflow, the one already due counted today.
+    let today = fiscenvo::invoices::today();
+    let start = today - time::Duration::days(45);
+    let monthly = |name: &str| {
+        json!({ "kind": "loan", "name": name, "bank": "ADCB", "amount": "12000", "start": start.to_string(),
+                "expiry": (start + time::Duration::days(365)).to_string(),
+                "loan": { "rate": "0", "method": "equal", "every": 1, "day_count": "30/360" } })
+    };
+    let open = ceo.ok("POST", &facilities, Some(monthly("Open loan"))).await;
+    let cancelled = ceo.ok("POST", &facilities, Some(monthly("Cancelled loan"))).await;
+    ceo.ok(
+        "POST",
+        &format!("{facilities}/{}/events", cancelled["id"].as_str().unwrap()),
+        Some(json!({ "kind": "cancelled", "date": today.to_string() })),
+    )
+    .await;
+    let f = ceo.ok("GET", &format!("{base}/ledger/reports/cash-forecast"), None).await;
+    let to = f["periods"].as_array().unwrap().last().unwrap()["end"].as_str().unwrap().to_string();
+    let due: Vec<String> = open["schedule"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["date"].as_str().unwrap().to_string())
+        .filter(|d| *d <= to)
+        .map(|d| d.max(today.to_string()))
+        .collect();
+    let flows = |label: &str| -> Vec<(String, rust_decimal::Decimal)> {
+        f["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["source"] == "loan" && x["label"] == label)
+            .map(|x| (x["date"].as_str().unwrap().to_string(), dec(x["amount"].as_str().unwrap())))
+            .collect()
+    };
+    assert!(due.len() >= 3 && due[0] == today.to_string(), "{due:?}");
+    assert_eq!(flows("Open loan"), due.iter().map(|d| (d.clone(), dec("-1000"))).collect::<Vec<_>>(), "{f}");
+    assert_eq!(flows("Cancelled loan"), [], "a cancelled loan pays nothing");
+}
+
+/// A bank line fits a facility only as a part it can be: an instalment is money out and needs the drawdown matched
+/// first, a drawdown belongs to a loan, a margin stays within the guarantee's face, an invocation needs the guarantee
+/// invoked. Each refused line stays unmatched and posts nothing.
+#[tokio::test]
+async fn bank_lines_fit_only_their_facility_part() {
+    let Some((_, _, mut ceo, base, acc)) = setup("fpart").await else { return };
+    let facilities = format!("{base}/bank/facilities");
+    let loan = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({ "kind": "loan", "name": "Undrawn", "bank": "ADCB", "account_id": acc, "amount": "10000",
+                         "start": "2026-01-01", "expiry": "2027-01-01",
+                         "loan": { "rate": "0", "method": "equal", "every": 1 } })),
+        )
+        .await;
+    let bond = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({ "kind": "guarantee", "direction": "issued", "guarantee_kind": "performance", "name": "Bond",
+                         "bank": "ADCB", "account_id": acc, "amount": "50000", "start": "2026-01-01", "expiry": "2026-12-31",
+                         "margin_percent": "20" })),
+        )
+        .await;
+    let lines = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "02/02/2026;LOAN INSTALMENT;X1;100.00;\n03/02/2026;LOAN CREDIT;X2;;100.00\n04/02/2026;BG MARGIN;X3;50,000.01;\n\
+         05/02/2026;BG CLAIM;X4;100.00;\n",
+    )
+    .await;
+    let before = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-12-31"), None).await;
+    for (line, f, part, code) in [
+        ("X1", &loan, "instalment", "not_drawn"),
+        ("X2", &loan, "instalment", "facility_part"),
+        ("X1", &bond, "drawdown", "facility_part"),
+        ("X3", &bond, "margin", "exceeds_facility"),
+        ("X4", &bond, "invocation", "not_invoked"),
+    ] {
+        let links = json!({ "links": [{ "kind": "facility", "id": f["id"], "part": part }] });
+        let (status, err) =
+            ceo.call("POST", &format!("{base}/bank/transactions/{}/match", lines[line]), Some(links)).await;
+        assert_eq!(
+            (status, field(&err, "links")),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+            "{line} {part}: {err}"
+        );
+    }
+    assert_eq!(ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-12-31"), None).await, before);
+    let open = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={acc}&status=unmatched"), None).await;
+    assert_eq!(open["items"].as_array().unwrap().len(), 4, "{open}");
+}
+
+/// Events are checked (date, kind, amount, the bill presented); a trust receipt taken back takes its bill payment and
+/// its loan with it, once no bank line is matched to that loan; a bill paid by a loan for more than it owes is refused;
+/// an invocation or the cancellation of a loan whose interest is in closed books stays.
+#[tokio::test]
+async fn events_are_checked_and_a_trust_receipt_is_taken_back_whole() {
+    let Some((_, _, mut ceo, base, acc)) = setup("fev").await else { return };
+    let facilities = format!("{base}/bank/facilities");
+    let lc = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({ "kind": "lc", "name": "LC 77", "bank": "ADCB", "reference": "LC77", "account_id": acc,
+                         "amount": "100000", "start": "2026-06-01", "expiry": "2026-12-31" })),
+        )
+        .await;
+    let credit_line = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({ "kind": "line", "name": "Overdraft", "bank": "ADCB", "amount": "50000", "start": "2026-01-01" })),
+        )
+        .await;
+    let bill = json!({ "date": "2026-06-05", "supplier_name": "Shanghai Steel", "document_number": "SS-1", "description": "Steel",
+                       "category": "cost_of_sales", "currency": "AED", "net_amount": "100000", "vat_amount": "0",
+                       "treatment": "out_of_scope", "due_date": "2026-07-05" });
+    let bill = ceo.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let events = format!("{facilities}/{}/events", lc["id"].as_str().unwrap());
+    let random = uuid::Uuid::now_v7().to_string();
+    for (url, body, status, f, code) in [
+        (
+            &events,
+            json!({ "kind": "documents", "date": "2026-13-01", "amount": "1", "expense_id": bill["id"] }),
+            422,
+            "date",
+            "invalid_date",
+        ),
+        (&events, json!({ "kind": "amended", "date": "2026-06-10", "expiry": "soon" }), 422, "expiry", "invalid_date"),
+        (
+            &events,
+            json!({ "kind": "documents", "date": "2026-06-10", "expense_id": bill["id"] }),
+            422,
+            "amount",
+            "required",
+        ),
+        (&events, json!({ "kind": "documents", "date": "2026-06-10", "amount": "10" }), 422, "expense_id", "required"),
+        (
+            &events,
+            json!({ "kind": "documents", "date": "2026-06-10", "amount": "10", "expense_id": random }),
+            422,
+            "expense_id",
+            "invalid",
+        ),
+        (
+            &events,
+            json!({ "kind": "trust_receipt", "date": "2026-06-10", "expiry": "2026-09-08", "expense_id": random }),
+            422,
+            "expense_id",
+            "invalid",
+        ),
+        (
+            &format!("{facilities}/{}/events", credit_line["id"].as_str().unwrap()),
+            json!({ "kind": "amended", "date": "2026-06-10" }),
+            422,
+            "kind",
+            "invalid",
+        ),
+    ] {
+        let (got, err) = ceo.call("POST", url, Some(body.clone())).await;
+        assert_eq!((got.as_u16(), field(&err, f)), (status, Some(code)), "{body}: {err}");
+    }
+
+    // Presented and settled into a trust receipt: the bank pays the supplier, the company owes the bank.
+    ceo.ok(
+        "POST",
+        &events,
+        Some(json!({ "kind": "documents", "date": "2026-06-10", "amount": "100000", "expense_id": bill["id"] })),
+    )
+    .await;
+    let tr = json!({ "kind": "trust_receipt", "date": "2026-06-10", "expense_id": bill["id"], "expiry": "2026-09-08",
+                     "loan": { "rate": "8", "day_count": "act/360" } });
+    let f = ceo.ok("POST", &events, Some(tr)).await;
+    let loan = ceo.ok("GET", &format!("{facilities}/{}", f["events"][1]["loan_id"].as_str().unwrap()), None).await;
+    let bill_url = format!("{base}/expenses/{}", bill["id"].as_str().unwrap());
+    assert_eq!(ceo.ok("GET", &bill_url, None).await["open_balance"], "0.00");
+    assert_eq!(balance(&mut ceo, &base, "2026-06-30", "2610").await, dec("-100000"));
+    // A repayment matched to the trust receipt keeps it.
+    let lines = statement(&mut ceo, &base, &acc, "15/07/2026;TR REPAYMENT LC77;T1;1,000.00;\n").await;
+    let links = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "instalment" }] });
+    ceo.ok("POST", &format!("{base}/bank/transactions/{}/match", lines["T1"]), Some(links)).await;
+    let (status, err) = ceo.call("DELETE", &format!("{events}/last"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("facility_used")), "{err}");
+    ceo.ok("POST", &format!("{base}/bank/transactions/{}/reset", lines["T1"]), None).await;
+    let f = ceo.ok("DELETE", &format!("{events}/last"), None).await;
+    assert_eq!((f["status"].as_str(), f["events"].as_array().unwrap().len()), (Some("open"), 1), "{f}");
+    let (status, _) = ceo.call("GET", &format!("{facilities}/{}", loan["id"].as_str().unwrap()), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the trust receipt's loan went with it");
+    assert_eq!(ceo.ok("GET", &bill_url, None).await["open_balance"], "100000.00", "the bill is owed again");
+    for (code, want) in [("2610", "0"), ("2620", "0"), ("7150", "0"), ("2000", "-100000")] {
+        assert_eq!(balance(&mut ceo, &base, "2026-12-31", code).await, dec(want), "{code}");
+    }
+    // Once cancelled the credit takes no more events.
+    ceo.ok("POST", &events, Some(json!({ "kind": "cancelled", "date": "2026-07-01" }))).await;
+    let (status, err) = ceo.call("POST", &events, Some(json!({ "kind": "amended", "date": "2026-07-02" }))).await;
+    assert_eq!((status, field(&err, "kind")), (StatusCode::UNPROCESSABLE_ENTITY, Some("closed")));
+
+    // A loan pays at most what a bill still owes.
+    let small = json!({ "date": "2026-06-05", "supplier_name": "Parts", "document_number": "P-9", "description": "Tools",
+                        "category": "cost_of_sales", "currency": "AED", "net_amount": "5000", "vat_amount": "0",
+                        "treatment": "out_of_scope", "due_date": "2026-07-05" });
+    let small = ceo.ok("POST", &format!("{base}/expenses"), Some(small)).await;
+    let terms = json!({ "rate": "0", "method": "equal", "every": 1 });
+    let supplier_loan = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({ "kind": "loan", "name": "Supplier finance", "bank": "ADCB", "amount": "50000", "start": "2026-01-01",
+                         "expiry": "2027-01-01", "loan": terms })),
+        )
+        .await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{facilities}/{}/events", supplier_loan["id"].as_str().unwrap()),
+            Some(json!({ "kind": "bill_paid", "date": "2026-06-06", "amount": "5000.01", "expense_id": small["id"] })),
+        )
+        .await;
+    assert_eq!(
+        (status, field(&err, "amount")),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("amount_exceeds_due")),
+        "{err}"
+    );
+
+    // An invocation and a loan's cancellation, then the books close over them: neither is taken back.
+    let bond = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({ "kind": "guarantee", "direction": "issued", "guarantee_kind": "performance", "name": "Bond",
+                         "bank": "ADCB", "amount": "5000", "start": "2026-01-01", "expiry": "2026-12-31" })),
+        )
+        .await;
+    let bond_events = format!("{facilities}/{}/events", bond["id"].as_str().unwrap());
+    ceo.ok("POST", &bond_events, Some(json!({ "kind": "invoked", "date": "2026-07-01", "amount": "1000" }))).await;
+    let accruing = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(
+                json!({ "kind": "loan", "name": "Never drawn", "bank": "ADCB", "amount": "50000", "start": "2026-01-01",
+                         "expiry": "2027-01-01", "loan": { "rate": "6", "method": "equal", "every": 1 } }),
+            ),
+        )
+        .await;
+    let loan_events = format!("{facilities}/{}/events", accruing["id"].as_str().unwrap());
+    ceo.ok("POST", &loan_events, Some(json!({ "kind": "cancelled", "date": "2026-07-01" }))).await;
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-07-31" }))).await;
+    for url in [&bond_events, &loan_events] {
+        let (status, err) = ceo.call("DELETE", &format!("{url}/last"), None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{url}: {err}");
+    }
+}
+
+/// A facility's terms change while nothing refers to it and its interest is in open books; it is deleted only then:
+/// not with events, not while a loan draws on a credit line, not with interest in closed books.
+#[tokio::test]
+async fn facility_edits_and_deletes_respect_use_and_closed_books() {
+    let Some((_, _, mut ceo, base, _)) = setup("fed").await else { return };
+    let facilities = format!("{base}/bank/facilities");
+    let credit_line = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({ "kind": "line", "name": "Revolving", "bank": "ADCB", "amount": "500000", "start": "2026-01-01" })),
+        )
+        .await;
+    let loan = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(
+                json!({ "kind": "loan", "name": "Term", "bank": "ADCB", "line_id": credit_line["id"], "amount": "12000",
+                         "start": "2026-01-01", "expiry": "2027-01-01",
+                         "loan": { "rate": "6", "method": "equal", "every": 1, "day_count": "30/360" } }),
+            ),
+        )
+        .await;
+    let url = |f: &Value| format!("{facilities}/{}", f["id"].as_str().unwrap());
+    assert_eq!(loan["schedule"][0]["interest"], "60.00", "12,000 at 6% for a month");
+    let (status, err) = ceo.call("DELETE", &url(&credit_line), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("facility_used")), "a loan draws on it");
+    let mut edit = ceo.ok("GET", &url(&loan), None).await;
+    edit["line_id"] = loan["id"].clone();
+    let (status, err) = ceo.call("PUT", &url(&loan), Some(edit.clone())).await;
+    assert_eq!(
+        (status, field(&err, "line_id")),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+        "not its own line"
+    );
+    edit["line_id"] = credit_line["id"].clone();
+    edit["loan"]["rate"] = json!("12");
+    let changed = ceo.ok("PUT", &url(&loan), Some(edit.clone())).await;
+    assert_eq!(changed["schedule"][0]["interest"], "120.00", "nothing refers to it: new terms, new schedule");
+
+    let lc = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({ "kind": "lc", "name": "LC", "bank": "ADCB", "amount": "1000", "start": "2026-01-01", "expiry": "2026-06-30" })),
+        )
+        .await;
+    ceo.ok(
+        "POST",
+        &format!("{}/events", url(&lc)),
+        Some(json!({ "kind": "amended", "date": "2026-02-01", "amount": "2000" })),
+    )
+    .await;
+    let (status, err) = ceo.call("DELETE", &url(&lc), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("facility_used")), "it has events");
+    let spare = ceo
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({ "kind": "lc", "name": "Spare", "bank": "ADCB", "amount": "1000", "start": "2026-01-01", "expiry": "2026-06-30" })),
+        )
+        .await;
+    assert_eq!(ceo.call("DELETE", &url(&spare), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(ceo.call("GET", &url(&spare), None).await.0, StatusCode::NOT_FOUND);
+
+    // January's interest is in closed books: the terms stay and the loan stays.
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-01-31" }))).await;
+    edit["loan"]["rate"] = json!("7");
+    let (status, err) = ceo.call("PUT", &url(&loan), Some(edit)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+    let (status, err) = ceo.call("DELETE", &url(&loan), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+    assert_eq!(ceo.ok("GET", &url(&loan), None).await["schedule"][0]["interest"], "120.00");
 }

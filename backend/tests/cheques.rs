@@ -585,3 +585,464 @@ async fn cheque_batch_checks_each_payees_link_limit() {
     let sent = u.post(&format!("{path}/{}/mark-sent", id(&valid)), json!({})).await;
     assert_eq!(sent["status"], "paid");
 }
+
+/// One tool of the company's assistant over MCP with an API token; the JSON-RPC answer.
+async fn mcp(app: &axum::Router, token: &str, tool: &str, args: Value) -> Value {
+    use tower::ServiceExt;
+    let rpc =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(axum::body::Body::from(rpc.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+}
+
+/// What a cheque may settle is checked before anything posts: its currency, party, bank account and cheque book, and
+/// each allocation (an issued invoice or an open bill, of that party, in its currency, within what it owes, together
+/// the cheque's amount).
+#[tokio::test]
+async fn cheque_allocations_are_checked_before_anything_posts() {
+    let Some((mut co, account, customer, invoice)) = start("Oasis Checks Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    // Another customer's invoice, a draft, a supplier's bill and a cheque book of a second account.
+    let other = json!({ "kind": "business", "name": "Dune Retail", "legal_name": "Dune Retail LLC", "trn": "100765432200003",
+                        "address": { "street": "Corniche", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let other = id(&u.post(&p("customers"), other).await);
+    let doc = |customer: &str| {
+        json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-06-01", "currency": "AED",
+                "payment_means": "20", "transaction_flags": "00000000",
+                "lines": [{ "description": "Fit-out", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                            "unit_price": "1000", "tax_category": "S" }] })
+    };
+    let theirs = id(&u.post(&p("invoices"), doc(&other)).await);
+    u.post(&p(&format!("invoices/{theirs}/issue")), json!({})).await;
+    let draft = id(&u.post(&p("invoices"), doc(&customer)).await);
+    let supplier = id(&u.post(&p("suppliers"), json!({ "name": "Delta Supplies" })).await);
+    let bill = json!({ "date": "2026-06-01", "supplier_name": "Delta Supplies", "document_number": "D-1",
+                       "description": "Paper", "category": "office", "currency": "AED", "net_amount": "1000",
+                       "vat_amount": "50", "treatment": "standard", "due_date": "2026-07-01" });
+    let bill = id(&u.post(&p("expenses"), bill).await);
+    let second = id(&u.post(&p("bank/accounts"), json!({ "name": "Payroll", "bank": "ADCB" })).await);
+    let book = json!({ "account_id": second, "first": "000100", "last": "000149" });
+    let book = id(&u.post(&p("bank/cheque-books"), book).await);
+    let nobody = "00000000-0000-7000-8000-000000000001";
+
+    let received = json!({ "direction": "in", "number": "000901", "bank": "ADCB", "contact_id": customer, "amount": "1000",
+                           "date": "2026-06-05", "cheque_date": "2026-07-01", "links": [{ "id": invoice, "amount": "1000" }] });
+    let issued = json!({ "direction": "out", "number": "000901", "contact_id": supplier, "amount": "1050",
+                         "date": "2026-06-05", "cheque_date": "2026-07-01", "account_id": account, "links": [{ "id": bill }] });
+    let pair = |a: &str, b: &str| json!([{ "id": invoice, "amount": a }, { "id": invoice, "amount": b }]);
+    let cases = [
+        (&received, json!({ "currency": "DIRHAM" }), "currency", "invalid"),
+        (&received, json!({ "contact_id": nobody }), "contact_id", "invalid"),
+        (&received, json!({ "links": [{ "id": draft }] }), "links.0", "invoice_not_payable"),
+        (&received, json!({ "links": [{ "id": theirs }] }), "links.0", "other_party"),
+        (
+            &received,
+            json!({ "links": [{ "id": invoice, "amount": "200000" }] }),
+            "links.0.amount",
+            "amount_exceeds_due",
+        ),
+        (&received, json!({ "links": [{ "id": invoice, "amount": "400" }] }), "links", "allocations_must_equal_amount"),
+        (&received, json!({ "links": [{ "kind": "expense", "id": invoice }] }), "links.0", "invalid"),
+        (&received, json!({ "links": pair("500", "500") }), "links.1", "invalid"),
+        (&issued, json!({ "account_id": null }), "account_id", "required"),
+        (&issued, json!({ "currency": "USD" }), "account_id", "invalid"),
+        (&issued, json!({ "book_id": book }), "book_id", "invalid"),
+        (&issued, json!({ "contact_id": nobody }), "contact_id", "invalid"),
+        (&issued, json!({ "links": [{ "id": nobody }] }), "links.0", "bill_not_payable"),
+    ];
+    for (req, patch, field, code) in cases {
+        let mut req = req.clone();
+        for (k, v) in patch.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &p("cheques"), Some(req)).await;
+        assert_eq!(err["fields"][field], code, "{patch}: {err}");
+    }
+    // Nothing posted: the invoice and the bill owe everything, the register is empty.
+    assert_eq!(due(u, &base, &invoice).await, "105000.00");
+    assert_eq!(u.get(&p(&format!("expenses/{bill}"))).await["open_balance"], "1050.00");
+    assert_eq!(u.get(&p("cheques")).await["items"], json!([]));
+    check_books(u, &base, "2026-12-31", "refused cheques", Expect::default()).await;
+}
+
+/// A cheque recorded before anyone knew what it pays (or a security cheque later called on) is allocated afterwards:
+/// it neither clears nor is partly paid before, settles its invoice from the day it is allocated, and once bounced and
+/// replaced it cannot settle the invoice again when presented anew. A returned cheque is not edited; issued cheques
+/// cancelled or received ones are never printed; one without a cheque book prints on the default layout.
+#[tokio::test]
+async fn cheques_without_documents_are_allocated_later() {
+    let Some((mut co, account, customer, invoice)) = start("Oasis Later Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let act = |c: &str, action: &str| format!("{base}/cheques/{c}/{action}");
+    let u = &mut co.owner;
+    let usd = json!({ "name": "Dollar", "bank": "ADCB", "currency": "USD", "exchange_rate": "3.6725" });
+    let usd = id(&u.post(&p("bank/accounts"), usd).await);
+    let a = json!({ "direction": "in", "number": "000201", "bank": "ADCB", "contact_id": customer, "amount": "52500",
+                    "date": "2026-06-05", "cheque_date": "2026-07-01" });
+    let a = id(&u.post(&p("cheques"), a).await);
+    // Nothing settles before it is allocated: no clearing, no part payment.
+    for action in ["clear", "partial"] {
+        let body = json!({ "date": "2026-07-02", "account_id": account, "amount": "100" });
+        let err = u.fails(StatusCode::CONFLICT, "POST", &act(&a, action), Some(body)).await;
+        assert_eq!(err["error"], "cheque_unallocated", "{action}");
+    }
+    u.fails(StatusCode::NOT_FOUND, "POST", &act(&a, "endorse"), Some(json!({}))).await;
+    let refusals = [
+        ("deposit", json!({ "date": "2026-07-32", "account_id": account }), "date", "invalid_date"),
+        ("deposit", json!({ "date": "2026-07-02" }), "account_id", "required"),
+        ("deposit", json!({ "date": "2026-07-02", "account_id": usd }), "account_id", "invalid"),
+        ("allocate", json!({ "date": "2026-06-10", "links": [] }), "links", "required"),
+    ];
+    for (action, body, field, code) in refusals {
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &act(&a, action), Some(body)).await;
+        assert_eq!(err["fields"][field], code, "{action}: {err}");
+    }
+    let t = tb(u, &base, "2026-06-30").await;
+    assert_eq!((t.get("1120"), t.get("1100")), (dec("0"), dec("105000")), "an unallocated cheque posts nothing");
+
+    // Allocated on 10 June: half the invoice moves to the cheques in hand from that day.
+    let c = u.post(&act(&a, "allocate"), json!({ "date": "2026-06-10", "links": [{ "id": invoice }] })).await;
+    assert_eq!((c["status"].as_str(), c["links"][0]["amount"].as_str()), (Some("in_hand"), Some("52500.00")), "{c}");
+    assert_eq!(due(u, &base, &invoice).await, "52500.00");
+    assert_eq!(tb(u, &base, "2026-06-09").await.get("1120"), dec("0"));
+    let t = tb(u, &base, "2026-06-30").await;
+    assert_eq!((t.get("1120"), t.get("1100")), (dec("52500"), dec("52500")));
+    let again = json!({ "date": "2026-06-11", "links": [{ "id": invoice }] });
+    let err = u.fails(StatusCode::CONFLICT, "POST", &act(&a, "allocate"), Some(again)).await;
+    assert_eq!(err["error"], "cheque_allocated");
+    let all = json!({ "date": "2026-07-02", "amount": "52500" });
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &act(&a, "partial"), Some(all)).await;
+    assert_eq!(err["fields"]["amount"], "out_of_range", "a part payment is less than the cheque");
+
+    // A security cheque called on settles the rest like any cheque from then on.
+    let s = json!({ "direction": "in", "number": "000202", "bank": "ADCB", "contact_id": customer, "amount": "52500",
+                    "date": "2026-06-05", "cheque_date": "2026-07-01", "security": true });
+    let s = u.post(&p("cheques"), s).await;
+    assert_eq!(s["status"], "held");
+    let s = id(&s);
+    let called = u.post(&act(&s, "allocate"), json!({ "date": "2026-06-20", "links": [{ "id": invoice }] })).await;
+    assert_eq!((called["status"].as_str(), called["security"].as_bool()), (Some("in_hand"), Some(false)));
+    assert_eq!(due(u, &base, &invoice).await, "0.00");
+
+    // Cheque 000201 bounces and a new cheque pays the invoice instead: presented again, the bounced one would settle
+    // more than the invoice owes. Returned to the customer, it gives back nothing: it holds nothing there any more.
+    u.post(&act(&a, "bounce"), json!({ "date": "2026-07-03", "reason": "Insufficient funds" })).await;
+    assert_eq!(due(u, &base, &invoice).await, "52500.00");
+    let later = (today() + time::Duration::days(60)).to_string();
+    let b = json!({ "direction": "in", "number": "000203", "bank": "ADCB", "contact_id": customer, "amount": "52500",
+                    "date": "2026-07-04", "cheque_date": later, "links": [{ "id": invoice }] });
+    let b = id(&u.post(&p("cheques"), b).await);
+    assert_eq!(due(u, &base, &invoice).await, "0.00");
+    let presented = json!({ "date": "2026-07-05", "account_id": account });
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &act(&a, "deposit"), Some(presented)).await;
+    assert_eq!(err["fields"]["links"], "amount_exceeds_due", "{err}");
+    let back = u.post(&act(&a, "return"), json!({ "date": "2026-07-06", "reason": "Replaced" })).await;
+    assert_eq!(back["status"], "returned");
+    assert_eq!(due(u, &base, &invoice).await, "0.00");
+    let t = check_books(u, &base, "2026-07-31", "cheques allocated later", Expect::default()).await;
+    assert_eq!((t.get("1120"), t.get("1100")), (dec("105000"), dec("0")));
+    let summary = u.get(&p("cheques?direction=in")).await["summary"]["received"].clone();
+    assert_eq!((d(&summary["amount"]), d(&summary["buckets"]["later"])), (dec("105000"), dec("52500")), "{summary}");
+
+    // Corrections: not of a returned cheque; of one in hand its number and note, never an impossible date; a cheque
+    // in hand is not replaced.
+    let err = u.fails(StatusCode::CONFLICT, "PUT", &p(&format!("cheques/{a}")), Some(json!({ "memo": "x" }))).await;
+    assert_eq!(err["error"], "cheque_status");
+    let edited = u.put(&p(&format!("cheques/{s}")), json!({ "number": "000777", "memo": " Guarantee called " })).await;
+    assert_eq!((edited["number"].as_str(), edited["memo"].as_str()), (Some("000777"), Some("Guarantee called")));
+    let bad_day = Some(json!({ "cheque_date": "2026-02-30" }));
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "PUT", &p(&format!("cheques/{s}")), bad_day).await;
+    assert_eq!(err["fields"]["cheque_date"], "invalid_date");
+    let err =
+        u.fails(StatusCode::CONFLICT, "POST", &act(&s, "replace"), Some(json!({ "cheque_date": "2026-08-01" }))).await;
+    assert_eq!(err["error"], "cheque_status");
+
+    // Printing: a cancelled or a received cheque never; an issued one without a book on the default layout.
+    let out = |n: &str| {
+        json!({ "direction": "out", "number": n, "party": "Delta Supplies", "amount": "500", "date": "2026-06-05",
+                "cheque_date": "2026-07-01", "account_id": account })
+    };
+    let cancelled = id(&u.post(&p("cheques"), out("000301")).await);
+    let c = u.post(&act(&cancelled, "cancel"), json!({ "date": "2026-06-06", "reason": "Wrong payee" })).await;
+    assert_eq!(c["status"], "cancelled");
+    for not_printed in [&cancelled, &b] {
+        let err =
+            u.fails(StatusCode::CONFLICT, "POST", &p("cheques/print"), Some(json!({ "ids": [not_printed] }))).await;
+        assert_eq!(err["error"], "cheque_status");
+    }
+    let printable = id(&u.post(&p("cheques"), out("000302")).await);
+    let (status, _) = u.b.call("POST", &p("cheques/print"), Some(json!({ "ids": [printable] }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(u.get(&p(&format!("cheques/{printable}"))).await["printed"], 1);
+}
+
+/// Bank lines clear cheques only for what they hold, in their direction, one cheque per line, never on a card; the
+/// line's undo puts each cheque back where it was (deposited, in hand, issued) and takes its entries out of the books.
+#[tokio::test]
+async fn a_bank_lines_undo_puts_its_cheque_back() {
+    let Some((mut co, account, customer, invoice)) = start("Oasis Undo Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    let received = |n: &str, amount: &str| {
+        json!({ "direction": "in", "number": n, "bank": "ADCB", "contact_id": customer, "amount": amount,
+                "date": "2026-06-05", "cheque_date": "2026-07-01", "links": [{ "id": invoice }] })
+    };
+    let x = id(&u.post(&p("cheques"), received("000401", "26250")).await);
+    let deposited =
+        u.post(&p(&format!("cheques/{x}/deposit")), json!({ "date": "2026-07-01", "account_id": account })).await;
+    assert_eq!(deposited["status"], "deposited");
+    let y = id(&u.post(&p("cheques"), received("000402", "10000")).await);
+    let supplier = id(&u.post(&p("suppliers"), json!({ "name": "Delta Supplies" })).await);
+    let bill = json!({ "date": "2026-06-01", "supplier_name": "Delta Supplies", "document_number": "D-7",
+                       "description": "Paper", "category": "office", "currency": "AED", "net_amount": "1000",
+                       "vat_amount": "50", "treatment": "standard", "due_date": "2026-07-01" });
+    let bill = id(&u.post(&p("expenses"), bill).await);
+    let z = json!({ "direction": "out", "number": "000403", "contact_id": supplier, "amount": "1050", "date": "2026-06-05",
+                    "cheque_date": "2026-07-01", "account_id": account, "links": [{ "id": bill }] });
+    let z = id(&u.post(&p("cheques"), z).await);
+    let lines = statement(&[
+        ("2026-07-02", "INWARD CLEARING ALPHA", "", "26,250.00"),
+        ("2026-07-02", "INWARD CLEARING BRAVO", "", "10,000.00"),
+        ("2026-07-03", "OUTWARD CLEARING CHARLIE", "1,050.00", ""),
+        ("2026-07-04", "TT RECEIVED DELTA", "", "500.00"),
+    ]);
+    u.post(&p(&format!("bank/accounts/{account}/import")), lines).await;
+    let (alpha, bravo, charlie, delta) = (
+        line(u, &base, "ALPHA").await,
+        line(u, &base, "BRAVO").await,
+        line(u, &base, "CHARLIE").await,
+        line(u, &base, "DELTA").await,
+    );
+    let m = |l: &str| format!("{base}/bank/transactions/{l}/match");
+    let cheque = |c: &str| json!({ "kind": "cheque", "id": c });
+    let refused = [
+        (&delta, json!([cheque(&y)]), "allocations_must_equal_amount"),
+        (&charlie, json!([cheque(&y)]), "payment_not_matchable"),
+        (&delta, json!([cheque("00000000-0000-7000-8000-000000000001")]), "invalid"),
+        (&bravo, json!([cheque(&y), { "kind": "invoice", "id": invoice }]), "cheque_only"),
+    ];
+    for (l, links, code) in refused {
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &m(l), Some(json!({ "links": links }))).await;
+        assert_eq!(err["fields"]["links"], code, "{links}: {err}");
+    }
+    for (l, c) in [(&alpha, &x), (&bravo, &y), (&charlie, &z)] {
+        u.post(&m(l), json!({ "links": [cheque(c)] })).await;
+        assert_eq!(u.get(&p(&format!("cheques/{c}"))).await["status"], "cleared");
+    }
+    let t = tb(u, &base, "2026-07-31").await;
+    assert_eq!((t.get("1010"), t.get("1120"), t.get("2060")), (dec("35200"), dec("0"), dec("0")));
+    // Each undo puts its cheque back as it was before the bank paid it.
+    for (l, c, status) in [(&alpha, &x, "deposited"), (&bravo, &y, "in_hand"), (&charlie, &z, "issued")] {
+        u.post(&format!("{base}/bank/transactions/{l}/reset"), json!({})).await;
+        let back = u.get(&p(&format!("cheques/{c}"))).await;
+        assert_eq!((back["status"].as_str(), back["cleared"].is_null()), (Some(status), true), "{back}");
+    }
+    let t = check_books(u, &base, "2026-07-31", "cheque clearings undone", Expect::default()).await;
+    assert_eq!((t.get("1010"), t.get("1120"), t.get("2060")), (dec("0"), dec("36250"), dec("-1050")));
+    assert_eq!(u.get(&p(&format!("expenses/{bill}"))).await["open_balance"], "0.00", "the cheque still pays it");
+    receivables_match(u, &base, "2026-07-31").await;
+
+    // A card account never clears a cheque.
+    let card = id(&u.post(&p("bank/accounts"), json!({ "name": "Visa", "kind": "card" })).await);
+    let lines = statement(&[("2026-07-05", "CARD CHARGE ECHO", "1,050.00", "")]);
+    u.post(&p(&format!("bank/accounts/{card}/import")), lines).await;
+    let echo = line(u, &base, "ECHO").await;
+    let err =
+        u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &m(&echo), Some(json!({ "links": [cheque(&z)] }))).await;
+    assert_eq!(err["fields"]["links"], "payment_not_matchable");
+}
+
+/// The assistant's cheque tools over MCP: a write token records a cheque allocated to an invoice (the same checks as
+/// the register) and lists the register by direction; a read token lists but never records.
+#[tokio::test]
+async fn the_assistant_records_and_lists_cheques() {
+    let Some((mut co, _, customer, invoice)) = start("Oasis Assistant Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    u.put(&p("ai/enabled"), json!({ "enabled": true, "consent": true })).await;
+    let token = |scope: &str| json!({ "name": format!("Assistant {scope}"), "scope": scope, "expires_days": 30 });
+    let write = u.post(&p("tokens"), token("write")).await["token"].as_str().unwrap().to_string();
+    let read = u.post(&p("tokens"), token("read")).await["token"].as_str().unwrap().to_string();
+    let record = json!({ "direction": "in", "number": " 000501 ", "bank": "ADCB", "contact_id": customer, "amount": 26250,
+                         "date": "2026-06-05", "cheque_date": "2026-07-01", "links": [{ "id": invoice, "amount": "26250" }] });
+    let mut too_much = record.clone();
+    too_much["links"][0]["amount"] = json!("200000");
+    let r = mcp(&co.app, &write, "record_cheque", too_much).await;
+    assert_eq!(r["result"]["isError"], true, "the register's checks apply: {r}");
+    let r = mcp(&co.app, &write, "record_cheque", record.clone()).await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let u = &mut co.owner;
+    assert_eq!(due(u, &base, &invoice).await, "78750.00");
+    let list = u.get(&p("cheques")).await;
+    assert_eq!(list["items"][0]["number"], "000501", "{list}");
+    let r = mcp(&co.app, &read, "record_cheque", record).await;
+    assert!(r["error"].is_object() || r["result"]["isError"] == true, "a read token records nothing: {r}");
+    let r = mcp(&co.app, &read, "list_cheques", json!({ "direction": "in", "status": "in_hand" })).await;
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}"));
+    let listed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
+    let r = mcp(&co.app, &read, "list_cheques", json!({ "direction": "out" })).await;
+    let listed: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(listed["items"], json!([]));
+    let u = &mut co.owner;
+    assert_eq!(u.get(&p("cheques")).await["items"].as_array().unwrap().len(), 1);
+}
+
+/// A cheque book hands out each leaf once, in order, past the leaves voided ahead; used up, it issues no more.
+#[tokio::test]
+async fn cheque_books_skip_voided_leaves_and_run_out() {
+    let Some((mut co, account, _, _)) = start("Oasis Leaves Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    let book = json!({ "account_id": account, "first": "000100", "last": "000102" });
+    let book = id(&u.post(&p("bank/cheque-books"), book).await);
+    let voided =
+        u.post(&p(&format!("bank/cheque-books/{book}/void")), json!({ "number": "000101", "reason": "Torn" })).await;
+    assert_eq!((voided["next"].as_str(), voided["left"].as_u64()), (Some("000100"), Some(2)), "{voided}");
+    let issue = json!({ "direction": "out", "party": "Delta Supplies", "amount": "500", "date": "2026-06-05",
+                        "cheque_date": "2026-07-01", "account_id": account, "book_id": book });
+    let numbers = [u.post(&p("cheques"), issue.clone()).await, u.post(&p("cheques"), issue.clone()).await];
+    assert_eq!(numbers.map(|c| c["number"].as_str().unwrap().to_string()), ["000100", "000102"]);
+    let err = u.fails(StatusCode::CONFLICT, "POST", &p("cheques"), Some(issue)).await;
+    assert_eq!(err["error"], "book_used_up");
+}
+
+/// Owners are mailed once a week how many cheques reach their date within seven days (counts only: no company key).
+#[tokio::test]
+async fn cheques_due_this_week_are_reminded_once_a_week() {
+    let Some((mut co, _, customer, invoice)) = start("Oasis Reminder Trading LLC").await else { return };
+    let base = co.base.clone();
+    let soon = (today() + time::Duration::days(3)).to_string();
+    let cheque = json!({ "direction": "in", "number": "000601", "bank": "ADCB", "contact_id": customer, "amount": "1000",
+                         "date": today().to_string(), "cheque_date": soon, "links": [{ "id": invoice }] });
+    co.owner.post(&format!("{base}/cheques"), cheque).await;
+    let (smtp, inbox) = common::fake_smtp().await;
+    let mut cfg = common::test_config(std::env::var("DATABASE_URL_TEST").unwrap());
+    cfg.smtp_url = Some(smtp);
+    let state = fiscenvo::AppState::new(co.db.clone(), cfg);
+    let mine = |inbox: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+        inbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.contains(&co.owner.email))
+            .map(|m| common::decode_mail(m))
+            .collect::<Vec<_>>()
+    };
+    assert!(fiscenvo::cheques::send_reminders(&state).await.unwrap() >= 1);
+    for _ in 0..100 {
+        if !mine(&inbox).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mails = mine(&inbox);
+    assert_eq!(mails.len(), 1, "{:?}", inbox.lock().unwrap());
+    assert!(mails[0].contains("1 cheque(s) received") && mails[0].contains("0 cheque(s)"), "{}", mails[0]);
+    fiscenvo::cheques::send_reminders(&state).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(mine(&inbox).len(), 1, "not again within the week");
+}
+
+/// A document brought over open at a cut-over is settled in the opening journal up to that day: a cheque settles it
+/// only after it, received or issued.
+#[tokio::test]
+async fn cheques_settle_imported_documents_only_after_the_cutover() {
+    let Some((mut co, account, customer, invoice)) = start("Oasis Cutover Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    let supplier = id(&u.post(&p("suppliers"), json!({ "name": "Delta Supplies" })).await);
+    let bill = json!({ "date": "2026-06-01", "supplier_name": "Delta Supplies", "document_number": "D-9",
+                       "description": "Paper", "category": "office", "currency": "AED", "net_amount": "1000",
+                       "vat_amount": "50", "treatment": "standard", "due_date": "2026-07-01" });
+    let bill = id(&u.post(&p("expenses"), bill).await);
+    for table in ["invoices", "expenses"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET imported_cutover = '2026-06-30' WHERE id = ANY($1::uuid[])"
+        )))
+        .bind(vec![invoice.clone(), bill.clone()])
+        .execute(&co.db)
+        .await
+        .unwrap();
+    }
+    let received = |date: &str| {
+        json!({ "direction": "in", "number": "000701", "bank": "ADCB", "contact_id": customer, "amount": "1000",
+                "date": date, "cheque_date": "2026-07-15", "links": [{ "id": invoice }] })
+    };
+    let issued = |date: &str| {
+        json!({ "direction": "out", "number": "000702", "contact_id": supplier, "amount": "1050", "date": date,
+                "cheque_date": "2026-07-15", "account_id": account, "links": [{ "id": bill }] })
+    };
+    for cheque in [received("2026-06-30"), issued("2026-06-30")] {
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &p("cheques"), Some(cheque)).await;
+        assert_eq!(err["fields"]["date"], "before_cutover", "{err}");
+    }
+    assert_eq!(due(u, &base, &invoice).await, "105000.00");
+    u.post(&p("cheques"), received("2026-07-01")).await;
+    u.post(&p("cheques"), issued("2026-07-01")).await;
+    assert_eq!(due(u, &base, &invoice).await, "104000.00");
+    assert_eq!(u.get(&p(&format!("expenses/{bill}"))).await["open_balance"], "0.00");
+}
+
+/// Issued cheques by schedule pay one bill in instalments, never more than it owes; a cheque the bank paid only in
+/// part gives the rest back to the bill and clears for what was paid.
+#[tokio::test]
+async fn issued_cheques_by_schedule_and_partly_paid() {
+    let Some((mut co, account, _, _)) = start("Oasis Instalments Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    let supplier = id(&u.post(&p("suppliers"), json!({ "name": "Delta Supplies" })).await);
+    let bill = json!({ "date": "2026-06-01", "supplier_name": "Delta Supplies", "document_number": "D-11",
+                       "description": "Racking", "category": "office", "currency": "AED", "net_amount": "1000",
+                       "vat_amount": "50", "treatment": "standard", "due_date": "2026-07-01" });
+    let bill = id(&u.post(&p("expenses"), bill).await);
+    let open = |v: Value| v["open_balance"].as_str().unwrap().to_string();
+    let schedule = json!({ "direction": "out", "number": "000801", "contact_id": supplier, "amount": "525",
+                           "date": "2026-06-05", "cheque_date": "2026-07-01", "count": 2, "every_months": 1,
+                           "account_id": account, "links": [{ "id": bill }] });
+    let patched = |k: &str, v: Value| {
+        let mut s = schedule.clone();
+        s[k] = v;
+        s
+    };
+    let refused = [
+        (patched("count", json!(3)), "links.0.amount", "amount_exceeds_due"),
+        (patched("links", json!([{ "id": bill }, { "id": bill }])), "links", "invalid"),
+        (patched("account_id", Value::Null), "cheques.0.account_id", "required"),
+    ];
+    for (body, field, code) in refused {
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &p("cheques/schedule"), Some(body)).await;
+        assert_eq!(err["fields"][field], code, "{err}");
+    }
+    let made = u.post(&p("cheques/schedule"), schedule).await;
+    let ids: Vec<String> = made.as_array().unwrap().iter().map(id).collect();
+    assert_eq!(open(u.get(&p(&format!("expenses/{bill}"))).await), "0.00");
+    let t = tb(u, &base, "2026-06-30").await;
+    assert_eq!((t.get("2060"), t.get("2000")), (dec("-1050"), dec("0")));
+    // The bank paid 200 of the first: 325 is owed on the bill again.
+    let part =
+        u.post(&p(&format!("cheques/{}/partial", ids[0])), json!({ "date": "2026-07-02", "amount": "200" })).await;
+    assert_eq!(part["status"], "partly_paid");
+    assert_eq!(open(u.get(&p(&format!("expenses/{bill}"))).await), "325.00");
+    u.post(&p(&format!("cheques/{}/clear", ids[0])), json!({ "date": "2026-07-03" })).await;
+    u.post(&p(&format!("cheques/{}/clear", ids[1])), json!({ "date": "2026-08-02" })).await;
+    let t = check_books(u, &base, "2026-08-31", "issued cheques partly paid", Expect::default()).await;
+    assert_eq!((t.get("2060"), t.get("2000"), t.get("1010")), (dec("0"), dec("-325"), dec("-725")));
+}
