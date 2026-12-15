@@ -157,7 +157,8 @@ pub(crate) fn segment(r: &str) -> AppResult<String> {
     if matches!(r, "" | "." | "..") {
         return Err(asp_error("The provider's document reference is not usable"));
     }
-    Ok(url::form_urlencoded::byte_serialize(r.as_bytes()).collect())
+    // Form encoding writes a space as `+`, a plus sign in a path (it writes `+` itself as `%2B`).
+    Ok(url::form_urlencoded::byte_serialize(r.as_bytes()).collect::<String>().replace('+', "%20"))
 }
 
 /// Reads a bridge protocol response (`bridge_answer`).
@@ -416,8 +417,9 @@ pub(crate) fn registration_json(e: &Value, p: &crate::company::CompanyProfile) -
     if nonblank(&e["nameEn"]).is_some_and(|n| !n.trim().eq_ignore_ascii_case(p.legal_name.trim())) {
         differs.push("legal_name");
     }
+    // A VAT TRN A-Cube lacks differs too: the registration has not reached it yet.
     let trn = p.trn.as_deref().filter(|_| p.vat_registered);
-    if nonblank(&e["vatTrn"]).is_some_and(|t| Some(t) != trn) {
+    if nonblank(&e["vatTrn"]) != trn {
         differs.push("trn");
     }
     let cut = |v: &Value| nonblank(v).map(|s| s.chars().take(200).collect::<String>());
@@ -1114,6 +1116,27 @@ mod flick {
 mod tests {
     use super::*;
 
+    /// A-Cube's VAT TRN against the profile's: one it lacks (onboarded before registering for VAT) differs too.
+    #[test]
+    fn a_registration_without_the_vat_trn_differs() {
+        let trn = "100123456700003";
+        let differs = |vat_trn: Value, registered: bool| {
+            let p = crate::company::CompanyProfile {
+                legal_name: "Falcon".into(),
+                trn: Some(trn.into()),
+                vat_registered: registered,
+                ..Default::default()
+            };
+            registration_json(&json!({ "nameEn": "Falcon", "vatTrn": vat_trn }), &p)["differs"].clone()
+        };
+        assert_eq!(differs(Value::Null, true), json!(["trn"]));
+        assert_eq!(differs(json!(" "), true), json!(["trn"]));
+        assert_eq!(differs(json!(trn), true), json!([]));
+        assert_eq!(differs(json!("100999999900003"), true), json!(["trn"]));
+        assert_eq!(differs(Value::Null, false), json!([]), "not registered for VAT: no VAT TRN to have");
+        assert_eq!(differs(json!(trn), false), json!(["trn"]));
+    }
+
     #[test]
     fn public_ip_filter() {
         for ip in [
@@ -1303,6 +1326,7 @@ mod tests {
             assert!(segment(r).is_err(), "{r:?}");
         }
         assert_eq!(segment("a/../b?c#d").unwrap(), "a%2F..%2Fb%3Fc%23d");
+        assert_eq!(segment("INV 1+2").unwrap(), "INV%201%2B2", "a space is %20 in a path, never +");
         let doc =
             endpoint_url(Some("https://asp.example/api"), &format!("/documents/{}", segment("...").unwrap()), false);
         assert_eq!(doc.unwrap().path(), "/api/documents/...");

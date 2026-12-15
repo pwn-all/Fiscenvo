@@ -1315,11 +1315,14 @@ async fn list_loss_transfers(
     transfers_json(&st, &auth, &g.companies, &q.start).await
 }
 
-/// The transfers out of the members' returns for the Tax Period holding `start` (owners of every member only), each once.
+/// The transfers out of the returns of the members this user owns for the Tax Period holding `start`, each once. A
+/// transfer needs the Owner role in its two companies only: requiring it in every member answered a transfer just
+/// written with 403.
 async fn transfers_json(st: &AppState, auth: &Auth, companies: &[Uuid], start: &str) -> AppResult<Json<Value>> {
     let day = v::parse_date(start).ok_or_else(|| AppError::field("start", "invalid_date"))?;
     let mut out = Vec::new();
-    for m in members(st, auth, companies).await? {
+    for id in companies {
+        let Ok(m) = member(st, auth, *id).await else { continue };
         let Some(s) = &m.settings else { continue };
         let (_, choices) = filings::ct_choices(st, &m.ctx, ct_period(s, day).start).await?;
         for t in choices.loss_transfers.iter().filter(|t| t.direction == "out") {

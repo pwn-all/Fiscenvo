@@ -3809,6 +3809,28 @@ mod tests {
     }
 
     #[test]
+    fn billing_frequency_codes_follow_the_schedule() {
+        let codes: Vec<Option<&str>> = [
+            ("weekly", 1),
+            ("monthly", 0),
+            ("monthly", 3),
+            ("quarterly", 1),
+            ("monthly", 6),
+            ("quarterly", 2),
+            ("monthly", 12),
+            ("yearly", 1),
+            ("weekly", 2),
+            ("monthly", 2),
+            ("yearly", 2),
+        ]
+        .into_iter()
+        .map(|(f, n)| frequency_code(f, n))
+        .collect();
+        let want = ["WKY", "MTH", "QTR", "QTR", "HYR", "HYR", "YRL", "YRL"].map(Some);
+        assert_eq!(codes, [&want[..], &[None, None, None]].concat(), "no code fits every other second period");
+    }
+
+    #[test]
     fn schedules_count_from_the_start_and_clamp_month_ends() {
         let d = schedule("monthly", "2026-01-31");
         let dates = upcoming(&d, next_after(&d, None, 0), 0, 4);

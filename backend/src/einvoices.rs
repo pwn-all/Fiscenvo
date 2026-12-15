@@ -45,7 +45,9 @@ pub fn routes() -> Router<AppState> {
 async fn get_registration(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let s = load_asp(&st, &ctx).await?;
-    let registration = crate::asp::registration(&st, &s, &ctx.profile(&st.db).await?).await?;
+    // Compared with the company as its e-invoices name it today: a VAT group member's with the group's TRN.
+    let profile = invoices::seller_on(&st, &ctx, invoices::today()).await?;
+    let registration = crate::asp::registration(&st, &s, &profile).await?;
     Ok(Json(json!({ "provider": s.provider, "registration": registration })))
 }
 
@@ -54,7 +56,7 @@ async fn get_registration(State(st): State<AppState>, ctx: CompanyCtx) -> AppRes
 async fn sync_registration(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let s = load_asp(&st, &ctx).await?;
-    let profile = ctx.profile(&st.db).await?;
+    let profile = invoices::seller_on(&st, &ctx, invoices::today()).await?;
     crate::asp::republish(&st, &s, &profile).await?;
     ctx.audit(&st.db, "einvoicing.capabilities_published", json!({ "provider": s.provider })).await;
     let registration = crate::asp::registration(&st, &s, &profile).await?;
@@ -795,7 +797,9 @@ async fn correct_held(
         .await
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
     s.doc.principal = invoices::load_principal(st, ctx, s.doc.input.principal_id).await?;
-    s.doc.seller = Some(Box::new(invoices::seller(st, ctx, &s).await?));
+    let mut seller = invoices::seller(st, ctx, &s).await?;
+    invoices::pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
+    s.doc.seller = Some(Box::new(seller));
     s.doc.customer = Some(customer);
     s.doc.supplier_bank = invoices::supplier_bank(st, ctx, &s).await?;
     pint_ae::check(&s.doc)?;
@@ -1044,7 +1048,6 @@ async fn receive(
 ) -> AppResult<axum::http::StatusCode> {
     use axum::http::StatusCode;
     let key = st.cfg.plugins.key.clone().ok_or_else(AppError::not_found)?;
-    st.guard.hit(&format!("einvoice-hook:{company}"), 120, 60).await?;
     let (token, sealed): (Uuid, Option<Vec<u8>>) =
         sqlx::query_as("SELECT token_id, webhook_secret FROM einvoice_grants WHERE company_id = $1")
             .bind(company)
@@ -1054,6 +1057,8 @@ async fn receive(
     if !crypto::ct_eq(secret.as_bytes(), hook_path(&key, provider, token).as_bytes()) {
         return Err(AppError::not_found());
     }
+    // Only calls to the secret address count: the company id alone must not use up the provider's limit.
+    st.guard.hit(&format!("einvoice-hook:{company}"), 120, 60).await?;
     let stored = sealed.and_then(|s| crypto::decrypt(&secret_key(&key, company), &secret_aad(company), &s).ok());
     if !stored.is_some_and(|s| hook_authentic(provider, &String::from_utf8_lossy(&s), &headers, &body)) {
         tracing::warn!(target: "security", "{provider} webhook for company {company}: bad or missing signature");

@@ -721,7 +721,8 @@ in by the host, not trusted:
     (compared in constant time; unknown, guessed or revoked addresses answer `404`); then Flick's HMAC-SHA256
     signature over the raw body, or A-Cube's shared token (it signs nothing for its UAE service), against the
     secret the owner pasted, which is write-only and encrypted under HKDF(`PLUGIN_KEY`, company id), both compared
-    in constant time (`401`); only then is the body parsed. 64 KiB at most, 120 calls a minute per company, each event
+    in constant time (`401`); only then is the body parsed. 64 KiB at most, 120 calls a minute per company counted
+    only once the address matched (the company id alone cannot use them up), each event
     id taken once (replays are answered and dropped). The worst a forged call with a leaked token can do is make the
     server ask the provider about one of the company's documents again.
   - **Data:** no webhook body is stored. A SHA-256 of the provider's document reference sits next to the sealed

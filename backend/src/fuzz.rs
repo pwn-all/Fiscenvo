@@ -554,6 +554,9 @@ mod xml {
         b"<cac:ClassifiedTaxCategory><cbc:ID>AE</cbc:ID><cbc:Percent>",
         b"<cbc:ID>Z</cbc:ID>",
         b"<StandardBusinessDocument>",
+        b"<cac:CommodityClassification><cbc:NatureCode>DL8.48.8.2</cbc:NatureCode>",
+        b"<cbc:DueDate>Net 30</cbc:DueDate><cbc:TaxPointDate>",
+        b"<cbc:PayableRoundingAmount currencyID=\"AED\">-0.02</cbc:PayableRoundingAmount>",
     ];
 
     pub(super) fn ubl_target(b: &[u8]) {

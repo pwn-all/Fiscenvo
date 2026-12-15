@@ -2721,14 +2721,7 @@ pub(crate) async fn issue_loaded(
     }
     s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
-    // The customer pays into its own virtual account when it has one (docs/VIRTUAL-ACCOUNTS.md): its IBAN is the bank
-    // details of the invoice and the e-invoice's payee account (IBT-084).
-    if !credit && !self_billed {
-        let own = seller.bank.as_ref();
-        if let Some(b) = crate::virtual_accounts::payee(st, ctx, customer.id, &s.doc.input.currency, own).await? {
-            seller.bank = Some(b);
-        }
-    }
+    pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
     s.doc.seller = Some(Box::new(seller));
     // Excluded from e-invoicing or not, its deadlines (docs/E-INVOICING.md "Deadlines").
     crate::mandate::on_issue(st, ctx, &mut s, &customer.data, inherited_exclusion.clone()).await?;
@@ -2781,16 +2774,7 @@ pub(crate) async fn issue_loaded(
     crate::vat_records::margin_prices(st, ctx, &mut s).await?;
     pint_ae::check(&s.doc)?;
     crate::vat_records::tax_free_check(st, ctx, &s).await?;
-    // Without the buyer's declarations and a verified registration the supply is standard rated (Decree-Law Art.
-    // 48(4); VATP047): refused, unless the company chose to be warned in its VAT return instead.
-    let unmet = rc_unmet(&s.doc, crate::filings::tax_date(&s), None);
-    if !unmet.is_empty() && crate::filings::rc_policy(&st.db, ctx.id).await? == "refuse" {
-        let mut e = Errors::default();
-        for (field, code) in unmet {
-            e.add(field, code);
-        }
-        e.finish()?;
-    }
+    rc_refused(st, ctx, &s).await?;
     s.doc.moves_goods = Some(goods_move(&s.kind, &s.doc.input));
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
@@ -2993,14 +2977,38 @@ pub(crate) async fn supplier_bank(
 /// The seller's details a document carries, taken from the company profile: a VAT group member's with the group's
 /// TRN on the document's date of supply, as issuing sets them (Decree-Law Art. 14; `issue_with`).
 pub(crate) async fn seller(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<crate::company::CompanyProfile> {
+    let on = crate::filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+    seller_on(st, ctx, on).await
+}
+
+/// The company profile with the TRN its documents of `on` carry: its VAT group's while a member (`seller`).
+pub(crate) async fn seller_on(st: &AppState, ctx: &CompanyCtx, on: Date) -> AppResult<crate::company::CompanyProfile> {
     let mut seller = ctx.profile(&st.db).await?;
-    if let Some(g) = crate::vat_group::load(st, ctx).await? {
-        let on = crate::filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
-        if g.member(ctx.id).is_some_and(|m| m.covers(on)) {
-            seller.trn = Some(g.trn.clone());
-        }
+    if let Some(g) = crate::vat_group::load(st, ctx).await?
+        && g.member(ctx.id).is_some_and(|m| m.covers(on))
+    {
+        seller.trn = Some(g.trn);
     }
     Ok(seller)
+}
+
+/// The customer pays into its own virtual account when it has one (docs/VIRTUAL-ACCOUNTS.md): its IBAN is the bank
+/// details of an invoice (not a credit note's or a self-billed invoice's) and the e-invoice's payee account (IBT-084),
+/// on issue and when a refused e-invoice is corrected.
+pub(crate) async fn pay_into_virtual_account(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Stored,
+    seller: &mut crate::company::CompanyProfile,
+) -> AppResult<()> {
+    if s.doc.input.credit() || s.kind == "self_billed" {
+        return Ok(());
+    }
+    let (customer, own) = (s.doc.input.customer_id.unwrap_or_default(), seller.bank.as_ref());
+    if let Some(b) = crate::virtual_accounts::payee(st, ctx, customer, &s.doc.input.currency, own).await? {
+        seller.bank = Some(b);
+    }
+    Ok(())
 }
 
 /// The other invoices a credit note also credits (`CreditNoteRef::references`), checked as its original is: issued
@@ -3084,6 +3092,21 @@ async fn embed(st: &AppState, ctx: &CompanyCtx, input: &InvoiceInput) -> AppResu
     Ok(out)
 }
 
+/// Without the buyer's declarations and a verified registration a reverse-charge supply is standard rated (Decree-Law
+/// Art. 48(4); VATP047): refused on issue (or booked from the buyer's self-billed invoice), unless the company chose
+/// to be warned in its VAT return instead.
+async fn rc_refused(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
+    let unmet = rc_unmet(&s.doc, crate::filings::tax_date(s), None);
+    if !unmet.is_empty() && crate::filings::rc_policy(&st.db, ctx.id).await? == "refuse" {
+        let mut e = Errors::default();
+        for (field, code) in unmet {
+            e.add(field, code);
+        }
+        e.finish()?;
+    }
+    Ok(())
+}
+
 /// What a reverse-charge supply supplied on `date` still lacks to be one (docs/TAX-FILING.md "Domestic reverse
 /// charge"), as field errors: the buyer's written declarations received on or before the date of supply (metal scrap:
 /// those of this supply, VATP047) and its registration verified by then with the FTA's tool (Cabinet Decisions
@@ -3155,6 +3178,9 @@ pub fn received_input(
             unit_price,
             tax_category: l.tax_category.clone().unwrap_or_else(|| "S".into()),
             exemption_code: l.exemption_code.clone(),
+            // A domestic reverse charge names its goods and their GTIN (ibr-166/174-ae).
+            rc_goods_type: l.rc_goods_type.clone(),
+            gtin: l.gtin.clone(),
             ..Default::default()
         });
     }
@@ -3176,19 +3202,21 @@ pub fn received_input(
         })
         .collect();
     let reason = p.credit_reason.clone().filter(|r| CREDIT_REASONS.contains(&r.as_str()));
+    // The buyer's other dates as it wrote them, when they are dates (ISO dates compare as text).
+    let date = |d: &Option<String>| d.clone().filter(|d| v::parse_date(d).is_some());
     let mut input = InvoiceInput {
         kind: if credit { "credit_note" } else { "invoice" }.into(),
         customer_id: Some(customer),
         issue_date: p.issue_date.clone(),
-        due_date: p.due_date.clone().filter(|d| !credit && *d >= p.issue_date),
-        supply_date: p.tax_point.clone().filter(|d| !credit && *d < p.issue_date),
+        due_date: date(&p.due_date).filter(|d| !credit && *d >= p.issue_date),
+        supply_date: date(&p.tax_point).filter(|d| !credit && *d < p.issue_date),
         currency: p.currency.clone(),
         exchange_rate: p.exchange_rate.or(exchange_rate).filter(|_| p.currency != "AED"),
         credit_note: credit.then(|| CreditNoteRef {
             original_invoice_id: original.map(|o| o.id),
             original_number: p.preceding.clone().map(|n| n.chars().take(100).collect()),
             // IBG-03's date is optional in UBL: the sale's, when it was booked here.
-            original_issue_date: p.preceding_date.clone().or_else(|| original.map(|o| o.doc.input.issue_date.clone())),
+            original_issue_date: date(&p.preceding_date).or_else(|| original.map(|o| o.doc.input.issue_date.clone())),
             reason_code: reason.unwrap_or_else(|| "DL8.61.1.C".into()),
             ..Default::default()
         }),
@@ -3208,8 +3236,9 @@ pub fn received_input(
 /// A sale a customer raised for us under self-billing (`inbound::convert_sale`), from the e-invoice it sent (389, or 261
 /// for its credit note), not stored yet: the buyer's lines, discounts and charges as our document's, checked by our
 /// rules, totalling to what the buyer stated to the cent (else it is recorded by hand), dated as the buyer dated it,
-/// numbered with the buyer's number and TRN (buyers' series overlap), and no period it posts to closed. A credit note
-/// names the sale it corrects when that one was booked here.
+/// numbered with the buyer's number and TRN (buyers' series overlap), a reverse charge with its conditions met as on
+/// issue (`rc_refused`), and no period it posts to closed. A credit note names the sale it corrects when that one was
+/// booked here.
 pub async fn received_sale(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -3229,7 +3258,10 @@ pub async fn received_sale(
         None => None,
     };
     let mut input = received_input(p, customer.id, original.as_ref(), exchange_rate)?;
-    let seller = ctx.profile(&st.db).await?;
+    // A VAT group member's sale carries the group's TRN on its date of supply, as issuing sets it (`seller`).
+    let on = v::parse_date(input.supply_date.as_deref().unwrap_or(&input.issue_date))
+        .ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+    let seller = seller_on(st, ctx, on).await?;
     // The establishment that made the supply, frozen as on issue (Executive Regulation Art. 72(2): its box 1 row).
     input.emirate = seller.address.emirate.clone();
     let (type_code, trn) = (p.type_code.clone(), customer.data.trn.clone().or(customer.data.tin.clone()));
@@ -3268,6 +3300,7 @@ pub async fn received_sale(
         created_at: now,
         updated_at: now,
     };
+    rc_refused(st, ctx, &s).await?;
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(&s)).await?;
     Ok(s)
 }

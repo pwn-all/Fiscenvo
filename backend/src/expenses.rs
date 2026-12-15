@@ -3919,6 +3919,38 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_line_purchase_claims_each_lines_share() {
+        let line = |net: &str, vat: &str, treatment: &str, percent: &str| PurchaseLine {
+            net_amount: d(net),
+            vat_amount: d(vat),
+            treatment: treatment.into(),
+            recoverable_percent: d(percent),
+            ..Default::default()
+        };
+        // USD at 3.6725: 50 of VAT in full, 20 of it half blocked (Executive Regulation Art. 53), none on an exempt line.
+        let mut e = ExpenseData {
+            currency: "USD".into(),
+            exchange_rate: Some(d("3.6725")),
+            lines: vec![
+                line("1000", "50", "standard", "100"),
+                line("400", "20", "standard", "50"),
+                line("300", "0", "exempt", "100"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(e.claimable_vat_aed(), d("183.63") + d("36.73"), "each line rounded on its own");
+        e.credit_note = true;
+        assert_eq!(e.claimable_vat_aed(), -(d("183.63") + d("36.73")));
+        // A line's project, deductibility and benefit record are tags: they do not change what posts.
+        let mut tagged = e.clone();
+        tagged.lines[0].project_id = Some(Uuid::now_v7());
+        tagged.lines[0].deductibility = Some("entertainment".into());
+        assert_eq!(e.posted(), tagged.posted());
+        tagged.lines[0].vat_amount = d("51");
+        assert_ne!(e.posted(), tagged.posted());
+    }
+
+    #[test]
     fn imported_goods_by_customs_treatment() {
         let import = |customs: &str, release: bool| ExpenseData {
             treatment: "import_goods".into(),
