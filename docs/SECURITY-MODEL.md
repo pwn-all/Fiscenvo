@@ -699,6 +699,29 @@ in by the host, not trusted:
   polls Stripe for completed checkout sessions when invoices are opened (at most once a minute per
   invoice). A payment is recorded once per Stripe payment intent. Stripe sees your company name, the invoice
   number and UUID, and the amount; never the customer's details.
+- **E-invoice status webhooks** (Flick, A-Cube; [E-INVOICING.md](E-INVOICING.md), "Status webhooks"): an owner's
+  optional grant, made like the Stripe pay page's (`einvoice_grants`): a token of kind `plugin` with the company key
+  sealed to it, its secret wrapped under HKDF(`PLUGIN_KEY`, token id) with a key fingerprint. The database **plus**
+  `PLUGIN_KEY` (or control of the running server) opens that company, as for any background grant.
+  - **What the server can then do with nobody signed in:** when the provider's webhook names a document, open the
+    company with the granting owner's role capped at accountant, read that document and the e-invoicing settings,
+    ask the provider about the document and record its answer (the same check as Refresh, under the document's
+    lease). No other code opens this grant.
+  - **What it cannot:** believe anything in a webhook but which document (the status is the provider's answer to the
+    server's own request); reach a document of another company (the document is looked up in the company of the
+    address only); act for an admin's or an API token's decision (only the owner, in a session of their own, grants
+    it); survive revoking, another provider or account, a replaced `PLUGIN_KEY` or the owner leaving.
+  - **Checks before any work:** the per-company address carries a secret derived from `PLUGIN_KEY` and the grant
+    (compared in constant time; unknown, guessed or revoked addresses answer `404`); then Flick's HMAC-SHA256
+    signature over the raw body, or A-Cube's shared token (it signs nothing for its UAE service), against the
+    secret the owner pasted, which is write-only and encrypted under HKDF(`PLUGIN_KEY`, company id), both compared
+    in constant time (`401`); only then is the body parsed. 64 KiB at most, 120 calls a minute per company, each event
+    id taken once (replays are answered and dropped). The worst a forged call with a leaked token can do is make the
+    server ask the provider about one of the company's documents again.
+  - **Data:** no webhook body is stored. A SHA-256 of the provider's document reference sits next to the sealed
+    document (`invoices.einvoice_ref_hash`) so the document can be found without the key; logs carry identifiers
+    only. Revoking deletes the token and its sealed copy of the key and rotates the company key; key rotation
+    re-seals the copy (the grant stays); backups leave the grant out.
 - **Writes run to their end.** A request that changes something (any method but GET and HEAD) runs in a task of its
   own (`auth::require_session`): a client that disconnects, a closed tab or a proxy's timeout (Cloudflare's 100 s) only
   loses the answer, never stops a write between its steps (a bank line saved as matched before its payment is

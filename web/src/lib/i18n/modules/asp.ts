@@ -74,7 +74,24 @@ export const en = {
 	'einv.submit_all_done': 'Sent: {sent}. Not sent: {failed}.',
 	'notice.einvoice_refused': 'E-invoices refused by your provider: {n}. Correct and resubmit them.',
 	'notice.einvoice_queued': 'E-invoices waiting for your provider to answer: {n}. They are sent again automatically.',
-	'chk.einvoice_not_reported': 'E-invoices sent without confirmation that the FTA received their tax data'
+	'chk.einvoice_not_reported': 'E-invoices sent without confirmation that the FTA received their tax data',
+	'asp.hook.title': 'Apply provider status at once',
+	'asp.hook.intro': 'Without this, the app checks each e-invoice with your provider while someone has it open. Turned on, the provider tells the server which e-invoice changed, and the server asks the provider about it straight away.',
+	'asp.hook.switch': 'Let the server apply the provider’s status at once',
+	'asp.hook.grant': 'The server keeps a copy of the company key sealed for this alone: it may open the e-invoice the provider names, ask the provider and record the answer, nothing else. Turning it off destroys that copy and replaces the company key.',
+	'asp.hook.owner_only': 'Only the owner can turn this on or off.',
+	'asp.hook.unavailable': 'Not available on this server: it has no background key (PLUGIN_KEY).',
+	'asp.hook.url': 'Webhook address',
+	'asp.hook.url_flick': 'In Flick, create a webhook subscription with this address for document.completed and document.failed.',
+	'asp.hook.url_acube': 'In A-Cube, create event destinations with this address for invoice.outbound and credit_note.outbound: authType header, authKey {header}, and a token you choose as authToken.',
+	'asp.hook.secret_flick': 'Signing secret',
+	'asp.hook.secret_flick_hint': 'Flick shows it once (whsec_…) when you create the subscription.',
+	'asp.hook.secret_acube': 'Token',
+	'asp.hook.secret_acube_hint': 'The token you set as authToken in A-Cube, 16 to 256 characters.',
+	'asp.hook.no_secret': 'Paste the secret: until then the provider’s calls are refused.',
+	'asp.hook.save_secret': 'Save secret',
+	'asp.hook.on_done': 'Status from your provider is now applied at once.',
+	'asp.hook.off_done': 'Turned off. The company key was replaced.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -150,5 +167,22 @@ export const ar: Record<keyof typeof en, string> = {
 	'einv.submit_all_done': 'تم الإرسال: {sent}. لم يتم الإرسال: {failed}.',
 	'notice.einvoice_refused': 'الفواتير الإلكترونية المرفوضة من قبل مزود الخدمة: {n}. قم بتصحيحها وإعادة إرسالها.',
 	'notice.einvoice_queued': 'الفواتير الإلكترونية التي تنتظر رد مزود الخدمة: {n}. يتم إرسالها مرة أخرى تلقائيًا.',
-	'chk.einvoice_not_reported': 'الفواتير الإلكترونية المرسلة دون تأكيد استلام الهيئة الاتحادية للضرائب لبياناتها الضريبية'
+	'chk.einvoice_not_reported': 'الفواتير الإلكترونية المرسلة دون تأكيد استلام الهيئة الاتحادية للضرائب لبياناتها الضريبية',
+	'asp.hook.title': 'Apply provider status at once',
+	'asp.hook.intro': 'Without this, the app checks each e-invoice with your provider while someone has it open. Turned on, the provider tells the server which e-invoice changed, and the server asks the provider about it straight away.',
+	'asp.hook.switch': 'Let the server apply the provider’s status at once',
+	'asp.hook.grant': 'The server keeps a copy of the company key sealed for this alone: it may open the e-invoice the provider names, ask the provider and record the answer, nothing else. Turning it off destroys that copy and replaces the company key.',
+	'asp.hook.owner_only': 'Only the owner can turn this on or off.',
+	'asp.hook.unavailable': 'Not available on this server: it has no background key (PLUGIN_KEY).',
+	'asp.hook.url': 'Webhook address',
+	'asp.hook.url_flick': 'In Flick, create a webhook subscription with this address for document.completed and document.failed.',
+	'asp.hook.url_acube': 'In A-Cube, create event destinations with this address for invoice.outbound and credit_note.outbound: authType header, authKey {header}, and a token you choose as authToken.',
+	'asp.hook.secret_flick': 'Signing secret',
+	'asp.hook.secret_flick_hint': 'Flick shows it once (whsec_…) when you create the subscription.',
+	'asp.hook.secret_acube': 'Token',
+	'asp.hook.secret_acube_hint': 'The token you set as authToken in A-Cube, 16 to 256 characters.',
+	'asp.hook.no_secret': 'Paste the secret: until then the provider’s calls are refused.',
+	'asp.hook.save_secret': 'Save secret',
+	'asp.hook.on_done': 'Status from your provider is now applied at once.',
+	'asp.hook.off_done': 'Turned off. The company key was replaced.'
 };

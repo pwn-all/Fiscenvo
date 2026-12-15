@@ -636,6 +636,22 @@ To connect your ASP (owner or admin):
 4. Tick **Bring in the e-invoices the provider receives for you** so your suppliers' e-invoices arrive in
    **Purchases → Incoming e-invoices** (5.6).
 
+**Status at once (optional, Flick and A-Cube, owner only).** Without it, the app checks each invoice's status
+with the provider by itself while someone has it open. To have the provider's answer applied the moment it
+changes, the owner turns on **Apply provider status at once** in **Settings → E-invoicing**. This lets the
+server open the company on its own, with your company key sealed for this purpose only: when the provider says
+an invoice changed, the server asks the provider about that invoice and records the answer, nothing else. It
+needs the server's background key (otherwise the switch says it is not available). Then:
+
+1. Copy the address shown and register it with your provider: in Flick, a webhook subscription for
+   *document.completed* and *document.failed*; in A-Cube, an event destination for *invoice.outbound* and
+   *credit_note.outbound* with *authType* `header`, *authKey* `X-Auth-Token` and a token you choose.
+2. Paste Flick's signing secret (shown once when you create the subscription), or the same A-Cube token, and
+   save. Requests without it are refused.
+
+Turning it off, choosing another provider or account, or the owner leaving the company ends it; turning it off
+also replaces the company key. Admins see the setting and the address but cannot turn it on.
+
 To send an issued invoice yourself:
 
 1. Open the invoice.

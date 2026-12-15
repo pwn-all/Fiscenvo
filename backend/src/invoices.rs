@@ -748,6 +748,11 @@ impl EInvoiceState {
         self.env() == "live" && self.handed_over()
     }
 
+    /// `invoices.einvoice_ref_hash`: how a provider's webhook finds the document (`einvoices::hook_ref`).
+    pub fn ref_hash(&self) -> Option<[u8; 32]> {
+        self.asp_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(crate::einvoices::hook_ref)
+    }
+
     /// When the automation run (`einvoices::automate`) acts on it next: a queued document is handed over again
     /// 5 minutes after a failed attempt, doubling up to 6 hours; one whose status, delivery or reporting is still
     /// pending at the provider is checked again, more rarely as it ages (from 10 minutes up to 12 hours), for 30
@@ -1510,7 +1515,7 @@ pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs:
         // next step, in plaintext for the automation run (migration 0105), always follow the sealed document.
         let stamp: Option<OffsetDateTime> = sqlx::query_scalar(
             "UPDATE invoices SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond'), \
-             einvoice_status = $5, einvoice_next_at = $6, einvoice_due = $7 \
+             einvoice_status = $5, einvoice_next_at = $6, einvoice_due = $7, einvoice_ref_hash = $8 \
              WHERE id = $1 AND company_id = $2 AND updated_at = $4 RETURNING updated_at",
         )
         .bind(s.id)
@@ -1520,6 +1525,7 @@ pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs:
         .bind(s.issued().then_some(&s.doc.einvoice.status))
         .bind(s.issued().then(|| s.doc.einvoice.next_at()).flatten())
         .bind(due_unsent(&s.doc).filter(|_| s.issued()))
+        .bind(s.doc.einvoice.ref_hash().filter(|_| s.issued()).map(|h| h.to_vec()))
         .fetch_optional(&mut *tx)
         .await?;
         stamps.push(stamp.ok_or_else(changed)?);
