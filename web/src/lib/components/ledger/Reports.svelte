@@ -245,7 +245,7 @@
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 
 	{#if columns}
-		<DimensionReport {cid} report={view as 'pl' | 'tb' | 'bs'} {dimension} {from} {to} {basis} ondrill={drill} />
+		<DimensionReport {cid} report={view as 'pl' | 'tb' | 'bs'} {dimension} {from} {to} {basis} ondrill={(code) => drill(code, { key: 'period', from, to })} />
 	{:else}
 	<section class="card flush" class:dim={loading} aria-busy={loading}>
 		{#if stmt}
