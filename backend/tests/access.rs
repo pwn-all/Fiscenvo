@@ -197,7 +197,7 @@ async fn access_per_area() {
     assert!(restricted(sara.call("POST", &format!("{base}/export"), Some(json!({}))).await));
     assert_eq!(sara.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
     assert_eq!(sara.call("GET", &format!("{base}/dashboard"), None).await.0, StatusCode::OK);
-    // Closed payroll pages are no restriction for automation, which never touches payroll (review grok#5).
+    // Closed payroll pages are no restriction for automation, which never touches payroll.
     assert_ne!(sara.ok("POST", &format!("{base}/automation/run"), None).await["skipped"], "access");
 
     // --- API tokens, MCP and the in-app agent act with the member's access ---------------------------

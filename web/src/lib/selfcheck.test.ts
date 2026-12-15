@@ -1132,10 +1132,10 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(areaOf(`${c}/trash`), null);
 	assert.equal(areaOf(`${c}/constructor`), null, 'no prototype keys');
 	assert.equal(areaOf('/onboarding'), null);
-	// The dashboard and projects show sales and purchases too, as on the server (review agy#37, codex#3).
+	// The dashboard and projects show sales and purchases too, as on the server.
 	assert.deepEqual(areasOf(c), ['reports', 'sales', 'purchases']);
 	assert.deepEqual(areasOf(`${c}/projects/x`), ['projects', 'sales', 'purchases']);
-	assert.deepEqual(areasOf(`${c}/projects`), ['projects'], 'time tracking needs projects only (review codex#3)');
+	assert.deepEqual(areasOf(`${c}/projects`), ['projects'], 'time tracking needs projects only');
 	assert.deepEqual(areasOf(`${c}/reports/vat`), ['tax']);
 	assert.deepEqual(areasOf(`${c}/reports/cash`), ['tax', 'purchases']);
 	assert.deepEqual(areasOf(`${c}/reports/retention`), ['sales']);
@@ -1157,7 +1157,7 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(areaOf(`${c}/files`), 'files', 'the document store is its own area');
 	// Every area has a label in the access editor.
 	for (const a of AREAS) assert.ok(`acc.area.${a}` in en, a);
-	// Whole-company copies: payroll closed by an accountant's role is no restriction, an admin's is (review agy#3).
+	// Whole-company copies: payroll closed by an accountant's role is no restriction, an admin's is.
 	const levels = (set: Partial<Record<Area, Level>>) => (a: Area): Level => set[a] ?? 'full';
 	assert.equal(seesAll(levels({ payroll: 'none', people: 'none', team: 'view' }), false), true, 'an unrestricted accountant');
 	assert.equal(seesAll(levels({ people: 'none' }), true), false, 'an admin without people');

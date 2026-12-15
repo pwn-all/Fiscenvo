@@ -146,7 +146,7 @@ key. A company that chose nothing uses the server's default: `FX_PROVIDER` (the 
 - **No rate given** (the API, the assistant, imports through the API): an invoice or expense in another
   currency takes the CBUAE rate of its date of supply. When none can be had, validation asks for it as before
   (`exchange_rate: required`).
-- **Project figures** (review finding agy#42): billable time is valued in the project currency, but costs and
+- **Project figures**: billable time is valued in the project currency, but costs and
   expenses are AED. The amount used now converts the time at the company provider's rate of the day before
   adding them. Without a rate, `used_amount` and `amount_used_percent` are `null`: never a sum of two
   currencies ([PROJECTS.md](PROJECTS.md)).

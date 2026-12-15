@@ -175,7 +175,7 @@ async fn exchange_rates() {
     let exp = owner.ok("POST", &format!("{base}/expenses"), Some(expense)).await;
     assert_eq!(exp["exchange_rate"], "3.976719", "{exp}");
     assert_eq!(exp["fx_source"], json!({ "provider": "cbuae", "date": "2019-03-15" }), "Sunday: Friday's publication");
-    // A date of supply ahead takes today's publication, so its rate, pre-filled, is recognised (review diff agy#31).
+    // A date of supply ahead takes today's publication, so its rate, pre-filled, is recognised.
     let today = fiscenvo::invoices::today();
     sqlx::query("INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES ('cbuae', $1, 'ISK', 'AED', 0.0266) ON CONFLICT DO NOTHING")
         .bind(today)
@@ -188,7 +188,7 @@ async fn exchange_rates() {
     let ahead = owner.ok("POST", &format!("{base}/invoices"), Some(ahead)).await;
     assert_eq!(ahead["fx_source"], json!({ "provider": "cbuae", "date": today.to_string() }), "{ahead}");
     sqlx::query("DELETE FROM fx_rates WHERE provider = 'cbuae' AND base = 'ISK'").execute(&db).await.unwrap();
-    // A malformed provider address is reported without the URL, which can hold a key (review diff agy#15).
+    // A malformed provider address is reported without the URL, which can hold a key.
     let st = AppState::new(db.clone(), test_config(std::env::var("DATABASE_URL_TEST").unwrap()));
     let bad = st.outbound(reqwest::Method::GET, "v6.example/v6/secret-key-123/latest/USD").unwrap_err();
     assert!(!format!("{bad:?}").contains("secret-key-123"), "{bad:?}");
@@ -233,7 +233,7 @@ async fn exchange_rates() {
     let test = owner.ok("POST", &format!("{settings}/test"), None).await;
     assert_eq!((test["provider"].as_str(), test["rate"].as_str()), (Some("openexchangerates"), Some("3.6725")));
     assert_eq!(calls("oxr"), before + 1, "the test asks the provider itself");
-    // A rejected key is not taken on the strength of an earlier day in the cache (review diff agy#18).
+    // A rejected key is not taken on the strength of an earlier day in the cache.
     let yesterday = (fiscenvo::invoices::today() - time::Duration::days(1)).to_string();
     owner.ok("GET", &rate(&format!("currency=USD&date={yesterday}&purpose=books")), None).await;
     let (status, err) = owner
@@ -256,7 +256,7 @@ async fn exchange_rates() {
     let setup = owner.ok("GET", &format!("{base}/setup"), None).await;
     assert_eq!(setup["steps"]["fx"], "done", "the onboarding step");
 
-    // --- Project figures in another currency use the company's rate (review agy#42) --------------------------
+    // --- Project figures in another currency use the company's rate --------------------------
     let me = owner.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
     let p = owner
         .ok(
