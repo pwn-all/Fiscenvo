@@ -403,7 +403,7 @@ async fn decide_locked(
             if approve {
                 let given = req.credit_override_reason.as_deref().map(str::trim).filter(|x| !x.is_empty());
                 let reason = given.or(r.doc.credit_override_reason.as_deref());
-                Box::pin(invoices::issue_with(st, ctx, record, None, reason)).await?;
+                Box::pin(invoices::issue_with(st, ctx, record, None, reason, Some(&r.doc.version))).await?;
             }
         }
         "purchase_order" => {

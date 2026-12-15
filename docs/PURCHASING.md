@@ -100,7 +100,8 @@ Approvals are off by default; owners and admins set them per kind of document un
 /approvals/settings`). The rule is the expenses' ([Expense approvals](#expense-approvals)): accountants always wait,
 admins above the kind's threshold (AED, VAT included), the owner never; nobody decides on their own document but the
 owner. The decider sends the `updated_at` of the request they reviewed; a document changed after it was submitted is
-refused (`409 changed`) until it is submitted again. Rejecting needs a reason.
+refused (`409 changed`, or `409 invoice_changed` for an edit saved while the approval issues it) until it is submitted
+again: an approved invoice is issued only as it was approved. Rejecting needs a reason.
 
 - **Sales invoices and credit notes:** issuing (`POST /invoices/:id/issue`, also the assistant's tool and a recurring
   schedule that issues on its own) answers `202` with the draft and its `approval` instead; the draft keeps no number

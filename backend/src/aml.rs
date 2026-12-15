@@ -215,30 +215,37 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
         existing
     };
     let report = if s.profile == "broker" { "rear" } else { "dpmsr" };
-    let sum = match ev.contact_id {
-        None => ev.amount,
+    let window = Duration::days(i64::from(s.window_days));
+    // The first window holding this movement that reaches the threshold: each ends on this movement or on a later one
+    // already recorded (a movement recorded late completes the window of those dated after it).
+    let end = match ev.contact_id {
+        None => (ev.amount >= threshold()).then_some(ev.on),
         Some(contact) => {
             let rows = sqlx::query(
-                "SELECT id, data FROM aml_events WHERE company_id = $1 AND contact_id = $2 \
+                "SELECT id, occurred_on, data FROM aml_events WHERE company_id = $1 AND contact_id = $2 \
                  AND occurred_on >= $3 AND occurred_on <= $4",
             )
             .bind(ctx.id)
             .bind(contact)
-            .bind(ev.on - Duration::days(i64::from(s.window_days)))
-            .bind(ev.on)
+            .bind(ev.on - window)
+            .bind(ev.on + window)
             .fetch_all(&st.db)
             .await?;
-            let mut sum = Decimal::ZERO;
+            let mut moves = Vec::with_capacity(rows.len());
             for r in &rows {
                 let eid: Uuid = r.get("id");
-                sum += open_doc::<Amount>(&ctx.dek, "aml_events", eid, r.get::<Vec<u8>, _>("data").as_slice())?.amount;
+                let amount =
+                    open_doc::<Amount>(&ctx.dek, "aml_events", eid, r.get::<Vec<u8>, _>("data").as_slice())?.amount;
+                moves.push((r.get::<Date, _>("occurred_on"), amount));
             }
-            sum
+            let mut ends: Vec<Date> = moves.iter().map(|m| m.0).filter(|d| *d >= ev.on).collect();
+            ends.sort();
+            ends.into_iter().find(|t| {
+                moves.iter().filter(|(d, _)| *d >= *t - window && d <= t).map(|m| m.1).sum::<Decimal>() >= threshold()
+            })
         }
     };
-    if sum < threshold() {
-        return Ok(());
-    }
+    let Some(end) = end else { return Ok(()) };
     let open: Option<Uuid> = match ev.contact_id {
         None => None,
         Some(contact) => {
@@ -257,7 +264,7 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
         Some(id) => id,
         None => {
             let cid = Uuid::now_v7();
-            let due = ev.on + Duration::days(DUE_DAYS);
+            let due = end + Duration::days(DUE_DAYS);
             sqlx::query(
                 "INSERT INTO aml_cases (id, company_id, contact_id, report_kind, due_on, data) \
                  VALUES ($1, $2, $3, $4, $5, $6)",
@@ -283,8 +290,8 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
     .bind(case_id)
     .bind(id)
     .bind(ev.contact_id)
-    .bind(ev.on - Duration::days(i64::from(s.window_days)))
-    .bind(ev.on)
+    .bind(end - window)
+    .bind(end)
     .execute(&st.db)
     .await?;
     Ok(())

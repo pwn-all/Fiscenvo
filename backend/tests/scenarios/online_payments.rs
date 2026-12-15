@@ -309,14 +309,17 @@ async fn web_shop_paid_through_stripe() {
     assert_eq!(after.get("1300") - t.get("1300"), dec("1.65"), "5% of 33.00, with the tax invoice only");
     assert_eq!(after.get("7100") - t.get("7100"), dec("67.65"), "33.00, and 34.65 whose VAT is not recovered");
 
-    // A dispute changes neither the original invoice nor its VAT.
+    // A dispute changes neither the original invoice nor its VAT: money out to 7900, its reversal (money in) takes it
+    // back, whether Stripe reports it as an adjustment or as a dispute and its reversal.
     co.owner.put(&format!("{bank}/accounts/{stripe_id}"), settings(true)).await;
-    for (n, sign) in [(8, 1), (9, -1)] {
-        balance.lock().unwrap().push(json!({"id":format!("txn_{n}"),"type":"adjustment","source":{"id":"dp_1","object":"dispute"},"currency":"aed","created":now-50+n,"amount":-105001*sign,"fee":1050*sign}));
+    for (n, sign, kind) in
+        [(8, 1, "adjustment"), (9, -1, "adjustment"), (10, 1, "dispute"), (11, -1, "dispute_reversal")]
+    {
+        balance.lock().unwrap().push(json!({"id":format!("txn_{n}"),"type":kind,"source":{"id":format!("dp_{}", n / 10 + 1),"object":"dispute"},"currency":"aed","created":now-50+n,"amount":-105001*sign,"fee":1050*sign}));
         let sync = kamal.post(&co.p("payments/balance-sync"), json!({})).await;
-        assert_eq!((sync["disputes"].as_i64(), sync["fees"].as_i64()), (Some(1), Some(1)), "{sync}");
+        assert_eq!((sync["disputes"].as_i64(), sync["fees"].as_i64()), (Some(1), Some(1)), "{kind}: {sync}");
         let disputed = check_books(&mut kamal, &base, &today, "disputed charge", Expect::default()).await;
-        let multiplier = Decimal::from(if n == 8 { 1 } else { 0 });
+        let multiplier = Decimal::from(if sign == 1 { 1 } else { 0 });
         for (code, amount) in
             [("1011", "-1060.51"), ("7900", "1050.01"), ("7100", "10"), ("1300", "0.50"), ("2100", "0")]
         {

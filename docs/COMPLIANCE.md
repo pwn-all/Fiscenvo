@@ -349,9 +349,11 @@ A sale (an invoice payment, a point-of-sale sale, a broker's deal) of AED 55,000
 customer has identification under due diligence (`409 cdd_required`): an ID number for an individual, a trade licence
 for a business. The walk-in customer is nobody and is refused. A purchase (a bill or its payment) is recorded and can
 open a case, but is never refused: the seller's identification is kept outside the app. Movements of one contact
-within 30 days (or the window set) are linked: when they reach the threshold, one case opens, due in 14 days, and the
-linked movements join it. A movement without a contact is never linked to another. A payment removed or replaced
-before it joined a case leaves the window; a deal edited before it joined a case takes its new amount.
+within 30 days (or the window set) are linked: when they reach the threshold, one case opens, due 14 days after the
+movement that reached it, and the linked movements join it. The order they are recorded in does not matter: a receipt
+recorded late, dated before others already recorded, links with them too. A movement without a contact is never
+linked to another. A payment removed or replaced before it joined a case leaves the window; a deal edited before it
+joined a case takes its new amount.
 
 Filing a case needs an evidence note (`409 evidence_required`); the goAML reference is kept. A case is kept for five
 years and is not part of the 30-day trash. The XML and the CSV are a data pack in the app's own layout, not a goAML
@@ -371,10 +373,14 @@ screened when it is created or edited.
 Names are folded (the same letters, Arabic letter forms, Mohamed/Muhammad, token order) and compared with Jaro-Winkler
 at 0.92, or an exact key. A different date of birth does not match; a missing one still can. A potential hit holds
 issuing that customer's invoice and recording their payment (`409 sanctions_hold`) until an admin clears it as a false
-positive with a reason; a new list version opens a false positive again. A confirmed hit also blocks approving a
-supplier payment batch. The reason is sealed; the audit stores the decision and the hit id. A potential match has five
-UAE business days (Saturday and Sunday are not business days) for the partial name match report (Cabinet Decision
-74/2020). Matching runs on the server: no name is sent anywhere, and the server never downloads a list itself.
+positive with a reason. A false positive covers the contact as it was cleared: a new list version, another name or
+date of birth, or a match with another listed person opens it again (an edit of any other field keeps it). Editing a
+contact never lifts a hold: a potential or confirmed hit stays until an admin decides, or until a new list version no
+longer has its listed person (the same name and date of birth), when it is removed. A confirmed hit also blocks
+approving a supplier payment batch. The reason is sealed; the audit stores the decision and the hit id. A potential
+match has five UAE business days (Saturday and Sunday are not business days) for the partial name match report
+(Cabinet Decision 74/2020); editing its contact does not move that deadline. Matching runs on the server: no name is
+sent anywhere, and the server never downloads a list itself.
 
 ### UAE PASS
 

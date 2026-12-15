@@ -1063,7 +1063,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
 Only for a dealer in precious metals and stones or a real-estate broker: an owner or admin turns the
 profile on under **Compliance → AML**. From then on a sale paid in cash (or by cheque) of AED 55,000 or
 more is refused until the customer has its identification under **Due diligence** on the customer, and
-cash payments from one customer that add up to AED 55,000 within 30 days open a case due in 14 days, as
+cash payments from one customer that add up to AED 55,000 within 30 days (in whatever order you record them) open a
+case due in 14 days, as
 does a wire from a business for a dealer, or a property deal's cash or virtual-asset part for a broker.
 Purchases are recorded the same way but never refused. Mark a case filed with an evidence note after you
 filed the report in goAML yourself: the app prepares a data pack and sends nothing.
@@ -1072,7 +1073,8 @@ filed the report in goAML yourself: the app prepares a data pack and sends nothi
 company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `dob` columns). Matching
 runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and payments
 until an admin clears it as a false positive with a reason; a confirmed match also blocks paying that
-supplier in a payment batch.
+supplier in a payment batch. A new name or date of birth on a cleared contact asks the admin again; editing a
+contact never lifts a hold.
 
 ### 4.13 Point of sale: loyalty points and card refunds
 

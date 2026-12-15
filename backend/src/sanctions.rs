@@ -308,10 +308,15 @@ async fn list_entries(st: &AppState, list: Uuid) -> AppResult<Vec<(Uuid, Listed)
 struct HitData {
     reason: Option<String>,
     score: String,
+    /// The contact's name key and date of birth when last screened: a false positive clears only that contact as it
+    /// was (none on hits made before they were kept: the next screening opens those again).
+    name_key: Option<String>,
+    dob: Option<String>,
 }
 
-/// Screens one contact against the current list when this company has screening on. A new list version
-/// re-opens a false positive; a confirmed freeze stays while the same person is still listed.
+/// Screens one contact against the current list when this company has screening on. A new list version, another name
+/// or date of birth, or another listed person re-opens a false positive. Editing a contact never lifts a hold: a hit
+/// goes only when its listed person is no longer on the list (delisted, the freeze ends; Cabinet Decision 74/2020).
 pub async fn screen(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -324,8 +329,10 @@ pub async fn screen(
     let entries = list_entries(st, list).await?;
     let listed: Vec<Listed> = entries.iter().map(|(_, e)| e.clone()).collect();
     let found = best_match(name, dob, &listed);
+    let (key, born) = (name_key(name), dob.map(|d| d.to_string()));
     let existing = sqlx::query(
-        "SELECT id, status, list_version, entry_id, data FROM screening_hits WHERE company_id = $1 AND kind = $2 AND contact_id = $3",
+        "SELECT h.id, h.status, h.list_version, h.entry_id, h.deadline, h.data, e.name_key, e.dob FROM screening_hits h \
+         LEFT JOIN sanctions_entries e ON e.id = h.entry_id WHERE h.company_id = $1 AND h.kind = $2 AND h.contact_id = $3",
     )
     .bind(ctx.id)
     .bind(kind)
@@ -334,9 +341,12 @@ pub async fn screen(
     .await?;
     let Some((entry, score)) = found else {
         if let Some(row) = existing {
-            let id: Uuid = row.get("id");
-            if row.get::<String, _>("list_version") != version && row.get::<String, _>("status") != "confirmed" {
-                sqlx::query("DELETE FROM screening_hits WHERE id = $1").bind(id).execute(&st.db).await?;
+            let (k, d): (Option<String>, Option<Date>) = (row.get("name_key"), row.get("dob"));
+            if !entries.iter().any(|(_, e)| Some(&e.name_key) == k.as_ref() && e.dob == d) {
+                sqlx::query("DELETE FROM screening_hits WHERE id = $1")
+                    .bind(row.get::<Uuid, _>("id"))
+                    .execute(&st.db)
+                    .await?;
             }
         }
         return Ok(());
@@ -346,29 +356,37 @@ pub async fn screen(
     if let Some(row) = existing {
         let id: Uuid = row.get("id");
         let status: String = row.get("status");
-        let same_version = row.get::<String, _>("list_version") == version;
-        if same_version {
-            return Ok(());
-        }
-        let status = if status == "confirmed" { "confirmed" } else { "potential" };
         let prev: HitData =
             open_doc(&ctx.dek, "screening_hits", id, row.get::<Vec<u8>, _>("data").as_slice()).unwrap_or_default();
-        let data = HitData { reason: prev.reason, score: format!("{score:.3}") };
+        let same_version = row.get::<String, _>("list_version") == version;
+        let same_entry = same_version && row.get::<Option<Uuid>, _>("entry_id") == entry_id;
+        let same_contact = prev.name_key.as_deref() == Some(key.as_str()) && prev.dob == born;
+        if same_version && (status == "confirmed" || (same_entry && same_contact)) {
+            return Ok(());
+        }
+        let new_status = if status == "confirmed" { "confirmed" } else { "potential" };
+        // An open hit following its contact keeps the report's deadline; a reopened or new match starts it again.
+        let deadline =
+            if same_entry && status == "potential" { row.get::<Option<Date>, _>("deadline") } else { Some(deadline) };
+        let data = HitData { reason: prev.reason, score: format!("{score:.3}"), name_key: Some(key), dob: born };
         sqlx::query(
             "UPDATE screening_hits SET list_version = $2, entry_id = $3, status = $4, deadline = $5, data = $6 WHERE id = $1",
         )
         .bind(id)
         .bind(&version)
         .bind(entry_id)
-        .bind(status)
+        .bind(new_status)
         .bind(deadline)
         .bind(seal_doc(&ctx.dek, "screening_hits", id, &data))
         .execute(&st.db)
         .await?;
+        if status == "false_positive" {
+            ctx.audit(&st.db, "screening.hit", json!({ "hit_id": id, "kind": kind, "contact_id": contact })).await;
+        }
         return Ok(());
     }
     let id = Uuid::now_v7();
-    let data = HitData { score: format!("{score:.3}"), ..Default::default() };
+    let data = HitData { score: format!("{score:.3}"), name_key: Some(key), dob: born, ..Default::default() };
     sqlx::query(
         "INSERT INTO screening_hits (id, company_id, kind, contact_id, list_version, entry_id, status, deadline, data) \
          VALUES ($1, $2, $3, $4, $5, $6, 'potential', $7, $8)",
