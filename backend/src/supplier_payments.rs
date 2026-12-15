@@ -2646,7 +2646,8 @@ pub(crate) mod tests {
         assert!(!sendable(&b), "a cancelled batch's bills may be paid another way by now");
         b.data.bank.as_mut().unwrap().payments[0].status = "rejected".into();
         b.status = "approved".into();
-        assert!(through_bank(&b).is_ok() && !sendable(&b), "all rejected: as if never sent");
+        // All rejected (the batch is cancelled then): still never a file, as for any batch sent through the bank.
+        assert!(through_bank(&b).is_err() && !sendable(&b));
     }
 
     #[test]

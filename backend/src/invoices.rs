@@ -2666,7 +2666,6 @@ pub async fn issue_with(
     }
     s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
-    let mut seller = seller;
     // The customer pays into its own virtual account when it has one (docs/VIRTUAL-ACCOUNTS.md): its IBAN is the bank
     // details of the invoice and the e-invoice's payee account (IBT-084).
     if !credit && !self_billed {
