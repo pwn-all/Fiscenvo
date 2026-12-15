@@ -157,6 +157,18 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - Use of the pool is mandatory: oldest first, at most 75% of taxable income before relief.
    - The pool is lost unless at least 50% of ownership is unchanged or the same business continues.
      Natural persons are not tested.
+   - A [voluntary disclosure](TAX-FILING.md#voluntary-disclosures) works its period's loss relief out again from the
+     corrected taxable income before losses: the loss of the period, the losses used within the 75% and those carried
+     out (`corporate_tax::relieve_again`), from the losses the return brought in, received and transferred. Later
+     returns replay from it. One approved or filed in between keeps the losses it used and transferred, and the rest
+     passes through it (`corporate_tax::losses_through`). When that return used more than is now there, or less than
+     the 75% it now had to use (Art. 37(4)), the check `ct_filed_return_losses_changed` (warning) names it: it needs
+     a disclosure of its own. Under Small Business Relief the corrected period still neither uses nor creates a loss
+     (Art. 21(2)(d)). Test `a_disclosure_that_changes_a_loss_carries_it_on`: 2026 filed on 500,000 and corrected by
+     -1,300,000 is a loss of 800,000; 2027 uses 750,000 of it; 2027 corrected by +400,000 uses all 800,000.
+     *Shortcut:* a filed result does not keep the dates of losses it used up. When a disclosure gives them back,
+     they are dated from the start of Corporate Tax, the strictest continuity test. Only the oldest of the eight
+     periods a return replays hands them on with that date; the others pass the exact blocks through.
 8. **Tax.** 0% on the first AED 375,000 of each Tax Period, never pro-rated (CD116), and 9% above. It is settled in
    the order of CTL Art. 44 (as replaced by Federal Decree-Law 28/2025): the [foreign tax credit](#foreign-tax-credit),
    limited per source of income, then the [R&D tax credit](#rd-tax-credit); the rest is payable (EmaraTax's tax
@@ -514,12 +526,15 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    replay from the latest filed one (the revenue of every filed period counts for the relief test). Without one they
    replay from the group's first period, so no loss is dropped however old (`DELETE …/filed?start=` takes the mark
    back). The interest limitation applies to the group as one person, its disallowed interest carried like its
-   losses.
+   losses. A group return has no voluntary disclosure here (disclosures correct a company's own filed return). Once
+   the members' books hold the correction filed on EmaraTax, take the mark back and mark the period filed again: later
+   periods then carry the group's corrected losses.
 5. **Pre-grouping losses** you declare per member are used first (MD301 Art. 7(2)), each only up to
    that member's own taxable income before losses, and all together within the 75% cap of the
    group's income (MD301 Art. 7(1); the FTA's example 36). Unused amounts stay with the member.
    They meet the same continuity test as the group's losses (Art. 39, 42(5)): when the Parent's
-   return says it fails, both are forfeited for good.
+   return says it fails, both are forfeited for good. A disclosure of a member's own return from before it joined
+   does not change the amount declared here: update it when that disclosure changes the member's losses (Art. 42(3)).
    *Judgement:* MD301 Art. 8 wants the member's income at arm's length; the app uses its income as
    booked.
 6. Revenue for the thresholds is the members' aggregate, intra-group sales included (our cautious
@@ -759,7 +774,8 @@ minimis test, `status_lost_from`, `status_lost_reason`, `status_lost_until`, `ip
 `ct.foreign_credits`, `ct.participations`, `ct.realisation`, `ct.loss_transfers`, `ct.qfzp_schedule` and
 `ct.tp_documentation`; the checks `ct_tp_downward_not_approved`, `ct_tp_documentation_required`,
 `ct_participation_not_exempt`, `ct_participation_clawback`, `ct_loss_transfer_not_allowed`, `ct_loss_transfer_unused`,
-`ct_loss_transfer_exceeds_available`, `ct_loss_transfer_under_sbr`, `ct_qfzp_ip_assets_missing`, `ct_qfzp_ip_records`,
+`ct_loss_transfer_exceeds_available`, `ct_loss_transfer_under_sbr`, `ct_filed_return_losses_changed`,
+`ct_qfzp_ip_assets_missing`, `ct_qfzp_ip_records`,
 `ct_qfzp_aup_due`, and
 `ct_audit_required`, `ct_tp_disclosure_required`, `ct_connected_disclosure_required`, `ct_connected_untagged`,
 `ct_connected_unflagged`, `ct_qfzp_unclassified`, `ct_qfzp_de_minimis_breached`, `ct_qfzp_status_lost`,

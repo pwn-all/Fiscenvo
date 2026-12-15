@@ -1159,9 +1159,19 @@ are *previously declared*; the rows say what each box changes by; the corrected 
 - **Export.** The previously declared and corrected figures, the reason, the dates and the penalty, as sealed JSON, CSV,
   XLSX or PDF ("Check a return file" reads them).
 
-A Corporate Tax disclosure corrects taxable income; its tax follows at 9% above the zero-rate band of the filed
-period (nothing under Small Business Relief). Each disclosure starts from the last submitted figures. For example,
-two successive reductions of AED 20,000 from AED 400,000 bring tax from AED 2,250 to AED 450 and then to zero.
+A Corporate Tax disclosure corrects taxable income before loss relief; its tax follows at 9% above the zero-rate band
+of the filed period (nothing under Small Business Relief). Each disclosure starts from the last submitted figures. For
+example, two successive reductions of AED 20,000 from AED 400,000 bring tax from AED 2,250 to AED 450 and then to zero.
+
+The period's loss relief is worked out again as the return does it (CT Law Art. 37-39): a corrected loss is the
+period's loss to carry forward, and losses brought in are used up to 75% of the corrected income. The disclosure shows
+taxable income before losses, losses used, the loss of the period and the losses carried forward, before and after. A
+change to the losses alone is submitted even with no tax difference: later periods are taxed on it. Later open
+returns start from the corrected losses. A return approved or filed in between keeps the losses it used and passes the
+rest on; when it used more than is now there, or less than it had to, the open return flags it
+(`ct_filed_return_losses_changed`) for a disclosure of its own. Under Small Business Relief a period still neither uses
+nor creates losses (Art. 21(2)(d)). A Tax Group's return is not disclosed here
+([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)).
 
 The corrected tax limits the foreign tax credit per source, then the R&D credits applied oldest first
 (CT Law Arts. 44 and 47, Cabinet Decision 215/2025 Art. 6). Unused foreign tax credit lapses. Unused R&D credit

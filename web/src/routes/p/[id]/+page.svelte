@@ -4,7 +4,7 @@
 	// sends to the server; the page is decrypted here and nowhere else.
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
-	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
 	import { safeUrl } from '#lib/validators.ts';
@@ -49,6 +49,8 @@
 	);
 	const overdue = $derived(p ? p.documents.filter((d) => d.overdue).length : 0);
 	const statements = $derived(p ? statement(p.statement, from, to) : []);
+	// The statement's figures without their currency, which its column heads name: both columns fit a phone.
+	const fig = (v: string) => Number(v).toLocaleString(intlLocale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 	const payable = (d: PortalDoc) => d.kind === 'invoice' && !!d.pay_url && Number(d.due) > 0;
 
 	function badge(d: PortalDoc): [string, string] {
@@ -320,10 +322,14 @@
 							<table class="table">
 								<caption class="sr-only">{t('portal.tab_statement')} · {s.currency}</caption>
 								<thead>
-									<tr><th>{t('portal.description')}</th><th class="num">{t('portal.amount')}</th><th class="num">{t('portal.balance')}</th></tr>
+									<tr>
+										<th>{t('portal.description')}</th>
+										<th class="num">{t('portal.amount')} <span class="nowrap">({s.currency})</span></th>
+										<th class="num">{t('portal.balance')} <span class="nowrap">({s.currency})</span></th>
+									</tr>
 								</thead>
 								<tbody>
-									<tr><td class="strong">{t('portal.opening')}</td><td></td><td class="num strong nowrap">{money(s.opening, s.currency)}</td></tr>
+									<tr><td class="strong">{t('portal.opening')}</td><td></td><td class="num strong nowrap">{fig(s.opening)}</td></tr>
 									{#each s.lines as e, i (i)}
 										<tr>
 											<td>
@@ -332,11 +338,11 @@
 													<span class="small muted nowrap">{date(e.date)}</span>
 												</span>
 											</td>
-											<td class="num nowrap">{money(e.amount, s.currency)}</td>
-											<td class="num nowrap">{money(e.balance, s.currency)}</td>
+											<td class="num nowrap">{fig(e.amount)}</td>
+											<td class="num nowrap">{fig(e.balance)}</td>
 										</tr>
 									{/each}
-									<tr><td class="strong">{t('portal.closing')}</td><td></td><td class="num strong nowrap">{money(s.closing, s.currency)}</td></tr>
+									<tr><td class="strong">{t('portal.closing')}</td><td></td><td class="num strong nowrap">{fig(s.closing)}</td></tr>
 								</tbody>
 							</table>
 						</div>

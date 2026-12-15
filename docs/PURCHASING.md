@@ -13,7 +13,9 @@ the order is billed (turned into a purchase).
     order still receives goods and takes more bills. **Close** (`POST …/close`) ends a partly billed order whose rest
     will not come (a short delivery): it becomes billed.
   - When the supplier bills every line before delivery, **Receive** stays available until every quantity arrives.
-    Outstanding units still count as on order. A closed short delivery stays closed. Neither can be billed again.
+    Outstanding units still count as on order. When the rest will never come, **Close** ends it too: nothing more is
+    received and it leaves "on order"; what was billed and never arrived stays the bill's cost until the supplier's
+    credit note takes it back. A closed order stays closed. Neither can be billed again.
 - **Numbering:** `PO-00001`, per company. Numbers are never reused.
 - **Supplier:** name, TRN, email, country and address are kept on the order. The form suggests suppliers
   from earlier orders and purchases; a supplier's profile (bank details, portal link) lives under Purchases →
@@ -192,7 +194,7 @@ or folder resets the read position. Each message and its read position are saved
 | POST | `/api/companies/:cid/purchase-orders/:id/mark-sent` | accountant | Draft → sent without email |
 | POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
 | POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price? }] }` → `{ purchase_order, expense }` |
-| POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | A partly billed order whose rest will not come: billed |
+| POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | An order whose rest will not come (partly billed, or billed in full with goods still to arrive): billed, `closed_at` set, receives no more |
 | POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at? }`: releases a bill held by matching |
 | POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/reject` | admin | `{ comment, updated_at? }`: keeps it held |
 | POST | `/api/companies/:cid/purchase-orders/:id/approve`, `…/reject` | admin | An order waiting for approval before it goes out |

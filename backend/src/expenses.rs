@@ -681,7 +681,7 @@ impl ExpenseData {
     /// The share of the consideration paid, or intended to be paid, in cash (MD 256/2026 Art. 3-4) by the end of `day`
     /// (`None`: whatever is recorded): a purchase paid when bought in cash, or by an employee in cash, is cash
     /// throughout; a bill, its payments in cash and, when it is to be paid in cash, what is still owed.
-    fn cash_share(&self, day: Option<Date>) -> Decimal {
+    pub(crate) fn cash_share(&self, day: Option<Date>) -> Decimal {
         if self.due_date.is_none() {
             let cash = match self.payment_method.as_deref() {
                 Some("cash") => true,
@@ -936,8 +936,8 @@ impl ExpenseData {
         benefit_rule(&self.category, &mut self.employee_benefit, &mut self.recoverable_percent, point, days);
         // With lines the header carries their totals, and the first line's tax fields for lists and older readers.
         if let Some(first) = self.lines.first().cloned() {
-            self.net_amount = self.lines.iter().map(|l| l.net_amount).sum();
-            self.vat_amount = self.lines.iter().map(|l| l.vat_amount).sum();
+            self.net_amount = self.lines.iter().fold(Decimal::ZERO, |a, l| a.saturating_add(l.net_amount));
+            self.vat_amount = self.lines.iter().fold(Decimal::ZERO, |a, l| a.saturating_add(l.vat_amount));
             (self.category, self.account, self.treatment, self.customs) =
                 (first.category, first.account, first.treatment, first.customs);
             (self.recoverable_percent, self.attribution, self.deductibility, self.employee_benefit) =

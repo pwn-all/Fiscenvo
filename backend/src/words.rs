@@ -5,6 +5,8 @@
 //! واحد», «درهمان»), three to ten take the noun's opposite gender and a genitive plural («ثلاثة دراهم»), eleven to
 //! ninety-nine an accusative singular («أحد عشر درهماً»), a round hundred or more a genitive singular («مائة درهم»).
 //! Thousands, millions and billions are counted nouns of their own (masculine), so «ثلاثة آلاف», «أحد عشر ألفاً».
+//! A hundred, thousand or million and one or two joins the noun itself, not «واحد»/«اثنان» (one and two take no counted
+//! noun): «مائة ودرهم», «ألف ودرهمان» (al-Radi, Sharh al-Kafiya, «وفي المعلوم: مئة ورجل، ألف ورجلان، مئة وثلاثة رجال»).
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
@@ -120,7 +122,8 @@ pub fn amount_words(amount: Decimal, currency: &str) -> (String, String) {
         return (format!("{amount} {currency}"), format!("{amount} {currency}"));
     }
     let Some(u) = unit else {
-        let (en, ar) = (format!("{} {currency}", en_number(major)), format!("{} {currency}", ar_number(major, false)));
+        let (en, ar) =
+            (format!("{} {currency}", en_number(major)), format!("{} {currency}", ar_number(major, false, true)));
         return match minor {
             0 => (format!("{en} Only"), format!("فقط {ar} لا غير")),
             f => (format!("{en} {f:02}/100 Only"), format!("فقط {ar} و{f:02}/100 لا غير")),
@@ -264,20 +267,21 @@ fn ar_below_100(n: u32, feminine: bool) -> String {
     }
 }
 
-/// 1-999 counting a noun of that gender. A round two hundred is always followed by what it counts (a scale or the
-/// currency), so it takes the construct «مائتا».
-fn ar_below_1000(n: u32, feminine: bool) -> String {
+/// 1-999 counting a noun of that gender; `construct`: the noun it counts follows directly, so a round two hundred is
+/// «مائتا» («مائتا درهم», «مائتا ألف»), else «مائتان» («مائتان ودرهم»).
+fn ar_below_1000(n: u32, feminine: bool, construct: bool) -> String {
     match (n / 100, n % 100) {
         (0, r) => ar_below_100(r, feminine),
-        (2, 0) => "مائتا".into(),
+        (2, 0) if construct => "مائتا".into(),
         (h, 0) => AR_HUNDREDS[h as usize].into(),
         (h, r) => format!("{} و{}", AR_HUNDREDS[h as usize], ar_below_100(r, feminine)),
     }
 }
 
 /// A group of thousands, millions… with its scale noun: one alone is the noun («ألف»), two its dual («ألفان», «ألفا»
-/// when nothing follows before the currency), three to ten the plural, a round hundred or a hundred and one or two the
-/// singular, eleven to ninety-nine the accusative («أحد عشر ألفاً»), which loses its tanween before the currency.
+/// when nothing follows before the currency), three to ten the plural, a round hundred the singular, a hundred and one
+/// or two the noun joined («مائة ألف وألف»), eleven to ninety-nine the accusative («أحد عشر ألفاً»), which loses its
+/// tanween before the currency.
 fn ar_scaled(g: u32, s: &Noun, last: bool) -> String {
     let r = g % 100;
     match g {
@@ -285,14 +289,15 @@ fn ar_scaled(g: u32, s: &Noun, last: bool) -> String {
         2 if last => s.dual.trim_end_matches('ن').into(),
         2 => s.dual.into(),
         3..=10 => format!("{} {}", ar_below_100(g, s.feminine), s.pl),
-        _ if r == 0 || (g > 100 && r <= 2) => format!("{} {}", ar_below_1000(g, s.feminine), s.sg),
-        _ if (3..=10).contains(&r) => format!("{} {}", ar_below_1000(g, s.feminine), s.pl),
-        _ => format!("{} {}", ar_below_1000(g, s.feminine), if last { s.sg } else { s.acc }),
+        _ if g > 100 && (1..=2).contains(&r) => format!("{} و{}", ar_scaled(g - r, s, false), ar_scaled(r, s, last)),
+        _ if r == 0 => format!("{} {}", ar_below_1000(g, s.feminine, true), s.sg),
+        _ if (3..=10).contains(&r) => format!("{} {}", ar_below_1000(g, s.feminine, true), s.pl),
+        _ => format!("{} {}", ar_below_1000(g, s.feminine, true), if last { s.sg } else { s.acc }),
     }
 }
 
-/// `n` in words, its units group counting a noun of that gender.
-fn ar_number(n: u128, feminine: bool) -> String {
+/// `n` in words, its units group counting a noun of that gender; `construct`: that noun follows directly.
+fn ar_number(n: u128, feminine: bool, construct: bool) -> String {
     let groups = groups(n);
     if groups.is_empty() {
         return "صفر".into();
@@ -301,8 +306,8 @@ fn ar_number(n: u128, feminine: bool) -> String {
     groups
         .iter()
         .map(|&(g, scale)| match scale {
-            0 => ar_below_1000(g, feminine),
-            s => ar_scaled(g, &AR_SCALES[(s - 1).min(3)], s == lowest),
+            0 => ar_below_1000(g, feminine, construct),
+            s => ar_scaled(g, &AR_SCALES[(s - 1).min(3)], construct && s == lowest),
         })
         .collect::<Vec<_>>()
         .join(" و")
@@ -314,10 +319,14 @@ fn ar_counted(n: u128, noun: &Noun) -> String {
     match n {
         1 => format!("{} {}", noun.sg, if noun.feminine { "واحدة" } else { "واحد" }),
         2 => noun.dual.into(),
+        // A hundred, thousand… and one or two: the noun itself is joined («مائة ودرهم», «ألف ودرهمان»).
+        _ if n > 100 && (1..=2).contains(&r) => {
+            format!("{} و{}", ar_number(n - r, noun.feminine, false), if r == 1 { noun.sg } else { noun.dual })
+        }
         // After a round hundred, thousand or million the currency is that noun's genitive («ألف درهم»).
-        _ if r == 0 || (n > 100 && r <= 2) => format!("{} {}", ar_number(n, noun.feminine), noun.sg),
-        _ if (3..=10).contains(&r) => format!("{} {}", ar_number(n, noun.feminine), noun.pl),
-        _ => format!("{} {}", ar_number(n, noun.feminine), noun.acc),
+        _ if r == 0 => format!("{} {}", ar_number(n, noun.feminine, true), noun.sg),
+        _ if (3..=10).contains(&r) => format!("{} {}", ar_number(n, noun.feminine, true), noun.pl),
+        _ => format!("{} {}", ar_number(n, noun.feminine, true), noun.acc),
     }
 }
 
@@ -341,7 +350,7 @@ mod tests {
             ("10", "Ten Dirhams Only", "فقط عشرة دراهم لا غير"),
             ("11", "Eleven Dirhams Only", "فقط أحد عشر درهماً لا غير"),
             ("100", "One Hundred Dirhams Only", "فقط مائة درهم لا غير"),
-            ("101", "One Hundred and One Dirhams Only", "فقط مائة وواحد درهم لا غير"),
+            ("101", "One Hundred and One Dirhams Only", "فقط مائة ودرهم لا غير"),
             ("1000", "One Thousand Dirhams Only", "فقط ألف درهم لا غير"),
             ("2000", "Two Thousand Dirhams Only", "فقط ألفا درهم لا غير"),
             ("11000", "Eleven Thousand Dirhams Only", "فقط أحد عشر ألف درهم لا غير"),
@@ -355,6 +364,61 @@ mod tests {
         for (amount, en, ar) in cases {
             assert_eq!(w(amount, "AED"), (en.to_string(), ar.to_string()), "{amount}");
         }
+    }
+
+    /// Modern Standard Arabic amounts against the grammar of number and counted noun (العدد والمعدود): one and two
+    /// follow the noun and agree with it; three to ten take the opposite gender and a genitive plural; eleven to
+    /// ninety-nine a singular accusative; a hundred, thousand or million a singular genitive, their duals losing the
+    /// nun before it («مائتا درهم», «ألفا درهم»); after a joined number the noun follows the last number named
+    /// (M. al-Ghalayini, Jami' al-Durus al-Arabiyya, vol. 2, "al-'Adad"). A hundred or thousand and one or two joins
+    /// the noun itself: «وفي المعلوم: مئة ورجل، ألف ورجلان، مئة وثلاثة رجال» (al-Radi, Sharh al-Kafiya, part 2 vol. 1
+    /// pp. 565-566, ed. Yahya Bashir Misri; quoted in the Virtual Arabic Language Academy's resolution 29, 2018,
+    /// almajma3.blogspot.com/2018/04/blog-post_20.html). Dirham and fils are masculine.
+    #[test]
+    fn arabic_amounts_follow_the_counted_noun_rules() {
+        let cases = [
+            ("1", "درهم واحد"),
+            ("2", "درهمان"),
+            ("3", "ثلاثة دراهم"),
+            ("10", "عشرة دراهم"),
+            ("11", "أحد عشر درهماً"),
+            ("12", "اثنا عشر درهماً"),
+            ("19", "تسعة عشر درهماً"),
+            ("20", "عشرون درهماً"),
+            ("21", "واحد وعشرون درهماً"),
+            ("99", "تسعة وتسعون درهماً"),
+            ("100", "مائة درهم"),
+            ("101", "مائة ودرهم"),
+            ("102", "مائة ودرهمان"),
+            ("103", "مائة وثلاثة دراهم"),
+            ("200", "مائتا درهم"),
+            ("201", "مائتان ودرهم"),
+            ("1000", "ألف درهم"),
+            ("1001", "ألف ودرهم"),
+            ("1002", "ألف ودرهمان"),
+            ("2000", "ألفا درهم"),
+            ("2001", "ألفان ودرهم"),
+            ("3000", "ثلاثة آلاف درهم"),
+            ("11000", "أحد عشر ألف درهم"),
+            ("11001", "أحد عشر ألفاً ودرهم"),
+            ("100000", "مائة ألف درهم"),
+            ("101000", "مائة ألف وألف درهم"),
+            ("1000000", "مليون درهم"),
+            ("2000000", "مليونا درهم"),
+            ("1000001", "مليون ودرهم"),
+            ("2500000.75", "مليونان وخمسمائة ألف درهم وخمسة وسبعون فلساً"),
+            ("0.01", "فلس واحد"),
+            ("0.02", "فلسان"),
+            ("0.03", "ثلاثة فلوس"),
+            ("0.11", "أحد عشر فلساً"),
+            ("5.10", "خمسة دراهم وعشرة فلوس"),
+        ];
+        for (amount, ar) in cases {
+            assert_eq!(w(amount, "AED").1, format!("فقط {ar} لا غير"), "{amount}");
+        }
+        // Other nouns join the same way, a feminine one as it is: «مائة وبيسة», «مائة وريالان».
+        assert_eq!(w("0.101", "OMR").1, "فقط مائة وبيسة لا غير");
+        assert_eq!(w("102", "SAR").1, "فقط مائة وريالان سعوديان لا غير");
     }
 
     #[test]

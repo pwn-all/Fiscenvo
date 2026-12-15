@@ -110,8 +110,8 @@
 			if (detail.blocking?.length) body.confirm = conv.confirm.trim();
 			if (detail.parsed && detail.parsed.currency !== 'AED' && conv.exchange_rate) body.exchange_rate = conv.exchange_rate;
 			if (detail.purchase_order && conv.bill_po) body.purchase_order_id = detail.purchase_order.id;
-			// A document our customer raised for us is booked as our sale: no purchase options apply.
-			if (detail.raised_by_buyer) for (const k of ['category', 'treatment', 'exchange_rate', 'purchase_order_id']) delete body[k];
+			// A document our customer raised for us is booked as our sale: no purchase options apply (a rate only where it states none).
+			if (detail.raised_by_buyer) for (const k of ['category', 'treatment', 'purchase_order_id']) delete body[k];
 			else if (detail.expected_bill && conv.replace) body.replaces = detail.expected_bill.id;
 			const r = await post<{ inbound: InboundDetail; expense?: { id: string }; invoice?: { id: string } }>(`${base}/inbound/${detail.id}/convert`, body);
 			detail = { ...detail, ...r.inbound, parsed: detail.parsed, suggestion: detail.suggestion };
@@ -333,6 +333,9 @@
 					<section class="stack convert">
 						<span class="section-title">{t('ei.raised_title')}</span>
 						<p class="small muted">{t('ei.raised_hint')}</p>
+						{#if p.currency !== 'AED' && !p.exchange_rate}
+							<Field id="inb-fx-sale" label={t('inb.exchange_rate')} bind:value={conv.exchange_rate} inputmode="decimal" dir="ltr" />
+						{/if}
 						{#if detail.duplicate_of}
 							<label class="check"><input type="checkbox" bind:checked={conv.allow_duplicate} /><span>{t('inb.allow_duplicate')}</span></label>
 						{/if}

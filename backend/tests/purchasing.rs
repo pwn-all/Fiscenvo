@@ -763,6 +763,21 @@ async fn three_way_matching() {
     assert_eq!(num(&pl["cost_of_sales"]), Decimal::ZERO, "{pl}");
     let tb = ceo.ok("GET", &format!("{l}/trial-balance?as_of=2026-11-30"), None).await;
     assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+    // Billed in full ahead, 60 arrive and the rest never comes: closed, it receives nothing more and is billed.
+    let short = open(&mut omar, &toner).await;
+    omar.ok("POST", &format!("{short}/bill"), Some(json!({"date":"2026-11-02", "document_number":"SH-1"}))).await;
+    assert_eq!(omar.call("POST", &format!("{short}/close"), None).await.0, StatusCode::OK, "nothing arrived yet");
+    let short = open(&mut omar, &toner).await;
+    omar.ok("POST", &format!("{short}/bill"), Some(json!({"date":"2026-11-02", "document_number":"SH-2"}))).await;
+    receive(&mut omar, &short, "60").await;
+    let closed = omar.ok("POST", &format!("{short}/close"), None).await;
+    assert_eq!((closed["status"].as_str(), closed["can_receive"].as_bool()), (Some("billed"), Some(false)));
+    assert!(closed["closed_at"].is_string(), "{closed}");
+    for action in ["receive", "close", "bill"] {
+        assert_eq!(omar.call("POST", &format!("{short}/{action}"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+    }
+    let tb = ceo.ok("GET", &format!("{l}/trial-balance?as_of=2026-11-30"), None).await;
+    assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
 
     // A supplier e-invoice for 100 units against 80 received: 20 units over even though its total is the order's,
     // found line by line (the e-invoice's line names the order line, BT-132).

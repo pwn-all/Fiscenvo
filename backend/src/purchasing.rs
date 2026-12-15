@@ -231,6 +231,9 @@ pub struct PoDoc {
     /// The bills recorded against the order, oldest first (an order billed before several bills has none: `decode`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub bills: Vec<PoBill>,
+    /// When it was closed with goods still to arrive (`close`): nothing more is received.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
 }
 
 /// One supplier bill against the order: what it billed of each line and how that matched (B089).
@@ -497,6 +500,7 @@ impl Po {
     pub fn can_receive(&self) -> bool {
         // Closing a short delivery also sets "billed", but leaves lines partly billed.
         (allowed(&self.status, "receive") || (self.status == "billed" && self.doc.progress() == "billed"))
+            && self.doc.closed_at.is_none()
             && self.doc.input.lines.iter().any(|l| l.received < l.quantity)
     }
 
@@ -1373,7 +1377,9 @@ async fn bill(
     Ok(Json(json!({ "purchase_order": with_holds(&st, &ctx, &po).await?, "expense": expense })))
 }
 
-/// A partly billed order whose rest will not come (a short delivery): billed, final.
+/// An order whose rest will not come (a short delivery): partly billed, or billed in full ahead of goods that never
+/// arrive. Billed and final: nothing more is received or billed (what was billed and not received stays the bill's
+/// cost until the supplier credits it).
 async fn close(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1381,10 +1387,11 @@ async fn close(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut po = load(&st, &ctx, id).await?;
-    if !allowed(&po.status, "close") {
+    if !(allowed(&po.status, "close") || (po.status == "billed" && po.can_receive())) {
         return Err(not_allowed(&po.status));
     }
     po.status = "billed".into();
+    po.doc.closed_at = Some(now());
     save(&st, &ctx, &mut po).await?;
     ctx.audit(&st.db, "purchase_order.closed", json!({ "purchase_order_id": id })).await;
     Ok(Json(with_holds(&st, &ctx, &po).await?))
@@ -1442,8 +1449,7 @@ pub fn map_lines(po: &PoDoc, lines: &[InvoiceLine]) -> (Vec<BilledLine>, Vec<Dec
         match found {
             Some(n) => {
                 taken.insert(n);
-                let unit_price =
-                    price.unwrap_or_else(|| if quantity.is_zero() { *net } else { (*net / *quantity).round_dp(4) });
+                let unit_price = price.unwrap_or_else(|| net.checked_div(*quantity).map_or(*net, |p| p.round_dp(4)));
                 billed.push(BilledLine { line: n, quantity: *quantity, unit_price, net: *net });
             }
             None => unordered.push(*net),
@@ -2238,6 +2244,9 @@ mod tests {
         let (billed, rest) = map_lines(&po.doc, &[cartridge, l(None, "a4 paper", "10", "50")]);
         assert_eq!(billed.iter().map(|b| (b.line, b.quantity)).collect::<Vec<_>>(), [(1, d("2")), (0, d("10"))]);
         assert!(rest.is_empty());
+        // A received line whose quantity is so small its price overflows: its amount is the price, never a panic.
+        let tiny = l(Some("1"), "A4 paper", "0.0000000000000000000000000001", "10000000000000");
+        assert_eq!(map_lines(&po.doc, &[tiny]).0[0].unit_price, d("10000000000000"));
     }
 
     #[test]

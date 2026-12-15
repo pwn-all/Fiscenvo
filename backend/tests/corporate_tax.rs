@@ -1039,6 +1039,103 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     assert_eq!(used(&ceo.ok("PUT", &ct28, Some(answers)).await), restored);
 }
 
+/// Submits a Corporate Tax disclosure changing the taxable income of the return at `ct` by `amount`, found and
+/// submitted on `on`; returns it as submitted.
+async fn disclose(b: &mut Browser, base: &str, ct: &str, amount: &str, on: &str) -> Value {
+    let body =
+        json!({ "rows": [{ "box": "taxable_income", "amount": amount }], "reason": "Costs left out", "aware_on": on });
+    let vd = b.ok("POST", &format!("{ct}/disclosures"), Some(body)).await;
+    let id = vd["id"].as_str().unwrap();
+    b.ok("POST", &format!("{base}/disclosures/{id}/approve"), None).await;
+    b.ok(
+        "POST",
+        &format!("{base}/disclosures/{id}/submit"),
+        Some(json!({ "reference": format!("VD-{on}"), "submitted_on": on })),
+    )
+    .await
+}
+
+/// A Corporate Tax disclosure works its period's loss relief out again (Art. 37-39) and the corrected loss reaches
+/// later periods: 2026, filed on 500,000, corrected by -1,300,000, ends in a loss of 800,000, which 2027 uses within
+/// 75% of its 1,000,000; 2027, filed so, corrected by +400,000, uses up the loss; 2026 corrected again by +300,000
+/// leaves a loss of 500,000 (no tax difference: the loss alone is reported). Filed returns keep what they used, and the
+/// open return says 2027 used more than is now there.
+#[tokio::test]
+async fn a_disclosure_that_changes_a_loss_carries_it_on() {
+    let Some(mut ceo) = owner("ct-vd-loss").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Trading LLC", calendar).await;
+    let sales = |date: &str, amount: &str| journal(date, "1010", "4000", amount);
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(sales("2026-03-15", "500000"))).await;
+    let (ct26, ct27, ct28) = (
+        format!("{base}/filings/ct/2026-01-01"),
+        format!("{base}/filings/ct/2027-01-01"),
+        format!("{base}/filings/ct/2028-01-01"),
+    );
+    approve(&mut ceo, &ct26).await;
+    ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(json!({ "reference": "CT-26", "filed_at": "2026-12-01" })))
+        .await;
+    let losses = |f: &Value| {
+        let f = if f["ct"].is_object() { &f["ct"] } else { f };
+        let s = |p: &str| f.pointer(p).and_then(Value::as_str).unwrap_or("-").to_string();
+        [
+            s("/income_before_losses"),
+            s("/losses/used"),
+            s("/losses/created"),
+            s("/losses/carried_forward"),
+            s("/taxable_income"),
+            s("/tax_due"),
+        ]
+    };
+
+    // A loss of 800,000 out of a taxable income of 500,000: no tax, 11,250 less than filed.
+    let vd = disclose(&mut ceo, &base, &ct26, "-1300000", "2026-12-01").await;
+    assert_eq!(
+        losses(&vd["after"]),
+        ["-800000.00", "0.00", "800000.00", "800000.00", "0.00", "0.00"],
+        "{}",
+        vd["after"]
+    );
+    assert_eq!(vd["difference"], "-11250.00");
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(sales("2027-03-15", "1000000"))).await;
+    let f = ceo.ok("GET", &ct27, None).await;
+    assert_eq!(
+        losses(&f),
+        ["1000000.00", "750000.00", "0.00", "50000.00", "250000.00", "0.00"],
+        "{}",
+        f["ct"]["losses"]
+    );
+
+    // 2027 filed with 750,000 used; corrected by +400,000 it uses the whole 800,000 (75% of 1,400,000 is more).
+    approve(&mut ceo, &ct27).await;
+    ceo.ok("POST", &format!("{ct27}/mark-filed"), Some(json!({ "reference": "CT-27", "filed_at": "2026-12-02" })))
+        .await;
+    let vd = disclose(&mut ceo, &base, &ct27, "400000", "2026-12-03").await;
+    assert_eq!(
+        losses(&vd["after"]),
+        ["1400000.00", "800000.00", "0.00", "0.00", "600000.00", "20250.00"],
+        "{}",
+        vd["after"]
+    );
+    assert_eq!(vd["difference"], "20250.00");
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(sales("2028-03-15", "1000000"))).await;
+    let f = ceo.ok("GET", &ct28, None).await;
+    assert_eq!(losses(&f), ["1000000.00", "0.00", "0.00", "0.00", "1000000.00", "56250.00"], "{}", f["ct"]["losses"]);
+    assert!(!has_check(&f, "ct_filed_return_losses_changed"));
+
+    // 2026's loss reduced to 500,000: reported though no tax changes. 2027 keeps the 800,000 it used and its filed
+    // snapshot; 2028 gets nothing and is told 2027 no longer adds up.
+    let vd = disclose(&mut ceo, &base, &ct26, "300000", "2026-12-04").await;
+    assert_eq!(losses(&vd["after"]), ["-500000.00", "0.00", "500000.00", "500000.00", "0.00", "0.00"]);
+    assert_eq!(vd["difference"], "0.00");
+    let f = ceo.ok("GET", &ct27, None).await;
+    assert_eq!(losses(&f), ["1000000.00", "750000.00", "0.00", "50000.00", "250000.00", "0.00"], "the filed snapshot");
+    let f = ceo.ok("GET", &ct28, None).await;
+    assert_eq!(losses(&f)[1], "0.00");
+    let flagged = f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_filed_return_losses_changed");
+    assert_eq!(flagged.map(|c| c["refs"].clone()), Some(json!(["2027-01-01"])), "{}", f["checks"]);
+}
+
 /// The return as EmaraTax shows it (B117; docs/CORPORATE-TAX.md "The return as EmaraTax shows it"): sales, cost of
 /// sales, salaries, client entertainment, a fine, interest both ways, a van sold at a gain and an exchange loss land on
 /// their schedule lines, which add up to the accounting income; the statement of financial position balances; the tax
