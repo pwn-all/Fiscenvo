@@ -727,9 +727,10 @@ async fn vat_group_registration_is_checked() {
         "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } } });
     let d = b.ok("POST", "/api/companies", Some(bare)).await["company"]["id"].as_str().unwrap().to_string();
     let e = company(&mut b, "Falcon North LLC", "100777888900003").await;
-    // The consolidation group of a registered VAT group keeps its companies: the VAT group needs every one of them.
+    // The consolidation group of a registered VAT group keeps its companies: the VAT group needs every one of them
+    // (a company joining the VAT group later is added to it first).
     let grouped = format!("/api/groups/{}", g["id"].as_str().unwrap());
-    let (status, err) = b.call("PUT", &grouped, Some(json!({"name":"Trading","companies":[a,c,e]}))).await;
+    let (status, err) = b.call("PUT", &grouped, Some(json!({"name":"Trading","companies":[a,e]}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_group_history")));
     let g2 = b.ok("POST", "/api/groups", Some(json!({"name":"West","companies":[d,e]}))).await;
     let west = json!({"trn":"100444555600003","representative":e,"members":[{"company":d,"joined":"2026-04-01"},{"company":e,"joined":"2026-04-01"}]});
