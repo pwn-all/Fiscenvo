@@ -64,6 +64,9 @@ pub struct EmployeeData {
     pub dims: crate::dimensions::Dims,
     pub joining_date: String,
     pub end_date: Option<String>,
+    /// Pre-snapshot runs used the live employee. Preserve their original inputs on the first edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_service: Option<ServiceDates>,
     /// CBUAE routing code (9 digits) of the bank or exchange house that pays the employee.
     pub routing_code: String,
     /// IBAN, or the salary card number for employees paid through an exchange house.
@@ -100,7 +103,32 @@ fn wps_account(s: &str) -> bool {
     (s.starts_with("AE") && v::is_iban(s)) || digits(s, 14, 16)
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ServiceDates {
+    joining: Date,
+    end: Option<Date>,
+    insured_from: Option<Date>,
+}
+
+impl ServiceDates {
+    fn before_pension(self, until: Date) -> Date {
+        self.insured_from.map_or(until, |from| until.min(from.max(self.joining).previous_day().expect("valid date")))
+    }
+}
+
 impl EmployeeData {
+    fn service(&self) -> Option<ServiceDates> {
+        Some(ServiceDates {
+            joining: v::parse_date(&self.joining_date)?,
+            end: self.end_date.as_deref().and_then(v::parse_date),
+            insured_from: self.pension.as_ref().filter(|p| !p.gratuity).and_then(|p| v::parse_date(&p.registered_on)),
+        })
+    }
+
+    pub(crate) fn preserve_service(&mut self) {
+        self.legacy_service = self.legacy_service.or_else(|| self.service());
+    }
+
     pub(crate) fn normalize(&mut self) {
         self.emirates_id = self.emirates_id.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
         self.person_id = v::compact_upper(&self.person_id);
@@ -296,6 +324,9 @@ pub struct RunLine {
     /// A contractual air ticket paid with the run.
     #[serde(skip_serializing_if = "Decimal::is_zero")]
     pub air_ticket: Decimal,
+    /// Gratuity service dates at approval, kept with the salary and working hours.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) service: Option<ServiceDates>,
     /// The leave-salary and air-ticket provisions measured when the run was approved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provision: Option<provisions::Provision>,
@@ -717,6 +748,7 @@ pub(crate) struct Employee {
 impl Employee {
     fn to_json(&self) -> Value {
         let mut o = serde_json::to_value(&self.data).expect("serialises");
+        o.as_object_mut().expect("employee").remove("legacy_service");
         o["id"] = json!(self.id);
         o["fixed_monthly"] = json!(self.data.fixed());
         o["payroll_ready"] = json!(self.data.validate().is_ok());
@@ -1049,23 +1081,10 @@ pub(crate) fn gratuity_terms(d: &EmployeeData, until: Date) -> (Date, Decimal) {
     }
 }
 
-/// Whether an approved or paid run up to `until` paid the employee's savings-scheme contribution: from then on the
-/// gratuity is frozen at the day before the scheme (as `insured` does for a pension).
-fn schemed(runs: &[Run], employee: Uuid, until: Date) -> bool {
-    runs.iter()
-        .filter(|r| r.status != "draft" && r.month <= until)
-        .flat_map(|r| &r.data.lines)
-        .any(|l| l.employee_id == employee && l.scheme.is_some())
-}
-
 /// The last day of gratuity service up to `until`: the day before a pension insures the employee instead
 /// (`pension::Pension.gratuity`), from the later of the joining day and the day first insured.
 pub(crate) fn service_end(d: &EmployeeData, until: Date) -> Date {
-    let covered = d.pension.as_ref().filter(|p| !p.gratuity).and_then(|p| v::parse_date(&p.registered_on));
-    match (covered, v::parse_date(&d.joining_date)) {
-        (Some(from), Some(joining)) => until.min(from.max(joining).previous_day().expect("valid date")),
-        _ => until,
-    }
+    d.service().map_or(until, |dates| dates.before_pension(until))
 }
 
 /// Days that are not gratuity service per employee up to and including `until`, from approved and paid runs.
@@ -1076,16 +1095,6 @@ fn unpaid_days(runs: &[Run], employee: Uuid, until: Date) -> u32 {
         .filter(|l| l.employee_id == employee)
         .map(not_service)
         .sum()
-}
-
-/// Whether an approved or paid run up to `until` records the employee insured by a pension instead of gratuity:
-/// from that run on the books end the gratuity service where the pension starts (`service_end`), so a pension
-/// added later never moves the provision of months booked before (`run_postings`).
-fn insured(runs: &[Run], employee: Uuid, until: Date) -> bool {
-    runs.iter()
-        .filter(|r| r.status != "draft" && r.month <= until)
-        .flat_map(|r| &r.data.lines)
-        .any(|l| l.employee_id == employee && covered(l))
 }
 
 /// A salary after the final month is never due. In the final month the settlement only pays its last
@@ -1401,10 +1410,12 @@ async fn measure_provisions(
         // Leave approved for later months is still unused at this month end.
         let days = left.map(|(_, unused)| round2((unused - encashed).max(Decimal::ZERO)));
         let leave = days.map(|d| settlement::days_of(if gross { l.fixed } else { l.basic }, d));
-        let ticket = employees
-            .iter()
-            .find(|x| x.id == l.employee_id)
-            .and_then(|x| x.data.air_ticket.as_ref())
+        let employee = employees.iter().find(|x| x.id == l.employee_id).ok_or_else(AppError::not_found)?;
+        l.service = employee.data.service();
+        let ticket = employee
+            .data
+            .air_ticket
+            .as_ref()
             .map_or(Decimal::ZERO, |t| t.accrual(l.days(), u32::from(month_end.day())));
         l.provision =
             (leave.is_some() || !ticket.is_zero()).then_some(provisions::Provision { leave_days: days, leave, ticket });
@@ -1511,9 +1522,9 @@ async fn find_run_by_month(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppR
 async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppResult<Value> {
     let runs = load_runs(st, ctx).await?;
     let terms = provisions::Terms::load(st, ctx).await?;
-    let held = held_at(&runs, as_of);
-    let list: Vec<Value> = load_employees(st, ctx)
-        .await?
+    let employees = load_employees(st, ctx).await?;
+    let held = held_at(&runs, &employees, as_of);
+    let list: Vec<Value> = employees
         .into_iter()
         .filter_map(|e| {
             let joining = v::parse_date(&e.data.joining_date)?;
@@ -1522,10 +1533,6 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
             // count it.
             let (legal, basic) = gratuity_terms(&e.data, until);
             let unpaid = unpaid_days(&runs, e.id, legal);
-            let schemed = schemed(&runs, e.id, until);
-            let booked = if insured(&runs, e.id, until) || schemed { legal } else { until };
-            // Until a run books the scheme, the books value the provision on the last basic wage (`run_postings`).
-            let booked_basic = if schemed { basic } else { e.data.basic };
             // UAE nationals are covered by the pension scheme instead of gratuity (Art. 51(1)); a settled leaver
             // was paid it; a temporary contract under a year earns none (Executive Regulation Art. 30(2)).
             let national = e.data.nationality == "AE";
@@ -1535,10 +1542,7 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
             let (years, entitlement) = gratuity(basic, joining, legal, unpaid, true, ratio);
             let zero = round2(Decimal::ZERO);
             let none = national || settled.is_some() || temporary;
-            let provision = match none {
-                true => zero,
-                false => gratuity(booked_basic, joining, booked, unpaid_days(&runs, e.id, until), false, ratio).1,
-            };
+            let provision = round2(held.gratuity(e.id));
             let contributions: Decimal = runs
                 .iter()
                 .filter(|r| r.status != "draft" && r.booked_on() <= as_of)
@@ -1566,9 +1570,10 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
     }))
 }
 
-/// The leave-salary and air-ticket provisions per employee after the runs booked up to `until`, as `run_postings`
+/// The provisions per employee after the runs booked up to `until`, as `run_postings`
 /// books them.
-fn held_at(runs: &[Run], until: Date) -> provisions::Held {
+fn held_at(runs: &[Run], employees: &[Employee], until: Date) -> provisions::Held {
+    let employees: std::collections::HashMap<_, _> = employees.iter().map(|e| (e.id, e)).collect();
     let mut runs: Vec<&Run> = runs.iter().filter(|r| r.status != "draft" && r.booked_on() <= until).collect();
     runs.sort_by_key(|r| (r.month, r.kind == "settlement"));
     let (mut held, mut settled) = (provisions::Held::default(), std::collections::HashSet::new());
@@ -1583,6 +1588,7 @@ fn held_at(runs: &[Run], until: Date) -> provisions::Held {
                     held.pay(l);
                     if !settled.contains(&l.employee_id) {
                         held.measure(l);
+                        held.accrue(l, employees.get(&l.employee_id).copied(), r.booked_on());
                     }
                 }
             }
@@ -1718,11 +1724,7 @@ fn run_postings(
     let accrual = Some(Basis::Accrual);
     let employees: HashMap<Uuid, &Employee> = employees.iter().map(|e| (e.id, e)).collect();
     let mut out = Vec::new();
-    let mut provided: HashMap<Uuid, Decimal> = HashMap::new();
-    let mut unpaid: HashMap<Uuid, u32> = HashMap::new();
-    let (mut settled, mut insured): (HashSet<Uuid>, HashSet<Uuid>) = Default::default();
-    // Savings schemes seen so far: the gratuity before them is frozen (`provisions::Contribution`).
-    let mut schemes: HashMap<Uuid, (Date, Option<Decimal>)> = HashMap::new();
+    let mut settled = HashSet::new();
     let mut held = provisions::Held::default();
     // A run whose employees are in different tracking dimensions (B115) posts one part per dimension group: each part's
     // income and expense lines in its dimensions, and the parts' entries are put together again below.
@@ -1777,7 +1779,7 @@ fn run_postings(
                 // The leaver's provisions are used and released: the difference with what is owed is a cost (or a
                 // release) of the settlement (`settlement.rs`). Leave pay and the ticket come out of provisions an
                 // approval measured, else they are costs as before provisions.
-                let gratuity_held = provided.insert(s.employee_id, Decimal::ZERO).unwrap_or_default();
+                let gratuity_held = held.gratuity(s.employee_id);
                 settled.insert(s.employee_id);
                 let (leave, ticket) = held.settle(s.employee_id);
                 let pay = s.notice_pay + s.salary + if leave.is_none() { s.leave_pay } else { Decimal::ZERO };
@@ -1876,42 +1878,13 @@ fn run_postings(
                 ));
             }
         }
-        // Gratuity provision: re-measured to the accrued amount at each payroll month end.
-        for l in &r.data.lines {
-            *unpaid.entry(l.employee_id).or_default() += not_service(l);
-            if covered(l) {
-                insured.insert(l.employee_id);
-            }
-            if let Some(c) = &l.scheme {
-                schemes.insert(l.employee_id, (v::parse_date(&c.from).expect("validated scheme"), c.basic));
-            }
-        }
         if r.data.settlement.is_some() {
             continue;
         }
         let month_end = month_bounds(r.month).1;
         let mut provision = Decimal::ZERO;
-        for line in r.data.lines.iter().filter(|l| l.nationality != "AE" && !settled.contains(&l.employee_id)) {
-            let Some(e) = employees.get(&line.employee_id) else { continue };
-            let Some(joining) = v::parse_date(&e.data.joining_date) else { continue };
-            let until = e.data.end_date.as_deref().and_then(v::parse_date).map_or(month_end, |l| l.min(month_end));
-            // From the first run that records a pension (`insured`) or a savings scheme: earlier months keep what
-            // they booked. The savings scheme values the gratuity before it on the basic wage at enrolment.
-            let until = if insured.contains(&e.id) { service_end(&e.data, until) } else { until };
-            let (until, basic) = match schemes.get(&e.id) {
-                Some((from, basic)) => {
-                    (until.min(from.previous_day().expect("valid date")), basic.unwrap_or(line.basic))
-                }
-                None => (until, line.basic),
-            };
-            let ratio = line.hours_ratio.unwrap_or(Decimal::ONE);
-            let accrued = if line.temporary {
-                Decimal::ZERO
-            } else {
-                gratuity(basic, joining, until, unpaid[&e.id], false, ratio).1
-            };
-            let before = provided.insert(e.id, accrued).unwrap_or_default();
-            provision += accrued - before;
+        for l in r.data.lines.iter().filter(|l| !settled.contains(&l.employee_id)) {
+            provision += held.accrue(l, employees.get(&l.employee_id).copied(), month_end);
         }
         // Gratuity counts on the last basic wage (Decree-Law 33/2021 Art. 51): after a pay cut the lower accrual
         // releases the excess, so 2300 always equals the accrued gratuity.
@@ -2093,6 +2066,7 @@ async fn create_employee(
     Input(mut data): Input<EmployeeData>,
 ) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
+    data.legacy_service = None;
     data.normalize();
     data.validate()?;
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
@@ -2121,9 +2095,11 @@ async fn update_employee(
     data.normalize();
     data.validate()?;
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
-    load_employee(&st, &ctx, id).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "employee", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    let mut previous = lock_employee(&mut tx, &ctx, id).await?;
+    previous.preserve_service();
+    data.legacy_service = previous.legacy_service;
     crate::revisions::track(&mut tx, &ctx, "employees", id, &data).await?; // pay and bank details, sealed (B046)
     sqlx::query("UPDATE employees SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
@@ -2163,14 +2139,14 @@ async fn keep_employees(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[
     Ok(())
 }
 
-async fn lock_employee(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
-    sqlx::query("SELECT 1 FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
+async fn lock_employee(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<EmployeeData> {
+    let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
         .bind(id)
         .bind(ctx.id)
         .fetch_optional(conn)
         .await?
         .ok_or_else(AppError::not_found)?;
-    Ok(())
+    open_doc(&ctx.dek, "employees", id, &data)
 }
 
 /// Deletes an employee (with their HR documents), unless they have payroll history: those are kept for the
@@ -3512,7 +3488,9 @@ mod tests {
         assert_eq!(provision(&runs, "2026-10"), accrued(date!(2026 - 10 - 31)), "October as it was booked");
         assert_eq!(provision(&runs, "2026-11"), accrued(date!(2026 - 11 - 30)) - accrued(date!(2026 - 10 - 31)));
         assert_eq!(provision(&runs, "2026-12"), accrued(date!(2023 - 12 - 31)) - accrued(date!(2026 - 11 - 30)));
-        assert!(insured(&runs, id, date!(2026 - 12 - 31)) && !insured(&runs, id, date!(2026 - 11 - 30)));
+        let reported = |day| held_at(&runs, std::slice::from_ref(&employee), day).gratuity(id);
+        assert_eq!(reported(date!(2026 - 11 - 30)), accrued(date!(2026 - 11 - 30)));
+        assert_eq!(reported(date!(2026 - 12 - 31)), accrued(date!(2023 - 12 - 31)));
     }
 
     #[test]

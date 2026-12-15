@@ -262,6 +262,22 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
         "pension instead"
     );
 
+    let profile = p(&format!("people/{rajesh}"));
+    let original = khalid.get(&profile).await;
+    let mut correction = original.clone();
+    correction["joining_date"] = json!("2023-02-01");
+    khalid.put(&profile, correction).await;
+    let after = check_books(
+        &mut fatima,
+        &base,
+        &now,
+        "HR service correction",
+        Expect { payroll_clear: true, ..Default::default() },
+    )
+    .await;
+    assert_eq!(after.get("2300"), t.get("2300"));
+    khalid.put(&profile, original).await;
+
     // The October statement: the WPS transfer is the payment the run recorded, so the line is kept, not posted again.
     let opening = dec("300000");
     let oct_net = dec("36000");

@@ -595,6 +595,7 @@ pub(crate) async fn store_profile(
         }
         None => (Uuid::now_v7(), EmployeeData::default()),
     };
+    data.preserve_service();
     p.apply(&mut data);
     if existing {
         // HR changes the WPS person ID and the end date too: kept with the pay's history (B046).

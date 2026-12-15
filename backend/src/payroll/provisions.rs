@@ -179,11 +179,21 @@ impl Terms {
     }
 }
 
+/// Month-end gratuity held in 2300, including the cover already recognised by earlier runs.
+#[derive(Default)]
+struct Gratuity {
+    balance: Decimal,
+    unpaid: u32,
+    insured: bool,
+    scheme: Option<(Date, Option<Decimal>)>,
+}
+
 /// What the leave-salary (2330) and air-ticket (2340) provisions hold per employee, run after run. An employee is in
 /// a map once an approval measured that provision for them: before that, and for companies that never do, encashed
 /// leave and tickets are costs as they are paid.
 #[derive(Default)]
 pub(super) struct Held {
+    gratuities: HashMap<Uuid, Gratuity>,
     pub leave: HashMap<Uuid, Decimal>,
     pub days: HashMap<Uuid, Decimal>,
     pub ticket: HashMap<Uuid, Decimal>,
@@ -193,6 +203,45 @@ pub(super) struct Held {
 pub(super) type Paid = [Decimal; 4];
 
 impl Held {
+    pub fn gratuity(&self, employee: Uuid) -> Decimal {
+        self.gratuities.get(&employee).map_or(Decimal::ZERO, |g| g.balance)
+    }
+
+    /// The change to 2300. Both the ledger and the as-of report use the same approved service history.
+    pub fn accrue(&mut self, l: &RunLine, employee: Option<&super::Employee>, month_end: Date) -> Decimal {
+        let g = self.gratuities.entry(l.employee_id).or_default();
+        g.unpaid += super::not_service(l);
+        g.insured |= super::covered(l);
+        if let Some(c) = &l.scheme {
+            g.scheme = Some((v::parse_date(&c.from).expect("validated scheme"), c.basic));
+        }
+        let Some(dates) = l.service.or_else(|| {
+            let d = &employee?.data;
+            d.legacy_service.or_else(|| d.service())
+        }) else {
+            return Decimal::ZERO;
+        };
+        let mut until = dates.end.map_or(month_end, |end| end.min(month_end));
+        if g.insured {
+            until = dates.before_pension(until);
+        }
+        let mut basic = l.basic;
+        if let Some((from, frozen)) = g.scheme {
+            until = until.min(from.previous_day().expect("valid date"));
+            basic = frozen.unwrap_or(basic);
+        }
+        let before = g.balance;
+        if l.nationality == "AE" && l.service.is_none() {
+            return Decimal::ZERO; // Older runs skipped nationals entirely.
+        }
+        g.balance = if l.temporary || l.nationality == "AE" {
+            Decimal::ZERO
+        } else {
+            super::gratuity(basic, dates.joining, until, g.unpaid, false, l.hours_ratio.unwrap_or(Decimal::ONE)).1
+        };
+        g.balance - before
+    }
+
     /// Encashed leave and a ticket paid with a line: out of the provisions the employee has, else costs.
     pub fn pay(&mut self, l: &RunLine) -> Paid {
         let encashed = l.leave_encashment.as_ref().map_or(Decimal::ZERO, |x| x.amount);
@@ -231,6 +280,7 @@ impl Held {
     /// A final settlement pays the unused leave and the ticket: what each provision holds for the employee, which is
     /// then 0 (`None` where no approval measured it: the settlement books as before provisions).
     pub fn settle(&mut self, employee: Uuid) -> (Option<Decimal>, Option<Decimal>) {
+        self.gratuities.remove(&employee);
         self.days.remove(&employee);
         (self.leave.get_mut(&employee).map(std::mem::take), self.ticket.get_mut(&employee).map(std::mem::take))
     }

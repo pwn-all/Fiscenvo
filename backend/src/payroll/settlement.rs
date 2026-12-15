@@ -22,7 +22,7 @@ use uuid::Uuid;
 use super::{Deduction, Employee, Run, RunData, gratuity, loans, month_bounds, new_line, unpaid_days};
 use crate::AppState;
 use crate::calc::round2;
-use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::company::{CompanyCtx, Role, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::pdf::bi;
 use crate::validate::{self as v, Errors, Input};
@@ -284,12 +284,8 @@ pub(super) async fn check_leave(
 
 /// Approval ends the employment on the settlement's last day (People and Payroll show the leaver).
 pub(super) async fn end_employment(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Settlement) -> AppResult<()> {
-    let enc: Vec<u8> = sqlx::query_scalar("SELECT data FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
-        .bind(s.employee_id)
-        .bind(ctx.id)
-        .fetch_one(&mut *conn)
-        .await?;
-    let mut data: super::EmployeeData = open_doc(&ctx.dek, "employees", s.employee_id, &enc)?;
+    let mut data = super::lock_employee(conn, ctx, s.employee_id).await?;
+    data.preserve_service();
     match data.end_date.as_deref() {
         Some(end) if end == s.last_day => return Ok(()),
         Some(_) => {

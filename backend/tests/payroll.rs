@@ -2480,3 +2480,20 @@ async fn payroll_import_replaces_only_the_previewed_draft() {
     assert_eq!(w.ceo.call("POST", &import, Some(body)).await.0, StatusCode::CONFLICT);
     assert_eq!(w.ceo.ok("GET", &url, None).await["totals"], changed["totals"]);
 }
+
+#[tokio::test]
+async fn gratuity_corrections_start_in_the_next_open_run() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let mut emp = person("Ravi", "331", "IN", "2025-01-01", "9000", "0", None);
+    let e = w.ceo.ok("POST", &format!("{base}/employees"), Some(emp.clone())).await;
+    approved_run(&mut w.ceo, &base, "2025-12").await;
+    w.ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2025-12-31" }))).await;
+    emp["joining_date"] = json!("2025-02-01");
+    w.ceo.ok("PUT", &format!("{base}/employees/{}", e["id"].as_str().unwrap()), Some(emp)).await;
+    assert_eq!(tb_of(&mut w.ceo, &base, "2025-12-31", "accrual").await["2300"], Decimal::from(-6300));
+    approved_run(&mut w.ceo, &base, "2026-01").await;
+    assert_eq!(tb_of(&mut w.ceo, &base, "2026-01-31", "accrual").await["2300"], Decimal::from(-6300));
+    let g = w.ceo.ok("GET", &format!("{base}/payroll/gratuity?as_of=2025-12-31"), None).await;
+    assert_eq!(dec(&g["total_provision"]), Decimal::from(6300));
+}

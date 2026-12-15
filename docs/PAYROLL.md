@@ -571,9 +571,13 @@ The **accounting provision** uses the same formula without the one-year minimum.
 first day, as IAS 19 expects. Each approved pay run re-measures it at the month end. Gratuity counts on
 the last basic wage, so after a pay cut the provision falls: the excess is released (Dr 2300, Cr 6310).
 
-**Not verified:** the official law text could not be retrieved (uaelegislation.gov.ae returned 403).
-The rules above match several secondary sources that quote the article. Other points:
-- The sources disagree on which sub-clause carries the two-year cap.
+Approval freezes the joining, leaving and pension coverage dates used by that run. Older approvals
+retain the service dates in force before the first subsequent edit. A correction in People or Payroll
+affects the live entitlement estimate immediately. The next open run posts the resulting difference.
+The as-of report shows the provision actually held in 2300 from approved runs through that date.
+
+- [Decree-Law 33/2021, Article 51(2)–(6)](https://uaelegislation.gov.ae/en/legislations/1541/download#page=34)
+  sets the service rules, last basic wage and two-year cap.
 - Part-time work and the savings schemes: see [Part-time and temporary work](#part-time-and-temporary-work) and
   [End-of-service savings schemes](#end-of-service-savings-schemes).
 
