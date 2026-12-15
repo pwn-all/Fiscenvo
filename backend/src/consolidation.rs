@@ -128,6 +128,19 @@ pub(crate) async fn store(st: &AppState, auth: &Auth, id: Uuid, g: &GroupData) -
     Ok(())
 }
 
+/// The stored group, its row locked in `tx`.
+async fn lock(tx: &mut sqlx::PgConnection, auth: &Auth, id: Uuid) -> AppResult<GroupData> {
+    let sealed: Vec<u8> =
+        sqlx::query_scalar("SELECT sealed FROM consolidation_groups WHERE id = $1 AND user_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(auth.user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    let plain = crypto::decrypt(&group_key(auth), &aad(id), &sealed).map_err(|_| AppError::not_found())?;
+    serde_json::from_slice(&plain).map_err(|_| AppError::not_found())
+}
+
 /// Changes the stored group under its row lock: `change` sees what is stored now, so two requests never both act on the
 /// state the other replaces (a Tax Group return marked filed twice, or a filing dropped by a stale copy).
 pub(crate) async fn update_locked<T>(
@@ -136,19 +149,10 @@ pub(crate) async fn update_locked<T>(
     id: Uuid,
     change: impl FnOnce(&mut GroupData) -> AppResult<T>,
 ) -> AppResult<(GroupData, T)> {
-    let key = group_key(auth);
     let mut tx = st.db.begin().await?;
-    let sealed: Vec<u8> =
-        sqlx::query_scalar("SELECT sealed FROM consolidation_groups WHERE id = $1 AND user_id = $2 FOR UPDATE")
-            .bind(id)
-            .bind(auth.user_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(AppError::not_found)?;
-    let plain = crypto::decrypt(&key, &aad(id), &sealed).map_err(|_| AppError::not_found())?;
-    let mut g: GroupData = serde_json::from_slice(&plain).map_err(|_| AppError::not_found())?;
+    let mut g = lock(&mut tx, auth, id).await?;
     let out = change(&mut g)?;
-    let sealed = crypto::encrypt(&key, &aad(id), &serde_json::to_vec(&g).expect("group serialises"));
+    let sealed = crypto::encrypt(&group_key(auth), &aad(id), &serde_json::to_vec(&g).expect("group serialises"));
     sqlx::query("UPDATE consolidation_groups SET sealed = $3, updated_at = now() WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(auth.user_id)
@@ -214,20 +218,18 @@ async fn update(
 
 async fn delete(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<StatusCode> {
     session_only(&auth)?;
-    let old = load_group(&st, &auth, id).await?;
+    // Checked and deleted under the row lock a Tax Group return is marked filed under (`update_locked`): one marked
+    // filed meanwhile keeps the group.
+    let mut tx = st.db.begin().await?;
+    let old = lock(&mut tx, &auth, id).await?;
     protect_members(&st, &auth, id, &old.companies).await?;
-    // shortcut: checked before the delete, not under the row lock; a Tax Group return marked filed by the same user in
-    // that moment is deleted with the group. Lock the row in one transaction if groups get shared between users.
     tax_group::filed_kept(&old)?;
-    let done = sqlx::query("DELETE FROM consolidation_groups WHERE id = $1 AND user_id = $2")
+    sqlx::query("DELETE FROM consolidation_groups WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(auth.user_id)
-        .execute(&st.db)
-        .await?
-        .rows_affected();
-    if done == 0 {
-        return Err(AppError::not_found());
-    }
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

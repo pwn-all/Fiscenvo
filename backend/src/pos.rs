@@ -2556,7 +2556,19 @@ async fn start_op(
     admit: impl FnOnce(&SessionData) -> AppResult<Option<TerminalOp>>,
 ) -> AppResult<TerminalOp> {
     let mut tx = ctx.begin(&st.db).await?;
-    let mut data = lock_data(&mut tx, ctx, session).await?;
+    let data = lock_data(&mut tx, ctx, session).await?;
+    add_op(tx, ctx, session, data, want, admit).await
+}
+
+/// `start_op` on the session's `data` locked in `tx`.
+async fn add_op(
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    ctx: &CompanyCtx,
+    session: Uuid,
+    mut data: SessionData,
+    want: TerminalOp,
+    admit: impl FnOnce(&SessionData) -> AppResult<Option<TerminalOp>>,
+) -> AppResult<TerminalOp> {
     if let Some(op) = data.terminal_ops.iter().find(|o| o.id == want.id) {
         let same = TerminalOp { tx: op.tx.clone(), used_by: op.used_by, at: op.at.clone(), ..want } == *op;
         return if same {
@@ -2780,6 +2792,27 @@ async fn pay_back(
     run_op(st, ctx, session.id, op).await
 }
 
+/// The refunds of POS sale `sale` still open (`TerminalOp::open`) at the other open register sessions.
+async fn open_refunds_elsewhere(
+    db: &mut PgConnection,
+    ctx: &CompanyCtx,
+    session: Uuid,
+    sale: Uuid,
+) -> AppResult<Vec<TerminalOp>> {
+    let rows = sqlx::query("SELECT id, data FROM pos_sessions WHERE company_id = $1 AND status = 'open' AND id <> $2")
+        .bind(ctx.id)
+        .bind(session)
+        .fetch_all(&mut *db)
+        .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        let data: SessionData =
+            open_doc(&ctx.dek, "pos_sessions", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice())?;
+        out.extend(data.terminal_ops.into_iter().filter(|o| o.kind == "refund" && o.sale_id == Some(sale) && o.open()));
+    }
+    Ok(out)
+}
+
 /// Pays `amount` back to the card a POS sale was paid with on a terminal; the refund itself is then recorded
 /// with `POST /pos/sales/:id/refund` naming the operation. One card refund of a sale at a time: until it is
 /// recorded, asking again for the same amount answers that refund rather than paying back twice.
@@ -2803,8 +2836,17 @@ async fn terminal_refund(
     if !orig.issued() || orig.kind != "invoice" {
         return Err(AppError::conflict("not_refundable", "Only an issued POS sale can be refunded"));
     }
+    // One card refund of a sale at a time at every register: under the sale's lock, the refunds of it still open at the
+    // other registers count, read before what was recorded (one recorded meanwhile then counts twice, never not at all).
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("pos_refund:{sale}"))
+        .execute(&mut *tx)
+        .await?;
+    let data = lock_data(&mut tx, &ctx, session.id).await?;
+    let others = open_refunds_elsewhere(&mut tx, &ctx, session.id, sale).await?;
     let (cards, refunded) = paid_on_terminal(&st, &ctx, sale).await?;
-    let session_ops = &session.data.terminal_ops;
+    let session_ops = &data.terminal_ops;
     // The card named (its `transaction_id`); else the one a refund of this sale is open on (a till that lost the
     // operation asks again), else the first with something left.
     let opened = session_ops.iter().find(|o| o.kind == "refund" && o.sale_id == Some(sale) && o.open());
@@ -2818,14 +2860,20 @@ async fn terminal_refund(
             .unwrap_or(&cards[0]),
     };
     // Refunds in cash or by hand count too: the card never gets back more than the sale has left, nor more than it paid;
-    // refunds approved on its other cards and not yet recorded are taken off as well.
+    // refunds approved on its other cards and not yet recorded are taken off as well, and those open at other registers.
     let elsewhere: Decimal = session_ops
         .iter()
         .filter(|o| o.kind == "refund" && o.sale_id == Some(sale) && o.open())
         .filter(|o| o.card.as_deref() != Some(card.paid.transaction_id.as_str()))
+        .chain(&others)
         .map(|o| o.amount)
         .sum();
-    let left = card.left.min(orig.doc.totals().tax_inclusive - refunded - elsewhere);
+    let to_card: Decimal = others
+        .iter()
+        .filter(|o| o.card.as_deref().is_none_or(|c| c == card.paid.transaction_id))
+        .map(|o| o.amount)
+        .sum();
+    let left = (card.left - to_card).min(orig.doc.totals().tax_inclusive - refunded - elsewhere);
     let want = TerminalOp {
         id,
         kind: "refund".into(),
@@ -2839,9 +2887,7 @@ async fn terminal_refund(
     };
     let amount = want.amount;
     let paid = card.paid.transaction_id.clone();
-    // shortcut: a card refund of this sale still open at another register is not counted; refunds of one sale
-    // at two registers at once are not expected.
-    let op = start_op(&st, &ctx, session.id, want, |data| {
+    let op = add_op(tx, &ctx, session.id, data, want, |data| {
         let open = data.terminal_ops.iter().find(|o| {
             o.kind == "refund" && o.sale_id == Some(sale) && o.open() && o.card.as_ref().is_none_or(|c| *c == paid)
         });

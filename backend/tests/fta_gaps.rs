@@ -3045,6 +3045,91 @@ async fn residual_input_vat_deferred_until_verified() {
     assert_eq!(balance(&mut b, &base, &next_end, "1310").await, "0.00");
 }
 
+/// B177 with partial exemption: a purchase's share of its tax year's wash-up is input tax of that purchase, so while the
+/// purchase is deferred until verified (FTA Decision 13/2026) its share waits with it. The year (April to March) recovers
+/// 67% (400 of 600 attributable); January to March recovered 50% of the unverified purchase's 1,000 residual, deferred;
+/// the return holding 1 April defers its 170 more too, and once verified releases both.
+#[tokio::test]
+async fn a_wash_up_share_waits_for_its_purchase_to_be_verified() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let dubai = json!({ "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let echo = b
+        .ok(
+            "POST",
+            &format!("{base}/suppliers"),
+            Some(json!({ "name": "Echo Trading", "trn": "100000000005003", "address": dubai })),
+        )
+        .await;
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": true });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    // The first 1 April after today: its quarter's return can still release what is verified today.
+    let today = fiscenvo::filings::today();
+    let year = if u8::from(today.month()) >= 4 { today.year() + 1 } else { today.year() };
+    let (october, january, april) = (format!("{}-10-05", year - 1), format!("{year}-01-05"), format!("{year}-04-01"));
+    let buy = |date: &str, supplier: &str, trn: &str, net: &str, vat: &str, attribution: &str| {
+        json!({ "date": date, "supplier_name": supplier, "supplier_trn": trn, "description": "Goods",
+            "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard",
+            "attribution": attribution, "document_number": format!("{date}-{attribution}-{net}") })
+    };
+    for (date, net, vat, usage) in [
+        (&october, "6000", "300", "taxable"),
+        (&october, "2000", "100", "exempt"),
+        (&january, "2000", "100", "taxable"),
+        (&january, "2000", "100", "exempt"),
+    ] {
+        b.ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(buy(date, "Gulf Supplies LLC", "100999888700003", net, vat, usage)),
+        )
+        .await;
+    }
+    let mixed = id(&b
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(buy(&january, "Echo Trading", "100000000005003", "20000", "1000", "residual")),
+        )
+        .await);
+    let q1 = format!("{base}/filings/vat/{year}-01-01");
+    let r = b.ok("GET", &q1, None).await;
+    assert_eq!(r["vat"]["recovery"]["recoverable"], "500.00", "{}", r["vat"]["recovery"]);
+    assert_eq!(refs_of(&r, "input_tax_deferred").unwrap().1, vec![mixed.clone()]);
+    file_vat(&mut b, &base, &format!("{year}-01-01"), &april).await;
+    let q2 = format!("{base}/filings/vat/{april}");
+    let adjustment = |r: &Value| {
+        let row = r["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
+        row["adjustment"].as_str().unwrap().to_string()
+    };
+    let r = b.ok("GET", &q2, None).await;
+    let annual = &r["vat"]["recovery"]["annual"];
+    assert_eq!(
+        (annual["adjustment"].as_str(), annual["deferred"].as_str()),
+        (Some("170.00"), Some("170.00")),
+        "{annual}"
+    );
+    assert_eq!(adjustment(&r), "0.00", "nothing of the unverified purchase is claimed: {}", r["vat"]);
+    // (Its books post the wash-up once 1 April has come: `recovery::tests` checks those entries.)
+    // Verified: its own deferral and its share of the wash-up are released, in the same return.
+    let check = json!({ "performed_on": today.to_string(), "person": "legal", "incorporation": true,
+                        "identity_document": true, "premises": "visit", "premises_fit": true });
+    b.ok("POST", &format!("{base}/suppliers/{}/checks", id(&echo)), Some(check)).await;
+    let supply = json!({ "commercial_reason": "Our regular wholesaler", "market_price": true, "licensed_activity": true, "goods_origin": true });
+    b.ok("PUT", &format!("{base}/expenses/{mixed}/verification"), Some(supply)).await;
+    let r = b.ok("GET", &q2, None).await;
+    assert_eq!(
+        (
+            adjustment(&r).as_str(),
+            r["released_input_tax"].as_str(),
+            r["vat"]["recovery"]["annual"]["deferred"].as_str()
+        ),
+        ("670.00", Some("500.00"), Some("0.00")),
+        "{}",
+        r["vat"]
+    );
+}
+
 /// B099 and B101: filing a VAT return keeps its audit file, seal, return files and audit trail in a retained Files
 /// folder; the period-close checklist names what is open, closes with them only by an owner with a reason, and
 /// archives the closed days.

@@ -448,6 +448,8 @@ pub struct Stored<T> {
     pub status: String,
     pub doc: T,
     pub created_at: OffsetDateTime,
+    /// The version it was loaded at: `save` writes only over that one.
+    pub updated_at: OffsetDateTime,
 }
 
 impl<T: Serialize> Stored<T> {
@@ -461,7 +463,7 @@ impl<T: Serialize> Stored<T> {
     }
 }
 
-const COLUMNS: &str = "id, number, status, data, created_at";
+const COLUMNS: &str = "id, number, status, data, created_at, updated_at";
 
 fn decode<T: DeserializeOwned>(ctx: &CompanyCtx, table: &str, r: &sqlx::postgres::PgRow) -> AppResult<Stored<T>> {
     let id: Uuid = r.get("id");
@@ -471,6 +473,7 @@ fn decode<T: DeserializeOwned>(ctx: &CompanyCtx, table: &str, r: &sqlx::postgres
         status: r.get("status"),
         doc: open_doc(&ctx.dek, table, id, r.get::<Vec<u8>, _>("data").as_slice())?,
         created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
     })
 }
 
@@ -536,8 +539,9 @@ pub(crate) async fn insert_in<T: Serialize>(
     .fetch_one(&mut *tx)
     .await?;
     let number = format!("{prefix}{n:05}");
-    let created_at: OffsetDateTime = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO {table} (id, company_id, number, status, data) VALUES ($1, $2, $3, $4, $5) RETURNING created_at"
+    let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table} (id, company_id, number, status, data) VALUES ($1, $2, $3, $4, $5) \
+         RETURNING created_at, updated_at"
     )))
     .bind(id)
     .bind(ctx.id)
@@ -546,10 +550,11 @@ pub(crate) async fn insert_in<T: Serialize>(
     .bind(seal_doc(&ctx.dek, table, id, &doc))
     .fetch_one(&mut *tx)
     .await?;
-    Ok(Stored { id, number, status: status.into(), doc, created_at })
+    Ok(Stored { id, number, status: status.into(), doc, created_at, updated_at })
 }
 
-/// Saves a document that was in status `from` when loaded; a concurrent change of status wins (409).
+/// Saves a document that was in status `from` when loaded, unless it changed since (its version, `updated_at`): the
+/// change made meanwhile wins (409).
 pub(crate) async fn save<T: Serialize>(
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -558,7 +563,8 @@ pub(crate) async fn save<T: Serialize>(
     from: &str,
 ) -> AppResult<()> {
     let sql = format!(
-        "UPDATE {table} SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2 AND status = $5"
+        "UPDATE {table} SET status = $3, data = $4, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6"
     );
     let done = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(s.id)
@@ -566,6 +572,7 @@ pub(crate) async fn save<T: Serialize>(
         .bind(&s.status)
         .bind(seal_doc(&ctx.dek, table, s.id, &s.doc))
         .bind(from)
+        .bind(s.updated_at)
         .execute(db)
         .await?;
     if done.rows_affected() == 0 {
@@ -776,8 +783,6 @@ async fn put_transfer(
     let status = t.status.clone();
     if status == "sent" || status == "received" {
         // The FTA's reference often comes after the goods moved: it alone can still be entered.
-        // shortcut: `save` checks the status, not the version: a receive read just before this commits writes over the
-        // reference; give `save` the row's updated_at if that race shows up.
         let reference = input.fta_reference.clone().map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
         let rest = |i: TransferInput| serde_json::to_value(TransferInput { fta_reference: None, ..i }).ok();
         if rest(input) != rest(t.doc.input.clone()) {

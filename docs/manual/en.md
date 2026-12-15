@@ -483,7 +483,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 8. **Part-time and savings schemes**: on the employee, set the contracted hours a week of a part-time worker
    (gratuity and leave follow their share of the full-time week, set in **WPS settings**) or the end-of-service
    scheme (DIFC DEWS or the savings scheme) with its start: runs then book the monthly contribution instead of the
-   gratuity provision; download it per run as CSV.
+   gratuity provision (5.83% of the basic wage for the first five years of service, 8.33% from the fifth anniversary
+   day, the month it falls in split at that day); download it per run as CSV.
 9. **Through the bank**: when your bank is connected in **Bank → Bank feeds** and offers it, set it up in
    **Payroll → WPS settings → Through the bank** (the connection, the AED account salaries are paid from, and the
    employer's WPS registration number and Emirates ID at MOHRE). An approved run then shows **Send to the bank**:
@@ -1322,7 +1323,10 @@ it arrived. A credit note the supplier will settle later (tick **Pay later**) ca
 from that bill's **Payments**, or set off in a payment batch.
 
 A supplier's debit note (an extra invoice that raises an earlier one) is recorded the same way with
-**Document → Debit note**: enter only the increase. It counts like any purchase.
+**Document → Debit note**: enter only the increase. It counts like any purchase. A received PINT AE e-invoice that
+refers to an earlier invoice is booked as an ordinary purchase (its notes name the invoice it refers to): PINT AE
+gives a debit note and a final invoice after an advance the same type code, so tick **Debit note** yourself when the
+supplier meant one.
 
 ### 5.4 Expense approvals
 
@@ -2037,7 +2041,9 @@ you when.
 makes the VAT return wait for the supplier and supply checks of FTA Decision 13/2026: the input VAT of a purchase
 that needs them stays out of box 9 until they are complete, and comes back in the first open return due after that.
 A filed return never changes. A bill to be paid in cash above AED 100,000 claims no input VAT until it is paid another
-way; from that day it waits for the checks the same way.
+way; from that day it waits for the checks the same way. With partial exemption, a purchase's share of the annual
+wash-up waits with it too: the return that reports the wash-up leaves it out while the purchase is not verified, and
+the return in which the purchase is released claims it.
 
 ### 6.15 VAT groups, e-commerce by emirate and stockpiling
 
@@ -2063,7 +2069,12 @@ Input VAT used for both taxable and exempt supplies is recovered at the group's 
 approves a group return, each member's own books and bills show what the group recovered of its purchases, and its
 share of the group's yearly adjustments; a member that leaves keeps that for its purchases from its time in the group
 and uses its own percentage after. The tax year that ends when it leaves belongs to the group: the member's own next
-return does not wash it up again.
+return does not wash it up again, and when the group's return washes that year up, the member that left keeps its
+share of it (read with its owner's key or permission, like the other members) and its books post it.
+
+The group is one taxable person for supplier checks too (FTA Decision 13/2026): what the members bought from a
+supplier together decides whether a purchase from it needs checks, in the group's return and, once that return is
+approved, on each member's own screens.
 
 On the same page, **Intercompany reconciliation** compares what each company owes the other on the report date and
 lists documents that only one side recorded; **Create purchase draft** puts a sale into the buyer's purchases inbox
@@ -2113,7 +2124,9 @@ To prepare it:
 What the computation includes:
 
 - tax losses carried forward: used oldest first, at most 75% of taxable income, lost when the
-  ownership continuity test fails. When you keep the **Registers** (below), the return reads the test from
+  ownership continuity test fails. An earlier year whose return is not approved in Fiscenvo is worked out as its own
+  return would be (its transfer pricing adjustments, its corrections of earlier years, a Qualifying Free Zone Person's
+  0%/9% tax) to find what it carries forward. When you keep the **Registers** (below), the return reads the test from
   them: the same persons, looked through any companies that hold shares, must have held at least 50% from
   the start of the year the oldest loss was made to the end of this year. If more than 50% changed hands but
   the same or a similar business carried on (Art. 39(1)(b)), tick the continuity box: your answer wins. A company

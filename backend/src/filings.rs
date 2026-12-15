@@ -724,15 +724,19 @@ fn deferral_window<'a>(
     Some((tp, release))
 }
 
+/// A VAT group member read for the group's return: the representative filing it, the member's membership and the
+/// group's purchases by supplier (`verification::GroupSupply`).
+pub(crate) type Filer<'a> = (&'a CompanyCtx, &'a crate::vat_group::Member, &'a [crate::verification::GroupSupply]);
+
 /// The deferral of every purchase it applies to (`deferral_window`), worked out from the verification records, the VAT
 /// calendar and the filed returns each time. Nothing at all for a company that never switched it on. A VAT group
 /// member's periods in the group are filed by the representative, whose setting decides them (read in plaintext, so the
 /// member's own books follow it too) and whose filed returns say what was deferred and released then, read only with
-/// its key (`group`: it and the member's membership).
+/// its key (`group`: it, the member's membership and the group's purchases its checks count).
 pub(crate) async fn deferrals(
     st: &AppState,
     ctx: &CompanyCtx,
-    group: Option<(&CompanyCtx, &crate::vat_group::Member)>,
+    group: Option<Filer<'_>>,
 ) -> AppResult<std::collections::HashMap<Uuid, expenses::Deferral>> {
     let mut out = std::collections::HashMap::new();
     let (own_on, own_since): (bool, Option<Date>) =
@@ -743,7 +747,7 @@ pub(crate) async fn deferrals(
     // The representative's setting is plaintext: a member's own books follow it for its days in the group too, without
     // the representative's key; its filed returns are read only with it (`group`).
     let membership = match group {
-        Some((rep, m)) => Some((rep.id, m.clone())),
+        Some((rep, m, _)) => Some((rep.id, m.clone())),
         None => Box::pin(crate::vat_group::load(st, ctx)).await?.and_then(|g| {
             let rep = g.representative;
             g.member(ctx.id).filter(|_| rep != ctx.id).cloned().map(|m| (rep, m))
@@ -764,7 +768,7 @@ pub(crate) async fn deferrals(
     // Its own filed returns and, read with its key, the representative's: each for the days it reports.
     let own = filed_deferrals(st, ctx).await?;
     let rep = match (group, &membership) {
-        (Some((representative, _)), _) => filed_deferrals(st, representative).await?,
+        (Some((representative, ..)), _) => filed_deferrals(st, representative).await?,
         (None, Some((representative, _))) => kept_deferrals(st, ctx, *representative, &cal).await?,
         (None, None) => Default::default(),
     };
@@ -773,7 +777,7 @@ pub(crate) async fn deferrals(
     let setting_at = |d: Date| if in_group(d) { rep_on } else { own_on };
     let from = crate::verification::in_force();
     let purchases = expenses::load_range(st, ctx, Some(from), None).await?;
-    let assessor = crate::verification::Assessor::load(st, ctx, from).await?;
+    let assessor = crate::verification::Assessor::load_in(st, ctx, from, group.map(|g| g.2)).await?;
     for e in purchases.iter().filter(|e| e.imported.is_none() && !e.data.credit_note) {
         let a = assessor.assess(e.id, &e.data);
         // Only the input tax the supplier charged on standard-rated lines, residual input tax too (`a.vat`), and only
@@ -869,12 +873,7 @@ async fn kept_deferrals(
 
 /// `inputs` and the period's input tax apportionment, which reads the tax year before it too (the wash-up). `filer`: the
 /// representative and the membership of a VAT group member whose return it files (`deferrals`).
-async fn vat_inputs(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    p: &Period,
-    filer: Option<(&CompanyCtx, &crate::vat_group::Member)>,
-) -> AppResult<Inputs> {
+async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<Filer<'_>>) -> AppResult<Inputs> {
     let mut inp = inputs(st, ctx, p).await?;
     let group = crate::vat_group::load(st, ctx).await?;
     let internal = |e: &StoredExpense| group.as_ref().is_some_and(|g| g.internal_purchase(ctx.id, &e.data));
@@ -917,7 +916,7 @@ async fn vat_inputs(
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;
-    inp.unverified = crate::verification::at_risk(st, ctx, &inp.expenses).await?;
+    inp.unverified = crate::verification::at_risk(st, ctx, &inp.expenses, filer.map(|f| f.2)).await?;
     // Input tax changes of bills of any age dated in the period, 12 months of cash payments. An older purchase that
     // cannot be read leaves them out and is listed (`expense_unreadable`); the period's own stop the return (`inputs`).
     // shortcut: reads every purchase up to the period's end; keep a plaintext "settled on" day to read only the bills
@@ -953,17 +952,39 @@ async fn vat_inputs(
     inp.calendar = Some(cal.clone());
     let s = recovery::load(st, ctx).await?;
     inp.ecommerce = s.ecommerce.iter().filter(|x| x.applies(&cal, p.start)).cloned().collect();
-    // The purchases of the tax year before the period (its wash-up) up to the period's end; the scheme's assets bring
+    // The purchases of the tax year before the period (its wash-up) up to the period's end, and of the tax year of each
+    // purchase released from deferral in it (its share of that year's wash-up waited for it); the scheme's assets bring
     // their own purchase.
-    let from = p.start.previous_day().map_or(p.start, |d| recovery::tax_year(&s, &cal, d).0);
+    let released = |e: &&StoredExpense| e.deferral.and_then(|w| w.until).is_some_and(|u| p.start <= u && u <= p.end);
+    let from = inp
+        .history
+        .iter()
+        .filter(released)
+        .filter_map(|e| e.data.tax_point())
+        .chain(p.start.previous_day())
+        .map(|d| recovery::tax_year(&s, &cal, d).0)
+        .min()
+        .unwrap_or(p.start);
     let (mut expenses, disposals, capital) = ledger::recovery_sources(st, ctx, from, p.end).await?;
     expenses.retain(|e| !internal(e)); // as in the boxes
+    for e in &mut expenses {
+        e.deferral = windows.get(&e.id).copied();
+    }
     let invoices = inp.invoices.iter().chain(&inp.others).collect();
     let docs =
         recovery::Docs { invoices, expenses: &expenses, disposals: &disposals, capital: &capital, income: &income };
     inp.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
     let history = recovery::Docs { expenses: &inp.history, ..docs };
     inp.residual = Box::pin(residual_bills(st, ctx, &s, &cal, &history)).await?;
+    // A member that left its VAT group keeps its share of the group's later wash-up (`vat_group::Share::left`): its books
+    // post it on the day the group's return reports it, which this return does not (so it is in `entered`).
+    let r = &inp.residual;
+    let pooled = |d: Date| r.windows.iter().any(|(a, b)| *a <= d && d <= *b);
+    let kept: Decimal =
+        r.adjustments.iter().filter(|a| p.start <= a.on && a.on <= p.end && !pooled(a.on)).map(|a| a.amount).sum();
+    if filer.is_none() && !kept.is_zero() {
+        inp.members_adjustment = Some(inp.recovery.as_ref().map_or(Decimal::ZERO, |r| r.adjustment) + kept);
+    }
     Ok(inp)
 }
 
@@ -1209,7 +1230,9 @@ pub(crate) async fn residual_bills(
             }
         }
         r.adjustments.extend(share.adjustments);
-        r.windows.push((share.start, share.end));
+        if !share.left {
+            r.windows.push((share.start, share.end));
+        }
     }
     if let Some((_, filed)) = &returned {
         flag_legacy(cal, docs.expenses, filed, &mut r, |_, _| true);
@@ -2085,10 +2108,9 @@ pub(crate) fn ct_result(figures: &Value) -> Option<corporate_tax::Result> {
 
 /// The losses and R&D credits the filed Corporate Tax return starting `start` carries in now, when a submitted disclosure
 /// of an earlier return changed them: the oldest such disclosure's corrected result passed through the returns approved
-/// or filed after it (`corporate_tax::losses_through`, `rd_through`), as `ct_figures` replays them. `None` without one:
-/// the return's own as filed.
-// shortcut: a period between that is neither approved nor filed here ends the chain (it would need its books replayed):
-// the return then starts from what it carried in when filed. Returns are filed in order, so this is not expected.
+/// or filed after it (`corporate_tax::losses_through`, `rd_through`), as `ct_figures` replays them; a period between that
+/// is neither approved nor filed here is worked out again from its books as its own return would (`ct_replay`). `None`
+/// without one: the return's own as filed.
 pub(crate) async fn ct_carried_in(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -2110,30 +2132,129 @@ pub(crate) async fn ct_carried_in(
         q = ct_period(&s, next);
         let past = load(st, ctx, "ct", q).await?;
         let figures = corrected.get(&q.start).or(past.data.approved.as_ref().map(|a| &a.figures));
-        let Some(r) = figures.and_then(ct_result) else { return Ok(None) };
+        let Some(r) = figures.and_then(ct_result) else {
+            let profile = corporate_tax::load_profile(st, ctx).await?;
+            let books = ledger::Books::load(st, ctx).await?;
+            let rd_projects: Vec<Uuid> = crate::projects::load_projects(st, ctx)
+                .await?
+                .into_iter()
+                .filter(|p| p.data.rd.is_some())
+                .map(|p| p.id)
+                .collect();
+            let derived = qfzp_postings(&profile, &books);
+            let all = (&s, &profile, &books, &derived);
+            let r = Box::pin(ct_replay(st, ctx, all, &corrected, &rd_projects, start)).await?;
+            return Ok(Some((r.losses, r.rd)));
+        };
         carry = corporate_tax::losses_through(&r, &carry, q.end).0;
         rd = corporate_tax::rd_through(&r, &rd, q.end);
     }
     Ok((q.end.next_day() == Some(start)).then_some((carry, rd)))
 }
 
-async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> AppResult<(Value, Vec<Check>)> {
-    let s = settings(&st.db, ctx.id)
-        .await?
-        .ok_or_else(|| AppError::conflict("not_configured", "Set up the tax calendar first"))?;
-    let profile = corporate_tax::load_profile(st, ctx).await?;
-    let books = ledger::Books::load(st, ctx).await?;
-    let ct_start = corporate_tax::sbr_window().0;
-    // Art. 36(6): no Market Value limit on payments to Connected Persons, so no add-back of theirs either.
-    let connected_exempt = profile.connected_limit_exempt();
+/// A Tax Period's transfer pricing schedule from its documents (`inp`) and what its return recorded of each row: its
+/// upward adjustments raise taxable income, its downward ones once the FTA approved them (`adjustments`). With no
+/// Market Value limit on payments to Connected Persons (Art. 36(6)) their add-back goes: whether one was dropped.
+fn transfer_pricing_of(
+    profile: &corporate_tax::Profile,
+    inp: &Inputs,
+    data: &FilingData,
+    adjustments: &mut BTreeMap<String, Decimal>,
+) -> (transfer_pricing::Schedule, bool) {
+    let parties = &profile.related_parties;
+    let txns = transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &data.tp_overrides, &data.tp_manual);
+    let mut tp = transfer_pricing::schedule(parties, &txns, &data.tp_values);
+    let mut dropped = false;
+    if profile.connected_limit_exempt() {
+        tp.without_connected_limit();
+        dropped = adjustments.remove("connected_excess").is_some_and(|x| !x.is_zero());
+    }
+    for (key, amount) in [("tp_upward", tp.upward), ("tp_downward", tp.downward)] {
+        if !amount.is_zero() {
+            adjustments.insert(key.into(), amount);
+        }
+    }
+    (tp, dropped)
+}
 
-    // Every earlier Tax Period, oldest first, back to the first one (none before CT started): a loss is kept however
-    // old (Art. 37), and the revenue of each counts for Small Business Relief. An approved or filed one carries its
-    // snapshot's pools forward; the others are worked out again.
+/// A Qualifying Free Zone Person's Tax Period `p` (its revenue classified, `lines`): 0% on Qualifying Income, 9% on the
+/// excluded revenue's share, unless this or one of the four Tax Periods before failed a condition (CT Law Art. 18(2);
+/// MD 229/2025 Art. 5(2)). Adds this period's failure to `failed` (one per period of `earlier`, then this one's) and
+/// sets the tax on `r`, whose credits it then limits (Art. 47(2)).
+#[allow(clippy::too_many_arguments)]
+fn qfzp_tax(
+    s: &Settings,
+    p: &Period,
+    earlier: &[Period],
+    data: &FilingData,
+    lines: &[qfzp::Line],
+    input: &corporate_tax::Input,
+    r: &mut corporate_tax::Result,
+    failed: &mut Vec<Option<&'static str>>,
+) -> qfzp::Result {
+    let manual = data.adjustments.get("qfzp_non_qualifying_income").copied();
+    let mut q = qfzp::compute(lines, r.taxable_income, manual, &data.ct.ip_assets);
+    failed.push(qfzp_failure(q.de_minimis_met, &data.ct));
+    if let Some((i, why)) = qfzp::lost(failed) {
+        let from = earlier.get(i).map_or(p.start, |x| x.start);
+        let mut until = ct_period(s, from);
+        for _ in 0..4 {
+            until = ct_period(s, until.end.next_day().unwrap_or(until.end));
+        }
+        q.lose(from, why, until.end);
+    }
+    if let Some(tax) = q.tax {
+        r.tax = tax;
+        r.zero_rate_band = zero();
+        // The credits are limited by this tax (Art. 47(2)), not by the tax at the normal rates it replaces.
+        corporate_tax::settle(input, r);
+    }
+    q
+}
+
+/// A Qualifying Free Zone Person's revenue is classified in every period worked out: its postings derived once per basis
+/// (accrual, cash); none for anyone else.
+fn qfzp_postings(profile: &corporate_tax::Profile, books: &ledger::Books) -> [Vec<ledger::Posting>; 2] {
+    if profile.qualifying_free_zone {
+        [books.postings(ledger::Basis::Accrual), books.postings(ledger::Basis::Cash)]
+    } else {
+        Default::default()
+    }
+}
+
+/// What the Tax Periods before `before` carry into it (`ct_replay`), oldest first.
+struct Replay {
+    earlier: Vec<Period>,
+    losses: Vec<corporate_tax::LossBlock>,
+    prior: Vec<corporate_tax::PriorPeriod>,
+    interest: Vec<corporate_tax::InterestBlock>,
+    rd: corporate_tax::RdCarry,
+    /// A Qualifying Free Zone Person: why each Tax Period failed a condition, if it did (`qfzp::lost`).
+    failed: Vec<Option<&'static str>>,
+    /// Approved or filed periods whose losses no longer add up with what is carried into them now.
+    losses_changed: Vec<String>,
+}
+
+/// Every Tax Period before `before`, oldest first, back to the first one (none before CT started): a loss is kept
+/// however old (Art. 37), and the revenue of each counts for Small Business Relief. An approved or filed one (or one a
+/// submitted disclosure corrected, `corrected`) carries its snapshot's pools forward; the others are worked out again
+/// as their own return works them out (`ct_figures`): from the books (`derived`: a Qualifying Free Zone Person's
+/// postings by basis), with their errors of earlier periods, their transfer pricing adjustments from their documents and
+/// a Qualifying Free Zone Person's 0%/9% tax.
+async fn ct_replay(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    (s, profile, books, derived): (&Settings, &corporate_tax::Profile, &ledger::Books, &[Vec<ledger::Posting>; 2]),
+    corrected: &BTreeMap<Date, Value>,
+    rd_projects: &[Uuid],
+    before: Date,
+) -> AppResult<Replay> {
+    let ct_start = corporate_tax::sbr_window().0;
+    let postings = |b: corporate_tax::Basis| &derived[usize::from(b == corporate_tax::Basis::Cash)];
     let mut earlier = Vec::new();
-    let mut cursor = f.period.start;
+    let mut cursor = before;
     while let Some(prev_day) = cursor.previous_day() {
-        let q = ct_period(&s, prev_day);
+        let q = ct_period(s, prev_day);
         // Nothing before the first Tax Period is one: the regular year holding the day before a short first period
         // overlaps it.
         if q.start < ct_start || s.ct_first.is_some_and(|(first, _)| q.start < first) {
@@ -2143,52 +2264,34 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         earlier.push(q);
     }
     earlier.reverse();
-
     let mut losses = profile.opening_losses.clone();
     let mut prior = profile.history.clone();
     let mut interest: Vec<corporate_tax::InterestBlock> = Vec::new();
     let mut rd = corporate_tax::RdCarry::default();
-    let rd_register: Vec<crate::projects::Project> =
-        crate::projects::load_projects(st, ctx).await?.into_iter().filter(|p| p.data.rd.is_some()).collect();
-    let rd_projects: Vec<Uuid> = rd_register.iter().map(|p| p.id).collect();
-    // A Qualifying Free Zone Person's revenue is classified in every period replayed: postings derived once per basis.
-    let derived: [Vec<ledger::Posting>; 2] = if profile.qualifying_free_zone {
-        [books.postings(ledger::Basis::Accrual), books.postings(ledger::Basis::Cash)]
-    } else {
-        Default::default()
-    };
-    let postings = |b: corporate_tax::Basis| &derived[usize::from(b == corporate_tax::Basis::Cash)];
-    // A Qualifying Free Zone Person: why each Tax Period failed a condition, if it did, oldest first (`qfzp::lost`).
-    let mut failed: Vec<Option<&'static str>> = Vec::new();
-    // Approved or filed periods whose losses no longer add up with what is carried into them now.
-    let mut losses_changed = Vec::new();
-    // Submitted disclosures supersede the computation for carry-forward only. Approved and
-    // filed returns continue to display exactly what was approved.
-    let corrected: BTreeMap<_, _> = crate::disclosures::load_all(st, ctx)
-        .await?
-        .into_iter()
-        .filter(|d| d.kind == "ct" && d.status == "submitted")
-        .filter_map(|d| Some((d.period_start, d.data.figures?)))
-        .collect();
+    let (mut failed, mut losses_changed) = (Vec::new(), Vec::new());
     for (i, q) in earlier.iter().enumerate() {
         let q = *q;
         let past = load(st, ctx, "ct", q).await?;
         let approved = past.data.approved.as_ref().map(|a| &a.figures);
         let snapshot = corrected.get(&q.start).or(approved).and_then(ct_result);
         let filed = snapshot.is_some();
+        let mut failure = None;
         let result: corporate_tax::Result = match snapshot {
             Some(r) => r,
             None => {
                 let first = s.ct_first.is_some_and(|(a, _)| a == q.start);
-                // shortcut: a period worked out again here has no transfer pricing adjustments (they need its
-                // documents) nor prior-period errors; approving it keeps them in its snapshot.
+                // Its errors of earlier periods (return fields 9.5.1-9.5.4) and its transfer pricing adjustments, as its
+                // own return adds them.
                 let mut adj = past.data.adjustments.clone();
-                if connected_exempt {
-                    adj.remove("connected_excess"); // Art. 36(6), as for this period
+                let errors: Decimal = past.data.ct_errors.iter().map(|x| x.increase).sum();
+                if !errors.is_zero() {
+                    adj.insert("prior_period_errors".into(), errors);
                 }
+                let documents = Box::pin(inputs(st, ctx, &q)).await?;
+                transfer_pricing_of(profile, &documents, &past.data, &mut adj);
                 let (mut input, _) = corporate_tax::period_input(
-                    &books,
-                    &profile,
+                    books,
+                    profile,
                     q.start,
                     q.end,
                     first,
@@ -2200,37 +2303,36 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                     interest.clone(),
                 );
                 if let Some(keep) =
-                    register_continuity(st, ctx, &s, &past.data.ct, oldest_loss(&input), input.end).await?
+                    register_continuity(st, ctx, s, &past.data.ct, oldest_loss(&input), input.end).await?
                 {
                     input.loss_continuity = keep;
                 }
-                // shortcut: a Qualifying Free Zone Person's period is replayed at the normal rates, not its 0%/9% tax,
-                // so R&D credits look used up to that tax; approving the period stores the right carry-forward.
-                rd_claim(&mut input, &rd, &rd_projects);
+                rd_claim(&mut input, &rd, rd_projects);
                 // Not approved yet, it is submitted today at the earliest, as this period's (CD 215/2025 Art. 9(3)).
                 input.rd_late = today() > q.due;
                 if let Some(keep) =
-                    register_continuity(st, ctx, &s, &past.data.ct, oldest_credit(&input), input.end).await?
+                    register_continuity(st, ctx, s, &past.data.ct, oldest_credit(&input), input.end).await?
                 {
                     input.rd_continuity = keep;
                 }
-                corporate_tax::compute(&input)
+                let mut r = corporate_tax::compute(&input);
+                if profile.qualifying_free_zone && r.taxable_person {
+                    let lines = qfzp_lines(books, postings(r.basis), &q, profile, &past.data.qfzp_overrides);
+                    qfzp_tax(s, &q, &earlier[..i], &past.data, &lines, &input, &mut r, &mut failed);
+                    failure = failed.pop();
+                }
+                r
             }
         };
         if profile.qualifying_free_zone {
-            // Filed periods keep what their approved figures say; the others are worked out again.
+            // Filed periods keep what their approved figures say; the others were worked out again above.
             failed.push(match approved {
                 Some(a) if a["qfzp"].is_object() => {
                     let inputs: corporate_tax::PeriodInputs =
                         serde_json::from_value(a["inputs"].clone()).unwrap_or_default();
                     qfzp_failure(a["qfzp"]["de_minimis_met"].as_bool().unwrap_or(true), &inputs)
                 }
-                None if result.taxable_person => {
-                    let lines = qfzp_lines(&books, postings(result.basis), &q, &profile, &past.data.qfzp_overrides);
-                    let q = qfzp::compute(&lines, Decimal::ZERO, None, &past.data.ct.ip_assets);
-                    qfzp_failure(q.de_minimis_met, &past.data.ct)
-                }
-                _ => None,
+                _ => failure.flatten(),
             });
         }
         // A filed period keeps the credit it used; what a disclosure of an earlier one changed since passes through
@@ -2248,11 +2350,39 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                 result.losses_after.clone()
             };
             interest = result.interest_after.clone();
-            if !prior.iter().any(|p| p.start == q.start) {
+            if !prior.iter().any(|x| x.start == q.start) {
                 prior.push(corporate_tax::PriorPeriod { start: q.start, end: q.end, revenue: result.revenue });
             }
         }
     }
+    Ok(Replay { earlier, losses, prior, interest, rd, failed, losses_changed })
+}
+
+async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> AppResult<(Value, Vec<Check>)> {
+    let s = settings(&st.db, ctx.id)
+        .await?
+        .ok_or_else(|| AppError::conflict("not_configured", "Set up the tax calendar first"))?;
+    let profile = corporate_tax::load_profile(st, ctx).await?;
+    let books = ledger::Books::load(st, ctx).await?;
+    // Art. 36(6): no Market Value limit on payments to Connected Persons, so no add-back of theirs either.
+    let connected_exempt = profile.connected_limit_exempt();
+
+    let rd_register: Vec<crate::projects::Project> =
+        crate::projects::load_projects(st, ctx).await?.into_iter().filter(|p| p.data.rd.is_some()).collect();
+    let rd_projects: Vec<Uuid> = rd_register.iter().map(|p| p.id).collect();
+    let derived = qfzp_postings(&profile, &books);
+    let postings = |b: corporate_tax::Basis| &derived[usize::from(b == corporate_tax::Basis::Cash)];
+    // Submitted disclosures supersede the computation for carry-forward only. Approved and
+    // filed returns continue to display exactly what was approved.
+    let corrected: BTreeMap<_, _> = crate::disclosures::load_all(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|d| d.kind == "ct" && d.status == "submitted")
+        .filter_map(|d| Some((d.period_start, d.data.figures?)))
+        .collect();
+    let Replay { earlier, losses, prior, interest, rd, mut failed, losses_changed } =
+        Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
+            .await?;
 
     let first = s.ct_first.is_some_and(|(a, _)| a == f.period.start);
     // Errors of earlier Tax Periods raise this one's Taxable Income (return fields 9.5.1-9.5.4); each earlier period's
@@ -2291,21 +2421,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
 
     // Transfer pricing disclosure from the tagged counterparties, with what the return recorded of each row
     // (docs/CORPORATE-TAX.md): its upward adjustments raise taxable income, its downward ones once the FTA approved them.
-    let parties = &profile.related_parties;
-    let txns =
-        transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &f.data.tp_overrides, &f.data.tp_manual);
-    let mut tp = transfer_pricing::schedule(parties, &txns, &f.data.tp_values);
-    let mut connected_excess_dropped = false;
-    if connected_exempt {
-        tp.without_connected_limit();
-        connected_excess_dropped = adjustments.remove("connected_excess").is_some_and(|x| !x.is_zero());
-    }
-    let (untagged, unflagged) = transfer_pricing::flag_mismatches(parties, &inp.expenses);
-    for (key, amount) in [("tp_upward", tp.upward), ("tp_downward", tp.downward)] {
-        if !amount.is_zero() {
-            adjustments.insert(key.into(), amount);
-        }
-    }
+    let (tp, connected_excess_dropped) = transfer_pricing_of(&profile, inp, &f.data, &mut adjustments);
+    let (untagged, unflagged) = transfer_pricing::flag_mismatches(&profile.related_parties, &inp.expenses);
 
     let (mut input, pl) = corporate_tax::period_input(
         &books,
@@ -2352,25 +2469,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // one of the four Tax Periods before failed a condition (CT Law Art. 18(2); MD 229/2025 Art. 5(2)).
     let q = (profile.qualifying_free_zone && r.taxable_person).then(|| {
         let lines = qfzp_lines(&books, postings(r.basis), &f.period, &profile, &f.data.qfzp_overrides);
-        let manual = f.data.adjustments.get("qfzp_non_qualifying_income").copied();
-        let mut q = qfzp::compute(&lines, r.taxable_income, manual, &f.data.ct.ip_assets);
-        failed.push(qfzp_failure(q.de_minimis_met, &f.data.ct));
-        if let Some((i, why)) = qfzp::lost(&failed) {
-            let from = earlier.get(i).map_or(f.period.start, |p| p.start);
-            let mut until = ct_period(&s, from);
-            for _ in 0..4 {
-                until = ct_period(&s, until.end.next_day().unwrap_or(until.end));
-            }
-            q.lose(from, why, until.end);
-        }
-        (q, lines)
+        (qfzp_tax(&s, &f.period, &earlier, &f.data, &lines, &input, &mut r, &mut failed), lines)
     });
-    if let Some(tax) = q.as_ref().and_then(|(q, _)| q.tax) {
-        r.tax = tax;
-        r.zero_rate_band = zero();
-        // The credits are limited by this tax (Art. 47(2)), not by the tax at the normal rates it replaces.
-        corporate_tax::settle(&input, &mut r);
-    }
     let figures_on = if r.basis == corporate_tax::Basis::Cash {
         input.cash.as_ref().unwrap_or(&input.accrual)
     } else {
@@ -3096,10 +3196,33 @@ async fn group_inputs(
     g: &crate::vat_group::Group,
     members: &[CompanyCtx],
 ) -> AppResult<Inputs> {
-    let mut all = vat_inputs(st, ctx, p, None).await?;
-    // The wash-up each member's books post at its own figures where the group reports none (`members_adjustment`).
+    // Every member from the first joining on, read with its key (`vat_group::member_ctx`), and the group's purchases
+    // from each supplier, read once: the group is one taxable person, so a member's checks count them all
+    // (`verification::GroupSupply`).
+    let from = g.members.iter().filter_map(|m| v::parse_date(&m.joined)).min().unwrap_or(p.start);
+    let since = crate::verification::year_before(crate::verification::in_force().min(p.start));
+    let (mut ctxs, mut supplies) = (Vec::new(), Vec::new());
+    for m in &g.members {
+        let joined = v::parse_date(&m.joined).unwrap();
+        let left = m.left.as_deref().and_then(v::parse_date).unwrap_or(p.end);
+        if left < from || joined > p.end {
+            continue;
+        }
+        let c = match members.iter().find(|c| c.id == m.company) {
+            Some(c) => c.clone(),
+            None => crate::vat_group::member_ctx(st, ctx, g, m.company).await?,
+        };
+        let purchases = expenses::load_range(st, &c, Some(since), None).await?;
+        supplies.extend(crate::verification::group_supplies(m, &purchases, since));
+        ctxs.push((m, c));
+    }
+    let me = g.member(ctx.id).ok_or_else(|| AppError::conflict("vat_group_changed", "Review VAT group membership"))?;
+    let mut all = vat_inputs(st, ctx, p, Some((ctx, me, &supplies))).await?;
+    // The wash-up each member's books post at its own figures where the group reports none (`members_adjustment`), with
+    // the shares of its own earlier wash-ups released from deferral.
     let own = |r: &Option<Box<recovery::Figures>>| {
-        r.as_ref().and_then(|r| r.annual.as_ref()).map_or(Decimal::ZERO, recovery::Annual::total)
+        r.as_ref()
+            .map_or(Decimal::ZERO, |r| r.annual.as_ref().map_or(Decimal::ZERO, recovery::Annual::total) + r.released)
     };
     let mut members_adjustment = own(&all.recovery);
     // Whose each pooled purchase and asset is: what a member keeps of the return (`Share`).
@@ -3111,19 +3234,18 @@ async fn group_inputs(
     if let Some(me) = g.member(ctx.id) {
         owner.extend(all.history.iter().map(|e| (e.id, me)));
     }
-    // An unpaid bill may be older than the wash-up year. Pool its original period too.
-    let from = g.members.iter().filter_map(|m| v::parse_date(&m.joined)).min().unwrap_or(p.start);
+    // Each pooled purchase's deferral until verified, as its member's return in the group works it out (`deferrals`):
+    // its share of the group's wash-up waits with it (`recovery::group_adjustments`).
+    let mut deferred: std::collections::HashMap<Uuid, expenses::Deferral> =
+        all.history.iter().filter_map(|e| Some((e.id, e.deferral?))).collect();
+    // An unpaid bill may be older than the wash-up year: its original period is pooled too (`from`).
     let (mut expenses, mut disposals, mut capital, mut income) = (vec![], vec![], vec![], vec![]);
-    for m in &g.members {
+    // Members that left before the period: their purchases of their days in still share the group's wash-up.
+    let mut departed = Vec::new();
+    for (m, c) in &ctxs {
+        let (m, c) = (*m, c.clone());
         let joined = v::parse_date(&m.joined).unwrap();
         let left = m.left.as_deref().and_then(v::parse_date).unwrap_or(p.end);
-        if left < from || joined > p.end {
-            continue;
-        }
-        let c = match members.iter().find(|c| c.id == m.company) {
-            Some(c) => c.clone(),
-            None => crate::vat_group::member_ctx(st, ctx, g, m.company).await?,
-        };
         let (bills, sales, assets) = ledger::recovery_sources(st, &c, from.max(joined), p.end.min(left)).await?;
         let bills: Vec<StoredExpense> = bills
             .into_iter()
@@ -3145,7 +3267,8 @@ async fn group_inputs(
             continue;
         }
         // A member in the group for part of the period (a day the FTA set) brings its documents of those days only.
-        let mut x = vat_inputs(st, &c, &m.part(p).unwrap_or(*p), Some((ctx, m))).await?;
+        let mut x = vat_inputs(st, &c, &m.part(p).unwrap_or(*p), Some((ctx, m, &supplies))).await?;
+        deferred.extend(x.history.iter().filter_map(|e| Some((e.id, e.deferral?))));
         x.others.retain(valid);
         // Box 1a-1g of the member's own establishment when a document names none (`vat_figures` takes the profile's).
         for i in x.invoices.iter_mut().chain(&mut x.others) {
@@ -3158,6 +3281,7 @@ async fn group_inputs(
         }
         all.others.extend(x.others);
         if !members.iter().any(|member| member.id == c.id) {
+            departed.push(c.id);
             continue;
         }
         members_adjustment += own(&x.recovery);
@@ -3206,6 +3330,9 @@ async fn group_inputs(
             all.missing.1.extend(x.missing.1);
         }
     }
+    for e in &mut expenses {
+        e.deferral = deferred.get(&e.id).copied();
+    }
     let docs = recovery::Docs {
         invoices: all.invoices.iter().chain(&all.others).collect(),
         expenses: &expenses,
@@ -3229,10 +3356,9 @@ async fn group_inputs(
     if adjustments.iter().any(|a| !a.capital) {
         members_adjustment = Decimal::ZERO; // each member's own wash-up of that day gives way to the group's
     }
-    // Only what a member of this return keeps posts (`shares`).
-    // shortcut: a member that left before it keeps no share of the group's wash-up of its purchases from its days in
-    // the group (its books do not post it: the reconciliation shows it); give it one, read with its key at approval,
-    // if members leave mid-year with residual input tax.
+    // What the members of this return keep posts in the books it reads (`shares`); a member that left before it keeps
+    // the share of its purchases from its days in too, which its own books post outside them (entered here, and in its
+    // own return's reconciliation, `vat_inputs`).
     let posted = |a: &&recovery::GroupAdjustment| whose.get(&a.id).is_some_and(|c| members.iter().any(|m| m.id == *c));
     members_adjustment += adjustments.iter().filter(posted).map(|a| a.amount).sum::<Decimal>();
     // What each member keeps once the return is approved: what its purchases of the period recovered, and its part of
@@ -3242,9 +3368,23 @@ async fn group_inputs(
     let new = |id: Uuid| {
         let days = g.member(id).and_then(|m| m.part(p)).unwrap_or(*p);
         let (recovered, adjustments, deferred, released) = Default::default();
-        crate::vat_group::Share { start: days.start, end: days.end, recovered, adjustments, deferred, released }
+        let mine =
+            |x: &&crate::verification::GroupSupply| x.company != id && days.start <= x.date && x.date <= days.end;
+        let supplies = supplies.iter().filter(mine).cloned().collect();
+        let left = departed.contains(&id);
+        crate::vat_group::Share {
+            start: days.start,
+            end: days.end,
+            recovered,
+            adjustments,
+            deferred,
+            released,
+            left,
+            supplies,
+        }
     };
-    let mut shares: BTreeMap<Uuid, crate::vat_group::Share> = members.iter().map(|m| (m.id, new(m.id))).collect();
+    let sharers = members.iter().map(|m| m.id).chain(departed.iter().copied());
+    let mut shares: BTreeMap<Uuid, crate::vat_group::Share> = sharers.map(|id| (id, new(id))).collect();
     for e in expenses.iter().filter(in_period) {
         if let (Some(c), Some(amounts)) = (whose.get(&e.id), all.residual.recovered.get(&e.id))
             && let Some(x) = shares.get_mut(c)
@@ -3257,9 +3397,12 @@ async fn group_inputs(
             x.adjustments.push(a.clone());
         }
     }
+    // A member that left keeps only the adjustments of its purchases.
+    shares.retain(|id, x| !departed.contains(id) || !x.adjustments.is_empty());
     all.shares = shares.into_iter().collect();
     all.residual.adjustments = adjustments;
     all.residual.windows = vec![(p.start, p.end)];
+    all.residual.group_supplies = supplies;
     all.members_adjustment = Some(members_adjustment);
     Ok(all)
 }
@@ -4938,7 +5081,18 @@ pub async fn approve(
     // and released of its purchases.
     let members = match inp.shares.is_empty() {
         true => None,
-        false => crate::vat_group::participants(&st, &ctx, p.start, p.end).await?.map(|(_, m)| m),
+        false => match crate::vat_group::participants(&st, &ctx, p.start, p.end).await? {
+            // A member that left keeps its share too, read with its key like the others.
+            Some((g, mut m)) => {
+                for (company, _) in &inp.shares {
+                    if !m.iter().any(|c| c.id == *company) {
+                        m.push(crate::vat_group::member_ctx(&st, &ctx, &g, *company).await?);
+                    }
+                }
+                Some(m)
+            }
+            None => None,
+        },
     };
     let mut shares = inp.shares;
     let kept = deferred_of(&live);

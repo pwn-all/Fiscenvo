@@ -302,7 +302,9 @@ An employee's **end-of-service scheme** (`eos: { scheme, from, basic? }`) replac
   before is valued on the basic wage at enrolment (`basic`, required when the employee joined earlier; Art. 5(3)).
 
 Each month in the scheme the run line carries the contribution: 5.83% of the basic salary for the days in the scheme
-during the first five years of service and 8.33% after, the service counted from the joining day (Art. 6). Approval
+during the first five years of service and 8.33% after, the service counted from the joining day (Art. 6); the month
+the fifth year ends in pays 5.83% for its days before the fifth anniversary and 8.33% from it (the line's rate is what
+they average). Approval
 books it Dr 6310 / Cr 2320 End-of-service scheme contributions payable; paying the scheme from the bank clears 2320
 (on the cash basis that payment is the cost). The gratuity provision stops growing from the first run with a
 contribution. **Gratuity and provisions** shows the frozen entitlement and the scheme's contributions so far
@@ -311,8 +313,7 @@ contributions download as CSV (`GET /payroll/runs/:id/scheme-contributions`: sch
 rate, basic, contribution). Example (DIFC): joined 1 January 2018, DEWS from 1 February 2020: the gratuity counts the
 service to 31 January 2020 on the final basic; contributions are 5.83% until December 2022 and 8.33% from January 2023.
 
-**Not modelled:** the DIFC gratuity's own day rate (annual basic / 365), its 50% basic floor and its cap; a month in
-which the fifth year of service ends pays 5.83% for the whole month.
+**Not modelled:** the DIFC gratuity's own day rate (annual basic / 365), its 50% basic floor and its cap.
 
 ## WPS payday and the 85% rule
 

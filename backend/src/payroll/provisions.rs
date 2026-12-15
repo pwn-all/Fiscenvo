@@ -129,25 +129,30 @@ pub fn ratio(hours: Option<Decimal>, full_time: Decimal) -> Option<Decimal> {
 
 /// The savings-scheme contribution for the days `start`..`end` of a month (DIFC Employment Law Art. 66; Cabinet
 /// Resolution 96/2023 Art. 6): 5.83% of the basic wage for the first five years of service and 8.33% after, the
-/// service counted from the joining day (Art. 6(2)). Pro rata to the days in the scheme, like pension contributions.
-// shortcut: the rate is read on the month's first day in the scheme, so the month the fifth year ends in pays 5.83%;
-// split the month if a scheme needs the day.
+/// service counted from the joining day (Art. 6(2)). Pro rata to the days in the scheme, like pension contributions;
+/// the month the fifth year ends in pays each rate for its own days, `rate` then being what they average.
 pub fn contribution(e: &EmployeeData, start: Date, end: Date) -> Option<Contribution> {
     let s = e.eos.as_ref()?;
     let from = s.from().max(start);
-    let days = u32::try_from((end - from).whole_days() + 1).ok().filter(|d| *d > 0)?;
-    let month_days = u32::from(super::month_bounds(start).1.day());
+    let days = |a: Date, b: Date| Decimal::from((b - a).whole_days() + 1).max(Decimal::ZERO);
+    if days(from, end).is_zero() {
+        return None;
+    }
+    let month_days = Decimal::from(super::month_bounds(start).1.day());
     let five = crate::sales::add_months(v::parse_date(&e.joining_date)?, 60)?;
-    let rate = if from >= five { Decimal::new(833, 2) } else { Decimal::new(583, 2) };
-    let salary = round2(e.basic * Decimal::from(days) / Decimal::from(month_days));
-    Some(Contribution {
-        scheme: s.scheme.clone(),
-        from: s.from.clone(),
-        basic: s.basic,
-        rate,
-        salary,
-        amount: round2(salary * rate / Decimal::ONE_HUNDRED),
-    })
+    let (low, high) = (Decimal::new(583, 2), Decimal::new(833, 2));
+    // The days before the fifth anniversary and those from it.
+    let split = five.clamp(from, end.next_day()?);
+    let before = round2(e.basic * days(from, split.previous_day()?) / month_days);
+    let after = round2(e.basic * days(split, end) / month_days);
+    let (salary, amount) =
+        (before + after, round2(before * low / Decimal::ONE_HUNDRED) + round2(after * high / Decimal::ONE_HUNDRED));
+    let rate = match (before.is_zero(), after.is_zero()) {
+        (_, true) => low,
+        (true, false) => high,
+        (false, false) => (amount * Decimal::ONE_HUNDRED / salary).round_dp(2),
+    };
+    Some(Contribution { scheme: s.scheme.clone(), from: s.from.clone(), basic: s.basic, rate, salary, amount })
 }
 
 /// What a run needs of each employee beyond the payroll record: the full-time week and who works a temporary contract
@@ -259,6 +264,19 @@ mod tests {
         e.joining_date = "2026-11-16".into();
         let half = contribution(&e, date!(2026 - 11 - 16), date!(2026 - 11 - 30)).unwrap();
         assert_eq!((half.salary, half.amount), (d("6000.00"), d("349.80")));
+        // The fifth year ending on 15 January 2023 (joined 16 January 2018): 15 days at 5.83%, 16 at 8.33%; the day
+        // before a month's first anniversary day and the day itself.
+        e.joining_date = "2018-01-16".into();
+        let jan = contribution(&e, date!(2023 - 01 - 01), date!(2023 - 01 - 31)).unwrap();
+        // 12,000 × 15 / 31 = 5,806.45 at 5.83% = 338.52; 12,000 × 16 / 31 = 6,193.55 at 8.33% = 515.92.
+        assert_eq!((jan.salary, jan.amount, jan.rate), (d("12000.00"), d("854.44"), d("7.12")));
+        e.joining_date = "2018-02-01".into();
+        let feb = |m| contribution(&e, m, crate::payroll::month_bounds(m).1).unwrap();
+        assert_eq!((feb(date!(2023 - 01 - 01)).rate, feb(date!(2023 - 02 - 01)).rate), (d("5.83"), d("8.33")));
+        e.joining_date = "2018-01-31".into();
+        let last = contribution(&e, date!(2023 - 01 - 01), date!(2023 - 01 - 31)).unwrap();
+        // 30 days at 5.83% (11,612.90 → 677.03), the 31st at 8.33% (387.10 → 32.25).
+        assert_eq!((last.salary, last.amount), (d("12000.00"), d("709.28")));
     }
 
     #[test]

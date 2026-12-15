@@ -2306,6 +2306,7 @@ async fn the_till_records_a_terminal_card_only_once_approved() {
     let settings = json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": true });
     w.owner.ok("PUT", &format!("{base}/pos/settings"), Some(settings)).await;
     let mut cashier = w.member("cashier").await;
+    let mut other = w.member("admin").await; // a second register, at the end
     let pos = format!("{base}/pos");
     let session =
         cashier.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "till-1" }))).await;
@@ -2588,8 +2589,35 @@ async fn the_till_records_a_terminal_card_only_once_approved() {
     // An approval of a closed session pays nothing in the next one.
     cashier.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "till-1" }))).await;
     let (status, body) =
-        cashier.call("POST", &format!("{pos}/sales"), Some(sale(one, json!([card(c, "105.00")])))).await;
+        cashier.call("POST", &format!("{pos}/sales"), Some(sale(one.clone(), json!([card(c, "105.00")])))).await;
     assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_not_approved")));
+
+    // --- A card refund of a sale open at one register counts at another: never paid back twice -------------
+    answer(json!({ "status": "approved", "transaction_id": "T-31", "amount": "105.00", "currency": "AED" }));
+    let e = "0192f000-0000-7000-8000-00000000003e";
+    cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(e, "105.00"))).await;
+    let sold = cashier.ok("POST", &format!("{pos}/sales"), Some(sale(one, json!([card(e, "105.00")])))).await;
+    let sold = sold["document"]["id"].as_str().unwrap().to_string();
+    let back = |op: &str, amount: &str| json!({ "operation": op, "sale_id": sold, "amount": amount });
+    answer(json!({ "status": "approved", "transaction_id": "R-31", "amount": "100.00", "currency": "AED" }));
+    cashier
+        .ok("POST", &format!("{pos}/terminal/refund"), Some(back("0192f000-0000-7000-8000-0000000000f3", "100.00")))
+        .await;
+    other.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "till-2" }))).await;
+    let before = calls(&w).len();
+    let (status, body) = other
+        .call("POST", &format!("{pos}/terminal/refund"), Some(back("0192f000-0000-7000-8000-0000000000f4", "5.01")))
+        .await;
+    assert_eq!(
+        (status, body["fields"]["amount"].as_str(), calls(&w).len()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"), before),
+        "100 of 105 is being paid back at the first register"
+    );
+    answer(json!({ "status": "approved", "transaction_id": "R-32", "amount": "5.00", "currency": "AED" }));
+    let tx = other
+        .ok("POST", &format!("{pos}/terminal/refund"), Some(back("0192f000-0000-7000-8000-0000000000f5", "5.00")))
+        .await;
+    assert_eq!(tx["transaction_id"], "R-32", "what is left");
 }
 
 #[tokio::test]

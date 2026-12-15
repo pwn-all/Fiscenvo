@@ -62,11 +62,8 @@ export function monthLabel(ym: string): string {
 	return new Intl.DateTimeFormat(intlLocale(), { month: 'short', timeZone: 'UTC' }).format(d);
 }
 
-/** Today in the user's time zone as YYYY-MM-DD. */
-export function today(): string {
-	const d = new Date();
-	return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-}
+/** Today as YYYY-MM-DD: the UAE day the server books by, not the browser's (`dates.ts`). */
+export { uaeToday as today } from './dates.ts';
 
 export function addDays(ymd: string, days: number): string {
 	const d = new Date(ymd + 'T12:00:00Z');

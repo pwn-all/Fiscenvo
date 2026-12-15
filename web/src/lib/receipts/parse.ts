@@ -1,6 +1,7 @@
 // On-device receipt understanding: turns OCR text into the same raw shape the cloud AI returns
 // (see backend `expenses::extract_schema`). Pure functions, no browser APIs, unit-tested.
 import { isTrn } from '../validators.ts';
+import { uaeToday } from '../dates.ts';
 
 export type Treatment = 'standard' | 'zero' | 'exempt' | 'out_of_scope' | 'reverse_charge' | 'import_goods';
 export type Confidence = 'high' | 'medium' | 'low';
@@ -168,7 +169,7 @@ export function statedPages(text: string): number | null {
 	return page >= 1 && page <= of && of <= 500 ? of : null;
 }
 
-export function parseReceiptText(text: string, today = new Date().toISOString().slice(0, 10)): RawReceipt {
+export function parseReceiptText(text: string, today = uaeToday()): RawReceipt {
 	const lines = normalizeDigits(text)
 		.split(/\r?\n/)
 		// OCR of a photo scaled to 2400 px never makes longer lines; the amount regexes are quadratic on longer ones.

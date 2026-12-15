@@ -816,6 +816,9 @@ pub(crate) struct Residual {
     /// capital assets scheme entries reported in the group's periods `windows`.
     pub adjustments: Vec<GroupAdjustment>,
     pub windows: Vec<(Date, Date)>,
+    /// A VAT group's return: every member's purchases by supplier, which its members' checks count
+    /// (`verification::Assessor::load_in`).
+    pub group_supplies: Vec<crate::verification::GroupSupply>,
 }
 
 /// One purchase's share of a VAT group's wash-up and actual-use adjustments of a tax year, or one capital asset's
@@ -910,6 +913,9 @@ pub struct Annual {
     pub adjustment: Decimal,
     /// Only when an actual use is recorded for the year.
     pub actual_use: Option<ActualUseFigures>,
+    /// Of both adjustments: the shares of purchases whose input tax is deferred until verified on the day they are
+    /// reported (FTA Decision 13/2026), reported with each one's release instead (`deferred_shares`).
+    pub deferred: Decimal,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -926,9 +932,10 @@ pub struct ActualUseFigures {
 }
 
 impl Annual {
-    /// Both adjustments, in box 9's adjustment column of the first return of the next tax year.
+    /// Both adjustments but what waits for verification, in box 9's adjustment column of the first return of the next
+    /// tax year.
     pub fn total(&self) -> Decimal {
-        self.adjustment + self.actual_use.as_ref().map_or(Decimal::ZERO, |a| a.adjustment)
+        self.adjustment + self.actual_use.as_ref().map_or(Decimal::ZERO, |a| a.adjustment) - self.deferred
     }
 }
 
@@ -996,16 +1003,100 @@ fn year(s: &Settings, cal: &Calendar, docs: &Docs, (year_start, year_end): (Date
         recoverable,
         adjustment: recoverable - recovered,
         actual_use,
+        deferred: round2(Decimal::ZERO),
     }
 }
 
 /// The wash-up of a tax year, when it held residual input tax: Art. 55(9)-(10) compare the year's recovery with the
 /// year's percentage, so residual tax that nets to nil (a purchase and its credit note) can still need one.
-// shortcut: a purchase whose residual input tax is deferred until verified (FTA Decision 13/2026) counts here at what
-// its period recovered, so its share of the year's adjustment is claimed though not verified yet; suspend that share
-// with the purchase (and release it with it) when deferral is used together with partial exemption.
 pub fn annual(s: &Settings, cal: &Calendar, docs: &Docs, y: (Date, Date)) -> Option<Annual> {
-    Some(year(s, cal, docs, y)).filter(|w| !(w.input_tax.residual.is_zero() && w.recovered.is_zero()))
+    let mut w = Some(year(s, cal, docs, y)).filter(|w| !(w.input_tax.residual.is_zero() && w.recovered.is_zero()))?;
+    w.deferred = round2(deferred_shares(s, cal, docs, y, &w).iter().map(|x| x.2).sum());
+    Some(w)
+}
+
+/// Its input tax deferred until verified on `day` (`filings::deferrals`).
+fn held_on(e: &StoredExpense, day: Date) -> bool {
+    e.deferral.is_some_and(|w| w.from <= day && w.until.is_none_or(|u| day < u))
+}
+
+/// Each purchase's share of the wash-up and actual-use adjustment `w` of tax year `y`: its share of what the final
+/// percentage recovers less its share of what each period recovered, both on running totals, so they add up to the
+/// year's figures to the fils.
+fn purchase_shares(s: &Settings, cal: &Calendar, docs: &Docs, y: (Date, Date), w: &Annual) -> BTreeMap<Uuid, Decimal> {
+    let allocate = |list: &[(Uuid, Decimal)], percent: Decimal, sign: Decimal, into: &mut BTreeMap<Uuid, Decimal>| {
+        let share = |x: Decimal| round2(x * percent / Decimal::ONE_HUNDRED);
+        let mut total = Decimal::ZERO;
+        for (id, x) in list {
+            let before = share(total);
+            total += x;
+            *into.entry(*id).or_default() += sign * (share(total) - before);
+        }
+    };
+    let (mut shares, mut year) = (BTreeMap::new(), Vec::new());
+    for p in periods(cal, y.0, y.1) {
+        let (from, to) = (p.start.max(y.0), p.end.min(y.1));
+        let a = period(s, cal, docs, from, to);
+        if a.method == "alternative" {
+            continue;
+        }
+        let mut list: Vec<(Uuid, Decimal)> = docs.expenses(from, to).map(|e| (e.id, residual_of(e))).collect();
+        list.retain(|x| !x.1.is_zero());
+        list.sort();
+        allocate(&list, a.percent, Decimal::NEGATIVE_ONE, &mut shares);
+        year.extend(list);
+    }
+    year.sort();
+    let percent = match &w.actual_use {
+        Some(a) if !a.adjustment.is_zero() => a.percent.unwrap_or_default(),
+        _ => w.percent,
+    };
+    allocate(&year, percent, Decimal::ONE, &mut shares);
+    shares
+}
+
+/// The shares of the wash-up of tax year `y` (`w`) of the purchases whose input tax is deferred until verified on the
+/// day it is reported: a purchase's share of the adjustment is input tax of it, so it waits with the purchase and is
+/// reported on its release (FTA Decision 13/2026 Art. 2; Decree-Law Art. 54 (bis)); `None`: not released.
+fn deferred_shares(
+    s: &Settings,
+    cal: &Calendar,
+    docs: &Docs,
+    y: (Date, Date),
+    w: &Annual,
+) -> Vec<(Uuid, Option<Date>, Decimal)> {
+    let on = reported_on(s, cal, y.1);
+    let held: Vec<&StoredExpense> = docs.expenses(y.0, y.1).filter(|e| held_on(e, on)).collect();
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let shares = purchase_shares(s, cal, docs, y, w);
+    held.iter()
+        .filter_map(|e| Some((e.id, e.deferral?.until, *shares.get(&e.id)?)))
+        .filter(|x| !x.2.is_zero())
+        .collect()
+}
+
+/// The wash-up shares deferred until verified (`deferred_shares`) released in `[start, end]`: by purchase, the day, the
+/// share and the end of its tax year.
+fn released_shares(
+    s: &Settings,
+    cal: &Calendar,
+    docs: &Docs,
+    start: Date,
+    end: Date,
+) -> Vec<(Uuid, Date, Decimal, Date)> {
+    let released = |e: &&StoredExpense| e.deferral.and_then(|w| w.until).is_some_and(|u| start <= u && u <= end);
+    let years: BTreeSet<(Date, Date)> =
+        docs.expenses.iter().filter(released).filter_map(|e| e.data.tax_point()).map(|d| tax_year(s, cal, d)).collect();
+    let mut out = Vec::new();
+    for y in years.into_iter().filter(|y| s.left_group != Some(y.1)) {
+        let Some(w) = annual(s, cal, docs, y) else { continue };
+        for (id, until, amount) in deferred_shares(s, cal, docs, y, &w) {
+            out.extend(until.filter(|u| start <= *u && *u <= end).map(|u| (id, u, amount, y.1)));
+        }
+    }
+    out
 }
 
 /// The tax year whose adjustments the VAT period `[start, end]` reports (`reported_on`).
@@ -1035,44 +1126,20 @@ pub(crate) fn group_adjustments(
     if let Some(y) = year_reported_in(s, cal, start, end)
         && let Some(w) = annual(s, cal, docs, y)
     {
-        let allocate =
-            |list: &[(Uuid, Decimal)], percent: Decimal, sign: Decimal, into: &mut BTreeMap<Uuid, Decimal>| {
-                let share = |x: Decimal| round2(x * percent / Decimal::ONE_HUNDRED);
-                let mut total = Decimal::ZERO;
-                for (id, x) in list {
-                    let before = share(total);
-                    total += x;
-                    *into.entry(*id).or_default() += sign * (share(total) - before);
-                }
-            };
-        let (mut shares, mut year) = (BTreeMap::new(), Vec::new());
-        for p in periods(cal, y.0, y.1) {
-            let (from, to) = (p.start.max(y.0), p.end.min(y.1));
-            let a = period(s, cal, docs, from, to);
-            if a.method == "alternative" {
-                continue;
-            }
-            let mut list: Vec<(Uuid, Decimal)> = docs.expenses(from, to).map(|e| (e.id, residual_of(e))).collect();
-            list.retain(|x| !x.1.is_zero());
-            list.sort();
-            allocate(&list, a.percent, Decimal::NEGATIVE_ONE, &mut shares);
-            year.extend(list);
-        }
-        year.sort();
-        let percent = match &w.actual_use {
-            Some(a) if !a.adjustment.is_zero() => a.percent.unwrap_or_default(),
-            _ => w.percent,
-        };
-        allocate(&year, percent, Decimal::ONE, &mut shares);
+        // A share deferred until verified is reported with the purchase's release (below).
+        let held: BTreeSet<Uuid> = deferred_shares(s, cal, docs, y, &w).into_iter().map(|x| x.0).collect();
         let (on, memo) =
             (reported_on(s, cal, y.1), format!("Input VAT annual adjustment (VAT group), tax year to {}", y.1));
-        out.extend(shares.into_iter().map(|(id, amount)| GroupAdjustment {
-            id,
-            on,
-            capital: false,
-            memo: memo.clone(),
-            amount,
-        }));
+        out.extend(
+            purchase_shares(s, cal, docs, y, &w)
+                .into_iter()
+                .filter(|(id, _)| !held.contains(id))
+                .map(|(id, amount)| GroupAdjustment { id, on, capital: false, memo: memo.clone(), amount }),
+        );
+    }
+    for (id, on, amount, year_end) in released_shares(s, cal, docs, start, end) {
+        let memo = format!("Input VAT annual adjustment (VAT group) released on verification, tax year to {year_end}");
+        out.push(GroupAdjustment { id, on, capital: false, memo, amount });
     }
     for (on, c) in capital_adjustments(s, cal, docs, |on| start <= on && on <= end) {
         let memo = format!("Capital assets scheme (VAT group), {}: year {} of {}", c.name, c.year, c.intervals);
@@ -1259,6 +1326,9 @@ pub struct Figures {
     pub period: Apportionment,
     pub annual: Option<Annual>,
     pub capital_assets: Vec<CapitalAdjustment>,
+    /// Shares of earlier wash-ups deferred until verified (`Annual::deferred`) whose purchases are released in the
+    /// period.
+    pub released: Decimal,
     /// The wash-up, actual-use and capital assets adjustments together: box 9's computed adjustment.
     pub adjustment: Decimal,
 }
@@ -1273,12 +1343,15 @@ pub fn for_return(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: D
         .and_then(|y| annual(s, cal, docs, y));
     let capital_assets: Vec<CapitalAdjustment> =
         capital_adjustments(s, cal, docs, |on| start <= on && on <= end).into_iter().map(|x| x.1).collect();
+    let released = round2(released_shares(s, cal, docs, start, end).iter().map(|x| x.2).sum());
     let adjustment = annual.as_ref().map_or(Decimal::ZERO, Annual::total)
+        + released
         + capital_assets.iter().map(|c| c.adjustment).sum::<Decimal>();
-    (used || annual.is_some() || !capital_assets.is_empty()).then(|| Figures {
+    (used || annual.is_some() || !capital_assets.is_empty() || !released.is_zero()).then(|| Figures {
         period: period(s, cal, docs, start, end),
         annual,
         capital_assets,
+        released,
         adjustment,
     })
 }
@@ -1343,7 +1416,11 @@ pub(crate) fn postings_net_of_assets(
         }
         years.insert(tax_year(s, cal, start));
     }
-    let group_days: BTreeSet<Date> = residual.adjustments.iter().filter(|a| !a.capital).map(|a| a.on).collect();
+    // The group's adjustments replace the member's own wash-up of a day in the group's periods (not those a member that
+    // left keeps, `vat_group::Share::left`, whose own year after leaving is its own).
+    let pooled = |d: Date| residual.windows.iter().any(|(a, b)| *a <= d && d <= *b);
+    let group_days: BTreeSet<Date> =
+        residual.adjustments.iter().filter(|a| !a.capital && pooled(a.on)).map(|a| a.on).collect();
     for y in years.into_iter().filter(|y| reported_on(s, cal, y.1) <= today && s.left_group != Some(y.1)) {
         let on = reported_on(s, cal, y.1);
         if group_days.contains(&on) {
@@ -1353,11 +1430,22 @@ pub(crate) fn postings_net_of_assets(
         if !w.adjustment.is_zero() {
             out.push(entry(on, format!("Input VAT annual adjustment, tax year to {}", y.1), -w.adjustment));
         }
-        if let Some(a) = w.actual_use.filter(|a| !a.adjustment.is_zero()) {
+        if let Some(a) = w.actual_use.as_ref().filter(|a| !a.adjustment.is_zero()) {
             out.push(entry(on, format!("Input VAT actual-use adjustment, tax year to {}", y.1), -a.adjustment));
         }
+        // The shares deferred until verified, back to the cost until their purchases are released.
+        for (_, until, amount) in deferred_shares(s, cal, docs, y, &w) {
+            out.push(entry(
+                on,
+                format!("Input VAT annual adjustment deferred until verified, tax year to {}", y.1),
+                amount,
+            ));
+            if let Some(day) = until.filter(|d| *d <= today) {
+                let memo = format!("Input VAT annual adjustment released on verification, tax year to {}", y.1);
+                out.push(entry(day, memo, -amount));
+            }
+        }
     }
-    let pooled = |d: Date| residual.windows.iter().any(|(a, b)| *a <= d && d <= *b);
     for (on, c) in capital_adjustments(s, cal, docs, |on| on <= today && !pooled(on)) {
         if !c.adjustment.is_zero() {
             let memo = format!("Capital assets scheme, {}: year {} of {}", c.name, c.year, c.intervals);
@@ -2366,6 +2454,72 @@ mod tests {
         assert_eq!(
             (p[0].date, p[0].lines[0].account.as_str(), p[0].lines[0].debit),
             (day("2029-04-01"), acct::VAT_NOT_RECOVERED, d("100000.00"))
+        );
+    }
+
+    /// A purchase deferred until verified (FTA Decision 13/2026) on the day its year's wash-up is reported: its share of
+    /// the wash-up waits with it and is reported, and booked, on its release, also in a later return and by a group.
+    #[test]
+    fn a_deferred_purchases_wash_up_share_follows_its_release() {
+        let q = cal(3, "2026-01-01"); // tax years April to March
+        let s = Settings { exempt_supplies: true, ..Default::default() };
+        // October 75% (300 of 400), January 50%, the year 67% (400 of 600): the residual 1,000 of January recovered 500,
+        // the wash-up 170 more.
+        let mixed = expense("2027-01-05", "1000", "residual");
+        let deferred = |until: Option<&str>| crate::expenses::Deferral {
+            from: day("2027-01-05"),
+            until: until.map(day),
+            amount: None,
+        };
+        let expenses = |until: Option<&str>| {
+            let mut m = mixed.clone();
+            m.deferral = Some(deferred(until));
+            vec![
+                expense("2026-10-05", "300", "taxable"),
+                expense("2026-10-05", "100", "exempt"),
+                expense("2027-01-05", "100", "taxable"),
+                expense("2027-01-05", "100", "exempt"),
+                m,
+            ]
+        };
+        let ret = |list: &[StoredExpense], start: &str, end: &str| {
+            for_return(&s, &q, &docs_of(&[], list, &[]), day(start), day(end)).map(|f| (f.adjustment, f.released))
+        };
+        // Released on 10 July: the April return claims nothing of it, the July one its 170.
+        let later = expenses(Some("2027-07-10"));
+        let april = for_return(&s, &q, &docs_of(&[], &later, &[]), day("2027-04-01"), day("2027-06-30")).unwrap();
+        let annual = april.annual.as_ref().unwrap();
+        assert_eq!((annual.adjustment, annual.deferred, april.adjustment), (d("170.00"), d("170.00"), d("0.00")));
+        assert_eq!(ret(&later, "2027-07-01", "2027-09-30"), Some((d("170.00"), d("170.00"))));
+        let booked = |list: &[StoredExpense]| -> Vec<(Date, Decimal)> {
+            let p = postings(&s, &q, &docs_of(&[], list, &[]), day("2027-12-31"));
+            let input = |p: &Posting| {
+                p.lines
+                    .iter()
+                    .map(|l| if l.account == acct::VAT_INPUT { l.debit - l.credit } else { Decimal::ZERO })
+                    .sum()
+            };
+            p.iter().filter(|p| p.memo.contains("annual adjustment")).map(|p| (p.date, input(p))).collect()
+        };
+        assert_eq!(
+            booked(&later),
+            [(day("2027-04-01"), d("170.00")), (day("2027-04-01"), d("-170.00")), (day("2027-07-10"), d("170.00"))]
+        );
+        // Released within the April return: deferred on 1 April and released in it, so it claims the 170.
+        assert_eq!(ret(&expenses(Some("2027-05-10")), "2027-04-01", "2027-06-30"), Some((d("170.00"), d("170.00"))));
+        // Released on 1 April itself (verified before the period): never deferred; never released: waits.
+        assert_eq!(ret(&expenses(Some("2027-04-01")), "2027-04-01", "2027-06-30"), Some((d("170.00"), d("0.00"))));
+        assert_eq!(ret(&expenses(None), "2027-04-01", "2027-06-30"), Some((d("0.00"), d("0.00"))));
+        // A group reports the share by the purchase on its release day.
+        let shared = |list: &[StoredExpense], start: &str, end: &str| -> Vec<(Date, Decimal)> {
+            let g = group_adjustments(&s, &q, &docs_of(&[], list, &[]), day(start), day(end));
+            g.iter().filter(|a| !a.amount.is_zero()).map(|a| (a.on, a.amount)).collect()
+        };
+        assert_eq!(shared(&later, "2027-04-01", "2027-06-30"), []);
+        assert_eq!(shared(&later, "2027-07-01", "2027-09-30"), [(day("2027-07-10"), d("170.00"))]);
+        assert_eq!(
+            shared(&expenses(Some("2027-04-01")), "2027-04-01", "2027-06-30"),
+            [(day("2027-04-01"), d("170.00"))]
         );
     }
 

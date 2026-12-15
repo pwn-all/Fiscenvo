@@ -4,7 +4,7 @@
 	import { get, put } from '#lib/api.ts';
 	import { downloadBlob, getBlob } from '#lib/api.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date } from '#lib/format.ts';
+	import { date, today } from '#lib/format.ts';
 	import { errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import Field from '#lib/components/Field.svelte';
 
@@ -20,7 +20,7 @@
 	let owners = $state<Owner[] | null>(null);
 	let warn = $state(false);
 	let rows = $state<Person[]>([blank()]);
-	let effective = $state(new Date().toISOString().slice(0, 10));
+	let effective = $state(today());
 	let asOf = $state('');
 	let jurisdiction = $state('mainland');
 	let saved = $state<Saved | null>(null);

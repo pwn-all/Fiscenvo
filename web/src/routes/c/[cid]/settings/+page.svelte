@@ -6,7 +6,7 @@
 	import { emptyProfile, normalizeProfile, profileErrors, validateStep } from '#lib/profile.ts';
 	import { app, errorText, fieldErrors, isAdmin, isEmployee, level, loadMe, residency, toast, toastError } from '#lib/state.svelte.ts';
 	import { applyLocale, i18n, intlLocale, LOCALES, t, tc, type Locale } from '#lib/i18n/index.svelte.ts';
-	import { dateTime } from '#lib/format.ts';
+	import { dateTime, today } from '#lib/format.ts';
 	import { clean, isDate, length } from '#lib/validators.ts';
 	import { type Company, type CompanyProfile, type FilingProvider, type Session, type TaxSettings } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -134,7 +134,7 @@
 				get<TaxSettings>(`/api/companies/${cid}/tax-settings`),
 				get<FilingProvider>(`/api/companies/${cid}/filing-provider`)
 			]);
-			if (!tax.vat_first_period_start) tax.vat_first_period_start = `${new Date().getFullYear()}-01-01`;
+			if (!tax.vat_first_period_start) tax.vat_first_period_start = `${today().slice(0, 4)}-01-01`;
 			fprovEndpoint = fprov.endpoint_url ?? '';
 		} catch (e) {
 			taxFailed = errorText(e);

@@ -2666,7 +2666,7 @@ pub(crate) async fn sources_in_group(
     let LedgerSettings { accounts: custom, closed_capital_vat, .. } = settings(st, ctx).await?;
     // Input VAT deferred until verified sits in 1310 until released (B177; `filings::deferrals`). The representative's
     // own periods in the group are its own.
-    let filer = group.map(|(rep, m, _)| (rep, m)).filter(|(rep, _)| rep.id != ctx.id);
+    let filer = group.map(|(rep, m, r)| (rep, m, &r.group_supplies[..]));
     let windows = Box::pin(crate::filings::deferrals(st, ctx, filer)).await?;
     let booked = |list: Vec<StoredExpense>| {
         list.into_iter()
