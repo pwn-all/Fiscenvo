@@ -395,6 +395,9 @@ async fn export(
     let mut tx = ctx.snapshot(&st.db).await?;
     let schema: i64 =
         sqlx::query_scalar("SELECT COALESCE(max(version), 0) FROM _sqlx_migrations").fetch_one(&mut *tx).await?;
+    // What its VAT group's returns gave it, those in effect only: the restored company has no registration to leave a
+    // share of a return reopened since without effect (`vat_group::shares`).
+    let shares = crate::vat_group::shares_in(&mut tx, ctx).await?;
     let all: Vec<&str> = std::iter::once("companies").chain(tables::EXPORTED.iter().map(|(t, _)| *t)).collect();
     let (mut counts, mut files, mut rows_done) = (BTreeMap::new(), 0u64, 0u64);
     let mut last_report = OffsetDateTime::now_utc();
@@ -418,7 +421,9 @@ async fn export(
                 let aad = tables::aad(table, c, &row, ctx.id).ok_or_else(|| io(format!("no key for {table}.{c}")))?;
                 let plain = crypto::decrypt(&ctx.dek, aad.as_bytes(), &cipher)
                     .map_err(|_| io(format!("cannot decrypt {aad}")))?;
-                let value = if tables::is_file(c) {
+                let value = if *table == "companies" && *c == "vat_group_shares_enc" {
+                    json!({ "json": shares })
+                } else if tables::is_file(c) {
                     let id = row.get("id").and_then(Value::as_str).unwrap_or("company");
                     let name = format!("files/{table}/{c}/{id}{}", file_extension(&plain));
                     add(&mut writer, name.clone(), plain.to_vec()).await?;
