@@ -196,6 +196,16 @@ pub fn period_of(kind: &str, s: &Settings, d: Date) -> Period {
     if kind == "vat" { vat_period(s, d) } else { ct_period(s, d) }
 }
 
+/// A day of the last VAT or CT period that has ended by `today`: the day before today's period, or for a company whose
+/// VAT registration ended before it, its last day (the final period, which may end mid-month: `vat_final`).
+fn last_ended(kind: &str, s: &Settings, today: Date) -> Date {
+    let before = period_of(kind, s, today).start - Duration::days(1);
+    match s.vat_final.filter(|_| kind == "vat") {
+        Some(last) => before.min(last),
+        None => before,
+    }
+}
+
 pub fn today() -> Date {
     OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date()
 }
@@ -305,7 +315,9 @@ pub(crate) fn emirate_box(emirate: Option<&str>) -> &'static str {
 /// Input tax has one adjustment column, box 9's: EmaraTax's VAT 201 (the online form and its offline template) has none
 /// in box 10, and the FTA VAT Returns User Guide describes one for the inputs section (`fold_box10`).
 const VAT_ADJUSTABLE: [&str; 9] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "7", "9"];
-/// Boxes a correction of an earlier return can go in: output figures (`OA`) and input figures (9, 10: `IA`).
+/// Boxes a correction of an earlier return can go in: output figures (`OA`) and input figures (9, 10: `IA`). Box 6 only
+/// from a voluntary disclosure: EmaraTax prefills it from customs, so a return's own import corrections go in box 7
+/// (`update`).
 const CORRECTION_BOXES: [&str; 13] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "3", "4", "5", "6", "9", "10"];
 /// Above this net difference in payable tax for one earlier period a return cannot correct it: a voluntary disclosure
 /// is needed (Executive Regulation of the Tax Procedures Law, Cabinet Decision 74/2023 as amended by 17/2026, Art. 10).
@@ -515,6 +527,9 @@ struct Inputs {
     /// end: their VAT can be relieved once written off and the customer told (`bad_debt_candidates`).
     bad_debt_candidates: Vec<Uuid>,
     rc_unmet: Vec<String>,
+    /// A VAT group's return: the partial exemption adjustments (wash-up, actual use, capital assets scheme) its
+    /// members' books post, each at its own figures (`group_inputs`; `entered`).
+    members_adjustment: Option<Decimal>,
 }
 
 /// What the check `expense_without_einvoice` reads (Decree-Law Art. 55(1)(c), 65(5)).
@@ -596,6 +611,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         bad_debts,
         bad_debt_candidates,
         rc_unmet: Vec::new(),
+        members_adjustment: None,
     })
 }
 
@@ -654,14 +670,14 @@ fn deferral_window(
     tp: Date,
     id: Uuid,
     verified: Option<Date>,
-    on: bool,
+    on_at: impl Fn(Date) -> bool,
     filed: &std::collections::HashMap<Date, Deferred>,
 ) -> Option<(Date, Option<Date>)> {
     let own = vat_period(cal, tp);
     match filed.get(&own.start) {
         Some(f) if !f.deferred.contains(&id) => return None,
         Some(_) => {}
-        None if !on || verified.is_some_and(|c| c <= own.due) => return None,
+        None if !on_at(own.start) || verified.is_some_and(|c| c <= own.due) => return None,
         None => {}
     }
     let mut p = own;
@@ -673,7 +689,7 @@ fn deferral_window(
                     return Some((tp, Some(*day)));
                 }
             }
-            (None, _) if !on => return Some((tp, Some(p.start))),
+            (None, _) if !on_at(p.start) => return Some((tp, Some(p.start))),
             (None, Some(c)) if c <= p.due => return Some((tp, Some(c.clamp(p.start, p.end)))),
             (None, Some(_)) => {}
             (None, None) => return Some((tp, None)),
@@ -683,18 +699,61 @@ fn deferral_window(
 }
 
 /// The deferral of every purchase it applies to (`deferral_window`), worked out from the verification records, the VAT
-/// calendar and the filed returns each time. Nothing at all for a company that never switched it on.
+/// calendar and the filed returns each time. Nothing at all for a company that never switched it on. A VAT group
+/// member's periods in the group are filed by the representative (`group`: it and the member's membership), whose
+/// setting and filed returns say what is deferred and released then; without its key (the member's books) they are not
+/// read.
 pub(crate) async fn deferrals(
     st: &AppState,
     ctx: &CompanyCtx,
+    group: Option<(&CompanyCtx, &crate::vat_group::Member)>,
 ) -> AppResult<std::collections::HashMap<Uuid, (Date, Option<Date>)>> {
     let mut out = std::collections::HashMap::new();
-    let (on, since): (bool, Option<Date>) =
+    let (own_on, own_since): (bool, Option<Date>) =
         sqlx::query_as("SELECT defer_unverified_vat, defer_unverified_vat_since FROM companies WHERE id = $1")
             .bind(ctx.id)
             .fetch_one(&st.db)
             .await?;
-    let Some(cal) = settings(&st.db, ctx.id).await?.filter(|_| since.is_some()) else { return Ok(out) };
+    let (rep_on, rep_since): (bool, Option<Date>) = match group {
+        Some((rep, _)) => {
+            sqlx::query_as("SELECT defer_unverified_vat, defer_unverified_vat_since FROM companies WHERE id = $1")
+                .bind(rep.id)
+                .fetch_one(&st.db)
+                .await?
+        }
+        None => (false, None),
+    };
+    let Some(cal) = settings(&st.db, ctx.id).await?.filter(|_| own_since.is_some() || rep_since.is_some()) else {
+        return Ok(out);
+    };
+    let mut filed = filed_deferrals(st, ctx).await?;
+    if let Some((representative, m)) = group {
+        filed.extend(filed_deferrals(st, representative).await?.into_iter().filter(|(start, _)| m.covers(*start)));
+    }
+    let on_at = |d: Date| match group {
+        Some((_, m)) if m.covers(d) => rep_on,
+        _ => own_on,
+    };
+    let from = crate::verification::in_force();
+    let purchases = expenses::load_range(st, ctx, Some(from), None).await?;
+    let assessor = crate::verification::Assessor::load(st, ctx, from).await?;
+    for e in purchases.iter().filter(|e| e.imported.is_none() && !e.data.credit_note) {
+        let a = assessor.assess(e.id, &e.data);
+        // Only the input tax the supplier charged on standard-rated lines, residual input tax too (`a.vat`), and only
+        // where the decision asks for checks.
+        if a.need == crate::verification::Level::None || a.vat.is_zero() {
+            continue;
+        }
+        let Some(tp) = e.data.tax_point() else { continue };
+        if let Some(w) = deferral_window(&cal, tp, e.id, assessor.verified_on(&a, &e.data), on_at, &filed) {
+            out.insert(e.id, w);
+        }
+    }
+    Ok(out)
+}
+
+/// What `ctx`'s filed VAT returns deferred and released (`Deferred`), by the first day of each.
+async fn filed_deferrals(st: &AppState, ctx: &CompanyCtx) -> AppResult<std::collections::HashMap<Date, Deferred>> {
     let rows = sqlx::query(
         "SELECT period_start, data FROM filings WHERE company_id = $1 AND kind = 'vat' AND status = 'filed'",
     )
@@ -725,33 +784,31 @@ pub(crate) async fn deferrals(
         }
         filed.insert(start, d);
     }
-    let from = crate::verification::in_force();
-    let purchases = expenses::load_range(st, ctx, Some(from), None).await?;
-    let assessor = crate::verification::Assessor::load(st, ctx, from).await?;
-    for e in purchases.iter().filter(|e| e.imported.is_none() && !e.data.credit_note) {
-        let a = assessor.assess(e.id, &e.data);
-        // Only the input tax the supplier charged on standard-rated lines, residual input tax too (`a.vat`), and only
-        // where the decision asks for checks.
-        if a.need == crate::verification::Level::None || a.vat.is_zero() {
-            continue;
-        }
-        let Some(tp) = e.data.tax_point() else { continue };
-        if let Some(w) = deferral_window(&cal, tp, e.id, assessor.verified_on(&a, &e.data), on, &filed) {
-            out.insert(e.id, w);
-        }
-    }
-    Ok(out)
+    Ok(filed)
 }
 
-/// `inputs` and the period's input tax apportionment, which reads the tax year before it too (the wash-up).
-async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
+/// `inputs` and the period's input tax apportionment, which reads the tax year before it too (the wash-up). `filer`: the
+/// representative and the membership of a VAT group member whose return it files (`deferrals`).
+async fn vat_inputs(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    p: &Period,
+    filer: Option<(&CompanyCtx, &crate::vat_group::Member)>,
+) -> AppResult<Inputs> {
     let mut inp = inputs(st, ctx, p).await?;
-    if let Some(g) = crate::vat_group::load(st, ctx).await? {
-        let external = |s: &Stored| !g.internal_sale(ctx.id, s);
+    let group = crate::vat_group::load(st, ctx).await?;
+    let internal = |e: &StoredExpense| group.as_ref().is_some_and(|g| g.internal_purchase(ctx.id, &e.data));
+    if let Some(g) = &group {
+        let internal_sales: std::collections::HashSet<Uuid> =
+            inp.invoices.iter().chain(&inp.others).filter(|s| g.internal_sale(ctx.id, s)).map(|s| s.id).collect();
+        let external = |s: &Stored| !internal_sales.contains(&s.id);
         inp.invoices.retain(external);
         inp.others.retain(external);
-        inp.expenses
-            .retain(|e| !e.data.tax_point().is_some_and(|d| g.internal(ctx.id, e.data.supplier_trn.as_deref(), d)));
+        inp.bad_debts.retain(|r| !internal_sales.contains(&r.invoice));
+        inp.bad_debt_candidates.retain(|id| !internal_sales.contains(id));
+        // Supplies between members are disregarded (Decree-Law Art. 14(4)): out of the boxes, and of the cash
+        // limits and input tax changes `history` reads.
+        inp.expenses.retain(|e| !internal(e));
     }
     let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
     inp.self_billed = invoices::load_self_billed(st, ctx)
@@ -783,8 +840,9 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
     // shortcut: reads every purchase up to the period's end; keep a plaintext "settled on" day to read only the bills
     // still open and the last 13 months when companies keep years of purchases.
     let (history, unreadable) = expenses::load_readable(st, ctx, p.end).await?;
-    (inp.history, inp.unreadable) = (history.into_iter().filter(|e| e.imported.is_none()).collect(), unreadable);
-    let windows = Box::pin(deferrals(st, ctx)).await?;
+    (inp.history, inp.unreadable) =
+        (history.into_iter().filter(|e| e.imported.is_none() && !internal(e)).collect(), unreadable);
+    let windows = Box::pin(deferrals(st, ctx, filer)).await?;
     for e in &mut inp.history {
         e.deferral = windows.get(&e.id).copied();
     }
@@ -811,9 +869,14 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
 /// the tax invoice is received (and payment intended, Decree-Law Art. 55(1); Executive Regulation Art. 54(2)), or in
 /// the next one; a later claim needs a voluntary disclosure for one of those two returns instead.
 fn claimed_late(cal: &Settings, expenses: &[StoredExpense], p: &Period) -> Vec<Uuid> {
+    // What the return recovers of it: a purchase used for exempt supplies recovers nothing, so it is never late.
+    let recovers = |e: &StoredExpense| {
+        let t = e.data.totals();
+        !(t.recoverable_vat_aed + t.residual_vat_aed).is_zero()
+    };
     expenses
         .iter()
-        .filter(|e| !e.data.credit_note && !e.data.claimable_vat_aed().is_zero())
+        .filter(|e| !e.data.credit_note && recovers(e))
         .filter(|e| {
             let Some(date) = v::parse_date(&e.data.date) else { return false };
             let received = e.data.received_on.as_deref().and_then(v::parse_date).map_or(date, |r| r.max(date));
@@ -840,6 +903,8 @@ pub(crate) struct VatSnapshot {
     pub drafts: usize,
     pub pending: usize,
     pub figures: Value,
+    /// A VAT group's: the partial exemption adjustments its members' books post (`entered`).
+    pub members_adjustment: Option<Decimal>,
 }
 
 pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<VatSnapshot> {
@@ -856,7 +921,7 @@ pub(crate) async fn snapshot(
     let mut inp = if let Some((g, members)) = group {
         Box::pin(group_inputs(st, ctx, &p, g, members)).await?
     } else {
-        Box::pin(vat_inputs(st, ctx, &p)).await?
+        Box::pin(vat_inputs(st, ctx, &p, None)).await?
     };
     let stored = stored_returns(&st.db, ctx, "vat", start, end).await?;
     let mut corrections: Vec<(Date, Correction)> =
@@ -880,6 +945,7 @@ pub(crate) async fn snapshot(
         corrections,
         box7,
         bad_debts: inp.bad_debts,
+        members_adjustment: inp.members_adjustment,
     })
 }
 
@@ -940,12 +1006,19 @@ pub(crate) async fn ensure_uncorrected(
     disclosure: &crate::disclosures::Stored,
 ) -> AppResult<()> {
     let start = disclosure.period_start;
+    let end: Option<Date> =
+        sqlx::query_scalar("SELECT period_end FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3")
+            .bind(ctx.id)
+            .bind(&disclosure.kind)
+            .bind(start)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let same = |p: &str| v::parse_date(p).is_some_and(|d| d >= start && d <= end.unwrap_or(start));
     for (_, data) in
         stored_returns(tx, ctx, &disclosure.kind, start.next_day().expect("period start"), Date::MAX).await?
     {
-        if data.corrections.iter().any(|c| {
-            v::parse_date(&c.period) == Some(start) && disclosure.data.rows.iter().any(|r| r.box_id == c.box_id)
-        }) || data.ct_errors.iter().any(|c| v::parse_date(&c.period) == Some(start))
+        if data.corrections.iter().any(|c| same(&c.period) && disclosure.data.rows.iter().any(|r| r.box_id == c.box_id))
+            || data.ct_errors.iter().any(|c| same(&c.period))
         {
             return Err(AppError::conflict("already_corrected", "A later return already includes this correction"));
         }
@@ -1291,7 +1364,11 @@ fn vat_figures(
     if let Some((amount6, vat6)) = prefilled("6").filter(|p| *p != get("6")) {
         let (recorded, box7) = (get("6"), (amount7, vat7));
         let explained = box7 == (recorded.0 - amount6, recorded.1 - vat6);
-        let imports = lines(&|d| d.treatment == "import_goods" && d.customs == "reverse_charge");
+        let mut imports = lines(&|d| d.treatment == "import_goods" && d.customs == "reverse_charge");
+        // No import recorded (customs reported one this company did not book): name box 6 itself.
+        if imports.is_empty() {
+            imports.push("6".into());
+        }
         check(&mut checks, "box6_differs_from_customs", if explained { "info" } else { "warning" }, imports);
     }
     check(
@@ -1577,16 +1654,21 @@ fn einvoice_missing(
 /// Where the law sends the corrections of each earlier return (Executive Regulation of the Tax Procedures Law, Cabinet
 /// Decision 74/2023 as amended by 17/2026, Art. 10(1); FTA Decision 8/2024 Art. 1-2):
 /// - payable tax raised by more than AED 10,000: a voluntary disclosure, not this return (blocks approval);
+/// - payable tax lowered by more than AED 10,000: not this return either (blocks approval): the regulation gives a
+///   lowering no in-return route and the FTA VAT Returns User Guide (boxes 1 and 9) takes errors of AED 10,000 or less
+///   either way, so a disclosure, optional for the taxpayer (Tax Procedures Law Art. 10(3)), is the route;
 /// - no difference in tax, but supplies moved between emirates or zero-rated or exempt supplies misreported: a voluntary
 ///   disclosure (blocks approval);
-/// - payable tax lowered: a voluntary disclosure is optional (Tax Procedures Law Art. 10(3)), the regulation gives no
-///   in-return route (information);
+/// - payable tax lowered by AED 10,000 or less: this return may take it, a voluntary disclosure is optional
+///   (information);
 /// - found on a day when an earlier return was not due yet: that return, or the one of the period it was found in,
 ///   whichever is earlier, takes it (Art. 10(1)(b)(1)).
 fn correction_checks(out: &mut Vec<Check>, corrections: &[Correction], p: &Period, cal: Option<&Settings>) {
-    let mut by_period: BTreeMap<&str, Vec<&Correction>> = BTreeMap::new();
+    // By the return each corrects: rows saved before `update` asked for its first day name any day of it.
+    let mut by_period: BTreeMap<String, Vec<&Correction>> = BTreeMap::new();
     for c in corrections {
-        by_period.entry(&c.period).or_default().push(c);
+        let start = cal.zip(v::parse_date(&c.period)).map(|(cal, d)| vat_period(cal, d).start.to_string());
+        by_period.entry(start.unwrap_or_else(|| c.period.clone())).or_default().push(c);
     }
     let (mut disclose, mut no_difference, mut favour, mut late) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (period, rows) in &by_period {
@@ -1597,7 +1679,7 @@ fn correction_checks(out: &mut Vec<Check>, corrections: &[Correction], p: &Perio
             && emirates.iter().any(|c| c.amount < Decimal::ZERO)
             && emirates.iter().map(|c| c.vat).sum::<Decimal>().is_zero();
         let zero_or_exempt = rows.iter().any(|c| c.box_id == "4" || c.box_id == "5");
-        if net > CORRECTION_LIMIT {
+        if net.abs() > CORRECTION_LIMIT {
             disclose.push(period.to_string());
         } else if moved || (zero_or_exempt && net.is_zero()) {
             no_difference.push(period.to_string());
@@ -1638,12 +1720,32 @@ pub(crate) fn box_value(figures: &Value, b: &str, column: &str) -> Decimal {
 
 /// What a return's figures add to boxes 12 and 13 that books nothing on `basis`: adjustment columns (not the partial
 /// exemption adjustments, which post, nor on the accrual basis the input tax changes of bills, `ledger::
-/// input_vat_postings`), boxes 2 and 7, box 6 as customs prefilled it, and corrections of earlier returns.
-pub(crate) fn entered(figures: &Value, corrections: &[Correction], basis: ledger::Basis) -> (Decimal, Decimal) {
+/// input_vat_postings`), boxes 2 and 7, box 6 as customs prefilled it, and corrections of earlier returns. A VAT
+/// group's return apportions residual input tax over all its members (Executive Regulation Art. 12(1)(g)); read as
+/// the group, the members' books hold what it recovered of each purchase (`Books::load_in_group`) but post their yearly
+/// adjustments at their own figures (`members_adjustment`): the difference from the group's books nothing either.
+pub(crate) fn entered(
+    figures: &Value,
+    corrections: &[Correction],
+    basis: ledger::Basis,
+    members_adjustment: Option<Decimal>,
+    accrual_expenses: Option<&std::collections::HashSet<Uuid>>,
+) -> (Decimal, Decimal) {
     let num = |v: &Value| v.as_str().and_then(|x| x.parse::<Decimal>().ok()).unwrap_or_default();
     let bills = &figures["input_vat"];
-    let booked =
-        if basis == ledger::Basis::Accrual { num(&bills["box9"]) + num(&bills["box10"]) } else { Decimal::ZERO };
+    let booked = match accrual_expenses {
+        Some(accrual) => bills["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| {
+                c["expense_id"].as_str().and_then(|x| x.parse::<Uuid>().ok()).is_some_and(|id| accrual.contains(&id))
+            })
+            .map(|c| num(&c["box9"]) + num(&c["box10"]))
+            .sum(),
+        None if basis == ledger::Basis::Accrual => num(&bills["box9"]) + num(&bills["box10"]),
+        None => Decimal::ZERO,
+    };
     let customs =
         figures["recorded_6"].is_object().then(|| box_value(figures, "6", "vat") - num(&figures["recorded_6"]["vat"]));
     let (oa, ia) = corrections.iter().fold((Decimal::ZERO, Decimal::ZERO), |(o, i), c| {
@@ -1656,7 +1758,8 @@ pub(crate) fn entered(figures: &Value, corrections: &[Correction], basis: ledger
         + box_value(figures, "7", "vat")
         + customs.unwrap_or_default()
         + oa;
-    let input = box_value(figures, "11", "adjustment") - num(&figures["recovery"]["adjustment"]) - booked + ia;
+    let pooled = members_adjustment.map_or(Decimal::ZERO, |books| num(&figures["recovery"]["adjustment"]) - books);
+    let input = box_value(figures, "11", "adjustment") - num(&figures["recovery"]["adjustment"]) - booked + ia + pooled;
     (output, input)
 }
 
@@ -1717,23 +1820,35 @@ pub(crate) fn vat_accounts(
 /// [`vat_accounts`] of a VAT return: its figures as shown against the books on the company's basis.
 async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value, inp: &Inputs) -> AppResult<Value> {
     let basis = ledger::settings(st, ctx).await?.basis;
-    let mut books = Box::pin(ledger::Books::load(st, ctx)).await?;
     let group = crate::vat_group::participants(st, ctx, f.period.start, f.period.end).await?;
-    if group.is_some() {
-        books.group_residual(&inp.residual);
-    }
+    // A VAT group's return reads each member's books, the representative's too, as the group (`Books::load_in_group`).
+    let in_group = |id: Uuid| group.as_ref().and_then(|(g, _)| Some((ctx, g.member(id)?, &inp.residual)));
+    let books = Box::pin(ledger::Books::load_in_group(st, ctx, in_group(ctx.id))).await?;
     let (mut accrual, mut held) = (books.postings(ledger::Basis::Accrual), books.postings(basis));
-    if let Some((_, members)) = group {
+    let mut mixed = false;
+    let mut accrual_ids: std::collections::HashSet<Uuid> = if basis == ledger::Basis::Accrual {
+        books.expenses().iter().map(|e| e.id).collect()
+    } else {
+        Default::default()
+    };
+    if let Some((_, members)) = &group {
         for c in members.iter().filter(|c| c.id != ctx.id) {
-            let mut b = Box::pin(ledger::Books::load(st, c)).await?;
-            b.group_residual(&inp.residual);
+            let member_basis = ledger::settings(st, c).await?.basis;
+            let b = Box::pin(ledger::Books::load_in_group(st, c, in_group(c.id))).await?;
             accrual.extend(b.postings(ledger::Basis::Accrual));
-            held.extend(b.postings(basis));
+            held.extend(b.postings(member_basis));
+            if member_basis != basis {
+                mixed = true;
+            }
+            if member_basis == ledger::Basis::Accrual {
+                accrual_ids.extend(b.expenses().iter().map(|e| e.id));
+            }
         }
     }
     let ids = inp.invoices.iter().map(|s| s.id).chain(inp.expenses.iter().map(|e| e.id)).collect();
     let period = (f.period.start, f.period.end);
-    let mut out = vat_accounts((&accrual, &held), period, &ids, shown, entered(shown, &f.data.corrections, basis));
+    let entered = entered(shown, &f.data.corrections, basis, inp.members_adjustment, mixed.then_some(&accrual_ids));
+    let mut out = vat_accounts((&accrual, &held), period, &ids, shown, entered);
     out["basis"] = json!(basis);
     Ok(out)
 }
@@ -2633,36 +2748,37 @@ async fn begin_for(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<sqlx::
     if f.status != "filed" || f.kind == "ct" {
         return ctx.begin(&st.db).await;
     }
-    let mut tx = ctx.begin_exclusive(&st.db).await?;
-    if f.kind == "vat"
-        && let Some((_, members)) = crate::vat_group::participants(st, ctx, f.period.start, f.period.end).await?
-    {
-        for c in members.iter().filter(|c| c.id != ctx.id) {
-            sqlx::query("SELECT id FROM companies WHERE id = $1 FOR UPDATE").bind(c.id).fetch_one(&mut *tx).await?;
-            let changed = sqlx::query(
-                "UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = $1 AND key_version = $2 AND filed_seq = $3",
-            )
+    let group = match f.kind.as_str() {
+        "vat" => crate::vat_group::participants(st, ctx, f.period.start, f.period.end).await?,
+        _ => None,
+    };
+    let others: Vec<&CompanyCtx> = group.iter().flat_map(|(_, m)| m.iter()).filter(|c| c.id != ctx.id).collect();
+    // A VAT group's return locks every member's row with the representative's, in id order (`begin_exclusive_with`).
+    let mut tx = ctx.begin_exclusive_with(&st.db, &others.iter().map(|c| c.id).collect::<Vec<_>>()).await?;
+    for c in others {
+        let changed = sqlx::query(
+            "UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = $1 AND key_version = $2 AND filed_seq = $3",
+        )
+        .bind(c.id)
+        .bind(c.key_version)
+        .bind(c.filed_seq)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(AppError::conflict("company_changed", "Reload the group"));
+        }
+        sqlx::query("INSERT INTO vat_group_periods (company_id, period_start, period_end) VALUES ($1, $2, $3)")
             .bind(c.id)
-            .bind(c.key_version)
-            .bind(c.filed_seq)
+            .bind(f.period.start)
+            .bind(f.period.end)
             .execute(&mut *tx)
             .await?;
-            if changed.rows_affected() != 1 {
-                return Err(AppError::conflict("company_changed", "Reload the group"));
-            }
-            sqlx::query("INSERT INTO vat_group_periods (company_id, period_start, period_end) VALUES ($1, $2, $3)")
-                .bind(c.id)
-                .bind(f.period.start)
-                .bind(f.period.end)
-                .execute(&mut *tx)
-                .await?;
-            c.audit_tx(
-                &mut tx,
-                "vat_group.filed",
-                json!({ "representative": ctx.id, "period_start": f.period.start.to_string() }),
-            )
-            .await?;
-        }
+        c.audit_tx(
+            &mut tx,
+            "vat_group.filed",
+            json!({ "representative": ctx.id, "period_start": f.period.start.to_string() }),
+        )
+        .await?;
     }
     sqlx::query("UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = $1").bind(ctx.id).execute(&mut *tx).await?;
     Ok(tx)
@@ -2708,7 +2824,10 @@ async fn group_inputs(
     g: &crate::vat_group::Group,
     members: &[CompanyCtx],
 ) -> AppResult<Inputs> {
-    let mut all = vat_inputs(st, ctx, p).await?;
+    let mut all = vat_inputs(st, ctx, p, None).await?;
+    // The partial exemption adjustments each member's books post at its own figures.
+    let own = |r: &Option<Box<recovery::Figures>>| r.as_ref().map_or(Decimal::ZERO, |r| r.adjustment);
+    let mut members_adjustment = own(&all.recovery);
     let cal = require_settings(st, ctx).await?;
     let s = recovery::load(st, ctx).await?;
     // Whose each purchase is: the group's return reports a member's changes only while it is one.
@@ -2728,9 +2847,11 @@ async fn group_inputs(
         let c = CompanyCtx::load(st, ctx.auth.clone(), m.company).await?;
         c.require(Role::Owner)?;
         let (bills, sales, assets) = ledger::recovery_sources(st, &c, from.max(joined), p.end.min(left)).await?;
-        expenses.extend(bills.into_iter().filter(|e| {
-            e.data.tax_point().is_some_and(|d| m.covers(d) && !g.internal(c.id, e.data.supplier_trn.as_deref(), d))
-        }));
+        expenses.extend(
+            bills
+                .into_iter()
+                .filter(|e| e.data.tax_point().is_some_and(|d| m.covers(d) && !g.internal_purchase(c.id, &e.data))),
+        );
         disposals.extend(sales.into_iter().filter(|(d, _)| m.covers(*d)));
         capital.extend(assets.into_iter().filter(|_| m.covers(p.end)));
         income.extend(crate::bank::income(st, &c).await?.into_iter().filter(|i| m.covers(i.date)));
@@ -2740,7 +2861,7 @@ async fn group_inputs(
             all.others.retain(valid);
             continue;
         }
-        let mut x = vat_inputs(st, &c, p).await?;
+        let mut x = vat_inputs(st, &c, p, Some((ctx, m))).await?;
         x.others.retain(valid);
         // Box 1a-1g of the member's own establishment when a document names none (`vat_figures` takes the profile's).
         for i in x.invoices.iter_mut().chain(&mut x.others) {
@@ -2755,6 +2876,7 @@ async fn group_inputs(
         if !members.iter().any(|member| member.id == c.id) {
             continue;
         }
+        members_adjustment += own(&x.recovery);
         all.invoices.extend(x.invoices);
         all.expenses.extend(x.expenses);
         all.pending.extend(x.pending);
@@ -2772,6 +2894,7 @@ async fn group_inputs(
         all.unreadable.extend(x.unreadable);
         all.bad_debts.extend(x.bad_debts);
         all.bad_debt_candidates.extend(x.bad_debt_candidates);
+        all.rc_unmet.extend(x.rc_unmet);
         if let (Some(a), Some(b)) = (all.einvoicing.as_mut(), x.einvoicing) {
             a.linked.extend(b.linked);
             for (trn, since) in b.since {
@@ -2796,6 +2919,7 @@ async fn group_inputs(
         let reports = |e: &StoredExpense, d: Date| owner.get(&e.id).is_some_and(|m| m.covers(d));
         flag_legacy(&cal, &all.history, &filed, &mut all.residual, reports);
     }
+    all.members_adjustment = Some(members_adjustment);
     Ok(all)
 }
 
@@ -2810,7 +2934,7 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
         let mut inp = if let Some((g, members)) = &group {
             Box::pin(group_inputs(st, ctx, &f.period, g, members)).await?
         } else {
-            Box::pin(vat_inputs(st, ctx, &f.period)).await?
+            Box::pin(vat_inputs(st, ctx, &f.period, None)).await?
         };
         inp.corrections = f.data.corrections.clone();
         inp.prefilled = f.data.prefilled.clone();
@@ -3533,10 +3657,13 @@ impl Thresholds {
         }
         for e in expenses {
             let Some(month) = e.data.tax_point().map(month_index) else { continue };
-            let sign = if e.data.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
             for d in e.data.parts() {
-                let net = sign * d.totals().net_aed;
-                if matches!(d.treatment.as_str(), "reverse_charge" | "import_goods") {
+                // `totals` is signed already: a supplier credit note lowers them.
+                let net = d.totals().net_aed;
+                // Goods under a customs suspension are not imported yet (Executive Regulation Art. 47(1)): their
+                // release, an import of its own, counts.
+                let imported = d.treatment == "import_goods" && d.customs != "suspended";
+                if d.treatment == "reverse_charge" || imported {
                     *t.supplies.entry(month).or_default() += net;
                     *t.expenses.entry(month).or_default() += net;
                 } else if d.treatment == "standard" {
@@ -3952,7 +4079,7 @@ pub async fn filing_data(st: &AppState, ctx: &CompanyCtx, kind: &str, start: Opt
         Some(s) => s.to_string(),
         None => {
             let s = require_settings(st, ctx).await?;
-            period_of(kind, &s, period_of(kind, &s, today()).start - Duration::days(1)).start.to_string()
+            period_of(kind, &s, last_ended(kind, &s, today())).start.to_string()
         }
     };
     let p = resolve(st, ctx, kind, &start).await?;
@@ -4042,14 +4169,20 @@ async fn update(
         e.add("corrections", "too_long");
     }
     let boxes: &[&str] = if kind == "excise" { &EXCISE_CORRECTION_BOXES } else { &CORRECTION_BOXES };
+    let calendar = settings(&st.db, ctx.id).await?;
+    // The first day of an earlier return: its corrections are added up against the AED 10,000 limit and matched to
+    // its disclosures by that day (`correction_checks`, `disclosures::disclosed_boxes`). An excise return is a month.
+    let first_day = |d: Date| {
+        if kind == "excise" { d.day() == 1 } else { calendar.as_ref().is_some_and(|s| vat_period(s, d).start == d) }
+    };
     for (i, c) in corrections.iter().enumerate() {
         let field = |name: &str| format!("corrections.{i}.{name}");
         match v::parse_date(&c.period) {
             None => e.add(field("period"), "invalid_date"),
-            Some(d) if d >= f.period.start => e.add(field("period"), "out_of_range"), // an earlier return only
+            Some(d) if d >= f.period.start || !first_day(d) => e.add(field("period"), "out_of_range"),
             Some(_) => {}
         }
-        if !boxes.contains(&c.box_id.as_str()) {
+        if !boxes.contains(&c.box_id.as_str()) || (kind == "vat" && c.box_id == "6") {
             e.add(field("box"), "invalid");
         }
         e.decimal(&field("amount"), c.amount, -max, max, 2);
@@ -4065,7 +4198,7 @@ async fn update(
         }
     }
     let prefilled = req.prefilled.unwrap_or_else(|| f.data.prefilled.clone());
-    let tourist_refunds = kind == "vat" && settings(&st.db, ctx.id).await?.is_some_and(|s| s.tourist_refunds);
+    let tourist_refunds = kind == "vat" && calendar.as_ref().is_some_and(|s| s.tourist_refunds);
     for (k, x) in &prefilled {
         let field = |name: &str| format!("prefilled.{k}.{name}");
         // Tourist refunds lower the output tax: zero or negative, and only for a retailer in the scheme.
@@ -4152,7 +4285,6 @@ async fn update(
     if ct_errors.len() > 20 {
         e.add("ct_errors", "too_long");
     }
-    let calendar = if ct_errors.is_empty() { None } else { settings(&st.db, ctx.id).await? };
     for (i, x) in ct_errors.iter().enumerate() {
         let field = |name: &str| format!("ct_errors.{i}.{name}");
         match (v::parse_date(&x.period), &calendar) {
@@ -5036,7 +5168,9 @@ async fn emaratax_template(
         return Err(AppError::field("file", "too_large"));
     }
     let filled = crate::emaratax::fill_vat201(&bytes, &current_form(&approved.figures))?;
-    let trn = ctx.profile(&st.db).await?.trn.map(|t| format!("-{t}")).unwrap_or_default();
+    // A VAT group's return is filed under the group's TRN (`export_json`).
+    let group_trn = approved.figures["group_trn"].as_str().map(String::from);
+    let trn = group_trn.or(ctx.profile(&st.db).await?.trn).map(|t| format!("-{t}")).unwrap_or_default();
     let name = format!("VAT201{trn}-{}-{}.xlsx", p.start, p.end);
     let file = crate::return_file::keep(&st, &ctx, ("vat", p), &name, &filled, crate::io::XLSX_TYPE).await?;
     ctx.audit(&st.db, "filing.template_filled", json!({ "kind": "vat", "period_start": start, "file_id": file })).await;
@@ -5349,7 +5483,8 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         };
         for kind in ["vat", "ct", "excise"].into_iter().filter(|k| *k != "excise" || excise) {
             // The period that just ended (returns are prepared after the period) and the one before it.
-            let mut cursor = of(kind, today).start - Duration::days(1);
+            let mut cursor =
+                if kind == "excise" { of(kind, today).start - Duration::days(1) } else { last_ended(kind, &s, today) };
             for _ in 0..2 {
                 if kind == "vat" && !s.registered(cursor) {
                     break;
@@ -5551,6 +5686,61 @@ mod tests {
         );
     }
 
+    /// VATP017: input tax claimed more than one period after the first it could be is late; a purchase used for exempt
+    /// supplies claims none, so it is never late.
+    #[test]
+    fn only_input_tax_recovered_is_claimed_late() {
+        let cal = settings(3, date!(2026 - 01 - 01), 12);
+        let now = OffsetDateTime::now_utc();
+        let buy = |attribution: &str| StoredExpense {
+            id: Uuid::now_v7(),
+            data: expenses::ExpenseData {
+                date: "2026-01-10".into(),
+                currency: "AED".into(),
+                treatment: "standard".into(),
+                net_amount: Decimal::from(1000),
+                vat_amount: Decimal::from(50),
+                recoverable_percent: Decimal::ONE_HUNDRED,
+                attribution: attribution.into(),
+                ..Default::default()
+            },
+            attachment_type: None,
+            approval: None,
+            ever_booked: true,
+            submitted_by: None,
+            decision: None,
+            imported: None,
+            created_at: now,
+            updated_at: now,
+            deferral: None,
+        };
+        let q3 = vat_period(&cal, date!(2026 - 07 - 01));
+        let (taxable, residual, exempt) = (buy("taxable"), buy("residual"), buy("exempt"));
+        let late = claimed_late(&cal, &[taxable.clone(), residual.clone(), exempt], &q3);
+        assert_eq!(late, vec![taxable.id, residual.id]);
+        assert!(claimed_late(&cal, &[taxable], &vat_period(&cal, date!(2026 - 04 - 01))).is_empty(), "the next one");
+    }
+
+    /// The return that has just ended, which reminders and the current return name: after a registration ended
+    /// mid-quarter, the final period (Executive Regulation Art. 14: the final return), not the empty quarter after it.
+    #[test]
+    fn the_last_period_ended_is_the_final_one_after_deregistration() {
+        let mut s = settings(3, date!(2026 - 01 - 01), 12);
+        let last = |s: &Settings, today: Date| {
+            let p = vat_period(s, last_ended("vat", s, today));
+            (p.start, p.end)
+        };
+        assert_eq!(last(&s, date!(2026 - 10 - 05)), (date!(2026 - 07 - 01), date!(2026 - 09 - 30)));
+        s.vat_final = Some(date!(2026 - 09 - 10));
+        for today in [date!(2026 - 09 - 11), date!(2026 - 10 - 05), date!(2027 - 02 - 01)] {
+            assert_eq!(last(&s, today), (date!(2026 - 07 - 01), date!(2026 - 09 - 10)), "{today}");
+        }
+        assert_eq!(vat_period(&s, date!(2026 - 09 - 10)).due, date!(2026 - 10 - 08));
+        assert_eq!(last(&s, date!(2026 - 09 - 10)), (date!(2026 - 04 - 01), date!(2026 - 06 - 30)), "not ended yet");
+        // Corporate Tax years do not end with the VAT registration.
+        assert_eq!(ct_period(&s, last_ended("ct", &s, date!(2027 - 02 - 01))).end, date!(2026 - 12 - 31));
+    }
+
     #[test]
     fn ct_financial_years() {
         let s = settings(3, date!(2026 - 01 - 01), 12);
@@ -5683,7 +5873,7 @@ mod tests {
         let (id, tp) = (Uuid::now_v7(), date!(2026 - 10 - 05));
         let none = std::collections::HashMap::new();
         let w = |verified: Option<Date>, on: bool, filed: &std::collections::HashMap<Date, Deferred>| {
-            deferral_window(&cal, tp, id, verified, on, filed)
+            deferral_window(&cal, tp, id, verified, |_| on, filed)
         };
         // Not verified: out of box 9 from its tax point, not released yet.
         assert_eq!(w(None, true, &none), Some((tp, None)));
@@ -5761,6 +5951,53 @@ mod tests {
         assert_eq!(r["status"], Value::Null);
         let r = registration(&t(months(&[(5, "1000")]), BTreeMap::new()), true, Decimal::ZERO, today, &h);
         assert_eq!(r["status"], Value::Null, "less than 12 months in the books");
+    }
+
+    /// B097: a supplier credit note lowers what the thresholds count, once; goods under a customs suspension count when
+    /// released, not when they arrive (Executive Regulation Art. 47(1)).
+    #[test]
+    fn threshold_purchases_net_credit_notes_and_count_imports_when_released() {
+        let buy = |treatment: &str, customs: &str, net: &str, credit_note: bool, customs_release: bool| {
+            let now = OffsetDateTime::now_utc();
+            StoredExpense {
+                id: Uuid::now_v7(),
+                data: expenses::ExpenseData {
+                    date: "2026-05-10".into(),
+                    currency: "AED".into(),
+                    treatment: treatment.into(),
+                    customs: customs.into(),
+                    net_amount: net.parse().unwrap(),
+                    credit_note,
+                    customs_release,
+                    ..Default::default()
+                },
+                attachment_type: None,
+                approval: None,
+                ever_booked: true,
+                submitted_by: None,
+                decision: None,
+                imported: None,
+                created_at: now,
+                updated_at: now,
+                deferral: None,
+            }
+        };
+        let month = month_index(date!(2026 - 05 - 10));
+        let of = |list: &[StoredExpense]| {
+            let t = Thresholds::of(&[], list, false);
+            (t.supplies.get(&month).copied().unwrap_or_default(), t.expenses.get(&month).copied().unwrap_or_default())
+        };
+        let services = buy("reverse_charge", "reverse_charge", "200000", false, false);
+        let credited = buy("reverse_charge", "reverse_charge", "200000", true, false);
+        assert_eq!(of(&[services, credited]), (Decimal::ZERO, Decimal::ZERO), "credited in full: nothing");
+        let standard = buy("standard", "reverse_charge", "1000", false, false);
+        let returned = buy("standard", "reverse_charge", "400", true, false);
+        assert_eq!(of(&[standard, returned]), (Decimal::ZERO, "600.00".parse().unwrap()));
+        let suspended = buy("import_goods", "suspended", "300000", false, false);
+        assert_eq!(of(std::slice::from_ref(&suspended)), (Decimal::ZERO, Decimal::ZERO), "not imported yet");
+        let released = buy("import_goods", "paid_at_customs", "300000", false, true);
+        let value: Decimal = "300000.00".parse().unwrap();
+        assert_eq!(of(&[suspended, released]), (value, value));
     }
 
     /// B097: the Exempt Person's application, 90 Business Days after the Tax Period (FTA Decision 15/2026 Art. 2-3).

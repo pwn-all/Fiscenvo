@@ -113,7 +113,7 @@ from the approved return, so nothing is typed by hand:
 2. On the approved return in Fiscenvo (approved, submitted or filed), *Upload to EmaraTax with its offline template* →
    choose the file (`POST /filings/vat/:start/emaratax-template`, at most 2 MB; accountants, admins and owners).
    Fiscenvo writes the approved figures into the template's input cells and gives the file back as
-   `VAT201-<TRN>-<start>-<end>.xlsx`; a copy is kept with the return in the [tax archive](#tax-archive) (filled again: a
+   `VAT201-<TRN>-<start>-<end>.xlsx` (a VAT group's: the group TRN); a copy is kept with the return in the [tax archive](#tax-archive) (filled again: a
    new version) and the audit trail records `filing.template_filled` (the period and the file's id).
 3. In EmaraTax, upload the completed template, check boxes 2 and 6 and submit.
 
@@ -405,7 +405,7 @@ with box 1 as a whole.
 | `expense_vat_mismatch` | VAT on a standard-rated expense is not 5% of the net amount (±AED 1). |
 | `blocked_input_claimed` | Entertainment or vehicle costs with recoverable VAT. |
 | `employee_benefit_input_claimed` | Employee benefits dated from 1 October 2026 claiming input tax without an exception that fully holds (a larger family than the employee, one spouse and three children; a new hire housed over 30 days): Executive Regulation Art. 53(1)(c) as amended by Cabinet Decision 149/2026, FTA Decision 17/2026 ([PURCHASING.md](PURCHASING.md#employee-benefits)). |
-| `input_tax_recovered_late` | Input tax claimed later than the return after the one its tax invoice was received in (VATP017): needs a voluntary disclosure instead. |
+| `input_tax_recovered_late` | Input tax claimed later than the return after the one its tax invoice was received in (VATP017): needs a voluntary disclosure instead. A purchase used for exempt supplies recovers none, so it is never listed. |
 | `input_tax_supplier_unverified` | Purchases dated from 1 October 2026 whose input tax the supplier charged and FTA Decision 13/2026 wants verified, without a supplier check in force on the purchase date (an enhanced one above AED 375,000) or without their supply checks; the return shows that input tax at risk (`unverified_input_tax`, live and outside the approved figures, so recording a check after approval does not flag the return as changed). A warning, and a figure only when the company [defers unverified input VAT](#deferring-unverified-input-vat): Decree-Law Art. 54 (bis) lets the FTA deny it ([SUPPLIERS.md](SUPPLIERS.md#verification-before-input-tax-is-deducted)). |
 | `input_tax_deferred` | Purchases whose input tax this return keeps out of box 9 until their supplier and supply checks are complete (the setting [Deferring unverified input VAT](#deferring-unverified-input-vat); information). |
 | `input_tax_released` | Deferred input tax whose checks were completed, recovered in this return (information). |
@@ -432,13 +432,13 @@ with box 1 as a whole.
 | `expense_import_suspended` | Imports under a customs suspension or in a designated zone: no VAT yet; record the release when the goods enter the UAE. |
 | `bank_income` | Income booked straight from bank lines is in box 4 or 5: check its treatment (information). |
 | `bank_income_zero_rated` | Zero-rated income on bank lines dated from the company's e-invoicing go-live with no recorded reason for having no e-invoice (a consumer, an excluded transaction): lines categorised before that was refused (`422 vat: needs_einvoice`). Each needs an e-invoice (MD 243/2025 Art. 3, 6(1); [Income outside invoices](#income-outside-invoices); warning). |
-| `correction_needs_voluntary_disclosure` | The [corrections](#corrections-of-earlier-returns) of one earlier period raise its payable tax by more than AED 10,000: that period needs a voluntary disclosure instead (error: approval is refused; the reference is the period). |
+| `correction_needs_voluntary_disclosure` | The [corrections](#corrections-of-earlier-returns) of one earlier period raise or lower its payable tax by more than AED 10,000: that period needs a voluntary disclosure instead (error: approval is refused; the reference is the period). |
 | `correction_no_tax_difference` | Corrections of one earlier period move supplies between emirates, or correct zero-rated or exempt supplies, with no difference in tax: FTA Decision 8/2024 requires a voluntary disclosure (error: approval is refused). |
-| `correction_in_taxpayers_favour` | Corrections of one earlier period lower its payable tax: a voluntary disclosure is optional (information). |
+| `correction_in_taxpayers_favour` | Corrections of one earlier period lower its payable tax by AED 10,000 or less: this return takes them, a voluntary disclosure is optional (information). |
 | `correction_later_than_required` | A correction was found (`found_on`) when an earlier return was not due yet: it belongs in that return (warning). |
 | `expense_pending_approval` | Purchases dated in the period still wait for approval: they are not counted until approved. |
 | `income_outside_documents` | Manual journals (a member's, the assistant's or MCP's) credit an income account in the period: no box reads them. A standard-rated sale needs a tax invoice; opening balances, accruals and reclassifications are fine (warning; the references are the journals). |
-| `box6_differs_from_customs` | Box 6 as customs prefilled it differs from the imports recorded here: the references are the imports (with their customs declaration numbers). A warning until box 7 makes up the difference, then information. |
+| `box6_differs_from_customs` | Box 6 as customs prefilled it differs from the imports recorded here: the references are the imports (with their customs declaration numbers), or box 6 itself (`6`) when none is recorded (customs reported an import no purchase holds). A warning until box 7 makes up the difference, then information. |
 
 ### Income outside invoices
 
@@ -483,7 +483,7 @@ stays in, so 1300 holds what is recovered. The difference is split by cause:
 
 | Column | What it holds |
 | ------ | ------------- |
-| Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, corrections of earlier returns, and on the cash basis the input tax changes of bills (on the accrual basis they book on their day and are in the books' column) |
+| Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, corrections of earlier returns, on the cash basis the input tax changes of bills (on the accrual basis they book on their day and are in the books' column), and for a VAT group the difference between its yearly partial exemption adjustments and those each member's books post at its own figures (the members' books hold the group's share of each period's residual input tax) |
 | Timing | The VAT of this return's documents booked in another period (on the cash basis, a sale or purchase not paid yet; an invoice issued before its entry was booked on its date of supply, with that date in an earlier period), less other returns' documents booked in this period |
 | Unexplained | What is left; *Reconciled* when it is 0.00 |
 
@@ -524,10 +524,16 @@ Procedures Law, Cabinet Decision 74/2023 as amended by 17/2026, Art. 10(1); FTA 
 | Raise its payable tax (output VAT less input VAT) by AED 10,000.00 or less | This return (Art. 10(1)(b)(1)) | none | allowed |
 | Raise it by more than AED 10,000.00 | A voluntary disclosure within 20 Business Days of finding the error (Art. 10(1)(a)) | `correction_needs_voluntary_disclosure` | refused (`409 voluntary_disclosure_required`) |
 | No tax difference, but supplies moved between emirates (1a–1g), or zero-rated or exempt supplies under- or overstated (boxes 4, 5) | A voluntary disclosure (FTA Decision 8/2024 Art. 1-2) | `correction_no_tax_difference` | refused |
-| Lower its payable tax | A voluntary disclosure is optional (Tax Procedures Law Art. 10(3)); the regulation names no return for it | `correction_in_taxpayers_favour` | allowed |
+| Lower its payable tax by AED 10,000.00 or less | This return (FTA VAT Returns User Guide, boxes 1 and 9: errors of AED 10,000 or less either way); a voluntary disclosure is optional (Tax Procedures Law Art. 10(3)) | `correction_in_taxpayers_favour` | allowed |
+| Lower it by more than AED 10,000.00 | Not a return: the regulation gives a lower tax no in-return route and the guide takes AED 10,000 at most, so a voluntary disclosure, optional, is the way to claim it | `correction_needs_voluntary_disclosure` | refused |
 | Found (`found_on`) while an earlier return was not due yet | That return, or the one of the period it was found in, whichever is earlier (Art. 10(1)(b)(1)) | `correction_later_than_required` | allowed |
 
-A correction of AED 10,000.00 exactly stays in the return; AED 10,000.01 goes to a voluntary disclosure. A box 4 or 5
+A correction of AED 10,000.00 exactly stays in the return, more or less tax alike; AED 10,000.01 goes to a voluntary
+disclosure. Each row names the return it corrects by its first day (`422 corrections.N.period: out_of_range` for
+another day, which would split one return's corrections under the limit and slip past its disclosures); rows saved
+before 14 December 2026 are added up by the return their day falls in. Boxes 2 and 6 are prefilled on EmaraTax and
+cannot take corrections here (`422 corrections.N.box: invalid`): import adjustments go in box 7 (`box7`), or in a
+voluntary disclosure above AED 10,000. A box 4 or 5
 correction that comes with a tax difference (a standard-rated sale reported as zero-rated) is an ordinary correction.
 Returns approved before 14 December 2026 keep their approval. A box a submitted [voluntary
 disclosure](#voluntary-disclosures) corrected cannot be corrected again in a later return (`422
@@ -872,7 +878,9 @@ Arts. 10-12; FTA Taxable Person Guide, tax groups).
 **Registering it.** On **Consolidation**, pick a group of your companies that holds exactly the VAT group's members
 (create one if needed) and open **VAT group**, with an owner of every member signed in: the representative member,
 the group TRN from the certificate, then each member's first day in the group and, when it leaves, its last day (the
-first and the last day of one of its VAT periods). Every member needs its tax calendar with the representative's
+first and the last day of one of its VAT periods, and the last day of one of the group's: a member whose registration
+ends mid-quarter leaves at the end of a group period, Executive Regulation Art. 11(2)(a), `422 members.<id>.left:
+not_period_end`). Every member needs its tax calendar with the representative's
 period length and period ends, its VAT registration, and its own TIN in its company profile, which cannot be the
 group TRN's first ten digits (MoF E-invoicing Guidelines §2 and §13.2: each member keeps its own Peppol identifier).
 The registration is sealed into every member and marks its profile as a VAT group member; joining is recorded as a
@@ -883,19 +891,24 @@ before a filed period or closed books is refused, and the consolidation group's 
 **Documents.** From a member's first day its invoices carry the group TRN with its own endpoint. A sale to another
 member (the customer's TRN is the group's or that member's own) is issued out of scope, without VAT, and kept out of
 e-invoicing until 31 December 2028 (MoF E-invoicing Guidelines §6.3.3); a purchase from another member is saved only
-as out of scope (`422 treatment: out_of_scope`). A credit or debit note follows the invoice it corrects, so one for a
-sale made before joining keeps its VAT; a supplier's note between members is taken by its own date, so input tax of
-a purchase made before joining is corrected by hand (box 9's adjustment). The day before a member joins and its last
+as out of scope (`422 treatment: out_of_scope`). The date of supply decides on both sides: an invoice issued after
+joining for a supply made before is taxed, and a purchase invoice dated before joining is recovered whenever it is
+received. A credit or debit note follows the invoice it corrects, so one for a sale made before joining keeps its VAT;
+a supplier's note charging VAT is for a supply made outside the group and adjusts input tax as any note does. The day before a member joins and its last
 day end its tax year (Art. 55(4)(b)-(c)) for partial exemption and the capital assets scheme.
 
 **The return.** Only the representative prepares, approves and files the group's returns: a member's own return for
 a period in the group answers `409 vat_representative`, and its tax calendar and reminders skip those periods. The
 return pools the period's documents of every member without the supplies between them: box 1 by each member's
 emirate, input tax, the checks and the reconciliation with all members' ledgers. Residual input tax is apportioned
-over the whole group with the representative's partial exemption settings; the reconciliation and the group's audit
-file give each member's books the share the group recovered of its own purchases (the rest moves to 7260 at the
-period's end), not its own percentage's. Filing it closes the period in every
-member as if each had filed (`vat_group_periods`). The return file carries the group TRN.
+over the whole group with the representative's partial exemption settings. Filing it closes the period in every
+member as if each had filed (`vat_group_periods`), every member's company row locked with the representative's in id
+order, as a registration change locks them. The return file carries the group TRN. A member's input tax the group's
+return deferred until its supplier is verified ([below](#deferring-unverified-input-vat)) is released by the group's
+next return, as the representative's filed return records it. Read as the group (the reconciliation and the group's
+audit file), each member's books hold the share the group recovered of its own purchases (the rest moves to 7260 at
+the period's end), not its own percentage's; the yearly wash-up, actual-use and capital assets scheme entries stay at
+each member's own figures, and the reconciliation shows the group's difference from them as entered in the return.
 
 **FTA Audit File.** Exported from the representative for dates within one membership (otherwise
 `409 vat_group_membership_changed`: split them on the day a member joined or left), as [FAF.md](FAF.md#vat-group-export)
@@ -1019,7 +1032,8 @@ stateDiagram-v2
 ## Reminders
 
 Emails are sent at most once per stage. Nothing is sent for filed periods or for periods more than
-60 days overdue. Excise returns are reminded of once the company has worked on one here (the reminder job runs without
+60 days overdue. Once a VAT registration has ended (its final period may end mid-month), the final return is the last
+one reminded of, and the current return. Excise returns are reminded of once the company has worked on one here (the reminder job runs without
 the company key, and the excise registration is sealed with it; an excise return row is not).
 
 | VAT | Excise | Corporate Tax |
@@ -1144,7 +1158,8 @@ Executive Regulation Art. 7, 8 and 14; penalties: Cabinet Decision 40/2017 Table
 
 Taxable supplies are the standard-rated, zero-rated, reverse-charge and margin-scheme lines of issued invoices (credit
 notes netted, capital assets sold left out: Art. 20) and the services and goods received from abroad (reverse charge
-and imports, Art. 19(2)). A company not registered charges no VAT, so its sales carry `O`: they count, but for supplies
+and imports, Art. 19(2)), supplier credit notes netted; goods under a customs suspension count when released, not
+when they arrive (Executive Regulation Art. 47(1)). A company not registered charges no VAT, so its sales carry `O`: they count, but for supplies
 made outside the State and exempt ones. AED 375,000.00 exactly is not above the threshold; 375,000.01 is.
 
 An Exempt Person of categories (f) to (i) (Corporate Tax Law Art. 4(3)) that has not recorded its application is

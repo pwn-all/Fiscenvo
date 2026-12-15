@@ -1167,10 +1167,11 @@ pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<P
 }
 
 /// Accrual books already credited 1300 with the capital purchases' share at acquisition (IAS 16.16(a)). `group`: the
-/// allocation of a VAT group's return (`Books::group_residual`), which recovers the pooled percentage: a member's
+/// allocation of a VAT group's return (`Books::load_in_group`), which recovers the pooled percentage: a member's
 /// periods it covers keep what their purchases were allocated, not the member's own percentage.
-// shortcut: in a VAT group the yearly wash-up and capital assets scheme entries stay at each member's own figures; post
-// the group's share once groups whose percentage moves within a tax year need it.
+// shortcut: in a VAT group the yearly wash-up and capital assets scheme entries stay at each member's own figures (the
+// reconciliation counts the group's difference as entered, `filings::entered`); post the group's share once groups
+// whose percentage moves within a tax year need it.
 pub(crate) fn postings_net_of_assets(
     s: &Settings,
     cal: &Calendar,

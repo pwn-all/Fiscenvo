@@ -11,7 +11,7 @@ import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } fro
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
-import { rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
+import { memberRow, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
@@ -1973,4 +1973,13 @@ test('direct debits: monthly instalments in equal parts, the cents left over on 
 	}
 	const c = { instalments: [{ amount: '350', due: true }, { amount: '350.5', due: true }, { amount: '1', due: false }] } as unknown as DdCollection;
 	assert.equal(dueTotal(c), '700.50');
+});
+
+test('Tax Group: a member row adds up to its contribution, participations and downward transfer pricing included', () => {
+	const row = (accounting_income: string, eliminated_income: string, eliminated_costs: string, contribution: string) =>
+		memberRow({ accounting_income, eliminated_income, eliminated_costs, contribution });
+	// AED 200,000 of exempt participation income the backend subtracts: shown as an adjustment, not lost.
+	assert.deepEqual(row('1000000.00', '0.00', '0.00', '800000.00'), { removed: '0.00', adjustments: '-200000.00' });
+	assert.deepEqual(row('1000.10', '50.00', '20.00', '970.10'), { removed: '-30.00', adjustments: '0.00' });
+	assert.deepEqual(row('-500.00', '0.00', '120.00', '0.01'), { removed: '120.00', adjustments: '380.01' });
 });

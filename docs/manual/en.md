@@ -1618,17 +1618,19 @@ booked to 2100 against box 12 and the input VAT booked to 1300 against box 13. F
 in another period (a date of supply in an earlier period; on the cash basis, sales and purchases not paid yet).
 **Reconciled** means nothing is left unexplained; otherwise check the period's documents.
 
-**Corrections of earlier returns.** An error in a return already filed that raises its payable tax by AED
-10,000 or less is corrected in the first return not yet due when you find it. Under **Corrections of earlier
-returns** choose **Add a correction** and enter the first day of the return corrected, the box, the day you found
+**Corrections of earlier returns.** An error in a return already filed that changes its payable tax by AED
+10,000 or less, either way, is corrected in the first return not yet due when you find it. Under **Corrections of
+earlier returns** choose **Add a correction** and enter the first day of the return corrected (another day of it is
+refused: the corrections of one return are added up), the box, the day you found
 the error (optional), the net amount and the VAT of the correction (both negative to reduce), and what was wrong.
 The amounts go into the box's Amount and VAT columns, as the FTA's returns guide asks; the FTA Audit File codes them
 `OA` (output figures) or `IA` (boxes 9 and 10). The data checks route each period's corrections as the law does:
 
 - more than AED 10,000 of extra payable tax: a voluntary disclosure within 20 business days, not this return;
+- more than AED 10,000 less payable tax: not this return either; a voluntary disclosure is the way to claim it;
 - supplies moved between emirates, or zero-rated or exempt supplies corrected, with no tax difference: a voluntary
   disclosure too (FTA Decision 8/2024);
-- a lower tax: a voluntary disclosure is optional (information);
+- a lower tax of AED 10,000 or less: this return takes it, a voluntary disclosure is optional (information);
 - found while an earlier return was not due yet: it belongs in that return.
 
 The return cannot be approved while a correction needs a voluntary disclosure: remove it and disclose it on

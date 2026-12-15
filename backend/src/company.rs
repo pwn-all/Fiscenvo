@@ -297,8 +297,33 @@ impl CompanyCtx {
         self.begin_locked(db, "FOR UPDATE").await
     }
 
+    /// `begin_exclusive` holding `others`' company rows `FOR UPDATE` too (a VAT group's members when its return is
+    /// filed), all taken in id order as every write locking several companies takes them (`vat_group::put`,
+    /// account recovery): any other order deadlocks against them.
+    pub async fn begin_exclusive_with(
+        &self,
+        db: &PgPool,
+        others: &[Uuid],
+    ) -> AppResult<Transaction<'static, Postgres>> {
+        let mut tx = db.begin().await?;
+        let ids: Vec<Uuid> = others.iter().copied().chain([self.id]).collect();
+        sqlx::query("SELECT id FROM companies WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&ids)
+            .fetch_all(&mut *tx)
+            .await?;
+        self.check_locked(&mut tx, "FOR UPDATE").await?;
+        Ok(tx)
+    }
+
     async fn begin_locked(&self, db: &PgPool, lock: &'static str) -> AppResult<Transaction<'static, Postgres>> {
         let mut tx = db.begin().await?;
+        self.check_locked(&mut tx, lock).await?;
+        Ok(tx)
+    }
+
+    /// Takes the company row with `lock` in `tx` and checks that the key, the filed periods and the closed books are
+    /// still those this request read.
+    async fn check_locked(&self, tx: &mut sqlx::PgConnection, lock: &'static str) -> AppResult<()> {
         let (version, filed, closed): (i32, i64, Option<time::Date>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT key_version, filed_seq, books_closed_until FROM companies WHERE id = $1 {lock}"
         )))
@@ -317,7 +342,7 @@ impl CompanyCtx {
         if filed != self.filed_seq {
             return Err(AppError::conflict("period_locked", "A tax return was filed meanwhile; reload and retry"));
         }
-        Ok(tx)
+        Ok(())
     }
 
     /// This context with the period-lock state as it is now: for writes a request makes after it filed a return or

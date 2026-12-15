@@ -202,6 +202,10 @@ async fn bad_debt_relief_follows_article_64() {
     let faf = owner.ok("GET", &format!("{base}/faf/check?from=2026-10-01&to=2026-12-31"), None).await;
     assert_eq!(faf["supplies"]["ok"], true, "the recovered VAT is listed: {faf}");
     assert_eq!(faf["ok"], true, "{faf}");
+    // The companion file cross-references every row of the listings, the two recoveries too.
+    let master = owner.ok("GET", &format!("{base}/faf/master-files?from=2026-10-01&to=2026-12-31"), None).await;
+    let rows = faf["supplies"]["lines"].as_u64().unwrap() + faf["purchases"]["lines"].as_u64().unwrap();
+    assert_eq!(master["summary"]["rows"].as_u64(), Some(rows), "{}", master["summary"]);
     let register =
         owner.ok("GET", &format!("{base}/reports/vat-registers/bad_debts?from=2026-01-01&to=2026-12-31"), None).await;
     assert_eq!(register["rows"].as_array().unwrap().len(), 5, "three write-offs, two recoveries: {register}");

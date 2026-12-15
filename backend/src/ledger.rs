@@ -2600,7 +2600,7 @@ pub(crate) async fn insert_journal_in(
 /// The source data the books are derived from, loaded once for any number of bases.
 pub struct Sources {
     residual: crate::recovery::Residual,
-    /// `residual` is a VAT group return's (`Books::group_residual`).
+    /// `residual` is a VAT group return's (`InGroup`).
     group: bool,
     closed_capital_vat: BTreeMap<Uuid, Decimal>,
     invoices: Vec<Stored>,
@@ -2622,9 +2622,27 @@ pub struct Sources {
 }
 
 pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
+    sources_in_group(st, ctx, None).await
+}
+
+/// A VAT group member's books as its group's return reads them (`Books::load_in_group`): the representative filing it,
+/// the member's membership and the return's allocation of residual input tax (`filings::group_inputs`).
+pub(crate) type InGroup<'a> = (&'a CompanyCtx, &'a crate::vat_group::Member, &'a crate::recovery::Residual);
+
+/// `sources` for a VAT group member when loaded by its representative (`group`): deferred input VAT uses the group's
+/// setting and filed returns (`filings::deferrals`), and residual input tax the group's allocation, not the member's own
+/// percentage: later changes, the period-end move to 7260 and the share capitalised
+/// (`recovery::postings_net_of_assets`, `register`).
+pub(crate) async fn sources_in_group(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    group: Option<InGroup<'_>>,
+) -> AppResult<Sources> {
     let LedgerSettings { accounts: custom, closed_capital_vat, .. } = settings(st, ctx).await?;
-    // Input VAT deferred until verified sits in 1310 until released (B177; `filings::deferrals`).
-    let windows = Box::pin(crate::filings::deferrals(st, ctx)).await?;
+    // Input VAT deferred until verified sits in 1310 until released (B177; `filings::deferrals`). The representative's
+    // own periods in the group are its own.
+    let filer = group.map(|(rep, m, _)| (rep, m)).filter(|(rep, _)| rep.id != ctx.id);
+    let windows = Box::pin(crate::filings::deferrals(st, ctx, filer)).await?;
     let booked = |list: Vec<StoredExpense>| {
         list.into_iter()
             .map(|mut e| {
@@ -2664,7 +2682,9 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
         })
         .await?,
     };
-    if let Some((cal, s, income)) = src.recovery.as_deref() {
+    if let Some((_, _, residual)) = group {
+        (src.residual, src.group) = (residual.clone(), true);
+    } else if let Some((cal, s, income)) = src.recovery.as_deref() {
         src.residual =
             Box::pin(residual_of(st, ctx, (cal, s, income), &src.invoices, &src.expenses, &src.assets)).await?;
     }
@@ -3218,7 +3238,13 @@ pub struct Books {
 
 impl Books {
     pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
-        Ok(Self { chart: Chart::load(st, ctx).await?, src: sources(st, ctx).await? })
+        Self::load_in_group(st, ctx, None).await
+    }
+
+    /// Only the representative preparing the group return has the keys to apportion over every member: its return's
+    /// allocation goes into each member's books, its own too (`sources_in_group`).
+    pub(crate) async fn load_in_group(st: &AppState, ctx: &CompanyCtx, group: Option<InGroup<'_>>) -> AppResult<Self> {
+        Ok(Self { chart: Chart::load(st, ctx).await?, src: sources_in_group(st, ctx, group).await? })
     }
 
     pub fn profit_and_loss(&self, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
@@ -3228,14 +3254,6 @@ impl Books {
 
 /// Building blocks for reports over many periods or companies (budgets, consolidation).
 impl Books {
-    /// Only the representative preparing the group return has the keys to apportion over every member. Use that
-    /// allocation for each member's entries in the pooled books: later changes, the period-end move to 7260 and the
-    /// residual VAT capitalised (`recovery::postings_net_of_assets`, `register`).
-    pub(crate) fn group_residual(&mut self, residual: &crate::recovery::Residual) {
-        self.src.residual.clone_from(residual);
-        self.src.group = true;
-    }
-
     pub fn postings(&self, basis: Basis) -> Vec<Posting> {
         derive(&self.src, basis)
     }
