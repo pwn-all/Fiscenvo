@@ -1812,12 +1812,14 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         .filter(|d| d.kind == "ct" && d.status == "submitted")
         .filter_map(|d| Some((d.period_start, d.data.figures?)))
         .collect();
-    for q in &earlier {
+    for (i, q) in earlier.iter().enumerate() {
         let q = *q;
         let past = load(st, ctx, "ct", q).await?;
         let approved = past.data.approved.as_ref().map(|a| &a.figures);
         let snapshot = corrected.get(&q.start).or(approved).map(|a| &a["ct_result"]).filter(|r| r.is_object());
-        let result: corporate_tax::Result = match snapshot.and_then(|r| serde_json::from_value(r.clone()).ok()) {
+        let snapshot: Option<corporate_tax::Result> = snapshot.and_then(|r| serde_json::from_value(r.clone()).ok());
+        let filed = snapshot.is_some();
+        let result: corporate_tax::Result = match snapshot {
             Some(r) => r,
             None => {
                 let first = s.ct_first.is_some_and(|(a, _)| a == q.start);
@@ -1868,7 +1870,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                 _ => None,
             });
         }
-        rd = result.rd_after.clone();
+        // A filed period keeps the credit it used; what a disclosure of an earlier one changed since passes through
+        // it. The oldest one replayed hands on its own snapshot: what it carried in is not replayed.
+        rd = if filed && i > 0 { corporate_tax::rd_through(&result, &rd, q.end) } else { result.rd_after.clone() };
         if result.taxable_person {
             (losses, interest) = (result.losses_after.clone(), result.interest_after.clone());
             if !prior.iter().any(|p| p.start == q.start) {

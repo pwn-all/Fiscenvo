@@ -193,7 +193,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
             basis,
             periods: periods.clone(),
             extra: statements::Extra::Change,
-            ifrs18: settings.framework.as_deref() == Some("ifrs") && statements::ifrs18_applies(from, end_month),
+            ifrs18: settings.framework.as_deref() == Some("ifrs") && statements::ifrs18_applies(to, end_month),
             framework: settings.framework.clone(),
             end_month,
         };

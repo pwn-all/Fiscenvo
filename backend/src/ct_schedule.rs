@@ -250,7 +250,7 @@ pub fn summary(r: &CtResult, ab: &AddBacks) -> Vec<SummaryLine> {
         (22, "pre_grouping_losses", -r.pre_grouping_used),
         (23, "taxable_income", taxable),
         (24, "tax", r.tax),
-        (25, "tax_credits", r.foreign_tax_credit),
+        (25, "tax_credits", r.foreign_tax_credit + r.rd_tax_credit),
         (26, "payable", r.payable),
     ];
     lines
@@ -490,6 +490,10 @@ mod tests {
         assert_eq!(lines[15].amount, d("850.00"), "connected persons and transfer pricing net of the downward 50");
         assert_eq!(lines[19..22].iter().map(|l| l.amount).sum::<Decimal>() + lines[18].amount, lines[22].amount);
         assert_eq!((lines[23].amount, lines[23].aed), (d("50000.24"), d("50000")));
+        // Line 25 holds both credits (CT Law Art. 44): 24 less 25 is 26.
+        let credited = R { foreign_tax_credit: d("10000"), rd_tax_credit: d("30000"), payable: d("10000.24"), ..r };
+        let lines = summary(&credited, &ab);
+        assert_eq!((lines[24].amount, lines[23].amount - lines[24].amount), (d("40000.00"), lines[25].amount));
 
         let loss = R {
             taxable_person: true,

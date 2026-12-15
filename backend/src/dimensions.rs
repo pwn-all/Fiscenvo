@@ -163,19 +163,22 @@ pub fn schema() -> Value {
 // Reports
 // ---------------------------------------------------------------------------
 
-/// `amount` shared over the values of one dimension (`of`) a line names, by their percentages: each share rounded, the
-/// last value taking what is left; what no value takes is unassigned (`None`).
+/// `amount` shared over the values of one dimension (`of`) a line names, by their percentages: the running total of the
+/// shares rounded, so no share takes the other sign of the line, the last value taking what is left; what no value
+/// takes is unassigned (`None`).
 pub fn split(amount: Decimal, dims: &Dims, of: &[Uuid]) -> Vec<(Option<Uuid>, Decimal)> {
     // Shares were checked when saved; clamped all the same, so no stored value can overflow a report.
     let named: Vec<(Uuid, Decimal)> =
         dims.iter().filter(|(v, _)| of.contains(v)).map(|(v, s)| (*v, (*s).clamp(Decimal::ZERO, HUNDRED))).collect();
     let whole = named.iter().map(|x| x.1).sum::<Decimal>() == HUNDRED;
-    let (mut out, mut left) = (Vec::new(), amount);
+    let (mut out, mut upto, mut given) = (Vec::new(), Decimal::ZERO, Decimal::ZERO);
     for (i, (value, share)) in named.iter().enumerate() {
-        let part = if whole && i + 1 == named.len() { left } else { round2(amount * share / HUNDRED) };
-        left -= part;
-        out.push((Some(*value), part));
+        upto += share;
+        let to = if whole && i + 1 == named.len() { amount } else { round2(amount * upto / HUNDRED) };
+        out.push((Some(*value), to - given));
+        given = to;
     }
+    let left = amount - given;
     if named.is_empty() || !left.is_zero() {
         out.push((None, left));
     }
@@ -417,6 +420,13 @@ mod tests {
         // 60/40 of 1,000.01: 600.01 rounds half away from zero, the last share takes what is left.
         assert_eq!(split(d("1000.01"), &rent, &of), vec![(Some(a), d("600.01")), (Some(b), d("400.00"))]);
         assert_eq!(split(d("0.01"), &rent, &of), vec![(Some(a), d("0.01")), (Some(b), d("0.00"))]);
+        // 0.02 over four quarters: rounded by the running total, never a share of the other sign.
+        let four: Vec<Uuid> = (20..24).map(Uuid::from_u128).collect();
+        let quarters: Dims = four.iter().map(|v| (*v, d("25"))).collect();
+        let parts: Vec<Decimal> = split(d("0.02"), &quarters, &four).into_iter().map(|x| x.1).collect();
+        assert_eq!(parts, [d("0.01"), d("0.00"), d("0.01"), d("0.00")]);
+        let parts: Vec<Decimal> = split(d("-0.02"), &quarters, &four).into_iter().map(|x| x.1).collect();
+        assert_eq!(parts, [d("-0.01"), d("0.00"), d("-0.01"), d("0.00")]);
         assert_eq!(split(d("10"), &Dims::new(), &of), vec![(None, d("10"))]);
         // A value of another dimension is no share of this one.
         assert_eq!(split(d("10"), &Dims::from([(Uuid::from_u128(99), d("100"))]), &of), vec![(None, d("10"))]);

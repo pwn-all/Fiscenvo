@@ -356,6 +356,13 @@ async fn ledger_end_to_end() {
     assert_eq!(row(&y27, "finance_costs"), [dec("300")]);
     assert_eq!(row(&y27, "profit_before_tax"), [row(&y27, "profit_before_financing_and_tax")[0] - dec("300")]);
     assert_eq!(ceo.ok("GET", &st("kind=profit_and_loss&from=2026-01-01&to=2026-12-31"), None).await["layout"], "ias1");
+    // 2026 beside 2027 is 2027's comparative, presented the same way (IFRS 18.C2-C3).
+    let both = ceo.ok("GET", &st("kind=profit_and_loss&from=2026-01-01&to=2027-12-31&columns=year"), None).await;
+    assert_eq!(both["layout"], "ifrs18");
+    // The cash flows start from operating profit (IAS 7.18(b) as IFRS 18 amends it); the loan interest is financing.
+    let cf = ceo.ok("GET", &st("kind=cash_flow&from=2027-01-01&to=2027-12-31"), None).await;
+    assert_eq!(cf["rows"][1]["key"], "operating_profit", "{}", cf["rows"]);
+    assert_eq!(row(&cf, "interest_paid"), [dec("-300")]);
     ceo.ok("PUT", &format!("{l}/settings"), Some(json!({ "framework": "sme" }))).await;
     // Files: the statements and the general ledger as CSV, XLSX and PDF.
     let (status, csv) =

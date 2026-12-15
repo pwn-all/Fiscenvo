@@ -2005,6 +2005,13 @@ async fn voluntary_disclosures_from_the_filed_return() {
     assert_eq!((box_vat(&vd2["before"], "1b"), vd2["route"].as_str()), (json!("62000.00"), Some("next_return")));
     let notices = b.ok("GET", &format!("{base}/filings"), None).await["notices"].clone();
     assert!(notices.as_array().unwrap().iter().any(|n| n["code"] == "disclosure_due"), "{notices}");
+    // Each disclosure of a return starts from the one submitted before it: none is dated before the last one.
+    let early = json!({ "rows": [{ "box": "1b", "amount": "1000", "vat": "50" }], "reason": "Found first", "aware_on": "2026-08-05" });
+    let vd3 = id(&b.ok("POST", &list, Some(early)).await);
+    b.ok("POST", &format!("{base}/disclosures/{vd3}/approve"), None).await;
+    let backdated = json!({ "reference": "VD-0003", "submitted_on": "2026-08-19" });
+    let (status, err) = code(b.call("POST", &format!("{base}/disclosures/{vd3}/submit"), Some(backdated)).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("disclosure_order")));
     // Another company of the same owner reaches none of them (cross-company ids).
     let profile = json!({ "legal_name": "Other Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "9",
         "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",

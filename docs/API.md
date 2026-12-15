@@ -1882,7 +1882,7 @@ reference are sealed, the dates plaintext.
 | PUT | `/api/companies/:cid/disclosures/:id` | as POST | accountant+ | `Disclosure` (an approved one goes back to draft; `409 submitted`) |
 | DELETE | `/api/companies/:cid/disclosures/:id` | – | accountant+ | `204` (`409 submitted`) |
 | POST | `/api/companies/:cid/disclosures/:id/approve` | – | admin+ | draft → `approved` |
-| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on}` | admin+ | Finalises the disclosure and records the tax difference in the FTA account. A change to Corporate Tax can be submitted even when credits keep the payable at zero. Errors include `422 reference`, `422 submitted_on` (invalid date, before `aware_on` or after today), `409 period_locked`, `409 no_difference` and `409 already_corrected` if a later return including a draft already corrects that period and box. |
+| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on}` | admin+ | Finalises the disclosure and records the tax difference in the FTA account. A change to Corporate Tax can be submitted even when credits keep the payable at zero. Errors include `422 reference`, `422 submitted_on` (invalid date, before `aware_on` or after today), `409 period_locked`, `409 no_difference`, `409 already_corrected` if a later return including a draft already corrects that period and box, and `409 disclosure_order` when dated before a disclosure of the same return already submitted (on the same day, one recorded later). |
 | GET | `/api/companies/:cid/disclosures/:id/export?format=json\|csv\|xlsx\|pdf` | – | all (Tax) | sealed file |
 
 `rows`: `[{box, amount, vat, note}]`, 1 to 50; VAT boxes 1a–1g, 2–7, 9, 10 (no VAT on 4 and 5), Excise 1–5 and 7,

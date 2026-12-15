@@ -83,8 +83,8 @@ stays unassigned), no value required, and values archived since allowed. A new l
 ## Reports
 
 Every ledger report takes `dimension=<id>&value=<value id|none>`: the report as far as it is that value's (`none`:
-what no value of that dimension takes). Each line counts with its share of the value (`dimensions::split`: each share
-rounded, the last value of the line taking the rounding). `GET /ledger/reports/by-dimension?dimension=<id>&report=pl|tb|bs`
+what no value of that dimension takes). Each line counts with its share of the value (`dimensions::split`: the running
+total of the shares rounded, so no share takes the other sign of the line, the last value taking what is left). `GET /ledger/reports/by-dimension?dimension=<id>&report=pl|tb|bs`
 returns a column per value (an archived one when it has postings), one for the unassigned part and the company's
 total: the columns add up to the total account by account, to the fils, on either basis. A filtered trial balance
 need not balance: balance-sheet lines are usually unassigned.

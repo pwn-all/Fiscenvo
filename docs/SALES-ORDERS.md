@@ -209,7 +209,9 @@ invoice by then.
 retention carried VAT on its invoice: to claim it back, release it first and write the invoice off as a bad debt
 (docs/TAX-FILING.md "Bad debt relief"). On-release retention was never invoiced and carries no VAT. A release or
 write-off entered by mistake is undone (`DELETE`), in an open period; dates in a filed or closed period answer
-`409 period_locked`.
+`409 period_locked`. A release a later bad-debt write-off took stays while the write-off does (`409
+bad_debt_written_off`: without it the write-off would be more than was owed on its day, and its VAT relief too), and
+so does one whose removal would change a recovery in a filed or closed period (`409 period_locked`).
 
 **Report and reminders.** *Reports → Retention* (`GET /reports/retention`) lists per invoice what is withheld,
 released, written off and held, its next scheduled release and days overdue, and for on-release retention the day
@@ -254,7 +256,7 @@ Reading needs any role, changes need accountant or above. Every write applies to
 | POST | `/sales-orders/:id/variation` | `{ lines: Line[] }` | `Order` (confirmed orders only) |
 | POST | `/invoices/:id/retention/release` | `{ amount?, date?, reason? }` | upfront: `Invoice`; on release: `201 { invoice_id }` (a draft tax invoice) |
 | POST | `/invoices/:id/retention/write-off` | `{ amount?, date?, reason? }` | `Invoice` |
-| DELETE | `/invoices/:id/retention/:event` | – | `Invoice`; `409 retention_paid` when payments already settle what a release made due |
+| DELETE | `/invoices/:id/retention/:event` | – | `Invoice`; `409 retention_paid` when payments already settle what a release made due; `409 bad_debt_written_off` when a later bad-debt write-off took it |
 | GET | `/reports/retention?as_of&all&format=csv\|xlsx\|pdf` | – | `{ as_of, rows, ages, total_aed }` or a download |
 | POST | `/sales-orders/:id/deposit` | `{ percent? } \| { amount? }` | `201 { invoice_id }` (draft deposit) |
 | GET | `/sales-orders/:id/pdf` · POST `/share` · POST `/email` · GET `/sales` | `SendReq` for email | as for quotes ([SALES.md](SALES.md)); confirmed orders only |

@@ -675,7 +675,7 @@ IFRS for SMEs (Art. 4).
 
 | Statement | What it shows |
 |---|---|
-| Profit and loss | revenue, cost of sales, gross profit, other income, operating expenses, **finance costs** on their own line (IFRS for SMEs 5.5(b); IAS 1.82(b)), profit before tax, income tax (8xxx), profit for the period. Labelled IFRS for SMEs, or IAS 1 for a company that ticked *Full IFRS* (Accounting → Settings). For full IFRS and a financial year beginning on or after 1 January 2027, **IFRS 18** (IFRS 18.C1; its comparatives the same way, C2): operating profit, income from investments (interest and dividends received, IFRS 18.53), **profit before financing and income taxes**, finance costs (IFRS 18.59), profit before income taxes (IFRS 18.69) |
+| Profit and loss | revenue, cost of sales, gross profit, other income, operating expenses, **finance costs** on their own line (IFRS for SMEs 5.5(b); IAS 1.82(b)), profit before tax, income tax (8xxx), profit for the period. Labelled IFRS for SMEs, or IAS 1 for a company that ticked *Full IFRS* (Accounting → Settings). For full IFRS and statements whose latest period is in a financial year beginning on or after 1 January 2027, **IFRS 18** (IFRS 18.C1; its comparatives, 2026 included, the same way, C2-C3): operating profit, income from investments (interest and dividends received, IFRS 18.53), **profit before financing and income taxes**, finance costs (IFRS 18.59), profit before income taxes (IFRS 18.69) |
 | Balance sheet | classified current and non-current (IAS 1.60; IFRS for SMEs 4.4): non-current assets, current assets, total assets; equity with the earnings of earlier years and of this year not yet closed to retained earnings; non-current and current liabilities |
 | Cash flows | the indirect method (IAS 7.18(b); IFRS for SMEs 7.8), [below](#cash-flows) |
 | Changes in equity | share capital, retained earnings and other equity: at the start, the profit for the period, each equity account's movement (contributions, drawings, distributions), at the end; the end equals the balance sheet's equity. No other comprehensive income is booked (IAS 1.106; IFRS for SMEs 6.3) |
@@ -737,8 +737,12 @@ change in cash to the fils (`ledger::statements::flows`):
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
   repaid, lease payments).
 - **full IFRS from 2027** (the profit and loss in IFRS 18; IAS 7.34A-34D as IFRS 18 amends them): interest and dividends
-  received are investing and interest paid (finance costs, with the accrued interest 2620 they settle) financing,
-  moved out of operating on their own line.
+  received are investing and interest paid (finance costs, with the accrued interest 2620 they settle) financing;
+  operating activities start from **operating profit** (IAS 7.18(b) as IFRS 18 amends it), so interest and dividends
+  are already outside them. They are received when an entry brings in money with them: accrued against a receivable,
+  or a dividend taken in shares, nothing is received and the receivable or the shares are a non-cash investing item
+  (IAS 7.43); collecting such a receivable later stays in operating (there is no interest receivable account to trace
+  it).
 
 The opening and closing cash are the trial balance's cash accounts at the day before the period and at its end; the
 business scenarios check both bases after every phase (`tests/scenarios/support.rs`, `check_statements`).
@@ -842,9 +846,7 @@ bank import that have revisions are voided and kept with them ([BANK.md](BANK.md
 - A credit note must use the rate of the invoice it corrects (`409 exchange_rate_mismatch` on issue), so its VAT
   adjustment matches the VAT charged; credit between other documents at different rates is applied with its exchange
   difference ([Exchange differences](#exchange-differences)).
-- A payment batch pays bills at their own rates; a bill in AED is not paid from an account in another currency. A
-  revaluation restates a bank account's balance at the account's rate (lines categorised at an older rate are not
-  restated one by one).
+- A payment batch pays bills at their own rates; a bill in AED is not paid from an account in another currency.
 - Other modules may post to account codes outside the chart; they appear under their code.
 - An expense recorded as paid before a bank line is matched to it keeps the account of its payment method
   (1010 for a bank transfer), whichever bank account the line is on; only payments the reconciliation

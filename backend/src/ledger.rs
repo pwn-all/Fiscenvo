@@ -2883,7 +2883,8 @@ fn open_foreign(src: &Sources, day: Date) -> Vec<Open> {
         let (fcy, carried) = (a.balance(day), a.carried(day));
         out.push(Open { account: a.code.clone(), currency: a.currency.clone(), fcy, carried });
     }
-    out.retain(|o| !o.fcy.is_zero());
+    // A bank account spent to nil at other rates than it was filled at still carries dirhams: restated to nil too.
+    out.retain(|o| !o.fcy.is_zero() || !o.carried.is_zero());
     out
 }
 
@@ -3103,13 +3104,14 @@ fn tax_summary(
         if !p.source_id.as_ref().is_some_and(&keep) {
             continue;
         }
-        // Tax penalties a disclosure or a journal books are fines whatever their source (a purchase keeps its own tag).
-        if matches!(p.source, "disclosure" | "journal") {
+        // Tax penalties booked other than by a purchase (a disclosure, a journal, a bank line) are fines, CT Law Art.
+        // 33(2); a purchase keeps its own tag.
+        let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else {
             for l in p.lines.iter().filter(|l| chart.get(&l.account).role == Some(acct::TAX_PENALTIES)) {
                 *out.by_deductibility.entry("fine_penalty".into()).or_default() += l.debit - l.credit;
             }
-        }
-        let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else { continue };
+            continue;
+        };
         let mut by_tag: Vec<(&str, Decimal)> = Vec::new();
         for l in p.lines.iter().filter(|l| chart.get(&l.account).kind == AccountType::Expense) {
             let t = l.deductibility.as_deref().unwrap_or_else(|| {
@@ -5953,6 +5955,15 @@ mod tests {
         assert_eq!(tags(Basis::Accrual, "2027"), (d("-1000"), d("-2000")), "the credit note");
         assert_eq!(tags(Basis::Cash, "2026"), (d("666.67"), d("1333.33")), "two thirds paid");
         assert_eq!(tags(Basis::Cash, "2027"), (d("-666.67"), d("-1333.33")), "the last third, less the credit note");
+        // The return's accounting schedule reads the same tags (B117).
+        let books = Books { src, chart: chart0() };
+        let m = books.emaratax_pnl(
+            &books.postings(Basis::Accrual),
+            (day("2026-01-01"), day("2026-12-31")),
+            |_| false,
+            |_, _| false,
+        );
+        assert_eq!((m["other_expenses"], m["fines"]), (d("1000"), d("2000")), "{m:?}");
     }
 
     /// A Tax Group takes out only what its intercompany documents add back: a member's own FTA penalty booked by a
@@ -5969,8 +5980,10 @@ mod tests {
             lines: vec![PostLine::debit(acct::TAX_PENALTIES, d("10000")), PostLine::credit(acct::BANK, d("10000"))],
         };
         let (from, to) = (day("2026-01-01"), day("2026-12-31"));
-        let posted = [penalty];
-        assert_eq!(books.tax_summary(&posted, from, to, |_| true).by_deductibility["fine_penalty"], d("10000"));
+        // One paid from a bank line categorised to 7370 is a fine too.
+        let paid = Posting { source: "bank", source_id: Some(Uuid::now_v7()), ..penalty.clone() };
+        let posted = [penalty, paid];
+        assert_eq!(books.tax_summary(&posted, from, to, |_| true).by_deductibility["fine_penalty"], d("20000"));
         assert!(books.tax_summary(&posted, from, to, |_| false).by_deductibility.is_empty());
     }
 
@@ -6295,6 +6308,15 @@ mod tests {
         src.runs = vec![run_at("2026-12-31", "3.70")];
         let ps = derive(&src, Basis::Accrual);
         assert_eq!((revalued(&ps, "1011"), revalued(&ps, acct::FX_UNREALISED)), (d("150.00"), d("-150.00")));
+        // USD 1,000 received at 3.60 and spent at 3.70: no dollars left, AED -100 carried; the run clears it, a gain.
+        src.fx_accounts = vec![crate::bank::FxAccount::of(
+            "1011",
+            "USD",
+            Default::default(),
+            vec![(day("2026-12-02"), d("1000"), d("3600")), (day("2026-12-10"), d("-1000"), d("-3700"))],
+        )];
+        let ps = derive(&src, Basis::Accrual);
+        assert_eq!((revalued(&ps, "1011"), revalued(&ps, acct::FX_UNREALISED)), (d("100.00"), d("-100.00")));
     }
 
     #[test]
