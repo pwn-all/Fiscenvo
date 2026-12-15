@@ -22,6 +22,9 @@ pub(super) struct Lease {
     exemption: Option<String>,
     #[serde(default)]
     modifications: Vec<Terms>,
+    /// Tracking dimension values of its depreciation, interest and expense (B115): a branch's rent, say.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    dims: Dims,
 }
 
 impl Terms {
@@ -194,6 +197,7 @@ pub(super) async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(l)
     let mut e = Errors::default();
     e.text("name", &l.name, 1, 200);
     e.finish()?;
+    crate::dimensions::check_default(&st, &ctx, &l.dims, "dims").await?;
     let start = l.terms.validate()?;
     match l.exemption.as_deref() {
         None | Some("low_value") => {}
@@ -301,7 +305,13 @@ pub(super) async fn remove(
 pub(super) async fn postings(st: &AppState, ctx: &CompanyCtx, custom: &[CustomAccount]) -> AppResult<Vec<Posting>> {
     let mut out = Vec::new();
     for (id, l) in load(st, ctx).await? {
-        out.extend(l.plan(id, custom)?.entries);
+        let mut entries = l.plan(id, custom)?.entries;
+        for line in entries.iter_mut().flat_map(|p| &mut p.lines) {
+            if matches!(kind_by_code(&line.account), AccountType::Income | AccountType::Expense) {
+                line.dims.clone_from(&l.dims);
+            }
+        }
+        out.extend(entries);
     }
     Ok(out)
 }

@@ -122,6 +122,14 @@ pub struct Line {
     /// The exchange rate of that invoice, set on issue: the retention leaves 1105 at the rate it came in at.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_rate: Option<Decimal>,
+    /// The income account its revenue is booked to (B116, docs/LEDGER.md "Income accounts"): an income account of the
+    /// chart, from its item's sales account when left out; none: sales (4000). Lines that book no revenue (a deposit
+    /// deducted, an asset sold, retention) have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Tracking dimension values (B115, docs/DIMENSIONS.md): its revenue and cost of sales are reported in them.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
 }
 
 /// A line of a sales order (or of a standalone delivery note): the document's id and the line's index.
@@ -2199,7 +2207,7 @@ async fn create(
     Input(mut input): Input<InvoiceInput>,
 ) -> AppResult<Response> {
     sales_fields(&st, &ctx, None, &mut input).await?;
-    let (s, customer) = insert_draft(&st, &ctx, input).await?;
+    let (s, customer) = insert_draft(&st, &ctx, input, true).await?;
     Ok((StatusCode::CREATED, Json(s.to_json(Some(&customer)))).into_response())
 }
 
@@ -2216,6 +2224,85 @@ pub async fn sales_fields(
         return Ok(Vec::new());
     }
     crate::custom_fields::check(st, ctx, "invoice", id, &mut input.custom_fields).await
+}
+
+/// Each line's income account and tracking dimensions (B115, B116): an account left out is its item's sales account,
+/// dimensions left out the item's, else the customer's, else the stock location's (`dimensions::fill`); an account is an
+/// income account of the chart, and lines that book no revenue name none. `member`: a member saves the draft, so the
+/// dimensions required on sales are needed too (the till, recurring runs and other documents the app makes take the
+/// defaults only). Run on every save of a draft and again on issue, so the issued document keeps what it posts.
+pub async fn line_accounts(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    input: &mut InvoiceInput,
+    customer: &Customer,
+    member: bool,
+) -> AppResult<()> {
+    // A self-billed invoice is the supplier's document, booked as our purchase.
+    if input.kind == "self_billed" || input.lines.is_empty() {
+        return Ok(());
+    }
+    let all = crate::dimensions::load(st, ctx).await?;
+    // A credit or debit note of our invoice: a line it copies from that invoice (same item and description: `note_input`,
+    // the till's returns) posts where the invoice did, with no defaults of today (no account: sales; no values:
+    // unassigned) and no value required, its values allowed though archived since (a credit note is owed whatever became
+    // of the branch). A new line on the note (a plan change's proration) is like any other.
+    let original = [&input.credit_note, &input.debit_note].into_iter().flatten().find_map(|r| r.original_invoice_id);
+    let invoice_lines = match original {
+        Some(id) => load(st, ctx, id).await.map(|o| o.doc.input.lines).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let copied = |l: &Line| invoice_lines.iter().any(|o| o.item_id == l.item_id && o.description == l.description);
+    let mut unarchived = all.clone();
+    for d in &mut unarchived {
+        d.archived = false;
+        d.values.iter_mut().for_each(|v| v.archived = false);
+    }
+    let mut ids: Vec<Uuid> = input.lines.iter().filter_map(|l| l.item_id).collect();
+    ids.sort();
+    ids.dedup();
+    let mut items: HashMap<Uuid, crate::items::ItemData> = HashMap::new();
+    for id in ids {
+        // An item deleted since keeps nothing to default from.
+        if let Ok(i) = crate::items::load_item(st, ctx, id).await {
+            items.insert(id, i.data);
+        }
+    }
+    let location = if all.is_empty() {
+        crate::dimensions::Dims::new()
+    } else {
+        let id = crate::inventory::location_for(st, ctx, input.location_id).await?;
+        let list = crate::inventory::load_locations(st, ctx).await?;
+        list.into_iter().find(|l| l.id == id).map(|l| l.data.dims).unwrap_or_default()
+    };
+    let chart = crate::ledger::Chart::load(st, ctx).await?;
+    let mut e = Errors::default();
+    for (i, l) in input.lines.iter_mut().enumerate() {
+        let item = l.item_id.and_then(|id| items.get(&id));
+        let revenue = l.deposit_id.is_none() && l.asset_id.is_none() && !l.retention && l.retention_of.is_none();
+        let mirror = copied(l);
+        if !revenue {
+            l.account = None;
+        } else if l.account.is_none() && !mirror {
+            l.account = item.and_then(|x| x.sales_account.clone());
+        }
+        if let Some(a) = &l.account {
+            if !chart.0.get(a).is_some_and(|x| x.kind == crate::ledger::AccountType::Income) {
+                e.add(format!("lines.{i}.account"), "invalid");
+            }
+        }
+        if revenue && !mirror {
+            let none = crate::dimensions::Dims::new();
+            let defaults = [item.map_or(&none, |x| &x.dims), &customer.data.dims, &location];
+            crate::dimensions::fill(&all, &mut l.dims, &defaults);
+        }
+        if !l.dims.is_empty() || member {
+            let required = (member && revenue && !mirror).then_some("sales");
+            let known = if mirror { &unarchived } else { &all };
+            crate::dimensions::check(known, &l.dims, &format!("lines.{i}.dims"), required, &mut e);
+        }
+    }
+    e.finish()
 }
 
 /// `insert_draft` inside the caller's transaction, returning the new id (a recurring run commits its
@@ -2265,8 +2352,14 @@ async fn vat_rate(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> 
     crate::fx::vat_rate(st, ctx, &input.currency, &date, &mut input.exchange_rate).await
 }
 
-/// Validates and stores a new draft (used by the API and the AI agent).
-pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput) -> AppResult<(Stored, Customer)> {
+/// Validates and stores a new draft (used by the API and the AI agent). `member`: a member entered its lines, so the
+/// dimensions required on sales are needed (`line_accounts`); a draft the app makes for them takes the defaults.
+pub async fn insert_draft(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut input: InvoiceInput,
+    member: bool,
+) -> AppResult<(Stored, Customer)> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
     need_purchases(ctx, &input.kind, true)?;
@@ -2276,6 +2369,7 @@ pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInp
     let customer = customers::load(&st.db, ctx, input.customer_id.unwrap())
         .await
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    line_accounts(st, ctx, &mut input, &customer, member).await?;
     let id = Uuid::now_v7();
     let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), fx_source, ..Default::default() };
     let mut tx = ctx.begin(&st.db).await?;
@@ -2340,6 +2434,7 @@ pub async fn update(
     let customer = customers::load(&st.db, &ctx, input.customer_id.unwrap())
         .await
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    line_accounts(&st, &ctx, &mut input, &customer, true).await?;
     s.doc.input = input;
     s.doc.fx_source = fx_source;
     // Saved against the version the editor read: another member's save since is not overwritten (409).
@@ -2439,6 +2534,8 @@ pub async fn issue_with(
     crate::sanctions::hold_customer(st, ctx, customer.id).await?;
     let principal = load_principal(st, ctx, s.doc.input.principal_id).await?;
     payment_fields(&mut s.doc.input); // a draft saved before the deemed-supply rules or the UAE payment means list
+    // The accounts and dimensions it posts to, as they stand now: the document keeps them (B115, B116).
+    line_accounts(st, ctx, &mut s.doc.input, &customer, false).await?;
     if !s.doc.input.credit() && s.doc.input.due_date.is_none() && !s.doc.input.deemed() {
         let issue =
             v::parse_date(&s.doc.input.issue_date).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;

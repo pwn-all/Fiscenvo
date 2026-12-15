@@ -19,6 +19,7 @@
 	import Budgets from '#lib/components/ledger/Budgets.svelte';
 	import CustomReports from '#lib/components/CustomReports.svelte';
 	import CloseChecklist from '#lib/components/ledger/CloseChecklist.svelte';
+	import Dimensions from '#lib/components/ledger/Dimensions.svelte';
 
 	type Tab = 'reports' | 'custom' | 'budgets' | 'journal' | 'accounts' | 'assets' | 'leases' | 'close' | 'settings';
 	const TABS: Tab[] = ['reports', 'custom', 'budgets', 'journal', 'accounts', 'assets', 'leases', 'close', 'settings'];
@@ -82,6 +83,7 @@
 				<label class="check"><input type="checkbox" checked={settings.framework==='ifrs'} disabled={!isAdmin()} onchange={framework}/><span>{t('fa.ifrs')}</span></label>
 				<p class="small muted">{t('fa.framework')}</p>
 			</section>
+			<Dimensions {cid} />
 			<CloseBooks {cid} closed={settings.books_closed_until} onchange={() => load(cid)} />
 			<FxRevaluation {cid} />
 			<AdjustingEntries {cid} on={settings.adjusting_entries_only} onchange={() => load(cid)} />

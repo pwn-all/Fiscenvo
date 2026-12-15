@@ -20,6 +20,7 @@
 		FILTERS,
 		fieldLabel,
 		rememberCustom,
+		rememberDimensions,
 		outputKeys,
 		starter,
 		valueLabel,
@@ -85,6 +86,7 @@
 			]);
 			[meta, customers, accounts] = [m, cs, as];
 			rememberCustom(await loadFields(c).catch(() => []));
+			rememberDimensions(m.sources.flatMap((s) => s.fields));
 			def = rid === 'new' ? starter(m.sources[0]!) : fromServer(await get<SavedReport>(`/api/companies/${c}/custom-reports/${rid}`));
 			saved = rid === 'new' ? '' : JSON.stringify(def);
 			currencyText = def.filters.currency.join(', ');

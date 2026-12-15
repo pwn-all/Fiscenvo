@@ -230,6 +230,7 @@ pub const TOOLS: &[Tool] = &[
                     "private_percent": { "type": "string", "description": "0-100 share of the owner's private use" },
                     "connected_person": { "type": "boolean", "description": "paid to the owner, a director or their relatives" },
                     "project_id": { "type": "string", "description": "id from list_projects" },
+                    "dims": crate::dimensions::schema(),
                     "credit_note": { "type": "boolean", "description": "a supplier credit note: enter amounts as printed" },
                     "debit_note": { "type": "boolean", "description": "a supplier debit note (an extra invoice raising an earlier one)" },
                     "original_document": { "type": "string", "description": "the supplier invoice a credit or debit note adjusts" },
@@ -450,7 +451,9 @@ fn line_schema() -> Value {
             "hs_code": { "type": "string" },
             "unit_code": { "type": "string", "description": "C62 unit, HUR hour, DAY, H87 piece" },
             "discount_percent": { "type": "string" },
-            "purchase_price": { "type": "string", "description": "margin scheme only: what one unit cost to buy" }
+            "purchase_price": { "type": "string", "description": "margin scheme only: what one unit cost to buy" },
+            "account": { "type": "string", "description": "income account code (4xxx) of the chart; default sales 4000" },
+            "dims": crate::dimensions::schema()
         }),
         &["description", "quantity", "unit_price"],
     )
@@ -488,6 +491,8 @@ fn draft_line(l: &Value, vat: bool) -> invoices::Line {
         discount_percent: s(l, "discount_percent").and_then(|q| q.parse().ok()),
         purchase_price: s(l, "purchase_price").and_then(|q| q.replace(',', "").parse().ok()),
         tax_category: s(l, "tax_category").unwrap_or_else(|| if vat { "S".into() } else { "O".into() }),
+        account: s(l, "account"),
+        dims: crate::dimensions::from_json(&l["dims"]),
         ..Default::default()
     }
 }
@@ -827,7 +832,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let mut invoice = invoice_draft(&input, vat, &today);
                 invoices::sales_fields(st, ctx, None, &mut invoice).await?;
                 let self_billed = invoice.kind == "self_billed";
-                let (inv, customer) = invoices::insert_draft(st, ctx, invoice).await?;
+                let (inv, customer) = invoices::insert_draft(st, ctx, invoice, true).await?;
                 crate::review::consider(st, ctx, "invoice", inv.id, Some("agent")).await?;
                 let t = inv.doc.totals();
                 let what = if self_billed { "self-billed invoice from" } else { "invoice for" };
@@ -853,6 +858,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 data.normalize();
                 let date = data.validate()?;
                 crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
+                Box::pin(crate::ledger::purchase_dims(st, ctx, &mut data, true)).await?;
                 // Boxed, like the other large writes below: this match is polled deep inside assistant turns.
                 // Never a duplicate: a repeated call records nothing twice.
                 let e = Box::pin(expenses::insert(st, ctx, data, date, None, false)).await?;

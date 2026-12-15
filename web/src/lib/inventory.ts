@@ -7,6 +7,8 @@ export type Location = {
 	id: string;
 	main: boolean;
 	name: string;
+	/** Tracking dimension values (B115) of what sells from here and of its stock adjustments, by default. */
+	dims?: Record<string, string>;
 	code?: string | null;
 	address?: string | null;
 	/** The emirate of this establishment: its sales go in that VAT 201 box; none: the company's. */

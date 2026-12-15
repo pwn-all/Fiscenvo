@@ -1889,6 +1889,7 @@ async fn checked_journal(st: &AppState, ctx: &CompanyCtx, mut d: RecurringData) 
     let chart = crate::ledger::Chart::load(st, ctx).await?;
     j.validate(&chart).map_err(|e| prefixed(e, "journal."))?;
     j.refuse_vat_accounts().map_err(|e| prefixed(e, "journal."))?;
+    j.check_dims(st, ctx).await.map_err(|e| prefixed(e, "journal."))?;
     if d.name.trim().is_empty() {
         d.name = j.memo.clone();
     }
@@ -2691,7 +2692,7 @@ async fn run_journal(
             lines: j
                 .lines
                 .iter()
-                .map(|l| crate::ledger::JournalLine { account: l.account.clone(), debit: l.credit, credit: l.debit })
+                .map(|l| crate::ledger::JournalLine { debit: l.credit, credit: l.debit, ..l.clone() })
                 .collect(),
             ..Default::default()
         }),

@@ -33,7 +33,10 @@ session closes), 8000 Corporate Tax. Each bank account of the bank module has it
 …, [BANK.md](BANK.md#ledger)), part of the chart under its name. Admins add custom 4-digit accounts (on a
 code the chart does not show, a bank account's included); the first digit fixes the type (1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
 A purchase (or each of its lines) can book its cost on a custom expense account instead of its category's
-([PURCHASING.md](PURCHASING.md#lines)).
+([PURCHASING.md](PURCHASING.md#lines)), and each invoice line its revenue on an income account of its own (B116: the
+item's sales account by default, else 4000). Income and expense lines carry the tracking dimension values of their
+document line (branch, cost centre, department), and every report can be filtered or split into columns by them
+([DIMENSIONS.md](DIMENSIONS.md)).
 
 ### Accounts reserved for a role
 
@@ -760,7 +763,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET | `/accounts?as_of` | viewer | `Account[]` (`code`, `name`, `type`, `custom`, `role`: the reserved code of an [account reserved for a role](#accounts-reserved-for-a-role), else null; `subtype`, [Account sub-types](#account-sub-types)) with `balance` in the account's natural direction |
 | POST | `/accounts` | admin | `{ code, name, type }` → chart; `422 code: taken` for any code the chart shows (role accounts and bank accounts included) |
 | GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`, `posted`, `approval`, `auto_reversal`) |
-| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `201 { id }`, or `202 { id, approval: "pending" }` when it waits for approval; `422 lines.N.account: vat_account` on 1300 or 2100 ([Journals](#journals)) |
+| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit, dims? }] }` (`dims`: tracking dimension values, [DIMENSIONS.md](DIMENSIONS.md)) → `201 { id }`, or `202 { id, approval: "pending" }` when it waits for approval; `422 lines.N.account: vat_account` on 1300 or 2100 ([Journals](#journals)) |
 | POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }` (`202` when it waits); `409 period_locked` for a date in a closed period (also on create); `409 not_posted` for a journal not approved |
 | POST | `/journals/:id/approve`, `/journals/:id/reject` | admin | `{ comment?, updated_at? }` (a reason to reject) |
 | GET / POST | `/recurring-journals` | viewer / accountant | `{ name?, frequency, interval, start_date, end_date?, max_runs?, reverse, journal: { memo, reference?, lines } }` |
@@ -782,6 +785,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET | `/reports/balance-sheet?as_of&basis` | viewer | `BalanceSheet` (earnings of earlier and current financial years shown separately) |
 | GET | `/reports/trial-balance?as_of&basis` | viewer | `TrialBalance` |
 | GET | `/reports/general-ledger?account&from&to&basis&format` | viewer | opening, lines with running balance and `fcy` (`{ currency, amount }` in the document's currency, on receivable, payable and payment lines), closing; `format=csv\|xlsx\|pdf` for a file |
+| GET | `/reports/by-dimension?dimension&report=pl\|tb\|bs&from&to&basis` | viewer | a column per value of a tracking dimension, the unassigned part and the total ([DIMENSIONS.md](DIMENSIONS.md#reports)); the reports above (and `/postings`) take `dimension` and `value` (a value id or `none`) for one value's figures |
 | GET | `/reports/fx?from&to` | viewer | exchange differences per currency: `{ from, to, total, currencies: [{ currency, realised, unrealised, total, items: [{ date, kind, source_id, reference, amount, gain }] }] }`; gains positive ([Exchange differences](#exchange-differences)) |
 | GET | `/fx-revaluations` | viewer | runs, newest first: `{ id, date, rates, sources, effect }` (`effect`: the gain per currency on its day) |
 | POST | `/fx-revaluations` | accountant | `{ date, rates?: { USD: "3.68" } }` → `201` run; each currency the books hold that day at the rate given, else the Central Bank's (`422 rates.<CUR>: required` when none); `422 date: out_of_range` (future); `409 conflict` (the day has one); `409 period_locked`; `409 no_free_code` (7310) |

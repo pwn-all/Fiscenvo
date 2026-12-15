@@ -229,6 +229,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["custom-fields", "values", object, ..] => {
             crate::custom_fields::object_of(object).map_or(one(Settings), |o| Some(Scope::In(o.area, o.also)))
         }
+        // Tracking dimensions (B115): every area's forms read them; defining them is the settings area.
+        ["dimensions"] if !write => Some(Scope::Shell),
+        ["dimensions", ..] => one(Settings),
         // Automation rules: each rule is checked against its saver's access when saved and when it runs.
         ["custom-fields", ..] | ["automation-rules", ..] => one(Settings),
         // A plugin's buttons and widgets on any page run with this member's access (`tool_allowed` and the
@@ -379,6 +382,7 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "get_exchange_rate" => Some(Scope::Shell),
         // Definitions are read by every area; setting values checks the record's area (custom_fields.rs).
         "get_custom_fields" | "set_custom_fields" => Some(Scope::Shell),
+        "list_dimensions" => Some(Scope::Shell),
         "get_dashboard" => Some(Scope::In(Reports, &[Sales, Purchases])),
         "list_customer_timeline" => Some(Scope::In(Crm, &[Sales])),
         "prepare_payment_justification" => Some(Scope::In(Bank, &[Sales, Crm])),

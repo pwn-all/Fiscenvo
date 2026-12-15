@@ -7,6 +7,8 @@ import type { Address } from './types.ts';
 export type Supplier = {
 	id: string | null;
 	name: string;
+	/** Tracking dimension values its bills take by default (B115). */
+	dims?: Record<string, string>;
 	trn: string | null;
 	email: string | null;
 	country: string;

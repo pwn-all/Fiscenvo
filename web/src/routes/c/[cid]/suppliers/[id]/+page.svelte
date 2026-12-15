@@ -22,6 +22,7 @@
 	import AccountStatement from '#lib/components/AccountStatement.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import CustomFields from '#lib/components/CustomFields.svelte';
+	import DimsPicker from '#lib/components/DimsPicker.svelte';
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import PaymentTermsField from '#lib/components/PaymentTermsField.svelte';
@@ -45,6 +46,7 @@
 		iban: '',
 		bic: '',
 		custom_fields: {} as Values,
+		dims: {} as Record<string, string>,
 		payment_terms: null as PaymentTerms | null,
 		address: null as Address | null,
 		offices: [] as Office[],
@@ -78,6 +80,7 @@
 				iban: s.iban ?? '',
 				bic: s.bic ?? '',
 				custom_fields: { ...(s.custom_fields ?? {}) },
+				dims: { ...(s.dims ?? {}) },
 				payment_terms: s.payment_terms ?? null,
 				address: s.address ? { ...s.address } : null,
 				offices: (s.offices ?? []).map((o) => ({ label: o.label, address: { ...o.address } })),
@@ -114,6 +117,7 @@
 				iban: blank(form.iban),
 				bic: blank(form.bic),
 				custom_fields: $state.snapshot(form.custom_fields),
+				dims: $state.snapshot(form.dims),
 				payment_terms: $state.snapshot(form.payment_terms),
 				address: form.address ? { ...$state.snapshot(form.address), country: form.country } : null,
 				offices: $state.snapshot(form.offices),
@@ -180,6 +184,7 @@
 				</div>
 				{#key supplier.id}<PaymentTermsField id="sup-terms" bind:value={form.payment_terms} hint={t('terms.supplier_hint')} error={errors['payment_terms.days']} />{/key}
 				<Field id="sup-einv" label={t('sup.einvoicing_since')} type="date" bind:value={form.einvoicing_since} optional hint={t('sup.einvoicing_since_hint')} error={errors.einvoicing_since} readonly={!write} />
+				<div class="grid c2 sup-dims"><DimsPicker {cid} id="sup-dims" bind:value={form.dims} disabled={!write} error={errors.dims} /></div>
 				{#if write}<CustomFields {cid} record="supplier" bind:values={form.custom_fields} {errors} idp="sup-cf" />{/if}
 
 				<fieldset class="stack tight section" disabled={!write}>
@@ -327,6 +332,9 @@
 </div>
 
 <style>
+	.sup-dims:empty {
+		display: none;
+	}
 	.two {
 		display: grid;
 		gap: var(--s2);

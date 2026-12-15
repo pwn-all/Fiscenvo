@@ -186,6 +186,8 @@ export type Company = {
 };
 
 export type Customer = {
+	/** Tracking dimension values its invoice lines take by default (B115). */
+	dims?: Record<string, string>;
 	whatsapp_consent?: { phone: string; date: string; language: 'en' | 'ar' };
 	/** On GET: invoices paid beyond their total and not refunded (a credit on the customer). */
 	overpaid?: { invoice_id: string; number: string | null; currency: string; amount: string }[];
@@ -329,6 +331,10 @@ export type Line = {
 	retention?: boolean;
 	/** Bills the retention released of this earlier invoice (no revenue again). */
 	retention_of?: string | null;
+	/** The income account its revenue is booked to (B116); none: sales 4000, or its item's sales account. */
+	account?: string | null;
+	/** Tracking dimension values (B115): value id → percent. */
+	dims?: Record<string, string>;
 };
 
 /** Retention a customer holds back (docs/SALES-ORDERS.md "Retention"): upfront (VAT now, released without VAT) or
@@ -783,6 +789,8 @@ export type PurchaseLine = {
 	project_id?: string | null;
 	deductibility?: string | null;
 	employee_benefit?: EmployeeBenefit | null;
+	/** Tracking dimension values of its cost (B115); none: the document's. */
+	dims?: Record<string, string>;
 };
 /** A payment of a bill, or credit applied to it (docs/PURCHASING.md "Bills and payments"). */
 export type BillPayment = {
@@ -849,6 +857,8 @@ export type ExpenseInput = {
 	account?: string | null;
 	/** The document's lines when it has more than one (each with its own VAT treatment and account). */
 	lines?: PurchaseLine[];
+	/** Tracking dimension values of its cost (B115). */
+	dims?: Record<string, string>;
 	employee_benefit?: EmployeeBenefit | null;
 	/** The day the tax invoice was received, when later than its date: input tax is recovered from then. */
 	received_on?: string | null;

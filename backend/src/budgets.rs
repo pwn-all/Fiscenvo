@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::agent::ChatAction;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::dimensions::Filter;
 use crate::error::{AppError, AppResult};
 use crate::ledger::{self, Account, AccountType, Basis, Books};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
@@ -31,6 +32,10 @@ pub struct BudgetData {
     /// P&L account code → 12 monthly amounts from the first month of the year, positive for income
     /// and for costs (like the P&L).
     pub lines: BTreeMap<String, Vec<Decimal>>,
+    /// A budget of one tracking dimension value (B115: a branch's, a cost centre's): its actuals are that value's
+    /// share of the books (`dimensions::Filter`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_id: Option<Uuid>,
 }
 
 struct Stored {
@@ -55,7 +60,7 @@ impl Stored {
         json!({
             "id": self.id, "name": self.data.name, "start": self.start.to_string(), "is_default": self.is_default,
             "lines": self.data.lines, "income": income, "costs": costs, "profit": income - costs,
-            "updated_at": rfc3339(self.updated_at),
+            "value_id": self.data.value_id, "updated_at": rfc3339(self.updated_at),
         })
     }
 }
@@ -107,9 +112,13 @@ fn month_range(start: Date, i: usize) -> (Date, Date) {
     (add_months(start, i), add_months(start, i + 1) - Duration::days(1))
 }
 
-/// Actual P&L amounts by account for each of the 12 months of the year starting on `start`.
-fn actuals(books: &Books, start: Date, basis: Basis) -> Vec<BTreeMap<String, Decimal>> {
-    let postings = books.postings(basis);
+/// Actual P&L amounts by account for each of the 12 months of the year starting on `start`, of one dimension value
+/// when `filter` names it.
+fn actuals(books: &Books, start: Date, basis: Basis, filter: Option<&Filter>) -> Vec<BTreeMap<String, Decimal>> {
+    let postings = match filter {
+        Some(f) => f.apply(books.postings(basis)),
+        None => books.postings(basis),
+    };
     (0..12)
         .map(|i| {
             let (from, to) = month_range(start, i);
@@ -230,8 +239,8 @@ fn current_month(start: Date, today: Date) -> usize {
     (0..12).rev().find(|i| month_range(start, *i).0 <= today).unwrap_or(0)
 }
 
-fn report(books: &Books, b: &Stored, basis: Basis, view: &str, month: Option<usize>) -> Value {
-    let actual = actuals(books, b.start, basis);
+fn report(books: &Books, b: &Stored, basis: Basis, view: &str, month: Option<usize>, filter: Option<&Filter>) -> Value {
+    let actual = actuals(books, b.start, basis, filter);
     let m = month.unwrap_or_else(|| current_month(b.start, invoices::today()));
     let range = view_range(view, m);
     let account = |code: &str| {
@@ -268,6 +277,8 @@ pub struct BudgetIn {
     pub lines: BTreeMap<String, Vec<Decimal>>,
     /// Fill the budget from last year's actuals changed by this percentage (ignores `lines`).
     pub from_actuals_percent: Option<Decimal>,
+    /// A tracking dimension value the budget is for (B115).
+    pub value_id: Option<Uuid>,
 }
 
 /// Checks the input and returns the year start and the lines to store (all-zero lines dropped).
@@ -308,6 +319,10 @@ async fn validate(st: &AppState, ctx: &CompanyCtx, req: &mut BudgetIn) -> AppRes
                 e.decimal(&format!("lines.{code}.{i}"), *amount, -limit, limit, 2);
             }
         }
+    }
+    let all = crate::dimensions::load(st, ctx).await?;
+    if req.value_id.is_some_and(|v| crate::dimensions::filter_of(&all, v).is_none()) {
+        e.add("value_id", "invalid");
     }
     e.finish()?;
     req.lines.retain(|_, months| months.iter().any(|a| !a.is_zero()));
@@ -362,11 +377,13 @@ pub async fn create_budget(st: &AppState, ctx: &CompanyCtx, mut req: BudgetIn) -
     let start = validate(st, ctx, &mut req).await?;
     if let Some(percent) = req.from_actuals_percent {
         let books = Books::load(st, ctx).await?;
-        let basis = ledger::settings(st, ctx).await?.basis;
-        req.lines = from_actuals(&actuals(&books, add_months(start, -12), basis), percent);
+        let s = ledger::settings(st, ctx).await?;
+        let filter = req.value_id.and_then(|v| crate::dimensions::filter_of(&s.dimensions, v));
+        req.lines = from_actuals(&actuals(&books, add_months(start, -12), s.basis, filter.as_ref()), percent);
     }
     let id = Uuid::now_v7();
-    save(st, ctx, id, start, req.is_default, &BudgetData { name: req.name, lines: req.lines }).await?;
+    let data = BudgetData { name: req.name, lines: req.lines, value_id: req.value_id };
+    save(st, ctx, id, start, req.is_default, &data).await?;
     ctx.audit(&st.db, "budget.created", json!({ "budget_id": id })).await;
     Ok(id)
 }
@@ -401,7 +418,8 @@ async fn update(
     load(&st, &ctx, id).await?;
     req.from_actuals_percent = None;
     let start = validate(&st, &ctx, &mut req).await?;
-    save(&st, &ctx, id, start, req.is_default, &BudgetData { name: req.name, lines: req.lines }).await?;
+    let data = BudgetData { name: req.name, lines: req.lines, value_id: req.value_id };
+    save(&st, &ctx, id, start, req.is_default, &data).await?;
     ctx.audit(&st.db, "budget.updated", json!({ "budget_id": id })).await;
     let b = load(&st, &ctx, id).await?;
     Ok(Json(b.to_json(&chart(&st, &ctx).await?)))
@@ -449,7 +467,14 @@ async fn report_inner(st: &AppState, ctx: &CompanyCtx, b: &Stored, q: ReportQuer
         None => ledger::settings(st, ctx).await?.basis,
     };
     let books = Books::load(st, ctx).await?;
-    Ok(report(&books, b, basis, &view, q.month.map(|m| m - 1)))
+    let filter = match b.data.value_id {
+        Some(v) => Some(
+            crate::dimensions::filter_of(&crate::dimensions::load(st, ctx).await?, v)
+                .ok_or_else(AppError::not_found)?,
+        ),
+        None => None,
+    };
+    Ok(report(&books, b, basis, &view, q.month.map(|m| m - 1), filter.as_ref()))
 }
 
 async fn report_route(
@@ -563,6 +588,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     is_default: false,
                     lines: BTreeMap::new(),
                     from_actuals_percent: Some(percent.ok_or_else(|| AppError::field("percent", "invalid"))?),
+                    value_id: None,
                 };
                 let id = create_budget(st, ctx, req).await?;
                 let summary =

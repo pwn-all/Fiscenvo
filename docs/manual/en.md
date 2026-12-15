@@ -1456,6 +1456,28 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
 
 Stock movements, landed costs, assembly orders and their cancellation are refused for dates in a closed period.
 
+### 5.11 Branches, cost centres and income accounts
+
+To see the profit of each shop, branch, cost centre or department, an owner or admin opens **Accounting → Settings →
+Tracking dimensions** and adds a dimension (for example **Branch**) with its values (**Deira**, **Dubai Marina**). Up
+to four dimensions can be in use; tick where a value is **required** (sales documents, purchases, journals, bank
+lines). Values are never deleted: archive one you no longer use, and earlier records keep it.
+
+- **On documents.** Invoice, purchase, journal and bank lines show a field per dimension. Choose a value, or
+  **Share by percent…** to split one line between values (rent 60% Deira, 40% Dubai Marina; the shares must add up
+  to 100%). Lines you leave empty take the defaults of the item, then the customer or supplier, then the stock
+  location (so the till's sales take their shop's branch). Employees, fixed assets and leases have defaults too: a pay
+  run keeps each employee's values of the day it is made.
+- **Reports.** In **Accounting → Reports** choose a **Dimension**, then a value, **Unassigned**, or **A column per
+  value**: the profit and loss, trial balance or balance sheet with a column per value, the unassigned part and the
+  total. The columns always add up to the whole company; balances and VAT are never changed by a dimension.
+- **Budgets.** When creating a budget choose **Budget for** a value: its actual figures are that value's.
+- **Custom reports.** Group ledger postings by a dimension.
+- **Income accounts.** Add income accounts in **Accounting → Accounts** (for example 4010 Shop sales). Give an item
+  its **Sales account**, or choose the **Income account** of an invoice line: its revenue posts there instead of 4000
+  Sales. Invoices already issued keep their accounts, and a credit note takes revenue back where its invoice booked
+  it. Details: [DIMENSIONS.md](../DIMENSIONS.md).
+
 ---
 
 ## 6. VAT return preparation and approval

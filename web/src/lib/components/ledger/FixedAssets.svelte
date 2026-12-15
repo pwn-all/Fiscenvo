@@ -11,6 +11,7 @@
 	import { accountName, type Account, type CapitalScheme, type AssetChange, type AssetClass, type FixedAsset } from '#lib/ledger.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import DimsPicker from '#lib/components/DimsPicker.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Amount from '#lib/components/Amount.svelte';
 	import History from '#lib/components/History.svelte';
@@ -74,14 +75,14 @@
 	});
 
 	// Add / edit ------------------------------------------------------------------------------
-	type Form = { name: string; acquired: string; cost: string; residual: string; useful_life_months: string; paid_from: string; disposed: boolean; disposed_on: string; proceeds: string; notes: string; cas: boolean; building: boolean; first_use: string; input_tax: string; initial_percent: string; uses: CapitalScheme['uses']; disposal: string; transferred: string; continues: string };
+	type Form = { name: string; acquired: string; cost: string; residual: string; useful_life_months: string; paid_from: string; disposed: boolean; disposed_on: string; proceeds: string; notes: string; dims: Record<string, string>; cas: boolean; building: boolean; first_use: string; input_tax: string; initial_percent: string; uses: CapitalScheme['uses']; disposal: string; transferred: string; continues: string };
 	let open = $state(false);
 	let editing = $state<FixedAsset | null>(null);
 	let f = $state<Form>(blank());
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 	function blank(): Form {
-		return { name: '', acquired: today(), cost: '', residual: '0', useful_life_months: '36', paid_from: '1010', disposed: false, disposed_on: today(), proceeds: '0', notes: '', ...scheme(null) };
+		return { name: '', acquired: today(), cost: '', residual: '0', useful_life_months: '36', paid_from: '1010', disposed: false, disposed_on: today(), proceeds: '0', notes: '', dims: {}, ...scheme(null) };
 	}
 	function scheme(c: CapitalScheme | null | undefined) {
 		return { cas: !!c, building: !!c?.building, first_use: c?.first_use ?? '', input_tax: c?.input_tax ?? '', initial_percent: c?.initial_percent ?? '', uses: (c?.uses ?? []).map((u) => ({ ...u })), disposal: c?.disposal ?? '', transferred: c?.transferred ?? '', continues: c?.continues ? String(c.continues) : '' };
@@ -105,6 +106,7 @@
 					disposed_on: a.disposed ?? today(),
 					proceeds: a.proceeds,
 					notes: a.notes ?? '',
+					dims: { ...(a.dims ?? {}) },
 					...scheme(a.capital_scheme)
 				}
 			: blank();
@@ -136,6 +138,7 @@
 			disposed: f.disposed && !sold ? f.disposed_on : undefined,
 			proceeds: f.disposed && !sold ? f.proceeds || '0' : undefined,
 			notes: f.notes || undefined,
+			dims: f.dims,
 			capital_scheme: f.cas
 				? {
 						building: f.building,
@@ -273,6 +276,7 @@
 				<Field id="fa-cost" label={t('lg.assets.cost')} bind:value={f.cost} inputmode="decimal" dir="ltr" error={errors.cost} readonly={fromExpense} disabled={frozen} />
 				<Field id="fa-residual" label={t('lg.assets.residual')} bind:value={f.residual} inputmode="decimal" dir="ltr" error={errors.residual} hint={t('lg.assets.residual_hint')} disabled={frozen} />
 				<Field id="fa-life" label={t('lg.assets.life')} bind:value={f.useful_life_months} inputmode="numeric" dir="ltr" error={errors.useful_life_months} readonly={fromExpense} disabled={frozen} />
+				<DimsPicker {cid} id="fa-dims" bind:value={f.dims} error={errors.dims} />
 				{#if !fromExpense}
 					<Field id="fa-paid" label={t('lg.assets.paid_from')} bind:value={f.paid_from} options={accounts.map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` }))} error={errors.paid_from} disabled={frozen} />
 				{/if}

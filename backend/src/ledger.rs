@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::agent::ChatAction;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::dimensions::Dims;
 use crate::error::{AppError, AppResult};
 use crate::expenses::{self, StoredExpense};
 use crate::invoices::{self, Stored};
@@ -325,6 +326,10 @@ pub struct PostLine {
     /// report shows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fcy: Option<Fcy>,
+    /// The tracking dimension values of an income or expense line (B115, `dimensions`): the reports filter or split by
+    /// them; balances never depend on them.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: Dims,
 }
 
 /// An amount in another currency than AED, unsigned like the line's debit or credit.
@@ -336,10 +341,15 @@ pub struct Fcy {
 
 impl PostLine {
     pub fn debit(account: &str, amount: Decimal) -> Self {
-        Self { account: account.into(), debit: amount, credit: Decimal::ZERO, fcy: None }
+        Self { account: account.into(), debit: amount, credit: Decimal::ZERO, fcy: None, dims: Dims::new() }
     }
     pub fn credit(account: &str, amount: Decimal) -> Self {
-        Self { account: account.into(), debit: Decimal::ZERO, credit: amount, fcy: None }
+        Self { account: account.into(), debit: Decimal::ZERO, credit: amount, fcy: None, dims: Dims::new() }
+    }
+    /// The same line in these dimension values.
+    pub fn with_dims(mut self, dims: &Dims) -> Self {
+        self.dims.clone_from(dims);
+        self
     }
     /// The same line with its amount in `currency` (nothing for AED).
     fn fcy(mut self, currency: &str, amount: Decimal) -> Self {
@@ -406,6 +416,9 @@ pub struct LedgerSettings {
     /// Sub-types the company chose (code → sub-type; B114): where it differs from `default_subtype`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub subtypes: BTreeMap<String, String>,
+    /// Tracking dimensions (B115, `dimensions`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dimensions: Vec<crate::dimensions::Dimension>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -496,9 +509,48 @@ pub(crate) async fn full_chart(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettin
     Ok(statements::chosen(all, s))
 }
 
+/// The tracking dimensions of a purchase (B115): a document naming none takes its supplier's (its lines naming none
+/// take the document's, `ExpenseData::parts`); every value active, and with `member` (a member enters it) each line
+/// of a cost names the dimensions required on purchases (`422 lines.N.dims: required`, or `dims` for one line).
+pub async fn purchase_dims(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    d: &mut expenses::ExpenseData,
+    member: bool,
+) -> AppResult<()> {
+    let all = crate::dimensions::load(st, ctx).await?;
+    if all.is_empty() && d.dims.is_empty() && d.lines.iter().all(|l| l.dims.is_empty()) {
+        return Ok(());
+    }
+    if d.dims.is_empty() && !all.is_empty() {
+        let suppliers = crate::suppliers::load_all(st, ctx).await?;
+        let p = match d.supplier_id {
+            Some(id) => suppliers.iter().find(|p| p.id == id),
+            None => crate::suppliers::payee(&suppliers, d.supplier_trn.as_deref(), &d.supplier_name),
+        };
+        if let Some(p) = p {
+            crate::dimensions::fill(&all, &mut d.dims, &[&p.data.dims]);
+        }
+    }
+    // An advance is money held, no cost: nothing to require of it.
+    let required = (member && d.category != "supplier_advance").then_some("purchases");
+    let mut e = Errors::default();
+    if d.lines.is_empty() {
+        crate::dimensions::check(&all, &d.dims, "dims", required, &mut e);
+    } else {
+        crate::dimensions::check(&all, &d.dims, "dims", None, &mut e);
+        for (i, l) in d.lines.iter().enumerate() {
+            let dims = if l.dims.is_empty() { &d.dims } else { &l.dims };
+            crate::dimensions::check(&all, dims, &format!("lines.{i}.dims"), required, &mut e);
+        }
+    }
+    e.finish()
+}
+
 /// Checks the accounts a purchase names (each an expense account of the chart). A line of a role category without one
 /// books to the company's account of that role (`with_role_accounts`), which needs a code (`role_code_for`).
 pub async fn check_accounts(st: &AppState, ctx: &CompanyCtx, d: &mut expenses::ExpenseData) -> AppResult<()> {
+    purchase_dims(st, ctx, d, false).await?;
     if let Some(id) = d.lease_id {
         leases::check_bill(st, ctx, d, id).await?;
     }
@@ -583,7 +635,7 @@ impl Chart {
     pub(crate) async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
         Ok(Self::of(full_chart(st, ctx, &settings(st, ctx).await?).await?))
     }
-    fn get(&self, code: &str) -> Account {
+    pub(crate) fn get(&self, code: &str) -> Account {
         self.0
             .get(code)
             .cloned()
@@ -1093,21 +1145,34 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
             }
             doc.push(PostLine::credit(acct::DUE_TO_PRINCIPALS, held));
             let net = net + advance - asset_net - held + r.left_off - r.released;
-            match revenue_schedule(s, booked, net).filter(|_| !agent && !s.doc.input.deposit) {
+            // Revenue by each line's income account and dimensions (B115, B116); an agent's or an advance's is a
+            // liability, booked whole as before.
+            let ours = !agent && !s.doc.input.deposit;
+            match revenue_schedule(s, booked, net).filter(|_| ours) {
+                None if ours => doc.extend(revenue_lines(apportion(net, &revenue_groups(s, &t)))),
                 None => doc.push(PostLine::credit(accrual_revenue, net)),
                 Some(schedule) => {
-                    let before: Decimal = schedule.iter().filter(|(d, _)| *d < booked).map(|x| x.1).sum();
+                    // Each account's and dimension's revenue over the same days, one entry a month.
+                    let parts: Vec<(Group, Schedule)> = apportion(net, &revenue_groups(s, &t))
+                        .into_iter()
+                        .map(|(key, x)| (key, revenue_schedule(s, booked, x).unwrap_or_default()))
+                        .collect();
+                    let before: Decimal =
+                        parts.iter().flat_map(|(_, p)| p).filter(|(d, _)| *d < booked).map(|x| x.1).sum();
                     doc.push(PostLine::credit(acct::ACCRUED_INCOME, before));
                     doc.push(PostLine::credit(acct::DEFERRED_REVENUE, net - before));
-                    for (d, amount) in schedule {
+                    for (k, (d, _)) in schedule.into_iter().enumerate() {
                         let contra = if d < booked { acct::ACCRUED_INCOME } else { acct::DEFERRED_REVENUE };
+                        let month: Vec<(Group, Decimal)> = parts.iter().map(|(key, p)| (key.clone(), p[k].1)).collect();
+                        let mut lines = vec![PostLine::debit(contra, month.iter().map(|x| x.1).sum())];
+                        lines.extend(revenue_lines(month));
                         out.push(entry(
                             d,
                             "revenue_recognition",
                             s.id,
                             &reference,
                             &format!("Revenue earned: {memo}"),
-                            vec![PostLine::debit(contra, amount), PostLine::credit(acct::SALES, amount)],
+                            lines,
                         ));
                     }
                 }
@@ -1167,6 +1232,10 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
             // up to the sales of the whole.
             let (mut received, mut booked, mut other_booked) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
             let mut held_booked = Decimal::ZERO;
+            // Revenue so far shared by the lines' accounts and dimensions (B115, B116): each receipt books what its
+            // running total adds to each share, so the shares end as the accrual basis has them.
+            let groups = if agent { Vec::new() } else { revenue_groups(s, &t) };
+            let (mut revenue_so_far, mut shared) = (Decimal::ZERO, Vec::<Decimal>::new());
             for m in receipts {
                 let aed = m.aed;
                 let earned = aed.min(open);
@@ -1181,27 +1250,83 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                 // What it collected for others, in the same share.
                 let owed = if gross.is_zero() { Decimal::ZERO } else { round2(received * held / gross) - held_booked };
                 held_booked += owed;
-                let p = entry(
-                    m.date,
-                    kind,
-                    s.id,
-                    &reference,
-                    &format!("{memo}: {who}"),
-                    vec![
-                        PostLine::debit(m.account, m.money).fcy(currency, m.amount),
-                        PostLine::credit(revenue, sales - other - owed),
-                        PostLine::credit(acct::OTHER_INCOME, other),
-                        PostLine::credit(acct::DUE_TO_PRINCIPALS, owed),
-                        PostLine::credit(acct::VAT_OUTPUT, earned - sales),
-                        PostLine::credit(acct::RECEIVABLES, aed - earned),
-                        m.fx_line(true),
-                    ],
-                );
+                let mut lines = vec![PostLine::debit(m.account, m.money).fcy(currency, m.amount)];
+                if agent {
+                    lines.push(PostLine::credit(revenue, sales - other - owed));
+                } else {
+                    revenue_so_far += sales - other - owed;
+                    let now = apportion(revenue_so_far, &groups);
+                    shared.resize(now.len(), Decimal::ZERO);
+                    let parts =
+                        now.into_iter().zip(&mut shared).map(|((key, x), done)| (key, x - std::mem::replace(done, x)));
+                    lines.extend(revenue_lines(parts.collect()));
+                }
+                lines.extend([
+                    PostLine::credit(acct::OTHER_INCOME, other),
+                    PostLine::credit(acct::DUE_TO_PRINCIPALS, owed),
+                    PostLine::credit(acct::VAT_OUTPUT, earned - sales),
+                    PostLine::credit(acct::RECEIVABLES, aed - earned),
+                    m.fx_line(true),
+                ]);
+                let p = entry(m.date, kind, s.id, &reference, &format!("{memo}: {who}"), lines);
                 out.push(if credit_note { flipped(p) } else { p });
             }
         }
     }
     out
+}
+
+/// An income or expense account with the tracking dimension values of what it books (B115, B116).
+type Group = (String, Dims);
+/// Amounts by the day they are booked on.
+type Schedule = Vec<(Date, Decimal)>;
+
+/// The lines of a document that book revenue (no deposit deducted, asset sold or retention), by income account (sales
+/// unless the line names one, B116) and tracking dimensions (B115), each group weighted by its lines' net in AED.
+fn revenue_groups(s: &Stored, t: &crate::calc::Totals) -> Vec<(Group, Decimal)> {
+    let mut out: Vec<(Group, Decimal)> = Vec::new();
+    for (l, lt) in s.doc.input.lines.iter().zip(&t.lines) {
+        if l.deposit_id.is_some() || l.asset_id.is_some() || l.retention || l.retention_of.is_some() {
+            continue;
+        }
+        let key = (l.account.clone().unwrap_or_else(|| acct::SALES.into()), l.dims.clone());
+        match out.iter_mut().find(|(k, _)| *k == key) {
+            Some(x) => x.1 += lt.net_aed,
+            None => out.push((key, lt.net_aed)),
+        }
+    }
+    out
+}
+
+/// `total` (a document's revenue, with its allowances and charges) shared over `groups` by their weights, each share
+/// rounded and the largest weight taking what is left so they add up to it (a document-level discount falls on every
+/// line in proportion, IFRS 15.81). One group, or weights cancelling out: all of it in one, sales without dimensions
+/// when there is none, so a document of earlier days posts as it always did.
+fn apportion(total: Decimal, groups: &[(Group, Decimal)]) -> Vec<(Group, Decimal)> {
+    let weight: Decimal = groups.iter().map(|g| g.1).sum();
+    if groups.len() < 2 || weight.is_zero() {
+        let key = match groups {
+            [one] => one.0.clone(),
+            _ => (acct::SALES.into(), Dims::new()),
+        };
+        return vec![(key, total)];
+    }
+    let mut out: Vec<(Group, Decimal)> = groups.iter().map(|(k, w)| (k.clone(), round2(total * w / weight))).collect();
+    let largest = (0..groups.len()).max_by_key(|&i| groups[i].1.abs()).unwrap_or(0);
+    let rest = total - out.iter().map(|x| x.1).sum::<Decimal>();
+    out[largest].1 += rest;
+    out
+}
+
+/// Revenue credited by account and dimensions; with several, a share below zero (a discount line of its own) is a debit.
+fn revenue_lines(shares: Vec<(Group, Decimal)>) -> Vec<PostLine> {
+    let one = shares.len() == 1;
+    shares
+        .into_iter()
+        .map(|((account, dims), x)| {
+            (if one { PostLine::credit(&account, x) } else { signed(&account, -x) }).with_dims(&dims)
+        })
+        .collect()
 }
 
 /// Retention of a document in AED (B151, accrual basis): withheld upfront (`upfront`, in its currency `upfront_fcy`), a
@@ -1329,20 +1454,21 @@ fn paid_from(d: &crate::expenses::ExpenseData) -> &str {
 /// Cost of an expense in AED: net plus the VAT that cannot be recovered. Residual input tax waits in 1300 until
 /// the VAT period's apportionment (`recovery::postings`); a release from customs suspension adds no goods again.
 pub fn expense_cost(e: &StoredExpense) -> Decimal {
-    part_costs(&e.data).iter().map(|(_, c)| *c).sum()
+    part_costs(&e.data).iter().map(|(_, _, c)| *c).sum()
 }
 
-/// The cost of each line by the account it is booked to (lines sharing an account added up, in line order).
-fn part_costs(d: &crate::expenses::ExpenseData) -> Vec<(String, Decimal)> {
-    let mut out: Vec<(String, Decimal)> = Vec::new();
+/// The cost of each line by the account it is booked to and its tracking dimensions (B115; lines sharing both added
+/// up, in line order).
+fn part_costs(d: &crate::expenses::ExpenseData) -> Vec<(String, Dims, Decimal)> {
+    let mut out: Vec<(String, Dims, Decimal)> = Vec::new();
     for p in d.parts() {
         let t = p.totals();
         let goods = if p.customs_release { Decimal::ZERO } else { t.net_aed };
         let cost = goods + t.vat_aed - t.recoverable_vat_aed - t.residual_vat_aed;
         let account = p.cost_account();
-        match out.iter_mut().find(|(a, _)| *a == account) {
-            Some(x) => x.1 += cost,
-            None => out.push((account, cost)),
+        match out.iter_mut().find(|(a, dims, _)| *a == account && *dims == p.dims) {
+            Some(x) => x.2 += cost,
+            None => out.push((account, p.dims, cost)),
         }
     }
     out
@@ -1477,11 +1603,11 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     let t = d.totals();
     let mut costs = part_costs(d);
     if basis == Basis::Cash && d.lease_id.is_some() {
-        for (account, _) in &mut costs {
+        for (account, _, _) in &mut costs {
             *account = expense_account("rent").into();
         }
     }
-    let cost: Decimal = costs.iter().map(|c| c.1).sum();
+    let cost: Decimal = costs.iter().map(|c| c.2).sum();
     let memo = format!("{}: {}", d.supplier_name, d.description);
     let money = paid_from(d);
     // Self-assessed VAT is owed to the FTA, not paid to the supplier (`total_aed` leaves it out).
@@ -1505,7 +1631,7 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
             return cash_bill(e, costs, input, self_assessed, to_pay, &reference, &memo);
         }
         // Everything, capital purchases included, is a cost of the day it is paid.
-        lines.extend(costs.iter().map(|(a, c)| PostLine::debit(a, *c)));
+        lines.extend(costs.iter().map(|(a, dims, c)| PostLine::debit(a, *c).with_dims(dims)));
         lines.push(PostLine::credit(money, to_pay));
         return vec![entry(paid, "expense", e.id, &reference, &memo, lines)];
     }
@@ -1515,20 +1641,21 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     if d.capitalize {
         lines.push(PostLine::debit(d.asset_class.as_ref().map_or(acct::FIXED_ASSETS, |c| &c.cost_account), cost));
     } else if let Some((start, end)) = spread_over {
-        // Each account's cost over the period by days, one entry a month.
-        let schedules: Vec<(&str, Vec<(Date, Decimal)>)> =
-            costs.iter().map(|(a, c)| (a.as_str(), spread(*c, start, end))).collect();
-        let before: Decimal = schedules.iter().flat_map(|(_, s)| s).filter(|(w, _)| *w < date).map(|x| x.1).sum();
+        // Each account's (and dimension's) cost over the period by days, one entry a month.
+        let schedules: Vec<(&str, &Dims, Schedule)> =
+            costs.iter().map(|(a, dims, c)| (a.as_str(), dims, spread(*c, start, end))).collect();
+        let before: Decimal = schedules.iter().flat_map(|(_, _, s)| s).filter(|(w, _)| *w < date).map(|x| x.1).sum();
         lines.push(PostLine::debit(acct::ACCRUED_EXPENSES, before));
         lines.push(PostLine::debit(acct::PREPAID, cost - before));
-        for (k, (when, _)) in schedules[0].1.iter().enumerate() {
+        for (k, (when, _)) in schedules[0].2.iter().enumerate() {
             let contra = if *when < date { acct::ACCRUED_EXPENSES } else { acct::PREPAID };
-            let mut month: Vec<PostLine> = schedules.iter().map(|(a, s)| PostLine::debit(a, s[k].1)).collect();
-            month.push(PostLine::credit(contra, schedules.iter().map(|(_, s)| s[k].1).sum()));
+            let mut month: Vec<PostLine> =
+                schedules.iter().map(|(a, dims, s)| PostLine::debit(a, s[k].1).with_dims(dims)).collect();
+            month.push(PostLine::credit(contra, schedules.iter().map(|(_, _, s)| s[k].1).sum()));
             out.push(entry(*when, "expense_recognition", e.id, &reference, &format!("Cost incurred: {memo}"), month));
         }
     } else {
-        lines.extend(costs.iter().map(|(a, c)| PostLine::debit(a, *c)));
+        lines.extend(costs.iter().map(|(a, dims, c)| PostLine::debit(a, *c).with_dims(dims)));
     }
     if bill {
         let currency = d.currency.as_str();
@@ -1559,17 +1686,17 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
 /// rounding leaves goes to the largest cost, and the payment that settles the bill takes what is left of each.
 fn cash_bill(
     e: &StoredExpense,
-    costs: Vec<(String, Decimal)>,
+    costs: Vec<(String, Dims, Decimal)>,
     input: Decimal,
     self_assessed: Decimal,
     to_pay: Decimal,
     reference: &str,
     memo: &str,
 ) -> Vec<Posting> {
-    let largest = (0..costs.len()).max_by_key(|&i| costs[i].1.abs()).unwrap_or(0);
+    let largest = (0..costs.len()).max_by_key(|&i| costs[i].2.abs()).unwrap_or(0);
     let mut parts = costs;
-    parts.push((acct::VAT_INPUT.into(), input));
-    parts.push((acct::VAT_OUTPUT.into(), -self_assessed));
+    parts.push((acct::VAT_INPUT.into(), Dims::new(), input));
+    parts.push((acct::VAT_OUTPUT.into(), Dims::new(), -self_assessed));
     let mut booked = vec![Decimal::ZERO; parts.len()];
     let mut paid = Decimal::ZERO;
     let mut out = Vec::new();
@@ -1578,11 +1705,12 @@ fn cash_bill(
         let mut shares: Vec<Decimal> = parts
             .iter()
             .zip(&booked)
-            .map(|((_, whole), done)| (if paid >= to_pay { *whole } else { round2(*whole * paid / to_pay) }) - done)
+            .map(|((_, _, whole), done)| (if paid >= to_pay { *whole } else { round2(*whole * paid / to_pay) }) - done)
             .collect();
         let rest = aed - shares.iter().sum::<Decimal>();
         shares[largest] += rest;
-        let mut lines: Vec<PostLine> = parts.iter().zip(&shares).map(|((a, _), x)| signed(a, *x)).collect();
+        let mut lines: Vec<PostLine> =
+            parts.iter().zip(&shares).map(|((a, dims, _), x)| signed(a, *x).with_dims(dims)).collect();
         lines.push(PostLine::credit(&account, money));
         lines.push(signed(acct::FX_DIFFERENCES, money - aed));
         for (b, x) in booked.iter_mut().zip(&shares) {
@@ -1605,7 +1733,9 @@ pub fn input_vat_postings(e: &StoredExpense, suspended: &str) -> Vec<Posting> {
     let d = &e.data;
     // A capital purchase's too: the register keeps the cost of its tax point (`expense_asset`), so 1500 stays equal to
     // it and a disposal clears it.
-    let cost = d.parts().first().map_or_else(|| d.cost_account(), |p| p.cost_account());
+    let first = d.parts().into_iter().next();
+    let cost = first.as_ref().map_or_else(|| d.cost_account(), |p| p.cost_account());
+    let dims = first.map(|p| p.dims).unwrap_or_default();
     let reference = d.document_number.clone().unwrap_or_default();
     e.input_vat_changes()
         .into_iter()
@@ -1620,7 +1750,7 @@ pub fn input_vat_postings(e: &StoredExpense, suspended: &str) -> Vec<Posting> {
             };
             let lines = vec![
                 signed(suspended, c.suspended),
-                signed(&cost, -c.cost),
+                signed(&cost, -c.cost).with_dims(&dims),
                 signed(acct::VAT_INPUT, c.cost - c.suspended),
             ];
             entry(c.date, INPUT_VAT, e.id, &reference, &format!("{memo}: {}", d.supplier_name), lines)
@@ -1669,6 +1799,10 @@ pub struct AssetData {
     /// Sold on an invoice; set by the server only (`sell_assets`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sale: Option<AssetSale>,
+    /// Tracking dimension values of its depreciation, impairment and disposal result (B115); a capitalised purchase
+    /// takes its purchase's.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: Dims,
 }
 
 /// A sale of the asset on an invoice line (docs/LEDGER.md "Selling a fixed asset"): the invoice holds the supply and
@@ -1716,6 +1850,8 @@ pub struct Asset {
     pub capital_scheme: Option<crate::recovery::CapitalScheme>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sale: Option<AssetSale>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: Dims,
 }
 
 impl Asset {
@@ -1730,7 +1866,23 @@ pub fn depreciation(a: &Asset) -> Vec<(Date, Decimal)> {
     a.schedule().monthly
 }
 
+/// Its entries with every income and expense line in the asset's dimensions (B115), except a sale's proceeds the
+/// disposal takes back out of other income: the invoice booked them without, so a sale's disposal (and its reversal
+/// when a credit note takes the sale back) tags only its gain or loss (`asset_entries`).
 pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
+    let mut out = asset_entries(a, basis);
+    if !a.dims.is_empty() {
+        for p in out.iter_mut().filter(|p| !(p.source == "disposal" && a.sale.is_some())) {
+            let pl = |l: &&mut PostLine| matches!(kind_by_code(&l.account), AccountType::Income | AccountType::Expense);
+            for l in p.lines.iter_mut().filter(pl) {
+                l.dims.clone_from(&a.dims);
+            }
+        }
+    }
+    out
+}
+
+fn asset_entries(a: &Asset, basis: Basis) -> Vec<Posting> {
     let mut out = Vec::new();
     let reference = a.name.clone();
     if basis == Basis::Cash {
@@ -1809,8 +1961,8 @@ pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
                 PostLine::debit(proceeds_from, proceeds),
                 PostLine::debit(acc, accumulated),
                 PostLine::credit(cost, gross),
-                PostLine::credit(acct::OTHER_INCOME, gain.max(Decimal::ZERO)),
-                PostLine::debit(acct::OTHER_EXPENSES, (-gain).max(Decimal::ZERO)),
+                PostLine::credit(acct::OTHER_INCOME, gain.max(Decimal::ZERO)).with_dims(&a.dims),
+                PostLine::debit(acct::OTHER_EXPENSES, (-gain).max(Decimal::ZERO)).with_dims(&a.dims),
             ],
         )
     };
@@ -2001,6 +2153,7 @@ fn manual_asset(id: Uuid, d: &AssetData) -> Option<Asset> {
         corrects: d.corrects,
         capital_scheme: d.capital_scheme.clone(),
         sale: d.sale.clone(),
+        dims: d.dims.clone(),
     }))
 }
 
@@ -2066,6 +2219,7 @@ fn posted_changed(before: &Asset, after: &Asset) -> bool {
             transferred: c.transferred.filter(|_| passed),
             ..c
         }),
+        dims: Dims::new(), // a tag (B115)
         ..a.clone()
     };
     json!(keep(before)) != json!(keep(after))
@@ -2097,6 +2251,11 @@ fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset
         corrects: None,
         capital_scheme: overlay.and_then(|o| o.capital_scheme.clone()),
         sale: overlay.and_then(|o| o.sale.clone()),
+        dims: overlay
+            .map(|o| o.dims.clone())
+            .filter(|x| !x.is_empty())
+            .or_else(|| e.data.parts().into_iter().next().map(|p| p.dims))
+            .unwrap_or_default(),
     }))
 }
 
@@ -2123,6 +2282,9 @@ pub struct JournalLine {
     pub account: String,
     pub debit: Decimal,
     pub credit: Decimal,
+    /// Tracking dimension values (B115): an accrual or a reclassification in a cost centre or branch.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: Dims,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -2156,6 +2318,7 @@ impl JournalData {
             if !chart.0.contains_key(&l.account) {
                 e.add(format!("lines.{i}.account"), "invalid");
             }
+
             e.decimal(&format!("lines.{i}.debit"), l.debit, Decimal::ZERO, max, 2);
             e.decimal(&format!("lines.{i}.credit"), l.credit, Decimal::ZERO, max, 2);
             if l.debit.is_zero() == l.credit.is_zero() {
@@ -2172,6 +2335,21 @@ impl JournalData {
 }
 
 impl JournalData {
+    /// Checks the lines' dimension values (`dimensions::check`), each income and expense line naming the dimensions
+    /// required on journals.
+    pub(crate) async fn check_dims(&self, st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+        if self.lines.is_empty() {
+            return Ok(());
+        }
+        let (all, chart) = (crate::dimensions::load(st, ctx).await?, Chart::load(st, ctx).await?);
+        let mut e = Errors::default();
+        for (i, l) in self.lines.iter().enumerate() {
+            let pl = matches!(chart.get(&l.account).kind, AccountType::Income | AccountType::Expense);
+            crate::dimensions::check(&all, &l.dims, &format!("lines.{i}.dims"), pl.then_some("journals"), &mut e);
+        }
+        e.finish()
+    }
+
     /// A manual journal may not post to the VAT accounts (1300, 2100): the VAT return reads documents, so VAT booked
     /// by a journal would be in the books and in no return (docs/LEDGER.md "Journals"). Reversing an older journal
     /// stays possible.
@@ -2261,7 +2439,13 @@ fn journal_posting(j: &Journal) -> Option<Posting> {
             .data
             .lines
             .iter()
-            .map(|l| PostLine { account: l.account.clone(), debit: l.debit, credit: l.credit, fcy: None })
+            .map(|l| PostLine {
+                account: l.account.clone(),
+                debit: l.debit,
+                credit: l.credit,
+                fcy: None,
+                dims: l.dims.clone(),
+            })
             .collect(),
     })
 }
@@ -2895,7 +3079,7 @@ impl Books {
     }
 
     pub fn profit_and_loss(&self, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
-        profit_and_loss_of(&self.src, &self.chart, from, to, basis)
+        profit_and_loss_of(&self.src, &self.chart, from, to, basis, None)
     }
 }
 
@@ -2989,9 +3173,17 @@ impl Books {
     }
 }
 
-fn profit_and_loss_of(src: &Sources, chart: &Chart, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
-    let postings = derive(src, basis);
-    let other = derive(src, if basis == Basis::Cash { Basis::Accrual } else { Basis::Cash });
+fn profit_and_loss_of(
+    src: &Sources,
+    chart: &Chart,
+    from: Date,
+    to: Date,
+    basis: Basis,
+    filter: Option<&crate::dimensions::Filter>,
+) -> ProfitAndLoss {
+    let of = |b: Basis| filter.map_or_else(|| derive(src, b), |f| f.apply(derive(src, b)));
+    let postings = of(basis);
+    let other = of(if basis == Basis::Cash { Basis::Accrual } else { Basis::Cash });
     let (accrual, cash) = if basis == Basis::Cash { (&other, &postings) } else { (&postings, &other) };
     let mut pl = pl_of(&postings, chart, from, to, basis);
     pl.income_accrual_basis = income_total(accrual, chart, from, to);
@@ -3056,7 +3248,7 @@ pub async fn profit_and_loss(
     basis: Basis,
 ) -> AppResult<ProfitAndLoss> {
     let chart = Chart::load(st, ctx).await?;
-    Ok(profit_and_loss_of(&sources(st, ctx).await?, &chart, from, to, basis))
+    Ok(profit_and_loss_of(&sources(st, ctx).await?, &chart, from, to, basis, None))
 }
 
 #[derive(Serialize)]
@@ -3185,7 +3377,7 @@ fn general_ledger_of(postings: &[Posting], account: Account, from: Date, to: Dat
 // HTTP
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 struct ReportQuery {
     format: Option<String>,
     from: Option<String>,
@@ -3193,6 +3385,12 @@ struct ReportQuery {
     as_of: Option<String>,
     basis: Option<Basis>,
     account: Option<String>,
+    /// A tracking dimension and one of its values (`none`: what none of them takes): the report as far as it is that
+    /// value's (B115, `dimensions::Filter`).
+    dimension: Option<Uuid>,
+    value: Option<String>,
+    /// The report by dimension (`dimension_report`): "pl" (default), "tb" or "bs".
+    report: Option<String>,
 }
 
 fn opt_date(field: &'static str, s: &Option<String>) -> AppResult<Option<Date>> {
@@ -3216,6 +3414,8 @@ struct ReportCtx {
     from: Date,
     to: Date,
     year_start: Date,
+    /// The dimension value the report is of, applied to `postings` already.
+    filter: Option<crate::dimensions::Filter>,
 }
 
 async fn report_ctx(st: &AppState, ctx: &CompanyCtx, q: &ReportQuery) -> AppResult<ReportCtx> {
@@ -3227,9 +3427,15 @@ async fn report_ctx(st: &AppState, ctx: &CompanyCtx, q: &ReportQuery) -> AppResu
     if from > to {
         return Err(AppError::field("from", "out_of_range"));
     }
+    let filter = crate::dimensions::Filter::parse(&s.dimensions, q.dimension, q.value.as_deref())?;
     let sources = sources(st, ctx).await?;
     let postings = derive(&sources, basis);
-    Ok(ReportCtx { chart: Chart::of(full_chart(st, ctx, &s).await?), basis, sources, postings, from, to, year_start })
+    let postings = match &filter {
+        Some(f) => f.apply(postings),
+        None => postings,
+    };
+    let chart = Chart::of(full_chart(st, ctx, &s).await?);
+    Ok(ReportCtx { chart, basis, sources, postings, from, to, year_start, filter })
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
@@ -3469,7 +3675,46 @@ async fn profit_and_loss_report(
     Query(q): Query<ReportQuery>,
 ) -> AppResult<Json<ProfitAndLoss>> {
     let r = report_ctx(&st, &ctx, &q).await?;
-    Ok(Json(profit_and_loss_of(&r.sources, &r.chart, r.from, r.to, r.basis)))
+    Ok(Json(profit_and_loss_of(&r.sources, &r.chart, r.from, r.to, r.basis, r.filter.as_ref())))
+}
+
+/// A report by tracking dimension (B115): `report` "pl" (the default), "tb" or "bs" of each value of `dimension` (an
+/// archived one when it has postings) and of the part none of them takes, with the company's whole report: the columns
+/// add up to it to the fils.
+async fn dimension_report(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<ReportQuery>,
+) -> AppResult<Json<Value>> {
+    let id = q.dimension.ok_or_else(|| AppError::field("dimension", "required"))?;
+    let all = crate::dimensions::load(&st, &ctx).await?;
+    let d = all.iter().find(|d| d.id == id).ok_or_else(AppError::not_found)?;
+    let kind = q.report.clone().unwrap_or_else(|| "pl".into());
+    if !["pl", "tb", "bs"].contains(&kind.as_str()) {
+        return Err(AppError::field("report", "invalid"));
+    }
+    let r = report_ctx(&st, &ctx, &ReportQuery { dimension: None, value: None, ..q }).await?;
+    let report = |postings: &[Posting]| match kind.as_str() {
+        "tb" => json!(trial_balance(postings, &r.chart, r.to, r.basis)),
+        "bs" => json!(balance_sheet_of(postings, &r.chart, r.to, r.year_start, r.basis)),
+        _ => json!(pl_of(postings, &r.chart, r.from, r.to, r.basis)),
+    };
+    // Only the entries the report reads (a P&L its period, the others everything up to `to`), copied once per value.
+    let in_range = |p: &&Posting| p.date <= r.to && (kind != "pl" || p.date >= r.from);
+    let scoped: Vec<Posting> = r.postings.iter().filter(in_range).cloned().collect();
+    let columns: Vec<Value> = crate::dimensions::columns(d)
+        .into_iter()
+        .filter_map(|(v, f)| {
+            let postings = f.apply(scoped.clone());
+            let used = !postings.is_empty();
+            (used || v.is_some_and(|v| !v.archived)).then(|| {
+                json!({ "value_id": v.map(|v| v.id), "name": v.map(|v| v.name.clone()),
+                        "archived": v.is_some_and(|v| v.archived), "report": report(&postings) })
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "dimension": { "id": d.id, "name": d.name }, "report": kind, "from": r.from.to_string(),
+                    "to": r.to.to_string(), "basis": r.basis, "columns": columns, "total": report(&r.postings) })))
 }
 
 async fn balance_sheet_report(
@@ -3550,6 +3795,7 @@ async fn create_journal(
     (data.reverses, data.auto_reversal) = (None, false);
     data.validate(&Chart::load(&st, &ctx).await?)?;
     data.refuse_vat_accounts()?;
+    data.check_dims(&st, &ctx).await?;
     let (id, pending) = insert_journal(&st, &ctx, &data, None).await?;
     let status = if pending { StatusCode::ACCEPTED } else { StatusCode::CREATED };
     Ok((status, Json(json!({ "id": id, "approval": if pending { Some("pending") } else { None } }))).into_response())
@@ -3602,7 +3848,7 @@ async fn reverse_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, body: Reverse
             .data
             .lines
             .iter()
-            .map(|l| JournalLine { account: l.account.clone(), debit: l.credit, credit: l.debit })
+            .map(|l| JournalLine { account: l.account.clone(), debit: l.credit, credit: l.debit, dims: l.dims.clone() })
             .collect(),
         reverses: Some(id),
         auto_reversal: false,
@@ -4091,6 +4337,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/ledger/reports/balance-sheet", get(balance_sheet_report))
         .route("/api/companies/{cid}/ledger/reports/general-ledger", get(general_ledger_report))
         .route("/api/companies/{cid}/ledger/reports/statement", get(statements::report))
+        .route("/api/companies/{cid}/ledger/reports/by-dimension", get(dimension_report))
 }
 
 pub const ROTATED: &[Rotated] = &[
@@ -4139,13 +4386,14 @@ const DATE: &str = "YYYY-MM-DD";
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "get_profit_and_loss",
-        description: "Profit and loss from the books for a period (defaults to the current financial year to date): revenue, cost of sales, operating expenses by account, net profit. Basis defaults to the company setting (accrual or cash).",
+        description: "Profit and loss from the books for a period (defaults to the current financial year to date): revenue, cost of sales, operating expenses by account, net profit. Basis defaults to the company setting (accrual or cash). With dimension and value (ids from list_dimensions; value \"none\" for the unassigned part) it is that branch's, cost centre's or department's P&L.",
         access: Access::Read,
         min_role: Role::Viewer,
         schema: || {
             obj(
                 json!({ "from": { "type": "string", "description": DATE }, "to": { "type": "string", "description": DATE },
-                        "basis": { "type": "string", "enum": ["accrual", "cash"] } }),
+                        "basis": { "type": "string", "enum": ["accrual", "cash"] },
+                        "dimension": { "type": "string" }, "value": { "type": "string" } }),
                 &[],
             )
         },
@@ -4189,7 +4437,8 @@ pub const TOOLS: &[Tool] = &[
                     "memo": { "type": "string" },
                     "reference": { "type": "string" },
                     "lines": { "type": "array", "items": { "type": "object", "properties": {
-                        "account": { "type": "string" }, "debit": { "type": "string" }, "credit": { "type": "string" } },
+                        "account": { "type": "string" }, "debit": { "type": "string" }, "credit": { "type": "string" },
+                        "dims": crate::dimensions::schema() },
                         "required": ["account"] } }
                 }),
                 &["date", "memo", "lines"],
@@ -4205,7 +4454,8 @@ pub const TOOLS: &[Tool] = &[
             json!({ "type": "object", "properties": {
                 "memo": { "type": "string" }, "reference": { "type": "string" },
                 "lines": { "type": "array", "items": { "type": "object", "properties": {
-                    "account": { "type": "string" }, "debit": { "type": "string" }, "credit": { "type": "string" } },
+                    "account": { "type": "string" }, "debit": { "type": "string" }, "credit": { "type": "string" },
+                        "dims": crate::dimensions::schema() },
                     "required": ["account"] } },
                 "frequency": { "type": "string", "enum": ["weekly", "monthly", "quarterly", "yearly"] },
                 "start_date": { "type": "string", "description": "first entry YYYY-MM-DD, e.g. a month's last day" },
@@ -4259,6 +4509,9 @@ fn query_from(input: &Value) -> AppResult<ReportQuery> {
         as_of: text(input, "as_of"),
         basis: text(input, "basis").map(|b| if b == "cash" { Basis::Cash } else { Basis::Accrual }),
         account: text(input, "account"),
+        dimension: text(input, "dimension").and_then(|d| d.parse().ok()),
+        value: text(input, "value"),
+        report: None,
     })
 }
 
@@ -4272,7 +4525,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         match name {
             "get_profit_and_loss" => {
                 let r = report_ctx(st, ctx, &q).await?;
-                Ok((json!(profit_and_loss_of(&r.sources, &r.chart, r.from, r.to, r.basis)), None))
+                Ok((json!(profit_and_loss_of(&r.sources, &r.chart, r.from, r.to, r.basis, r.filter.as_ref())), None))
             }
             "get_balance_sheet" => {
                 let r = report_ctx(st, ctx, &q).await?;
@@ -4301,6 +4554,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                             account: text(l, "account").unwrap_or_default(),
                             debit: dec(&l["debit"]),
                             credit: dec(&l["credit"]),
+                            dims: crate::dimensions::from_json(&l["dims"]),
                         })
                         .collect(),
                     ..Default::default()
@@ -4342,6 +4596,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                             account: text(l, "account").unwrap_or_default(),
                             debit: dec(&l["debit"]),
                             credit: dec(&l["credit"]),
+                            dims: crate::dimensions::from_json(&l["dims"]),
                         })
                         .collect(),
                     reverses: None,
@@ -4349,6 +4604,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 };
                 data.validate(&Chart::load(st, ctx).await?)?;
                 data.refuse_vat_accounts()?;
+                data.check_dims(st, ctx).await?;
                 let total: Decimal = data.lines.iter().map(|l| l.debit).sum();
                 let (id, pending) = insert_journal(st, ctx, &data, None).await?;
                 crate::review::consider(st, ctx, "journal", id, Some("agent")).await?;
@@ -4473,6 +4729,8 @@ mod tests {
             retention: false,
             retention_of: None,
             retention_rate: None,
+            account: None,
+            dims: Default::default(),
         };
         Stored {
             id: Uuid::now_v7(),
@@ -4978,6 +5236,149 @@ mod tests {
         assert_eq!((ar.debit, ar.credit), (Decimal::ZERO, d("210")), "the credit note is owed back");
     }
 
+    /// Two branches (A, B) of one dimension, as `dimensions::Filter` reads them.
+    fn branches() -> (Uuid, Uuid, Vec<Uuid>) {
+        let (a, b) = (Uuid::from_u128(10), Uuid::from_u128(11));
+        (a, b, vec![a, b])
+    }
+
+    fn one(v: Uuid) -> Dims {
+        Dims::from([(v, d("100"))])
+    }
+
+    /// A goods line on 4010 in branch A and a service line on 4020 in branch B (B115, B116).
+    fn two_lines(kind: &str, issue: &str, payments: &[(&str, &str)]) -> Stored {
+        let (a, b, _) = branches();
+        let mut inv = invoice(kind, issue, "600", None, payments);
+        let first = inv.doc.input.lines[0].clone();
+        inv.doc.input.lines = vec![
+            crate::invoices::Line { account: Some("4010".into()), dims: one(a), ..first.clone() },
+            crate::invoices::Line { account: Some("4020".into()), dims: one(b), unit_price: d("400"), ..first },
+        ];
+        inv
+    }
+
+    #[test]
+    fn revenue_follows_each_lines_account_and_dimensions() {
+        let (a, b, of) = branches();
+        let inv = two_lines("invoice", "2027-01-10", &[]);
+        let ps = invoice_postings(&inv, Basis::Accrual);
+        all_balanced(&ps);
+        let line = |acc: &str| ps[0].lines.iter().find(|l| l.account == acc).cloned().unwrap();
+        assert_eq!((line("4010").credit, line("4010").dims.clone()), (d("600.00"), one(a)));
+        assert_eq!((line("4020").credit, line("4020").dims.clone()), (d("400.00"), one(b)));
+        assert!(!ps[0].lines.iter().any(|l| l.account == acct::SALES));
+        // The credit note mirrors the same accounts and dimensions.
+        let cn = invoice_postings(&two_lines("credit_note", "2027-01-20", &[]), Basis::Accrual);
+        assert_eq!(
+            cn[0].lines.iter().find(|l| l.account == "4020").map(|l| (l.debit, l.dims.clone())),
+            Some((d("400.00"), one(b)))
+        );
+        // Cash basis: each receipt shares its sales by the lines (60/40), the shares ending as the accrual's.
+        let paid = two_lines("invoice", "2027-01-10", &[("2027-01-15", "333.33"), ("2027-02-15", "716.67")]);
+        let cash = invoice_postings(&paid, Basis::Cash);
+        all_balanced(&cash);
+        let credited = |acc: &str| {
+            cash.iter().flat_map(|p| &p.lines).filter(|l| l.account == acc).map(|l| l.credit).sum::<Decimal>()
+        };
+        assert_eq!(
+            (credited("4010"), credited("4020"), credited(acct::VAT_OUTPUT)),
+            (d("600.00"), d("400.00"), d("50.00"))
+        );
+        assert_eq!(cash[0].lines.iter().find(|l| l.account == "4010").map(|l| l.credit), Some(d("190.48")));
+        // Each branch's P&L and the unassigned part add up to the company's, to the fils, on both bases.
+        for postings in [ps, cash] {
+            let ch = chart0();
+            let pl = |p: &[Posting]| pl_of(p, &ch, day("2027-01-01"), day("2027-12-31"), Basis::Accrual).revenue;
+            let col = |v| pl(&crate::dimensions::Filter { of: of.clone(), value: v }.apply(postings.clone()));
+            assert_eq!((col(Some(a)), col(Some(b)), col(None)), (d("600.00"), d("400.00"), Decimal::ZERO));
+            assert_eq!(col(Some(a)) + col(Some(b)) + col(None), pl(&postings));
+        }
+    }
+
+    #[test]
+    fn documents_without_accounts_or_dimensions_post_as_before() {
+        // One credit to sales, the whole net, whatever the lines: the posting of every document saved before B115/B116.
+        let mut inv = invoice("invoice", "2027-01-10", "100.01", None, &[]);
+        let first = inv.doc.input.lines[0].clone();
+        inv.doc.input.lines.push(crate::invoices::Line { unit_price: d("-0.01"), ..first });
+        let ps = invoice_postings(&inv, Basis::Accrual);
+        let revenue: Vec<&PostLine> = ps[0].lines.iter().filter(|l| l.account.starts_with('4')).collect();
+        assert_eq!(revenue.len(), 1);
+        assert_eq!(
+            (revenue[0].account.as_str(), revenue[0].credit, revenue[0].dims.is_empty()),
+            (acct::SALES, d("100.00"), true)
+        );
+        // A service period spreads each account's revenue over the same months.
+        let (a, _, of) = branches();
+        let mut spread = two_lines("invoice", "2027-01-31", &[]);
+        (spread.doc.input.period_start, spread.doc.input.period_end) =
+            (Some("2027-01-01".into()), Some("2027-03-31".into()));
+        let ps = invoice_postings(&spread, Basis::Accrual);
+        all_balanced(&ps);
+        let earned: Vec<&Posting> = ps.iter().filter(|p| p.source == "revenue_recognition").collect();
+        assert_eq!(earned.len(), 3);
+        let a_rev: Decimal = earned.iter().flat_map(|p| &p.lines).filter(|l| l.dims == one(a)).map(|l| l.credit).sum();
+        assert_eq!(a_rev, d("600.00"));
+        let ch = chart0();
+        let q1 = |v| {
+            pl_of(
+                &crate::dimensions::Filter { of: of.clone(), value: v }.apply(ps.clone()),
+                &ch,
+                day("2027-02-01"),
+                day("2027-02-28"),
+                Basis::Accrual,
+            )
+            .revenue
+        };
+        assert_eq!(
+            q1(Some(a)) + q1(Some(Uuid::from_u128(11))) + q1(None),
+            pl_of(&ps, &ch, day("2027-02-01"), day("2027-02-28"), Basis::Accrual).revenue
+        );
+    }
+
+    #[test]
+    fn rent_shared_sixty_forty_between_branches() {
+        let (a, b, of) = branches();
+        let rent = expense("2027-01-05", "1000.01", "rent", |e| e.dims = Dims::from([(a, d("60")), (b, d("40"))]));
+        let ps = expense_postings(&rent, Basis::Accrual);
+        all_balanced(&ps);
+        let ch = chart0();
+        let cost = |v| {
+            pl_of(
+                &crate::dimensions::Filter { of: of.clone(), value: v }.apply(ps.clone()),
+                &ch,
+                day("2027-01-01"),
+                day("2027-01-31"),
+                Basis::Accrual,
+            )
+            .operating_expenses
+        };
+        assert_eq!((cost(Some(a)), cost(Some(b)), cost(None)), (d("600.01"), d("400.00"), Decimal::ZERO));
+        assert_eq!(
+            pl_of(&ps, &ch, day("2027-01-01"), day("2027-01-31"), Basis::Accrual).operating_expenses,
+            d("1000.01")
+        );
+        // Lines of one account in two branches stay two lines; the cash basis keeps them apart too.
+        let bill = expense("2027-01-05", "0", "rent", |e| {
+            let line = |net: &str, dims: Dims| crate::expenses::PurchaseLine {
+                category: "rent".into(),
+                net_amount: d(net),
+                vat_amount: round2(d(net) * d("0.05")),
+                dims,
+                ..Default::default()
+            };
+            e.lines = vec![line("700", one(a)), line("300", one(b))];
+            e.normalize();
+        });
+        for basis in [Basis::Accrual, Basis::Cash] {
+            let ps = expense_postings(&bill, basis);
+            let rent: Vec<(Decimal, Dims)> =
+                ps[0].lines.iter().filter(|l| l.account == acct::RENT).map(|l| (l.debit, l.dims.clone())).collect();
+            assert_eq!(rent, vec![(d("700.00"), one(a)), (d("300.00"), one(b))], "{basis:?}");
+        }
+    }
+
     #[test]
     fn credit_note_refund_counts_when_paid_back() {
         let inv = invoice("invoice", "2026-11-01", "1000", None, &[("2026-11-10", "1050")]);
@@ -5076,6 +5477,7 @@ mod tests {
             corrects: None,
             capital_scheme: None,
             sale: None,
+            dims: Dims::new(),
         };
         let s = depreciation(&a);
         assert_eq!(s.len(), 36);
@@ -5091,6 +5493,39 @@ mod tests {
         assert_eq!(pl.account(acct::OTHER_INCOME), d("500")); // NBV 7,000 sold for 7,500
         let bs = balance_sheet_of(&ps, &ch, day("2027-12-31"), day("2027-01-01"), Basis::Accrual);
         assert!(bs.assets.iter().all(|l| l.code != acct::FIXED_ASSETS && l.code != acct::ACCUMULATED_DEPRECIATION));
+        // B115: sold on an invoice (which credited the 7,500 proceeds untagged) in a branch, then taken back by a
+        // credit note: the branch has the 500 gain and its reversal, never the proceeds.
+        let (branch, _, of) = branches();
+        a.dims = one(branch);
+        a.disposed = None;
+        a.sale = Some(AssetSale {
+            invoice_id: Uuid::now_v7(),
+            date: "2027-03-10".into(),
+            proceeds: d("7500"),
+            credited: d("7500"),
+            returned: Some("2027-04-05".into()),
+            disposal: None,
+        });
+        let ps = asset_postings(&a, Basis::Accrual);
+        all_balanced(&ps);
+        let other_income = |value: Option<Uuid>, to: &str| -> Decimal {
+            let sold: Vec<Posting> =
+                ps.iter().filter(|p| p.source == "disposal" && p.date <= day(to)).cloned().collect();
+            let lines = crate::dimensions::Filter { of: of.clone(), value }.apply(sold);
+            lines
+                .iter()
+                .flat_map(|p| &p.lines)
+                .filter(|l| l.account == acct::OTHER_INCOME)
+                .map(|l| l.credit - l.debit)
+                .sum()
+        };
+        assert_eq!(
+            (other_income(Some(branch), "2027-03-31"), other_income(None, "2027-03-31")),
+            (d("500"), d("-7500"))
+        );
+        assert_eq!((other_income(Some(branch), "2027-04-30"), other_income(None, "2027-04-30")), (d("0"), d("0")));
+        let depreciation = ps.iter().filter(|p| p.source == "depreciation").flat_map(|p| &p.lines);
+        assert!(depreciation.filter(|l| l.account == acct::DEPRECIATION).all(|l| l.dims == one(branch)));
     }
 
     #[test]
@@ -5129,6 +5564,7 @@ mod tests {
             account: account.into(),
             debit: d(debit),
             credit: d(credit),
+            ..Default::default()
         };
         src.journals.push(Journal {
             id: Uuid::now_v7(),
@@ -5199,8 +5635,12 @@ mod tests {
     fn cash_basis_gratuity_cost_is_only_the_money_that_left() {
         let mut src = sources_of(vec![], vec![]);
         let mut post = |date: &str, lines: &[(&str, &str, &str)]| {
-            let lines =
-                lines.iter().map(|(a, dr, cr)| JournalLine { account: (*a).into(), debit: d(dr), credit: d(cr) });
+            let lines = lines.iter().map(|(a, dr, cr)| JournalLine {
+                account: (*a).into(),
+                debit: d(dr),
+                credit: d(cr),
+                ..Default::default()
+            });
             src.journals.push(Journal {
                 id: Uuid::now_v7(),
                 data: JournalData {
@@ -5294,7 +5734,7 @@ mod tests {
         let inv = invoice("invoice", "2026-11-01", "5000", None, &[("2027-01-10", "5250")]);
         let src = sources_of(vec![inv], vec![client, staff, car]);
         let ch = chart0();
-        let pl = profit_and_loss_of(&src, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual);
+        let pl = profit_and_loss_of(&src, &ch, day("2026-01-01"), day("2026-12-31"), Basis::Accrual, None);
         assert_eq!(
             pl.tax.by_deductibility["client_entertainment"],
             d("1050"),
@@ -5330,7 +5770,7 @@ mod tests {
             x.normalize();
         });
         let src = sources_of(vec![], vec![hotel]);
-        let pl = profit_and_loss_of(&src, &chart0(), day("2026-01-01"), day("2026-12-31"), Basis::Accrual);
+        let pl = profit_and_loss_of(&src, &chart0(), day("2026-01-01"), day("2026-12-31"), Basis::Accrual, None);
         assert_eq!(
             (pl.tax.by_deductibility["normal"], pl.tax.by_deductibility["client_entertainment"]),
             (d("1000"), d("420")),
@@ -5353,6 +5793,7 @@ mod tests {
                 day("2026-01-01"),
                 day("2026-12-31"),
                 Basis::Accrual,
+                None,
             );
             assert_eq!((pl.tax.by_deductibility[tag], pl.tax.private_use), (d("500"), d("500")), "{tag}");
             assert_eq!(crate::corporate_tax::add_backs(&pl.tax, &BTreeMap::new()).total(), d(added_back), "{tag}");
@@ -5423,7 +5864,7 @@ mod tests {
             ..sources_of(vec![], vec![])
         };
         for basis in [Basis::Accrual, Basis::Cash] {
-            let pl = profit_and_loss_of(&src, &chart0(), day("2026-01-01"), day("2026-12-31"), basis);
+            let pl = profit_and_loss_of(&src, &chart0(), day("2026-01-01"), day("2026-12-31"), basis, None);
             assert_eq!(pl.other_income, Decimal::ZERO, "{basis:?}");
             assert_eq!(pl.disposal_proceeds, Decimal::ZERO, "reversed proceeds must cancel ({basis:?})");
         }
@@ -5763,6 +6204,7 @@ mod tests {
             account: account.into(),
             debit: d(debit),
             credit: d(credit),
+            ..Default::default()
         };
         src.journals.push(Journal {
             id: Uuid::now_v7(),

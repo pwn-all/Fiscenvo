@@ -1182,8 +1182,8 @@ fn bill_lines(po: &Po, req: &[BillLineIn]) -> AppResult<Vec<BilledLine>> {
 fn bill_data(po: &Po, catalogue: &[items::Item], date: String, bill: &[BilledLine]) -> ExpenseData {
     let d = &po.doc.input;
     let foreign = d.supplier.country != "AE";
-    let stock =
-        |l: &PoLine| l.item_id.and_then(|id| catalogue.iter().find(|i| i.id == id)).is_some_and(|i| i.data.track_stock);
+    let item = |l: &PoLine| l.item_id.and_then(|id| catalogue.iter().find(|i| i.id == id));
+    let stock = |l: &PoLine| item(l).is_some_and(|i| i.data.track_stock);
     let billed: Vec<(&PoLine, &BilledLine)> = bill.iter().map(|b| (&d.lines[b.line], b)).collect();
     let treatment = |c: &str| match (foreign, c) {
         (true, "S" | "AE") | (false, "AE") => "reverse_charge",
@@ -1211,6 +1211,9 @@ fn bill_data(po: &Po, catalogue: &[items::Item], date: String, bill: &[BilledLin
         .map(|((l, b), vat)| PurchaseLine {
             description: if l.description.trim().is_empty() { po.number.clone() } else { l.description.clone() },
             category: if stock(l) { "cost_of_sales" } else { "other" }.into(),
+            // The item's purchase account (B116); stock stays on cost of sales until its receipt moves it to stock.
+            account: item(l).filter(|_| !stock(l)).and_then(|i| i.data.purchase_account.clone()),
+            dims: item(l).map(|i| i.data.dims.clone()).unwrap_or_default(),
             net_amount: b.net,
             vat_amount: vat,
             treatment: treatment(&l.tax_category).into(),

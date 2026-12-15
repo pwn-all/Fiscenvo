@@ -126,7 +126,7 @@ impl AssetData {
         {
             self.useful_life_months = c.useful_life_months;
         }
-        Ok(())
+        crate::dimensions::check_default(st, ctx, &self.dims, "dims").await
     }
 }
 

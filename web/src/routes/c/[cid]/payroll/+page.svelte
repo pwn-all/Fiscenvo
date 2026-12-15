@@ -21,6 +21,7 @@
 	import PayrollSettlement from '#lib/components/PayrollSettlement.svelte';
 	import DeductionRows from '#lib/components/DeductionRows.svelte';
 	import History from '#lib/components/History.svelte';
+	import DimsPicker from '#lib/components/DimsPicker.svelte';
 
 	type Tab = 'runs' | 'employees' | 'loans' | 'gratuity' | 'wps' | 'settings';
 	const cid = $derived(page.params.cid!);
@@ -870,6 +871,7 @@
 			<Field id="emp-dept" label={t('att.department')} bind:value={emp.department} optional error={empErrors.department} />
 			<Field id="emp-join" label={t('prl.f_joining')} type="date" bind:value={emp.joining_date} error={empErrors.joining_date} />
 			<Field id="emp-end" label={t('prl.f_end')} type="date" bind:value={emp.end_date} optional error={empErrors.end_date} />
+			<DimsPicker {cid} id="emp-dims" bind:value={emp.dims} error={empErrors.dims} />
 		</div>
 		<span class="section-title">{t('prl.section_pay')}</span>
 		<div class="grid c2">

@@ -90,6 +90,7 @@ import * as ctextras from './modules/ctextras.ts';
 import * as integrity from './modules/integrity.ts';
 import * as rd from './modules/rd.ts';
 import * as statements from './modules/statements.ts';
+import * as dimensions from './modules/dimensions.ts';
 
 export const en = {
 	...coreEn,
@@ -180,6 +181,7 @@ export const en = {
 	...integrity.en,
 	...rd.en,
 	...statements.en,
+	...dimensions.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -275,4 +277,5 @@ export const ar: Record<Key, string> = {
 	...integrity.ar,
 	...rd.ar,
 	...statements.ar,
+	...dimensions.ar,
 };

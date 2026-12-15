@@ -14,6 +14,8 @@
 	import Pager from '#lib/components/Pager.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import DimsPicker from '#lib/components/DimsPicker.svelte';
+	import { dimensionsOf } from '#lib/dimensions.ts';
 
 	let { cid, accounts }: { cid: string; accounts: Account[] } = $props();
 	const base = $derived(`/api/companies/${cid}/ledger`);
@@ -62,6 +64,11 @@
 	// New entry ------------------------------------------------------------------------------
 	let open = $state(false);
 	let form = $state({ date: today(), memo: '', reference: '', lines: [] as JournalLine[] });
+	// Tracking dimensions in use (B115): each line may name values (an accrual in a branch).
+	let withDims = $state(false);
+	$effect(() => {
+		dimensionsOf(cid).then((d) => (withDims = d.some((x) => !x.archived)));
+	});
 	// Supporting documents uploaded with a new entry and linked to it (docs/FILES.md "Links to records").
 	let attach = $state<File[]>([]);
 	let docsOf = $state<string | null>(null);
@@ -87,7 +94,7 @@
 				date: form.date,
 				memo: form.memo,
 				reference: form.reference || undefined,
-				lines: form.lines.map((l) => ({ account: l.account, debit: l.debit || '0', credit: l.credit || '0' }))
+				lines: form.lines.map((l) => ({ account: l.account, debit: l.debit || '0', credit: l.credit || '0', dims: l.dims }))
 			});
 			open = false;
 			toast(saved.approval === 'pending' ? t('wf.journal_submitted') : t('lg.journal_saved'));
@@ -120,7 +127,7 @@
 		}
 		if (!reenter) return;
 		const side = (v: string) => (Number(v) ? v : '');
-		form = { date: today(), memo: j.memo, reference: j.reference ?? '', lines: j.lines.map((l) => ({ account: l.account, debit: side(l.debit), credit: side(l.credit) })) };
+		form = { date: today(), memo: j.memo, reference: j.reference ?? '', lines: j.lines.map((l) => ({ account: l.account, debit: side(l.debit), credit: side(l.credit), dims: { ...l.dims } })) };
 		errors = {};
 		open = true;
 	}
@@ -232,6 +239,9 @@
 					<Field id="je-cr-{i}" label={t('lg.credit')} bind:value={l.credit} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.credit`]} oninput={() => Number(l.credit) && (l.debit = '')} />
 					<button type="button" class="btn ghost icon" aria-label={t('lg.remove_line')} disabled={form.lines.length <= 2} onclick={() => form.lines.splice(i, 1)}><Icon name="trash" size={18} /></button>
 				</div>
+				{#if withDims && (/^[4-9]/.test(l.account) || Object.keys(l.dims ?? {}).length)}
+					<div class="jl-dims"><DimsPicker {cid} id="je-dims-{i}" bind:value={l.dims} required={/^[4-9]/.test(l.account) ? 'journals' : undefined} error={errors[`lines.${i}.dims`]} /></div>
+				{/if}
 			{/each}
 			<button type="button" class="btn sm" style="align-self: flex-start" onclick={() => form.lines.push({ account: '', debit: '', credit: '' })}><Icon name="plus" size={16} />{t('lg.add_line')}</button>
 		</div>
@@ -291,6 +301,14 @@
 		grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) auto;
 		gap: var(--s1);
 		align-items: end;
+	}
+	.jl-dims {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+		gap: var(--s1);
+		padding-inline-start: var(--s2);
+		border-inline-start: 2px solid var(--border);
+		margin-block-end: var(--s1);
 	}
 	.totals {
 		display: flex;

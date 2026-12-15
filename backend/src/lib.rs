@@ -35,6 +35,7 @@ pub mod ct_schedule;
 pub mod custom_fields;
 pub mod customers;
 pub mod dbsc;
+pub mod dimensions;
 pub mod disclosures;
 pub mod documents;
 pub mod einvoices;

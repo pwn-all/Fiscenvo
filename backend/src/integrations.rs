@@ -461,10 +461,12 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
         || (*method == Method::PUT && tail.starts_with("attendance/people/"))
         // Folders carry access rules and retention.
         || (*method == Method::PUT && tail.starts_with("files/folders/"))
-        // Custom field definitions are a setting; automation rules email customers and call webhooks.
+        // Custom field definitions and tracking dimensions are settings; automation rules email customers and call
+        // webhooks.
         || (*method == Method::PUT && tail == "custom-fields")
         // An account's sub-type is a ledger setting: it moves the statements and what Corporate Tax reads as interest.
         || (*method == Method::PUT && tail.starts_with("ledger/accounts/"))
+        || (first == "dimensions" && !read)
         || (first == "automation-rules" && !read)
         // Sanctions lists, UAE PASS, the ownership register and AML cases: a read token must not change them.
         || ((first == "screening" || first == "uaepass" || first == "registers" || first == "aml") && !read);

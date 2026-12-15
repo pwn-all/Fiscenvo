@@ -74,8 +74,13 @@ const customLabels = new Map<string, { label: string; label_ar?: string | null }
 export function rememberCustom(fields: { key: string; label: string; label_ar?: string | null }[]) {
 	for (const f of fields) customLabels.set(`cf.${f.key}`, f);
 }
+/** Tracking dimensions' labels by `dim.<id>` (B115): the company's own names, as the sources list them. */
+export function rememberDimensions(fields: { key: string; label: string }[]) {
+	for (const f of fields) if (f.key.startsWith('dim.')) customLabels.set(f.key, f);
+}
 export const fieldLabel = (key: string) => {
 	const f = customLabels.get(key);
+	if (!f && key.startsWith('dim.')) return t('dim.filter');
 	return f ? (i18n.locale === 'ar' && f.label_ar ? f.label_ar : f.label) : tc('rb.f', key);
 };
 

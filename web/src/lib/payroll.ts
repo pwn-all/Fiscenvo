@@ -1,6 +1,8 @@
 // Payroll API types (backend/src/payroll.rs).
 export type EmployeeInput = {
 	name: string;
+	/** Tracking dimension values of their pay (B115): a run keeps the ones of the day it was made. */
+	dims?: Record<string, string>;
 	emirates_id?: string;
 	person_id: string;
 	nationality: string;

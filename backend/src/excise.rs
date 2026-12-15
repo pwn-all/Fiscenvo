@@ -830,6 +830,7 @@ pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid
                 reference: e.reference,
                 expense_linked: false,
                 receipt: None,
+                dims: Default::default(),
                 lots: Vec::new(),
             };
             (e.item_id, ev)
@@ -853,6 +854,7 @@ pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid
             reference: r.order_ref.clone().unwrap_or_default(),
             expense_linked: false,
             receipt: None,
+            dims: Default::default(),
             lots: Vec::new(),
         };
         out.push((r.item_id, ev));

@@ -532,6 +532,7 @@ pub const KEYS: &[&str] = &[
     "custom-reports/",
     "customers/",
     "delivery-notes/",
+    "dimensions/",
     "disclosures/",
     "do-not-call/",
     "documents/",
@@ -946,6 +947,10 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     let budget =
         post!("budgets", json!({ "name": format!("{m} plan"), "start": "2026-01-01", "from_actuals_percent": "10" }));
     ids.insert("budgets/".into(), id_of(&budget));
+    // A tracking dimension (B115): another company's id answers 404 on its update and its reports.
+    let dimension =
+        post!("dimensions", json!({ "name": format!("{m} branch"), "values": [{ "name": format!("{m} Dubai") }] }));
+    ids.insert("dimensions/".into(), id_of(&dimension));
     let acc = post!(
         "bank/accounts",
         json!({ "name": format!("{m} current"), "iban": "AE950210000000693123456", "bic": "NBADAEAA", "opening_balance": "1000" })
@@ -2163,6 +2168,9 @@ async fn query_parameters() {
         // Financial statements (B113): columns over three centuries, twelve periods of three centuries back.
         "kind=balance_sheet&columns=month&from=1900-01-01&to=2199-12-31&count=%00",
         "kind=cash_flow&compare=previous_period&count=12&from=1900-01-02&to=2199-12-31",
+        // Tracking dimension filters (B115): not a dimension, another's value, an unknown report.
+        "dimension=%27%20OR%201%3D1--&value=none&report=%00",
+        "dimension=00000000-0000-0000-0000-000000000000&value=..%2F..%2Fx&report=bs",
     ];
     let mut fails = Failures::default();
     let mut n = 0;
