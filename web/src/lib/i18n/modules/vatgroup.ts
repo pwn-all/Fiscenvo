@@ -77,6 +77,14 @@ export const en = {
 	'err.file_in_use': 'This laboratory report is linked to an item for excise tax. Remove the link on the item first.',
 	'vg.confirm_q': 'Save the VAT group as registered?',
 	'vg.confirm_body': 'Group TRN {trn}, represented by {name}. Check it against the FTA’s approval: the TRN, the representative, the days the members joined and any leaving date saved cannot be changed later.',
+	'vg.grant_title': 'VAT group return',
+	'vg.grant_intro': 'This company is a member of a VAT group. The representative files one return and one FAF for all members, which reads this company\'s books.',
+	'vg.grant_switch': 'Let the representative prepare the group return without an owner of this company signed in',
+	'vg.grant_hint': 'Whoever prepares VAT returns at the representative, by browser or API token, can then read this company\'s books for the group\'s return and FAF only. Turn it off at any time: the access ends and this company\'s key is changed.',
+	'vg.grant_owner_only': 'Only an owner of this company can turn this on or off.',
+	'vg.grant_unavailable': 'This server is not set up for background access (PLUGIN_KEY): an owner of every member must be signed in to prepare the group return.',
+	'vg.grant_on': 'The representative can now prepare the group return.',
+	'vg.grant_off': 'Access for the group return ended.',
 };
 export const ar: Record<keyof typeof en, string> = {
 	'vg.annual': 'سنوي',
@@ -155,4 +163,12 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.file_in_use': 'يرتبط تقرير المختبر هذا ببند خاص بالضريبة الانتقائية. قم أولاً بإزالة الارتباط من البند.',
 	'vg.confirm_q': 'Save the VAT group as registered?',
 	'vg.confirm_body': 'Group TRN {trn}, represented by {name}. Check it against the FTA’s approval: the TRN, the representative, the days the members joined and any leaving date saved cannot be changed later.',
+	'vg.grant_title': 'VAT group return',
+	'vg.grant_intro': 'This company is a member of a VAT group. The representative files one return and one FAF for all members, which reads this company\'s books.',
+	'vg.grant_switch': 'Let the representative prepare the group return without an owner of this company signed in',
+	'vg.grant_hint': 'Whoever prepares VAT returns at the representative, by browser or API token, can then read this company\'s books for the group\'s return and FAF only. Turn it off at any time: the access ends and this company\'s key is changed.',
+	'vg.grant_owner_only': 'Only an owner of this company can turn this on or off.',
+	'vg.grant_unavailable': 'This server is not set up for background access (PLUGIN_KEY): an owner of every member must be signed in to prepare the group return.',
+	'vg.grant_on': 'The representative can now prepare the group return.',
+	'vg.grant_off': 'Access for the group return ended.',
 };

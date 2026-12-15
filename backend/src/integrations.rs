@@ -450,6 +450,7 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "inbox"
                 || tail == "hooks"
                 || tail == "einvoicing/test"
+                || tail == "einvoicing/registration/sync"
                 || tail == "recruitment/careers"
                 || first == "pos"
                 || tail == "marketplaces/import"

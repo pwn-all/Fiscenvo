@@ -59,7 +59,7 @@ Each module documents its own endpoints and behaviour:
 | AI outreach campaigns (email, calls, replies) | [OUTREACH.md](OUTREACH.md) (endpoints below) |
 | Plugins: packages, consent, actions, widgets, providers, webhooks in (`/plugins`, `/api/plugin-hooks`; session only) | [PLUGINS.md](PLUGINS.md#api) |
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
-| Registers of shareholders and beneficial owners (also Corporate Tax loss continuity), review queue, AML for dealers and brokers, sanctions screening, UAE PASS settings | [COMPLIANCE.md](COMPLIANCE.md#api) (`/registers/{settings,shareholders,shareholders/:id,beneficial,export,related-parties}`, `/review`, `/review/count`, `/review/:kind/:id`, `/aml/settings`, `/aml/cases`, `/aml/cases/:id`, `/aml/cases/:id/{goaml.xml,pack}`, `/screening/lists`, `/screening/hits`, `/screening/hits/:id`, `/uaepass/settings`, `/uaepass/complete`; token writes need the `full` scope) |
+| Registers of shareholders and beneficial owners (also Corporate Tax loss continuity), review queue, AML for dealers and brokers, sanctions screening, UAE PASS settings | [COMPLIANCE.md](COMPLIANCE.md#api) (`/registers/{settings,shareholders,shareholders/:id,beneficial,export,related-parties}`, `/review`, `/review/count`, `/review/:kind/:id`, `/aml/settings`, `/aml/cases`, `/aml/cases/:id`, `/aml/cases/:id/{goaml.xml,pack}`, `/screening/lists`, `/screening/hits`, `/screening/hits/:id`, `/uaepass/settings`; token writes need the `full` scope) |
 | Custom fields and automation rules (custom fields on sales documents and orders, delivery notes, purchases, supplier profiles, employees in Payroll and People, files…; rule events of every module) | [CUSTOMIZATION.md](CUSTOMIZATION.md#api) (`GET/PUT /custom-fields`, `PUT /custom-fields/values/:object/:id`, `/automation-rules`, `/automation-rules/:id`, `POST /automation-rules/test`, `DELETE /notifications/:id`) |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices, bills and
@@ -1056,6 +1056,8 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 | GET | `/api/companies/:cid/einvoicing/readiness` | – | `{checklist: [{item, done}], company: string[], customers: [{id, name, missing}], items: [{id, name, missing}]}` (customers and items with sales access) |
 | PUT | `/api/companies/:cid/einvoicing/changes/:id` | `{fta_confirmed_on?, asp_notified_on?, evidence?}` | the change `{id, changed_on, fields, fta_confirmed_on, asp_notified_on, evidence, fta_due, asp_due, open, exposure_aed}` (`exposure_aed`: CD 173/2026 item 4 for the days late from the mandatory date, none for a `b2c_only` company). Owner/admin; API tokens need `full`; audited `einvoicing.data_change_updated`. `422 …: out_of_range` for a date in the future, an FTA confirmation before the change, or the provider told before the FTA confirmed (the dates given checked against those already recorded) |
 | POST | `/api/companies/:cid/einvoicing/test` | – | `{ok: true}`; `424 asp_error` (owner/admin; API tokens need `full`) |
+| GET | `/api/companies/:cid/einvoicing/registration` | – | `{provider, registration: null \| {found: false} \| {found: true, id, status, enabled, name_en, vat_trn, capabilities: string[], smp_sync_at, registry_sync_at, differs: ("legal_name" \| "trn")[]}}`: the company's legal entity at A-Cube, read from A-Cube ([E-INVOICING.md](E-INVOICING.md#a-cube-acube)); `null` for other providers. Owner/admin; `424 asp_error` |
+| POST | `/api/companies/:cid/einvoicing/registration/sync` | – | same as GET, after A-Cube published the capabilities on Peppol again (`POST /legal-entities/{uuid}/sync`). Owner/admin; API tokens need `full`; audited `einvoicing.capabilities_published`; `409 not_supported` (not A-Cube), `424 asp_error` |
 | GET | `/api/companies/:cid/einvoicing/webhook` | – | `{available, on, has_secret, url, token_header}`: the provider's status webhooks applied at once ([E-INVOICING.md](E-INVOICING.md), "Status webhooks"). `available`: the server has `PLUGIN_KEY`; `url` (owners and admins, while `on`): the address to give Flick or A-Cube; `token_header`: where A-Cube's token goes |
 | PUT | `/api/companies/:cid/einvoicing/webhook` | `{on, secret?}` | same as GET. Owner only, browser session only (`403` for admins and API tokens). `on: true` grants the server the company key for this purpose (audited `einvoice.webhook_granted`); `secret`: Flick's signing secret or A-Cube's token, write-only (`einvoice.webhook_secret_updated`); `on: false` deletes the grant and rotates the company key (`einvoice.webhook_revoked`). Saving another provider, URL or account in `…/einvoicing` revokes it too. `409 webhooks_unsupported` (provider not Flick or A-Cube), `409 background_unavailable` (no `PLUGIN_KEY`), `422 secret: invalid` (16–256 printable characters) |
 | POST | `/api/einvoice-hooks/flick/:company/:secret` | Flick's webhook body | Public, for Flick. `401` without a valid `X-Flick-Signature` (`sha256=<hex HMAC-SHA256 of the raw body>`), `404` for an unknown or revoked address, `202` taken (the document it names is checked at once), `200` an event `id` already taken. 64 KiB at most, 120 a minute per company |
@@ -1632,10 +1634,19 @@ type VatGroup = {
 };
 ```
 
+- `GET /api/companies/:cid/vat-group/grant`: `{available, on, member, representative}`: whether the member's owner
+  lets the representative's return read this member without an owner signed in (`member`: the company is a member
+  of a registered group other than its representative; `available`: the server has `PLUGIN_KEY`).
+- `PUT /api/companies/:cid/vat-group/grant` with `{on}`: same answer. Owner only, browser session only (`403` for
+  admins and API tokens); `on: true` seals the member's key to a token of its own wrapped under `PLUGIN_KEY`
+  (audited `vat_group.access_granted`), `on: false` deletes it and rotates the member's key
+  (`vat_group.access_revoked`). `409 not_vat_group_member`, `409 background_unavailable`.
+
 The group's VAT returns and audit file are the representative's (`/api/companies/:rep/filings/vat/:start`, `/faf`):
-`403 vat_group_owner` without an owner of every member signed in; a member's own return for a period in the group is
-`409 vat_representative` (for a period it spent partly in the group, a day the FTA set, its own return holds the
-other days); `409 vat_group_changed` when the members' copies differ; FAF dates across a day a member
+each other member is read with the key of the person preparing them when they are an owner of it in a browser
+session, else with that member's grant (above); `403 vat_group_owner` when a member has neither; a member's own
+return for a period in the group is `409 vat_representative` (for a period it spent partly in the group, a day the
+FTA set, its own return holds the other days); `409 vat_group_changed` when the members' copies differ; FAF dates across a day a member
 joined or left `409 vat_group_membership_changed`. Filing the group's return closes the period in every member
 (audited `vat_group.filed` there, with the representative and the period). Invoices of a member carry the group TRN;
 one to another member is out of scope (`intra_group: true`, `einvoice_excluded: "tax_group"`), and a purchase from one

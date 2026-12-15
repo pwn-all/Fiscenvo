@@ -8,6 +8,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import type { EinvoicingSettings } from '#lib/types.ts';
 	import EinvoiceWebhook from './EinvoiceWebhook.svelte';
+	import AcubeRegistration from './AcubeRegistration.svelte';
 	import EinvoicingProfile from './EinvoicingProfile.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -206,6 +207,9 @@
 {#if einv && (einv.provider === 'flick' || einv.provider === 'acube')}
 	<!-- Saving another provider, URL or account revokes the grant (company.rs `put_asp`): shown afresh. -->
 	{#key `${einv.provider}|${einv.endpoint_url}|${einv.account}`}<EinvoiceWebhook {cid} provider={einv.provider} />{/key}
+{/if}
+{#if einv?.provider === 'acube' && isAdmin()}
+	{#key `${einv.endpoint_url}|${einv.account}`}<AcubeRegistration {cid} />{/key}
 {/if}
 
 <EinvoicingProfile {cid} />

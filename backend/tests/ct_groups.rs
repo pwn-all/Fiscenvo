@@ -683,6 +683,44 @@ async fn vat_group_registration_is_checked() {
     invite(&mut b, &a, &mut clerk, &email, "accountant").await;
     let (status, err) = clerk.call("GET", &format!("/api/companies/{a}/filings/vat/2026-04-01"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("vat_group_owner")));
+    // A member's owner may grant the representative's return its key, in a session of its own (the representative has
+    // nothing to grant): the clerk then prepares the return and the FAF, and so does a token of the representative;
+    // revoking ends it.
+    let grant = format!("/api/companies/{c}/vat-group/grant");
+    assert_eq!(
+        b.ok("GET", &grant, None).await,
+        json!({ "available": true, "on": false, "member": true, "representative": a })
+    );
+    let (status, err) =
+        b.call("PUT", &format!("/api/companies/{a}/vat-group/grant"), Some(json!({ "on": true }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_vat_group_member")));
+    assert_ne!(
+        clerk.call("PUT", &grant, Some(json!({ "on": true }))).await.0,
+        StatusCode::OK,
+        "not the member's owner"
+    );
+    assert_eq!(b.ok("PUT", &grant, Some(json!({ "on": true }))).await["on"], true);
+    let vat = format!("/api/companies/{a}/filings/vat/2026-04-01");
+    assert_eq!(clerk.ok("GET", &vat, None).await["vat"]["group_trn"], "100444444400003");
+    let faf = clerk.ok("GET", &format!("/api/companies/{a}/faf?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(faf["summary"]["ok"], true, "{}", faf["summary"]);
+    b.ok("PUT", &format!("/api/companies/{a}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = b
+        .ok(
+            "POST",
+            &format!("/api/companies/{a}/tokens"),
+            Some(json!({ "name": "Reader", "scope": "read", "expires_days": 30 })),
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(bearer(&app, &token, "GET", &vat, None).await, StatusCode::OK);
+    assert_ne!(bearer(&app, &token, "PUT", &grant, Some(json!({ "on": false }))).await, StatusCode::OK);
+    assert_eq!(b.ok("PUT", &grant, Some(json!({ "on": false }))).await["on"], false);
+    let (status, err) = clerk.call("GET", &vat, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("vat_group_owner")));
+    assert_eq!(bearer(&app, &token, "GET", &vat, None).await, StatusCode::FORBIDDEN);
     // A company without a VAT calendar cannot join.
     let bare = json!({ "profile": { "legal_name": "Falcon West LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
         "legal_id_authority": "DET", "vat_registered": true, "trn": "100555666700003",

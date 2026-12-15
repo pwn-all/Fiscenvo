@@ -2002,12 +2002,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let books = ledger::Books::load(st, ctx).await?;
     let ct_start = corporate_tax::sbr_window().0;
 
-    // Earlier Tax Periods, oldest first (at most 8; none before CT started or before the first period). An approved or
-    // filed one carries its snapshot's pools forward, so a loss or interest older than the eight still arrives.
+    // Every earlier Tax Period, oldest first, back to the first one (none before CT started): a loss is kept however
+    // old (Art. 37), and the revenue of each counts for Small Business Relief. An approved or filed one carries its
+    // snapshot's pools forward; the others are worked out again.
     let mut earlier = Vec::new();
     let mut cursor = f.period.start;
-    while earlier.len() < 8 {
-        let Some(prev_day) = cursor.previous_day() else { break };
+    while let Some(prev_day) = cursor.previous_day() {
         let q = ct_period(&s, prev_day);
         // Nothing before the first Tax Period is one: the regular year holding the day before a short first period
         // overlaps it.
@@ -2034,8 +2034,6 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     };
     let postings = |b: corporate_tax::Basis| &derived[usize::from(b == corporate_tax::Basis::Cash)];
     // A Qualifying Free Zone Person: why each Tax Period failed a condition, if it did, oldest first (`qfzp::lost`).
-    // shortcut: only the 8 periods replayed here are read; a chain of failures older than that is not seen (CT
-    // started in June 2023, so not before about 2035). Store the status per period when such histories appear.
     let mut failed: Vec<Option<&'static str>> = Vec::new();
     // Approved or filed periods whose losses no longer add up with what is carried into them now.
     let mut losses_changed = Vec::new();
@@ -2976,8 +2974,10 @@ async fn group_inputs(
         if left < from || joined > p.end {
             continue;
         }
-        let c = CompanyCtx::load(st, ctx.auth.clone(), m.company).await?;
-        c.require(Role::Owner)?;
+        let c = match members.iter().find(|c| c.id == m.company) {
+            Some(c) => c.clone(),
+            None => crate::vat_group::member_ctx(st, ctx, g, m.company).await?,
+        };
         let (bills, sales, assets) = ledger::recovery_sources(st, &c, from.max(joined), p.end.min(left)).await?;
         expenses.extend(
             bills

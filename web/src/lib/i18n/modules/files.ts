@@ -221,7 +221,15 @@ export const en = {
 	'v.file_type': 'Use a PDF, an image, a Word, Excel or PowerPoint file, a CSV or a text file',
 	'v.too_deep': 'Folders nest at most 12 levels deep',
 	'v.in_past': 'Choose today or a later date',
-	'fl.kind.supplier_check': 'Supplier check'
+	'fl.kind.supplier_check': 'Supplier check',
+	'fl.pub.uaepass_sign': 'Sign with UAE PASS',
+	'fl.pub.uaepass_note': 'You sign in UAE PASS with your UAE PASS app: a qualified electronic signature, equal to a handwritten one (UAE Federal Decree-Law No. 46 of 2021). You come back here afterwards.',
+	'fl.pub.uaepass_done': 'Signed with UAE PASS. {company} receives the signed document.',
+	'fl.pub.uaepass_not_done': 'The signature in UAE PASS was not completed. You can try again.',
+	'fl.sign_method': 'How to sign',
+	'fl.sign_method.simple': 'Typed name (simple electronic signature)',
+	'fl.sign_method.uaepass': 'UAE PASS (qualified signature)',
+	'fl.sign_method.uaepass_hint': 'The signer signs in the UAE PASS app: a qualified electronic signature, equal to a handwritten one. Needs your UAE PASS client in Settings → Compliance.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -445,5 +453,13 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.file_type': 'استخدم ملف PDF أو صورة أو ملف Word أو Excel أو PowerPoint أو ملف CSV أو ملف نصي',
 	'v.too_deep': 'يتم تداخل المجلدات بحد أقصى 12 مستوى',
 	'v.in_past': 'اختر اليوم أو في وقت لاحق',
-	'fl.kind.supplier_check': 'التحقق من المورد'
+	'fl.kind.supplier_check': 'التحقق من المورد',
+	'fl.pub.uaepass_sign': 'Sign with UAE PASS',
+	'fl.pub.uaepass_note': 'You sign in UAE PASS with your UAE PASS app: a qualified electronic signature, equal to a handwritten one (UAE Federal Decree-Law No. 46 of 2021). You come back here afterwards.',
+	'fl.pub.uaepass_done': 'Signed with UAE PASS. {company} receives the signed document.',
+	'fl.pub.uaepass_not_done': 'The signature in UAE PASS was not completed. You can try again.',
+	'fl.sign_method': 'How to sign',
+	'fl.sign_method.simple': 'Typed name (simple electronic signature)',
+	'fl.sign_method.uaepass': 'UAE PASS (qualified signature)',
+	'fl.sign_method.uaepass_hint': 'The signer signs in the UAE PASS app: a qualified electronic signature, equal to a handwritten one. Needs your UAE PASS client in Settings → Compliance.',
 };

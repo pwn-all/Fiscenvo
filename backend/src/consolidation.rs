@@ -878,6 +878,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/groups/{id}/intercompany", get(reconcile))
         .route("/api/groups/{id}/intercompany/{invoice_id}/mirror", axum::routing::post(mirror))
         .route("/api/groups/{id}/vat-group", get(crate::vat_group::get).put(crate::vat_group::put))
+        .route(
+            "/api/companies/{cid}/vat-group/grant",
+            get(crate::vat_group::get_grant).put(crate::vat_group::put_grant),
+        )
 }
 
 #[cfg(test)]

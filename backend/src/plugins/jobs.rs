@@ -180,12 +180,15 @@ pub async fn plugin_ctx(st: &AppState, install: Uuid) -> AppResult<CompanyCtx> {
 }
 
 /// A company-wide grant made like a plugin's, for one purpose only: Stripe's public pay page (docs/API.md "Online
-/// payments", made when an owner or admin saves Stripe) or applying the e-invoicing provider's status webhooks
-/// (docs/E-INVOICING.md "Status webhooks", an owner's choice). Only the code of that purpose opens it.
+/// payments", made when an owner or admin saves Stripe), applying the e-invoicing provider's status webhooks
+/// (docs/E-INVOICING.md "Status webhooks", an owner's choice) or a VAT group member's books read for the
+/// representative's group return (docs/TAX-FILING.md "VAT groups", the member owner's choice). Only the code of that
+/// purpose opens it.
 #[derive(Clone, Copy)]
 pub enum Grant {
     Stripe,
     Einvoice,
+    VatGroup,
 }
 
 impl Grant {
@@ -193,12 +196,14 @@ impl Grant {
         match self {
             Self::Stripe => "stripe_grants",
             Self::Einvoice => "einvoice_grants",
+            Self::VatGroup => "vat_group_grants",
         }
     }
     fn name(self) -> &'static str {
         match self {
             Self::Stripe => "Stripe pay page",
             Self::Einvoice => "E-invoice status webhooks",
+            Self::VatGroup => "VAT group return",
         }
     }
 }
@@ -325,10 +330,12 @@ pub async fn revoke_stale(st: &AppState) -> AppResult<u64> {
         "SELECT token_id, company_id FROM plugin_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
          UNION SELECT token_id, company_id FROM stripe_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
          UNION SELECT token_id, company_id FROM einvoice_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
+         UNION SELECT token_id, company_id FROM vat_group_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
          UNION SELECT t.id, k.company_id FROM api_tokens t JOIN token_company_keys k ON k.token_id = t.id \
          WHERE t.kind = 'plugin' AND NOT EXISTS (SELECT 1 FROM plugin_grants g WHERE g.token_id = t.id) \
          AND NOT EXISTS (SELECT 1 FROM stripe_grants s WHERE s.token_id = t.id) \
-         AND NOT EXISTS (SELECT 1 FROM einvoice_grants e WHERE e.token_id = t.id)",
+         AND NOT EXISTS (SELECT 1 FROM einvoice_grants e WHERE e.token_id = t.id) \
+         AND NOT EXISTS (SELECT 1 FROM vat_group_grants v WHERE v.token_id = t.id)",
     )
     .bind(&fp)
     .fetch_all(&mut *tx)

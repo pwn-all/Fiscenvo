@@ -1883,25 +1883,6 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
     Ok(sent)
 }
 
-/// Stores a signed PDF as the file's newest version. The signature evidence is sealed on that version.
-pub async fn add_signed_version(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    file: Uuid,
-    bytes: &[u8],
-    signature: Value,
-) -> AppResult<Uuid> {
-    ctx.require(Role::Accountant)?;
-    let tree = Tree::load(st, ctx, false).await?;
-    let _ = load(st, ctx, &tree, file, true).await?;
-    let version =
-        VersionData { filename: "signed.pdf".into(), uploaded_by: ctx.auth.name.clone(), signature: Some(signature) };
-    let mut tx = ctx.begin(&st.db).await?;
-    let vid = add_version_in(&mut tx, ctx, file, bytes, "application/pdf", &version).await?;
-    tx.commit().await?;
-    Ok(vid)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

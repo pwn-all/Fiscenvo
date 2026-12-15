@@ -52,6 +52,8 @@ export type InboundDetail = InboundSummary & {
 	advances?: { id: string; date: string; description: string; balance: string }[];
 	totals_match?: boolean;
 	preview?: { description: string; category: string; treatment: string; net_amount: string; vat_amount: string }[];
+	/** The company's item each line is (by GTIN, else the seller's item id as SKU), when one is. */
+	line_items?: ({ id: string; name: string } | null)[];
 	/** An open purchase order this invoice likely bills (same supplier and amount). */
 	purchase_order?: { id: string; number: string; total: string; status: string } | null;
 	/** The expected bill of a recurring schedule it most likely is: converting it with `replaces` books it instead. */

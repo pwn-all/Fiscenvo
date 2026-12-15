@@ -206,15 +206,45 @@ equal to a handwritten one: use a qualified signature from a TDRA-licensed provi
 paper. The app never calls this signature qualified or reliable, and says so on the request form, the signing
 page and the audit trail.
 
-**UAE PASS (partly built).** A signature request can be marked for UAE PASS (`method: "uaepass"`), and the
-company stores its own UAE PASS client id and secret (the secret is write-only and is not in backups).
-`POST /uaepass/complete` sends an authorisation code to the company's provider host (through the outbound
-allow-list in residency mode) and stores the PDF it returns as a new version only when the provider reports
-SOP2 (stored as an advanced signature) or SOP3 (a qualified one: Decree-Law 46/2021 Art. 18(3), the only kind
-equal to a handwritten signature) and a verified signature; SOP1 is refused and a PDF that does not verify is
-not kept. Not built yet: sending the signer from the signing page to UAE PASS and back, and an adapter for the
-UAE PASS signing API (the exchange above is the app's own contract). Offering this needs a Service Provider
-Agreement with the UAE PASS operator, which is organisational.
+**UAE PASS signatures.** A PDF can be signed with UAE PASS instead (`method: "uaepass"`), once the company has
+stored its own UAE PASS client in **Settings → Compliance** (staging or production; the secret is write-only and is
+not in backups; `409 not_configured` without it, `409 file_type` for anything but a PDF). The flow is the eSign flow
+of the [UAE PASS signature integration guide](https://docs.uaepass.ae/feature-guides/signature-integration-guide):
+
+1. Asking for the signature, the server takes an access token of the company's client (`client_credentials`, scope
+   `urn:safelayer:eidas:sign:process:document`) and creates a signer process with the PDF
+   (`POST /trustedx-resources/esignsp/v2/signer_processes`, multipart `process` and `document`): a qualified PAdES
+   signature (labels `digitalid, server, qualified`) in a field on the last page, UAE PASS's timestamp, and the
+   link's page as `finish_callback_url`. UAE PASS's signing address goes on the link's page (encrypted with the
+   link key); the process (its id and the document's address) is sealed in the link with the company key, and only
+   SHA-256 of its id is kept in plain (`file_links.uaepass_process`). Every address UAE PASS returns must be on its
+   own host.
+2. The signer opens the link and presses **Sign with UAE PASS**; the page keeps the link key in the tab's session
+   storage (UAE PASS sends them back without the fragment) and sends them to UAE PASS, where they sign with the
+   UAE PASS app (SOP1 accounts cannot sign).
+3. UAE PASS sends them back to the link with `status` and `signer_process_id`; the page passes both on
+   (`POST /api/file-links/:id/uaepass` with the link's proof). Only this link's process counts (`404` otherwise);
+   `finished` marks the link signed once (audited `file.signature_accepted` with the address and browser), any
+   other status (`failed`, `failed_documents`, `canceled`) changes nothing and the page offers to try again.
+4. A member's next visit (the server holds no company key between visits) fetches the signed PDF
+   (`GET {document}/content` with a new token) and keeps it as the file's newest version, *(signed with UAE PASS)*,
+   only when it is the document sent with a signature added after it (a PAdES signature is an incremental update:
+   the signed file starts with every byte of the original and adds a `/Sig` dictionary). The version's sealed
+   evidence records the level (qualified: Decree-Law 46/2021 Art. 18(3), equal to a handwritten signature), the
+   environment, the process, and the SHA-256 of the document sent and of the signed file; the signer's identity is
+   in the PDF's signature, not in the audit log. The process is then deleted at UAE PASS. A document UAE PASS no
+   longer has, or one that is not the document sent, is not kept: the link opens for signing again (audited
+   `file.signature_invalid`).
+
+Not done, and why: UAE PASS asks integrators to add long-term validation (LTV) after signing through a SOAP call
+(`/trustedx-gw/SoapGateway`, client id and secret as a WS-Security user name and password), but its published
+examples contradict each other (the operation, the header values, unbalanced elements, namespace addresses with
+spaces), so it needs UAE PASS's staging to be built against; the signed PDF carries UAE PASS's timestamp meanwhile.
+Advanced (SOP2) signing is requested only if UAE PASS allows it for the integration: the app asks for qualified
+signatures. The SDK-based hash signing (the PDF never leaves the server) needs UAE PASS's utility and is not used.
+Offering UAE PASS needs onboarding with UAE PASS (a Service Provider Agreement and production credentials); its
+public staging credentials are for trying it out only. Not tried against UAE PASS's staging from this repository:
+a staging signature needs a UAE PASS staging account on the UAE PASS app.
 
 **Open point for the operator**: Art. 17(1)(a) lists "creating an electronic signature" among trust services,
 which need a TDRA licence (Art. 15(1); penalties in Art. 45). Here the signer makes their own simple signature
@@ -360,11 +390,11 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | DELETE | `/files/links/:id` | – | `204` (revoked; `403 area_restricted` unless `can_write`) |
 | POST | `/files/:id/share` | `{days?: 1..365, password?}` | `PublicLink` |
 | POST | `/files/folders/:id/share` | same | `PublicLink` (`409 folder_empty \| too_many_files \| too_large`) |
-| POST | `/files/:id/signature` | `{name, email?, message?, days?, send, method?: "simple" \| "uaepass"}` | `PublicLink & {emailed?, method?}` (`409 file_type` unless a PDF or image, or for a PDF that cannot be read; `409 busy` while two other PDFs are being checked for 30 s) |
+| POST | `/files/:id/signature` | `{name, email?, message?, days?, send, method?: "simple" \| "uaepass"}` | `PublicLink & {emailed?, method?}` (`409 file_type` unless a PDF or image (`uaepass`: a PDF), or for a PDF that cannot be read; `409 busy` while two other PDFs are being checked for 30 s; `uaepass`: `409 not_configured`, `409 uaepass_refused`, `424 uaepass_unavailable`) |
 | GET | `/files/expiring` | – | `FileItem[]` expiring within 60 days that this member can see |
-| PUT | `/uaepass/settings` | `{base_url, client_id, client_secret?}` | `{secret: true}` (the secret is omitted to keep the saved one) |
+| PUT | `/uaepass/settings` | `{base_url: "https://id.uaepass.ae" \| "https://stg-id.uaepass.ae", client_id, client_secret?}` | `{secret: true}` (the secret is omitted to keep the saved one) |
 | GET | `/uaepass/settings` | – | `{base_url, client_id, secret}` (never the secret) |
-| POST | `/uaepass/complete` | `{link_id, code}` | `{level: "advanced" \| "qualified", valid: true}` (`403 sop1_refused`, `409 verification_failed`, `403 residency_blocked` when the host is not allow-listed) |
+| POST | `/api/file-links/:id/uaepass` (public, `X-Link-Proof`) | `{status, signer_process_id}` as UAE PASS sent them back | `{status: "accepted", done_at}` for `finished`, else `{status}` (`404` for another process, `409 already_signed`) |
 | POST | `/files/requests` | `{title, message?, due_date?, folder_id?, member_id? \| customer_id? \| name, email?, links?, days?, send}` | `PublicLink & {emailed?}` (`422 recipient: required`, `due_date: in_past`) |
 
 Public, without a session (header `X-Link-Proof`, and `X-Link-Password` for a protected share):

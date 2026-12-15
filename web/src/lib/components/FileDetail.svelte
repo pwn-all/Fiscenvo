@@ -244,13 +244,14 @@
 	let signerEmail = $state('');
 	let signMessage = $state('');
 	let signSend = $state(true);
+	let signMethod = $state<'simple' | 'uaepass'>('simple');
 	let signErrors = $state<Record<string, string>>({});
 	let signed = $state<(PublicLink & { emailed?: boolean }) | null>(null);
 	async function requestSignature(e: SubmitEvent) {
 		e.preventDefault();
 		signErrors = {};
 		try {
-			signed = await post<PublicLink & { emailed?: boolean }>(`${base}/signature`, { name: signer, email: signerEmail || null, message: signMessage || null, send: signSend });
+			signed = await post<PublicLink & { emailed?: boolean }>(`${base}/signature`, { name: signer, email: signerEmail || null, message: signMessage || null, send: signSend, method: signMethod });
 			load(base);
 		} catch (err) {
 			signErrors = fieldErrors(err);
@@ -309,14 +310,25 @@
 					{#if signed}
 						<LinkReady url={signed.url ?? ''} emailed={signSend ? signed.emailed : undefined} email={signed.email} />
 					{:else}
-						<p class="small muted">{t('fl.sign_intro')}</p>
-						<p class="small law">{t('fl.sign_law')}</p>
+						{#if signMethod === 'simple'}
+							<p class="small muted">{t('fl.sign_intro')}</p>
+							<p class="small law">{t('fl.sign_law')}</p>
+						{/if}
 						<form class="stack" onsubmit={requestSignature}>
 							<div class="grid c2">
 								<Field id="sign-name" label={t('fl.signer_name')} bind:value={signer} maxlength={200} error={signErrors.name} />
 								<Field id="sign-email" label={t('fl.signer_email')} type="email" bind:value={signerEmail} error={signErrors.email} optional={!signSend} />
 							</div>
 							<Field id="sign-message" label={t('fl.message')} type="textarea" bind:value={signMessage} maxlength={2000} />
+							{#if f.mime === 'application/pdf'}
+								<Field
+									id="sign-method"
+									label={t('fl.sign_method')}
+									bind:value={signMethod}
+									options={(['simple', 'uaepass'] as const).map((m) => ({ value: m, label: t(`fl.sign_method.${m}`) }))}
+									hint={signMethod === 'uaepass' ? t('fl.sign_method.uaepass_hint') : undefined}
+								/>
+							{/if}
 							<label class="row check"><input type="checkbox" bind:checked={signSend} />{t('fl.send_email')}</label>
 							<div class="row end"><button class="btn primary"><Icon name="send" size={18} />{t('fl.sign')}</button></div>
 						</form>

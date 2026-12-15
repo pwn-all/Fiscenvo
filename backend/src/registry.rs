@@ -399,6 +399,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "rules": crate::rules::automate(st, ctx).await?,
         // VAT registration thresholds and the Exempt Person application: one email each (docs/TAX-FILING.md).
         "tax": crate::filings::automate(st, ctx).await?,
+        // The e-invoicing provider and go-live dates of the company's phase: 90, 30 and 7 days before (docs/E-INVOICING.md).
+        "einvoicing_reminders": crate::mandate::automate(st, ctx).await?,
         // Last: a pack reports on the books as the steps above left them.
         "packs": packs::automate(st, ctx).await?,
     }))

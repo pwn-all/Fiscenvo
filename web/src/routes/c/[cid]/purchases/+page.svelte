@@ -322,7 +322,7 @@
 						<tbody>
 							{#each p.lines as l, i (i)}
 								<tr>
-									<td>{l.description}</td>
+									<td>{l.description}{#if detail.line_items?.[i]}<br /><span class="muted small">{t('inb.item', { name: detail.line_items[i]?.name ?? '' })}</span>{/if}</td>
 									<td class="num">{l.quantity}{#if l.unit_code}&nbsp;<span class="muted small">{tc('unit', l.unit_code)}</span>{/if}</td>
 									<td class="num">{l.unit_price ? money(l.unit_price, p.currency) : '—'}</td>
 									<td class="num">{l.tax_category ?? ''} {l.tax_percent ? `${l.tax_percent}%` : ''}</td>
