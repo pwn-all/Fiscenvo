@@ -343,10 +343,24 @@ pub struct Fcy {
 
 impl PostLine {
     pub fn debit(account: &str, amount: Decimal) -> Self {
-        Self { account: account.into(), debit: amount, credit: Decimal::ZERO, fcy: None, dims: Dims::new(), deductibility: None }
+        Self {
+            account: account.into(),
+            debit: amount,
+            credit: Decimal::ZERO,
+            fcy: None,
+            dims: Dims::new(),
+            deductibility: None,
+        }
     }
     pub fn credit(account: &str, amount: Decimal) -> Self {
-        Self { account: account.into(), debit: Decimal::ZERO, credit: amount, fcy: None, dims: Dims::new(), deductibility: None }
+        Self {
+            account: account.into(),
+            debit: Decimal::ZERO,
+            credit: amount,
+            fcy: None,
+            dims: Dims::new(),
+            deductibility: None,
+        }
     }
     /// The same line in these dimension values.
     pub fn with_dims(mut self, dims: &Dims) -> Self {
@@ -1479,8 +1493,10 @@ impl Cost {
         let Some((main, _)) = largest else { return vec![signed(&self.account, amount).with_dims(&self.dims)] };
         let mut left = amount;
         let mut lines = Vec::new();
-        let line =
-            |tag: &str, x| PostLine { deductibility: Some(tag.into()), ..signed(&self.account, x).with_dims(&self.dims) };
+        let line = |tag: &str, x| PostLine {
+            deductibility: Some(tag.into()),
+            ..signed(&self.account, x).with_dims(&self.dims)
+        };
         for (tag, cost) in &self.tags {
             if tag != main {
                 let share = |x: Decimal| round2(*cost * x.min(whole) / whole);
