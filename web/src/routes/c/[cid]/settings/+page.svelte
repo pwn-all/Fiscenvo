@@ -125,6 +125,12 @@
 	let fprovEndpoint = $state('');
 	let fprovKey = $state('');
 	let fprovErrs = $state<Record<string, string>>({});
+	// Filing plugins granted `tax.file` (docs/PLUGINS.md), and one chosen before that cannot file now, as its id.
+	let filingPlugins = $state<{ install: string; name: string }[]>([]);
+	const fprovPlugins = $derived([
+		...filingPlugins.map((p) => ({ value: `plugin:${p.install}` as const, label: t('fprov.plugin', { name: p.name }) })),
+		...(fprov?.provider.startsWith('plugin:') && !filingPlugins.some((p) => `plugin:${p.install}` === fprov?.provider) ? [{ value: fprov.provider, label: fprov.provider }] : [])
+	]);
 
 	let taxFailed = $state('');
 	async function loadTax() {
@@ -136,6 +142,7 @@
 			]);
 			if (!tax.vat_first_period_start) tax.vat_first_period_start = `${today().slice(0, 4)}-01-01`;
 			fprovEndpoint = fprov.endpoint_url ?? '';
+			get<{ install: string; name: string }[]>(`/api/companies/${cid}/plugins/providers?kind=filing`).then((p) => (filingPlugins = p), () => {});
 		} catch (e) {
 			taxFailed = errorText(e);
 		}
@@ -399,6 +406,9 @@
 						<fieldset class="stack tight" disabled={!manageTax}>
 							{#each ['manual', 'http'] as const as p (p)}
 								<label class="check"><input type="radio" name="fprov" value={p} bind:group={fprov.provider} /><span>{tc('fprov', p)}</span></label>
+							{/each}
+							{#each fprovPlugins as p (p.value)}
+								<label class="check"><input type="radio" name="fprov" value={p.value} bind:group={fprov.provider} /><span>{p.label}</span></label>
 							{/each}
 						</fieldset>
 						{#if fprov.provider === 'http'}

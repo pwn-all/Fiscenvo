@@ -1624,6 +1624,155 @@ async fn customers_self_billed_reverse_charge_and_group_sales() {
     );
 }
 
+fn abu_dhabi_profile(name: &str, trn: &str, tin: &str, vat_group: bool) -> Value {
+    json!({ "legal_name": name, "legal_form": "llc", "legal_id_type": "TL", "legal_id": "CN-1",
+        "legal_id_authority": "DED", "vat_registered": true, "trn": trn, "tin": tin, "vat_group": vat_group,
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" },
+        "bank": { "iban": "AE950210000000693123456" } })
+}
+
+/// A VAT-registered Abu Dhabi company with a quarterly calendar: its base path.
+async fn abu_dhabi(b: &mut Browser, name: &str, trn: &str, tin: &str, vat_group: bool) -> String {
+    let profile = abu_dhabi_profile(name, trn, tin, vat_group);
+    let cid = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(calendar)).await;
+    format!("/api/companies/{cid}")
+}
+
+/// One rule finds a sale between VAT group members, whichever way it reaches the books (`vat_group::internal_new`):
+/// booked from a sister's self-billed document or issued, the buyer known by the group's TRN, a member's own or a
+/// profile holding the group's TRN, its customer card with or without one, an invoice or a note of an invoice booked
+/// before the registration was recorded. One taxed is refused (or issued out of scope); none reaches box 1 (Decree-Law
+/// Art. 14(4)).
+#[tokio::test]
+async fn sales_between_members_follow_one_rule() {
+    let Some((_app, mut ceo, _falcon)) = company("sbrule").await else { return };
+    let (group, copper_trn, copper_tin) = ("100444444400003", "100765432100003", "1007654321");
+    // The sister's own TRN is not where its TIN comes from: its cards are told apart.
+    let (east_trn, east_tin, solo_tin) = ("100765432900003", "1007654322", "1007654323");
+    let copper = abu_dhabi(&mut ceo, "Copper Recyclers LLC", copper_trn, copper_tin, false).await;
+    let east = abu_dhabi(&mut ceo, "Copper East LLC", east_trn, east_tin, false).await;
+    // A member whose fellow members are kept elsewhere: its profile holds the group's TRN, no registration here.
+    let solo = abu_dhabi(&mut ceo, "Copper Solo LLC", group, solo_tin, true).await;
+    // The sister's documents naming a member as their seller (its TIN, the group's TRN), written by a stand-in.
+    let tpl = abu_dhabi(&mut ceo, "Copper Recyclers LLC", group, copper_tin, false).await;
+    // Its self-billing agreement needs its TRN (a card without one books the buyer's documents with a reason).
+    let card = |name: &str, trn: Option<&str>, tin: Option<&str>| {
+        let mut c = contact(name, trn);
+        c["tin"] = json!(tin);
+        if trn.is_some() {
+            c["self_billed_by"] = json!({ "agreed_on": "2026-01-01" });
+        }
+        c
+    };
+    let to_group = add_contact(&mut ceo, &tpl, card("Copper East", Some(group), Some(east_tin))).await;
+    let to_own = add_contact(&mut ceo, &tpl, card("Copper East", Some(east_trn), None)).await;
+    let seller_tin = async |b: &mut Browser, tin: &str| {
+        let profile = abu_dhabi_profile("Copper Recyclers LLC", group, tin, false);
+        b.ok("PUT", &tpl, Some(json!({ "profile": profile }))).await;
+    };
+    // A 389 of AED 2,000 in `category`, dated 15 January 2027: the stand-in's id and number, and the XML as `number`.
+    let raise = async |b: &mut Browser, number: &str, buyer: &str, category: &str| {
+        let line = json!({ "description": "Scrap", "item_type": "S", "quantity": "1", "unit_price": "2000",
+            "tax_category": category });
+        let draft = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2027-01-15", "currency": "AED",
+            "payment_means": "30", "transaction_flags": "00000000", "lines": [line] });
+        let id = b.ok("POST", &format!("{tpl}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+        let issued = b.ok("POST", &format!("{tpl}/invoices/{id}/issue"), None).await;
+        let own = issued["number"].as_str().unwrap().to_string();
+        let xml = xml_of(b, &tpl, &id).await.replace(&own, number).replace(">380<", ">389<").replace(">480<", ">389<");
+        (id, own, xml)
+    };
+    let upload = async |b: &mut Browser, to: &str, xml: &str| {
+        let got = b.ok("POST", &format!("{to}/inbound"), Some(json!({ "xml": xml }))).await;
+        assert_eq!(got["raised_by_buyer"].as_bool(), Some(true), "{got}");
+        let confirm = json!({ "confirm": "Agreed with the sister company" });
+        b.call("POST", &format!("{to}/inbound/{}/convert", got["id"].as_str().unwrap()), Some(confirm)).await
+    };
+    let refused = |(status, err): (StatusCode, Value)| {
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_group_internal")), "{err}");
+    };
+    let booked = async |b: &mut Browser, to: &str, (status, done): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::OK, "{done}");
+        b.ok("GET", &format!("{to}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await
+    };
+    let box1 = async |b: &mut Browser, to: &str| {
+        let vat = b.ok("GET", &format!("{to}/filings/vat/2027-01-01"), None).await;
+        (num(&vat_box(&vat, "1a")["amount"]), num(&vat_box(&vat, "1a")["vat"]))
+    };
+    let issue =
+        async |b: &mut Browser, to: &str, id: &str| b.ok("POST", &format!("{to}/invoices/{id}/issue"), None).await;
+
+    // A profile holding the group's TRN: the sister's taxed document is refused, one out of scope booked outside the
+    // return, and a sale it issues to a buyer with that TRN is out of scope.
+    seller_tin(&mut ceo, solo_tin).await;
+    let sister = add_contact(&mut ceo, &solo, card("Copper East", Some(group), Some(east_tin))).await;
+    let taxed = raise(&mut ceo, "SB-S-1", &to_group, "S").await.2;
+    refused(upload(&mut ceo, &solo, &taxed).await);
+    let out = raise(&mut ceo, "SB-S-2", &to_group, "O").await.2;
+    let done = upload(&mut ceo, &solo, &out).await;
+    let s = booked(&mut ceo, &solo, done).await;
+    assert_eq!(s["intra_group"], true, "{s}");
+    let own = draft(&mut ceo, &solo, invoice(&sister, "2027-01-20", "00000000", work("3000"))).await;
+    let own = issue(&mut ceo, &solo, &own).await;
+    assert_eq!((own["intra_group"].as_bool(), num(&own["totals"]["tax_total"])), (Some(true), dec("0")), "{own}");
+    assert_eq!(box1(&mut ceo, &solo).await, (dec("0"), dec("0")));
+
+    // Before the registration is recorded: a sale booked from the sister's document under its own TRN, one issued.
+    seller_tin(&mut ceo, copper_tin).await;
+    let by_tin = add_contact(&mut ceo, &copper, card("Copper East", None, Some(east_tin))).await;
+    let by_trn = add_contact(&mut ceo, &copper, card("Copper East (own TRN)", Some(east_trn), None)).await;
+    let (tpl_early, tpl_early_number, early) = raise(&mut ceo, "SB-C-1", &to_own, "S").await;
+    let done = upload(&mut ceo, &copper, &early).await;
+    let early = booked(&mut ceo, &copper, done).await;
+    assert_eq!(early["intra_group"].as_bool(), None, "no registration yet: {early}");
+    let sold = draft(&mut ceo, &copper, invoice(&by_trn, "2027-01-16", "00000000", work("1000"))).await;
+    issue(&mut ceo, &copper, &sold).await;
+    let (copper_id, east_id) = (copper.rsplit('/').next().unwrap(), east.rsplit('/').next().unwrap());
+    let registration = json!({ "trn": group, "representative": copper_id, "members": [
+        { "company": copper_id, "joined": "2026-04-01" }, { "company": east_id, "joined": "2026-04-01" }] });
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Copper", "companies": [copper_id, east_id] }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{}/vat-group", g["id"].as_str().unwrap()), Some(registration)).await;
+    // Recorded with the days they were made in: the return leaves both out.
+    assert_eq!(box1(&mut ceo, &copper).await, (dec("0"), dec("0")));
+
+    // The sister's taxed credit note of the booked one is refused; a note Copper issues of its own is out of scope.
+    let mut cn = ceo.ok("POST", &format!("{tpl}/invoices/{tpl_early}/credit-note"), None).await;
+    let cn_id = cn["id"].as_str().unwrap().to_string();
+    (cn["issue_date"], cn["credit_note"]["reason"]) = (json!("2027-02-01"), json!("Weighed again"));
+    ceo.ok("PUT", &format!("{tpl}/invoices/{cn_id}"), Some(cn)).await;
+    let cn = issue(&mut ceo, &tpl, &cn_id).await;
+    let cn_xml = xml_of(&mut ceo, &tpl, &cn_id)
+        .await
+        .replace(cn["number"].as_str().unwrap(), "SBCN-C-1")
+        .replace(&tpl_early_number, "SB-C-1")
+        .replace(">381<", ">261<");
+    refused(upload(&mut ceo, &copper, &cn_xml).await);
+    let mut note = ceo.ok("POST", &format!("{copper}/invoices/{sold}/credit-note"), None).await;
+    let note_id = note["id"].as_str().unwrap().to_string();
+    (note["issue_date"], note["credit_note"]["reason"]) = (json!("2027-02-01"), json!("Returned"));
+    ceo.ok("PUT", &format!("{copper}/invoices/{note_id}"), Some(note)).await;
+    let note = issue(&mut ceo, &copper, &note_id).await;
+    assert_eq!((note["intra_group"].as_bool(), num(&note["totals"]["tax_total"])), (Some(true), dec("0")), "{note}");
+
+    // The group's TRN on the sister's document, its card found by TIN without one.
+    let taxed = raise(&mut ceo, "SB-C-2", &to_group, "S").await.2;
+    refused(upload(&mut ceo, &copper, &taxed).await);
+    let out = raise(&mut ceo, "SB-C-3", &to_group, "O").await.2;
+    let done = upload(&mut ceo, &copper, &out).await;
+    let s = booked(&mut ceo, &copper, done).await;
+    assert_eq!(
+        (s["intra_group"].as_bool(), s["customer_id"].as_str(), s["customer"]["trn"].as_str()),
+        (Some(true), Some(by_tin.as_str()), Some(group)),
+        "{s}"
+    );
+    assert_eq!(box1(&mut ceo, &copper).await, (dec("0"), dec("0")));
+}
+
 /// Continuous supplies and summary invoices (B106): a summary invoice covers one calendar month (Executive Regulation
 /// Art. 59(6), 59(13)(b)): 1 January to 5 February is refused, to 31 January taken; the billing frequency (IBT-008)
 /// sits in the invoice period, "other" needs a note (ibr-160-ae); the contract and its value (IBT-012, BTAE-05) are in
