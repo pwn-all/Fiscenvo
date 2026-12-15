@@ -2223,6 +2223,7 @@ async fn update_run(
     }
     let (employees, loans) = (load_employees(&st, &ctx).await?, loans::load(&st, &ctx, None).await?);
     let terms = provisions::Terms::load(&st, &ctx).await?;
+    let register = imported(&run);
     // Encashing more leave than is left is refused where Attendance keeps the balance.
     let encashing = req.lines.iter().any(|l| !l.leave_encashment_days.is_zero());
     let balances = match encashing {
@@ -2283,7 +2284,12 @@ async fn update_run(
         }
         // The contributions and the terms the gratuity follows are the employee's as they are now.
         if let Some(emp) = employees.iter().find(|x| x.id == line.employee_id) {
-            set_pension(line, emp);
+            // A register's aggregate deductions and employer costs already include its contributions.
+            if register {
+                (line.pension, line.scheme) = (None, None);
+            } else {
+                set_pension(line, emp);
+            }
             (line.hours_ratio, line.temporary) = (terms.ratio(&emp.data), terms.temporary.contains(&emp.id));
         }
         line.recompute();

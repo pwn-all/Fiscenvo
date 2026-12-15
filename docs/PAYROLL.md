@@ -467,6 +467,10 @@ state it was read in: if an import replaced the draft meanwhile, the action fail
 need the Owner or Admin role and are recorded in the audit log (`payroll.imported`,
 `payroll.import_presets_saved`).
 
+The register's deductions and employer costs are aggregate amounts, including any external pension
+contributions. Saving edits to an imported draft keeps those amounts without calculating local pension or
+savings-scheme contributions on top. The aggregate alone cannot identify individual fund contributions.
+
 A gratuity accrual column is not imported. Fiscenvo calculates its own end-of-service provision from
 the contractual basic pay (see below), and booking the provider's figure as well would double it. If
 the provider's figure differs, adjust the provision with a journal.

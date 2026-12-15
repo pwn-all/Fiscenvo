@@ -2407,3 +2407,25 @@ async fn payroll_approval_requires_the_saved_preview() {
     assert_eq!(ok["totals"]["net"], changed["totals"]["net"]);
     assert_eq!(dec(&ok["totals"]["net"]) - dec(&draft["totals"]["net"]), Decimal::from(500));
 }
+
+#[tokio::test]
+async fn imported_deductions_survive_editing_without_another_pension() {
+    let Some(mut w) = Wps::new().await else { return };
+    let insurance = json!({ "scheme": "gpssa", "registered_on": "2024-01-01" });
+    let employee = person("Mariam", "311", "AE", "2024-01-01", "10000", "0", Some(insurance));
+    let employee = w.ceo.ok("POST", &format!("{}/employees", w.base), Some(employee)).await;
+    let register = json!({ "month": "2026-04", "rows": [
+        { "person_id": "311", "basic": "10000", "deductions": "1100", "employer_costs": "1250", "net": "8900" }
+    ] });
+    let imported = w.ceo.ok("POST", &format!("{}/payroll/import", w.base), Some(register)).await;
+    let draft = &imported["run"];
+    let edit = json!({ "updated_at": draft["updated_at"], "lines": [
+        { "employee_id": employee["id"], "deduction_items": [{ "kind": "other", "amount": "1100" }] }
+    ] });
+    let saved = w.ceo.ok("PUT", &w.runs(draft["id"].as_str().unwrap()), Some(edit)).await;
+    assert_eq!(dec(&saved["totals"]["net"]), Decimal::from(8900));
+    for key in ["pension_employee", "pension_employer", "deductions", "gross"] {
+        assert_eq!(saved["totals"][key], draft["totals"][key]);
+    }
+    assert_eq!(saved["employer_costs"], draft["employer_costs"]);
+}
