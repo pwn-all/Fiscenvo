@@ -133,6 +133,16 @@ shows; a newer check replaces an older one) is in its last 30 days, through its 
 automation run in that window emails them once per check (English and Arabic) when the instance sends email; a
 corrected check is reminded of again. The notice opens the supplier. Deleted suppliers are left out.
 
+**Verify with your bank.** When the company's bank connection offers IBAN verification
+([BANK-CONNECTORS.md](BANK-CONNECTORS.md#iban-verification-verify_iban)), the Supplier checks card shows **Verify with
+your bank** for a supplier's UAE IBAN (accountants and above): the bank says whether the IBAN has an account and
+whether its account title (often partly masked) fits the supplier's name. The answer is kept sealed as evidence with
+the bank's reference and appears in the register; step 4 of a check shows it next to the bank confirmation. Art.
+3(4)(a) asks for a written confirmation from a UAE bank obtained from the supplier: the app does not tick it for you,
+the check supports it. Another holder or no such account warns on the supplier and on its purchases' **Checks before
+input tax**, and never blocks a purchase or a payment. The same question within 24 hours gets the stored answer; a
+test bank's answers are labelled test data.
+
 **The supply checks** (Art. 4) are on the purchase (the purchase → **Checks before input tax**; accountants and
 above; never posted, so a purchase of a filed period takes them too, kept in its history): the commercial reasons,
 the price against the market, the supplier's licensed activity, the goods' origin and the supplier's right to sell
@@ -368,12 +378,16 @@ Checks before input tax (FTA Decision 13/2026; viewer reads; accountant records)
 | POST | `/api/companies/:cid/suppliers/:id/checks` | `{ performed_on, person: "legal" \| "natural", incorporation, identity_document, met, premises?: "electronic" \| "visit", premises_fit, risk_address, risk_staff, risk_volume, risk_explanation?, bank_confirmation, public_review, notes? }` | `201 Check`; `409 supplier_address_missing`, `422 performed_on: out_of_range` (in the future) |
 | PUT | `/api/companies/:cid/suppliers/:id/checks/:check` | as POST | `Check` (the earlier answers in `history/supplier_checks/:check`) |
 | GET | `/api/companies/:cid/suppliers/checks/export?format=pdf\|csv\|xlsx` | – | the register, sealed |
+| GET | `/api/companies/:cid/suppliers/:id/iban-check` | – | `{ iban, available, sandbox, provider, last: IbanCheck \| null }`: the supplier's UAE IBAN (else `null`), whether the bank connection verifies IBANs, and the latest check of that IBAN |
+| POST | `/api/companies/:cid/suppliers/:id/iban-check` | – | `IbanCheck` (with `cached: true` when the same IBAN and name were checked within 24 hours); accountant; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported \| sync_running`, `bank_*` errors |
 | GET / PUT | `/api/companies/:cid/expenses/:id/verification` | PUT: `{ commercial_reason?, unusual_payment, payment_explanation?, cash, cash_reason?, market_price, licensed_activity, goods_origin?: bool \| null, intermediary, intermediary_explanation?, notes? }` | `{ need: "none" \| "standard" \| "enhanced", reason, net, previous, next, expected, supplier, supplier_ok, supply_ok, facts: { cash, foreign_account }, vat, at_risk, supply_check }` |
 | GET / PUT | `/api/companies/:cid/tax-settings/verification` | `{ implementer?, reviewer?, supervisor?, responsibilities?, adopted_on? }` | owners and admins change it (tokens need `full`); `{ …, names, complete }`, `422 implementer: invalid` (not a member) |
 
 `Check`: the body's answers with `id`, `supplier_id`, `supplier_name`, `supplier_trn`, `by_name`, `level: "none" |
 "standard" | "enhanced"`, `valid_until`, `created_at`, `updated_at`. A purchase's `supply_check` adds `by`, `by_name`
-and `at`.
+and `at`; its `supplier` adds `iban_check` (the latest check of the supplier's IBAN). `IbanCheck`: `{ id, iban, name,
+valid, result: "matched" | "not_matched" | "unknown", account_title, bank_name, bic, reference, checked_at, provider,
+sandbox, by_name, created_at, warn }` (`warn`: no such account or another holder).
 
 Supplier portal (owner, admin, accountant; tokens need `full` to email or revoke):
 

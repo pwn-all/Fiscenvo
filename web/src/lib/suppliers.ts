@@ -97,6 +97,35 @@ export type SupplyCheck = {
 	by_name?: string | null;
 	at?: string | null;
 };
+/** A check of an IBAN with the company's bank (docs/BANK-CONNECTORS.md "IBAN verification"). */
+export type IbanCheck = {
+	id: string;
+	iban: string;
+	name: string;
+	/** The bank knows an account with this IBAN. */
+	valid: boolean;
+	result: 'matched' | 'not_matched' | 'unknown';
+	account_title?: string | null;
+	bank_name?: string | null;
+	bic?: string | null;
+	reference?: string | null;
+	checked_at: string;
+	provider: string;
+	/** A bank's test environment: test data, no evidence. */
+	sandbox: boolean;
+	by_name?: string | null;
+	created_at: string;
+	/** Another holder or no such account: a warning where the IBAN is used. */
+	warn: boolean;
+};
+export type IbanState = { iban: string | null; available: boolean; sandbox: boolean; provider: string | null; last: IbanCheck | null };
+
+/** The badge of a check: no such account, another holder, the holder, or not compared. */
+export function ibanOutcome(c: IbanCheck): { key: 'invalid' | IbanCheck['result']; tone: string } {
+	if (!c.valid) return { key: 'invalid', tone: 'danger' };
+	return { key: c.result, tone: c.result === 'matched' ? 'ok' : c.result === 'not_matched' ? 'danger' : '' };
+}
+
 export type PurchaseVerification = {
 	need: VerificationLevel;
 	reason: 'before_in_force' | 'not_a_supply' | 'small_supply' | 'checks_needed';
@@ -105,7 +134,7 @@ export type PurchaseVerification = {
 	next: string;
 	expected: string | null;
 	supplier_id: string | null;
-	supplier: { id: string; name: string; state: VerificationState } | null;
+	supplier: { id: string; name: string; state: VerificationState; iban_check?: IbanCheck | null } | null;
 	supplier_ok: boolean;
 	supply_ok: boolean;
 	facts: { cash: boolean; foreign_account: boolean };

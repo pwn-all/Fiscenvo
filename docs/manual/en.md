@@ -447,7 +447,9 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    **Approve**. Deductions above the Labour Law's limits (half the wage in all) and UAE nationals paid below
    AED 6,000 stop the approval; for the minimum wage you can approve anyway with a reason, which is kept.
    Download the WPS file and the **Pension contributions** schedule, then mark the run paid, or match the WPS
-   transfer on the bank statement to the run in **Bank**.
+   transfer on the bank statement to the run in **Bank**. With a bank connection that verifies IBANs, check each
+   employee's salary IBAN on their page (**Verify with your bank**); the run, from its draft on, warns about
+   employees whose IBAN the bank did not confirm.
 4. **Final settlement**: for a leaver, choose the last working day and the reason. Gratuity, unused leave,
    notice pay, the ticket home and outstanding loans are worked out; approve and pay it within 14 days. Download
    the statement for the employee to sign, and issue the **Experience certificate**.
@@ -1043,6 +1045,11 @@ months, and above AED 375,000 the supplier check also needs a bank's confirmatio
    supplier, the price, its licensed activity, the goods' origin, unusual payments or cash with their reason.
 3. In **Settings → Tax → Supplier verification policy**, an owner or admin names who implements, reviews and
    supervises the checks and describes their responsibilities.
+4. When your bank is connected in **Bank → Bank feeds** and it offers IBAN verification, **Verify with your bank**
+   on the Supplier checks card asks your bank whether the supplier's UAE IBAN has an account and whose it is. The
+   answer is kept as evidence and printed in the register; another holder or no account shows a warning on the
+   supplier and its purchases, which still go ahead. It supports the bank confirmation above AED 375,000 but does not
+   tick it for you.
 
 The VAT return warns about input tax from purchases that are not verified yet (**Input VAT from suppliers or
 supplies not verified**) with the amount at risk; it never changes the boxes. **Purchases → Suppliers → Register of

@@ -380,6 +380,17 @@ A gratuity accrual column is not imported. Fiscenvo calculates its own end-of-se
 the contractual basic pay (see below), and booking the provider's figure as well would double it. If
 the provider's figure differs, adjust the provision with a journal.
 
+## Checking salary IBANs with the bank
+
+When the company's bank connection offers IBAN verification
+([BANK-CONNECTORS.md](BANK-CONNECTORS.md#iban-verification-verify_iban)), an employee's page in **Payroll** shows
+**Verify with your bank** for a UAE IBAN (owners and admins): the bank says whether the IBAN has an account and whether
+its account title (often partly masked) fits the employee's name. The answer is kept sealed with the bank's reference;
+the same question within 24 hours gets the stored answer. A run lists the employees whose latest check of the IBAN
+the line pays found another holder or no account (`iban_warnings`), from the draft on and above **Download WPS file
+(SIF)**: a warning only, the run and the file are never blocked. Salary cards of exchange houses are not IBANs and
+cannot be checked this way. Deleting an employee who was never paid deletes their checks too.
+
 ## WPS salary information file (SIF)
 
 The SIF is plain text with comma-separated fields, one `EDR` line per employee, and one `SCR` control
@@ -493,6 +504,7 @@ All routes require Owner or Admin.
 | POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
 | GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?` |
 | GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
+| GET, POST | `/api/companies/:cid/employees/:id/iban-check` | GET `{ iban, available, sandbox, provider, last }`; POST asks the bank about the salary IBAN with the employee's name → `IbanCheck` (`cached: true` within 24 hours; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported`, `bank_*` errors). Shapes in [SUPPLIERS.md](SUPPLIERS.md#api); a run's `GET` adds `iban_warnings: [{ employee_id, result, valid }]` |
 | GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`) |
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ lines: [{ employee_id, variable, deductions, leave_days }] }` (drafts only; `409 run_changed` when changed meanwhile) |
 | POST | `/api/companies/:cid/payroll/runs/:id/approve` | draft → approved |

@@ -21,6 +21,7 @@
 	import PayrollSettlement from '#lib/components/PayrollSettlement.svelte';
 	import DeductionRows from '#lib/components/DeductionRows.svelte';
 	import History from '#lib/components/History.svelte';
+	import IbanCheck from '#lib/components/IbanCheck.svelte';
 
 	type Tab = 'runs' | 'employees' | 'loans' | 'gratuity' | 'wps' | 'settings';
 	const cid = $derived(page.params.cid!);
@@ -151,6 +152,8 @@
 	}
 	const previewTotal = $derived(run ? run.lines.reduce((s, l) => s + preview(l), 0) : 0);
 	const hasPension = $derived(!!run?.lines.some((l) => l.pension));
+	// Lines whose salary IBAN the bank did not confirm as the employee's: a warning before the WPS file goes out.
+	const ibanWarned = $derived((run?.iban_warnings ?? []).map((w) => run!.lines.find((l) => l.employee_id === w.employee_id)?.name).filter(Boolean));
 	const DEDUCTION_KINDS: DeductionKind[] = ['other', 'absence', 'advance', 'loan', 'penalty', 'overpayment', 'damage', 'iloe_fine'];
 
 	async function saveRun() {
@@ -807,6 +810,7 @@
 			{#if run.minimum_wage_override}
 				<p class="small muted">{t('prl.overridden', { name: run.minimum_wage_override.by, reason: run.minimum_wage_override.reason })}</p>
 			{/if}
+			{#if ibanWarned.length}<div class="alert warn small" role="status">{t('ibc.wps_warn', { names: ibanWarned.join(', ') })}</div>{/if}
 			{#if run.status === 'draft'}
 				<div class="row between">
 					<button class="btn ghost danger" onclick={() => act('delete')} disabled={!!busy}><Icon name="trash" size={18} />{t('prl.delete_run')}</button>
@@ -914,6 +918,7 @@
 			</span>
 		</div>
 	</form>
+	{#if emp.id}{#key emp.id}<div class="iban"><IbanCheck {cid} path="employees" id={emp.id} write /></div>{/key}{/if}
 	{#if emp.id}<LinkedFiles {cid} kind="employee" id={emp.id} />{/if}
 	{#if emp.id}<History {cid} kind="employees" id={emp.id} />{/if}
 </Modal>
@@ -921,6 +926,9 @@
 <style>
 	.pad {
 		padding: var(--s2);
+	}
+	.iban {
+		margin-block: var(--s2);
 	}
 	.item {
 		width: 100%;

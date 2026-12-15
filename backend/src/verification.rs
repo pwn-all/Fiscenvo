@@ -10,6 +10,9 @@
 //! - Exceptions (Art. 6): a supply under AED 10,000 excluding VAT needs neither, unless the supplier's supplies exceed
 //!   AED 100,000 over the previous 12 months or are expected to over the next 12.
 //! - The documented policy naming who implements, reviews and supervises the checks (Art. 5(4)).
+//! - "Verify with your bank": the company's bank connection checks a supplier's UAE IBAN and its account title
+//!   (`verify_iban`, docs/BANK-CONNECTORS.md), the answer kept sealed as evidence for Art. 3(4)(a); so is an employee's
+//!   salary IBAN before a WPS file. A mismatch warns where the IBAN is used and never blocks anything.
 
 use std::collections::HashMap;
 
@@ -44,6 +47,12 @@ pub const ROTATED: &[Rotated] = &[
         aad: "supplier_check_settings",
         select: "SELECT company_id AS id, data FROM supplier_check_settings WHERE company_id = $1",
         update: "UPDATE supplier_check_settings SET data = $2 WHERE company_id = $1",
+    },
+    Rotated {
+        column: "iban_checks.data",
+        aad: IBAN_AAD,
+        select: "SELECT id, data FROM iban_checks WHERE company_id = $1",
+        update: "UPDATE iban_checks SET data = $2 WHERE id = $1",
     },
 ];
 
@@ -656,6 +665,252 @@ pub(crate) async fn states(st: &AppState, ctx: &CompanyCtx, profiles: &[Profile]
 }
 
 // ---------------------------------------------------------------------------
+// Bank confirmation of an IBAN (Art. 3(4)(a); an employee's salary account before a WPS file)
+// ---------------------------------------------------------------------------
+
+const IBAN_AAD: &str = "iban_checks";
+/// The same question goes to the bank once a day: it counts, and may charge, every call.
+const IBAN_CACHE_SECS: i64 = 86_400;
+pub const IBAN_RESULTS: [&str; 3] = ["matched", "not_matched", "unknown"];
+
+/// What the company's bank answered about an IBAN (`verify_iban`), with the IBAN and the name as asked: sealed in
+/// `iban_checks` as evidence. Art. 3(4)(a) asks for the supplier's written confirmation from a UAE bank; whether this
+/// check stands in for it is the company's call (the supplier check's `bank_confirmation` stays its answer).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct IbanCheck {
+    pub iban: String,
+    pub name: String,
+    /// The bank knows an account with this IBAN.
+    pub valid: bool,
+    /// `IBAN_RESULTS`: the bank's account title against the name.
+    pub result: String,
+    /// As the bank returned it, often partly masked.
+    pub account_title: Option<String>,
+    pub bank_name: Option<String>,
+    pub bic: Option<String>,
+    /// The bank's reference of the check.
+    pub reference: Option<String>,
+    pub checked_at: String,
+    /// The connection's provider, and whether it is a bank's test environment (test data, no evidence).
+    pub provider: String,
+    pub sandbox: bool,
+    pub by_name: Option<String>,
+}
+
+impl IbanCheck {
+    /// The bridge's answer about `iban`; `None` when it is not one (another IBAN, a result outside the protocol).
+    pub fn from_bridge(v: &Value, iban: &str) -> Option<Self> {
+        let text = |k: &str| {
+            let s: String = v[k].as_str()?.chars().filter(|c| !c.is_control()).take(200).collect();
+            Some(s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+        let result = v["result"].as_str().filter(|r| IBAN_RESULTS.contains(r))?;
+        let checked_at = v["checked_at"]
+            .as_str()
+            .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+            .unwrap_or_else(OffsetDateTime::now_utc);
+        (v["iban"].as_str() == Some(iban)).then_some(())?;
+        Some(Self {
+            iban: iban.into(),
+            valid: v["valid"].as_bool()?,
+            result: result.into(),
+            account_title: text("account_title"),
+            bank_name: text("bank_name"),
+            bic: text("bic"),
+            reference: text("reference"),
+            checked_at: rfc3339(checked_at),
+            ..Default::default()
+        })
+    }
+
+    /// The bank does not confirm the account as the holder's: a warning wherever the IBAN is used.
+    pub fn warns(&self) -> bool {
+        !self.valid || self.result == "not_matched"
+    }
+
+    /// One cell of the register.
+    fn evidence(&self) -> String {
+        let outcome = if self.valid { self.result.replace('_', " ") } else { "no such account".into() };
+        let mut parts = vec![format!("{} {outcome}", self.checked_at.get(..10).unwrap_or_default()), self.iban.clone()];
+        parts.extend(self.account_title.clone());
+        parts.extend(self.reference.as_ref().map(|r| format!("ref {r}")));
+        if self.sandbox {
+            parts.push("test environment".into());
+        }
+        parts.join(" · ")
+    }
+}
+
+pub struct StoredIbanCheck {
+    pub id: Uuid,
+    pub subject_id: Uuid,
+    pub created_at: OffsetDateTime,
+    pub data: IbanCheck,
+}
+
+impl StoredIbanCheck {
+    fn to_json(&self) -> Value {
+        let mut o = json!(self.data);
+        o["id"] = json!(self.id);
+        o["created_at"] = json!(rfc3339(self.created_at));
+        o["warn"] = json!(self.data.warns());
+        o
+    }
+}
+
+/// The checks of the `subject` (`supplier`, `employee`) records `ids`, newest first.
+async fn iban_checks(st: &AppState, ctx: &CompanyCtx, subject: &str, ids: &[Uuid]) -> AppResult<Vec<StoredIbanCheck>> {
+    let rows = sqlx::query(
+        "SELECT id, subject_id, created_at, data FROM iban_checks \
+         WHERE company_id = $1 AND subject = $2 AND subject_id = ANY($3) ORDER BY created_at DESC, id DESC",
+    )
+    .bind(ctx.id)
+    .bind(subject)
+    .bind(ids)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(StoredIbanCheck {
+                id,
+                subject_id: r.get("subject_id"),
+                created_at: r.get("created_at"),
+                data: open_doc(&ctx.dek, IBAN_AAD, id, r.get::<Vec<u8>, _>("data").as_slice())?,
+            })
+        })
+        .collect()
+}
+
+/// The latest check of record `id`'s `iban` among `checks` (newest first).
+fn latest<'a>(checks: &'a [StoredIbanCheck], id: Uuid, iban: &str) -> Option<&'a StoredIbanCheck> {
+    checks.iter().find(|c| c.subject_id == id && c.data.iban == iban)
+}
+
+/// A UAE IBAN: what the banks' verification against the central bank's records covers.
+fn verifiable(iban: Option<&str>) -> Option<&str> {
+    iban.filter(|i| i.starts_with("AE") && v::is_iban(i))
+}
+
+/// A record's IBAN, whether the company's bank connection verifies IBANs (and is a test environment), and the latest
+/// check of that IBAN.
+async fn iban_state(st: &AppState, ctx: &CompanyCtx, subject: &str, id: Uuid, iban: Option<&str>) -> AppResult<Value> {
+    let iban = verifiable(iban);
+    let offer = match iban {
+        Some(_) => crate::bankfeeds::offer(st, ctx, "verify_iban").await?,
+        None => None,
+    };
+    let checks = iban_checks(st, ctx, subject, &[id]).await?;
+    Ok(json!({
+        "iban": iban, "available": offer.is_some(), "sandbox": offer.as_ref().is_some_and(|o| o.sandbox),
+        "provider": offer.map(|o| o.provider), "last": iban.and_then(|i| latest(&checks, id, i)).map(StoredIbanCheck::to_json),
+    }))
+}
+
+/// Asks the company's bank about the record's IBAN and name, or answers with the same question's check of the last day
+/// (`cached`). `409 iban_not_verifiable` (not a UAE IBAN), `bank_*` errors.
+async fn verify_iban(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    subject: &'static str,
+    id: Uuid,
+    iban: Option<&str>,
+    name: &str,
+) -> AppResult<Value> {
+    let iban = verifiable(iban)
+        .ok_or_else(|| AppError::conflict("iban_not_verifiable", "Only a UAE IBAN can be verified with the bank"))?;
+    // The protocol takes one line (an imported name may hold a tab or a line break).
+    let name: &str = &name.split_whitespace().collect::<Vec<_>>().join(" ").replace(char::is_control, "");
+    let since = OffsetDateTime::now_utc() - time::Duration::seconds(IBAN_CACHE_SECS);
+    let checks = iban_checks(st, ctx, subject, &[id]).await?;
+    if let Some(c) = checks.iter().find(|c| c.data.iban == iban && c.data.name == name && c.created_at > since) {
+        let mut out = c.to_json();
+        out["cached"] = json!(true);
+        return Ok(out);
+    }
+    st.guard.hit(&format!("iban-check:{}", ctx.id), 60, 3600).await?;
+    let (answer, offer) =
+        crate::bankfeeds::capability(st, ctx, "verify_iban", json!({ "iban": iban, "name": name })).await?;
+    let mut data = IbanCheck::from_bridge(&answer, iban).ok_or_else(|| {
+        AppError::new(StatusCode::BAD_GATEWAY, "bank_unavailable", "The bank bridge sent an answer that is not one")
+    })?;
+    (data.name, data.provider, data.sandbox, data.by_name) =
+        (name.into(), offer.provider, offer.sandbox, Some(ctx.auth.name.clone()));
+    let check = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let created_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO iban_checks (id, company_id, subject, subject_id, created_by, data) \
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING created_at",
+    )
+    .bind(check)
+    .bind(ctx.id)
+    .bind(subject)
+    .bind(id)
+    .bind(ctx.auth.user_id)
+    .bind(seal_doc(&ctx.dek, IBAN_AAD, check, &data))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "iban.checked", json!({ "subject": subject, "subject_id": id, "check_id": check })).await;
+    Ok(StoredIbanCheck { id: check, subject_id: id, created_at, data }.to_json())
+}
+
+/// Payroll run lines (employee, the IBAN the line pays) whose latest bank check warns: listed before the WPS file is
+/// made (docs/PAYROLL.md), `[{ employee_id, result, valid }]`.
+pub(crate) async fn iban_warnings(st: &AppState, ctx: &CompanyCtx, lines: &[(Uuid, &str)]) -> AppResult<Vec<Value>> {
+    let ids: Vec<Uuid> = lines.iter().map(|l| l.0).collect();
+    let checks = iban_checks(st, ctx, "employee", &ids).await?;
+    Ok(lines
+        .iter()
+        .filter_map(|(id, iban)| latest(&checks, *id, iban))
+        .filter(|c| c.data.warns())
+        .map(|c| json!({ "employee_id": c.subject_id, "result": c.data.result, "valid": c.data.valid }))
+        .collect())
+}
+
+async fn supplier_iban(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let p = crate::suppliers::load(&st, &ctx, id).await?;
+    Ok(Json(iban_state(&st, &ctx, "supplier", id, p.data.iban.as_deref()).await?))
+}
+
+/// Accountants and above, like a supplier check.
+async fn verify_supplier_iban(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let p = crate::suppliers::load(&st, &ctx, id).await?;
+    Ok(Json(verify_iban(&st, &ctx, "supplier", id, p.data.iban.as_deref(), &p.data.name).await?))
+}
+
+/// Salaries are owners' and admins' (payroll.rs).
+async fn employee_iban(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let e = crate::payroll::load_employee(&st, &ctx, id).await?;
+    Ok(Json(iban_state(&st, &ctx, "employee", id, Some(&e.data.iban)).await?))
+}
+
+async fn verify_employee_iban(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let e = crate::payroll::load_employee(&st, &ctx, id).await?;
+    Ok(Json(verify_iban(&st, &ctx, "employee", id, Some(&e.data.iban), &e.data.name).await?))
+}
+
+// ---------------------------------------------------------------------------
 // Policy (Art. 5(4))
 // ---------------------------------------------------------------------------
 
@@ -751,6 +1006,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/suppliers/checks/export", get(export))
         .route("/api/companies/{cid}/expenses/{id}/verification", get(purchase).put(put_supply_check))
         .route("/api/companies/{cid}/tax-settings/verification", get(get_policy).put(put_policy))
+        .route("/api/companies/{cid}/suppliers/{id}/iban-check", get(supplier_iban).post(verify_supplier_iban))
+        .route("/api/companies/{cid}/employees/{id}/iban-check", get(employee_iban).post(verify_employee_iban))
 }
 
 /// A profile's checks, newest first, its state, and the changes of its address and representative over the last 12
@@ -862,6 +1119,14 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
             .cmp(&(v::fold(&b.data.supplier_name), &a.data.performed_on))
     });
     let evidence = crate::files::linked_names(&st, &ctx, "supplier_check").await?;
+    let suppliers: Vec<Uuid> = checks.iter().map(|c| c.supplier_id).collect();
+    let ibans = iban_checks(&st, &ctx, "supplier", &suppliers).await?;
+    let profiles = crate::suppliers::load_all(&st, &ctx).await?;
+    // The bank's latest answer about the supplier's IBAN now; a deleted profile's latest one.
+    let bank = |id: Uuid| match profiles.iter().find(|p| p.id == id) {
+        Some(p) => verifiable(p.data.iban.as_deref()).and_then(|i| latest(&ibans, id, i)),
+        None => ibans.iter().find(|i| i.subject_id == id),
+    };
     let yes = |b: bool| if b { "yes" } else { "no" }.to_string();
     let rows: Vec<Vec<String>> = checks
         .iter()
@@ -887,6 +1152,7 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
                 risks.join("; "),
                 d.risk_explanation.clone().unwrap_or_default(),
                 yes(d.bank_confirmation),
+                bank(c.supplier_id).map(|i| i.data.evidence()).unwrap_or_default(),
                 yes(d.public_review),
                 d.notes.clone().unwrap_or_default(),
                 d.by_name.clone().unwrap_or_default(),
@@ -909,6 +1175,7 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
         "Risk indicators",
         "Explanation",
         "Bank confirmation",
+        "IBAN checked with the bank",
         "Public review",
         "Notes",
         "By",
@@ -948,7 +1215,10 @@ async fn purchase_json(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> Ap
     let x = a.assess(e.id, &e.data);
     let supplier = x.supplier_id.and_then(|id| a.profiles.iter().find(|p| p.id == id));
     let mut out = json!(x);
-    out["supplier"] = json!(supplier.map(|p| json!({ "id": p.id, "name": p.data.name, "state": a.state(p, day) })));
+    // The bank's latest word on the supplier's IBAN: a mismatch warns here, the purchase goes ahead.
+    let ibans = iban_checks(st, ctx, "supplier", &supplier.map(|p| p.id).into_iter().collect::<Vec<_>>()).await?;
+    out["supplier"] = json!(supplier.map(|p| json!({ "id": p.id, "name": p.data.name, "state": a.state(p, day),
+        "iban_check": verifiable(p.data.iban.as_deref()).and_then(|i| latest(&ibans, p.id, i)).map(StoredIbanCheck::to_json) })));
     out["supply_check"] = json!(e.data.supply_check);
     out["at_risk"] = json!(x.at_risk());
     Ok(out)
@@ -1028,6 +1298,40 @@ mod tests {
         assert_eq!(valid_until(d("2026-12-31")), d("2027-12-30"));
         assert_eq!((year_before(d("2026-10-05")), year_after(d("2026-10-05"))), (d("2025-10-05"), d("2027-10-05")));
         assert_eq!(year_before(d("2028-02-29")), d("2027-02-28"));
+    }
+
+    #[test]
+    fn a_bridge_answer_is_kept_only_for_the_iban_asked() {
+        let iban = "AE070331234567890123456";
+        let answer = json!({ "iban": iban, "valid": true, "result": "matched", "account_title": " FalXXX\nTraXXX ",
+                             "reference": "", "checked_at": "2026-12-14T18:20:40Z", "connection": "renewed" });
+        let c = IbanCheck::from_bridge(&answer, iban).unwrap();
+        assert_eq!(
+            (c.account_title.as_deref(), c.reference.as_deref(), c.checked_at.as_str(), c.warns()),
+            (Some("FalXXXTraXXX"), None, "2026-12-14T18:20:40Z", false)
+        );
+        let with = |k: &str, v: Value| {
+            let mut a = answer.clone();
+            a[k] = v;
+            IbanCheck::from_bridge(&a, iban)
+        };
+        assert!(with("iban", json!("AE450331234567890123451")).is_none(), "an answer about another IBAN");
+        assert!(with("result", json!("probably")).is_none());
+        assert!(with("valid", json!("yes")).is_none());
+        assert!(with("checked_at", json!("yesterday")).is_some_and(|c| c.checked_at.len() >= 20), "now instead");
+        assert!(with("valid", json!(false)).unwrap().warns(), "no such account");
+        assert!(with("result", json!("not_matched")).unwrap().warns());
+        assert!(!with("result", json!("unknown")).unwrap().warns(), "the title is shown to compare");
+        let mut sandbox = c.clone();
+        (sandbox.sandbox, sandbox.reference) = (true, Some("R1".into()));
+        assert_eq!(
+            sandbox.evidence(),
+            "2026-12-14 matched · AE070331234567890123456 · FalXXXTraXXX · ref R1 · test environment"
+        );
+        assert_eq!(verifiable(Some(iban)), Some(iban));
+        assert_eq!(verifiable(Some("GB82WEST12345698765432")), None, "UAE IBANs only");
+        assert_eq!(verifiable(Some("12345678901234")), None, "a salary card");
+        assert_eq!(verifiable(Some("AE070331234567890123457")), None, "check digits");
     }
 
     #[test]

@@ -81,12 +81,13 @@ replaces the stored one.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances"] }] }` |
+| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances", "verify_iban"], sandbox }] }` (`sandbox`: a bank's test environment, whose answers are test data) |
 | `POST /v1/connections` | `{ provider, credentials?, redirect_uri?, state? }` | `{ status: "connected", connection }` or `{ status: "redirect", redirect_url, pending }` (`redirect_url` must be `https://`, else `502 bank_unavailable`) |
 | `POST /v1/connections/complete` | `{ provider, pending, callback: { …query parameters } }` | `{ status: "connected", connection }` |
 | `POST /v1/accounts` | `{ provider, connection }` | `{ accounts: [{ id, name, iban?, currency, type? }], connection? }` |
 | `POST /v1/statements` | `{ provider, connection, account, from, to, cursor? }` | `{ lines: [{ id, booking_date, value_date?, amount, currency, description, counterparty?, reference?, balance_after? }], next_cursor?, connection? }` |
 | `POST /v1/balances` | `{ provider, connection, account }` | `{ current, available?, currency, as_of, connection? }` |
+| `POST /v1/verify_iban` | `{ provider, connection, iban, name? }` | `{ iban, valid, result: "matched" \| "not_matched" \| "unknown", account_title?, bank_name?, bic?, reference?, checked_at, connection? }` |
 | `POST /v1/connections/revoke` | `{ provider, connection }` | `{ ok: true }` |
 
 `type` is free text shown when mapping; a bridge that reports a credit card account sends `type: "card"` and its
@@ -102,6 +103,45 @@ passed to `complete` as `callback`.
 else counts as `provider_unavailable`). The app answers with `bank_invalid_credentials`,
 `bank_consent_expired`, `bank_rate_limited`, `bank_unavailable`, `bank_not_supported` or
 `bank_invalid_request`, so a bank's answer is never confused with the app's own errors.
+
+## Capabilities
+
+Statements are what every provider does; anything more is a **capability** the provider lists in `features` (one
+route `POST /v1/<capability>` each). Fiscenvo offers a capability through the company's first connected connection
+whose provider lists it. A bank may also turn a service off for one client: the call answers `not_supported`, and the
+app then hides that capability for this connection for a day before asking again (sealed with the connection, so a
+new connection starts afresh). While the bridge cannot be reached nothing is offered; a call already started answers
+`bank_unavailable`. A capability call takes the connection's sync lock (`409 sync_running` during a sync), saves a
+renewed `connection`, and only `consent_expired` or `invalid_credentials` mark the connection **Reconnect needed**;
+any other failure belongs to that call alone.
+
+### IBAN verification (`verify_iban`)
+
+The bank checks whether an IBAN has an account and whose it is: `valid` is whether it knows the account, `result`
+compares its account title with `name` (`matched`, `not_matched`, or `unknown` without a name or a title to compare;
+`not_matched` also when there is no account). Banks usually mask the titles of other people's accounts (a few letters
+of each word); the bridge compares what is visible and leaves legal forms such as LLC aside, and the app shows the
+title as the bank returned it. `reference` is the bank's reference of the check, `checked_at` its time (RFC 3339).
+Nothing moves money.
+
+Fiscenvo uses it for UAE IBANs (`AE…`, the central bank's records behind the banks' verification services), as
+**Verify with your bank**:
+
+- **Suppliers** (Purchases → the supplier → Supplier checks; accountants and above): the supplier's IBAN with its
+  name. For suppliers above AED 375,000 a year this supports, without replacing, the written bank confirmation of
+  FTA Decision 13/2026 Art. 3(4)(a); ticking that confirmation in the supplier check stays the company's decision
+  ([SUPPLIERS.md](SUPPLIERS.md#verification-before-input-tax-is-deducted)). A mismatch warns on the supplier and on
+  its purchases; nothing is blocked.
+- **Employees** (Payroll → the employee; owners and admins): the salary IBAN with the employee's name. A payroll run
+  lists the lines whose latest check warns before the WPS file is downloaded ([PAYROLL.md](PAYROLL.md)).
+- **Evidence.** Each answer is kept sealed with the company key (`iban_checks.data`, re-sealed by key rotation and in
+  the full backup) with the IBAN and name asked, the provider and whether it was a test environment (shown as test
+  data, never as evidence). The register of supplier checks prints the latest answer for the supplier's current
+  IBAN.
+- **Once a day.** The same IBAN and name of the same supplier or employee within 24 hours returns the stored answer
+  (`cached: true`) without asking the bank, and a company asks the bank at most 60 times an hour.
+- **Access.** API tokens read the state with any scope and need `full` to ask the bank (`iban-check`, like every
+  call out); the audit log records `iban.checked` with the record and check ids only.
 
 ## API
 

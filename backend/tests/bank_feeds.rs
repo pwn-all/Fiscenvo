@@ -1,6 +1,7 @@
 //! Bank feeds through a fake bank bridge (protocol v1, docs/BANK-CONNECTORS.md): connecting with
 //! credentials and through a consent redirect, account mapping, sync through the import pipeline
-//! with dedupe, refreshed connections, expired consent, roles, residency and disconnecting.
+//! with dedupe, refreshed connections, expired consent, roles, residency and disconnecting; IBAN checks with the bank
+//! (`verify_iban`) for suppliers and employees.
 mod common;
 
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,31 @@ struct Fake {
     script_redirect: bool,
 }
 
+/// `verify_iban` by the IBAN's last digit: 0 no account, 9 another holder, 1 not offered to this client, 2 refused,
+/// 3 an answer about another IBAN, 4 the bank unavailable; any other the holder.
+fn verify_answer(b: &Value) -> (StatusCode, Value) {
+    let iban = b["iban"].as_str().unwrap_or_default();
+    let answer = |valid: bool, result: &str, title: Option<&str>| {
+        json!({ "iban": iban, "valid": valid, "result": result, "account_title": title, "bank_name": "Demo Bank",
+                "bic": "DEMOAEAD", "reference": format!("REF-{}", &iban[iban.len().saturating_sub(4)..]),
+                "checked_at": "2026-12-14T10:00:00Z" })
+    };
+    let error = |status: StatusCode, code: &str| (status, json!({ "error": code, "message": "fake" }));
+    // As the bridge does: the expected name is one line.
+    if b["name"].as_str().is_some_and(|n| n.chars().any(char::is_control)) {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    match iban.chars().last() {
+        Some('0') => (StatusCode::OK, answer(false, "not_matched", None)),
+        Some('9') => (StatusCode::OK, answer(true, "not_matched", Some("OasXXX RetXXX"))),
+        Some('1') => error(StatusCode::NOT_IMPLEMENTED, "not_supported"),
+        Some('2') => error(StatusCode::BAD_REQUEST, "invalid_request"),
+        Some('3') => (StatusCode::OK, json!({ "iban": "AE070331234567890123456", "valid": true, "result": "matched" })),
+        Some('4') => error(StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable"),
+        _ => (StatusCode::OK, answer(true, "matched", Some("FalXXX SupXXX LLCXXX"))),
+    }
+}
+
 type Shared = Arc<Mutex<Fake>>;
 
 fn authorised(h: &HeaderMap) -> bool {
@@ -45,6 +71,7 @@ async fn fake_bridge() -> (String, Shared) {
     let f4 = fake.clone();
     let f5 = fake.clone();
     let f6 = fake.clone();
+    let f7 = fake.clone();
     let router = axum::Router::new()
         .route(
             "/v1/providers",
@@ -56,7 +83,7 @@ async fn fake_bridge() -> (String, Shared) {
                     { "id": "demo", "name": "Demo Bank", "country": "AE", "auth": "credentials",
                       "fields": [{ "name": "client_id", "label": "Client id", "secret": false, "required": true },
                                  { "name": "client_secret", "label": "Client secret", "secret": true, "required": true }],
-                      "features": ["statements", "balances"] },
+                      "features": ["statements", "balances", "verify_iban"], "sandbox": true },
                     { "id": "demo-redirect", "name": "Demo Consent Bank", "country": "AE", "auth": "redirect",
                       "fields": [], "features": ["statements"] }] })))
             }),
@@ -142,6 +169,17 @@ async fn fake_bridge() -> (String, Shared) {
             post(move |Json(b): Json<Value>| async move {
                 rec(&f6, "revoke", &b);
                 Json(json!({ "ok": true }))
+            }),
+        )
+        .route(
+            "/v1/verify_iban",
+            post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+                rec(&f7, "verify_iban", &b);
+                if !authorised(&h) {
+                    return deny();
+                }
+                let (status, body) = verify_answer(&b);
+                (status, Json(body))
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -490,4 +528,299 @@ async fn a_company_bridge_set_in_the_panel() {
             "{url}"
         );
     }
+}
+
+/// "Verify with your bank" (docs/BANK-CONNECTORS.md "IBAN verification"): a supplier's and an employee's UAE IBAN go
+/// to the connection that offers `verify_iban`; the answer is sealed as evidence, the same question is answered from
+/// the last day, a mismatch warns on the purchase and the payroll run, and nothing is ever blocked.
+#[tokio::test]
+async fn iban_checks_with_the_bank() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, fake) = fake_bridge().await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("iban-{run}@falcon.ae"), pw).await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let mut viewer = member(&app, &mut ceo, &base, "viewer", &run).await;
+    let mut acct = member(&app, &mut ceo, &base, "accountant", &run).await;
+    let asked = |f: &Shared| f.lock().unwrap().calls.iter().filter(|c| c.0 == "verify_iban").count();
+    let dubai = json!({ "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let supplier =
+        |iban: &str| json!({ "name": "Falcon Supplies LLC", "country": "AE", "iban": iban, "address": dubai });
+    let sid = ceo.ok("POST", &format!("{base}/suppliers"), Some(supplier("AE070331234567890123456"))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let check = format!("{base}/suppliers/{sid}/iban-check");
+
+    // --- No connection offers it yet: hidden, and refused ----------------------------------------------
+    let st = viewer.ok("GET", &check, None).await;
+    assert_eq!(
+        (st["iban"].as_str(), st["available"].as_bool(), st["last"].is_null()),
+        (Some("AE070331234567890123456"), Some(false), true)
+    );
+    let (status, err) = acct.call("POST", &check, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bank_not_supported")));
+    let connect = json!({ "provider": "demo", "credentials": { "client_id": "C-1", "client_secret": SECRET } });
+    ceo.ok("POST", &format!("{base}/bank-feeds"), Some(connect)).await;
+    let st = viewer.ok("GET", &check, None).await;
+    assert_eq!(
+        (st["available"].as_bool(), st["sandbox"].as_bool(), st["provider"].as_str()),
+        (Some(true), Some(true), Some("Demo Bank"))
+    );
+
+    // --- Viewers read; accountants and above ask the bank, with the supplier's name ------------------
+    assert_eq!(viewer.call("POST", &check, None).await.0, StatusCode::FORBIDDEN);
+    let first = acct.ok("POST", &check, None).await;
+    assert_eq!(
+        (
+            first["result"].as_str(),
+            first["valid"].as_bool(),
+            first["warn"].as_bool(),
+            first["account_title"].as_str(),
+            first["reference"].as_str(),
+            first["sandbox"].as_bool()
+        ),
+        (Some("matched"), Some(true), Some(false), Some("FalXXX SupXXX LLCXXX"), Some("REF-3456"), Some(true)),
+        "{first}"
+    );
+    {
+        let f = fake.lock().unwrap();
+        let sent = &f.calls.iter().rfind(|c| c.0 == "verify_iban").unwrap().1;
+        assert_eq!(
+            (sent["provider"].as_str(), sent["connection"].as_str(), sent["iban"].as_str(), sent["name"].as_str()),
+            (Some("demo"), Some("conn-1"), Some("AE070331234567890123456"), Some("Falcon Supplies LLC"))
+        );
+        assert!(sent.get("credentials").is_none());
+    }
+
+    // --- The same question within a day: the stored answer, the bank is not asked again ----------------
+    let again = ceo.ok("POST", &check, None).await;
+    assert_eq!((again["id"].as_str(), again["cached"].as_bool()), (first["id"].as_str(), Some(true)));
+    assert_eq!(asked(&fake), 1);
+    assert_eq!(viewer.ok("GET", &check, None).await["last"]["id"], first["id"]);
+
+    // --- Sealed as evidence; the audit log has ids only ------------------------------------------------------
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT data FROM iban_checks WHERE id = $1::uuid")
+        .bind(first["id"].as_str().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let raw = String::from_utf8_lossy(&raw);
+    assert!(!raw.contains("AE0703312345") && !raw.contains("FalXXX") && !raw.contains("Falcon"), "sealed");
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT details::text FROM audit_log WHERE company_id = $1::uuid AND action = 'iban.checked'",
+    )
+    .bind(&cid)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert!(audit.iter().all(|a| !a.contains("AE07") && !a.contains("Falcon") && a.contains(&sid)), "{audit:?}");
+
+    // --- Another company's records are out of reach ------------------------------------------------------
+    let mut other = Browser::new(&app);
+    other.register("Omar", &format!("other-{run}@oasis.ae"), pw).await;
+    let mut theirs = profile.clone();
+    theirs["legal_name"] = json!("Oasis Retail LLC");
+    let cid2 = other.ok("POST", "/api/companies", Some(json!({ "profile": theirs }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        other.call("POST", &format!("/api/companies/{cid2}/suppliers/{sid}/iban-check"), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        other.call("GET", &format!("/api/companies/{cid2}/suppliers/{sid}/iban-check"), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!other.call("GET", &check, None).await.0.is_success());
+
+    // --- Another holder: the purchase goes ahead and warns -------------------------------------------------
+    ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(supplier("AE230331234567890123459"))).await;
+    let mismatch = acct.ok("POST", &check, None).await;
+    assert_eq!(
+        (mismatch["result"].as_str(), mismatch["warn"].as_bool(), mismatch["cached"].as_bool()),
+        (Some("not_matched"), Some(true), None),
+        "a new IBAN is a new question"
+    );
+    let purchase = json!({ "date": "2026-12-01", "supplier_name": "Falcon Supplies LLC", "description": "Goods",
+                           "category": "cost_of_sales", "currency": "AED", "net_amount": "1000", "vat_amount": "50",
+                           "treatment": "standard" });
+    let pid = acct.ok("POST", &format!("{base}/expenses"), Some(purchase)).await["id"].as_str().unwrap().to_string();
+    let v = acct.ok("GET", &format!("{base}/expenses/{pid}/verification"), None).await;
+    assert_eq!(
+        (v["supplier"]["iban_check"]["warn"].as_bool(), v["supplier"]["iban_check"]["account_title"].as_str()),
+        (Some(true), Some("OasXXX RetXXX")),
+        "{v}"
+    );
+    ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(supplier("AE720331234567890123450"))).await;
+    let none = acct.ok("POST", &check, None).await;
+    assert_eq!((none["valid"].as_bool(), none["warn"].as_bool()), (Some(false), Some(true)), "no such account");
+
+    // --- Failures belong to the call: nothing stored, the connection stays connected ------------------------
+    for (iban, status, code) in [
+        ("AE180331234567890123452", StatusCode::UNPROCESSABLE_ENTITY, "bank_invalid_request"),
+        ("AE880331234567890123453", StatusCode::BAD_GATEWAY, "bank_unavailable"),
+        ("AE610331234567890123454", StatusCode::BAD_GATEWAY, "bank_unavailable"),
+    ] {
+        ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(supplier(iban))).await;
+        let (s, e) = acct.call("POST", &check, None).await;
+        assert_eq!((s, e["error"].as_str()), (status, Some(code)), "{iban}");
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM iban_checks WHERE company_id = $1::uuid")
+        .bind(&cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 3);
+    assert_eq!(ceo.ok("GET", &format!("{base}/bank-feeds"), None).await["connections"][0]["status"], "connected");
+
+    // --- A name imported with a tab or a line break goes to the bank as one line --------------------------------
+    let mut imported = supplier("AE500331234567890123458");
+    imported["name"] = json!("Falcon\tSupplies\nLLC");
+    ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(imported)).await;
+    assert_eq!(acct.ok("POST", &check, None).await["name"], "Falcon Supplies LLC");
+    assert_eq!(
+        fake.lock().unwrap().calls.iter().rfind(|c| c.0 == "verify_iban").unwrap().1["name"],
+        "Falcon Supplies LLC"
+    );
+
+    // --- Not a UAE IBAN: nothing to verify ------------------------------------------------------------------
+    ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(supplier("GB82WEST12345698765432"))).await;
+    let st = viewer.ok("GET", &check, None).await;
+    assert_eq!((st["iban"].as_str(), st["available"].as_bool()), (None, Some(false)));
+    let (status, err) = acct.call("POST", &check, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("iban_not_verifiable")));
+
+    // --- API tokens: a read token sees it, only a full token asks the bank ---------------------------------
+    ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(supplier("AE070331234567890123456"))).await;
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await; // tokens need it
+    let mut api = Browser::new(&app);
+    for (scope, method, expected) in [
+        ("read", "GET", StatusCode::OK),
+        ("read", "POST", StatusCode::FORBIDDEN),
+        ("write", "POST", StatusCode::FORBIDDEN),
+        ("full", "POST", StatusCode::OK),
+    ] {
+        let token = ceo
+            .ok(
+                "POST",
+                &format!("{base}/tokens"),
+                Some(json!({ "name": format!("t-{scope}-{method}"), "scope": scope })),
+            )
+            .await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(&check)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (s, body) = api.send(req).await;
+        assert_eq!(s, expected, "{scope} {method}: {body}");
+    }
+
+    // --- The register of checks carries the bank's latest answer as evidence --------------------------------
+    let answers = json!({ "performed_on": "2026-12-01", "person": "legal", "incorporation": true, "identity_document": true,
+                          "met": false, "premises": "visit", "premises_fit": true, "risk_address": false, "risk_staff": false,
+                          "risk_volume": false, "bank_confirmation": true, "public_review": true });
+    acct.ok("POST", &format!("{base}/suppliers/{sid}/checks"), Some(answers)).await;
+    let (status, csv) = ceo.call("GET", &format!("{base}/suppliers/checks/export?format=csv"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let csv = csv.as_str().unwrap_or_default().to_string();
+    assert!(csv.contains("IBAN checked with the bank") && csv.contains("matched · AE070331234567890123456"), "{csv}");
+
+    // --- Employees: owners and admins check salary IBANs; the run warns before the WPS file ---------------
+    let employee = |name: &str, person: &str, iban: &str| {
+        json!({ "name": name, "person_id": person, "nationality": "IN", "designation": "Engineer", "joining_date": "2026-01-01",
+                "routing_code": "803320101", "iban": iban, "basic": "6000", "housing": "2000", "transport": "500",
+                "other_allowances": "0" })
+    };
+    let ravi = ceo
+        .ok("POST", &format!("{base}/employees"), Some(employee("Ravi Kumar", "12345678", "AE230331234567890123459")))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lena = ceo
+        .ok("POST", &format!("{base}/employees"), Some(employee("Lena Haddad", "12345679", "AE070331234567890123456")))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let salary = |id: &str| format!("{base}/employees/{id}/iban-check");
+    assert_eq!(acct.call("GET", &salary(&ravi), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(acct.call("POST", &salary(&ravi), None).await.0, StatusCode::FORBIDDEN);
+    let r = ceo.ok("POST", &salary(&ravi), None).await;
+    assert_eq!((r["result"].as_str(), r["warn"].as_bool()), (Some("not_matched"), Some(true)));
+    assert_eq!(fake.lock().unwrap().calls.iter().rfind(|c| c.0 == "verify_iban").unwrap().1["name"], "Ravi Kumar");
+    assert_eq!(ceo.ok("POST", &salary(&lena), None).await["result"], "matched");
+    let pay = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    assert_eq!(
+        pay["iban_warnings"],
+        json!([{ "employee_id": ravi, "result": "not_matched", "valid": true }]),
+        "only Ravi's IBAN warns"
+    );
+    // An employee deleted before any pay takes their checks along: nothing is left for them to evidence.
+    let omar = ceo
+        .ok("POST", &format!("{base}/employees"), Some(employee("Omar Saleh", "12345681", "AE340331234567890123455")))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(ceo.ok("POST", &salary(&omar), None).await["result"], "matched");
+    assert_eq!(ceo.call("DELETE", &format!("{base}/employees/{omar}"), None).await.0, StatusCode::NO_CONTENT);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM iban_checks WHERE subject_id = $1::uuid")
+        .bind(&omar)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // --- The bank turns the service off for this client: hidden for a day -----------------------------------
+    ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(supplier("AE450331234567890123451"))).await;
+    let (status, err) = acct.call("POST", &check, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bank_not_supported")));
+    assert_eq!(viewer.ok("GET", &check, None).await["available"], false);
+    assert_eq!(ceo.ok("GET", &salary(&lena), None).await["available"], false, "for every IBAN of this connection");
+    assert_eq!(ceo.ok("GET", &format!("{base}/bank-feeds"), None).await["connections"][0]["status"], "connected");
+
+    // --- The bridge cannot be reached: not offered, and a call says so -----------------------------------------
+    let mut cfg = test_config(url);
+    cfg.bank_bridge = Some(Bridge { url: "http://127.0.0.1:9".into(), token: TOKEN.into() });
+    let down = fiscenvo::app(AppState::new(db.clone(), cfg));
+    let mut ceo2 = Browser::new(&down);
+    assert_eq!(ceo2.login_mfa(&format!("iban-{run}@falcon.ae"), pw).await.0, StatusCode::OK);
+    assert_eq!(ceo2.ok("GET", &salary(&lena), None).await["available"], false);
+    let lisa = ceo2
+        .ok("POST", &format!("{base}/employees"), Some(employee("Lisa Ray", "12345680", "AE500331234567890123458")))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, err) = ceo2.call("POST", &salary(&lisa), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("bank_unavailable")));
 }

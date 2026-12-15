@@ -79,6 +79,7 @@ import * as receivables from './modules/receivables.ts';
 import * as cheques from './modules/cheques.ts';
 import * as workflows from './modules/workflows.ts';
 import * as compliance from './modules/compliance.ts';
+import * as ibancheck from './modules/ibancheck.ts';
 
 export const en = {
 	...coreEn,
@@ -158,6 +159,7 @@ export const en = {
 	...cheques.en,
 	...workflows.en,
 	...compliance.en,
+	...ibancheck.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -242,4 +244,5 @@ export const ar: Record<Key, string> = {
 	...cheques.ar,
 	...workflows.ar,
 	...compliance.ar,
+	...ibancheck.ar,
 };

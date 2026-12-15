@@ -135,6 +135,8 @@ export type Run = {
 	employer_costs?: string;
 	/** Draft runs: what approved attendance timesheets suggest per employee; nothing is added until applied. */
 	attendance?: { employee_id: string; suggested: AttendanceApplied }[];
+	/** Lines whose IBAN the bank did not confirm as the employee's (latest check): a warning before the WPS file. */
+	iban_warnings?: { employee_id: string; result: string; valid: boolean }[];
 };
 export type RunSummary = Pick<Run, 'id' | 'month' | 'status' | 'paid_on' | 'source' | 'kind' | 'due_on' | 'late_days'> & { employees: number; gross: string; deductions: string; net: string; name?: string | null };
 
