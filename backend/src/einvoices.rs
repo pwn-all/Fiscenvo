@@ -17,7 +17,7 @@ use crate::company::{AspSettings, CompanyCtx, Role, load_asp, open_doc, seal_doc
 use crate::error::{AppError, AppResult};
 use crate::invoices::{self, Attempt, EInvoiceState, Line, Stored, Track};
 use crate::registry::Rotated;
-use crate::validate::{Errors, Input};
+use crate::validate::{Errors, Input, Patch};
 use crate::{AppState, asp, pint_ae, rfc3339};
 
 pub const ROTATED: &[Rotated] = &[Rotated {
@@ -648,18 +648,24 @@ async fn correct(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<CorrectIn>,
+    Patch(req, cleared): Patch<CorrectIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let Some(lease) = crate::try_lock(&st.db, &format!("einvoice:{id}")).await? else {
         return Err(AppError::conflict("einvoice_busy", "This document is being sent right now"));
     };
-    let out = correct_held(&st, &ctx, id, req).await;
+    let out = correct_held(&st, &ctx, id, req, &cleared).await;
     lease.release().await;
     Ok(Json(out?.to_json(None)))
 }
 
-async fn correct_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: CorrectIn) -> AppResult<Stored> {
+async fn correct_held(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    req: CorrectIn,
+    cleared: &[String],
+) -> AppResult<Stored> {
     let mut s = invoices::load_any(st, ctx, id, true).await?;
     sendable(&s)?;
     if !correctable(&s.doc.einvoice) {
@@ -684,12 +690,11 @@ async fn correct_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: CorrectIn)
             issued.gtin = given.gtin;
         }
     }
-    for (field, value) in
-        [(&mut input.purchase_order, req.purchase_order), (&mut input.buyer_reference, req.buyer_reference)]
-    {
-        if value.is_some() {
-            *field = value;
-        }
+    if req.purchase_order.is_some() || cleared.iter().any(|k| k == "purchase_order") {
+        input.purchase_order = req.purchase_order;
+    }
+    if req.buyer_reference.is_some() || cleared.iter().any(|k| k == "buyer_reference") {
+        input.buyer_reference = req.buyer_reference;
     }
     if let Some(means) = req.payment_means {
         input.payment_means = means;

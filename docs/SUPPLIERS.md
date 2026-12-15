@@ -154,7 +154,8 @@ above; never posted, so a purchase of a filed period takes them too, kept in its
 the price against the market, the supplier's licensed activity, the goods' origin and the supplier's right to sell
 them, payments through a third party or to an account outside the supplier's country and payments in cash (each with
 its explanation; the app knows a cash payment and a profile IBAN of another country and asks for it), and an
-intermediary's role.
+intermediary's role. Changing supplier or materially changing the purchase (including price, goods or payment
+method) requires fresh supply checks under Art. 5(2). The previous answers stay in history.
 
 **The policy** (Art. 5(4)): Settings → Tax → **Supplier verification policy** (owners and admins): the members who
 implement, review and supervise the checks, their powers and responsibilities, and the day it was adopted. Kept with

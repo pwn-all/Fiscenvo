@@ -2600,12 +2600,8 @@ pub async fn issue_with(
         inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
         inherited_deemed = Some(o.doc.deemed);
         inherited_intra = Some(o.doc.intra_group);
-        // Its VAT was relieved as a bad debt: a credit note would reduce it a second time.
-        if credit && o.doc.bad_debts().unrecovered > Decimal::ZERO {
-            return Err(AppError::conflict(
-                "written_off",
-                "Part of this invoice is written off as a bad debt: cancel the write-off before crediting it",
-            ));
+        if credit {
+            ensure_creditable(&o)?;
         }
         // A note is excluded from e-invoicing as its invoice was, and an e-invoice when that one was sent voluntarily.
         inherited_exclusion = match o.doc.excluded() {
@@ -2653,12 +2649,15 @@ pub async fn issue_with(
             if self_billed || s.doc.input.agent() || s.doc.input.margin() || s.doc.deemed {
                 return Err(AppError::field("customer_id", "invalid"));
             }
+            // Freeze category percentages before the VAT group collapses their bases into O.
+            let amounts = s.doc.totals().adjustments;
             for l in &mut s.doc.input.lines {
                 l.tax_category = "O".into();
                 l.would_be_taxable = false;
                 l.exemption_code = None;
             }
-            for a in &mut s.doc.input.adjustments {
+            for (a, t) in s.doc.input.adjustments.iter_mut().zip(amounts) {
+                (a.amount, a.percent) = (Some(t.amount), None);
                 a.tax_category = "O".into();
                 a.exemption_code = None;
             }
@@ -3036,6 +3035,17 @@ pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>
     out
 }
 
+// Output VAT already relieved under Art. 64 cannot be relieved again by either issuer.
+fn ensure_creditable(original: &Stored) -> AppResult<()> {
+    if original.doc.bad_debts().unrecovered > Decimal::ZERO {
+        return Err(AppError::conflict(
+            "written_off",
+            "Part of this invoice is written off as a bad debt: cancel the write-off before crediting it",
+        ));
+    }
+    Ok(())
+}
+
 /// The document a received self-billed e-invoice books for us (`received_sale`): the buyer's lines (their quantity and
 /// price when these give the line's amount, else one unit at it), discounts and charges, dates and currency; a credit
 /// note names the sale it corrects (`original`) and the buyer's reason. Checked by the draft rules.
@@ -3045,6 +3055,9 @@ pub fn received_input(
     original: Option<&Stored>,
 ) -> AppResult<InvoiceInput> {
     let credit = p.kind == "credit_note";
+    if let Some(o) = original.filter(|_| credit) {
+        ensure_creditable(o)?;
+    }
     let mut lines = Vec::with_capacity(p.lines.len());
     for (i, l) in p.lines.iter().enumerate() {
         if l.net < Decimal::ZERO {
@@ -3184,6 +3197,9 @@ pub async fn received_sale(
 
 /// Stores a sale from `received_sale` in the caller's transaction; its number refuses the same document twice.
 pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+    if let Some(id) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
+        ensure_creditable(&load_in(tx, ctx, id).await?)?;
+    }
     let sealed = crate::chain::seal(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
     let r = sqlx::query(
         "INSERT INTO invoices (id, company_id, kind, status, number, data, einvoice_status) \
@@ -3255,6 +3271,7 @@ async fn book_self_billed(
     let xml = pint_ae::to_xml(number, doc)?;
     let parsed = crate::inbound::parse_ubl(&xml).map_err(AppError::internal)?;
     let mut data = crate::inbound::expense_from(&parsed, None, None, None, None);
+    crate::inbound::reconcile(&parsed, &data)?;
     data.notes = Some(match &data.original_document {
         Some(o) if data.credit_note => {
             format!("Self-billed credit note {number} for {o}, raised by us for the supplier")

@@ -500,7 +500,7 @@
 			// As the editor sends them: an emptied field is absent, and a service has no HS code.
 			const opt = (v?: string | null) => v?.trim() || undefined;
 			const lines = fix.lines.map((l) => ({ ...l, name: opt(l.name), gtin: opt(l.gtin), hs_code: l.item_type === 'S' ? undefined : opt(l.hs_code) }));
-			const body = { lines, purchase_order: opt(fix.purchase_order), buyer_reference: opt(fix.buyer_reference) };
+			const body = { lines, purchase_order: fix.purchase_order.trim(), buyer_reference: fix.buyer_reference.trim() };
 			inv = await post<Invoice>(`${base}/einvoice/correct`, body);
 			correctOpen = false;
 			loadRecord();

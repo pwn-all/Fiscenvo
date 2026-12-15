@@ -50,6 +50,11 @@ async fn bad_debts_written_off_and_partly_recovered() {
     check_books(u, &base, "2026-01-31", "January", Expect::default()).await;
     check_vat(u, &base, "2026-01-01", "2026-01-31", "January").await;
     file_vat(u, &base, "2026-01-01", "FTA-JAN", "2026-02-20").await;
+    u.post(
+        &p("tax-account/entries"),
+        json!({"entry":"payment","kind":"vat","amount":"600","on_date":"2026-02-20","period_start":"2026-01-01"}),
+    )
+    .await;
 
     // --- July: both debts written off after six months, the customer told first ---------------------------------
     let off = |date: &str, notified: &str| json!({ "date": date, "notified_on": notified, "reason": "Insolvent" });

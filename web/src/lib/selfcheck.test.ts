@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
+import { automaticAdjustment, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
@@ -29,6 +29,20 @@ import type { Line } from './types.ts';
 
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
+});
+
+test('Split relief excludes manual adjustments', () => {
+	assert.equal(automaticAdjustment('-50.00', undefined), '-50.00');
+	assert.equal(automaticAdjustment('-52.50', '-2.50'), '-50.00');
+	assert.equal(automaticAdjustment('-2.50', '-2.50'), '0.00');
+});
+
+test('Box 7 follows unsaved Box 6', () => {
+	const recorded = { amount: '10000', vat: '500' };
+	const current = { amount: '8,000', vat: '400' };
+	assert.deepEqual(importDifference(recorded, current), { amount: '2000.00', vat: '100.00' });
+	Object.assign(current, { amount: '9000.01', vat: '450' });
+	assert.deepEqual(importDifference(recorded, current), { amount: '999.99', vat: '50.00' });
 });
 
 test('margin scheme VAT is 5/105 of the margin and nothing on a loss (FTA guide VATGPM1)', () => {

@@ -1339,6 +1339,11 @@ decides the VAT period. An e-invoice whose totals do not add up, or that names a
 purchase order, Fiscenvo offers to bill that order, line by line. When it is the expected bill of a recurring bill,
 Fiscenvo offers to book it in its place.
 
+Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or
+gross total, check the selection or record the purchase manually. Unpaid self-billed invoices also appear as
+open bills. For a part-paid invoice, select the matching supplier advance when recording the bill.
+Record the remaining payment on the purchase when you pay the supplier.
+
 ### 5.7 Imported goods and customs
 
 For **Imported goods (customs)**, choose how the **Import VAT** is met:
@@ -1840,7 +1845,8 @@ scheme".
 
 When a customer does not pay, you can write the invoice off as a bad debt and take its VAT back (Federal Decree-Law
 No. 8 of 2017, Art. 64). Open the issued invoice; the **Bad debt** card shows from when this is possible: more than six
-months after the date of supply, and only once the return of that supply's period is filed.
+months after the date of supply, once the return of that supply's period is filed and the FTA account shows
+the liability settled. A pending submission does not qualify.
 
 1. **Tell the customer.** Choose **1. Tell the customer**, check the amount and, if you like, **Email it**. Fiscenvo
    makes a notice in English and Arabic with the invoice number and date and the amount written off, keeps it in

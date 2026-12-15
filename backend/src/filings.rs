@@ -467,6 +467,7 @@ fn delivery(s: &Stored) -> Option<&str> {
 }
 
 struct Inputs {
+    ref_companies: BTreeMap<Uuid, Uuid>,
     ecommerce: Vec<recovery::Ecommerce>,
     invoices: Vec<Stored>,
     drafts: Vec<Stored>,
@@ -499,7 +500,9 @@ struct Inputs {
     /// VAT returns: the self-billed documents issued in the period (purchases, but e-invoices we issue) and the day
     /// e-invoicing applies to the company (`einvoicing_golive`).
     self_billed: Vec<Stored>,
-    live_from: Date,
+    mandatory: std::collections::HashSet<Uuid>,
+    zero_missing: Vec<String>,
+    missing: (Vec<String>, Vec<String>),
     /// VAT returns: every purchase in the books up to the period's end (not brought over at a cut-over), for the
     /// changes of input tax dated in the period and the cash limits over 12 months (`vat_inputs`).
     history: Vec<StoredExpense>,
@@ -570,6 +573,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
     expenses.retain(|e| e.imported.is_none()); // reported in the previous app's returns
     let pending = expenses::pending_ids(st, ctx, p.start, p.end).await?;
     Ok(Inputs {
+        ref_companies: BTreeMap::new(),
         ecommerce: Vec::new(),
         invoices,
         drafts,
@@ -587,7 +591,9 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         period: *p,
         calendar: None,
         self_billed: Vec::new(),
-        live_from: Date::MAX,
+        mandatory: Default::default(),
+        zero_missing: Vec::new(),
+        missing: Default::default(),
         history: Vec::new(),
         einvoicing: None,
         unreadable: Vec::new(),
@@ -635,7 +641,7 @@ async fn einvoice_sources(
 /// released, with the day (`figures["input_vat"]["changes"]`).
 #[derive(Default)]
 struct Deferred {
-    deferred: std::collections::HashSet<Uuid>,
+    deferred: std::collections::HashMap<Uuid, Decimal>,
     released: std::collections::HashMap<Uuid, Date>,
 }
 
@@ -643,12 +649,11 @@ struct Deferred {
 /// 13/2026 Arts. 3-7; Decree-Law 8/2017 Art. 54 (bis)): from its tax point `tp` until the release (`None`: not yet).
 /// - Its own return takes it when the checks were complete by that return's due date (`verified`), and always once
 ///   that return is filed without deferring it.
-/// - Otherwise it is released into the first return not yet filed whose due date is on or after the day the checks
-///   were complete, dated that day within that return's period; a filed return keeps what its snapshot says (it is the
-///   record of what was deferred and released, so nothing is released twice).
-/// - With the setting off, what was deferred is released into the first return not yet filed, on its first day.
+/// - The second eligible period can take it if still open and verified by its due date, or on its
+///   first day if verification is no longer required. A later recovery needs a voluntary disclosure.
 fn deferral_window(
     cal: &Settings,
+    received: Date,
     tp: Date,
     id: Uuid,
     verified: Option<Date>,
@@ -657,27 +662,25 @@ fn deferral_window(
 ) -> Option<(Date, Option<Date>)> {
     let own = vat_period(cal, tp);
     match filed.get(&own.start) {
-        Some(f) if !f.deferred.contains(&id) => return None,
+        Some(f) if !f.deferred.contains_key(&id) => return None,
         Some(_) => {}
         None if !on || verified.is_some_and(|c| c <= own.due) => return None,
         None => {}
     }
-    let mut p = own;
-    for _ in 0..120 {
-        p = vat_period(cal, p.end.next_day()?);
-        match (filed.get(&p.start), verified) {
-            (Some(f), _) => {
-                if let Some(day) = f.released.get(&id) {
-                    return Some((tp, Some(*day)));
-                }
-            }
-            (None, _) if !on => return Some((tp, Some(p.start))),
-            (None, Some(c)) if c <= p.due => return Some((tp, Some(c.clamp(p.start, p.end)))),
-            (None, Some(_)) => {}
-            (None, None) => return Some((tp, None)),
-        }
+    // A prior release remains in the books even if it was outside today's window.
+    if let Some(day) = filed.values().find_map(|f| f.released.get(&id)) {
+        return Some((tp, Some(*day)));
     }
-    Some((tp, None))
+    // Art. 55(2), VATP017 p. 4: only the immediately following return can still recover it.
+    let next = vat_period(cal, vat_period(cal, received).end.next_day()?);
+    let release = if next.start <= own.start || filed.contains_key(&next.start) {
+        None
+    } else if !on {
+        Some(next.start)
+    } else {
+        verified.filter(|d| *d <= next.due).map(|d| d.clamp(next.start, next.end))
+    };
+    Some((tp, release))
 }
 
 /// The deferral of every purchase it applies to (`deferral_window`), worked out from the verification records, the VAT
@@ -685,7 +688,7 @@ fn deferral_window(
 pub(crate) async fn deferrals(
     st: &AppState,
     ctx: &CompanyCtx,
-) -> AppResult<std::collections::HashMap<Uuid, (Date, Option<Date>)>> {
+) -> AppResult<std::collections::HashMap<Uuid, expenses::Deferral>> {
     let mut out = std::collections::HashMap::new();
     let (on, since): (bool, Option<Date>) =
         sqlx::query_as("SELECT defer_unverified_vat, defer_unverified_vat_since FROM companies WHERE id = $1")
@@ -713,7 +716,9 @@ pub(crate) async fn deferrals(
             let Some(id) = c["expense_id"].as_str().and_then(|x| x.parse::<Uuid>().ok()) else { continue };
             match (c["reason"].as_str(), c["date"].as_str().and_then(v::parse_date)) {
                 (Some("deferred"), _) => {
-                    d.deferred.insert(id);
+                    if let Ok(amount) = serde_json::from_value::<Decimal>(c["box9"].clone()) {
+                        d.deferred.insert(id, -amount);
+                    }
                 }
                 (Some("released"), Some(day)) => {
                     d.released.insert(id, day);
@@ -729,14 +734,22 @@ pub(crate) async fn deferrals(
     for e in purchases.iter().filter(|e| e.imported.is_none() && !e.data.credit_note) {
         let a = assessor.assess(e.id, &e.data);
         // Only the input tax the supplier charged on standard-rated lines, and only where the decision asks for checks.
-        let box9: Decimal =
-            e.data.parts().iter().filter(|p| p.treatment == "standard").map(|p| p.totals().recoverable_vat_aed).sum();
-        if a.need == crate::verification::Level::None || box9.is_zero() {
-            continue;
-        }
+        let box9 = e.data.supplier_input_vat();
         let Some(tp) = e.data.tax_point() else { continue };
-        if let Some(w) = deferral_window(&cal, tp, e.id, assessor.verified_on(&a, &e.data), on, &filed) {
-            out.insert(e.id, w);
+        // A lower current volume removes the check requirement, never the filed suspension.
+        let required = on && a.need != crate::verification::Level::None && !box9.is_zero();
+        if let Some(w) = deferral_window(
+            &cal,
+            e.data.received().unwrap_or(tp),
+            tp,
+            e.id,
+            assessor.verified_on(&a, &e.data),
+            required,
+            &filed,
+        ) {
+            let amount =
+                filed.get(&vat_period(&cal, tp).start).and_then(|f| f.deferred.get(&e.id)).copied().unwrap_or(box9);
+            out.insert(e.id, expenses::Deferral { from: w.0, until: w.1, amount });
         }
     }
     Ok(out)
@@ -772,7 +785,10 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
             inp.rc_unmet.push(s.id.to_string());
         }
     }
-    inp.live_from = einvoicing_golive(st, ctx, p.start, p.end).await?;
+    // MD 244/2025 Art. 5 as amended: determine scope per member before consolidation.
+    let live_from = einvoicing_golive(st, ctx, p.start, p.end).await?;
+    inp.mandatory =
+        crate::mandate::einvoices(inp.invoices.iter().chain(&inp.self_billed), live_from).map(|s| s.id).collect();
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;
@@ -787,9 +803,25 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
     for e in &mut inp.history {
         e.deferral = windows.get(&e.id).copied();
     }
-    inp.einvoicing = Some(Box::new(einvoice_sources(st, ctx, &inp.history, inp.live_from).await?));
+    let sources = einvoice_sources(st, ctx, &inp.history, live_from).await?;
+    inp.missing =
+        einvoice_missing(&sources, &inp.expenses, &|e| standard_purchase(e) && !sources.linked.contains(&e.id));
+    inp.einvoicing = Some(Box::new(sources));
+    inp.zero_missing = inp
+        .income
+        .iter()
+        .filter(|i| i.treatment == "zero" && i.date >= live_from && i.einvoice_reason.is_none())
+        .map(|i| i.id.to_string())
+        .collect();
     let Some(cal) = settings(&st.db, ctx.id).await? else { return Ok(inp) };
     inp.late = claimed_late(&cal, &inp.expenses, p);
+    // Historical purchases are absent from this period's expenses. Flag expired
+    // suspensions for voluntary disclosure, including any legacy late release.
+    inp.late.extend(inp.history.iter().filter_map(|e| {
+        let expenses::Deferral { until: release, .. } = e.deferral?;
+        let next = vat_period(&cal, vat_period(&cal, e.data.received()?).end.next_day()?);
+        (next.end < p.start && release.is_none_or(|d| d >= p.start)).then_some(e.id)
+    }));
     inp.calendar = Some(cal.clone());
     let s = recovery::load(st, ctx).await?;
     inp.ecommerce = s.ecommerce.iter().filter(|x| x.applies(&cal, p.start)).cloned().collect();
@@ -812,8 +844,7 @@ fn claimed_late(cal: &Settings, expenses: &[StoredExpense], p: &Period) -> Vec<U
         .iter()
         .filter(|e| !e.data.credit_note && !e.data.claimable_vat_aed().is_zero())
         .filter(|e| {
-            let Some(date) = v::parse_date(&e.data.date) else { return false };
-            let received = e.data.received_on.as_deref().and_then(v::parse_date).map_or(date, |r| r.max(date));
+            let Some(received) = e.data.received() else { return false };
             let first = vat_period(cal, received);
             first.end.next_day().is_some_and(|d| vat_period(cal, d).end < p.start)
         })
@@ -1177,9 +1208,7 @@ fn vat_figures(
     check(&mut checks, "bank_income", "info", reported.map(|i| i.id.to_string()).collect());
     // Of it, zero-rated income on or after the e-invoicing go-live that records no reason (a consumer, an exclusion;
     // B065): a supply that needs an e-invoice (MD 243/2025 Art. 3, 6(1)). Lines booked before the guard have none.
-    let zero = inp.income.iter().filter(|i| i.treatment == "zero" && i.date >= inp.live_from);
-    let zero = zero.filter(|i| i.einvoice_reason.is_none());
-    check(&mut checks, "bank_income_zero_rated", "warning", zero.map(|i| i.id.to_string()).collect());
+    check(&mut checks, "bank_income_zero_rated", "warning", inp.zero_missing.clone());
     correction_checks(&mut checks, &inp.corrections, &inp.period, inp.calendar.as_ref());
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
     // Purchases one of whose lines matches.
@@ -1279,12 +1308,11 @@ fn vat_figures(
     // that replaced the self-invoice from 1 January 2026 (Art. 48(1) as replaced by Decree-Law 16/2025).
     let linked = |e: &StoredExpense| inp.einvoicing.as_ref().is_some_and(|s| s.linked.contains(&e.id));
     let claimed = |d: &expenses::ExpenseData| !d.claimable_vat_aed().is_zero() && d.attribution != "exempt";
-    let standard = |e: &StoredExpense| !e.data.credit_note && e.data.parts().iter().any(|d| std_line(d) && claimed(d));
     check(
         &mut checks,
         "expense_without_tax_invoice",
         "warning",
-        of(&|e| standard(e) && e.attachment_type.is_none() && !linked(e)),
+        of(&|e| standard_purchase(e) && e.attachment_type.is_none() && !linked(e)),
     );
     let rc_from = Date::from_calendar_date(2026, Month::January, 1).expect("valid");
     check(
@@ -1302,11 +1330,9 @@ fn vat_figures(
                 })
         }),
     );
-    if let Some(s) = &inp.einvoicing {
-        let (warning, info) = einvoice_missing(s, &inp.expenses, &|e| standard(e) && !linked(e));
-        let severity = if warning.is_empty() { "info" } else { "warning" };
-        check(&mut checks, "expense_without_einvoice", severity, warning.into_iter().chain(info).collect());
-    }
+    let (warning, info) = &inp.missing;
+    let severity = if warning.is_empty() { "info" } else { "warning" };
+    check(&mut checks, "expense_without_einvoice", severity, warning.iter().chain(info).cloned().collect());
     check(
         &mut checks,
         "customer_missing_trn",
@@ -1331,7 +1357,7 @@ fn vat_figures(
     check(&mut checks, "credit_note_issued_late", "warning", late(true));
     // From the company's go-live (`einvoicing_golive`), its sales and self-billed documents but a consumer's
     // simplified invoices (pint_ae::consumer) and the transactions MD 197/2026 excludes.
-    let einvoices = || crate::mandate::einvoices(inp.invoices.iter().chain(&inp.self_billed), inp.live_from);
+    let einvoices = || inp.invoices.iter().chain(&inp.self_billed).filter(|s| inp.mandatory.contains(&s.id));
     check(
         &mut checks,
         "einvoice_not_sent",
@@ -1446,6 +1472,14 @@ fn vat_figures(
         check(&mut checks, "delivery_emirate_missing", "warning", missing);
     }
     (figures, checks)
+}
+
+fn standard_purchase(e: &StoredExpense) -> bool {
+    !e.data.credit_note
+        && e.data
+            .parts()
+            .iter()
+            .any(|d| d.treatment == "standard" && !d.claimable_vat_aed().is_zero() && d.attribution != "exempt")
 }
 
 /// Purchases typed in although their supplier's tax invoice was due as an e-invoice (`expense_without_einvoice`, as
@@ -2306,6 +2340,10 @@ struct Approved {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 struct FilingRecord {
+    /// A plugin submission uses reference as its lookup ID. Only the separate
+    /// answer holds a provider-reported FTA reference, never inferred from that ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_answer: Option<Value>,
     reference: Option<String>,
     filed_at: Option<String>,
     paid_at: Option<String>,
@@ -2640,6 +2678,21 @@ async fn group_inputs(
         if !members.iter().any(|member| member.id == c.id) {
             continue;
         }
+        // Keep navigation metadata outside approved figures. History includes
+        // changes to input tax on bills from earlier periods.
+        let ids = x
+            .invoices
+            .iter()
+            .chain(&x.self_billed)
+            .chain(&x.drafts)
+            .map(|i| i.id)
+            .chain(x.expenses.iter().chain(&x.history).map(|e| e.id))
+            .chain(x.income.iter().map(|i| i.id))
+            .chain(x.bad_debts.iter().map(|r| r.invoice))
+            .chain(
+                x.pending.iter().chain(&x.income_journals).chain(&x.unreadable).chain(&x.bad_debt_candidates).copied(),
+            );
+        all.ref_companies.extend(ids.map(|id| (id, c.id)));
         all.invoices.extend(x.invoices);
         all.expenses.extend(x.expenses);
         all.pending.extend(x.pending);
@@ -2655,9 +2708,10 @@ async fn group_inputs(
         all.bad_debt_candidates.extend(x.bad_debt_candidates);
         if let (Some(a), Some(b)) = (all.einvoicing.as_mut(), x.einvoicing) {
             a.linked.extend(b.linked);
-            for (trn, since) in b.since {
-                a.since.entry(trn).or_insert(since);
-            }
+            all.mandatory.extend(x.mandatory);
+            all.zero_missing.extend(x.zero_missing);
+            all.missing.0.extend(x.missing.0);
+            all.missing.1.extend(x.missing.1);
         }
     }
     let docs = recovery::Docs {
@@ -2826,6 +2880,16 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         _ => Value::Null,
     };
     // Live and outside the figures: recording a check after approval is no change to the approved return.
+    let mut ref_companies = BTreeMap::new();
+    if !inp.ref_companies.is_empty() {
+        let changed =
+            shown["input_vat"]["changes"].as_array().into_iter().flatten().filter_map(|c| c["expense_id"].as_str());
+        for id in checks.iter().flat_map(|c| c.refs.iter().map(String::as_str)).chain(changed) {
+            if let Some(company) = id.parse::<Uuid>().ok().and_then(|i| inp.ref_companies.get(&i)) {
+                ref_companies.insert(id, *company);
+            }
+        }
+    }
     let unverified: Decimal = inp.unverified.iter().map(|(_, vat)| *vat).sum();
     let reviews = review_items(&f.kind, &checks);
     let checklist: Vec<Value> = checklist_items(&f.kind)
@@ -2851,7 +2915,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         "kind": f.kind, "period_start": f.period.start.to_string(), "period_end": f.period.end.to_string(),
         "due_date": f.period.due.to_string(), "status": f.status,
         "offer_close_books": open_books.then(|| f.period.end.to_string()),
-        "checklist": checklist, "checks": checks,
+        "checklist": checklist, "checks": checks, "ref_companies":ref_companies,
         "stockpile": f.data.stockpile, "adjustments": f.data.adjustments, "corrections": f.data.corrections, "ct_errors": f.data.ct_errors,
         "notes": f.data.notes,
         "prefilled": f.data.prefilled, "box7": f.data.box7,
@@ -3384,7 +3448,29 @@ fn taxable_value(s: &Stored, registered: bool) -> Decimal {
     };
     let totals = s.doc.totals();
     let lines = s.doc.input.lines.iter().zip(&totals.lines);
-    sign(s) * lines.filter(|(l, _)| l.asset_id.is_none() && counts(l)).map(|(_, x)| x.net_aed).sum::<Decimal>()
+    let eligible = |l: &invoices::Line| l.asset_id.is_none() && counts(l);
+    let mut value: Decimal = lines.clone().filter(|(l, _)| eligible(l)).map(|(_, x)| x.net_aed).sum();
+    // Arts. 19, 20 and 39: allocate a category adjustment proportionally when
+    // only some of that category's lines count towards registration.
+    for (a, t) in s.doc.input.adjustments.iter().zip(&totals.adjustments) {
+        if a.on_behalf
+            || !(matches!(a.tax_category.as_str(), "S" | "Z" | "AE" | "N") || (!registered && a.tax_category == "O"))
+        {
+            continue;
+        }
+        let mut base = Decimal::ZERO;
+        let mut included = Decimal::ZERO;
+        for (l, x) in lines.clone().filter(|(l, _)| l.tax_category == a.tax_category) {
+            base += x.net;
+            if eligible(l) {
+                included += x.net;
+            }
+        }
+        let amount = if base.is_zero() { t.amount } else { round2(t.amount * included / base) };
+        let aed = round2(amount * s.doc.fx());
+        value += if a.charge { aed } else { -aed };
+    }
+    sign(s) * value
 }
 
 impl Thresholds {
@@ -3788,12 +3874,13 @@ async fn read(
 /// filed" (which checks the figures against the approved ones), and reopens a rejected return.
 async fn plugin_status(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> Option<Value> {
     let rec = f.data.filing.as_ref().filter(|_| f.status == "submitted")?;
-    let (install, id) = (rec.via.strip_prefix("plugin:")?, rec.reference.as_deref()?);
+    let install = rec.via.strip_prefix("plugin:")?;
+    let Some(id) = rec.reference.as_deref() else { return rec.plugin_answer.clone() };
     let v = match crate::plugins::filing_status(st, ctx, install, id).await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("filing status from plugin {install} failed: {e:?}");
-            return None;
+            return rec.plugin_answer.clone();
         }
     };
     integrator_answer(&v, rec)
@@ -3801,11 +3888,16 @@ async fn plugin_status(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> Option<Value
 
 /// A plugin's `filed` or `rejected` answer `v` about the submission `rec`, as the return page shows it.
 fn integrator_answer(v: &Value, rec: &FilingRecord) -> Option<Value> {
-    let status = v["status"].as_str().filter(|s| ["filed", "rejected"].contains(s))?;
+    let Some(status) = v["status"].as_str().filter(|s| ["filed", "rejected"].contains(s)) else {
+        return rec.plugin_answer.clone();
+    };
+    let confirmed = rec.plugin_answer.as_ref().filter(|a| a["status"] == status);
     // The plugin's own text, shown as it is: bounded.
-    let text = |k: &str, or: Option<&str>| v[k].as_str().or(or).map(|s| s.chars().take(200).collect::<String>());
+    let text = |k: &str, or: Option<&str>| {
+        v[k].as_str().filter(|s| !s.trim().is_empty()).or(or).map(|s| s.chars().take(200).collect::<String>())
+    };
     Some(json!({
-        "status": status, "reference": text("reference", rec.reference.as_deref()),
+        "status": status, "reference": text("reference", confirmed.and_then(|a|a["reference"].as_str())),
         "message": text("message", rec.message.as_deref()),
     }))
 }
@@ -4642,6 +4734,7 @@ async fn mark_filed(
         ));
     }
     f.data.filing = Some(FilingRecord {
+        plugin_answer: None,
         reference: Some(req.reference.clone()),
         filed_at: Some(req.filed_at),
         paid_at: req.paid_at,
@@ -4951,6 +5044,7 @@ async fn submit(
     let message = v["message"].as_str().map(str::to_string);
     let figures = sent.as_ref().map(|a| figures_hash(&a.figures));
     let record = |reference: Option<String>| FilingRecord {
+        plugin_answer: None,
         reference,
         filed_at: (outcome == "filed").then(|| today().to_string()),
         paid_at: None,
@@ -4958,11 +5052,14 @@ async fn submit(
         message: message.clone(),
         figures_sha256: figures.clone(),
     };
-    let (status, filing) = match outcome {
+    let (status, mut filing) = match outcome {
         "filed" => (Some("filed"), record(v["reference"].as_str().map(str::to_string))),
         "rejected" => (None, record(None)),
         _ => (Some("submitted"), record(v["id"].as_str().or(v["reference"].as_str()).map(str::to_string))),
     };
+    if plugin.is_some() {
+        filing.plugin_answer = integrator_answer(&v, &filing);
+    }
     // The integrator already has the return: a write elsewhere meanwhile must not drop its answer, so
     // reload and record only the outcome again.
     for attempt in 0..4 {
@@ -5547,7 +5644,7 @@ mod tests {
         let (id, tp) = (Uuid::now_v7(), date!(2026 - 10 - 05));
         let none = std::collections::HashMap::new();
         let w = |verified: Option<Date>, on: bool, filed: &std::collections::HashMap<Date, Deferred>| {
-            deferral_window(&cal, tp, id, verified, on, filed)
+            deferral_window(&cal, tp, tp, id, verified, on, filed)
         };
         // Not verified: out of box 9 from its tax point, not released yet.
         assert_eq!(w(None, true, &none), Some((tp, None)));
@@ -5557,18 +5654,21 @@ mod tests {
         // Verified on 29 January 2027: Q1 2027 takes it, on that day.
         assert_eq!(w(Some(date!(2027 - 01 - 29)), true, &none), Some((tp, Some(date!(2027 - 01 - 29)))));
         // Q4 filed on 15 January deferring it, verified on 20 January: Q1 2027, the filed Q4 as it was.
-        let q4 = Deferred { deferred: [id].into(), ..Default::default() };
+        let q4 = Deferred { deferred: [(id, Decimal::ONE)].into(), ..Default::default() };
         let filed = std::collections::HashMap::from([(date!(2026 - 10 - 01), q4)]);
         assert_eq!(w(Some(date!(2027 - 01 - 20)), true, &filed), Some((tp, Some(date!(2027 - 01 - 20)))));
         // Verified after Q1's period, before its due date: Q1 still, on its last day.
         assert_eq!(w(Some(date!(2027 - 04 - 10)), true, &filed), Some((tp, Some(date!(2027 - 03 - 31)))));
-        // After Q1's due date: Q2.
-        assert_eq!(w(Some(date!(2027 - 04 - 29)), true, &filed), Some((tp, Some(date!(2027 - 04 - 29)))));
+        // VATP017: after the following return, only a disclosure.
+        assert_eq!(w(Some(date!(2027 - 04 - 28)), true, &filed), Some((tp, Some(date!(2027 - 03 - 31)))));
+        assert_eq!(w(Some(date!(2027 - 04 - 29)), true, &filed), Some((tp, None)));
+        // A later VAT date does not restart the two-period window.
+        assert_eq!(deferral_window(&cal, date!(2026 - 09 - 30), tp, id, None, false, &filed), Some((tp, None)));
         // Q1 filed releasing it: the release stays where Q1 put it, whatever is verified later.
         let mut q1 = Deferred::default();
         q1.released.insert(id, date!(2027 - 02 - 01));
         let both = std::collections::HashMap::from([
-            (date!(2026 - 10 - 01), Deferred { deferred: [id].into(), ..Default::default() }),
+            (date!(2026 - 10 - 01), Deferred { deferred: [(id, Decimal::ONE)].into(), ..Default::default() }),
             (date!(2027 - 01 - 01), q1),
         ]);
         assert_eq!(w(Some(date!(2027 - 06 - 01)), true, &both), Some((tp, Some(date!(2027 - 02 - 01)))));
@@ -5578,6 +5678,21 @@ mod tests {
         // The setting off: nothing new is deferred, and what Q4 deferred comes back on the first day of Q1.
         assert_eq!(w(None, false, &none), None);
         assert_eq!(w(None, false, &filed), Some((tp, Some(date!(2027 - 01 - 01)))));
+        let mut expired = filed;
+        expired.insert(date!(2027 - 01 - 01), Deferred::default());
+        assert_eq!(w(None, false, &expired), Some((tp, None)));
+        assert_eq!(w(Some(date!(2027 - 04 - 29)), true, &expired), Some((tp, None)));
+    }
+
+    #[test]
+    fn plugin_confirmation_survives_reload() {
+        let v = json!({"status":"filed","id":"job-1","reference":"FTA-42"});
+        let mut rec = FilingRecord { reference: Some("job-1".into()), ..Default::default() };
+        rec.plugin_answer = integrator_answer(&v, &rec);
+        let rec: FilingRecord = serde_json::from_value(json!(rec)).unwrap();
+        assert_eq!(integrator_answer(&Value::Null, &rec).unwrap()["reference"], "FTA-42");
+        assert_eq!(integrator_answer(&json!({"status":"filed"}), &rec).unwrap()["reference"], "FTA-42");
+        assert_eq!(rec.reference.as_deref(), Some("job-1"));
     }
 
     /// B097: the registration thresholds, to the fils.

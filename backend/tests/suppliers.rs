@@ -280,7 +280,11 @@ async fn suppliers_portal_and_payments() {
     let _ = page;
 
     // --- Invoices sent against an order land in the purchases inbox ---------------------------------
-    let xml = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/supplier-invoice.xml")).unwrap();
+    let xml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/supplier-invoice.xml"))
+        .unwrap()
+        .replace("2026-12-10", &day(0))
+        .replace("2027-01-09", &day(25))
+        .into_bytes();
     let send = |po: &str, name: &str, file: String| json!({ "po_id": po, "filename": name, "file": file });
     let (status, sent) = public(
         &app,
@@ -362,6 +366,8 @@ async fn suppliers_portal_and_payments() {
         )
         .await;
     assert_eq!(converted["expense"]["supplier_name"], "Gulf Paper Trading LLC");
+    assert_eq!(converted["expense"]["open_balance"], "1050.00");
+    assert_eq!(converted["expense"]["due_date"], day(25));
     assert_eq!(converted["expense"]["supplier_id"], gulf_id.as_str(), "an incoming e-invoice links its profile");
 
     // --- Bills ---------------------------------------------------------------------------------------
@@ -584,8 +590,8 @@ async fn suppliers_portal_and_payments() {
     let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of={}", day(2)), None).await;
     assert_eq!(
         amount(&bs["liabilities"], "2000"),
-        Decimal::new(10500, 2),
-        "only the unpaid No Bank Co bill (105) is owed"
+        Decimal::new(115500, 2),
+        "the incoming invoice (1050) and the unpaid No Bank Co bill (105) are still owed"
     );
     assert_eq!(state(&ceo.ok("GET", &format!("{sup}/{gulf_id}"), None).await, &b1), "paid");
     assert_eq!(ceo.call("POST", &format!("{batches}/{batch_id}/cancel"), None).await.0, StatusCode::CONFLICT);
@@ -2228,4 +2234,20 @@ async fn supplier_checks_before_input_tax() {
     assert!(csv.trim_end().lines().last().is_some_and(|l| l.contains("signature")), "sealed");
     let (status, pdf) = ceo.call("GET", &format!("{base}/suppliers/checks/export?format=pdf"), None).await;
     assert!(status == StatusCode::OK && pdf.as_str().is_some_and(|b| b.starts_with("%PDF")), "{status}");
+    let path = format!("{base}/expenses/{last_day}");
+    ceo.ok("PUT", &format!("{path}/verification"), Some(supply.clone())).await;
+    assert_eq!(state(&mut ceo, &last_day).await["supply_ok"], true);
+    let mut edited = ceo.ok("GET", &path, None).await;
+    edited["notes"] = json!("Office copy");
+    let mut edited = ceo.ok("PUT", &path, Some(edited)).await;
+    assert_eq!(state(&mut ceo, &last_day).await["supply_ok"], true);
+    edited["description"] = json!("Different services");
+    ceo.ok("PUT", &path, Some(edited)).await;
+    assert!(ceo.ok("GET", &format!("{path}/verification"), None).await["supply_check"].is_null());
+    ceo.ok("PUT", &format!("{path}/verification"), Some(supply)).await;
+    let mut edited = ceo.ok("GET", &path, None).await;
+    edited["supplier_name"] = json!("Delta Trading");
+    edited["supplier_trn"] = json!("100000000004003");
+    ceo.ok("PUT", &path, Some(edited)).await;
+    assert!(ceo.ok("GET", &format!("{path}/verification"), None).await["supply_check"].is_null());
 }
