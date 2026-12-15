@@ -1291,9 +1291,22 @@ are *previously declared*; the rows say what each box changes by; the corrected 
 - **Export.** The previously declared and corrected figures, the reason, the dates and the penalty, as sealed JSON, CSV,
   XLSX or PDF ("Check a return file" reads them).
 
-A Corporate Tax disclosure corrects taxable income before loss relief; its tax follows at 9% above the zero-rate band
-of the filed period (nothing under Small Business Relief). Each disclosure starts from the last submitted figures. For
-example, two successive reductions of AED 20,000 from AED 400,000 bring tax from AED 2,250 to AED 450 and then to zero.
+A Corporate Tax disclosure records the change to adjusted income **before** the general interest limitation
+and loss relief in `taxable_income`. For omitted sales, add a separate `revenue` row for the change in gross
+revenue. A cost-only change needs no revenue row. Small Business Relief is tested again against the corrected
+revenue in this and later periods (MD 73/2023 Art. 2). A corrected AED 3,100,000 rules out relief even if the
+return originally showed AED 2,900,000. The original approval and submission keep their figures.
+
+The calculation reruns the interest cap (MD 126/2023 Arts. 8–10). An increase of AED 20m in income can raise
+the limit from AED 12m to AED 15m and leave AED 5m of AED 20m interest to carry forward. A later filed year
+keeps what it used. Check `ct_filed_return_interest_changed` if it used more than is now available.
+A change to the carry or to revenue can be submitted even if tax payable stays the same.
+
+An active Qualifying Free Zone Person needs a separate allocation between the 0% and 9% activities and a status
+review. Correct those returns in EmaraTax with your adviser. A single income change cannot settle the tax
+(CT Law Art. 3(2)). A return taxed under the ordinary rules after loss of status uses the ordinary calculation.
+Each disclosure starts from the last submitted figures. For example, two successive reductions of AED 20,000
+from AED 400,000 bring tax from AED 2,250 to AED 450 and then to zero.
 
 The period's loss relief is worked out again as the return does it (CT Law Art. 37-39): a corrected loss is the
 period's loss to carry forward, and losses brought in are used up to 75% of the corrected income. The disclosure shows

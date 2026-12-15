@@ -702,10 +702,11 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             }
             let room = round2(r.income_before_losses * Decimal::new(75, 2));
             fits &= lost || r.sbr_applied || r.pre_grouping_used >= round2(usable.min(room));
-            if !fits {
+            let (interest, interest_fits) = corporate_tax::interest_through(r, &c.interest, p.end);
+            if !fits || !interest_fits {
                 c.changed.push(p.start.to_string());
             }
-            (c.pool, c.rd, c.interest) = (pool, corporate_tax::rd_through(r, &c.rd, p.end), r.interest_after.clone());
+            (c.pool, c.rd, c.interest) = (pool, corporate_tax::rd_through(r, &c.rd, p.end), interest);
             if r.taxable_person {
                 c.prior.push(PriorPeriod { start: p.start, end: p.end, revenue: r.revenue });
             }
@@ -1000,7 +1001,10 @@ async fn pre_grouping_changed(st: &AppState, l: &Loaded) -> AppResult<Vec<Value>
         if m.settings.is_none() {
             continue;
         }
-        let Some((pool, _)) = filings::ct_carried_in(st, &m.ctx, first).await? else { continue };
+        let Some(crate::disclosures::Carried { losses: pool, .. }) = filings::ct_carried_in(st, &m.ctx, first).await?
+        else {
+            continue;
+        };
         let (now, declared) = (
             round2(pool.iter().map(|b| b.amount).sum()),
             round2(l.tg.pre_grouping_losses.get(&m.id).copied().unwrap_or_default()),
@@ -1044,10 +1048,15 @@ fn group_corrected(
         usable.push(line.pre_grouping_available.min(line.standalone_income.max(Decimal::ZERO)));
     }
     let delta: Decimal = rows.iter().map(|r| r.amount).sum();
-    let carried = carry.map(|c| (c.pool.clone(), c.rd.clone()));
+    let carried = carry.map(|c| crate::disclosures::Carried {
+        losses: c.pool.clone(),
+        rd: c.rd.clone(),
+        interest: c.interest.clone(),
+        prior_high: false,
+    });
     let after = crate::disclosures::ct_corrected(
         &figures_of(filed),
-        (delta, Decimal::ZERO),
+        (delta, Decimal::ZERO, Decimal::ZERO),
         end,
         carried,
         Some(usable.iter().sum()),

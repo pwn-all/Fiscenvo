@@ -2131,7 +2131,7 @@ async fn ct_error_impact(
     let sources: Vec<corporate_tax::ForeignSource> =
         serde_json::from_value(figures["inputs"]["foreign_tax"].clone()).unwrap_or_default();
     // What the earlier disclosure left the return short of is that disclosure's matter (`rd_overused`), not this error's.
-    if let Some((_, rd)) = ct_carried_in(st, ctx, p.start).await? {
+    if let Some(crate::disclosures::Carried { rd, .. }) = ct_carried_in(st, ctx, p.start).await? {
         corporate_tax::rd_rebase(&mut r, &rd, p.end);
         corporate_tax::resettle(&mut r, sources.clone());
     }
@@ -2182,7 +2182,7 @@ pub(crate) async fn ct_carried_in(
     st: &AppState,
     ctx: &CompanyCtx,
     start: Date,
-) -> AppResult<Option<(Vec<corporate_tax::LossBlock>, corporate_tax::RdCarry)>> {
+) -> AppResult<Option<crate::disclosures::Carried>> {
     ct_carried_with(st, ctx, &ct_disclosed(st, ctx, None).await?, start).await
 }
 
@@ -2207,12 +2207,18 @@ pub(crate) async fn ct_carried_with(
     ctx: &CompanyCtx,
     corrected: &BTreeMap<Date, Value>,
     start: Date,
-) -> AppResult<Option<(Vec<corporate_tax::LossBlock>, corporate_tax::RdCarry)>> {
+) -> AppResult<Option<crate::disclosures::Carried>> {
     let Some((first, r)) = corrected.range(..start).next().and_then(|(p, f)| Some((*p, ct_result(f)?))) else {
         return Ok(None);
     };
     let s = require_settings(st, ctx).await?;
-    let (mut q, mut carry, mut rd) = (ct_period(&s, first), r.losses_after, r.rd_after);
+    let mut q = ct_period(&s, first);
+    let prior_high = corrected
+        .range(..start)
+        .filter_map(|(_, f)| ct_result(f))
+        .any(|r| r.revenue > Decimal::from(corporate_tax::SMALL_BUSINESS_LIMIT));
+    let mut carried =
+        crate::disclosures::Carried { losses: r.losses_after, rd: r.rd_after, interest: r.interest_after, prior_high };
     while let Some(next) = q.end.next_day().filter(|d| *d < start) {
         q = ct_period(&s, next);
         let past = load(st, ctx, "ct", q).await?;
@@ -2229,12 +2235,18 @@ pub(crate) async fn ct_carried_with(
             let derived = qfzp_postings(&profile, &books);
             let all = (&s, &profile, &books, &derived);
             let r = Box::pin(ct_replay(st, ctx, all, corrected, &rd_projects, start)).await?;
-            return Ok(Some((r.losses, r.rd)));
+            return Ok(Some(crate::disclosures::Carried {
+                losses: r.losses,
+                rd: r.rd,
+                interest: r.interest,
+                prior_high,
+            }));
         };
-        carry = corporate_tax::losses_through(&r, &carry, q.end).0;
-        rd = corporate_tax::rd_through(&r, &rd, q.end);
+        carried.losses = corporate_tax::losses_through(&r, &carried.losses, q.end).0;
+        carried.rd = corporate_tax::rd_through(&r, &carried.rd, q.end);
+        carried.interest = corporate_tax::interest_through(&r, &carried.interest, q.end).0;
     }
-    Ok((q.end.next_day() == Some(start)).then_some((carry, rd)))
+    Ok((q.end.next_day() == Some(start)).then_some(carried))
 }
 
 /// A Tax Period's transfer pricing schedule from its documents (`inp`) and what its return recorded of each row: its
@@ -2325,6 +2337,7 @@ struct Replay {
     failed: Vec<Option<&'static str>>,
     /// Approved or filed periods whose losses no longer add up with what is carried into them now.
     losses_changed: Vec<String>,
+    interest_changed: Vec<String>,
 }
 
 /// Every Tax Period before `before`, oldest first, back to the first one (none before CT started): a loss is kept
@@ -2362,6 +2375,7 @@ async fn ct_replay(
     let mut interest: Vec<corporate_tax::InterestBlock> = Vec::new();
     let mut rd = corporate_tax::RdCarry::default();
     let (mut failed, mut losses_changed) = (Vec::new(), Vec::new());
+    let mut interest_changed = Vec::new();
     for (i, q) in earlier.iter().enumerate() {
         let q = *q;
         let past = load(st, ctx, "ct", q).await?;
@@ -2444,13 +2458,24 @@ async fn ct_replay(
             } else {
                 result.losses_after.clone()
             };
-            interest = result.interest_after.clone();
+            interest = if filed && corrected.range(..q.start).next().is_some() {
+                let (through, fits) = corporate_tax::interest_through(&result, &interest, q.end);
+                if !fits {
+                    interest_changed.push(q.start.to_string());
+                }
+                through
+            } else {
+                result.interest_after.clone()
+            };
+            if corrected.contains_key(&q.start) {
+                prior.retain(|x| x.start != q.start);
+            }
             if !prior.iter().any(|x| x.start == q.start) {
                 prior.push(corporate_tax::PriorPeriod { start: q.start, end: q.end, revenue: result.revenue });
             }
         }
     }
-    Ok(Replay { earlier, losses, prior, interest, rd, failed, losses_changed })
+    Ok(Replay { earlier, losses, prior, interest, rd, failed, losses_changed, interest_changed })
 }
 
 async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> AppResult<(Value, Vec<Check>)> {
@@ -2470,7 +2495,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // Submitted disclosures supersede the computation for carry-forward only. Approved and
     // filed returns continue to display exactly what was approved.
     let corrected = ct_disclosed(st, ctx, None).await?;
-    let Replay { earlier, losses, prior, interest, rd, mut failed, losses_changed } =
+    let Replay { earlier, losses, prior, interest, rd, mut failed, losses_changed, interest_changed } =
         Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
             .await?;
 
@@ -2498,7 +2523,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
             (Some(d), Some(figures), Some(_)) => ct_error_impact(st, ctx, ct_period(&s, d), figures, *increase).await?,
             _ => round2(*increase * corporate_tax::RATE), // not filed here: the full rate, the safe side
         };
-        if impact > CORRECTION_LIMIT {
+        if impact > CORRECTION_LIMIT
+            || earlier.as_ref().is_some_and(|x| crate::disclosures::check_ct_regime(x).is_err())
+        {
             over_limit.push(period.to_string());
         }
         errors.push(json!({ "period": period, "increase": increase, "tax_impact": impact, "filed_here": result.is_some(),
@@ -2585,6 +2612,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         check(&mut checks, "ct_register_ownership_changed", "warning", vec!["registers".into()]);
     }
     check(&mut checks, "ct_filed_return_losses_changed", "warning", losses_changed);
+    check(&mut checks, "ct_filed_return_interest_changed", "warning", interest_changed);
     for w in &r.warnings {
         let severity = if ["sbr_available", "period_before_ct", "natural_person_below_threshold", "exemption_pending"]
             .contains(&w.as_str())
@@ -3693,6 +3721,7 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
             ("/ct_result/rd", "carried_lost"),
             ("/ct_result", "losses_brought_in"),
             ("/ct_result", "continuity_failed"),
+            ("/ct_result", "interest_inputs"),
             ("/ct_result", "qualifying_income"),
             ("/qfzp", "qualifying_income"),
         ] {

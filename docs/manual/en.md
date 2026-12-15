@@ -2017,7 +2017,10 @@ misreports zero-rated or exempt supplies) goes to the FTA as a voluntary disclos
 finding it. On the filed return choose **Prepare a voluntary disclosure**:
 
 1. Add a row for each box, with what it changes by (the net amount and its VAT; Excise: value and tax; Corporate
-   Tax: taxable income), say why the return was wrong and when you found the error.
+   Tax: income before the interest limit and loss relief), say why the return was wrong and when you found the error.
+   For a missed sale include **both** the change to income and a separate **Revenue** row. Check the revised
+   interest carry and Small Business Relief. For a cost adjustment alone leave revenue unchanged. Correct an
+   active Qualifying Free Zone Person’s return in EmaraTax after reviewing its income allocation and status.
 2. Choose the account the extra tax is booked against (an expense account, or 1310 Input VAT suspended when
    it recovers deferred input tax), or *Nothing* when the books are already right.
 3. Fiscenvo shows the figures previously declared and the corrected ones, the tax difference, the deadline and the

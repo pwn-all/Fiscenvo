@@ -53,7 +53,7 @@ const VAT_BOXES: [&str; 15] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "2", "3
 const EXCISE_BOXES: [&str; 6] = ["1", "2", "3", "4", "5", "7"];
 /// A Corporate Tax disclosure corrects taxable income before losses, and a receiver the Tax Losses it received (Art. 38):
 /// less when the transferor's own disclosure left it less to give (`transfers_reduced`).
-const CT_BOXES: [&str; 2] = ["taxable_income", "losses_received"];
+const CT_BOXES: [&str; 3] = ["taxable_income", "losses_received", "revenue"];
 
 /// One box corrected: what it adds to the box's amount (VAT: net; Excise: value; CT: taxable income) and its tax.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -291,23 +291,66 @@ pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: 
         }
         _ => {
             let total = |b: &str| rows.iter().filter(|r| r.box_id == b).map(|r| r.amount).sum::<Decimal>();
-            out = ct_corrected(figures, (total("taxable_income"), total("losses_received")), end, carried, None);
+            out = ct_corrected(
+                figures,
+                (total("taxable_income"), total("losses_received"), total("revenue")),
+                end,
+                carried,
+                None,
+            );
         }
     }
     out
 }
 
-/// The losses and R&D credits a disclosure of an earlier period left a Corporate Tax return.
-pub(crate) type Carried = (Vec<LossBlock>, crate::corporate_tax::RdCarry);
+/// CT Law Art. 3(2). A single income change cannot say which activity earned it or
+/// whether the de minimis test and the following four Tax Periods still stand.
+pub(crate) fn check_ct_regime(figures: &Value) -> AppResult<()> {
+    if !figures["qfzp"]["tax"].is_null() {
+        return Err(AppError::conflict(
+            "qfzp_disclosure",
+            "A Qualifying Free Zone Person needs a separate allocation and status review. Correct the return in EmaraTax.",
+        ));
+    }
+    Ok(())
+}
+
+fn check_ct_rows(figures: &Value, rows: &[Row]) -> AppResult<()> {
+    check_ct_regime(figures)?;
+    let total = |key| rows.iter().filter(|r| r.box_id == key).map(|r| r.amount).sum::<Decimal>();
+    let delta = total("revenue");
+    if let Some(r) = filings::ct_result(figures) {
+        if crate::corporate_tax::missing_interest_inputs(&r, total("taxable_income")) {
+            return Err(AppError::conflict(
+                "ct_interest_missing",
+                "The filed schedule lacks the original interest inputs needed for this correction.",
+            ));
+        }
+        if !delta.is_zero() && r.revenue + delta < Decimal::ZERO {
+            return Err(AppError::field("rows", "out_of_range"));
+        }
+    } else if !delta.is_zero() {
+        return Err(AppError::conflict("ct_revenue_missing", "This return has no saved revenue calculation"));
+    }
+    Ok(())
+}
+
+/// Balances a disclosure of an earlier period left a Corporate Tax return.
+pub struct Carried {
+    pub losses: Vec<LossBlock>,
+    pub rd: crate::corporate_tax::RdCarry,
+    pub interest: Vec<crate::corporate_tax::InterestBlock>,
+    pub prior_high: bool,
+}
 
 /// A Corporate Tax return's `figures` with taxable income before losses changed by `delta` and the Tax Losses received
 /// by `received` (Art. 38, never below none), and the loss relief worked out again (`corporate_tax::relieve_again`) from
 /// the losses it brought in (`carried`: what a disclosure of an earlier period left it; `None`: its own) and, for a Tax
-/// Group, its members' pre-grouping losses usable (`None`: as filed); the tax by `corporate_tax::tax_impact` from the
-/// filed result, less the credits, the R&D credits used again from what reaches it (`corporate_tax::rd_rebase`).
+/// Group, its members' pre-grouping losses usable (`None`: as filed). Correct the interest cap, then losses,
+/// then credits, using what reaches this period (`corporate_tax::rd_rebase`).
 pub(crate) fn ct_corrected(
     figures: &Value,
-    (delta, received): (Decimal, Decimal),
+    (delta, received, revenue): (Decimal, Decimal, Decimal),
     end: Date,
     carried: Option<Carried>,
     pre_grouping: Option<Decimal>,
@@ -330,14 +373,22 @@ pub(crate) fn ct_corrected(
     };
     // Older disclosures updated only the outer figures. Apply the full change since the embedded result, then carry
     // this corrected result into the next disclosure.
-    let (pool, rd) = carried.unzip();
-    let pool = pool.unwrap_or_else(|| ct::brought_in(&filed, end));
+    let prior_high = carried.as_ref().is_some_and(|c| c.prior_high);
+    let (pool, rd, interest) = match carried {
+        Some(c) => (c.losses, Some(c.rd), Some(c.interest)),
+        None => (ct::brought_in(&filed, end), None, None),
+    };
     let pre = pre_grouping.unwrap_or(filed.pre_grouping_used);
     // `relieve_again` applies what was received in all, used or beyond the cap: a change of it goes with the unused part.
-    let now = ct::Result { losses_received_unused: filed.losses_received_unused + received, ..filed.clone() };
-    let mut r = ct::relieve_again(&now, income - filed.taxable_income, end, pool, pre);
-    let impact = ct::tax_impact(&filed, r.taxable_income - filed.taxable_income);
-    r.tax = round2((r.tax + impact).max(Decimal::ZERO));
+    let mut now = ct::Result { losses_received_unused: filed.losses_received_unused + received, ..filed.clone() };
+    ct::correct_revenue(&mut now, revenue, prior_high);
+    let change = ct::interest_again(&mut now, income - filed.taxable_income, interest, end);
+    let mut r = ct::relieve_again(&now, change, end, pool, pre);
+    r.tax = if r.sbr_applied || !r.taxable_person {
+        round2(Decimal::ZERO)
+    } else {
+        round2((r.taxable_income - r.zero_rate_band).max(Decimal::ZERO) * ct::RATE)
+    };
     if let Some(rd) = &rd {
         ct::rd_rebase(&mut r, rd, end);
     }
@@ -392,6 +443,17 @@ pub(crate) fn transfers_reduced(before: &Value, after: &Value) -> Vec<Value> {
 pub(crate) fn shown(out: &mut Value, r: &crate::corporate_tax::Result) {
     out["taxable_income"] = json!(r.taxable_income);
     out["income_before_losses"] = json!(r.income_before_losses);
+    if let Some(cap) = &r.interest {
+        out["interest_cap"] = json!(cap);
+    } else if let Some(o) = out.as_object_mut() {
+        o.remove("interest_cap");
+    }
+    out["warnings"] = json!(r.warnings);
+    out["revenue"] = json!(r.revenue);
+    out["sbr_eligible"] = json!(r.sbr_eligible);
+    out["sbr_elected"] = json!(r.sbr_applied);
+    out["sbr_blockers"] = json!(r.sbr_blockers);
+    out["tax_without_sbr"] = json!(r.tax_without_sbr);
     out["losses"] = json!({
         "available": r.losses_available, "used": r.losses_used, "created": r.loss_created,
         "forfeited": r.losses_forfeited,
@@ -536,8 +598,10 @@ async fn carried_in(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Op
 /// deadline, the penalty, and the payment due once submitted.
 async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value> {
     let (before, due, end) = base(st, ctx, d).await?;
+    let unsupported = d.kind == "ct" && d.status != "submitted" && check_ct_regime(&before).is_err();
     let after = match (&d.data.figures, d.status.as_str()) {
         (Some(f), "submitted") => f.clone(),
+        _ if unsupported => before.clone(),
         _ => corrected(&d.kind, &before, &d.data.rows, end, carried_in(st, ctx, d).await?),
     };
     let difference = round2(num(&after["payable"]) - num(&before["payable"]));
@@ -564,6 +628,7 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
         "rows": d.data.rows, "reason": d.data.reason, "audit_notified": d.data.audit_notified, "notes": d.data.notes,
         "book_to": d.data.book_to, "reference": d.data.reference,
         "approved": d.data.approved_by.as_ref().map(|by| json!({ "by": by, "at": d.data.approved_at })),
+        "unsupported": unsupported,
         "before": before, "after": after, "difference": difference, "route": route(&d.kind, difference, &d.data.rows, !no_return_left(st, ctx, d).await?),
         "penalty": { "months": penalty.months, "rate": penalty.rate, "rule": penalty.rule, "audit": d.data.audit_notified,
                      "amount": penalty.amount, "provisional": penalty.provisional },
@@ -599,7 +664,9 @@ pub(crate) async fn rd_overused(
     let mut out = Vec::new();
     for (approved, p) in later {
         let Some(r) = filings::ct_result(corrected.get(&p.start).unwrap_or(&approved)) else { break };
-        let Some((_, carry)) = filings::ct_carried_with(st, ctx, &corrected, p.start).await? else { break };
+        let Some(Carried { rd: carry, .. }) = filings::ct_carried_with(st, ctx, &corrected, p.start).await? else {
+            break;
+        };
         let short = ct::rd_shortfall(&r, &carry, p.end);
         if short > Decimal::ZERO {
             out.push((p.start, short));
@@ -802,8 +869,12 @@ async fn create(
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let start = v::parse_date(&start).ok_or_else(AppError::not_found)?;
-    filings::filed_figures(&st, &ctx, &kind, start).await?;
+    let (filed, _) = filings::filed_figures(&st, &ctx, &kind, start).await?;
     let (aware, data) = checked(&st, &ctx, &kind, req).await?;
+    if kind == "ct" {
+        let latest = filings::ct_disclosed(&st, &ctx, None).await?;
+        check_ct_rows(latest.get(&start).unwrap_or(&filed), &data.rows)?;
+    }
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
@@ -865,6 +936,9 @@ async fn update(
         return Err(AppError::conflict("submitted", "A submitted disclosure cannot change: prepare another one"));
     }
     let (aware, data) = checked(&st, &ctx, &d.kind, req).await?;
+    if d.kind == "ct" {
+        check_ct_rows(&base(&st, &ctx, &d).await?.0, &data.rows)?;
+    }
     let from = d.status.clone();
     (d.aware_on, d.data, d.status) = (aware, data, "draft".into());
     let mut tx = ctx.begin(&st.db).await?;
@@ -908,6 +982,9 @@ async fn approve(
     let mut d = load_one(&st, &ctx, id).await?;
     if d.status != "draft" {
         return Err(AppError::conflict("conflict", "Only a draft is approved"));
+    }
+    if d.kind == "ct" {
+        check_ct_rows(&base(&st, &ctx, &d).await?.0, &d.data.rows)?;
     }
     (d.data.approved_by, d.data.approved_at) = (Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc())));
     d.status = "approved".into();
@@ -983,6 +1060,9 @@ async fn submit(
         return Err(AppError::conflict("disclosure_order", message));
     }
     let (before, _, end) = base(&st, &ctx, &d).await?;
+    if d.kind == "ct" {
+        check_ct_rows(&before, &d.data.rows)?;
+    }
     let after = corrected(&d.kind, &before, &d.data.rows, end, carried_in(&st, &ctx, &d).await?);
     let difference = round2(num(&after["payable"]) - num(&before["payable"]));
     // Corporate Tax: a tax paid by credits, losses used, created, carried forward or moved to or from another company
@@ -990,6 +1070,8 @@ async fn submit(
     let ct_change = d.kind == "ct"
         && [
             "/tax_due",
+            "/revenue",
+            "/interest_cap/carried_forward",
             "/losses/used",
             "/losses/created",
             "/losses/carried_forward",
@@ -1118,6 +1200,8 @@ async fn export(
     }
     if d.kind == "ct" {
         for k in [
+            "revenue",
+            "interest_cap/carried_forward",
             "income_before_losses",
             "losses/used",
             "losses/created",

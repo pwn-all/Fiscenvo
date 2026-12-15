@@ -35,12 +35,14 @@
 	const BOXES: Record<string, string[]> = {
 		vat: ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '2', '3', '4', '5', '6', '7', '9', '10'],
 		excise: ['1', '2', '3', '4', '5', '7'],
-		ct: ['taxable_income', 'losses_received']
+		ct: ['taxable_income', 'revenue', 'losses_received']
 	};
 	// A Corporate Tax row corrects taxable income, or the Tax Losses received (less when the transferor corrected its return).
-	const boxLabel = (b: string) => (b === 'taxable_income' ? t('ct.income_before_losses') : b === 'losses_received' ? t('ctx.lt_received') : b);
+	const boxLabel = (b: string) => (b === 'taxable_income' ? t('vd.ct_income') : b === 'revenue' ? t('ct.pnl_revenue') : b === 'losses_received' ? t('ctx.lt_received') : b);
 	// A Corporate Tax disclosure works the loss relief out again: the losses show next to the taxable income.
 	const CT_ROWS = [
+		['revenue', 'ct.pnl_revenue'],
+		['interest_cap.carried_forward', 'vd.ct_interest'],
 		['income_before_losses', 'ct.income_before_losses'],
 		['losses.used', 'ct.loss.used'],
 		['losses.created', 'ct.loss.created'],
@@ -51,7 +53,7 @@
 	] as const;
 	const ctValue = (f: Record<string, unknown>, path: string) =>
 		String(path.split('.').reduce<unknown>((v, k) => (v as Record<string, unknown> | undefined)?.[k], f) ?? '0');
-	const editable = $derived(canWrite() && (isNew || (!!d && d.status !== 'submitted')));
+	const editable = $derived(canWrite() && !d?.unsupported && (isNew || (!!d && d.status !== 'submitted')));
 	/** The form as a disclosure holds it. */
 	const formOf = (x: Disclosure) => ({ rows: x.rows.map((r) => ({ ...r })), reason: x.reason, aware_on: x.aware_on, audit_notified: x.audit_notified, assessment_on: x.assessment_on ?? '', notes: x.notes ?? '', book_to: x.book_to ?? '' });
 	// The day the FTA's assessment was received after an audit notice: the 2021 rule's monthly penalty runs to it
@@ -306,7 +308,8 @@
 			<section class="card stack">
 				<div class="stack tight">
 					<h2>{t('vd.rows')}</h2>
-					<p class="small muted">{t('vd.rows_hint')}</p>
+					{#if d?.unsupported}<p class="alert warn">{t('vd.qfzp')}</p>{/if}
+					<p class="small muted">{kind === 'ct' ? t('vd.ct_hint') : t('vd.rows_hint')}</p>
 				</div>
 				{#each form.rows as r, i (i)}
 					<div class="grid {kind === 'ct' ? 'c2 ct' : 'c3'} row-item">
@@ -343,14 +346,14 @@
 				{#if d}
 					{#each ['csv', 'xlsx', 'pdf', 'json'] as f (f)}<button class="btn ghost" onclick={() => download(f)}><Icon name="download" size={16} />{f.toUpperCase()}</button>{/each}
 				{/if}
+				{#if canWrite() && d && d.status !== 'submitted'}<button class="btn ghost" onclick={remove}>{t('vd.delete')}</button>{/if}
 				{#if editable}
-					{#if d && d.status !== 'submitted'}<button class="btn ghost" onclick={remove}>{t('vd.delete')}</button>{/if}
 					<button class="btn {d?.status === 'draft' && isAdmin() ? '' : 'primary'}" onclick={() => save()} disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('vd.save')}</button>
 				{/if}
-				{#if isAdmin() && d?.status === 'draft'}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
-				{#if isAdmin() && d?.status === 'approved'}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }} disabled={unsaved} aria-describedby={unsaved ? 'vd-unsaved' : undefined}>{t('vd.submit')}</button>{/if}
+				{#if isAdmin() && !d?.unsupported && d?.status === 'draft'}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
+				{#if isAdmin() && !d?.unsupported && d?.status === 'approved'}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }} disabled={unsaved} aria-describedby={unsaved ? 'vd-unsaved' : undefined}>{t('vd.submit')}</button>{/if}
 			</div>
-			{#if isAdmin() && d?.status === 'approved' && unsaved}<p id="vd-unsaved" class="small muted unsaved">{t('vd.submit_unsaved')}</p>{/if}
+			{#if isAdmin() && !d?.unsupported && d?.status === 'approved' && unsaved}<p id="vd-unsaved" class="small muted unsaved">{t('vd.submit_unsaved')}</p>{/if}
 		</div>
 	{/if}
 </div>

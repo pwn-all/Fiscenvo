@@ -1674,3 +1674,68 @@ async fn a_credit_restored_later_does_not_pass_a_period_whose_register_failed() 
         vd["after"]["rd"]
     );
 }
+
+#[tokio::test]
+async fn disclosure_does_not_tax_unallocated_free_zone_income() {
+    let Some(mut b) = owner("fz-vd").await else { return };
+    let (base, fz, _) = free_zone(&mut b).await;
+    sell(&mut b, &base, &fz, "2025-03-01", "1000000").await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    file(&mut b, &ct, "2026-03-01").await;
+    let body = json!({"rows":[{"box":"taxable_income","amount":"200000"}],
+        "reason":"Qualifying income omitted","aware_on":"2026-04-01"});
+    let (status, error) = b.call("POST", &format!("{ct}/disclosures"), Some(body)).await;
+    assert_eq!((status.as_u16(), error["error"].as_str()), (409, Some("qfzp_disclosure")));
+    assert_eq!(b.ok("GET", &ct, None).await["ct"]["tax_due"], "0.00");
+}
+
+#[tokio::test]
+async fn disclosure_recalculates_interest_and_carries_only_the_balance() {
+    let Some(mut b) = owner("ct-interest-vd").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01", "ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    let journals = format!("{base}/ledger/journals");
+    b.ok("POST", &journals, Some(journal("2025-03-15", "1010", "4000", "30000000"))).await;
+    b.ok("POST", &journals, Some(journal("2025-06-30", "7150", "1010", "20000000"))).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    file(&mut b, &ct, "2026-03-01").await;
+    let vd = disclose(&mut b, &base, &ct, "20000000", "2026-04-01").await;
+    assert_eq!(vd["before"]["interest_cap"]["disallowed"], "8000000.00");
+    assert_eq!(vd["after"]["interest_cap"]["disallowed"], "5000000.00");
+    assert_eq!(vd["after"]["income_before_losses"], "35000000.00");
+    assert_eq!(vd["difference"], "1530000.00");
+    assert_eq!(b.ok("GET", &ct, None).await["ct"]["interest_cap"]["disallowed"], "8000000.00");
+    b.ok("POST", &journals, Some(journal("2026-03-15", "1010", "4000", "10000000"))).await;
+    let next = b.ok("GET", &format!("{base}/filings/ct/2026-01-01"), None).await;
+    assert_eq!(next["ct"]["interest_cap"]["brought_forward_used"], "5000000.00");
+    assert_eq!(next["ct"]["tax_due"], "416250.00");
+}
+
+#[tokio::test]
+async fn disclosure_retests_relief_on_corrected_revenue() {
+    let Some(mut b) = owner("ct-revenue-vd").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01", "ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    let journals = format!("{base}/ledger/journals");
+    b.ok("POST", &journals, Some(journal("2025-03-15", "1010", "4000", "2900000"))).await;
+    b.ok("POST", &journals, Some(journal("2026-03-15", "1010", "4000", "1000000"))).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let next = format!("{base}/filings/ct/2026-01-01");
+    let elect = json!({"sbr_elected":true});
+    assert_eq!(b.ok("PUT", &ct, Some(elect.clone())).await["ct"]["sbr_elected"], true);
+    file(&mut b, &ct, "2026-03-01").await;
+    assert_eq!(b.ok("PUT", &next, Some(elect)).await["ct"]["sbr_elected"], true);
+    let body = json!({"rows":[{"box":"taxable_income","amount":"200000"},{"box":"revenue","amount":"200000"}],
+        "reason":"Sales omitted","aware_on":"2026-04-01"});
+    let vd = b.ok("POST", &format!("{ct}/disclosures"), Some(body)).await;
+    let path = format!("{base}/disclosures/{}", vd["id"].as_str().unwrap());
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    let vd =
+        b.ok("POST", &format!("{path}/submit"), Some(json!({"reference":"VD-25","submitted_on":"2026-04-01"}))).await;
+    assert_eq!(vd["after"]["revenue"], "3100000.00");
+    assert_eq!(vd["after"]["tax_due"], "245250.00");
+    assert_eq!(b.ok("GET", &ct, None).await["ct"]["tax_due"], "0.00");
+    let f = b.ok("GET", &next, None).await;
+    assert_eq!(f["ct"]["sbr_blockers"], json!(["earlier_period_above_limit"]));
+    assert_eq!(f["ct"]["tax_due"], "56250.00");
+}

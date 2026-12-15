@@ -138,7 +138,11 @@
 			<h2>{t('vd.title')}</h2>
 			<p class="small muted">{t('vd.hint')}</p>
 		</div>
-		{#if canWrite()}<a class="btn" href="/c/{cid}/tax/disclosures/new?kind={kind}&start={start}">{t('vd.prepare')}</a>{/if}
+		{#if f.ct?.qfzp?.tax != null}
+			<p class="small muted">{t('vd.qfzp')}</p>
+		{:else if canWrite()}
+			<a class="btn" href="/c/{cid}/tax/disclosures/new?kind={kind}&start={start}">{t('vd.prepare')}</a>
+		{/if}
 	</div>
 	{#if vds.length}
 		<ul class="list">

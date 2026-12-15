@@ -230,6 +230,21 @@ pub struct InterestBlock {
     pub periods_left: u8,
 }
 
+/// Keep the inputs to Schedule 19 with the approved figures. The EBITDA floor and the
+/// oldest-first deduction discard information needed to correct income later.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct InterestInputs {
+    expense: Decimal,
+    income: Decimal,
+    current: Decimal,
+    depreciation: Decimal,
+    de_minimis: Decimal,
+    brought_in: Vec<InterestBlock>,
+    /// Older schedules recorded the total used without its origin dates. Never invent dates for it.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    undated_used: Decimal,
+}
+
 /// The General Interest Deduction Limitation Rule for one Tax Period, as Schedule 19 of the return shows it (CTGTXR1
 /// §19.2-19.3; Art. 30; MD 126/2023 Art. 8-9).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -577,6 +592,8 @@ pub struct Result {
     /// The interest limitation, when it applies or interest was brought forward or expired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interest: Option<InterestCap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interest_inputs: Option<InterestInputs>,
     /// Disallowed Net Interest Expenditure to carry into the next period.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interest_after: Vec<InterestBlock>,
@@ -738,7 +755,17 @@ pub(crate) fn compute_period(
         Decimal::from(INTEREST_DE_MINIMIS) * if len == 12 { Decimal::ONE } else { days / Decimal::from(365) };
     // Natural persons, banks and insurers are outside the rule (Art. 30(6)).
     let (cap, carried) = if inp.entity == Entity::Juridical && !inp.interest_excluded {
-        let (cap, carried) = interest_cap(inp, f, before_interest, de_minimis);
+        let basis = InterestInputs {
+            expense: round2(f.interest_expense - f.add_backs.interest_specific),
+            income: round2(f.interest_income),
+            current: round2(f.net_interest),
+            depreciation: f.depreciation,
+            de_minimis,
+            brought_in: inp.interest_carried.clone(),
+            undated_used: Decimal::ZERO,
+        };
+        let (cap, carried) = interest_cap(&basis, before_interest, inp.end);
+        out.interest_inputs = Some(basis);
         (Some(cap), carried)
     } else {
         (None, inp.interest_carried.clone())
@@ -1055,6 +1082,100 @@ pub(crate) fn rd_rebase(r: &mut Result, carried: &RdCarry, end: Date) {
     r.rd_after = before;
 }
 
+/// Art. 30(4). A filed year keeps the deduction it took, from the oldest surviving
+/// blocks. A shortfall needs a correction of that year and never creates a negative pool.
+pub(crate) fn interest_through(r: &Result, carried: &[InterestBlock], end: Date) -> (Vec<InterestBlock>, bool) {
+    let mut used = r.interest.as_ref().map_or(Decimal::ZERO, |c| c.brought_forward_used);
+    let mut pool = Vec::new();
+    for b in carried.iter().filter(|b| b.periods_left > 0) {
+        let take = used.min(b.amount);
+        used -= take;
+        if take < b.amount {
+            pool.push(InterestBlock { amount: b.amount - take, periods_left: b.periods_left - 1, ..b.clone() });
+        }
+    }
+    pool.extend(r.interest_after.iter().filter(|b| b.origin_end == end).cloned());
+    (pool, used.is_zero())
+}
+
+/// For approvals from before the inputs were saved, recover the components from Schedule 19.
+/// A consumed block's original date cannot be inferred. Its date is immaterial while the
+/// same amount stays consumed, as it does until the correction lowers the limit.
+fn filed_interest(r: &Result, end: Date) -> Option<InterestInputs> {
+    let c = r.interest.as_ref()?;
+    let brought_in = r
+        .interest_after
+        .iter()
+        .filter(|b| b.origin_end != end)
+        .map(|b| InterestBlock { periods_left: b.periods_left.saturating_add(1), ..b.clone() })
+        .collect();
+    let current = c.expense - c.income;
+    let depreciation = (c.ebitda - (r.income_before_losses - c.adjustment) - current).max(Decimal::ZERO);
+    let de_minimis =
+        if c.limit > round2(c.ebitda * Decimal::new(30, 2)) { c.limit } else { Decimal::from(INTEREST_DE_MINIMIS) };
+    Some(InterestInputs {
+        expense: c.expense,
+        income: c.income,
+        current,
+        depreciation,
+        de_minimis,
+        brought_in,
+        undated_used: c.brought_forward_used,
+    })
+}
+
+/// A correction cannot restore consumed blocks of a legacy approval with no record of
+/// when those blocks expire. A clipped EBITDA also needs the underlying depreciation.
+pub(crate) fn missing_interest_inputs(r: &Result, change: Decimal) -> bool {
+    let Some(c) = &r.interest else { return false };
+    let undated = r.interest_inputs.as_ref().map_or(c.brought_forward_used, |f| f.undated_used);
+    (change < Decimal::ZERO
+        && undated > Decimal::ZERO
+        && c.applies
+        && c.limit == round2(c.ebitda * Decimal::new(30, 2)))
+        || (r.interest_inputs.is_none() && c.ebitda.is_zero() && change > Decimal::ZERO && c.applies)
+}
+
+/// A disclosure changes income before the general interest limitation. Rebuild Schedule 19
+/// before loss relief (MD 126/2023 Arts. 8–10), retaining the original filed basis for the
+/// next correction of this return. The returned delta includes the change in the limitation.
+pub(crate) fn interest_again(
+    r: &mut Result,
+    change: Decimal,
+    carried: Option<Vec<InterestBlock>>,
+    end: Date,
+) -> Decimal {
+    let Some(mut basis) = r.interest_inputs.clone().or_else(|| filed_interest(r, end)) else {
+        return change;
+    };
+    if let Some(blocks) = carried {
+        basis.brought_in = blocks;
+        basis.undated_used = Decimal::ZERO;
+    }
+    let old = r.interest.as_ref().map_or(Decimal::ZERO, |c| c.adjustment);
+    let (cap, after) = interest_cap(&basis, r.income_before_losses - old + change, end);
+    r.warnings.retain(|w| w != "interest_limitation_applies");
+    if cap.applies {
+        r.warnings.push("interest_limitation_applies".into());
+    }
+    if r.sbr_applied {
+        r.interest = None;
+        r.interest_after = basis
+            .brought_in
+            .iter()
+            .filter(|b| b.periods_left > 0)
+            .map(|b| InterestBlock { periods_left: b.periods_left - 1, ..b.clone() })
+            .collect();
+        r.interest_inputs = Some(basis);
+        return change - old;
+    }
+    r.interest_inputs = Some(basis);
+    let adjusted = change + cap.adjustment - old;
+    r.interest_after = after;
+    r.interest = (cap.applies || !cap.brought_forward.is_zero() || !cap.expired.is_zero()).then_some(cap);
+    adjusted
+}
+
 /// The pool a filed Tax Period ending `end` brought in, by the period each loss arose in: as recorded, or for a result
 /// that did not keep it, what it still carries out (its own loss aside) and the rest dated from the start of Corporate
 /// Tax, the strictest continuity test.
@@ -1068,6 +1189,38 @@ pub(crate) fn brought_in(r: &Result, end: Date) -> Vec<LossBlock> {
         pool.push(LossBlock { origin_end: sbr_window().0, amount: gone });
     }
     pool
+}
+
+/// MD 73/2023 Art. 2. A change to sales is independent of the change to profit.
+/// Preserve the original election when a second disclosure corrects the first.
+pub(crate) fn correct_revenue(r: &mut Result, amount: Decimal, prior_high: bool) {
+    if !r.taxable_person || (amount.is_zero() && !prior_high) {
+        return;
+    }
+    let elected = r.sbr_applied || r.warnings.iter().any(|w| w == "sbr_elected_but_not_eligible");
+    r.revenue = round2(r.revenue + amount);
+    r.sbr_blockers.retain(|b| b != "revenue_above_limit");
+    if r.revenue > Decimal::from(SMALL_BUSINESS_LIMIT) {
+        r.sbr_blockers.push("revenue_above_limit".into());
+    }
+    if prior_high && !r.sbr_blockers.iter().any(|b| b == "earlier_period_above_limit") {
+        r.sbr_blockers.push("earlier_period_above_limit".into());
+    }
+    r.sbr_eligible = r.sbr_blockers.is_empty();
+    let applied = elected && r.sbr_eligible;
+    r.warnings.retain(|w| !w.starts_with("sbr_"));
+    if elected && !applied {
+        r.warnings.push("sbr_elected_but_not_eligible".into());
+    }
+    if applied != r.sbr_applied {
+        // Give relieve_again the same pre-loss income under the new regime.
+        let zero = round2(Decimal::ZERO);
+        r.taxable_income = if applied { zero } else { r.income_before_losses };
+        r.losses_used = zero;
+        r.loss_created = zero;
+        r.tax_without_sbr = None;
+        r.sbr_applied = applied;
+    }
 }
 
 /// A filed Tax Period's loss relief worked out again with its taxable income before losses changed by `change` (a
@@ -1216,17 +1369,13 @@ pub fn foreign_tax_credit(
 /// of EBITDA once the period's net interest, with what was brought forward, exceeds the de minimis; what is left stays
 /// on the newest amounts, as the oldest are deducted first (Art. 30(4); CTGIDL1 example 21). Returns the schedule and
 /// the blocks to carry forward.
-fn interest_cap(
-    inp: &Input,
-    f: &BasisFigures,
-    before: Decimal,
-    de_minimis: Decimal,
-) -> (InterestCap, Vec<InterestBlock>) {
+fn interest_cap(f: &InterestInputs, before: Decimal, end: Date) -> (InterestCap, Vec<InterestBlock>) {
+    let de_minimis = f.de_minimis;
     let zero = round2(Decimal::ZERO);
     let (live, gone): (Vec<InterestBlock>, Vec<InterestBlock>) =
-        inp.interest_carried.iter().cloned().partition(|b| b.periods_left > 0);
-    let brought: Decimal = live.iter().map(|b| b.amount).sum();
-    let current = round2(f.net_interest);
+        f.brought_in.iter().cloned().partition(|b| b.periods_left > 0);
+    let brought = live.iter().map(|b| b.amount).sum::<Decimal>() + f.undated_used;
+    let current = f.current;
     let net = (current + brought).max(Decimal::ZERO);
     let ebitda = round2((before + current + f.depreciation).max(Decimal::ZERO));
     let limit = round2(de_minimis).max(round2(ebitda * Decimal::new(30, 2)));
@@ -1250,11 +1399,11 @@ fn interest_cap(
     after.reverse();
     let kept: Decimal = after.iter().map(|b| b.amount).sum();
     if own > Decimal::ZERO {
-        after.push(InterestBlock { origin_end: inp.end, amount: own, periods_left: INTEREST_CARRY_PERIODS });
+        after.push(InterestBlock { origin_end: end, amount: own, periods_left: INTEREST_CARRY_PERIODS });
     }
     let cap = InterestCap {
-        expense: round2(f.interest_expense - f.add_backs.interest_specific),
-        income: round2(f.interest_income),
+        expense: f.expense,
+        income: f.income,
         brought_forward: round2(brought),
         net: round2(net),
         ebitda,

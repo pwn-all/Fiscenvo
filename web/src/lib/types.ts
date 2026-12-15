@@ -1109,6 +1109,7 @@ export type TaxAccount = {
 /** A voluntary disclosure (B095). */
 export type DisclosureRow = { box: string; amount: string; vat: string; note: string };
 export type Disclosure = {
+	unsupported?: boolean;
 	id: string;
 	kind: TaxKind;
 	period_start: string;

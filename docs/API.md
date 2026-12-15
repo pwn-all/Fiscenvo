@@ -1824,7 +1824,7 @@ tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, 
 `correction_later_than_required`, `input_tax_deferred`, `input_tax_released`, `delivery_emirate_missing` (an
 e-commerce invoice without a UAE delivery emirate in a reporting window); excise: `excise_credit_notes`,
 `excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`;
-Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, `ct_filed_return_losses_changed`
+Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, `ct_filed_return_interest_changed`, `ct_filed_return_losses_changed`
 (approved or filed earlier periods whose losses no longer add up after a disclosure), and for the R&D tax credit
 `ct_rd_claim_blocked`, `ct_rd_project_not_approved`, `ct_rd_clawback`, `ct_rd_forfeited_continuity`,
 `ct_rd_audit_required`, `ct_rd_claim_documents`.
@@ -1918,7 +1918,7 @@ reference are sealed, the dates plaintext.
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/disclosures` | – | all (Tax) | `Disclosure[]`, newest first |
-| GET, POST | `/api/companies/:cid/filings/:kind/:start/disclosures` | `{rows, reason, aware_on, audit_notified?, assessment_on?, notes?, book_to?}` (a Corporate Tax row's `box` is `taxable_income`, or `losses_received` with a negative amount: the Tax Losses received that a transferor's disclosure took back, `422 rows.N.amount: out_of_range` above nil; `assessment_on`: the day the tax assessment after an audit notice was received, `422 assessment_on: invalid_date \| out_of_range` without `audit_notified` or after today) | POST accountant+ | the return's `Disclosure[]`; `201 Disclosure` (`409 not_filed` for a return not filed here); its `penalty.provisional` is `true` while a disclosure under the 2021 rule after an audit notice has no `assessment_on` |
+| GET, POST | `/api/companies/:cid/filings/:kind/:start/disclosures` | `{rows, reason, aware_on, audit_notified?, assessment_on?, notes?, book_to?}` (a Corporate Tax row's `box` is `taxable_income`, `revenue` or `losses_received` with a negative amount: the Tax Losses received that a transferor's disclosure took back, `422 rows.N.amount: out_of_range` above nil; `assessment_on`: the day the tax assessment after an audit notice was received, `422 assessment_on: invalid_date \| out_of_range` without `audit_notified` or after today) | POST accountant+ | the return's `Disclosure[]`; `201 Disclosure` (`409 not_filed` for a return not filed here); its `penalty.provisional` is `true` while a disclosure under the 2021 rule after an audit notice has no `assessment_on` |
 | GET | `/api/companies/:cid/disclosures/:id` | – | all (Tax) | `Disclosure` (Corporate Tax: `rd_overused: [{period_start, amount}]`, later filed returns that used R&D credit it takes away; `transfers_reduced: [{company, name, trn, filed, corrected}]`, receivers of a Tax Loss transfer it shrinks) |
 | PUT | `/api/companies/:cid/disclosures/:id` | as POST | accountant+ | `Disclosure` (an approved one goes back to draft; `409 submitted`) |
 | DELETE | `/api/companies/:cid/disclosures/:id` | – | accountant+ | `204` (`409 submitted`) |
@@ -1928,7 +1928,10 @@ reference are sealed, the dates plaintext.
 | GET | `/api/companies/:cid/disclosures/:id/export?format=json\|csv\|xlsx\|pdf` | – | all (Tax) | sealed file |
 
 `rows`: `[{box, amount, vat, note}]`, 1 to 50; VAT boxes 1a–1g, 2–7, 9, 10 (no VAT on 4 and 5), Excise 1–5 and 7,
-Corporate Tax `taxable_income` (taxable income before losses; no tax column). `aware_on` not after today; `reason` 1–2000 characters; `book_to` an
+Corporate Tax `taxable_income` (before the interest limitation and losses), `revenue` (independent signed change
+for Small Business Relief), or `losses_received` (reduction only). For CT omit `vat`. An active Qualifying Free
+Zone Person needs a separate correction in EmaraTax (`409 qfzp_disclosure`). Old unsupported drafts remain
+readable and can be deleted. `aware_on` not after today; `reason` 1–2000 characters; `book_to` an
 expense or asset account of the chart (`422 book_to: invalid`; left out: nothing is booked for the tax). Audited
 `disclosure.created`, `.updated`, `.approved`, `.submitted`, `.assessed`, `.deleted`, `.exported`.
 
