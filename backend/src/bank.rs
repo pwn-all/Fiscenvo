@@ -2760,7 +2760,10 @@ fn suggest(
     // A cheque of the register the bank paid (B085): its exact amount, the right way, never before its date (Decree-Law
     // 50/2022 Art. 648); its number in the bank's text decides (a deposit slip or a cheque debit carries it).
     for c in book.cheques.iter().filter(|c| c.currency == currency && c.incoming == (d.amount > Decimal::ZERO)) {
-        if (!c.incoming && c.account_id != Some(account)) || c.amount != d.amount.abs() || date < c.cheque_date {
+        if (!c.incoming && c.account_id != Some(account))
+            || c.amount != d.amount.abs()
+            || date < c.cheque_date.max(c.held_from)
+        {
             continue;
         }
         let (mut score, mut reasons) = (50i32, vec!["amount"]);

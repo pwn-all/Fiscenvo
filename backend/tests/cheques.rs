@@ -676,6 +676,45 @@ async fn cheque_allocations_are_checked_before_anything_posts() {
     check_books(u, &base, "2026-12-31", "refused cheques", Expect::default()).await;
 }
 
+#[tokio::test]
+async fn cheque_returns_cannot_predate_the_current_allocation() {
+    let Some((mut co, account, customer, invoice)) = start("Oasis Timing LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let c = u
+        .post(
+            &format!("{base}/cheques"),
+            json!({ "direction": "in", "number":"000204",
+        "bank":"ADCB","contact_id":customer,"amount":"1000","date":"2026-06-05","cheque_date":"2026-06-20" }),
+        )
+        .await;
+    let path = format!("{base}/cheques/{}", id(&c));
+    u.post(&format!("{path}/allocate"), json!({"date":"2026-07-01","links":[{"id":invoice}]})).await;
+    for action in ["bounce", "return", "partial", "clear"] {
+        let back = json!({"date":"2026-06-30","amount":"500","account_id":account});
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{path}/{action}"), Some(back)).await;
+        assert_eq!(err["fields"]["date"], "before_allocation", "{action}");
+    }
+    let lines = statement(&[("2026-06-30", "CLEARING CHQ 000204", "", "1,000.00")]);
+    u.post(&format!("{base}/bank/accounts/{account}/import"), lines).await;
+    let early = line(u, &base, "CLEARING CHQ 000204").await;
+    let tx = format!("{base}/bank/transactions/{early}");
+    let choices = u.get(&format!("{tx}/suggestions")).await;
+    assert!(choices.as_array().unwrap().iter().all(|l| l["kind"] != "cheque"));
+    let links = json!({"links":[{"kind":"cheque","id":c["id"]}]});
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{tx}/match"), Some(links)).await;
+    assert_eq!(err["fields"]["links"], "before_allocation");
+    u.post(&format!("{path}/bounce"), json!({"date":"2026-07-01"})).await;
+    u.post(&format!("{path}/deposit"), json!({"date":"2026-07-03","account_id":account})).await;
+    let err = u
+        .fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{path}/bounce"), Some(json!({"date":"2026-07-02"})))
+        .await;
+    assert_eq!(err["fields"]["date"], "before_allocation");
+    u.post(&format!("{path}/bounce"), json!({"date":"2026-07-03"})).await;
+    assert_eq!(due(u, &base, &invoice).await, "105000.00");
+    assert_eq!(tb(u, &base, "2026-06-30").await.get("1120"), dec("0"));
+}
+
 /// A cheque recorded before anyone knew what it pays (or a security cheque later called on) is allocated afterwards:
 /// it neither clears nor is partly paid before, settles its invoice from the day it is allocated, and once bounced and
 /// replaced it cannot settle the invoice again when presented anew. A returned cheque is not edited; issued cheques

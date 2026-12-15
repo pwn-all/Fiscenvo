@@ -152,6 +152,19 @@ impl Cheque {
         self.direction == "in"
     }
 
+    /// A later allocation, re-presentation or partial payment starts a new holding. A bank
+    /// clearance or return before that point would reverse money before it entered the register.
+    fn held_from(&self) -> Date {
+        self.data
+            .history
+            .iter()
+            .filter(|e| matches!(e.status.as_str(), "allocated" | "deposited" | "bounced" | "partly_paid"))
+            .filter_map(|e| v::parse_date(&e.date))
+            .chain(v::parse_date(&self.data.date))
+            .max()
+            .unwrap_or(Date::MIN)
+    }
+
     /// The area whose documents it settles.
     fn area(&self) -> Area {
         if self.incoming() { Area::Sales } else { Area::Purchases }
@@ -922,6 +935,9 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
         return Err(AppError::field("date", if presented { "before_cheque_date" } else { "before_received" }));
     }
     let unallocated = c.data.links.is_empty();
+    if !unallocated && date < c.held_from() {
+        return Err(AppError::field("date", "before_allocation"));
+    }
     if unallocated && ["clear", "partial"].contains(&action) {
         return Err(AppError::conflict(
             "cheque_unallocated",
@@ -1200,6 +1216,7 @@ pub struct Open {
     /// What the line must show: what it holds on its documents.
     pub amount: Decimal,
     pub cheque_date: Date,
+    pub held_from: Date,
     pub account_id: Option<Uuid>,
     /// Marked cleared by hand: a line may take that over.
     pub by_hand: bool,
@@ -1225,6 +1242,7 @@ pub async fn open_for_bank(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Ope
             currency: c.data.currency.clone(),
             amount,
             cheque_date: c.cheque_date,
+            held_from: c.held_from(),
             account_id: c.data.account_id,
             by_hand,
         });
@@ -1263,7 +1281,10 @@ pub(crate) async fn clear_by_line(
         return Err(invalid("payment_not_matchable"));
     }
     if date < c.cheque_date {
-        return Err(AppError::field("links", "before_cheque_date"));
+        return Err(invalid("before_cheque_date"));
+    }
+    if date < c.held_from() {
+        return Err(invalid("before_allocation"));
     }
     let held = held(tx, ctx, &c).await?;
     if held != amount.abs() {

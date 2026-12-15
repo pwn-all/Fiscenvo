@@ -295,7 +295,8 @@ guarantee pays.
   together they may not settle more than the document asks.
 - **Never before its date.** A cheque is not presented before the date written on it (Federal Decree-Law 50/2022
   Art. 648): depositing, clearing, bouncing or a part payment before it is refused (`422 date: before_cheque_date`), and
-  bank suggestions never offer it before then. Received six months after its date it is refused as stale (Art. 649:
+  bank suggestions never offer it before then. Clearing or returning a cheque cannot predate the payment it
+  settles or reverses. This includes later allocations, partial payments and re-presentations (`before_allocation`). Received six months after its date it is refused as stale (Art. 649:
   presentment within six months; `422 cheque_date: stale`); one held that long is flagged stale.
 - **Clearing.** A bank line of exactly what the cheque holds, the right way (money in for a received cheque, out for an
   issued one), on or after its date, clears it: link `{ kind: "cheque", id }`. Suggestions rank the cheque number in the
@@ -558,7 +559,7 @@ The cheque register and cheque books ([API.md](API.md#cheques)):
 | POST | `/cheques` | `{ direction, number?, bank?, party?, contact_id?, amount, currency?, date?, cheque_date, security?, memo?, links?: [{ id, amount? }], account_id? (issued), book_id?, payee_only? }` | `201` `Cheque` |
 | POST | `/cheques/schedule` | the same with `count` (2–60) and `every_months` (1–12), one link at most | `201` `Cheque[]` |
 | GET / PUT | `/cheques/:id` | `{ number?, bank?, party?, memo?, cheque_date? }` while held or outstanding | `Cheque` |
-| POST | `/cheques/:id/{deposit,clear,bounce,partial,return,cancel,allocate}` | `{ date?, account_id?, reason?, amount?, links? }` | `Cheque`; `409 cheque_status \| cheque_unallocated \| period_locked`, `422 date: before_cheque_date` |
+| POST | `/cheques/:id/{deposit,clear,bounce,partial,return,cancel,allocate}` | `{ date?, account_id?, reason?, amount?, links? }` | `Cheque`; `409 cheque_status \| cheque_unallocated \| period_locked`, `422 date: before_cheque_date \| before_allocation` |
 | POST | `/cheques/:id/replace` | `{ number?, bank?, cheque_date, date?, book_id? }` | `201` the new `Cheque` |
 | POST | `/cheques/print` | `{ ids, reprint_reason? }` | PDF; `409 reprint` |
 | GET / POST | `/bank/cheque-books` | `{ account_id, first, last, layout? }` | `{ items, presets }` / `201` book |
