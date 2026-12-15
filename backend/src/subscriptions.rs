@@ -15,11 +15,12 @@ use time::{Date, Duration};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::calc::round2;
+use crate::calc::{Adjustment, compute_doc, round2};
 use crate::company::{CompanyCtx, Role};
 use crate::error::{AppError, AppResult};
 use crate::invoices::{self, InvoiceInput, Line};
 use crate::validate::{self as v, Errors, Input};
+use std::collections::BTreeMap;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -28,6 +29,11 @@ pub struct Subscription {
     pub plan: String,
     /// Set by the app: what the subscription's MRR became, and when.
     pub changes: Vec<Change>,
+    /// One run only. The date prevents a skipped period's adjustment carrying forward.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<Adjustment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_on: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancelled_on: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,9 +51,16 @@ pub struct Change {
     /// The prorated invoice or credit note it made.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document_id: Option<Uuid>,
+    /// A mixed change makes both an invoice and a credit note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_id: Option<Uuid>,
 }
 
 impl Subscription {
+    pub(crate) fn adjustments_on(&self, date: Date) -> &[Adjustment] {
+        if self.pending_on.as_deref().and_then(v::parse_date) == Some(date) { &self.pending } else { &[] }
+    }
+
     /// The MRR on `day`: the last change on or before it.
     pub fn mrr_on(&self, day: Date) -> Decimal {
         self.changes.iter().rfind(|c| v::parse_date(&c.date).is_some_and(|d| d <= day)).map_or(Decimal::ZERO, |c| c.mrr)
@@ -55,10 +68,10 @@ impl Subscription {
 
     /// Records the MRR from `date`, unless it is what it already is.
     pub fn record(&mut self, date: Date, mrr: Decimal, reason: Option<String>, document_id: Option<Uuid>) {
-        if self.changes.last().is_some_and(|c| c.mrr == mrr) {
+        if document_id.is_none() && self.changes.last().is_some_and(|c| c.mrr == mrr) {
             return;
         }
-        self.changes.push(Change { date: date.to_string(), mrr, reason, document_id });
+        self.changes.push(Change { date: date.to_string(), mrr, reason, document_id, credit_id: None });
         self.changes.sort_by(|a, b| a.date.cmp(&b.date));
     }
 }
@@ -154,8 +167,9 @@ struct ChangeIn {
 }
 
 /// Upgrades or downgrades a subscription: its template takes the new lines from its next run, its log the new MRR on
-/// `date`; with `prorate`, the difference for the rest of the period the date falls in is drafted as an invoice (more)
-/// or a credit note of the period's invoice (less), the change of consideration of Decree-Law Art. 61(1)(c).
+/// `date`; with `prorate`, by VAT category: a period not invoiced yet has its invoice adjusted for the days before
+/// `date` (`Subscription::pending`); a period invoiced has the rest of it drafted as an invoice (more) or a credit note
+/// of that period's invoice (less), the change of consideration of Decree-Law Art. 61(1)(c).
 async fn change(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -184,7 +198,6 @@ async fn change(
         e.add("date", "out_of_range");
     }
     e.finish()?;
-    let (old_net, _) = net(&d.template);
     d.template.lines = req.lines;
     if let Some(p) = req.plan.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
         sub.plan = p;
@@ -192,76 +205,180 @@ async fn change(
     // The schedule's own checks (the template follows the invoice rules), the log kept as it is.
     d.subscription = Some(sub.clone());
     let mut d = crate::sales::checked_invoice_schedule(&st, &ctx, d).await?;
-    let (new_net, new_aed) = net(&d.template);
-    let mrr = monthly(new_aed, &d.frequency, d.interval);
-    let mut document = None;
-    if req.prorate && new_net != old_net {
+    let mrr = monthly(net(&d.template).1, &d.frequency, d.interval);
+    let mut tx = ctx.begin(&st.db).await?;
+    r.lock(&mut tx, &ctx).await?;
+    let mut documents = Vec::new();
+    if req.prorate {
         let period = crate::sales::period_of(&d, date).ok_or_else(|| AppError::field("date", "out_of_range"))?;
-        let amount = prorate(new_net - old_net, date, period);
-        if !amount.is_zero() {
-            document = Some(prorated(&st, &ctx, id, &d.template, &sub.plan, amount, date, period).await?);
+        if r.next_run.is_some_and(|next| period.0 > next) {
+            return Err(AppError::field("date", "beyond_next_period"));
+        }
+        // The saved template is the baseline only after the most recent plan change.
+        if sub.changes.last().is_some_and(|c| v::parse_date(&c.date).is_some_and(|last| date < last)) {
+            return Err(AppError::field("date", "out_of_range"));
+        }
+        let next = r.next_run == Some(period.0);
+        let parts = differences(&r.data.template, &d.template, date, period, next);
+        if next {
+            if sub.pending_on.as_deref().and_then(v::parse_date) != Some(period.0) {
+                sub.pending.clear();
+            }
+            sub.pending.extend(parts);
+            sub.pending_on = (!sub.pending.is_empty()).then(|| period.0.to_string());
+            let mut first = d.template.clone();
+            first.adjustments.extend_from_slice(&sub.pending);
+            invoices::validate(&first)?;
+        } else if !parts.is_empty() {
+            documents = prorated(&mut tx, &ctx, id, &d.template, &sub.plan, parts, period.0).await?;
         }
     }
+    let document = documents.first().copied();
     sub.record(date, mrr, req.reason, document);
+    if let Some(credit) = documents.get(1) {
+        sub.changes.last_mut().expect("recorded change").credit_id = Some(*credit);
+    }
     d.subscription = Some(sub);
-    crate::sales::save_recurring_data(&st, &ctx, id, &d).await?;
+    r.save_subscription(&mut tx, &ctx, &d).await?;
+    tx.commit().await?;
+    for doc in &documents {
+        ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": doc, "recurring_id": id })).await;
+    }
     ctx.audit(&st.db, "subscription.changed", json!({ "recurring_id": id, "document_id": document })).await;
     crate::portal::touch(&st, &ctx, d.template.customer_id).await;
     let mut out = crate::sales::recurring_json(&st, &ctx, id).await?;
     out["prorated_document_id"] = json!(document);
+    out["prorated_credit_id"] = json!(documents.get(1));
     Ok((StatusCode::OK, Json(out)).into_response())
 }
 
-/// The draft for a change in the middle of a period: an invoice of the difference, or a credit note of it against the
-/// period's invoice (the last one the schedule issued).
-#[allow(clippy::too_many_arguments)]
+/// VAT Decree-Law Arts. 3, 39, 45 and 61. Keep each supply's treatment, including
+/// the old treatment when a line disappears. Round cumulative shares so the
+/// category amounts add up to the prorated net even at half a fils.
+fn differences(
+    old: &InvoiceInput,
+    new: &InvoiceInput,
+    date: Date,
+    period: (Date, Date),
+    next: bool,
+) -> Vec<Adjustment> {
+    let mut changes = BTreeMap::<(String, Option<String>), Decimal>::new();
+    for (t, sign) in [(old, -Decimal::ONE), (new, Decimal::ONE)] {
+        let totals = compute_doc(&t.lines, &t.adjustments, &[], Decimal::ONE);
+        for (line, total) in t.lines.iter().zip(totals.lines) {
+            *changes.entry((line.tax_category.clone(), line.exemption_code.clone())).or_default() += sign * total.net;
+        }
+        for (a, total) in t.adjustments.iter().zip(totals.adjustments) {
+            let value = if a.charge { total.amount } else { -total.amount };
+            *changes.entry((a.tax_category.clone(), a.exemption_code.clone())).or_default() += sign * value;
+        }
+    }
+    let (start, end) = period;
+    let days = if next { (date - start).whole_days() } else { (end - date).whole_days() + 1 };
+    let reason = format!("Plan change on {date} ({days} of {} days)", (end - start).whole_days() + 1);
+    let (mut total, mut allocated) = (Decimal::ZERO, Decimal::ZERO);
+    let mut parts = Vec::new();
+    for ((tax_category, exemption_code), delta) in changes {
+        total += delta;
+        let rounded = prorate(total, date, period);
+        let mut amount = rounded - allocated;
+        allocated = rounded;
+        // An unbilled run already includes the full new price. Reverse just
+        // the excess, using the complement to avoid rounding the share twice.
+        if next {
+            amount -= delta;
+        }
+        if !amount.is_zero() {
+            parts.push(Adjustment {
+                charge: amount > Decimal::ZERO,
+                amount: Some(round2(amount.abs())),
+                reason: Some(reason.clone()),
+                tax_category,
+                exemption_code,
+                ..Default::default()
+            });
+        }
+    }
+    parts
+}
+
+/// Increases and decreases need separate documents (VAT Decree-Law Art. 62).
+/// Save both with the plan so a failed credit cannot leave a stray invoice.
 async fn prorated(
-    st: &AppState,
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
     t: &InvoiceInput,
     plan: &str,
-    amount: Decimal,
-    date: Date,
-    (start, end): (Date, Date),
-) -> AppResult<Uuid> {
-    let first = t.lines.first().cloned().unwrap_or_default();
-    let days = format!("{} of {} days", (end - date).whole_days() + 1, (end - start).whole_days() + 1);
-    let line = Line {
-        description: format!("{plan}: change of plan from {date} to {end} ({days})"),
-        item_type: "S".into(),
-        quantity: Decimal::ONE,
-        unit_code: "C62".into(),
-        unit_price: amount.abs(),
-        tax_category: first.tax_category.clone(),
-        exemption_code: first.exemption_code.clone(),
-        ..Default::default()
-    };
-    let input = if amount > Decimal::ZERO {
-        InvoiceInput {
-            customer_id: t.customer_id,
-            issue_date: invoices::today().to_string(),
-            supply_date: Some(date.to_string()).filter(|d| *d < invoices::today().to_string()),
-            currency: t.currency.clone(),
-            exchange_rate: t.exchange_rate,
-            transaction_flags: t.transaction_flags.clone(),
-            payment_means: t.payment_means.clone(),
-            lines: vec![line],
-            ..Default::default()
+    parts: Vec<Adjustment>,
+    start: Date,
+) -> AppResult<Vec<Uuid>> {
+    let credit = parts.iter().any(|a| !a.charge);
+    let unavailable = || {
+        if credit {
+            AppError::conflict("nothing_to_credit", "This period has no eligible issued invoice to credit")
+        } else {
+            AppError::field("date", "out_of_range")
         }
-    } else {
-        let last = crate::sales::last_issued_run(st, ctx, id).await?.ok_or_else(|| {
-            AppError::conflict("nothing_to_credit", "No invoice of this subscription is issued yet to credit")
-        })?;
-        let orig = invoices::load(st, ctx, last).await?;
-        let reason = Some(format!("{plan}: change of plan from {date}"));
-        invoices::note_input(&orig, false, Some(vec![line]), Some("DL8.61.1.C".into()), reason)
     };
-    let mut tx = ctx.begin(&st.db).await?;
-    let doc = invoices::insert_draft_in(ctx, &mut tx, input).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": doc, "recurring_id": id })).await;
-    Ok(doc)
+    let invoice = crate::sales::period_invoice(tx, ctx, id, start).await?.ok_or_else(unavailable)?;
+    let orig = invoices::load_in(tx, ctx, invoice).await?;
+    if (credit && !orig.issued())
+        || orig.doc.input.customer_id != t.customer_id
+        || orig.doc.input.currency != t.currency
+    {
+        return Err(unavailable());
+    }
+    let mut documents = Vec::new();
+    for charge in [true, false] {
+        let lines: Vec<Line> = parts
+            .iter()
+            .filter(|a| a.charge == charge)
+            .map(|a| Line {
+                description: format!("{plan} · {}", a.reason.as_deref().unwrap_or_default()),
+                item_type: "S".into(),
+                quantity: Decimal::ONE,
+                unit_code: "C62".into(),
+                unit_price: a.amount.unwrap_or_default(),
+                tax_category: a.tax_category.clone(),
+                exemption_code: a.exemption_code.clone(),
+                ..Default::default()
+            })
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let input = if charge {
+            InvoiceInput {
+                customer_id: t.customer_id,
+                issue_date: invoices::today().to_string(),
+                currency: t.currency.clone(),
+                exchange_rate: t.exchange_rate,
+                transaction_flags: t.transaction_flags.clone(),
+                // As for note_input, keep a period only for a summary invoice.
+                period_start: orig
+                    .doc
+                    .input
+                    .period_start
+                    .clone()
+                    .filter(|_| t.transaction_flags.as_bytes().get(3) == Some(&b'1')),
+                period_end: orig
+                    .doc
+                    .input
+                    .period_end
+                    .clone()
+                    .filter(|_| t.transaction_flags.as_bytes().get(3) == Some(&b'1')),
+                payment_means: t.payment_means.clone(),
+                lines,
+                ..Default::default()
+            }
+        } else {
+            let reason = Some(format!("{plan} · Change of plan for the period starting {start}"));
+            invoices::note_input(&orig, false, Some(lines), Some("DL8.61.1.C".into()), reason)
+        };
+        documents.push(invoices::insert_draft_in(ctx, tx, input).await?);
+    }
+    Ok(documents)
 }
 
 #[derive(Deserialize, Default)]
@@ -304,7 +421,10 @@ async fn cancel(
     sub.cancel_reason = req.reason.clone();
     sub.record(date, Decimal::ZERO, req.reason, None);
     d.subscription = Some(sub);
-    crate::sales::save_recurring_data(&st, &ctx, id, &d).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    r.lock(&mut tx, &ctx).await?;
+    r.save_subscription(&mut tx, &ctx, &d).await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "subscription.cancelled", json!({ "recurring_id": id })).await;
     crate::portal::touch(&st, &ctx, d.template.customer_id).await;
     Ok(Json(crate::sales::recurring_json(&st, &ctx, id).await?))
@@ -381,6 +501,33 @@ mod tests {
     }
     fn day(s: &str) -> Date {
         v::parse_date(s).unwrap()
+    }
+
+    #[test]
+    fn exempt_changes_keep_their_codes_and_share_rounding() {
+        let period = (day("2027-04-01"), day("2027-04-30"));
+        let template = |price: &str| InvoiceInput {
+            lines: ["DL8.46.1", "DL8.46.2"]
+                .into_iter()
+                .map(|code| Line {
+                    quantity: Decimal::ONE,
+                    unit_price: d(price),
+                    tax_category: "E".into(),
+                    exemption_code: Some(code.into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let parts = |next| differences(&template("10"), &template("11.01"), day("2027-04-16"), period, next);
+        for next in [false, true] {
+            let rows = parts(next);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].exemption_code.as_deref(), Some("DL8.46.1"));
+            assert_eq!(rows[1].exemption_code.as_deref(), Some("DL8.46.2"));
+            assert!(rows.iter().all(|a| a.charge != next && a.tax_category == "E"));
+            assert_eq!(rows.iter().filter_map(|a| a.amount).sum::<Decimal>(), d("1.01"));
+        }
     }
 
     #[test]

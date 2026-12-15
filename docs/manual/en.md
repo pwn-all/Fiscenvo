@@ -465,7 +465,9 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    employees whose IBAN the bank did not confirm.
 4. **Final settlement**: for a leaver, choose the last working day and the reason. Gratuity, unused leave,
    notice pay, the ticket home and outstanding loans are worked out; approve and pay it within 14 days. Download
-   the statement for the employee to sign, and issue the **Experience certificate**.
+   the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
+   paid once. If you approve the settlement first, recreate any overlapping draft pay run. It will cover only
+   the days left after the settlement.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
    payment dates, late payments and workers paid below 85% of their wage; the bell and an email remind you
    before payday.
@@ -905,10 +907,12 @@ deleted, by anyone: every correction is a new document (section 9.3).
 Tick **A subscription** on a recurring invoice and name its **Plan** to follow its monthly recurring revenue (MRR,
 AED excluding VAT). On the schedule's page:
 
-- **Change plan** sets the new prices from a date. With **Bill or credit the rest of this period**, Fiscenvo drafts
-  the difference for the rest of the current period by days: an invoice for an upgrade, a credit note of the
-  period's invoice for a downgrade (AED 1,000 a month raised to AED 1,500 on 16 January bills 16/31 of AED 500 =
-  AED 258.06). Check the draft and issue it.
+- **Change plan** sets new prices. Select **Bill or credit the rest of this period** to prorate by day and VAT
+  category. An upgrade from AED 1,000 to AED 1,500 on 16 January makes January's scheduled invoice AED 1,258.06
+  before VAT. If that invoice already exists, review the separate AED 258.06 draft instead. A downgrade credits
+  the issued invoice for that period. Check both drafts in the plan history if some categories go up and others
+  go down. Enter changes in date order, up to the next billing period. For a backdated change, review any
+  later invoices separately.
 - **Cancel subscription** stops the invoices from a day, with the reason.
 
 **Recurring → Subscriptions** shows MRR and ARR at each month's end, the active subscriptions and what moved MRR
@@ -1468,7 +1472,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   split from the bank, the part due within 12 months), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
-  guarantees, undrawn credits and loans for the notes to the accounts.
+  guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.
 

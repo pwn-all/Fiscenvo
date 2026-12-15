@@ -74,6 +74,7 @@
 	let newMonth = $state(today().slice(0, 7));
 	let run = $state<Run | null>(null);
 	let runOpen = $state(false);
+	let approvalError = $state('');
 	let busy = $state('');
 	let edits = $state<Record<string, { variable: string; leave_days: number; items: Deduction[]; encash: string; ticket: string }>>({});
 	let openItems = $state<string | null>(null);
@@ -119,6 +120,7 @@
 		belowMinimum = [];
 		overrideReason = '';
 		openItems = null;
+		approvalError = '';
 		runOpen = true;
 		if (r.lines.some((l) => l.deduction_items?.some((d) => d.loan_id))) loadLoanLabels();
 	}
@@ -189,6 +191,7 @@
 		if (!run) return;
 		if (kind === 'approve' && !override && !(await ask({ title: t('prl.approve_title'), body: t('prl.approve_body'), confirm: t('prl.approve') }))) return;
 		if (kind === 'delete' && !(await ask({ title: t('prl.delete_run_title'), confirm: t('prl.delete_run'), danger: true }))) return;
+		approvalError = '';
 		busy = kind;
 		try {
 			if (kind === 'delete') {
@@ -210,7 +213,8 @@
 			const below = Object.entries(fields).filter(([, code]) => code === 'below_emirati_minimum_wage').map(([k]) => run?.lines[Number(k.split('.')[1])]?.name ?? '');
 			if (kind === 'approve' && below.length) belowMinimum = below;
 			else lineErrors = fields;
-			toastError(e);
+			if (kind === 'approve' && !Object.keys(fields).length) approvalError = errorText(e);
+			else toastError(e);
 		} finally {
 			busy = '';
 		}
@@ -828,6 +832,7 @@
 					{#if run.under_85_lawful.length}<p class="small">{t('wps.below_85_lawful', { names: run.under_85_lawful.map(nameOf).join(', ') })}</p>{/if}
 				</div>
 			{/if}
+			{#if approvalError}<div class="alert danger" role="alert">{approvalError}</div>{/if}
 			{#if belowMinimum.length}
 				<div class="alert danger stack tight" role="alert">
 					<p>{t('prl.below_minimum', { names: belowMinimum.join(', ') })}</p>

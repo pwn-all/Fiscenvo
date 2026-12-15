@@ -1010,6 +1010,19 @@ fn insured(runs: &[Run], employee: Uuid, until: Date) -> bool {
         .any(|l| l.employee_id == employee && covered(l))
 }
 
+/// A settlement line spans the employee's last month through the last working day.
+/// Only salary_days of that span are included in its fixed pay.
+fn overlaps_salary(regular: &Run, settlement: &RunData) -> bool {
+    let Some(s) = &settlement.settlement else { return false };
+    s.salary_days > 0
+        && regular.kind == "regular"
+        && regular.data.lines.iter().any(|l| {
+            l.employee_id == s.employee_id
+                && !l.fixed_paid().is_zero()
+                && l.days().saturating_sub(l.leave_days) + s.salary_days > settlement.lines[0].days()
+        })
+}
+
 /// A line of an employee a pension insures instead of gratuity.
 fn covered(l: &RunLine) -> bool {
     l.pension.as_ref().is_some_and(|p| !p.gratuity)
@@ -1044,7 +1057,15 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     let mut lines: Vec<RunLine> = employees
         .iter()
         .filter_map(|e| {
-            let (from, to) = e.data.active_in(start, end)?;
+            let (from, mut to) = e.data.active_in(start, end)?;
+            // A partial settlement covers the last salary days. Leave the earlier days on payroll.
+            if let Some(r) = settled(&runs, e.id).filter(|r| r.month == start) {
+                let s = r.data.settlement.as_ref()?;
+                to = to.min(s.last_day() - time::Duration::days(s.salary_days.into()));
+                if to < from {
+                    return None;
+                }
+            }
             Some(new_line(e, from, to, &terms))
         })
         .collect();
@@ -1187,6 +1208,30 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: O
     run.data.approved_by = Some(ctx.auth.name.clone());
     run.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
     let mut tx = ctx.begin(&st.db).await?;
+    // Lock drafts too, in attendance's lock order. Concurrent approvals must see the
+    // other's committed salary even when neither run recovers a loan.
+    let month = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {RUN_COLUMNS} FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE"
+    )))
+    .bind(ctx.id)
+    .bind(run.month)
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in &month {
+        let other = decode_run(ctx, row)?;
+        if other.status == "draft" {
+            continue;
+        }
+        if overlaps_salary(&other, &run.data) {
+            return Err(AppError::conflict("salary_paid_by_run", "The regular run already covers these salary days"));
+        }
+        if overlaps_salary(&run, &other.data) {
+            return Err(AppError::conflict(
+                "salary_paid_by_settlement",
+                "Recreate the run to exclude settled salary days",
+            ));
+        }
+    }
     // Two approvals recovering the same loan: the second waits here, then sees the first's instalments.
     let lent: Vec<Uuid> = run.data.lines.iter().flat_map(|l| &l.deduction_items).filter_map(|d| d.loan_id).collect();
     if !lent.is_empty() {

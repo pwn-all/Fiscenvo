@@ -141,7 +141,7 @@ RecurringIn = { name?: string; template: InvoiceInput; frequency: "weekly"|"mont
 | GET/POST | `/api/companies/:cid/recurring` | list / create |
 | GET/PUT/DELETE | `/api/companies/:cid/recurring/:id` | detail with `upcoming` (next 5 dates) and `history`; DELETE keeps created invoices |
 | POST | `/api/companies/:cid/recurring/:id/pause` | `{ paused: boolean }`; resuming clears the last error |
-| POST | `/api/companies/:cid/recurring/:id/change` | a subscription's change of plan (see Subscriptions); `{ …, prorated_document_id }` |
+| POST | `/api/companies/:cid/recurring/:id/change` | a subscription's change of plan (see Subscriptions); `{ …, prorated_document_id, prorated_credit_id }` (both `null` when the next invoice carries `subscription.pending`); `409 nothing_to_credit`, `422 date: beyond_next_period \| out_of_range` |
 | POST | `/api/companies/:cid/recurring/:id/cancel` | a subscription's cancellation |
 | GET | `/api/companies/:cid/reports/mrr` | MRR, ARR, new, expansion, contraction, churn by month |
 
@@ -163,12 +163,24 @@ A recurring invoice can be a **subscription** (B154, `subscription: { plan }`): 
 plan and a log of its monthly recurring revenue (MRR, AED excluding VAT: a run's net over its months, a week as 52/12
 of a month): its start (new), each change of plan and its cancellation.
 
-- **Change plan** (`POST /recurring/:id/change { lines, plan?, date?, prorate?, reason? }`): the next runs bill the new
-  lines, the log takes the new MRR from `date`. With `prorate`, the difference for the rest of the period the date
-  falls in is drafted, by days: an upgrade as an invoice, a downgrade as a credit note of the period's invoice (the
-  last one the schedule issued; `409 nothing_to_credit` without one), the change of consideration of Decree-Law
-  Art. 61(1)(c). 1,000 a month upgraded to 1,500 on 16 January bills 16/31 of 500 = 258.06. Editing the schedule's
-  prices records the new MRR from today, without proration.
+- **Change plan** (`POST /recurring/:id/change { lines, plan?, date?, prorate?, reason? }`) updates the template
+  for future runs and records the new MRR from `date`. With `prorate`, the old price applies up to the day before
+  the change and the new price applies from that date. Net changes include discounts and charges and are grouped
+  by VAT category and exemption code. Rounding the running total keeps the shares equal to the prorated net
+  (VAT Decree-Law Arts. 3, 39, 45, 61(1)(c) and 62).
+  - **Before the period's run**, its invoice carries a one-time allowance or charge for the earlier days.
+    A monthly upgrade from AED 1,000 to AED 1,500 on 16 January bills AED 1,500 less AED 241.94,
+    or AED 1,258.06. The schedule shows the adjustments in `subscription.pending` for `pending_on`.
+    The next month bills AED 1,500.
+  - **After the period's run**, the same upgrade drafts an invoice for AED 258.06 (16/31 of AED 500).
+    A reduction drafts a credit note against the issued invoice of that exact period (Executive Regulation
+    Art. 60(1)(g)). A draft or missing original cannot be credited (`409 nothing_to_credit`).
+    If some categories increase and others decrease, review both drafts in the plan history.
+    `prorated_document_id` identifies the single draft or the invoice of a pair. `prorated_credit_id`
+    identifies the second draft when both are needed.
+  - Enter changes in date order. Proration cannot precede the latest recorded plan change or go beyond
+    the next run's period. A backdated change adjusts only the selected period. Review subsequent invoices
+    already created at the old price separately. Editing prices directly records MRR from today without proration.
 - **Cancel** (`POST /recurring/:id/cancel { date, reason? }`): no run on or after `date` (the schedule ends the day
   before); the log records the churn.
 - **Report** (`GET /reports/mrr?from=YYYY-MM&to=YYYY-MM&format=`; *Recurring → Subscriptions*): MRR and ARR at each

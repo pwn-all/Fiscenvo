@@ -26,7 +26,8 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   rounding), `bullet` (all at maturity: a trust receipt) or `custom` (the bank's schedule typed in: date, principal,
   interest; dated after the start, in order, the principal adding up to the loan; its last date is the maturity). Day
   count `30/360` (a twelfth of the yearly rate a month), `act/360` or `act/365`. Example: 120,000 at 6% over 12 months
-  repays 10,327.97 a month; the principal of the schedule adds up to 120,000.
+  repays 10,327.97 a month. For long loans the annuity uses the present value of the payments, so even
+  100 annual instalments at 100% fit. Equal principal divides the amount directly by the number of instalments.
 - **Interest accrued** (accrual basis, IAS 23): each instalment's interest over its period by days, a share at each
   month end in it and the rest on its due date (`ledger::spread`): Dr 7150 Interest expense, Cr 2620 Accrued interest
   (`source: "facility"`). Nothing accrues after the loan is repaid in full. Interest accrues from the start date by the
@@ -34,9 +35,17 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   (`409 period_locked`), as is a change of its terms that moves posted interest.
 - **Drawdown** (money in, `part: "drawdown"`): Dr bank, Cr 2610 Bank borrowings; never more than the principal
   (`422 links: exceeds_facility`). A loan can also **pay a bill directly** (event `bill_paid`, e.g. a vehicle loan paid
-  to the dealer): the bill gets a payment of method `loan` from 2610 (Dr 2000, Cr 2610).
-- **Instalment** (money out, `part: "instalment"`): the principal the schedule asks next goes to 2610, the rest is
-  interest out of what accrued (Dr 2620). On the last repayment the interest paid beyond or short of what accrued goes
+  to the dealer). The bill records a payment by `loan` (Dr 2000, Cr 2610). Bank draws and direct payments
+  share the same cumulative AED limit. Drawing AED 8,000 of AED 10,000 leaves AED 2,000 for bills.
+  Exceeding that limit returns `422 amount: exceeds_facility`. The bill must be posted, payable and free of
+  pending payment batches (`409 not_posted`, `not_a_bill`, `in_payment_batch`). Pay imported bills after
+  the cutover day (`422 date: before_cutover`), since the opening journal holds the balance at cutover.
+- **Instalment** (money out, `part: "instalment"`). The next scheduled principal goes to 2610 and the rest
+  pays accrued interest (Dr 2620). The schedule, bank suggestions and cash-flow forecast track unpaid
+  principal and interest separately: a row's interest is paid by one repayment that carries interest, whatever the
+  bank charged (a variable rate), so an interest-only row stays due until it is paid and its repayment repays no
+  principal.
+  On the last repayment the difference between interest paid and interest accrued goes
   to 7150, so 2620 clears. On the **cash basis** nothing accrues: interest is a cost when paid (the 2620 debit becomes
   7150, as gratuity and pensions are booked when paid, `ledger::derive`).
 - **Current and non-current** (IAS 1.69): `current` is the principal the schedule repays within 12 months, after what
@@ -91,7 +100,9 @@ while no bank line is matched to that loan and no closed period would change.
   (counts only). A new date reminds again.
 - **Commitments report** (`GET /bank/facilities/report?date=&format=xlsx|pdf|csv`): guarantees issued and still open,
   letters of credit not drawn, guarantees received, loans with their current and non-current principal, and what each
-  credit line leaves available.
+  credit line leaves available. A past `date` reads the facilities as they stood that day: the bank lines matched, the
+  bills a loan paid and the events up to it (a loan repaid in February owes all of it on 31 January; a guarantee
+  released in February was open then); facilities started later are left out.
 
 ## API
 
@@ -103,7 +114,7 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 | GET | `` | – | `Facility[]` with figures: loans `schedule` (`paid`), `drawn`, `repaid`, `outstanding`, `current`, `non_current`, `accrued_interest`; lines `utilised`, `available` (AED); credits and guarantees `open_amount`, `drawn`; all `margin_held`, `lines`, `status` |
 | POST / PUT | `[/:id]` | `{ kind, name, bank, reference?, account_id?, line_id?, currency?, rate?, amount, start, expiry?, notes?, loan?: { rate, method, every, day_count, schedule? }, supplier?, purchase_order_id?, direction?, guarantee_kind?, counterparty?, claim_expiry?, link?: { kind, id }, margin_percent?, commission_percent?, commission_months? }` (`kind` fixed once made) | `Facility`; `422` field errors (loans in AED: `currency: invalid`; `loan.schedule: invalid`; `amount: terms_locked` once lines are matched); `409 period_locked` |
 | DELETE | `/:id` | – | `204`; `409 facility_used` while lines, events or other facilities refer to it |
-| POST | `/:id/events` | `{ kind, date, amount?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open`, `expense_id: required \| invalid`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in a closed period (`409 period_locked`) |
+| POST | `/:id/events` | `{ kind, date, amount?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open \| exceeds_facility`, `expense_id: required \| invalid`, `date: before_cutover`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in a closed period (`409 period_locked`) |
 | DELETE | `/:id/events/last` | – | `Facility` |
 | GET | `/report?date&format` | – | `{ date, header, rows }`, or the file |
 

@@ -2415,6 +2415,16 @@ pub(crate) fn ensure_payable(e: &StoredExpense) -> AppResult<()> {
     Ok(())
 }
 
+/// The opening journal already includes everything paid through cutover.
+/// Check this against the locked purchase for both ordinary and loan payments.
+pub(crate) fn ensure_payable_on(e: &StoredExpense, date: Date) -> AppResult<()> {
+    ensure_payable(e)?;
+    if e.imported.is_some_and(|c| date <= c) {
+        return Err(AppError::field("date", "before_cutover"));
+    }
+    Ok(())
+}
+
 /// Whether a payment batch not paid yet holds one of these documents: it pays (or sets off) what it froze, so a
 /// payment or credit recorded beside it would pay the bill twice, or stop the batch (`Item::pays`).
 pub(crate) async fn in_open_batch(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<bool> {
@@ -2497,10 +2507,7 @@ async fn add_payment(
     };
     let mut tx = ctx.begin(&st.db).await?;
     let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |b, list| {
-        ensure_payable(b)?;
-        if b.imported.is_some_and(|c| date <= c) {
-            return Err(AppError::field("date", "before_cutover")); // the opening balance holds what was paid then
-        }
+        ensure_payable_on(b, date)?;
         if req.amount > b.open_balance() {
             return Err(AppError::field("amount", "amount_exceeds_due"));
         }
