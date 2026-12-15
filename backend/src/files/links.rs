@@ -878,7 +878,8 @@ async fn signed_copy(
 
 /// A UAE PASS signature the signer finished (`public_uaepass`): the signed PDF fetched from UAE PASS with the company's
 /// client becomes the file's newest version once it is the document sent plus UAE PASS's signature
-/// (`uaepass::signs`). UAE PASS no longer holding it, or a different document, opens the link for signing again.
+/// (`uaepass::signs`), and only then is the process deleted at UAE PASS. UAE PASS no longer holding it, or a
+/// different document, opens the link for signing again.
 async fn uaepass_copy(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -890,19 +891,25 @@ async fn uaepass_copy(
         r.get::<Option<Uuid>, _>("file_id").ok_or_else(|| AppError::internal("signature without a file"))?;
     let (_, _, ver, original) = super::version_bytes(st, ctx, file, data.version_id).await?;
     let process = data.uaepass.clone().unwrap_or_default();
-    let signed = match crate::uaepass::fetch_signed(st, ctx, &process).await? {
-        Some(pdf) if crate::uaepass::signs(&original, &pdf) => pdf,
-        _ => {
-            sqlx::query("UPDATE file_links SET status = 'open', done_at = NULL WHERE id = $1 AND status = 'accepted'")
-                .bind(id)
-                .execute(&st.db)
-                .await?;
-            ctx.audit(&st.db, "file.signature_invalid", json!({ "link_id": id, "method": "uaepass" })).await;
+    let fetched = crate::uaepass::fetch_signed(st, ctx, &process).await?;
+    let (signed, found) = match fetched.and_then(|pdf| crate::uaepass::signs(&original, &pdf).map(|s| (pdf, s))) {
+        Some(ok) => ok,
+        None => {
+            let reopened = sqlx::query(
+                "UPDATE file_links SET status = 'open', done_at = NULL WHERE id = $1 AND status = 'accepted'",
+            )
+            .bind(id)
+            .execute(&st.db)
+            .await?;
+            // Not reopened: another member's visit stored it meanwhile and deleted the process; nothing was invalid.
+            if reopened.rows_affected() > 0 {
+                ctx.audit(&st.db, "file.signature_invalid", json!({ "link_id": id, "method": "uaepass" })).await;
+            }
             return Ok(0);
         }
     };
     let base = crate::uaepass::base_url(st, ctx).await?.unwrap_or_default();
-    let mut evidence = crate::uaepass::evidence(&base, &process, &original, &signed);
+    let mut evidence = crate::uaepass::evidence(&base, &process, &original, &signed, &found);
     let accepted: OffsetDateTime =
         r.get::<Option<OffsetDateTime>, _>("done_at").unwrap_or_else(OffsetDateTime::now_utc);
     evidence["signer"] = json!(data.name);
@@ -929,6 +936,7 @@ async fn uaepass_copy(
     };
     let vid = super::add_version_in(&mut tx, ctx, file, &signed, "application/pdf", &version).await?;
     tx.commit().await?;
+    crate::uaepass::delete_process(st, ctx, &process).await;
     ctx.audit(&st.db, "file.signed", json!({ "file_id": file, "link_id": id, "version_id": vid, "method": "uaepass" }))
         .await;
     Ok(1)

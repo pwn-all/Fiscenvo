@@ -1,6 +1,8 @@
 //! Shared helpers for the end-to-end tests.
 #![allow(dead_code)]
 
+pub mod pades;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -508,6 +510,27 @@ pub async fn wait_behind(db: &sqlx::PgPool, holder: i32, n: i64) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("{n} sessions never waited behind {holder}");
+}
+
+/// Waits until a session waits on a lock in a statement containing one of `needles`.
+pub async fn wait_any_blocked(db: &sqlx::PgPool, needles: &[&str]) {
+    for _ in 0..500 {
+        for needle in needles {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                 AND wait_event_type = 'Lock' AND strpos(query, $1) > 0",
+            )
+            .bind(needle)
+            .fetch_one(db)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("nothing blocked on {needles:?}");
 }
 
 /// Raw messages of a fake IMAP mailbox; a message's UID is its position + 1.
