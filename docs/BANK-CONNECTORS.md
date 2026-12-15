@@ -50,6 +50,10 @@ Both or neither. With `DATA_RESIDENCY=ae` the bridge host must be listed in `RES
   sees the status. Only signed-in sessions reach these routes, never API tokens or messenger links.
 - **Audit.** `bankfeed.connected`, `bankfeed.disconnected` (both also emailed to owners and admins),
   `bankfeed.synced` (counts only) and `bankfeed.failed` (error code only).
+- **Capabilities beyond statements** ([Capabilities](#capabilities)) keep their last read answers (the ministry's
+  WPS status and worker list) sealed with the connection, so they go when it goes; a refused capability is
+  remembered there too. A refused consent or credentials while calling one marks the connection **Reconnect
+  needed**, as a sync does.
 
 ## How a sync works
 
@@ -81,13 +85,17 @@ replaces the stored one.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances"] }] }` |
+| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances", …], sandbox }] }` (`sandbox`: the bank's test environment, where no real money moves) |
 | `POST /v1/connections` | `{ provider, credentials?, redirect_uri?, state? }` | `{ status: "connected", connection }` or `{ status: "redirect", redirect_url, pending }` (`redirect_url` must be `https://`, else `502 bank_unavailable`) |
 | `POST /v1/connections/complete` | `{ provider, pending, callback: { …query parameters } }` | `{ status: "connected", connection }` |
 | `POST /v1/accounts` | `{ provider, connection }` | `{ accounts: [{ id, name, iban?, currency, type? }], connection? }` |
 | `POST /v1/statements` | `{ provider, connection, account, from, to, cursor? }` | `{ lines: [{ id, booking_date, value_date?, amount, currency, description, counterparty?, reference?, balance_after? }], next_cursor?, connection? }` |
 | `POST /v1/balances` | `{ provider, connection, account }` | `{ current, available?, currency, as_of, connection? }` |
 | `POST /v1/connections/revoke` | `{ provider, connection }` | `{ ok: true }` |
+| `POST /v1/payroll_files` | `{ provider, connection, idempotency_key, account, value_date, purpose: "salary" \| "end_of_service", file_name, content }` | `{ status, reference, code?, records?: [{ row, status, code? }], connection? }` ([Capabilities](#capabilities)) |
+| `POST /v1/payroll_files/status` | `{ provider, connection, idempotency_key }` | As `payroll_files`, or `status: "not_found"` |
+| `POST /v1/wps_status` | `{ provider, connection, registration_number, emirates_id }` | `{ months: [{ month: "YYYY-MM", status, date? }], connection? }` |
+| `POST /v1/wage_verification` | `{ provider, connection, registration_number, emirates_id }` | `{ employees: [{ emirates_id?, unified_number?, active, wage? }], connection? }` |
 
 `type` is free text shown when mapping; a bridge that reports a credit card account sends `type: "card"` and its
 lines signed like any account's (a purchase negative, a payment to the card positive), and the user maps it to
@@ -96,6 +104,40 @@ a credit card account in the app ([BANK.md](BANK.md#credit-cards)). Nothing else
 For a redirect provider, Fiscenvo sends `redirect_uri` = `PUBLIC_URL/bank-feeds/callback` and a `state`;
 the bank's consent page must send the user back there with `state` and its own parameters, which are
 passed to `complete` as `callback`.
+
+## Capabilities
+
+Connecting, listing accounts and revoking are what every provider does; anything more is a capability, listed in
+the provider's `features`. A call to a capability the provider does not list is never made, and a
+`not_supported` answer (the bank turned it off for this client, or it has no subscription to it) hides that
+capability for the connection until its accounts are loaded again (stored sealed with the connection). Other
+modules call capabilities through the same client (`bankfeeds::capability`): one call per connection at a time,
+like a sync, and errors that happen before the request leaves are the app's own (`not_supported`,
+`bridge_unavailable`, `sync_running`), never `bank_*`, so a caller moving money can tell "not sent" from "sent,
+answer unknown" (`bank_unavailable`).
+
+| Capability | What it does | Used by |
+| --- | --- | --- |
+| `statements`, `balances` | Statement lines and the balance (above) | Bank feeds |
+| `payroll_files` | The bank pays a WPS salary information file (SIF) from `account` on `value_date` | [PAYROLL.md → Through the bank](PAYROLL.md#through-the-bank) |
+| `wps_status` | The employer's WPS status by salary month, as MOHRE reports it | Payroll → WPS |
+| `wage_verification` | The workers MOHRE lists for the employer, with the registered wage when the bank gives it | Payroll → WPS |
+
+**Money-moving capabilities** (`payroll_files`):
+- `idempotency_key` is the app's id of the instruction (8 to 64 letters, digits, `-`, `_`). The bridge derives
+  the bank's reference from it, so a request repeated is the same instruction at the bank; a refused duplicate is
+  answered with the first one's status. The bridge never repeats such a call itself.
+- A money-moving capability answers where an instruction is at `POST /v1/<name>/status`: as below, or `not_found`
+  when the bank has nothing under the key (it never arrived).
+- `status`: `processing` until the bank's answer is final, then `completed`, `partial` (some records were not paid:
+  `records` by row of the file, `row` 1 being the first `EDR` record) or `rejected` (nothing paid, so never while a
+  record is paid or unclear). `code` and the records' `code` are codes, never free text.
+- The bridge checks the file before any bank sees it (each `EDR` record's IBAN check digits or salary card,
+  amounts of at most two decimals and never negative, the `SCR` record last with their count and total, AED) and
+  answers `invalid_request` otherwise.
+- A timeout or a 5xx after sending is `provider_unavailable`: the app keeps the instruction as `unknown` and asks
+  (`/status`). It sends the same one again (never a new one) only after `not_found`, at least 15 minutes after it
+  last left, and a refusal of that copy leaves it `unknown`.
 
 **Errors.** HTTP 4xx/5xx with `{ error, message, retry_after? }`; `error` is one of `invalid_credentials`,
 `consent_expired`, `rate_limited`, `provider_unavailable`, `not_supported`, `invalid_request` (anything

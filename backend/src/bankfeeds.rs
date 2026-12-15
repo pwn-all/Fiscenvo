@@ -10,8 +10,10 @@
 //!   rules and match suggestions are the same as for statement files.
 //! - Owners and admins connect, map and disconnect; accountants sync; everyone else reads the status.
 //!   Sessions only: API tokens and messenger links never reach these routes.
+//! - Other modules use a connection's further capabilities (payroll files, the employer's WPS status)
+//!   through `offers` and `capability`; what the bank refuses for a connection stays hidden.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -128,6 +130,18 @@ struct FeedData {
     /// The account a sync cut short by its time budget had not finished: the next one starts there, so a
     /// slow first account cannot keep the others waiting forever.
     next_account: Option<String>,
+    /// Capabilities the bank refused for this connection (`not_supported`): hidden until its accounts are
+    /// loaded again.
+    unsupported: BTreeSet<String>,
+    /// The last answer of a read capability (`wps_status`, `wage_verification`), for the pages that show it.
+    answers: BTreeMap<String, Answer>,
+}
+
+/// A capability's answer and when it came.
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct Answer {
+    pub at: String,
+    pub value: Value,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -552,6 +566,7 @@ async fn load_accounts(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<F
     };
     refresh(&mut f.data, &v);
     f.data.accounts = serde_json::from_value(v["accounts"].clone()).unwrap_or_default();
+    f.data.unsupported.clear(); // the bank is asked again
     save(st, ctx, &f).await?;
     Ok(f)
 }
@@ -878,6 +893,150 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         }
     }
     Ok(json!({ "imported": imported }))
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities beyond statements, for other modules (docs/BANK-CONNECTORS.md "Capabilities")
+// ---------------------------------------------------------------------------
+
+/// A connected bank and what it offers.
+pub(crate) struct Offer {
+    pub id: Uuid,
+    pub provider: String,
+    pub name: String,
+    /// The bank's test environment: no real money moves.
+    pub sandbox: bool,
+    /// The provider's capabilities, less those the bank refused for this connection.
+    pub features: Vec<String>,
+    /// The bank's accounts as last listed: id, name, currency.
+    pub accounts: Vec<(String, String, String)>,
+}
+
+/// The company's connected banks with what each offers. Without a bridge there are none.
+pub(crate) async fn offers(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Offer>> {
+    if bridge(st, ctx).await.is_err() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, provider, status, created_by, created_at, last_sync_at, last_error, data FROM bank_feeds \
+         WHERE company_id = $1 AND status IN ('connected', 'error') ORDER BY created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = providers(st, ctx).await?;
+    let mut out = Vec::new();
+    for r in &rows {
+        let f = decode(ctx, r)?;
+        let Some(p) = list.iter().find(|p| p["id"].as_str() == Some(f.provider.as_str())) else { continue };
+        let features = p["features"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|c| !f.data.unsupported.contains(*c))
+            .map(str::to_string)
+            .collect();
+        out.push(Offer {
+            id: f.id,
+            provider: f.provider.clone(),
+            name: p["name"].as_str().unwrap_or(&f.provider).to_string(),
+            sandbox: p["sandbox"].as_bool() == Some(true),
+            features,
+            accounts: f.data.accounts.iter().map(|a| (a.id.clone(), a.name.clone(), a.currency.clone())).collect(),
+        });
+    }
+    Ok(out)
+}
+
+/// Calls `capability` on one connection: `POST /v1/{path}` with `{ provider, connection, ...body }`. The
+/// connection must be connected and offer it. A `not_supported` answer hides the capability for this
+/// connection; with `keep`, the answer is kept as its last one (`answer`). One call per connection at a time,
+/// like a sync (`409 sync_running`). Errors before the request leaves are the app's own (never `bank_*`):
+/// a caller moving money can tell "not sent" from "sent, answer unknown" (`bank_unavailable`).
+pub(crate) async fn capability(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    capability: &str,
+    path: &str,
+    body: Value,
+    keep: bool,
+) -> AppResult<Value> {
+    let lease = sync_lease(st, id).await?;
+    let res = capability_locked(st, ctx, id, capability, path, body, keep).await;
+    lease.release().await; // on errors too
+    res
+}
+
+async fn capability_locked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    capability: &str,
+    path: &str,
+    body: Value,
+    keep: bool,
+) -> AppResult<Value> {
+    let mut f = load(st, ctx, id).await?;
+    let conn = connected(&f)?.to_string();
+    // Listing the providers may call the bridge: its failure is still before the request leaves.
+    let offered = offers(st, ctx)
+        .await
+        .map_err(|_| AppError::new(StatusCode::BAD_GATEWAY, "bridge_unavailable", "The bank bridge did not answer"))?
+        .iter()
+        .any(|o| o.id == id && o.features.iter().any(|c| c == capability));
+    if !offered {
+        return Err(AppError::conflict("not_supported", "This bank connection does not offer it"));
+    }
+    let mut req = json!({ "provider": f.provider, "connection": conn });
+    if let (Value::Object(r), Value::Object(b)) = (&mut req, body) {
+        r.extend(b);
+    }
+    match call(st, ctx, Method::POST, &format!("/v1/{path}"), Some(&req)).await {
+        Ok(mut v) => {
+            refresh(&mut f.data, &v);
+            if let Value::Object(o) = &mut v {
+                o.remove("connection"); // the bridge's own: never kept with an answer or passed on
+            }
+            if keep {
+                let at = rfc3339(time::OffsetDateTime::now_utc());
+                f.data.answers.insert(capability.into(), Answer { at, value: v.clone() });
+            }
+            // The answer stands even if it cannot be kept: the bank has acted on the request.
+            if let Err(e) = save(st, ctx, &f).await {
+                tracing::warn!("bank feeds: a capability's answer was not kept: {e:?}");
+            }
+            Ok(v)
+        }
+        Err(Fail::Bridge(code)) => {
+            if code == "not_supported" {
+                f.data.unsupported.insert(capability.into());
+            }
+            if matches!(code, "consent_expired" | "invalid_credentials") {
+                f.status = "needs_reconnect".into();
+                f.last_error = Some(code.into());
+            }
+            if let Err(e) = save(st, ctx, &f).await {
+                tracing::warn!("bank feeds: a refusal was not recorded: {e:?}");
+            }
+            Err(Fail::Bridge(code).into())
+        }
+        Err(Fail::App(e)) => Err(e),
+    }
+}
+
+/// The last answer `capability` gave on this connection (`capability(.., keep)`); none for a connection that
+/// is gone.
+pub(crate) async fn answer(st: &AppState, ctx: &CompanyCtx, id: Uuid, capability: &str) -> AppResult<Option<Answer>> {
+    match load(st, ctx, id).await {
+        Ok(f) => Ok(f.data.answers.get(capability).cloned()),
+        Err(AppError::Api { code: "not_found", .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -29,6 +29,7 @@ use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, rfc3339};
 
+pub(crate) mod bank;
 mod import;
 mod loans;
 pub(crate) mod payslip;
@@ -198,6 +199,9 @@ pub struct PayrollSettings {
     /// What a day of unused leave is worth in the leave-salary provision: `basic` (default; the basic wage owed for it
     /// at the end of the service, Art. 29(9)) or `gross` (basic and fixed allowances).
     pub leave_salary_basis: Option<String>,
+    /// Paying through the bank and the ministry's answers (`bank.rs`), saved on their own route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<bank::Settings>,
 }
 
 impl PayrollSettings {
@@ -827,6 +831,7 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
     let total: Decimal = claims.iter().filter_map(|c| c["amount"].as_str()?.parse::<Decimal>().ok()).sum();
     j["reimbursements"] = json!(claims);
     j["totals"]["reimbursements"] = json!(round2(total));
+    j["bank_file"] = bank::for_run(st, ctx, run).await?;
     if run.status == "draft" && !imported(run) && run.kind == "regular" {
         let suggested = attendance_suggestions(st, ctx, run, &load_runs(st, ctx).await?).await?;
         j["attendance"] =
@@ -1757,6 +1762,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/payroll/import", post(import::import_register))
         .route("/api/companies/{cid}/payroll/import-presets", axum::routing::put(import::put_presets))
         .merge(loans::routes())
+        .merge(bank::routes())
         .merge(settlement::routes())
         .merge(wps::routes())
         .merge(payslip::routes())
@@ -1776,9 +1782,9 @@ async fn put_settings(
     s.employer_id = v::compact_upper(&s.employer_id);
     s.routing_code = v::compact_upper(&s.routing_code);
     s.validate()?;
-    // The presets are saved on their own route.
+    // The presets and the bank are saved on their own routes.
     let s = update_settings(&st, &ctx, |old| {
-        *old = PayrollSettings { import_presets: std::mem::take(&mut old.import_presets), ..s }
+        *old = PayrollSettings { import_presets: std::mem::take(&mut old.import_presets), bank: old.bank.take(), ..s }
     })
     .await?;
     ctx.audit(&st.db, "payroll.settings_updated", json!({})).await;

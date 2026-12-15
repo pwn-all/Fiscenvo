@@ -1684,7 +1684,9 @@ async fn api_token_scopes() {
                     || t.starts_with("pos/")
                     || t == "pos"
                     || t == "inbox"
-                    || t == "hooks"))
+                    || t == "hooks"
+                    // Payroll through the bank calls the bank (docs/PAYROLL.md "Through the bank").
+                    || (t.starts_with("payroll/") && t.split('/').any(|s| s == "bank"))))
             || (r.method == "PUT" && (settings_put.contains(&t) || last == "settings"));
         let path = seeded.ids.fill(&r.path, &cid).unwrap();
         if n % 300 == 0 {

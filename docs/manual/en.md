@@ -465,6 +465,15 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    (gratuity and leave follow their share of the full-time week, set in **WPS settings**) or the end-of-service
    scheme (DIFC DEWS or the savings scheme) with its start: runs then book the monthly contribution instead of the
    gratuity provision; download it per run as CSV.
+9. **Through the bank**: when your bank is connected in **Bank → Bank feeds** and offers it, set it up in
+   **Payroll → WPS settings → Through the bank** (the connection, the AED account salaries are paid from, and the
+   employer's WPS registration number and Emirates ID at MOHRE). An approved run then shows **Send to the bank**:
+   the confirmation says whether it is the bank's **test environment** (no real money) or a **live** bank; tick the
+   box and send. The run shows what the bank did (**Check status**; employees the bank did not pay are named). If
+   the bank did not answer, **Send again** asks the bank first and sends the same file again only when the bank has
+   no record of it some minutes after it was sent. In **WPS**, **Check
+   now** shows the ministry's WPS status per month, and **Compare now** lists the workers the ministry has that are
+   not employees here, employees it does not list, and different wages.
 
 **Recruitment.** Add positions, then publish the **careers page** (**Recruitment → Careers page and
 privacy**) and share its link. Applications arrive encrypted for the company. Move applicants through the

@@ -152,6 +152,10 @@
 									<a class="btn" href="/c/{cid}/bank"><Icon name="bank" size={18} />{t('onb.bank.open')}</a>
 								</div>
 								<BridgeSettings {cid} ondone={refresh} />
+								<div class="row between link">
+									<p class="small grow">{t('pbk.onb_note')}</p>
+									<a class="btn" href="/c/{cid}/payroll?tab=settings"><Icon name="wallet" size={18} />{t('pbk.title')}</a>
+								</div>
 							{:else if id === 'fx'}
 								<FxSettings {cid} ondone={refresh} />
 							{:else if id === 'migrate'}
