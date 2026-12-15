@@ -95,8 +95,11 @@ Transmission](E-INVOICING.md#transmission)).
   add up to it and none has the opposite sign of its line (a purchase refuses that). A
   document of one line is stored as before, as a one-line purchase. Past 200 lines, lines of the same category
   and rate are summed (the purchase limit). The preview updates when you change the category or treatment.
-  Ready invoices stored without allowance details recover them from their original XML. Before booking, the lines
-  must match the net and gross totals in document currency, excluding recipient VAT from the gross.
+  Ready invoices stored without allowance details recover them from their original XML. A payable the supplier
+  rounded (`PayableRoundingAmount`, IBT-114; MoF e-invoicing guidelines §12.2(21)) adds a *Rounding* line, out of
+  scope whatever treatment is chosen, so the bill owes exactly the supplier's amount payable (a ready document stored
+  before this is read again from its XML). Before booking, the lines must match the net and gross totals
+  (with that rounding) in document currency, excluding recipient VAT from the gross.
 - **Reverse charge.** On an `AE` line the supplier shows no VAT: the line carries the VAT the company accounts
   for as the recipient, at the line's rate (5% when none or 0% is stated) on its net (Decree-Law Art. 48(1)). An AED 10,000
   reverse-charge invoice showing VAT 0 puts 10,000 and 500.00 in box 3, recovers 500.00 in box 10 (300.00 at 60%
@@ -133,7 +136,10 @@ Transmission](E-INVOICING.md#transmission)).
   open, approved or filed.
 - **Debit notes.** PINT AE has no debit-note type: a supplier invoice that references an earlier
   invoice (`BillingReference`) converts into an expense marked `debit_note`, with that invoice in
-  `original_document`; a credit note's reference is kept there too.
+  `original_document`; a credit note's reference is kept there too. A final invoice that deducts an advance (a
+  paid amount, `PrepaidAmount`, or a negative line) and names the advance's tax invoice there (MoF e-invoicing
+  guidelines §12.2(9)-(10), App. 5 §17.1) is a purchase like any other, not a debit note; one that deducts nothing
+  on its face cannot be told from a debit note and is marked as one.
 
 ## Booking a sale a customer raised
 
@@ -178,7 +184,7 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 | ------ | ---- | ----- |
 | GET | `/api/companies/:cid/inbound` | All members. Opens pending deliveries, returns summaries with `checks`, `blocking`, `duplicate_of`, `raised_by_buyer` and `invoice_id`; `source` is `upload`, `inbox`, `supplier`, `asp` or `email` (a copy emailed to the mailbox for bills, with its `sender`: [PURCHASING.md](PURCHASING.md#bills-by-email)). The detail suggests the open `purchase_order` it bills and the `expected_bill` of a recurring schedule it is; `POST …/convert` takes `purchase_order_id` (its lines are matched to the order's) and `replaces` (that expected bill goes to the trash as it is booked). |
 | POST | `/api/companies/:cid/inbound` | Accountant+. `{ xml, filename? }` → detail (`status: ready \| invalid`). |
-| GET | `/api/companies/:cid/inbound/:id` | Accepts optional `category`, `treatment`, `exchange_rate` and `recoverable_percent` query parameters for the preview. Returns eligible `advances` for part-prepaid invoices, `totals_match` on purchases and `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category), `preview` (the purchase lines a conversion makes) and, while ready, `line_items` (per parsed line, the company's item it is: `{id, name}` or `null`; by GTIN, BT-157, as an item's barcode, else the seller's item id, BT-155, as its SKU; [PURCHASING.md](PURCHASING.md)). |
+| GET | `/api/companies/:cid/inbound/:id` | Accepts optional `category`, `treatment`, `exchange_rate` and `recoverable_percent` query parameters for the preview. Returns eligible `advances` for part-prepaid invoices, `totals_match` on purchases and `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category), `preview` (the purchase lines a conversion makes) and, while ready, `line_items` (per parsed line, the company's item it is: `{id, name}` or `null`; by GTIN, BT-157, as an item's barcode, else the seller's item id, BT-155, as its SKU; archived items are not matched; [PURCHASING.md](PURCHASING.md)). |
 | GET | `/api/companies/:cid/inbound/:id/xml` | The original XML. |
 | POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, advance_id? (required for partial prepayment), allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 totals_mismatch` (check the treatment, or give `confirm`: booked as the lines say), `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). A document a customer raised for the company (`raised_by_buyer`) is booked as a sale instead (sales area, full): `{ allow_duplicate?, confirm? }` → `{ inbound, invoice: { id, number, kind } }`; `409 written_off` (reverse any remaining write-off on the original sale before crediting it), `409 customer_missing` (no customer with its TRN or TIN), `409 totals_differ`, `409 unsupported` (a negative line), `409 duplicate` (booked already), `422` field errors of the draft rules. |
 | POST | `/api/companies/:cid/inbound/fetch` | Accountant+ (an API token needs the `full` scope). Fetches what the provider received → `{ fetched }`. `409 conflict` without a provider that receives, `409 busy` while another fetch runs, `424 asp_error` when the provider does not answer. |

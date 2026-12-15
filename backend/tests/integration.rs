@@ -804,3 +804,106 @@ async fn files_bell_and_assistant_across_areas() {
     let (_, r) = bearer(&app, &token, "POST", "/mcp", Some(rpc("list_people"))).await;
     assert!(r["result"]["isError"] == true || !r["error"].is_null(), "{r}");
 }
+
+/// A draft invoice is checked field by field (one change from a valid draft each), and a credit note credits only this
+/// customer's own issued invoices: another company's invoice is not found to it.
+#[tokio::test]
+async fn invoice_drafts_are_checked_and_credit_only_their_own_invoices() {
+    let Some((_db, app, inbox)) = setup().await else { return };
+    let (mut ceo, base, _) = owner(&app, &inbox).await;
+    let cust = customer(&mut ceo, &base).await;
+    let line = json!({ "description": "Fit-out", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" });
+    let draft = json!({ "kind": "invoice", "customer_id": cust, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+                        "transaction_flags": "00000000", "lines": [line] });
+    let with = |k: &str, v: Value| {
+        let mut x = draft.clone();
+        x[k] = v;
+        x
+    };
+    let with_line = |k: &str, v: Value| {
+        let mut x = draft.clone();
+        x["lines"][0][k] = v;
+        x
+    };
+    let retention = |r: Value| with("retention", r);
+    let allowance = json!({ "amount": "1", "reason": "Loyalty", "tax_category": "S" });
+    let mut reverse_charged = with("kind", json!("self_billed"));
+    reverse_charged["adjustments"] = json!([{ "amount": "1", "reason": "Loyalty", "tax_category": "AE" }]);
+    let cases = [
+        (with("einvoice_excluded", json!("whim")), "einvoice_excluded", "invalid"),
+        (with("billing_frequency", json!("MTH")), "period_start", "required"),
+        (
+            {
+                let mut x = with_line("retention_of", json!(uuid::Uuid::now_v7()));
+                x["lines"][0]["asset_id"] = json!(uuid::Uuid::now_v7());
+                x
+            },
+            "lines.0.retention_of",
+            "invalid",
+        ),
+        (with_line("origin_country", json!("XX")), "lines.0.origin_country", "invalid"),
+        (with_line("tax_category", json!("E")), "lines.0.exemption_code", "required"),
+        (with_line("account", json!("1010")), "lines.0.account", "invalid"),
+        (retention(json!({ "vat": "never", "percent": "5" })), "retention.vat", "invalid"),
+        (retention(json!({ "vat": "upfront", "percent": "5", "cap": "0" })), "retention.cap", "out_of_range"),
+        (
+            retention(json!({ "vat": "upfront", "percent": "5", "schedule": [{ "date": "soon", "percent": "50" }] })),
+            "retention.schedule.0.date",
+            "invalid_date",
+        ),
+        (
+            retention(json!({ "vat": "upfront", "percent": "5",
+                              "schedule": [{ "date": day(30), "percent": "60" }, { "date": day(60), "percent": "50" }] })),
+            "retention.schedule",
+            "out_of_range",
+        ),
+        (with("adjustments", json!(vec![allowance; 21])), "adjustments", "too_long"),
+        (reverse_charged, "adjustments.0.tax_category", "not_for_self_billing"),
+    ];
+    for (body, f, code) in cases {
+        let r = ceo.call("POST", &format!("{base}/invoices"), Some(body.clone())).await;
+        assert_eq!(field_err(&r, f).as_deref(), Some(code), "{f}: {}", r.1);
+    }
+    // Retention left off until released (on_release) is taken per tax category in proportion to the work certified
+    // there: 10% of 1,000 standard-rated (two lines) and 333.33 zero-rated is 133.33, 100.00 and the rest 33.33.
+    let work = |price: &str, category: &str| json!({ "description": "Works", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": category });
+    let mut retained = retention(json!({ "vat": "on_release", "percent": "10" }));
+    retained["lines"] = json!([work("600", "S"), work("400", "S"), work("333.33", "Z")]);
+    let r = ceo.ok("POST", &format!("{base}/invoices"), Some(retained)).await;
+    let held: Vec<(String, String)> = r["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["retention"] == true)
+        .map(|l| (l["tax_category"].as_str().unwrap().to_string(), l["unit_price"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(held, [("S".to_string(), "100.00".to_string()), ("Z".to_string(), "33.33".to_string())], "{r}");
+    assert_eq!(
+        (d(&r["totals"]["tax_exclusive"]), d(&r["totals"]["tax_total"])),
+        (Decimal::new(120000, 2), Decimal::new(4500, 2))
+    );
+
+    let first = ceo.ok("POST", &format!("{base}/invoices"), Some(draft.clone())).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", id(&first)), None).await;
+
+    // Another company's invoice, named on this company's credit note.
+    let (mut other, other_base, _) = owner(&app, &inbox).await;
+    let their_cust = customer(&mut other, &other_base).await;
+    let mut theirs = draft.clone();
+    theirs["customer_id"] = json!(their_cust);
+    let theirs = other.ok("POST", &format!("{other_base}/invoices"), Some(theirs)).await;
+    other.ok("POST", &format!("{other_base}/invoices/{}/issue", id(&theirs)), None).await;
+    let mut cn = ceo.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&first)), None).await;
+    let cn_url = format!("{base}/invoices/{}", id(&cn));
+    cn["credit_note"]["references"] = json!([{ "number": "INV-1" }]);
+    let r = ceo.call("PUT", &cn_url, Some(cn.clone())).await;
+    assert_eq!(field_err(&r, "credit_note.references.0.invoice_id").as_deref(), Some("required"), "{}", r.1);
+    cn["credit_note"]["references"] = json!(vec![json!({ "invoice_id": theirs["id"] }); 51]);
+    let r = ceo.call("PUT", &cn_url, Some(cn.clone())).await;
+    assert_eq!(field_err(&r, "credit_note.references").as_deref(), Some("too_long"), "{}", r.1);
+    cn["credit_note"]["references"] = json!([{ "invoice_id": theirs["id"] }]);
+    ceo.ok("PUT", &cn_url, Some(cn)).await;
+    let r = ceo.call("POST", &format!("{cn_url}/issue"), None).await;
+    assert_eq!(field_err(&r, "credit_note.references.0.invoice_id").as_deref(), Some("invalid"), "{}", r.1);
+    assert_eq!(ceo.ok("GET", &cn_url, None).await["status"], "draft", "nothing was issued");
+}

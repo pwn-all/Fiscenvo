@@ -878,6 +878,34 @@ async fn loans_final_settlement_and_experience_certificate() {
     assert_eq!((status, err["fields"]["leave_days"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
     let short = ceo.ok("POST", &p("payroll/settlements"), Some(json!({ "employee_id": nour["id"], "last_day": "2026-12-15", "reason": "resignation", "leave_days": "0" }))).await;
     assert_eq!(dec(&short["settlement"]["gratuity"]), Decimal::ZERO);
+    // A draft settlement is changed by making it again: no lines edited, no attendance taken.
+    let short_id = short["id"].as_str().unwrap();
+    for (method, path, body) in [
+        ("PUT", format!("payroll/runs/{short_id}"), json!({ "lines": [] })),
+        ("POST", format!("payroll/runs/{short_id}/attendance"), json!({ "employee_ids": [nour["id"]] })),
+    ] {
+        let (status, err) = ceo.call(method, &p(&path), Some(body)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("settlement_run")), "{path}");
+    }
+    // Another employee's loan is never recovered from this one's pay.
+    let feb = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2027-02" }))).await;
+    let feb_id = feb["id"].as_str().unwrap().to_string();
+    let (i, _) = line_of(&feb, &lina);
+    let theirs = json!({ "lines": [{ "employee_id": lid, "deduction_items": [{ "kind": "advance", "amount": "100", "loan_id": omar_loan["id"] }] }] });
+    let (status, err) = ceo.call("PUT", &p(&format!("payroll/runs/{feb_id}")), Some(theirs)).await;
+    assert_eq!(
+        (status, err["fields"][format!("lines.{i}.deduction_items.0.loan_id")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("not_found"))
+    );
+    ceo.ok("DELETE", &p(&format!("payroll/runs/{feb_id}")), None).await;
+    // An employee who owes an advance is kept, though no run paid them yet.
+    let sara =
+        ceo.ok("POST", &p("employees"), Some(person("Sara", "204", "IN", "2027-01-01", "5000", "0", None))).await;
+    let lent = json!({ "employee_id": sara["id"], "kind": "advance", "date": "2027-01-05", "amount": "1000", "instalment": "500",
+                       "start_month": "2027-02" });
+    ceo.ok("POST", &p("payroll/loans"), Some(lent)).await;
+    let (status, err) = ceo.call("DELETE", &p(&format!("employees/{}", sara["id"].as_str().unwrap())), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("employee_has_loans")));
 
     // --- The experience certificate: numbered, audited, for those who reach payroll only (it shows the wage) -------
     let path = p(&format!("people/{oid}/certificates"));
@@ -2119,4 +2147,189 @@ async fn restored_bank_files_keep_their_keys() {
         w.ceo.call("POST", &format!("{copy}/payroll/runs/{}/bank/submit", id_of("2026-05")), Some(sandbox())).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("sif_downloaded")));
     assert_eq!(w.ceo.ok("POST", &w.runs(&format!("{may}/bank/submit")), Some(sandbox())).await["status"], "processing");
+}
+
+/// A salary the bank returned belongs to a paid run and one of its employees and is never more than their net pay;
+/// what is paid again never more than came back. A bank line that takes over a payment recorded by hand gives it back
+/// when undone, and a run one line paid is not paid by a second. The assistant's payroll tools find the run by its
+/// month and the leaver by a name only one employee has.
+#[tokio::test]
+async fn returned_salaries_and_the_payroll_tools() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = w.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    w.ceo.ok("PUT", &p("ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = w
+        .ceo
+        .ok("POST", &p("tokens"), Some(json!({ "name": "Agent", "scope": "full", "expires_days": 30 })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut api = Browser::new(&w.ceo.app);
+    let mut tool = async |name: &str, args: Value| {
+        let rpc =
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+        let mut req = api.request("POST", "/mcp", &rpc.to_string(), false);
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let (status, v) = api.send(req).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        v["result"].clone()
+    };
+
+    // --- The tools: October by its month, approved; a leaver by a name only one employee has --------------------
+    let oct = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-10" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let summary = tool("get_payroll_summary", json!({ "month": "2026-10" })).await;
+    assert_eq!(
+        (summary["isError"].as_bool(), summary["structuredContent"]["id"].as_str()),
+        (Some(false), Some(oct.as_str())),
+        "{summary}"
+    );
+    assert_eq!(tool("get_payroll_summary", json!({ "month": "2026-01" })).await["isError"], true, "no run that month");
+    assert_eq!(tool("approve_payroll_run", json!({ "month": "2026-10" })).await["isError"], false);
+    assert_eq!(w.ceo.ok("GET", &w.runs(&oct), None).await["status"], "approved");
+    let both =
+        tool("create_final_settlement", json!({ "employee": "a", "last_day": "2026-12-31", "reason": "resignation" }))
+            .await;
+    assert_eq!(both["isError"], true, "Ravi Kumar and Lena Haddad: {both}");
+    let leaver = json!({ "employee": "lena", "last_day": "2026-12-31", "reason": "resignation", "leave_days": "0" });
+    let made = tool("create_final_settlement", leaver).await;
+    assert_eq!(
+        (made["isError"].as_bool(), made["structuredContent"]["kind"].as_str()),
+        (Some(false), Some("settlement")),
+        "{made}"
+    );
+    let found = tool("get_final_settlement", json!({ "employee": "Lena Haddad" })).await;
+    assert_eq!(found["structuredContent"]["id"], made["structuredContent"]["id"], "{found}");
+
+    // --- October paid by hand on 30 October; September approved, not paid ----------------------------------------
+    w.ceo.ok("POST", &w.runs(&format!("{oct}/paid")), Some(json!({ "date": "2026-10-30" }))).await;
+    let sep = approved_run(&mut w.ceo, &base, "2026-09").await;
+    let run = w.ceo.ok("GET", &w.runs(&oct), None).await;
+    let net: Decimal = dec(&run["totals"]["net"]);
+    let ravi = run["lines"].as_array().unwrap().iter().find(|l| l["name"] == "Ravi Kumar").unwrap().clone();
+    let (ravi_id, ravi_net) = (ravi["employee_id"].as_str().unwrap().to_string(), dec(&ravi["net"]));
+    let more = ravi_net + Decimal::ONE;
+    let acc = w.ceo.ok("POST", &p("bank/accounts"), Some(json!({ "name": "Salaries" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let csv = format!(
+        "Date,Description,Amount\n2026-10-31,WPS OCT,-{net}\n2026-11-01,WPS OCT AGAIN,-{net}\n2026-11-02,RETURN SEP,{ravi_net}\n\
+         2026-11-03,RETURN TOO MUCH,{more}\n2026-11-04,RETURN OCT,{ravi_net}\n2026-11-05,PAID AGAIN TOO MUCH,-{more}\n"
+    );
+    w.ceo
+        .ok("POST", &p(&format!("bank/accounts/{acc}/import")), Some(json!({ "content": csv, "filename": "s.csv" })))
+        .await;
+    let lines = w.ceo.ok("GET", &p(&format!("bank/transactions?account_id={acc}")), None).await;
+    let line = |text: &str| {
+        let l = lines["items"].as_array().unwrap().iter().find(|t| t["description"] == text);
+        l.unwrap_or_else(|| panic!("{text}: {lines}"))["id"].as_str().unwrap().to_string()
+    };
+    let matching = |text: &str| p(&format!("bank/transactions/{}/match", line(text)));
+    let run_link = |id: &str| json!({ "links": [{ "kind": "payroll_run", "id": id }] });
+    let back = |id: &str, employee: &str| json!({ "links": [{ "kind": "payroll_return", "id": id, "employee_id": employee }] });
+    let refused = async |b: &mut Browser, path: String, body: Value| {
+        let (status, err) = b.call("POST", &path, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        err["fields"]["links"].as_str().unwrap_or_default().to_string()
+    };
+
+    // The WPS line takes over the payment by hand; a second line cannot pay the run again; undone, the hand's is back.
+    w.ceo.ok("POST", &matching("WPS OCT"), Some(run_link(&oct))).await;
+    let paid = w.ceo.ok("GET", &w.runs(&oct), None).await;
+    assert_eq!((paid["status"].as_str(), paid["paid_on"].as_str()), (Some("paid"), Some("2026-10-31")));
+    assert_eq!(refused(&mut w.ceo, matching("WPS OCT AGAIN"), run_link(&oct)).await, "run_not_payable");
+    w.ceo.ok("POST", &p(&format!("bank/transactions/{}/reset", line("WPS OCT"))), Some(json!({}))).await;
+    let undone = w.ceo.ok("GET", &w.runs(&oct), None).await;
+    assert_eq!((undone["status"].as_str(), undone["paid_on"].as_str()), (Some("paid"), Some("2026-10-30")), "{undone}");
+
+    // Returned salaries: of a paid run, of one of its employees, at most what was paid; paid again at most what came back.
+    assert_eq!(refused(&mut w.ceo, matching("RETURN SEP"), back(&sep, &ravi_id)).await, "run_not_paid");
+    let stranger = uuid::Uuid::new_v4().to_string();
+    assert_eq!(refused(&mut w.ceo, matching("RETURN OCT"), back(&oct, &stranger)).await, "not_in_run");
+    assert_eq!(
+        refused(&mut w.ceo, matching("RETURN TOO MUCH"), back(&oct, &ravi_id)).await,
+        "allocations_must_equal_amount"
+    );
+    w.ceo.ok("POST", &matching("RETURN OCT"), Some(back(&oct, &ravi_id))).await;
+    assert_eq!(
+        refused(&mut w.ceo, matching("PAID AGAIN TOO MUCH"), back(&oct, &ravi_id)).await,
+        "allocations_must_equal_amount"
+    );
+}
+
+/// The cash forecast's payroll, late payers and moved documents: an approved run not paid yet goes out on its due
+/// day and every month after at its net (an estimate); with `delay` an open invoice comes in as late as its customer
+/// paid before; a document's date moved twice keeps the latest, and an item names only a document of the company.
+#[tokio::test]
+async fn the_cash_forecast_counts_payroll_and_late_payers() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = w.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date();
+    let day = |n: i64| (today + time::Duration::days(n)).to_string();
+    let month = format!("{}-{:02}", today.year(), u8::from(today.month()));
+    let run = approved_run(&mut w.ceo, &base, &month).await;
+    let net = dec(&w.ceo.ok("GET", &w.runs(&run), None).await["totals"]["net"]);
+    let url = p("ledger/reports/cash-forecast?months=3");
+    let f = w.ceo.ok("GET", &url, None).await;
+    let payroll: Vec<(String, Decimal)> = f["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["source"] == "payroll")
+        .map(|x| (x["label"].as_str().unwrap().to_string(), dec(&x["amount"])))
+        .collect();
+    assert_eq!(payroll.len(), 2, "{f}");
+    assert_eq!(payroll[0], (format!("Payroll {month}"), -net));
+    assert!(payroll[1].0.ends_with("(estimate)") && payroll[1].1 == -net, "{payroll:?}");
+
+    // Oasis paid its last invoice 10 days late: with `delay`, the open one is expected 10 days after its due date.
+    let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                           "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = w.ceo.ok("POST", &p("customers"), Some(customer)).await["id"].as_str().unwrap().to_string();
+    let mut issue = async |issued: String, due: String| {
+        let body = json!({ "kind": "invoice", "customer_id": customer, "issue_date": issued, "due_date": due, "currency": "AED",
+            "payment_means": "10", "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S",
+            "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
+        let id = w.ceo.ok("POST", &p("invoices"), Some(body)).await["id"].as_str().unwrap().to_string();
+        w.ceo.ok("POST", &p(&format!("invoices/{id}/issue")), None).await;
+        id
+    };
+    let paid = issue(day(-30), day(-20)).await;
+    issue(day(0), day(5)).await;
+    let payment = json!({ "date": day(-10), "amount": "1050", "method": "30" });
+    w.ceo.ok("POST", &p(&format!("invoices/{paid}/payments")), Some(payment)).await;
+    let receivable = |f: &Value| {
+        let r = f["flows"].as_array().unwrap().iter().find(|x| x["source"] == "receivable").cloned();
+        r.unwrap_or_else(|| panic!("{f}"))["date"].as_str().unwrap().to_string()
+    };
+    assert_eq!(receivable(&w.ceo.ok("GET", &url, None).await), day(5));
+    assert_eq!(receivable(&w.ceo.ok("GET", &format!("{url}&delay=true"), None).await), day(15));
+
+    // A bill's date moved twice: one item, the latest date; an item never names another company's document.
+    let bill = json!({ "date": day(0), "supplier_name": "Gulf Office Supplies", "supplier_country": "AE", "document_number": "GOS-1",
+                       "description": "Desks", "category": "office", "currency": "AED", "net_amount": "1000", "vat_amount": "50",
+                       "treatment": "standard", "recoverable_percent": "100", "due_date": day(10) });
+    let bill = w.ceo.ok("POST", &p("expenses"), Some(bill)).await["id"].as_str().unwrap().to_string();
+    for date in [day(20), day(25)] {
+        let moved = json!({ "document_id": bill, "date": date, "description": "Agreed with the supplier" });
+        w.ceo.ok("POST", &p("ledger/forecast-items"), Some(moved)).await;
+    }
+    let items = w.ceo.ok("GET", &p("ledger/forecast-items"), None).await;
+    let mine: Vec<&Value> = items.as_array().unwrap().iter().filter(|i| i["document_id"] == bill.as_str()).collect();
+    assert_eq!((mine.len(), mine[0]["date"].as_str()), (1, Some(day(25).as_str())), "{items}");
+    let stranger = json!({ "document_id": uuid::Uuid::new_v4(), "date": day(25), "description": "Someone else's" });
+    let (status, err) = w
+        .ceo
+        .call("PUT", &p(&format!("ledger/forecast-items/{}", mine[0]["id"].as_str().unwrap())), Some(stranger))
+        .await;
+    assert_eq!((status, err["fields"]["document_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let f = w.ceo.ok("GET", &url, None).await;
+    let payable = f["flows"].as_array().unwrap().iter().find(|x| x["source"] == "payable").unwrap().clone();
+    assert_eq!((payable["date"].as_str(), dec(&payable["amount"])), (Some(day(25).as_str()), Decimal::from(-1050)));
 }

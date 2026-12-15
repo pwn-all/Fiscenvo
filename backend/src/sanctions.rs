@@ -34,9 +34,11 @@ pub struct Listed {
 /// NFKC, no diacritics, Arabic letter forms folded, a small transliteration so Mohamed, Muhammad and
 /// Mohammed match, tokens sorted.
 pub fn name_key(s: &str) -> String {
-    let spaced = s.replace(['-', '\'', '’', 'ـ'], " ");
+    let spaced = s.replace(['-', '\'', '’'], " ").replace('ـ', ""); // the tatweel only stretches a word
     let folded = v::fold(&spaced);
-    let plain: String = folded.nfd().filter(|c| !('\u{0300}'..='\u{036f}').contains(c)).collect();
+    // NFD leaves hamza and madda as marks after their letter (أ is ا and U+0654): dropped with the harakat.
+    let mark = |c: &char| matches!(c, '\u{0300}'..='\u{036f}' | '\u{064b}'..='\u{065f}' | '\u{0670}');
+    let plain: String = folded.nfd().filter(|c| !mark(c)).collect();
     let shaped: String = plain.chars().map(arabic_form).collect();
     let mut tokens: Vec<String> = shaped.split_whitespace().map(transliterate).filter(|t| !t.is_empty()).collect();
     tokens.sort();
@@ -45,11 +47,9 @@ pub fn name_key(s: &str) -> String {
 
 fn arabic_form(c: char) -> char {
     match c {
-        'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
+        'ٱ' => 'ا',
         'ة' => 'ه',
         'ى' => 'ي',
-        'ؤ' => 'و',
-        'ئ' => 'ي',
         _ => c,
     }
 }
@@ -288,17 +288,16 @@ async fn company_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<(Uuid
 }
 
 async fn list_entries(st: &AppState, list: Uuid) -> AppResult<Vec<(Uuid, Listed)>> {
-    let rows = sqlx::query("SELECT id, name, name_key, dob, kind FROM sanctions_entries WHERE list_id = $1")
+    let rows = sqlx::query("SELECT id, name, dob, kind FROM sanctions_entries WHERE list_id = $1")
         .bind(list)
         .fetch_all(&st.db)
         .await?;
+    // The key from the name as `name_key` spells it now: a list imported before it changed matches the same way.
     Ok(rows
         .iter()
         .map(|r| {
-            (
-                r.get("id"),
-                Listed { name: r.get("name"), name_key: r.get("name_key"), dob: r.get("dob"), kind: r.get("kind") },
-            )
+            let name: String = r.get("name");
+            (r.get("id"), Listed { name_key: name_key(&name), name, dob: r.get("dob"), kind: r.get("kind") })
         })
         .collect())
 }
@@ -331,7 +330,7 @@ pub async fn screen(
     let found = best_match(name, dob, &listed);
     let (key, born) = (name_key(name), dob.map(|d| d.to_string()));
     let existing = sqlx::query(
-        "SELECT h.id, h.status, h.list_version, h.entry_id, h.deadline, h.data, e.name_key, e.dob FROM screening_hits h \
+        "SELECT h.id, h.status, h.list_version, h.entry_id, h.deadline, h.data, e.name, e.dob FROM screening_hits h \
          LEFT JOIN sanctions_entries e ON e.id = h.entry_id WHERE h.company_id = $1 AND h.kind = $2 AND h.contact_id = $3",
     )
     .bind(ctx.id)
@@ -341,7 +340,8 @@ pub async fn screen(
     .await?;
     let Some((entry, score)) = found else {
         if let Some(row) = existing {
-            let (k, d): (Option<String>, Option<Date>) = (row.get("name_key"), row.get("dob"));
+            let (k, d): (Option<String>, Option<Date>) =
+                (row.get::<Option<String>, _>("name").map(|n| name_key(&n)), row.get("dob"));
             if !entries.iter().any(|(_, e)| Some(&e.name_key) == k.as_ref() && e.dob == d) {
                 sqlx::query("DELETE FROM screening_hits WHERE id = $1")
                     .bind(row.get::<Uuid, _>("id"))
@@ -640,5 +640,56 @@ mod tests {
         let got = parse_list(xml, "un.xml");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].name_key, name_key("Muhammad Al-X"));
+    }
+
+    #[test]
+    fn arabic_spellings_of_one_name_match() {
+        // Hamza and madda forms of alef, taa marbuta, alef maqsura and hamza seats are one letter for screening.
+        assert_eq!(name_key("أحمد إبراهيم"), name_key("احمد ابراهيم"));
+        assert_eq!(name_key("فاطمة مصطفى"), name_key("فاطمه مصطفي"));
+        assert_eq!(name_key("مؤمن هانئ"), name_key("مومن هاني"));
+        // Harakat and the tatweel are not letters.
+        assert_eq!(name_key("مُحَمَّد السَّالِم"), name_key("محمد السالم"));
+        assert_eq!(name_key("محـــمد"), name_key("محمد"));
+        let listed =
+            Listed { name: "آمنة".into(), name_key: name_key("آمنة"), dob: None, kind: "person".into() };
+        assert_eq!(best_match("امنه", None, std::slice::from_ref(&listed)).map(|(_, s)| s), Some(1.0));
+        assert_eq!((jaro("", "amna"), jaro("abc", "xyz"), jaro("amna", "amna")), (0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn an_xlsx_list_is_read_and_a_zip_bomb_is_not() {
+        use std::io::Write;
+        let xlsx = |parts: &[(&str, &[u8])]| {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, bytes) in parts {
+                let deflated =
+                    zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+                w.start_file(*name, deflated).unwrap();
+                w.write_all(bytes).unwrap();
+            }
+            w.finish().unwrap().into_inner()
+        };
+        let shared =
+            br#"<sst><si><t>Name</t></si><si><t>DOB</t></si><si><r><t>Ivan </t></r><r><t>Petrov</t></r></si></sst>"#;
+        let sheet = br#"<worksheet><sheetData>
+            <row><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row>
+            <row><c t="s"><v>2</v></c><c><v>1970-03-01</v></c></row>
+            <row><c t="inlineStr"><is><t>Acme Front LLC</t></is></c></row>
+            <row><c t="inlineStr"><is><t> </t></is></c><c><v>1980-01-01</v></c></row>
+            <row></row>
+        </sheetData></worksheet>"#;
+        let book = xlsx(&[("xl/sharedStrings.xml", shared), ("xl/worksheets/sheet1.xml", sheet)]);
+        let got: Vec<(String, Option<Date>)> =
+            parse_list(&book, "consolidated.xlsx").into_iter().map(|l| (l.name, l.dob)).collect();
+        let born = Date::from_calendar_date(1970, time::Month::March, 1).unwrap();
+        assert_eq!(got, [("Ivan Petrov".to_string(), Some(born)), ("Acme Front LLC".to_string(), None)]);
+        // Without a name column, or a sheet, it lists nobody; a part unpacking to more than 64 MB is refused.
+        let unnamed =
+            br#"<worksheet><sheetData><row><c t="inlineStr"><is><t>Person</t></is></c></row></sheetData></worksheet>"#;
+        assert!(parse_list(&xlsx(&[("xl/worksheets/sheet1.xml", unnamed)]), "x.xlsx").is_empty());
+        assert!(parse_list(&xlsx(&[("xl/sharedStrings.xml", shared)]), "x.xlsx").is_empty());
+        let bomb = vec![b' '; (64 << 20) + 1];
+        assert!(parse_xlsx(&xlsx(&[("xl/worksheets/sheet1.xml", &bomb)])).is_err());
     }
 }

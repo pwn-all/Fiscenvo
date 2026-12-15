@@ -14,7 +14,8 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
 - **Printed where the customer pays.** While it is open, the customer's invoices carry its IBAN as their bank
   details: on the PDF and as the e-invoice's payee account (`PayeeFinancialAccount`, IBT-084, with payment means 30),
   with the bank and BIC of the account it pays into. The IBAN is fixed on each invoice when it is issued, so later
-  changes never alter an issued invoice. Invoices in another currency than the virtual account's keep the company's
+  changes never alter an issued invoice; an e-invoice the provider refused takes it again when it is corrected and
+  resubmitted ([E-INVOICING.md](E-INVOICING.md#correcting-a-refused-e-invoice)), with the seller's other details. Invoices in another currency than the virtual account's keep the company's
   own bank details. The customer's statements (PDF, XLSX, CSV, email and the monthly run) say "Pay to IBAN …" for
   the currency of the virtual account.
 - **Receipts matched to the customer.** A bank line (from a bank feed or an imported statement file) whose text

@@ -376,6 +376,18 @@ async fn web_shop_paid_through_stripe() {
     let won = check_books(&mut kamal, &base, &today, "dispute won", Expect::default()).await;
     assert_eq!(owed(&won), (Decimal::ZERO, Decimal::ZERO));
     assert_eq!(d(&kamal.get(&sold).await["totals"]["due"]), Decimal::ZERO);
+
+    // Never more than the charge paid: a dispute won again, or a chargeback beyond the charge, is left for review and
+    // the invoice and the books stay as they were.
+    balance.lock().unwrap().push(dispute(14, "dispute_reversal", 157_500));
+    balance.lock().unwrap().push(dispute(15, "dispute", -200_000));
+    assert_eq!(kamal.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 0);
+    assert_eq!(d(&kamal.get(&sold).await["totals"]["due"]), Decimal::ZERO);
+    let lines = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}&status=unmatched")).await;
+    let review = lines["items"].as_array().unwrap().iter().filter(|l| l["reference"] == "pi_2").count();
+    assert_eq!(review, 2, "{lines}");
+    let kept = check_books(&mut kamal, &base, &today, "disputes beyond the charge", Expect::default()).await;
+    assert_eq!(owed(&kept), (Decimal::ZERO, Decimal::ZERO));
 }
 
 #[tokio::test]
