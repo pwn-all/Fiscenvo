@@ -81,7 +81,15 @@
 	let filed = $state({ reference: '', filed_at: uaeToday(), paid_at: '', accept_changes: false });
 	let filedErrors = $state<Record<string, string>>({});
 
-	function apply(next: Filing) {
+	/** Shows `next`, the return as stored after a request. `sent`: the form when the request left (saved then, or the
+	 * body a save sent). What was typed while it was pending stays on the form, unsaved, as long as the return can be
+	 * edited: a reload (a save, a classification, a confirmation) never takes back what was typed meanwhile. */
+	function apply(next: Filing, sent = loaded) {
+		if (f && sent && JSON.stringify(body()) !== sent && canWrite() && (next.status === 'open' || next.status === 'in_review')) {
+			f = next;
+			loaded = sent;
+			return;
+		}
 		stockpile = next.stockpile?.map((r) => ({ ...r })) ?? [];
 		f = next;
 		const a: Record<string, string> = { ...next.adjustments };
@@ -207,7 +215,7 @@
 	// and checked (its missing name, date or amount refused, not lost).
 	const typed = {
 		foreign: (x: ForeignSource) => !!(x.country || x.income?.trim() || x.tax_paid?.trim() || x.evidence?.trim()),
-		income: (x: ParticipationIncome) => !!(x.date || x.amount?.trim()),
+		income: (x: ParticipationIncome) => !!(x.participation || x.kind || x.date || x.amount?.trim()),
 		ip: (x: IpAsset) => !!(x.name.trim() || x.overall_income?.trim() || x.qualifying_expenditure?.trim() || x.overall_expenditure?.trim() || x.records_kept)
 	};
 	/** Rows of `list` typed in but missing what every such row needs: `{ "ct.<name>.<i>.<field>": "required" }`. */
@@ -265,7 +273,8 @@
 	 * another member, its figures moved by the books) is shown as it is now, to be reviewed before trying again. */
 	function refused(e: unknown) {
 		toastError(e);
-		if (e instanceof ApiError && e.error === 'filing_changed') get<Filing>(base).then(apply, () => {});
+		// All of it, edits typed since included: kept, they would go back over the other member's change.
+		if (e instanceof ApiError && e.error === 'filing_changed') get<Filing>(base).then((x) => apply(x, ''), () => {});
 	}
 
 	/** Saves the form: `true` when saved. */
@@ -281,7 +290,7 @@
 			...(kind === 'ct'
 				? {
 						...rdErrors(ctIn.rd, (v) => isDecimal(decimalInput(v), 2)),
-						...missing('participation_income', ctIn.participation_income, (x) => [...(x.participation ? [] : ['participation']), ...(x.date ? [] : ['date']), ...(x.amount?.trim() ? [] : ['amount'])]),
+						...missing('participation_income', ctIn.participation_income, (x) => [...(x.participation ? [] : ['participation']), ...(x.kind ? [] : ['kind']), ...(x.date ? [] : ['date']), ...(x.amount?.trim() ? [] : ['amount'])]),
 						...missing('ip_assets', ctIn.ip_assets, (x) => (x.name.trim() ? [] : ['name']))
 					}
 				: {})
@@ -294,7 +303,8 @@
 		corrErrors = {};
 		try {
 			// With the version shown: a return another member saved since is not overwritten (`409 filing_changed`).
-			apply(await put<Filing>(base, { ...body(), revision: f?.revision }));
+			const sent = body();
+			apply(await put<Filing>(base, { ...sent, revision: f?.revision }), JSON.stringify(sent));
 			toast(t('common.saved'));
 			return true;
 		} catch (e) {
@@ -768,7 +778,7 @@
 							<Icon name="check" size={18} />{t('fw.approve')}
 						</button>
 					{/if}
-					{#if isAdmin() && f.status === 'approved' && provider === 'http'}
+					{#if isAdmin() && f.status === 'approved' && provider !== 'manual'}
 						<button class="btn primary" onclick={submit} disabled={!!busy}>
 							<Icon name="send" size={18} />{t('fw.submit')}
 						</button>

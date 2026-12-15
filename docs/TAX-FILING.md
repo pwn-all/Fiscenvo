@@ -962,8 +962,13 @@ member (the customer's TRN is the group's or that member's own) is issued out of
 e-invoicing until 31 December 2028 (MoF E-invoicing Guidelines §6.3.3); a purchase from another member is saved only
 as out of scope (`422 treatment: out_of_scope`). The date of supply decides on both sides: an invoice issued after
 joining for a supply made before is taxed, and a purchase invoice dated before joining is recovered whenever it is
-received. A credit or debit note follows the invoice it corrects, so one for a sale made before joining keeps its VAT;
-a supplier's note charging VAT is for a supply made outside the group and adjusts input tax as any note does. The day before a member joins and its last
+received. A credit or debit note follows the invoice it corrects as the return reads that invoice, so one for a sale
+made before joining keeps its VAT, and one for an invoice issued or booked before the registration was recorded but
+dated in the membership is out of scope like that invoice; a note of an invoice not in the books goes by that invoice's
+date. A supplier's note charging VAT is for a supply made outside the group and adjusts input tax as any note does.
+The same rule decides a sale a sister member raised under self-billing ([E-INVOICING.md](E-INVOICING.md#self-billed-by-your-customers)),
+and, without a registration recorded here, a company whose profile holds the group's TRN (*We are a member of a VAT
+group*) treats a customer with that TRN as another member. The day before a member joins and its last
 day end its tax year (Art. 55(4)(b)-(c)) for partial exemption and the capital assets scheme.
 
 **The return.** Only the representative prepares, approves and files the group's returns: a member's own return for
@@ -1271,7 +1276,8 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   return before it is due (item 10(3) of 2021, 10(1) of 2026), before the years counted from the due date begin:
   nothing under either rule without an audit notice. The fixed penalty for an incorrect return (item 10) is not
   estimated. A submission dated before 28 June 2021 (the 2017 schedule) is refused (`422 submitted_on:
-  out_of_range`).
+  out_of_range`). Recording the submission shows the penalty for the day entered first (`GET …/disclosures/:id?submitted_on=`):
+  an earlier day may fall under the earlier rule or other months, and that is what is booked.
 - **Workflow.** Accountants prepare and change drafts; owners and admins approve and record the submission (EmaraTax
   reference and date): it is final from then on. *Approve* saves the form as shown first (an approved disclosure
   changed on screen goes back to draft) and then asks, so what is approved is what was on screen. An approval keeps

@@ -538,8 +538,9 @@ async fn carried_in(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Op
 }
 
 /// A disclosure as the API shows it: its figures before and after, the difference and how the law routes it, the
-/// deadline, the penalty, and the payment due once submitted.
-async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value> {
+/// deadline, the penalty (one not submitted yet: as submitting it on `on` would record it, else today), and the payment
+/// due once submitted.
+async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored, on: Option<Date>) -> AppResult<Value> {
     let (before, due, end) = base(st, ctx, d).await?;
     let after = match (&d.data.figures, d.status.as_str()) {
         (Some(f), "submitted") => f.clone(),
@@ -553,7 +554,7 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
     let rd_overused: Vec<Value> =
         rd_overused.iter().map(|(p, a)| json!({ "period_start": p.to_string(), "amount": a })).collect();
     let h = filings::holidays(&st.db, ctx.id).await?;
-    let on = d.submitted_on.unwrap_or_else(filings::today);
+    let on = d.submitted_on.or(on).unwrap_or_else(filings::today);
     let assessed = d.data.assessment_on.as_deref().and_then(v::parse_date);
     let penalty = penalty(&d.kind, difference, due, on, d.data.audit_notified, assessed);
     let paid = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, filings::today())
@@ -714,7 +715,7 @@ pub fn routes() -> Router<AppState> {
 async fn list_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let mut out = Vec::new();
     for d in load_all(&st, &ctx).await?.iter().rev() {
-        out.push(to_json(&st, &ctx, d).await?);
+        out.push(to_json(&st, &ctx, d, None).await?);
     }
     Ok(Json(json!(out)))
 }
@@ -727,18 +728,39 @@ async fn list_return(
     let start = v::parse_date(&start).ok_or_else(AppError::not_found)?;
     let mut out = Vec::new();
     for d in load_all(&st, &ctx).await?.iter().filter(|d| d.kind == kind && d.period_start == start).rev() {
-        out.push(to_json(&st, &ctx, d).await?);
+        out.push(to_json(&st, &ctx, d, None).await?);
     }
     Ok(Json(json!(out)))
 }
 
+#[derive(Deserialize)]
+struct ReadQ {
+    submitted_on: Option<String>,
+}
+
+/// `?submitted_on=`: the penalty as recording the submission on that day would (`submit`), shown before it is recorded.
 async fn read(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<ReadQ>,
 ) -> AppResult<Json<Value>> {
     let d = load_one(&st, &ctx, id).await?;
-    Ok(Json(to_json(&st, &ctx, &d).await?))
+    let on = match q.submitted_on.as_deref().filter(|_| d.status != "submitted") {
+        Some(day) => Some(submission_day(&d, day).map_err(|code| AppError::field("submitted_on", code))?),
+        None => None,
+    };
+    Ok(Json(to_json(&st, &ctx, &d, on).await?))
+}
+
+/// The day a disclosure may be recorded as submitted on: a date from the day its error was known to today, and not
+/// before 28 June 2021 (the 2017 penalty schedule, which `penalty` does not model).
+fn submission_day(d: &Stored, day: &str) -> Result<Date, &'static str> {
+    match v::parse_date(day) {
+        None => Err("invalid_date"),
+        Some(x) if x > filings::today() || x < d.aware_on || x < crate::tax_account::RULE_2021 => Err("out_of_range"),
+        Some(x) => Ok(x),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -865,7 +887,7 @@ async fn create(
     .await?;
     tx.commit().await?;
     let d = load_one(&st, &ctx, id).await?;
-    Ok((StatusCode::CREATED, Json(to_json(&st, &ctx, &d).await?)).into_response())
+    Ok((StatusCode::CREATED, Json(to_json(&st, &ctx, &d, None).await?)).into_response())
 }
 
 /// Writes `d`'s status, dates and data only over the version it was read at, and takes the new version: of two
@@ -909,7 +931,7 @@ async fn update(
     save(&mut tx, &ctx, &mut d).await?;
     ctx.audit_tx(&mut tx, "disclosure.updated", json!({ "disclosure_id": id })).await?;
     tx.commit().await?;
-    Ok(Json(to_json(&st, &ctx, &d).await?))
+    Ok(Json(to_json(&st, &ctx, &d, None).await?))
 }
 
 async fn remove(
@@ -950,7 +972,7 @@ async fn approve(
     if d.status == "submitted" {
         return Err(AppError::conflict("conflict", "A submitted disclosure is final"));
     }
-    let shown = reviewed(&to_json(&st, &ctx, &d).await?);
+    let shown = reviewed(&to_json(&st, &ctx, &d, None).await?);
     unchanged(&ctx, &d, &req.revision, Some(&shown))?;
     if d.status == "approved" && d.data.approved_figures.as_deref() == Some(&approval(&shown)) {
         return Err(AppError::conflict("conflict", "It is approved as it stands"));
@@ -962,7 +984,7 @@ async fn approve(
     save(&mut tx, &ctx, &mut d).await?;
     ctx.audit_tx(&mut tx, "disclosure.approved", json!({ "disclosure_id": id })).await?;
     tx.commit().await?;
-    Ok(Json(to_json(&st, &ctx, &d).await?))
+    Ok(Json(to_json(&st, &ctx, &d, None).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -988,14 +1010,9 @@ async fn submit(
     }
     let mut e = Errors::default();
     e.text("reference", req.reference.trim(), 1, 60);
-    let on = v::parse_date(&req.submitted_on);
-    match on {
-        None => e.add("submitted_on", "invalid_date"),
-        // Before 28 June 2021 the 2017 penalty schedule applied, which `penalty` does not model.
-        Some(x) if x > filings::today() || x < d.aware_on || x < crate::tax_account::RULE_2021 => {
-            e.add("submitted_on", "out_of_range")
-        }
-        _ => {}
+    let on = submission_day(&d, &req.submitted_on);
+    if let Err(code) = on {
+        e.add("submitted_on", code);
     }
     e.finish()?;
     let on = on.expect("validated");
@@ -1010,7 +1027,7 @@ async fn submit(
     if d.status != "approved" {
         return Err(AppError::conflict("disclosure_changed", "This disclosure was changed meanwhile; reload it"));
     }
-    let shown = reviewed(&to_json(&st, &ctx, &d).await?);
+    let shown = reviewed(&to_json(&st, &ctx, &d, None).await?);
     unchanged(&ctx, &d, &req.revision, Some(&shown))?;
     if d.data.approved_figures.as_deref() != Some(&approval(&shown)) {
         return Err(AppError::conflict(
@@ -1075,7 +1092,7 @@ async fn submit(
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(to_json(&st, &ctx, &d).await?))
+    Ok(Json(to_json(&st, &ctx, &d, None).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -1121,7 +1138,7 @@ async fn assess(
     save(&mut tx, &ctx, &mut d).await?;
     ctx.audit_tx(&mut tx, "disclosure.assessed", json!({ "disclosure_id": id })).await?;
     tx.commit().await?;
-    Ok(Json(to_json(&st, &ctx, &d).await?))
+    Ok(Json(to_json(&st, &ctx, &d, None).await?))
 }
 
 #[derive(Deserialize)]
@@ -1138,7 +1155,7 @@ async fn export(
     Query(q): Query<ExportQuery>,
 ) -> AppResult<Response> {
     let d = load_one(&st, &ctx, id).await?;
-    let doc = to_json(&st, &ctx, &d).await?;
+    let doc = to_json(&st, &ctx, &d, None).await?;
     let format = q.format.as_deref().unwrap_or("json");
     let key = crate::return_file::key(&st.db).await?;
     let name = format!("VD-{}-{}-{}", d.kind.to_uppercase(), d.period_start, d.id.simple());
