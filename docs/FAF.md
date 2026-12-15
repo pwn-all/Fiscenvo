@@ -92,7 +92,9 @@ SupplyValueAED, VATValueAED, TaxCode, Country, FCYCode, SupplyFCY, VATFCY.
   as invoice number, `EX`, `ZR` or `OS` by its treatment, [TAX-FILING.md](TAX-FILING.md#income-outside-invoices)),
   then the corrections of earlier returns to output figures (`OA`; boxes 3 and 6, and input tax `IA`, are in the
   purchase listing), dated on the last day of the return reporting them, numbered `Correction <period>`
-  ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)).
+  ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)): those of the returns whose last day is in the
+  file's dates, so a period split into two files on the day a VAT group member joined or left has them, and
+  `box7_not_in_faf`, once, in the file of its last part.
 - Last, the VAT due again on bad debts recovered in the period: one `SR` row each, the customer and invoice number of
   the invoice written off, dated on the payment, a value of 0.00 and the VAT, as box 1 has it. The relief itself is in
   the return's adjustment column, which the listing does not carry ([TAX-FILING.md](TAX-FILING.md#bad-debt-relief)).
@@ -162,8 +164,8 @@ The check and the download return the same summary:
 | File | The generated file, read back, follows Appendix 5: the start and end markers in order, the number of fields of every row, each value's data type (String[n] lengths, `DD-MM-YYYY` dates, Decimal[14,2] amounts, Long counts) and footer totals and counts that add up to the rows. |
 
 The return figures are computed live for the period, from the same documents as the VAT return
-page and the corrections of earlier returns reported in the returns of the period, before any manual
-adjustments.
+page and the corrections of earlier returns reported in the returns whose last day is in the dates, before any
+manual adjustments.
 
 The file check is the output control of the FTA checklist ("notify users when the FAF is not
 generated correctly"): each problem names the file line, the FTA field and what is wrong

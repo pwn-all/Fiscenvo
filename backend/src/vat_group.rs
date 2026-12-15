@@ -122,6 +122,25 @@ impl Group {
         cuts
     }
 }
+/// A company's days in its VAT group: its membership in the registration and the group periods filed for it
+/// (`vat_group_periods`), which a restored company keeps without the registration; with `true` for the representative,
+/// whose own returns are the group's. A member's other days are its own: its own returns report them, the group is the
+/// taxable person receiving its purchases only on these (supplier checks, `verification::Assessor`).
+pub(crate) async fn days(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Vec<(Date, Date)>, bool)> {
+    let mut days: Vec<(Date, Date)> =
+        sqlx::query_as("SELECT period_start, period_end FROM vat_group_periods WHERE company_id = $1")
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?;
+    let g = load(st, ctx).await?;
+    if let Some(m) = g.as_ref().and_then(|g| g.member(ctx.id))
+        && let Some(joined) = v::parse_date(&m.joined)
+    {
+        days.push((joined, m.left.as_deref().and_then(v::parse_date).unwrap_or(Date::MAX)));
+    }
+    Ok((days, g.is_some_and(|g| g.representative == ctx.id)))
+}
+
 /// The dates of VAT period `p` an FTA Audit File of company `id` covers (`participants_whole`): a member's own days of
 /// a period it joined or left within (`Member::outside`); the representative's period split on each day a member
 /// joined or left within it, one file each.
@@ -171,7 +190,8 @@ pub(crate) struct Share {
     /// only; its own capital assets scheme entries and wash-up of the period stay its own (`filings::residual_bills`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left: bool,
-    /// The other members' purchases of its days (`verification::GroupSupply`): its own checks count them.
+    /// The other members' purchases in the group of its days and the 12 months before them (`verification::GroupSupply`):
+    /// its own checks of its days in the group count them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supplies: Vec<crate::verification::GroupSupply>,
 }

@@ -858,7 +858,8 @@ return (and in the ledger of its date); their reversal is reported on the credit
 *reversed* (`reversal: true`), and the years are then adjusted again as they end on the asset's use, never in a
 period before the credit note. In the example, a credit note on 10 August 2026 leaves the April to June 2026 return at
 −700,000 and puts +600,000 in box 9 of July to September 2026. A credit note for part of the price changes nothing,
-and one that would change a scheme entry dated in a closed period is refused (`409 period_locked`). Sales taken back
+and one that would change a scheme entry dated in a closed period is refused (`409 period_locked`), a VAT group
+member's years the group's filed return adjusted included (filing it closes the period in the member). Sales taken back
 before this rule keep what they showed; a sale made before it and taken back after is reversed the same way (its
 treatment is read from the asset's scheme).
 
@@ -927,17 +928,26 @@ days only (the group's stay open until the group's return is filed). The member'
 its own return of its days. The input tax changes of the member's bills (unpaid six months, paid
 again, the cash limit, deferral and release) follow the same days: the group's return reports those dated in the
 member's days in the group, its own return the others. A deferral of input VAT until verified follows the setting and
-the filed returns of the side whose days hold the purchase's tax point (the release, of the side whose days hold the
-next period's first day), so the member's own return filed for its days does not decide its purchases in the group. A member that would join and leave within one period is refused
+the filed returns of the side whose days hold the purchase's tax point, so the member's own return filed for its days
+does not decide its purchases in the group; its release is on the first day of the next period's part still open on
+which the checks are complete (or no longer required), whichever part's return is filed first. A member's own filed
+return also holds only the input tax changes of its own days: one dated in its days in the group is the group's to
+report, never a sign that an older return left it out. The member's tax calendar, its return and the return's export
+show the days its own return reports (`reporting_start`, `reporting_end`); the period keeps its first day as its name
+and address. A member that would join and leave within one period is refused
 (`422 left: same_period`), as its own return would be two pieces. The FTA Audit File still covers dates no member
 joined or left within (`409 vat_group_membership_changed`: split them on that day).
 
 **Supplier verification.** The group is one taxable person (Executive Regulation Art. 12): the value of supplies
 received from a supplier that decides which checks FTA Decision 13/2026 asks for (the AED 10,000 exception's AED
 100,000 test of Art. 6(2), the AED 375,000 of Art. 3(4)) counts every member's purchases from it (by its TRN) in their
-membership, for a member's purchases of its days in the group. The group's return reads them with each member's key
-or grant, once per return; approving it keeps the other members' purchases of the period in each member's share, so
-the member's own books, purchase screens and supplier list count them too (before approval they count its own).
+membership, for a member's purchases of its days in the group; a member's own purchases before it joined or after it
+left were received by it, not the group, and count only for its own days outside the group (Executive Regulation
+Art. 12(1)(e)). The group's return reads them with each member's key or grant, once per return; approving it keeps
+the other members' purchases in the group of the period and of the 12 months before it in each member's share (each
+counted once), so the member's own books, purchase screens and supplier list count them too (before approval they
+count its own). A member restored from a backup, without the registration, keeps its days in the group from the
+group periods filed for it, for these counts and for which of its filed returns held a bill's input tax changes.
 
 **Deferring unverified input VAT.** The group is one taxable person: the representative's setting
 ([Deferring unverified input VAT](#deferring-unverified-input-vat)) decides every member's days in the group. It is
@@ -987,12 +997,18 @@ Regulation Art. 55(4)(c)) and its input tax is no longer the representative's (A
 registered in the group), so its new purchases are apportioned at its own percentage; a purchase from its time in the group keeps what
 the group recovered, which is what Art. 54(2) and 55(7) take back or recover again. The tax year that ends as it
 leaves was the group's: the group's wash-up at the end of its own tax year takes the member's purchases of those days,
-and the member's own first return reports no wash-up of that year, nor do its books post one (the representative's own
-return does when the group ends with it). A member that left before that later group wash-up keeps its share of it
+and the member's own first return reports no wash-up of that year, nor do its books post one (when the group ends
+with it, the group's final return reports it: below). A member that left before that later group wash-up keeps its share of it
 too: approving the group's return reads it with its owner's key or grant like the other members and seals the
 adjustments of its purchases from its days in the group into it (`left`), which its books post on the day the group's
 return reports them (its own capital assets scheme entries and its own wash-up of the year after it left stay its
-own). The group's return shows that share as entered (it reads the books of its members of the period only), and the
+own, by the days of its purchases: a year that starts the day after it left within a period is its own). Once the
+group's return reporting a tax year's wash-up is approved, a member's books post their share of it and never their
+own wash-up of that year as well, whatever day their share is reported on (a share deferred until verified, on its
+release) and also when the group has no wash-up (an FTA-approved alternative method). A group ends with its
+representative: the group is deregistered (Art. 11(1)(d)), so its last tax year ends that day and its final return
+washes it up on that day (Art. 55(4)(a)), every member's purchases of its days in, shared over them as above; the
+representative's own next return does not again. The group's return shows that share as entered (it reads the books of its members of the period only), and the
 member's own return of those days as booked by another return (entered, negative). Group periods approved before
 this was kept show each member's own figures until the group's return is approved again (a filed one stays as filed).
 
@@ -1345,11 +1361,17 @@ Decree-Law Art. 54 (bis) lets the FTA deny what was not verified; the setting ma
   purchase: while the purchase is still deferred on the day the wash-up is reported, its share waits with it. The
   return reporting the wash-up leaves it out (`recovery.annual.deferred`, in box 9's adjustment), the return holding
   the purchase's release reports it (`recovery.released`), and the books keep it in 7260 until that day. A VAT group
-  does the same by purchase (each member's share is posted on the release day).
+  does the same by purchase (each member's share is posted on the release day). Only the supplier's part of the share
+  waits: the part of a purchase's residual reverse-charge VAT is the buyer's own and is reported with the wash-up. A
+  purchase whose own return recovers nothing of it (residual input tax at 0% that period) is still recorded as
+  deferred, at nil (`input_vat.changes`, reason `deferred`, and `released` on its release), so its share of the
+  wash-up waits for its checks once that return is filed. A group's last wash-up (the group ended) has no later
+  group return: a share of it still deferred then is released by hand (a voluntary disclosure of the group's final
+  return).
 - A bill the [cash limit](#cash-payments) took at its tax point (to be paid in cash above AED 100,000) claims its
   input tax on the day it is paid another way: the deferral starts that day, the two returns that can release it are
-  that one's and the next, and from then the bill is listed as unverified (`input_tax_supplier_unverified`) in the
-  return of its tax point while that is open.
+  that one's and the next, and the bill is listed as unverified (`input_tax_supplier_unverified`) in the return of
+  that day, which claims its input tax, not in its tax point's.
 - Checks `input_tax_deferred` and `input_tax_released` list the purchases; the return shows the totals.
 
 Nothing changes for a company that never switched it on. A check completed for a period whose books are closed but

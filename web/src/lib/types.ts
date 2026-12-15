@@ -1013,6 +1013,9 @@ export type FilingSummary = {
 	state: FilingState;
 	/** A filed return in the FTA account: what it still owes (absent before the account existed). */
 	outstanding?: string | null;
+	/** A VAT group member's own return of a period it joined or left within: the days it reports. */
+	reporting_start?: string;
+	reporting_end?: string;
 };
 export type FilingNotice = { code: string; date: string };
 /** The VAT registration thresholds over the last 12 months (B097). */
@@ -1206,6 +1209,9 @@ export type Filing = {
 	kind: FilingKind;
 	period_start: string;
 	period_end: string;
+	/** A VAT group member's own return of a period it joined or left within: the days it reports. */
+	reporting_start?: string;
+	reporting_end?: string;
 	due_date: string;
 	status: FilingStatus;
 	checklist: ChecklistItem[];

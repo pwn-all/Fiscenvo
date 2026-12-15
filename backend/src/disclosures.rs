@@ -402,7 +402,8 @@ pub(crate) fn shown(out: &mut Value, r: &crate::corporate_tax::Result) {
 /// difference in the taxpayer's favour; `next_return` up to AED 10,000 (a later return may correct it).
 /// As a return's own corrections are routed (`filings::correction_checks`): supplies moved between emirates (their VAT
 /// nets to nil) need a disclosure whatever else changes; a nil box 4 or 5 row is no error. Without a return left to take
-/// it (`return_left`: `no_return_left`), up to AED 10,000 is a disclosure too (Art. 10(1)(b)(2)).
+/// it (`return_left`: `no_return_left`), tax understated by up to AED 10,000 is a disclosure too (Art. 10(1)(b)(2));
+/// no difference is none.
 pub fn route(kind: &str, difference: Decimal, rows: &[Row], return_left: bool) -> &'static str {
     let emirates: Vec<&Row> = rows.iter().filter(|r| r.box_id.starts_with('1') && r.box_id.len() == 2).collect();
     let moved = kind == "vat"
@@ -415,7 +416,7 @@ pub fn route(kind: &str, difference: Decimal, rows: &[Row], return_left: bool) -
         "required"
     } else if difference < Decimal::ZERO {
         "optional"
-    } else if !return_left {
+    } else if !return_left && difference > Decimal::ZERO {
         "required"
     } else {
         "next_return"
@@ -1169,6 +1170,9 @@ mod tests {
         // Deregistered, its final return filed: no return is left to take AED 10,000.
         assert_eq!(route("vat", d("10000.00"), &[row("1b", "1")], false), "required");
         assert_eq!(route("vat", d("-500"), &[row("1b", "-1")], false), "optional");
+        // Art. 10(1) is about payable tax understated: no difference, nothing to disclose, as `submit` answers.
+        assert_eq!(route("vat", Decimal::ZERO, &[row("1b", "0")], false), "next_return");
+        assert_eq!(route("vat", d("0.01"), &[row("1b", "0.2")], false), "required");
     }
 
     #[test]

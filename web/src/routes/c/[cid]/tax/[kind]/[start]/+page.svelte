@@ -387,7 +387,7 @@
 				<div class="stack tight">
 					<h1>{title}</h1>
 					<p class="muted">
-						{t('tx.period', { from: date(f.period_start), to: date(f.period_end) })} · {t('tx.due', { date: date(f.due_date) })}
+						{t('tx.period', { from: date(f.reporting_start ?? f.period_start), to: date(f.reporting_end ?? f.period_end) })} · {t('tx.due', { date: date(f.due_date) })}
 					</p>
 				</div>
 				<div class="row">

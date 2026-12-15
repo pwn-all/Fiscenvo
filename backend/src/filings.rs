@@ -685,7 +685,8 @@ struct Deferred {
 /// - Its own return takes it when the checks were complete by that return's due date (`verified`), and always once
 ///   that return is filed without deferring it.
 /// - The second eligible period can take it if still open and verified by its due date, or on its
-///   first day if verification is no longer required. A later recovery needs a voluntary disclosure.
+///   first day if verification is no longer required; split by a VAT group membership (a day the FTA set), the part
+///   still open from that day. A later recovery needs a voluntary disclosure.
 ///
 /// `on_at(day)`: checks are required under the setting that day; `filed(day)`: what the filed return reporting `day`
 /// deferred and released (a VAT group member's days in the group follow the representative's setting and returns, the
@@ -714,12 +715,22 @@ fn deferral_window<'a>(
     }
     // Art. 55(2), VATP017 p. 4: only the immediately following return can still recover it.
     let next = vat_period(cal, vat_period(cal, received).end.next_day()?);
-    let release = if next.start <= own.start || filed(next.start).is_some() {
-        None
-    } else if !on_at(next.start) {
-        Some(next.start)
-    } else {
-        verified.filter(|d| *d <= next.due).map(|d| d.clamp(next.start, next.end))
+    if next.start <= own.start {
+        return Some((tp, None));
+    }
+    // A VAT group member's next period may be split on a day the FTA set, each part its side's return (`filed`, `on_at`):
+    // the release is the first day of a part still open on which the checks are no longer required, or by which they
+    // were completed (by the next return's due date), whichever return is filed first.
+    let done = verified.filter(|d| *d <= next.due).map(|d| d.clamp(next.start, next.end));
+    let mut day = next.start;
+    let release = loop {
+        if filed(day).is_none() && (!on_at(day) || done.is_some_and(|v| v <= day)) {
+            break Some(day);
+        }
+        match day.next_day().filter(|d| *d <= next.end) {
+            Some(d) => day = d,
+            None => break None,
+        }
     };
     Some((tp, release))
 }
@@ -916,7 +927,6 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;
-    inp.unverified = crate::verification::at_risk(st, ctx, &inp.expenses, filer.map(|f| f.2)).await?;
     // Input tax changes of bills of any age dated in the period, 12 months of cash payments. An older purchase that
     // cannot be read leaves them out and is listed (`expense_unreadable`); the period's own stop the return (`inputs`).
     // shortcut: reads every purchase up to the period's end; keep a plaintext "settled on" day to read only the bills
@@ -924,6 +934,16 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     let (history, unreadable) = expenses::load_readable(st, ctx, p.end).await?;
     (inp.history, inp.unreadable) =
         (history.into_iter().filter(|e| e.imported.is_none() && !internal(e)).collect(), unreadable);
+    // The purchases whose input tax the return claims: a bill the cash limit took claims it in the return of the day it
+    // is paid another way (`cash_released_on`), not in its tax point's.
+    let claimed: Vec<StoredExpense> = inp
+        .expenses
+        .iter()
+        .filter(|e| !e.data.cash_blocked())
+        .chain(inp.history.iter().filter(|e| e.data.cash_released_on().is_some_and(|d| p.start <= d && d <= p.end)))
+        .cloned()
+        .collect();
+    inp.unverified = crate::verification::at_risk(st, ctx, &claimed, filer.map(|f| f.2)).await?;
     let windows = Box::pin(deferrals(st, ctx, filer)).await?;
     for e in &mut inp.history {
         e.deferral = windows.get(&e.id).copied();
@@ -1045,7 +1065,7 @@ pub(crate) async fn snapshot(
     } else {
         Box::pin(vat_inputs(st, ctx, &p, None)).await?
     };
-    let stored = stored_returns(&st.db, ctx, "vat", start, end).await?;
+    let stored = stored_returns(&st.db, ctx, "vat", (start, end), true).await?;
     let mut corrections: Vec<(Date, Correction)> =
         stored.iter().flat_map(|(to, data)| data.corrections.iter().map(|c| (*to, c.clone()))).collect();
     // Voluntary disclosures submitted in the dates: their rows are reported on their submission day (B095).
@@ -1080,7 +1100,7 @@ pub(crate) async fn corrections_of(
     start: Date,
     end: Date,
 ) -> AppResult<Vec<(Date, Correction)>> {
-    let stored = stored_returns(&st.db, ctx, kind, start, end).await?;
+    let stored = stored_returns(&st.db, ctx, kind, (start, end), false).await?;
     Ok(stored.into_iter().flat_map(|(to, data)| data.corrections.into_iter().map(move |c| (to, c))).collect())
 }
 
@@ -1165,7 +1185,7 @@ pub(crate) async fn ensure_uncorrected(
             .await?;
     let same = |p: &str| v::parse_date(p).is_some_and(|d| d >= start && d <= end.unwrap_or(start));
     for (_, data) in
-        stored_returns(tx, ctx, &disclosure.kind, start.next_day().expect("period start"), Date::MAX).await?
+        stored_returns(tx, ctx, &disclosure.kind, (start.next_day().expect("period start"), Date::MAX), false).await?
     {
         if data.corrections.iter().any(|c| same(&c.period) && disclosure.data.rows.iter().any(|r| r.box_id == c.box_id))
             || data.ct_errors.iter().any(|c| same(&c.period))
@@ -1176,22 +1196,30 @@ pub(crate) async fn ensure_uncorrected(
     Ok(())
 }
 
-/// Returns wholly in the range, with the last day of each.
+/// Returns wholly in the range, with the last day of each; `reported`: those whose last day is in it (the day their
+/// return-level figures, corrections and box 7, are reported on: an audit file of part of a period has them once), a
+/// VAT group member's own return of the days before it joined within a period ending the day before
+/// (`filed_vat_periods`).
 async fn stored_returns<'a>(
     db: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
     ctx: &CompanyCtx,
     kind: &str,
-    start: Date,
-    end: Date,
+    (start, end): (Date, Date),
+    reported: bool,
 ) -> AppResult<Vec<(Date, FilingData)>> {
     let rows = sqlx::query(
-        "SELECT period_start, period_end, data FROM filings WHERE company_id = $1 AND kind = $4 \
-         AND period_start >= $2 AND period_end <= $3 ORDER BY period_start",
+        "SELECT period_start, period_end, data FROM ( \
+           SELECT f.period_start, f.data, CASE WHEN $5 THEN NULL ELSE f.period_start END AS first_day, \
+                  CASE WHEN $5 AND c.vat_group_from > f.period_start AND c.vat_group_from <= f.period_end \
+                       THEN c.vat_group_from - 1 ELSE f.period_end END AS period_end \
+           FROM filings f JOIN companies c ON c.id = f.company_id WHERE f.company_id = $1 AND f.kind = $4) r \
+         WHERE coalesce(first_day, period_end) >= $2 AND period_end <= $3 ORDER BY period_start",
     )
     .bind(ctx.id)
     .bind(start)
     .bind(end)
     .bind(kind)
+    .bind(reported)
     .fetch_all(db)
     .await?;
     let mut out = Vec::new();
@@ -1234,8 +1262,11 @@ pub(crate) async fn residual_bills(
             r.windows.push((share.start, share.end));
         }
     }
+    // Its own filed returns report its own days only: a change on a day in its group was the group's to report.
     if let Some((_, filed)) = &returned {
-        flag_legacy(cal, docs.expenses, filed, &mut r, |_, _| true);
+        let (days, representative) = crate::vat_group::days(st, ctx).await?;
+        let own = |_: &StoredExpense, d: Date| representative || !days.iter().any(|(a, b)| *a <= d && d <= *b);
+        flag_legacy(cal, docs.expenses, filed, &mut r, own);
     }
     Ok(r)
 }
@@ -1253,7 +1284,7 @@ async fn returned(
         return Ok(None);
     };
     let (mut frozen, mut filed) = (BTreeMap::new(), BTreeMap::new());
-    for (end, data) in stored_returns(&st.db, ctx, "vat", vat_period(cal, first).start, Date::MAX).await? {
+    for (end, data) in stored_returns(&st.db, ctx, "vat", (vat_period(cal, first).start, Date::MAX), false).await? {
         let Some(a) = data.approved else { continue };
         let percent = a.figures["recovery"]["percent"].as_str().and_then(|v| v.parse().ok()).unwrap_or_default();
         frozen.insert(end, percent);
@@ -1406,6 +1437,20 @@ fn vat_figures(
                 .map(move |c| (e, c))
         })
         .collect();
+    // A purchase deferred until verified of which the return recovers nothing now (residual input tax at 0%): its hold
+    // and its release are recorded all the same, at nil, as its share of the year's wash-up waits with it
+    // (`recovery::deferred_shares`; `deferred_of` reads them once filed).
+    for e in &inp.history {
+        let (Some(w), p) = (e.deferral, inp.history_days.get(&e.id).unwrap_or(&inp.period)) else { continue };
+        for (day, reason) in [(Some(w.from), "deferred"), (w.until, "released")] {
+            if let Some(date) = day.filter(|d| p.start <= *d && *d <= p.end)
+                && !changes.iter().any(|(x, c)| x.id == e.id && c.reason == reason)
+            {
+                let (box9, box10, suspended, cost) = (zero(), zero(), zero(), zero());
+                changes.push((e, expenses::InputVatChange { date, reason, box9, box10, suspended, cost }));
+            }
+        }
+    }
     changes.sort_by_key(|(e, c)| (c.date, e.id));
     let (auto9, auto10) = changes.iter().fold((zero(), zero()), |(a, b), (_, c)| (a + c.box9, b + c.box10));
     // Income booked straight from a bank line, by its treatment (docs/TAX-FILING.md "Income outside invoices").
@@ -3218,8 +3263,8 @@ async fn group_inputs(
     }
     let me = g.member(ctx.id).ok_or_else(|| AppError::conflict("vat_group_changed", "Review VAT group membership"))?;
     let mut all = vat_inputs(st, ctx, p, Some((ctx, me, &supplies))).await?;
-    // The wash-up each member's books post at its own figures where the group reports none (`members_adjustment`), with
-    // the shares of its own earlier wash-ups released from deferral.
+    // The wash-up each member's books post at its own figures, of its own tax years only (the one that ended the day
+    // before it joined: `recovery::Settings::group_year`), with the shares of those released from deferral.
     let own = |r: &Option<Box<recovery::Figures>>| {
         r.as_ref()
             .map_or(Decimal::ZERO, |r| r.annual.as_ref().map_or(Decimal::ZERO, recovery::Annual::total) + r.released)
@@ -3228,7 +3273,8 @@ async fn group_inputs(
     // Whose each pooled purchase and asset is: what a member keeps of the return (`Share`).
     let mut whose: std::collections::HashMap<Uuid, Uuid> = Default::default();
     let cal = require_settings(st, ctx).await?;
-    let s = recovery::load(st, ctx).await?;
+    // The representative's partial exemption settings over every member's documents: the group's own tax years.
+    let s = recovery::Settings { as_group: true, ..recovery::load(st, ctx).await? };
     // Whose each purchase is: the group's return reports a member's changes only while it is one.
     let mut owner = std::collections::HashMap::new();
     if let Some(me) = g.member(ctx.id) {
@@ -3353,9 +3399,6 @@ async fn group_inputs(
     // The yearly adjustments the return reports, shared over the members' purchases and assets: their books post the
     // group's figures (`recovery::postings_net_of_assets`), so the reconciliation finds nothing left to explain.
     let adjustments = recovery::group_adjustments(&s, &cal, &docs, p.start, p.end);
-    if adjustments.iter().any(|a| !a.capital) {
-        members_adjustment = Decimal::ZERO; // each member's own wash-up of that day gives way to the group's
-    }
     // What the members of this return keep posts in the books it reads (`shares`); a member that left before it keeps
     // the share of its purchases from its days in too, which its own books post outside them (entered here, and in its
     // own return's reconciliation, `vat_inputs`).
@@ -3368,8 +3411,10 @@ async fn group_inputs(
     let new = |id: Uuid| {
         let days = g.member(id).and_then(|m| m.part(p)).unwrap_or(*p);
         let (recovered, adjustments, deferred, released) = Default::default();
-        let mine =
-            |x: &&crate::verification::GroupSupply| x.company != id && days.start <= x.date && x.date <= days.end;
+        // The 12 months before its first day too: a purchase in the group counts in the supplies it receives then
+        // (`verification::Assessor::load_in` counts each once).
+        let since = crate::verification::year_before(days.start);
+        let mine = |x: &&crate::verification::GroupSupply| x.company != id && since <= x.date && x.date <= days.end;
         let supplies = supplies.iter().filter(mine).cloned().collect();
         let left = departed.contains(&id);
         crate::vat_group::Share {
@@ -3646,7 +3691,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     let open_books = f.kind == "ct"
         && f.status == "filed"
         && books_closed_until(&st.db, ctx.id).await?.is_none_or(|d| d < f.period.end);
-    Ok(json!({
+    let mut out = json!({
         "kind": f.kind, "period_start": f.period.start.to_string(), "period_end": f.period.end.to_string(),
         "due_date": f.period.due.to_string(), "status": f.status,
         "offer_close_books": open_books.then(|| f.period.end.to_string()),
@@ -3664,7 +3709,9 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         "filing": f.data.filing,
         "vat_accounts": vat_accounts,
         (f.kind.as_str()): shown,
-    }))
+    });
+    reporting_days(&mut out, &f.period, &inp.period);
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -4158,6 +4205,15 @@ fn summary(kind: &str, p: &Period, status: &str, today: Date, outstanding: Optio
     })
 }
 
+/// The days a member's own return of a period it joined or left within reports (`own_days`), beside the period that
+/// names it, when they differ: what its calendar, the return and its export show.
+fn reporting_days(out: &mut Value, p: &Period, days: &Period) {
+    if (days.start, days.end) != (p.start, p.end) {
+        out["reporting_start"] = json!(days.start.to_string());
+        out["reporting_end"] = json!(days.end.to_string());
+    }
+}
+
 async fn overview(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     Ok(Json(overview_data(&st, &ctx).await?))
 }
@@ -4576,7 +4632,12 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
             }
             p.due = filed_due(stored.map(|(status, due)| (status.as_str(), *due)), p.due);
             let owed = crate::tax_account::outstanding(&account, kind, p.start);
-            out.push(summary(kind, &p, stored.map_or("open", |(status, _)| status.as_str()), today, owed));
+            let mut row = summary(kind, &p, stored.map_or("open", |(status, _)| status.as_str()), today, owed);
+            let me = group.as_ref().filter(|g| g.representative != ctx.id).and_then(|g| g.member(ctx.id));
+            if let Some(days) = me.filter(|_| kind == "vat").and_then(|m| m.outside(&p).ok().flatten()) {
+                reporting_days(&mut row, &p, &days);
+            }
+            out.push(row);
         }
         out
     };
@@ -5676,7 +5737,9 @@ async fn export_json(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Valu
         "generated_at": rfc3339(OffsetDateTime::now_utc()),
         "taxpayer": { "legal_name": profile.legal_name, "trn": profile.trn, "ct_trn": profile.ct_trn, "tin": profile.tin,
                       "excise_trn": if f.kind == "excise" { excise::load_profile(st, ctx).await?.trn } else { None } },
-        "period": { "start": rendered["period_start"], "end": rendered["period_end"], "due": rendered["due_date"] },
+        // The days the return reports: a member's own return of a period it joined or left within, its own days.
+        "period": { "start": rendered.get("reporting_start").unwrap_or(&rendered["period_start"]),
+                    "end": rendered.get("reporting_end").unwrap_or(&rendered["period_end"]), "due": rendered["due_date"] },
         "currency": "AED",
         "status": rendered["status"],
         "approved": rendered["approved"],
@@ -6646,6 +6709,22 @@ mod tests {
         let window = |day: Date| deferral_window(&cal, day, day, id, None, |d| d >= joined, mine, None);
         assert_eq!(window(date!(2026 - 11 - 20)), Some((date!(2026 - 11 - 20), None)));
         assert_eq!(window(date!(2026 - 11 - 10)), None);
+        // Its next period split on a day the FTA set: released in the part still open, whichever part was filed first.
+        // The side of the days to 15 February (the group's when the member left that day, its own when it joined the
+        // next) deferred it in Q4 and filed its part of Q1 releasing nothing; verified on 10 March.
+        let q4 = Deferred { deferred: [(id, Decimal::ONE)].into(), ..Default::default() };
+        let first = std::collections::HashMap::from([
+            (date!(2026 - 10 - 01), q4),
+            (date!(2027 - 01 - 01), Deferred::default()),
+        ]);
+        let second = std::collections::HashMap::new();
+        let cut = date!(2027 - 02 - 15);
+        let filed = |d: Date| (if d <= cut { &first } else { &second }).get(&vat_period(&cal, d).start);
+        let split = |verified: Date| deferral_window(&cal, tp, tp, id, Some(verified), |_| true, filed, None);
+        assert_eq!(split(date!(2027 - 03 - 10)), Some((tp, Some(date!(2027 - 03 - 10)))));
+        assert_eq!(split(date!(2027 - 02 - 01)), Some((tp, Some(date!(2027 - 02 - 16)))), "from its first day");
+        assert_eq!(split(date!(2027 - 04 - 20)), Some((tp, Some(date!(2027 - 03 - 31)))), "by Q1's due date");
+        assert_eq!(split(date!(2027 - 04 - 29)), Some((tp, None)));
     }
 
     #[test]
