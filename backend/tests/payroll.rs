@@ -2429,3 +2429,28 @@ async fn imported_deductions_survive_editing_without_another_pension() {
     }
     assert_eq!(saved["employer_costs"], draft["employer_costs"]);
 }
+
+#[tokio::test]
+async fn employee_deletion_waits_for_a_new_advance() {
+    let Some(mut w) = Wps::new().await else { return };
+    let employees = w.ceo.ok("GET", &format!("{}/employees", w.base), None).await;
+    let employee = employees[0]["id"].as_str().unwrap();
+    let advance = json!({ "employee_id": employees[1]["id"], "kind": "advance", "date": "2026-04-10",
+        "amount": "5000", "instalment": "500", "start_month": "2026-04" });
+    let loan = w.ceo.ok("POST", &format!("{}/payroll/loans", w.base), Some(advance)).await;
+    // Keep an uncommitted loan on this employee. Its foreign key holds the employee until commit.
+    let mut tx = w.db.begin().await.unwrap();
+    sqlx::query("UPDATE employee_loans SET employee_id = $1::uuid WHERE id = $2::uuid")
+        .bind(employee)
+        .bind(loan["id"].as_str().unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let url = format!("{}/employees/{employee}", w.base);
+    let ((status, err), ()) = tokio::join!(w.ceo.call("DELETE", &url, None), async {
+        common::wait_blocked(&w.db, 1, "FROM employees WHERE id = $1 AND company_id = $2").await;
+        tx.commit().await.unwrap();
+    });
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("employee_has_loans")));
+    assert_eq!(tb_of(&mut w.ceo, &w.base, "2026-04-30", "accrual").await["1460"], Decimal::from(5000));
+}

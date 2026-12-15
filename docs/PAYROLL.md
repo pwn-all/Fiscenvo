@@ -38,8 +38,8 @@ offboarding links to the [final settlement](#final-settlement) for the last work
 4. **Mark as paid** with the payment date, or match the WPS transfer on the bank statement to the run
    ([BANK.md](BANK.md#payroll-runs-and-returned-salaries)).
 
-Only draft runs can be edited or deleted. Employees who appear in a run, or who have attendance or leave
-records, cannot be deleted; set their last working day instead.
+Only draft runs can be edited or deleted. Employees with any run, loan, advance, attendance or leave
+record cannot be deleted. Set their last working day instead.
 
 **Attendance.** A draft run lists what each employee's approved attendance timesheets suggest: overtime
 pay (variable pay), unpaid leave and absence (unpaid leave days, in the WPS file) and half-pay sick days

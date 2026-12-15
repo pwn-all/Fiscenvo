@@ -158,11 +158,7 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
     crate::filings::ensure_unlocked(&st.db, ctx.id, last).await?;
     let mut tx = ctx.begin(&st.db).await?;
     // One settlement per employee: a second request waits here, then sees the first one's.
-    sqlx::query("SELECT 1 FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&mut *tx)
-        .await?;
+    super::lock_employee(&mut tx, ctx, id).await?;
     let runs = super::load_runs(st, ctx).await?;
     if runs.iter().any(|r| r.data.settlement.as_ref().is_some_and(|s| s.employee_id == id)) {
         return Err(AppError::conflict("settlement_exists", "This employee already has a final settlement"));

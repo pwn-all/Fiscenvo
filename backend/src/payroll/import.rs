@@ -379,7 +379,7 @@ pub async fn import_register(
     // Serialise with attendance applications, including a new register with no draft row to lock.
     let mut tx = ctx.begin_exclusive(&st.db).await?;
     let covered = data.lines.iter().map(|l| (l.employee_id, start)).collect();
-    for other in super::load_runs(&st, &ctx).await?.iter().filter(|r| r.month > start) {
+    for other in super::load_runs_in(&mut *tx, &ctx).await?.iter().filter(|r| r.month > start) {
         super::check_attendance(&other.data.lines, &covered)?;
     }
     for x in new_employees {
@@ -390,6 +390,7 @@ pub async fn import_register(
             .execute(&mut *tx)
             .await?;
     }
+    super::keep_employees(&mut tx, &ctx, &data.lines.iter().map(|l| l.employee_id).collect::<Vec<_>>()).await?;
     // Replace a draft; an approved or paid run (also one approved meanwhile) is never touched.
     let replaced = sqlx::query(
         "DELETE FROM payroll_runs WHERE company_id = $1 AND month = $2 AND status = 'draft' AND kind = 'regular'",

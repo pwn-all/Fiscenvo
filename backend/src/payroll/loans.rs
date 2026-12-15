@@ -295,11 +295,11 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, d: &mut LoanData) -> AppResult
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Input<LoanIn>) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
     let employee = req.employee_id.ok_or_else(|| AppError::field("employee_id", "required"))?;
-    super::load_employee(&st, &ctx, employee).await.map_err(|_| AppError::field("employee_id", "not_found"))?;
     checked(&st, &ctx, &mut req.data).await?;
     crate::filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&req.data.date).expect("checked")).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    super::keep_employees(&mut tx, &ctx, &[employee]).await?;
     sqlx::query("INSERT INTO employee_loans (id, company_id, employee_id, data) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(ctx.id)

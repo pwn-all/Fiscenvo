@@ -771,11 +771,15 @@ fn decode_run(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Run> {
 }
 
 async fn load_runs(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Run>> {
+    load_runs_in(&st.db, ctx).await
+}
+
+async fn load_runs_in<'e>(db: impl sqlx::PgExecutor<'e>, ctx: &CompanyCtx) -> AppResult<Vec<Run>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {RUN_COLUMNS} FROM payroll_runs WHERE company_id = $1 ORDER BY month DESC, kind, created_at"
     )))
     .bind(ctx.id)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?;
     rows.iter().map(|r| decode_run(ctx, r)).collect()
 }
@@ -1159,6 +1163,7 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     }
     let (id, data) = (Uuid::now_v7(), RunData { lines, ..Default::default() });
     let mut tx = ctx.begin(&st.db).await?;
+    keep_employees(&mut tx, ctx, &data.lines.iter().map(|l| l.employee_id).collect::<Vec<_>>()).await?;
     let updated_at: OffsetDateTime = sqlx::query_scalar(
         "INSERT INTO payroll_runs (id, company_id, month, status, data) VALUES ($1, $2, $3, 'draft', $4) \
          ON CONFLICT (company_id, month) WHERE kind = 'regular' DO NOTHING RETURNING updated_at",
@@ -2144,18 +2149,50 @@ async fn delete_employee(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Sealed run lines have no foreign key. Protect the employees until the new records are visible to deletion.
+async fn keep_employees(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+    let found =
+        sqlx::query("SELECT id FROM employees WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR KEY SHARE")
+            .bind(ctx.id)
+            .bind(ids)
+            .fetch_all(conn)
+            .await?;
+    if found.len() != ids.len() {
+        return Err(AppError::field("employee_id", "not_found"));
+    }
+    Ok(())
+}
+
+async fn lock_employee(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT 1 FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    Ok(())
+}
+
 /// Deletes an employee (with their HR documents), unless they have payroll history: those are kept for the
 /// records, with an end date. Payroll and People (HR) both delete through here.
 pub(crate) async fn remove_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
-    load_employee(st, ctx, id).await?;
-    if load_runs(st, ctx).await?.iter().any(|r| r.data.lines.iter().any(|l| l.employee_id == id)) {
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_employee(&mut tx, ctx, id).await?;
+    if load_runs_in(&mut *tx, ctx).await?.iter().any(|r| r.data.lines.iter().any(|l| l.employee_id == id)) {
         return Err(AppError::conflict(
             "employee_has_payroll",
             "Employees with payroll history cannot be deleted; set an end date",
         ));
     }
     // A loan's payout is in the books.
-    if !loans::load(st, ctx, Some(id)).await?.is_empty() {
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM employee_loans WHERE employee_id = $1 AND company_id = $2)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?
+    {
         return Err(AppError::conflict(
             "employee_has_loans",
             "Employees with loans or advances cannot be deleted; set an end date",
@@ -2168,7 +2205,7 @@ pub(crate) async fn remove_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -
              OR EXISTS (SELECT 1 FROM attendance_timesheets WHERE employee_id = $1)",
     )
     .bind(id)
-    .fetch_one(&st.db)
+    .fetch_one(&mut *tx)
     .await?;
     if timed {
         return Err(AppError::conflict(
@@ -2183,8 +2220,9 @@ pub(crate) async fn remove_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -
     )
     .bind(id)
     .bind(ctx.id)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
