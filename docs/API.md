@@ -1426,7 +1426,7 @@ type Expense = ExpenseInput & {
   cash_blocked: boolean;        // the cash limit took its input tax at its tax point (recoverable_vat_aed is 0)
   // how the input tax the bill recovered changes after its tax point (`box9`, and `box10` for the reverse charge), each
   // in box 9's adjustment column of the return of `date` (TAX-FILING.md "Unpaid bills and cash payments"); future days
-  // while unpaid are what will happen unless it is paid by then
+  // while unpaid are what will happen unless it is paid by then. Residual VAT appears in the return's input_vat.
   input_vat_changes: { date: string; reason: "unpaid" | "bad_debt" | "paid" | "cash"; box9: string; box10: string;
                        suspended: string; cost: string }[];
   // `reversal`, `corrects`, `payments` and `bad_debt_notice` are set by the server only (ignored in a body)
@@ -1737,7 +1737,7 @@ type Filing = {
     // Bills whose input tax changed on a day of the period after their tax point (unpaid six months after the due
     // date, a supplier's write-off notice, paid later, the cash limit), all in box 9's adjustment column (`box9` of what
     // box 9 recovered, `box10` of the reverse charge's), and the input tax the cash limit took from the period's
-    // purchases (TAX-FILING.md "Unpaid bills and cash payments"). Present only when there is one.
+    // purchases. Includes residual VAT at the original period's percentage (TAX-FILING.md "Unpaid bills and cash payments").
     input_vat?: { box9: string; box10: string; cash_blocked_vat: string;
                   changes: { expense_id: string; date: string; reason: string; box9: string; box10: string }[] };
     // Within an e-commerce reporting window (TAX-FILING.md "E-commerce supplies by emirate"): each emirate's two rows,
@@ -1880,7 +1880,7 @@ reference are sealed, the dates plaintext.
 | PUT | `/api/companies/:cid/disclosures/:id` | as POST | accountant+ | `Disclosure` (an approved one goes back to draft; `409 submitted`) |
 | DELETE | `/api/companies/:cid/disclosures/:id` | – | accountant+ | `204` (`409 submitted`) |
 | POST | `/api/companies/:cid/disclosures/:id/approve` | – | admin+ | draft → `approved` |
-| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on}` | admin+ | approved → `submitted`, final; books it and puts its tax in the FTA account (`422 reference`, `submitted_on: invalid_date | out_of_range` before `aware_on` or after today; `409 period_locked` on a closed day; `409 no_difference` when it changes nothing the FTA needs, `409 already_corrected` if a later return including a draft already corrects that period and box) |
+| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on}` | admin+ | Finalises the disclosure and records the tax difference in the FTA account. A change to Corporate Tax can be submitted even when credits keep the payable at zero. Errors include `422 reference`, `422 submitted_on` (invalid date, before `aware_on` or after today), `409 period_locked`, `409 no_difference` and `409 already_corrected` if a later return including a draft already corrects that period and box. |
 | GET | `/api/companies/:cid/disclosures/:id/export?format=json\|csv\|xlsx\|pdf` | – | all (Tax) | sealed file |
 
 `rows`: `[{box, amount, vat, note}]`, 1 to 50; VAT boxes 1a–1g, 2–7, 9, 10 (no VAT on 4 and 5), Excise 1–5 and 7,
@@ -1896,7 +1896,7 @@ type Disclosure = {
   submitted_on: string | null; payment_due: string | null;   // 20 Business Days after the submission
   rows: { box: string; amount: string; vat: string; note: string }[]; reason: string; audit_notified: boolean;
   notes: string | null; book_to: string | null; reference: string | null; approved: { by: string; at: string } | null;
-  before: object; after: object;    // the figures previously declared and corrected
+  before: object; after: object;    // previously declared and corrected figures, including recalculated CT credits in `ct_result`
   difference: string; route: "required" | "optional" | "next_return";
   penalty: { months: number; audit: boolean; amount: string };   // 1% a month or part, 15% more after an audit notice
   outstanding: string | null; paid: boolean;

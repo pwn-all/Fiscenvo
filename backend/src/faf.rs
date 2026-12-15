@@ -779,7 +779,7 @@ async fn build_for(
 
     // 4. General ledger.
     let (gl, ledger, [accrual, postings]) =
-        gl_table(st, ctx, from, to, group.map(|(_, members)| members.as_slice())).await?;
+        gl_table(st, ctx, from, to, group.map(|(_, members)| (members.as_slice(), &snap.residual))).await?;
     out += &gl;
 
     // Reconciliation with the VAT return of the same dates and with the trial balance.
@@ -904,14 +904,18 @@ async fn gl_table(
     ctx: &CompanyCtx,
     from: Date,
     to: Date,
-    members: Option<&[CompanyCtx]>,
+    group: Option<(&[CompanyCtx], &crate::recovery::Residual)>,
 ) -> AppResult<(String, Value, [Vec<ledger::Posting>; 2])> {
+    let members = group.map(|(members, _)| members);
     let (mut g_debit, mut g_credit, mut g_count) = (Decimal::ZERO, Decimal::ZERO, 0usize);
     let mut gl = Vec::new();
     let (mut all, mut held, mut balanced) = (vec![], vec![], true);
     for (i, ctx) in members.unwrap_or(std::slice::from_ref(ctx)).iter().enumerate() {
         let prefix = if members.is_some() { format!("M{}-", i + 1) } else { String::new() };
-        let books = Books::load(st, ctx).await?;
+        let mut books = Books::load(st, ctx).await?;
+        if let Some((_, residual)) = group {
+            books.group_residual(residual);
+        }
         let basis = ledger::settings(st, ctx).await?.basis;
         let postings = books.postings(basis);
         // Reversed purchases too: the General Ledger keeps their entries and the reversal.

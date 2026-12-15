@@ -1321,6 +1321,11 @@ impl StoredExpense {
         self.data.paid().iter().filter_map(|p| v::parse_date(&p.date)).max()
     }
 
+    /// For lock checks include potential residual changes even before the period's rate is known.
+    fn vat_dates_at_risk(&self) -> Vec<InputVatChange> {
+        self.input_vat_changes_with((self.data.totals().residual_vat_aed, Decimal::ZERO))
+    }
+
     /// How the input tax a bill recovered at its tax point changes later, each change in the return of its day (docs/
     /// TAX-FILING.md "Unpaid bills and cash payments"). Derived from the bill's payments, due date and notice every
     /// time, never stored, so working a return out again never repeats one:
@@ -1333,10 +1338,13 @@ impl StoredExpense {
     ///   it back under, takes the input tax back or recovers it on its day (Art. 54(3)).
     ///
     /// Each happens on the tax point at the earliest.
-    // shortcut: only input tax the bill recovers itself (box 9 and 10) is followed; residual input tax (partial
-    // exemption) is recovered at its period's percentage and is not taken back. Add it with that percentage when a
-    // company with exempt supplies needs it.
     pub fn input_vat_changes(&self) -> Vec<InputVatChange> {
+        self.input_vat_changes_with(Default::default())
+    }
+
+    /// The return and accrual books also know how much residual VAT the original period
+    /// recovered in boxes 9 and 10 (Executive Regulation Arts. 54(2), 55(7), VATP017).
+    pub(crate) fn input_vat_changes_with(&self, residual: (Decimal, Decimal)) -> Vec<InputVatChange> {
         let d = &self.data;
         // A reversed bill keeps its changes: the reversal undoes them on their own days (`ledger::derive`). A purchase
         // paid when bought changes only while its input tax is deferred until verified (`deferral`, box 9 only).
@@ -1348,7 +1356,7 @@ impl StoredExpense {
             return Vec::new();
         }
         let Some(tp) = d.tax_point() else { return Vec::new() };
-        let (mut v9, mut v10) = (Decimal::ZERO, Decimal::ZERO);
+        let (mut v9, mut v10) = residual;
         for p in d.split() {
             let vat = p.totals().recoverable_vat_aed;
             match (p.treatment.as_str(), p.customs.as_str()) {
@@ -2189,7 +2197,7 @@ pub(crate) fn posting_dates(data: &ExpenseData, imported: Option<Date>) -> Vec<D
         .into_iter()
         .flat_map(|b| crate::ledger::expense_postings(&e, b))
         .map(|p| p.date);
-    posted.chain(e.input_vat_changes().into_iter().map(|c| c.date)).chain(data.tax_point()).collect()
+    posted.chain(e.vat_dates_at_risk().into_iter().map(|c| c.date)).chain(data.tax_point()).collect()
 }
 
 /// An expense's payment fields: when it was paid, how, and from which bank account (its ledger code).
@@ -2276,15 +2284,25 @@ pub(crate) async fn plan_bill(
 /// The dates of the ledger entries (either basis) and VAT return adjustments that differ between two versions of a
 /// purchase.
 pub(crate) fn changed_dates(old: &StoredExpense, new: &StoredExpense) -> Vec<Date> {
-    let entries = |e: &StoredExpense| -> std::collections::BTreeSet<(Date, &'static str, String)> {
-        [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
-            .into_iter()
-            .flat_map(|b| crate::ledger::expense_postings(e, b))
-            .map(|p| (p.date, p.source, format!("{:?}", p.lines)))
-            .chain(e.input_vat_changes().into_iter().map(|c| (c.date, "input_vat", format!("{c:?}"))))
-            .collect()
-    };
-    entries(old).symmetric_difference(&entries(new)).map(|e| e.0).collect()
+    // Count each basis separately. Equal instalments on the same day are distinct ledger entries.
+    let mut counts = std::collections::BTreeMap::new();
+    for (e, sign) in [(old, -1), (new, 1)] {
+        for (i, basis) in [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash].into_iter().enumerate() {
+            for p in crate::ledger::expense_postings(e, basis) {
+                *counts.entry((p.date, i, p.source, format!("{:?}", p.lines))).or_insert(0) += sign;
+            }
+        }
+        for c in e.vat_dates_at_risk() {
+            *counts.entry((c.date, 0, "input_vat", format!("{c:?}"))).or_insert(0) += sign;
+        }
+        // Check both dates even for a payment that produces no posting (credit applied).
+        for p in e.data.paid() {
+            if let Some(date) = v::parse_date(&p.date) {
+                *counts.entry((date, 0, "payment", p.id.to_string())).or_insert(0) += sign;
+            }
+        }
+    }
+    counts.into_iter().filter_map(|((day, ..), count)| (count != 0).then_some(day)).collect()
 }
 
 /// Takes the row locks of these purchases in one order, so two requests changing the same pair never deadlock.
@@ -4141,6 +4159,24 @@ mod tests {
             changes(&late),
             [("2028-09-11".into(), "unpaid", d("-5.00")), ("2028-12-01".into(), "paid", d("5.00"))]
         );
+    }
+
+    /// Two equal transfers of AED 100 on one day against a VAT-free bill are two entries on each basis: deleting one
+    /// changes that day's bank and payables, so its period must be open.
+    #[test]
+    fn removing_one_of_two_equal_payments_changes_their_day() {
+        let mut both = unpaid_bill(
+            "1000",
+            "2027-03-31",
+            &[("2027-02-01", "100", "bank_transfer"), ("2027-02-01", "100", "bank_transfer")],
+        );
+        both.data.vat_amount = Decimal::ZERO;
+        let mut one = both.clone();
+        one.data.payments.as_mut().unwrap().pop();
+        let days: std::collections::BTreeSet<Date> = changed_dates(&both, &one).into_iter().collect();
+        assert_eq!(days, [day("2027-02-01")].into());
+        assert!(changed_dates(&one, &both).contains(&day("2027-02-01")));
+        assert!(changed_dates(&both, &both.clone()).is_empty());
     }
 
     /// B041 (Executive Regulation Art. 54(3); MD 256/2026 Art. 3-5): the VAT-exclusive value of a supply dated from 1

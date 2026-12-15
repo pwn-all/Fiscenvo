@@ -80,10 +80,11 @@ books each change on its day, accrual basis, source `input_vat`: VAT taken back 
 after its due date, or after the supplier's write-off notice, moves from 1300 to 1310 Input VAT suspended (the company's
 code of it), and back as the bill is paid; VAT the cash limit takes from a supply after its tax point, or gives back to
 it, moves between 1300 and the purchase's cost (its first line's account; for a capital purchase its expense account,
-since the fixed asset register keeps the cost of the tax point and 1500 stays equal to it). The entries are derived from
-the bill's payments every time, like all others: recording, changing or removing a payment or a notice moves them, and
-is refused when one dated in a closed period would change (`409 period_locked`). On the cash basis a bill's input VAT
-reaches 1300 only as it is paid, so nothing is booked there and the return lists the changes as entered.
+since the fixed asset register keeps the cost of the tax point and 1500 stays equal to it). The ledger derives these entries
+from the bill's payments and notices. A change that affects a closed date returns `409 period_locked`. Entries count
+separately on each basis, including two identical transfers on the same day. For residual VAT, the adjustment uses
+the amount recovered in the original VAT period. On the cash basis, input VAT reaches 1300 only on payment, so
+the return lists these adjustments as entered and the ledger makes no separate entry.
 
 **Adding a default account** is one row in `ROLE_ACCOUNTS` (reserved code, name, type) and nothing else: its code at
 least ten from every other row's (the unit test `role_codes_stay_apart` checks it), so its ten codes are its own and
@@ -747,7 +748,10 @@ category —, `staff_entertainment`, `fine_penalty`, `donation_non_qualifying`, 
 `bribe`, `distribution`, `corporate_tax`, `foreign_tax`, `owner_drawings`, `pension`),
 `private_percent` (owner's private use) and `connected_person`. `ProfitAndLoss.tax` sums the P&L
 cost of the period per tag (business share only), the private share and the connected-person total
-(depreciation of a capitalised expense counts against that expense's tags). So a cost that is 50%
+(depreciation of a capitalised expense counts against that expense's tags). A normal purchase and a fine on
+account 7900 retain separate tags. Each tag receives its share of each payment on the cash basis or of each month
+of service on the accrual basis. The largest cost absorbs any rounding difference within the account. Credit notes
+reverse the same allocations (test `lines_sharing_an_account_keep_their_own_tags`). So a cost that is 50%
 private is never added back beyond its amount: the private half, plus the business half by its tag.
 
 ## API

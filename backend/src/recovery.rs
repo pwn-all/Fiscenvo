@@ -34,7 +34,7 @@
 //!   Guide | Returns" (2021) lists "end of year adjustments to the recoverable Tax" for the expenses' adjustment
 //!   column ("end of year adjustments to the recoverable Tax and/or adjustments under the Capital Assets Scheme") and
 //!   under box 9 asks to "include any required adjustments to the Recoverable Tax under the Adjustment column".
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::State;
 use axum::{Json, Router, routing::get};
@@ -781,6 +781,58 @@ pub fn period(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date)
     }
 }
 
+/// Residual VAT recovered per bill in boxes 9 and 10, before any later adjustments.
+pub(crate) type Residual = BTreeMap<Uuid, (Decimal, Decimal)>;
+
+/// Allocate the period's actual recovery (Art. 55(7)) in a stable order. Round the running totals
+/// as `Apportionment::boxes` does, so two one-fils bills at 50% give back one fils between them.
+pub(crate) fn residual_bills(s: &Settings, cal: &Calendar, docs: &Docs, frozen: &BTreeMap<Date, Decimal>) -> Residual {
+    let mut periods = BTreeMap::<Date, Vec<_>>::new();
+    for e in docs.expenses.iter().filter(|e| e.imported.is_none()) {
+        if let Some(tp) = e.data.tax_point()
+            && !e.data.totals().residual_vat_aed.is_zero()
+        {
+            periods.entry(filings::vat_period(cal, tp).end).or_default().push(e);
+        }
+    }
+    let mut out = Residual::new();
+    for (end, mut purchases) in periods {
+        if !purchases.iter().any(|e| e.is_bill() && !e.data.credit_note) {
+            continue;
+        }
+        let percent = frozen
+            .get(&end)
+            .copied()
+            .unwrap_or_else(|| period(s, cal, docs, filings::vat_period(cal, end).start, end).percent);
+        let share = |x: Decimal| round2(x * percent / Decimal::ONE_HUNDRED);
+        purchases.sort_by_key(|e| e.id);
+        // Box 10 rounds independently. Box 9 gets the difference from the rounded total.
+        let amounts: Vec<_> = purchases
+            .iter()
+            .map(|e| {
+                let mut vat = [Decimal::ZERO; 2];
+                for p in e.data.parts() {
+                    vat[usize::from(p.self_assessed())] += p.totals().residual_vat_aed;
+                }
+                vat
+            })
+            .collect();
+        let mut totals = [amounts.iter().map(|v| v[1]).sum(), Decimal::ZERO];
+        for (e, vat) in purchases.into_iter().zip(amounts) {
+            let mut allocated = [Decimal::ZERO; 2];
+            for i in 0..2 {
+                let before = share(totals[i]);
+                totals[i] += vat[i];
+                allocated[i] = share(totals[i]) - before;
+            }
+            if e.is_bill() && !e.data.credit_note {
+                out.insert(e.id, (allocated[0], allocated[1]));
+            }
+        }
+    }
+    out
+}
+
 /// The wash-up of a tax year (Art. 55(9)-(10)) and its actual-use adjustment (Art. 55(11)-(12)).
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Annual {
@@ -1289,6 +1341,28 @@ mod tests {
             created_at: now,
             updated_at: now,
             deferral: None,
+        }
+    }
+
+    #[test]
+    fn residual_bills_round_once_and_use_the_approved_percentage() {
+        let cal = cal(3, "2026-04-01");
+        let mut expenses = vec![expense("2026-05-01", "0.01", "residual"); 4];
+        for (i, e) in expenses.iter_mut().enumerate() {
+            e.id = Uuid::from_u128(i as u128 + 1);
+            e.data.due_date = Some("2026-06-30".into());
+            if i % 2 == 0 {
+                e.data.treatment = "reverse_charge".into();
+            }
+        }
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
+        let approved = BTreeMap::from([(day("2026-06-30"), d("50"))]);
+        let amounts = residual_bills(&Settings::default(), &cal, &docs, &approved);
+        assert_eq!(amounts.values().map(|v| v.0).sum::<Decimal>(), d("0.01"));
+        assert_eq!(amounts.values().map(|v| v.1).sum::<Decimal>(), d("0.01"));
+        for e in &expenses {
+            let (nine, ten) = amounts[&e.id];
+            assert_eq!(if e.data.self_assessed() { nine } else { ten }, Decimal::ZERO);
         }
     }
 

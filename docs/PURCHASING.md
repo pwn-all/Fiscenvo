@@ -215,9 +215,10 @@ single line sent is stored as the header: one-line purchases post and report exa
 - **VAT return:** each line in its own box (9, 3 and 10, 6, margin goods), the boxes computed line by line
   (RD Appendix 8; Decree-Law Art. 55); checks such as `expense_vat_mismatch` look at each line.
 - **Ledger:** each line's cost on its account, input VAT (1300) and self-assessed VAT (2100) of every line;
-  lines sharing an account post as one.
+  lines sharing both an account and a Corporate Tax tag post as one.
 - **FAF:** one purchase listing row per line, `LineNo` 1..n under the same `InvoiceNo` (RD Appendix 5).
-- **Corporate Tax:** each line's tag (`deductibility`, default by its category) applies to its account.
+- **Corporate Tax:** each line's tag (`deductibility`, default by its category) applies to its own cost, also when
+  lines of different tags share an account ([LEDGER.md](LEDGER.md#corporate-tax-tags-on-expenses)).
 - **Projects:** a line's project (else the document's) takes its net.
 - **Deductions:** a line may be negative (an advance invoiced earlier and deducted on the final bill), with VAT of
   the same sign; the document never goes below zero.

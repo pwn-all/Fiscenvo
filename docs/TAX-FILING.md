@@ -282,6 +282,10 @@ day of the six months leaves nothing to reduce; one on the first day after reduc
 - What is taken back is the input tax on the unpaid share of the consideration: a bill half paid before the six months
   end gives back half its input tax, and each later payment recovers its share, in the return of the day it is paid,
   until the last one recovers the rest (each step rounded on the running total, so the pieces add up exactly).
+- For [partial exemption](#partial-exemption), the reduction uses the amount recovered in the original VAT period
+  (Executive Regulation Art. 55(7)). A bill due 31 March with AED 50 residual VAT recovered at 50% gives back AED 25
+  in the return covering 1 October. Paying the full bill restores AED 25. For a VAT group, the original group
+  percentage applies. The annual wash-up still covers all residual input tax for the year.
 - A tax invoice received after the six months already ended is recovered and taken back in the same return.
 - The due date is the bill's (`due_date`; a bill saved to pay later without one is due on the supplier's payment
   terms, else on its date). Payments are every one recorded on the bill: bank lines, payment batches, by hand, and a
@@ -301,8 +305,8 @@ the same input tax twice: whichever takes more holds.
 back when paid, so 1300 always equals what the returns recovered. On the cash basis a bill's input tax reaches 1300
 only as it is paid, so these changes book nothing and the reconciliation shows them as entered.
 
-**Not followed:** residual input tax (partial exemption) is recovered at its period's percentage and is not taken back;
-enter that in box 9's adjustment column. Open bills brought over from another app at a cut-over are left to the
+If a filed return omitted the reduction, review that return for correction. The app preserves the filed figures
+and avoids a second recovery when you pay. Open bills brought over from another app at a cut-over stay with the
 previous app's returns.
 
 ### Cash payments
@@ -1104,7 +1108,15 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   XLSX or PDF ("Check a return file" reads them).
 
 A Corporate Tax disclosure corrects taxable income; its tax follows at 9% above the zero-rate band of the filed
-period (nothing under Small Business Relief).
+period (nothing under Small Business Relief). Each disclosure starts from the last submitted figures. For example,
+two successive reductions of AED 20,000 from AED 400,000 bring tax from AED 2,250 to AED 450 and then to zero.
+
+The corrected tax limits the foreign tax credit per source, then the R&D credits applied oldest first
+(CT Law Arts. 44 and 47, Cabinet Decision 215/2025 Art. 6). Unused foreign tax credit lapses. Unused R&D credit
+carries forward and cannot be refunded (Ministerial Decision 24/2026 Art. 2(2)). If R&D credits covered all
+AED 11,250 of tax on AED 500,000 and the disclosure reduces income by AED 125,000, the payable stays at zero.
+You can submit this change and the next open period receives the restored AED 11,250. Approved and filed returns
+keep their original figures.
 
 ## Registration thresholds
 

@@ -324,8 +324,13 @@ foreign tax credit.
 - **Use and carry-forward.** The credit reduces the tax left after the foreign tax credit. Credits carried in go
   first, the oldest first, then the period's own (CD215 Art. 6(1)-(2)). The rest is carried forward without a time
   limit (Art. 6(3)) and never refunded (MD24 Art. 2(2)). The return shows `ct.rd` (per project `lines`, `tiers`,
-  `credit`, `brought_forward`, `used`, `carried_forward`, `forfeited`, `clawback`) and the line *Less: R&D tax credit*
-  before the tax payable. Examples:
+  `credit`, `brought_forward`, `used`, `used_from`, `carried_forward`, `forfeited`, `clawback`) and the line
+  *Less: R&D tax credit* before the tax payable. The `used_from` breakdown preserves the origin of credits used.
+  Older returns without the breakdown use the last claim date for restored credit. Check continuity for those
+  returns if several years of credits were used. A voluntary disclosure recalculates the credit used against
+  the corrected tax and carries the balance into subsequent open periods
+  ([TAX-FILING.md](TAX-FILING.md#voluntary-disclosures); test `a_corporate_tax_disclosure_never_refunds_a_credit`).
+  Examples:
   - test `rd_credit_after_the_foreign_tax_credit`: taxable income 2,000,000 (tax 146,250), a foreign tax credit of
     10,000 and one project with AED 600,000 of consumables and 2 R&D Staff: 90,000 off, 46,250 payable;
   - test `rd_unused_credit_used_next_year_oldest_first`: 2026's 90,000 against a tax of 11,250 carries 78,750; in 2027
@@ -494,8 +499,9 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
 2. Intra-group transactions are removed using the consolidation eliminations: income and costs of
    invoices and expenses between members, matched by TRN (Art. 42(1)). The add-backs from the tags of
    a removed expense go with it: the member keeps the add-backs of its remaining costs, rounded once
-   (50% of entertainment kept, not two rounded totals subtracted). When only one side booked a document, its side is still removed and
-   the difference is listed for you to reconcile.
+   (50% of entertainment kept, not two rounded totals subtracted). External fines and penalties booked by
+   journal or voluntary disclosure on 7370 stay in the member's add-backs (Art. 33(2)). When only one member
+   booked an intercompany document, its side is still removed and the difference is listed for you to reconcile.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
 4. Losses are pooled at group level. A group return **marked filed** (*Mark as filed*, `POST
    /api/groups/:id/corporate-tax/filed { start, filed_on, reference? }`) keeps its result, the losses and interest it

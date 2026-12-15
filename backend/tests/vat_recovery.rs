@@ -1430,6 +1430,25 @@ fn check_refs(filing: &Value, code: &str) -> Option<(String, Vec<String>)> {
     Some((c["severity"].as_str().unwrap().to_string(), refs))
 }
 
+#[tokio::test]
+async fn a_filed_month_counts_equal_bill_payments_separately() {
+    let Some((mut b, base)) = setup().await else { return };
+    let extra = json!({ "document_number": "U-0", "due_date": "2027-03-31", "treatment": "zero" });
+    let bill = post(&mut b, &base, purchase("2027-01-10", "1000", "0", "taxable", extra)).await;
+    let path = format!("{base}/expenses/{bill}/payments");
+    let pay = json!({ "date": "2027-02-01", "amount": "100", "method": "bank_transfer" });
+    b.ok("POST", &path, Some(pay.clone())).await;
+    let both = b.ok("POST", &path, Some(pay.clone())).await;
+    let id = both["payments"][0]["id"].as_str().unwrap();
+    approve_and_file(&mut b, &base, "2027-01-01").await;
+    for (status, error) in
+        [b.call("DELETE", &format!("{path}/{id}"), None).await, b.call("POST", &path, Some(pay)).await]
+    {
+        assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    }
+    assert_eq!(balance(&mut b, &base, "2000", "2027-03-31").await, dec("-800"));
+}
+
 /// B040: input tax on what a bill still owes six months after its agreed payment date is taken back in the return of
 /// the period holding the first day after them (Executive Regulation Art. 54(2); VATP017), and recovered again in the
 /// return of the period it is paid in; a supplier's bad-debt notice takes it back in the notice's period (Decree-Law
@@ -1562,6 +1581,42 @@ async fn a_reverse_charge_bills_change_is_in_box_9s_adjustment() {
     assert_eq!((n(&q3["vat"]["input_vat"]["box9"]), n(&q3["vat"]["input_vat"]["box10"])), ("0".into(), "-100".into()));
     assert_eq!(vat_box(&q3, "13").1, "-100");
     assert_eq!(q3["vat_accounts"]["ok"], true, "{}", q3["vat_accounts"]);
+}
+
+/// Residual input tax is recovered at its period's percentage, and that is what the six-month rule takes back and the
+/// payment recovers again (Executive Regulation Art. 54(2), 55(7); VATP017): 50 of VAT on a bill due 31 March 2027,
+/// 25 of it recovered at 50%, unpaid on 30 September: Q4 takes the 25 back, paid in January 2028: Q1 2028 recovers it.
+#[tokio::test]
+async fn an_unpaid_bills_residual_input_tax_is_taken_back_as_recovered() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    post(&mut b, &base, purchase("2027-02-01", "1000", "50", "taxable", json!({}))).await;
+    post(&mut b, &base, purchase("2027-02-02", "1000", "50", "exempt", json!({}))).await;
+    let extra = json!({ "document_number": "R-1", "due_date": "2027-03-31" });
+    let bill = post(&mut b, &base, purchase("2027-03-01", "1000", "50", "residual", extra)).await;
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert_eq!(
+        (n(&q1["vat"]["recovery"]["percent"]), n(&q1["vat"]["recovery"]["recoverable"])),
+        ("50".into(), "25".into())
+    );
+
+    approve_and_file(&mut b, &base, "2027-01-01").await;
+    let q4 = b.ok("GET", &format!("{base}/filings/vat/2027-10-01"), None).await;
+    assert_eq!(vat_box(&q4, "9").2, "-25", "{}", q4["vat"]["input_vat"]);
+    assert_eq!(balance(&mut b, &base, "1310", "2027-09-30").await, Decimal::ZERO);
+    assert_eq!(balance(&mut b, &base, "1310", "2027-10-01").await, dec("25"));
+    assert_eq!(q4["vat_accounts"]["ok"], true, "{}", q4["vat_accounts"]);
+
+    approve_and_file(&mut b, &base, "2027-10-01").await;
+    let early = json!({ "date": "2027-09-30", "amount": "525", "method": "bank_transfer" });
+    let (status, _) = b.call("POST", &format!("{base}/expenses/{bill}/payments"), Some(early)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a September payment would change the filed October reduction");
+    let body = json!({ "date": "2028-01-15", "amount": "1050", "method": "bank_transfer" });
+    b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(body)).await;
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2028-01-01"), None).await;
+    assert_eq!(vat_box(&q1, "9").2, "25", "{}", q1["vat"]["input_vat"]);
+    assert_eq!(balance(&mut b, &base, "1310", "2028-01-15").await, Decimal::ZERO);
+    assert_eq!(q1["vat_accounts"]["ok"], true, "{}", q1["vat_accounts"]);
 }
 
 /// B041: a supply dated from 1 January 2027 whose VAT-exclusive value paid, or to be paid, in cash is above AED

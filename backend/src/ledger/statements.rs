@@ -1365,6 +1365,7 @@ mod tests {
     #[test]
     fn emaratax_lines_add_up_to_profit_before_tax() {
         let src = Sources {
+            residual: Default::default(),
             closed_capital_vat: BTreeMap::new(),
             invoices: vec![],
             expenses: vec![],

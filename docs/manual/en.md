@@ -1408,7 +1408,9 @@ holding the first day after those six months, and recovers it in the return of t
 Regulation Art. 54(2)). When a supplier tells you it wrote a bill off as a bad debt, open the bill and, under
 **Payments → Input VAT**, choose **Record the supplier's bad-debt notice** with the notice's date and the amount
 written off: its input VAT is taken back in that return and recovered when you pay (Decree-Law Art. 64(2)). The
-bill lists each change with its day. Fiscenvo does all of this from the bill's due date and payments, so keep them
+bill lists changes to directly recoverable VAT by date. For purchases used for both taxable and exempt supplies,
+check the VAT return for the adjustment to residual VAT. It uses the percentage recovered in the original period.
+Fiscenvo calculates these changes from the bill's due date and payments, so keep them
 up to date ([TAX-FILING.md](../TAX-FILING.md#unpaid-bills-and-cash-payments)).
 
 **Cash payments.** From 1 January 2027 a supply of more than AED 100,000 (without VAT) paid, or to be paid, in cash
@@ -1911,6 +1913,10 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
    choose **Record as submitted** with the EmaraTax reference. It is final from then on: its tax is due 20 business
    days later and appears in the FTA account, the penalty is booked on 7370 Tax penalties, and a later return cannot
    correct the same box again.
+
+A Corporate Tax disclosure recalculates the foreign tax and R&D credits. If the corrected tax uses less R&D credit,
+the unused amount carries forward. You can submit a change to the tax even when credits keep the payable at zero.
+A second disclosure starts from the last submitted figures.
 
 Tax → **Disclosures** lists them all.
 
