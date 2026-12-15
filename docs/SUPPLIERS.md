@@ -234,7 +234,9 @@ wait for an update.
 
 A batch can also pay **by cheque** (`method: "cheque"`, [BANK.md](BANK.md#printing-cheques)): no IBANs, one cheque per
 supplier profile for its bills, issued when the batch is marked sent (the batch is then paid; the cheques clear by
-their own bank lines) and printed from Bank → Cheques.
+their own bank lines) and printed from Bank → Cheques. Each supplier can have up to 50 bills on one cheque.
+Split larger groups across batches. If a cheque bounces or is cancelled, the outstanding amount is available
+for a replacement batch. The original issue and its approved allocations stay in the batch history.
 
 Purchases → **Supplier payments**. A **bill** is an approved purchase to pay later that is still owed
 ([PURCHASING.md](PURCHASING.md#bills-and-payments)): entered with a due date (or *pay later*, due on the supplier's
@@ -326,6 +328,13 @@ has it. Utility bills are paid the same way from a batch of method *utility bill
 (also on the supplier's portal) until the bank line is reconciled. **Email remittance advice** sends each
 supplier with an email on its profile what the batch pays it, bill by bill, each credit note set against them
 marked as such (bilingual by default; needs SMTP); its portal lists them with a minus.
+A manual payment and a new batch both check the outstanding amount and reservation while holding the bill
+lock. If another payment got there first, refresh the list before trying again. Any credit left after a set-off
+can go towards another batch or be matched to a refund.
+
+Only payments linked to this batch count towards settlement or prevent cancellation. A partial payment before
+the batch was created reduces the bill's balance and stays separate.
+
 A batch the bank has not paid can be **cancelled**; its bills can be batched again. A cancel while a bank line
 is being matched to its bills gets `409 already_reconciled` (and a match of a batch cancelled meanwhile `422
 links: batch_not_payable`), so a batch the bank paid is never cancelled.
@@ -435,7 +444,7 @@ the rules):
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/payment-batches` | – | `{ batches: Batch[], settings }` |
 | GET | `/api/companies/:cid/payment-batches/bills?account_id=&due_by=` | – | `{ account: { id, currency, iban, ready }, bills }` (with `supplier_id` the bill is linked to, its `iban`, `ready`) |
-| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque" }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
+| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque" }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; `422 expense_ids: too_many` for over 50 bills on one cheque, `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
 | GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
 | POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |
 | GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file; `409 batch_status \| batch_changed \| no_iban \| nothing_to_pay` |

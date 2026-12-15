@@ -233,7 +233,8 @@ pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
         .filter(|e| !e.data.credit_note && e.data.category != "supplier_advance")
         .map(|e| {
             let due = owed(&e);
-            let batch = items.get(&e.id).map(|i| BatchRef {
+            // Paid is the history of the instruction. A returned cheque can leave debt again.
+            let batch = items.get(&e.id).filter(|i| i.status != "paid" || due.is_none()).map(|i| BatchRef {
                 id: i.batch_id,
                 number: i.number.clone(),
                 status: i.status.clone(),
@@ -699,9 +700,19 @@ async fn transition_tx(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(batch_changed)?;
-    if to == "cancelled" {
+    if matches!(to, "cancelled" | "paid") {
         sqlx::query("UPDATE payment_batch_items SET live = false WHERE batch_id = $1")
             .bind(b.id)
+            .execute(&mut *tx)
+            .await?;
+    } else if to == "sent" {
+        // A reset reopens the transfers, but credit already set off stays applied.
+        let covered = covered(&b.data.items);
+        let reserved: Vec<_> =
+            b.data.items.iter().filter(|i| reserves(i, to, &covered)).map(|i| i.expense_id).collect();
+        sqlx::query("UPDATE payment_batch_items SET live = (expense_id = ANY($2)) WHERE batch_id = $1")
+            .bind(b.id)
+            .bind(&reserved)
             .execute(&mut *tx)
             .await?;
     }
@@ -770,10 +781,16 @@ pub struct LiveItem {
     pub bank: Option<String>,
 }
 
-/// Bills in live batches, by expense id.
+/// A credit already applied has its allocation on the documents. The remaining balance
+/// can pay another batch even if another transfer in this one still awaits the bank.
+fn reserves(i: &Item, status: &str, covered: &HashSet<String>) -> bool {
+    status != "paid" && !(status == "sent" && i.amount < Decimal::ZERO && covered.contains(&i.end_to_end))
+}
+
+/// Active reservations, plus the last paid batch of a bill for its supplier history.
 pub async fn live_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, LiveItem>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM payment_batches WHERE company_id = $1 AND status <> 'cancelled'"
+        "SELECT {COLUMNS} FROM payment_batches WHERE company_id = $1 AND status <> 'cancelled' ORDER BY (status = 'paid') DESC, created_at"
     )))
     .bind(ctx.id)
     .fetch_all(&st.db)
@@ -783,6 +800,9 @@ pub async fn live_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uu
         let b = decode(ctx, r)?;
         let covered = covered(&b.data.items);
         for i in &b.data.items {
+            if i.amount < Decimal::ZERO && !reserves(i, &b.status, &covered) {
+                continue;
+            }
             out.insert(
                 i.expense_id,
                 LiveItem {
@@ -849,12 +869,16 @@ pub async fn settle_batches(st: &AppState, ctx: &CompanyCtx, ids: &HashSet<Uuid>
     if ids.is_empty() {
         return Ok(());
     }
-    let linked = crate::bank::linked_expenses(st, ctx).await?;
     for id in ids {
         let mut b = load_batch(st, ctx, *id).await?;
         let covered = covered(&b.data.items);
-        let all =
-            b.data.items.iter().filter(|i| !covered.contains(&i.end_to_end)).all(|i| linked.contains(&i.expense_id));
+        let links = crate::bank::batch_links(st, ctx, *id).await?;
+        let all = b
+            .data
+            .items
+            .iter()
+            .filter(|i| !covered.contains(&i.end_to_end))
+            .all(|i| links.get(&i.expense_id) == Some(&Some(i.amount)));
         let (from, to): (&[&str], &str) = if all { (&["approved", "sent"], "paid") } else { (&["paid"], "sent") };
         if from.contains(&b.status.as_str()) {
             let mut tx = ctx.begin(&st.db).await?;
@@ -1271,6 +1295,9 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         });
     }
     e.finish()?;
+    if by_cheque && transfers(&items).iter().any(|t| t.items.len() > crate::cheques::MAX_LINKS) {
+        return Err(AppError::field("expense_ids", "too_many"));
+    }
     // Open credit notes of these suppliers, oldest first, set against their bills up to what is left to pay (a
     // transfer they cover pays nothing: `set_off`); a larger one is set off in part and keeps the rest.
     let mut left: HashMap<Uuid, Decimal> = HashMap::new();
@@ -1318,6 +1345,14 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     let status = if threshold.is_some_and(|t| aed > t) { "pending" } else { "approved" };
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    let ids: Vec<_> = data.items.iter().map(|i| i.expense_id).collect();
+    expenses::lock_unbatched(&mut tx, ctx, &ids).await?;
+    for item in &data.items {
+        let current = expenses::load_locked(&mut tx, ctx, item.expense_id, false).await?;
+        if open(&current).is_none() || !item.pays(&current, &data.currency) {
+            return Err(batch_changed());
+        }
+    }
     let seq: i64 = sqlx::query_scalar(
         "UPDATE companies SET payment_batch_seq = payment_batch_seq + 1 WHERE id = $1 RETURNING payment_batch_seq",
     )
@@ -1340,6 +1375,16 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     .bind(ctx.auth.user_id)
     .bind(seal_doc(&ctx.dek, "payment_batches", id, &data))
     .fetch_one(&mut *tx)
+    .await?;
+    // Older paid batches retained their unique reservation. Release only these rows,
+    // leaving the sealed batch and its actual allocations intact.
+    sqlx::query(
+        "UPDATE payment_batch_items i SET live = false FROM payment_batches b
+         WHERE b.id = i.batch_id AND b.status = 'paid' AND i.company_id = $1 AND i.live AND i.expense_id = ANY($2)",
+    )
+    .bind(ctx.id)
+    .bind(&ids)
+    .execute(&mut *tx)
     .await?;
     for i in &data.items {
         let added =
@@ -1584,8 +1629,7 @@ async fn cancel(
                 AppError::conflict("already_reconciled", "A bill of this batch is being matched right now; reload it")
             })?);
         }
-        let linked = crate::bank::linked_expenses(&st, &ctx).await?;
-        if b.data.items.iter().any(|i| linked.contains(&i.expense_id)) {
+        if !crate::bank::batch_links(&st, &ctx, b.id).await?.is_empty() {
             return Err(AppError::conflict(
                 "batch_paid",
                 "A bank line paid bills of this batch; undo that match first",

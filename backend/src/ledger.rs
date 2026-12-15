@@ -318,6 +318,10 @@ fn ymd_opt<S: serde::Serializer>(d: &Option<Date>, s: S) -> Result<S::Ok, S::Err
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct PostLine {
+    /// Statement line of this deposit or cheque clearing. A manual clearing has a nil id.
+    /// Keep the posting's source document intact for reports and exports.
+    #[serde(skip)]
+    pub(crate) bank_line: Option<Uuid>,
     pub account: String,
     pub debit: Decimal,
     pub credit: Decimal,
@@ -344,6 +348,7 @@ pub struct Fcy {
 impl PostLine {
     pub fn debit(account: &str, amount: Decimal) -> Self {
         Self {
+            bank_line: None,
             account: account.into(),
             debit: amount,
             credit: Decimal::ZERO,
@@ -354,6 +359,7 @@ impl PostLine {
     }
     pub fn credit(account: &str, amount: Decimal) -> Self {
         Self {
+            bank_line: None,
             account: account.into(),
             debit: Decimal::ZERO,
             credit: amount,
@@ -361,6 +367,10 @@ impl PostLine {
             dims: Dims::new(),
             deductibility: None,
         }
+    }
+    fn cleared_by(mut self, line: Uuid) -> Self {
+        self.bank_line = Some(line);
+        self
     }
     /// The same line in these dimension values.
     pub fn with_dims(mut self, dims: &Dims) -> Self {
@@ -966,7 +976,8 @@ fn deposits(s: &Stored, basis: Basis) -> Vec<Posting> {
         .filter(|m| s.kind == "invoice" && !(m.cheque && basis == Basis::Cash && s.imported.is_none()))
         .filter_map(|m| {
             let d = m.deposit?;
-            let lines = vec![PostLine::debit(&d.account, m.money), PostLine::credit(m.account, m.money)];
+            let lines =
+                vec![PostLine::debit(&d.account, m.money).cleared_by(d.line), PostLine::credit(m.account, m.money)];
             let memo = format!("Deposited: {}", who.unwrap_or_default());
             Some(entry(v::parse_date(&d.date)?, "deposit", s.id, &reference, &memo, lines))
         })
@@ -1020,7 +1031,7 @@ fn cash_receipt(m: Money<'_>) -> Option<Money<'_>> {
         return Some(m);
     }
     let d = m.deposit.filter(|_| m.amount > Decimal::ZERO)?;
-    Some(Money { date: v::parse_date(&d.date)?, account: &d.account, deposit: None, ..m })
+    Some(Money { date: v::parse_date(&d.date)?, account: &d.account, ..m })
 }
 
 /// Bad debts (docs/LEDGER.md "Bad debts"): a write-off takes the unpaid part out of receivables, its VAT out of 2100
@@ -1266,7 +1277,13 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                 // What it collected for others, in the same share.
                 let owed = if gross.is_zero() { Decimal::ZERO } else { round2(received * held / gross) - held_booked };
                 held_booked += owed;
-                let mut lines = vec![PostLine::debit(m.account, m.money).fcy(currency, m.amount)];
+                let mut receipt = PostLine::debit(m.account, m.money).fcy(currency, m.amount);
+                if m.cheque
+                    && let Some(d) = m.deposit
+                {
+                    receipt = receipt.cleared_by(d.line);
+                }
+                let mut lines = vec![receipt];
                 if agent {
                     lines.push(PostLine::credit(revenue, sales - other - owed));
                 } else {
@@ -1557,7 +1574,7 @@ struct BillMoney {
     money: Decimal,
     amount: Decimal,
     cheque: bool,
-    cleared: Option<(Date, String)>,
+    cleared: Option<(Date, String, Uuid)>,
     /// Retention held back (B151): no money moves, the cash basis counts none.
     retention: bool,
 }
@@ -1586,7 +1603,7 @@ fn bill_payments_aed(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
                 money,
                 amount: p.amount,
                 cheque: p.cheque.is_some(),
-                cleared: p.cleared.as_ref().and_then(|c| Some((v::parse_date(&c.date)?, c.account.clone()))),
+                cleared: p.cleared.as_ref().and_then(|c| Some((v::parse_date(&c.date)?, c.account.clone(), c.line))),
                 retention: p.method == "retention",
             })
         })
@@ -1603,7 +1620,7 @@ fn bill_cash_money(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
         .filter_map(|m| match (m.cheque, m.cleared.clone()) {
             _ if m.retention => None,
             (false, _) => Some(m),
-            (true, Some((day, account))) if m.amount > Decimal::ZERO => Some(BillMoney { day, account, ..m }),
+            (true, Some((day, account, _))) if m.amount > Decimal::ZERO => Some(BillMoney { day, account, ..m }),
             _ => None,
         })
         .collect();
@@ -1627,9 +1644,9 @@ fn bill_payment_entries(e: &StoredExpense, m: &BillMoney, memo: &str, currency: 
         signed(acct::FX_DIFFERENCES, m.money - m.aed),
     ];
     let mut out = vec![normal(entry(m.day, "expense_payment", e.id, &reference, &format!("{what}: {memo}"), lines))];
-    if let Some((day, bank)) = m.cleared.as_ref().filter(|_| m.cheque && m.amount > Decimal::ZERO) {
+    if let Some((day, bank, line)) = m.cleared.as_ref().filter(|_| m.cheque && m.amount > Decimal::ZERO) {
         // A bill's payment leaving the bank (the FAF's "Cash Disbursement", the cash summary's suppliers).
-        let lines = vec![PostLine::debit(&m.account, m.money), PostLine::credit(bank, m.money)];
+        let lines = vec![PostLine::debit(&m.account, m.money), PostLine::credit(bank, m.money).cleared_by(*line)];
         let memo = format!("Cheque paid by the bank: {memo}");
         out.push(entry(*day, "expense_payment", e.id, &reference, &memo, lines));
     }
@@ -1771,7 +1788,7 @@ fn cash_bill(
     let mut booked = vec![Decimal::ZERO; parts.len()];
     let mut paid = Decimal::ZERO;
     let mut out = Vec::new();
-    for BillMoney { day, aed, account, money, .. } in bill_cash_money(e, to_pay) {
+    for BillMoney { day, aed, account, money, cleared, .. } in bill_cash_money(e, to_pay) {
         paid += aed;
         let mut shares: Vec<Decimal> = parts
             .iter()
@@ -1782,7 +1799,9 @@ fn cash_bill(
         shares[largest] += rest;
         let mut lines: Vec<PostLine> =
             parts.iter().zip(&shares).flat_map(|(c, x)| c.lines(*x, paid - aed, paid, to_pay)).collect();
-        lines.push(PostLine::credit(&account, money));
+        let mut payment = PostLine::credit(&account, money);
+        payment.bank_line = cleared.map(|(_, _, line)| line);
+        lines.push(payment);
         lines.push(signed(acct::FX_DIFFERENCES, money - aed));
         for (b, x) in booked.iter_mut().zip(&shares) {
             *b += x;
@@ -2515,6 +2534,7 @@ fn journal_posting(j: &Journal) -> Option<Posting> {
             .lines
             .iter()
             .map(|l| PostLine {
+                bank_line: None,
                 account: l.account.clone(),
                 debit: l.debit,
                 credit: l.credit,

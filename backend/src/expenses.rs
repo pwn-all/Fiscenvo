@@ -2427,13 +2427,22 @@ pub(crate) fn ensure_payable_on(e: &StoredExpense, date: Date) -> AppResult<()> 
 
 /// Whether a payment batch not paid yet holds one of these documents: it pays (or sets off) what it froze, so a
 /// payment or credit recorded beside it would pay the bill twice, or stop the batch (`Item::pays`).
-pub(crate) async fn in_open_batch(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<bool> {
-    let items = crate::supplier_payments::live_items(st, ctx).await?;
-    Ok(ids.iter().any(|id| items.get(id).is_some_and(|i| i.status != "paid")))
+pub(crate) async fn in_open_batch(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<bool> {
+    // A competing batch takes the same locks before freezing its amounts. Read its
+    // reservation in a separate statement after any wait for those locks.
+    lock_rows(tx, ctx, ids).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM payment_batch_items i JOIN payment_batches b ON b.id = i.batch_id
+         WHERE i.company_id = $1 AND i.expense_id = ANY($2) AND i.live AND b.status IN ('pending','approved','sent'))",
+    )
+    .bind(ctx.id)
+    .bind(ids)
+    .fetch_one(tx)
+    .await?)
 }
 
-pub(crate) async fn ensure_not_batched(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
-    if in_open_batch(st, ctx, ids).await? {
+pub(crate) async fn lock_unbatched(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+    if in_open_batch(tx, ctx, ids).await? {
         return Err(AppError::conflict(
             "in_payment_batch",
             "A payment batch pays this purchase: wait for it, or cancel the batch first",
@@ -2485,7 +2494,6 @@ async fn add_payment(
     }
     e.finish()?;
     let date = date.expect("validated");
-    ensure_not_batched(&st, &ctx, &[id]).await?;
     // A payment in another currency is worth the day's rate of the company's provider unless given (IAS 21.21-22).
     let bill = load_one(&st, &ctx, id).await?;
     let rate = match (req.rate, bill.data.currency.as_str()) {
@@ -2506,6 +2514,7 @@ async fn add_payment(
         foreign: false,
     };
     let mut tx = ctx.begin(&st.db).await?;
+    lock_unbatched(&mut tx, &ctx, &[id]).await?;
     let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |b, list| {
         ensure_payable_on(b, date)?;
         if req.amount > b.open_balance() {
@@ -2624,11 +2633,11 @@ async fn retention_entry(
     }
     e.finish()?;
     let date = date.expect("validated");
-    ensure_not_batched(st, ctx, &[id]).await?;
     let custom = crate::ledger::settings(st, ctx).await?.accounts;
     let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::RETENTION_PAYABLE)?;
     let pid = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    lock_unbatched(&mut tx, ctx, &[id]).await?;
     let (_, after) = change_payments(st, &mut tx, ctx, id, false, |b, list| {
         ensure_payable(b)?;
         if b.data.tax_point().is_some_and(|t| date < t) || b.imported.is_some_and(|c| date <= c) {
@@ -2724,11 +2733,10 @@ async fn apply_credit(
     if credit_id == id {
         return Err(AppError::field("credit_note_id", "invalid"));
     }
-    ensure_not_batched(&st, &ctx, &[id, credit_id]).await?;
     let today = crate::invoices::today().to_string();
     let pid = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
-    lock_rows(&mut tx, &ctx, &[id, credit_id]).await?;
+    lock_unbatched(&mut tx, &ctx, &[id, credit_id]).await?;
     let credit =
         load_locked(&mut tx, &ctx, credit_id, false).await.map_err(|_| AppError::field("credit_note_id", "invalid"))?;
     let advance = credit.data.category == "supplier_advance";

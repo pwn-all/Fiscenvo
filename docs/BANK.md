@@ -297,7 +297,9 @@ guarantee pays.
   bank's text (a deposit slip or a cheque debit carries it), the party's name and the date; on import, a deposit with
   the number and the exact amount is matched by itself. Without bank statements, **Mark as cleared** records the day
   and account by hand; a line that shows it later takes the clearing over (and gives the hand marking back on its
-  undo). Undoing the line takes the clearing back.
+  undo). Undoing the line takes the clearing back. An issued cheque can clear only on its drawing account,
+  including when marked by hand. Reconciliation follows each payment's bank line, so a second cheque on the
+  same document and day stays outstanding until matched.
 - **Bounced, returned, cancelled.** What the cheque settled is owed again from that day, through a negative payment
   of the cheque on each document: the receipt and its return both stay on the invoice and on the customer's statement,
   so earlier periods do not move. A replacement records a new cheque for the same party, amount and documents, linked
@@ -374,6 +376,11 @@ provider (`stripe`, `pos` for card payments at the till, `plugin:<install>`): a 
   fees are an imported service. Another provider's settlement report is imported as a statement of the clearing
   account (CSV). Use **Payouts CSV** for plugins that report settlement details (see [PLUGINS.md](PLUGINS.md)):
   a settlement's fee and payout rows appear from the day after its date, once its batch is complete.
+  Moving the Stripe opening date earlier starts the next sync from the new date, including that day in Dubai.
+  Existing transaction IDs are skipped. Older syncs without a recorded start date replay once from opening.
+  Resetting a fee match keeps the purchase and its VAT treatment. A repeat sync uses the original purchase
+  identified by the line's history. A changed or unavailable purchase needs review. This preserves the record of
+  corrections under VAT Decree-Law Article 78(1)(i).
   For local standard-rated fees on plugin and terminal imports the exact description `Provider fee` books the fee
   against the account name as supplier. Check the supplier and supporting invoice. Use a rule or enter other fees manually.
 - **Disputes.** A Stripe dispute debits other expenses (7900) against clearing. A win reverses that entry.

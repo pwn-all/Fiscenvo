@@ -827,6 +827,13 @@ fn remap(v: &mut Value, ids: &HashMap<Uuid, Uuid>) {
             if o.keys().any(|k| mapped(k).is_some()) {
                 *o = std::mem::take(o).into_iter().map(|(k, v)| (mapped(&k).map_or(k, |n| n.to_string()), v)).collect();
             }
+            // Clearing accounts, receipts, refunds and active or retired payment links
+            // all name the installation in a typed provider field. Leave free text alone.
+            if let Some(Value::String(provider)) = o.get_mut("provider")
+                && let Some(id) = provider.strip_prefix("plugin:").and_then(mapped)
+            {
+                *provider = format!("plugin:{id}");
+            }
             o.values_mut().for_each(|x| remap(x, ids));
         }
         _ => {}
@@ -1154,7 +1161,14 @@ mod tests {
         let ids = HashMap::from([(a, b)]);
         let mut v = json!({ "id": a.to_string(), "other": x.to_string(), "nested": [{ a.to_string(): a.to_string() }],
                             "file": format!("files/expenses/attachment_enc/{a}.pdf") });
+        v["provider"] = json!(format!("plugin:{a}"));
+        v["payments"] = json!([{"provider":format!("plugin:{a}")}, {"provider":format!("plugin:{x}")}]);
+        v["note"] = v["provider"].clone();
         remap(&mut v, &ids);
+        assert_eq!(v["provider"], format!("plugin:{b}"));
+        assert_eq!(v["payments"][0]["provider"], v["provider"]);
+        assert_eq!(v["payments"][1]["provider"], format!("plugin:{x}"));
+        assert_eq!(v["note"], format!("plugin:{a}"));
         assert_eq!(v["id"], b.to_string());
         assert_eq!(v["other"], x.to_string(), "ids not in the backup stay");
         assert_eq!(v["nested"][0][b.to_string()], b.to_string(), "map keys too");

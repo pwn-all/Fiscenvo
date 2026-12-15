@@ -20,6 +20,9 @@ field definitions (their values are inside each record) and automation rules ([C
 plugins' settings and data, record history, the folders of Files with their access rules and retention, and the
 numbering sequences. Files are entries of their own: the logo, expense attachments, inbox documents, contract files,
 expense claim receipts, employee document scans and CVs, and every version of every file in Files.
+When a payment plugin is restored, its clearing account, payment links, receipts and refunds follow the new
+installation ID. Re-enter the plugin's secret settings before using it again.
+
 Left out: the careers page with its key (publish it again).
 
 `backend/src/backup/tables.rs` lists every exported table, every excluded table with its reason, and the
