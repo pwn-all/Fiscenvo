@@ -1145,6 +1145,34 @@ impl Dd {
     }
 }
 
+#[tokio::test]
+async fn mandate_cancellation_cannot_overtake_a_collection() {
+    let Some(mut w) = Dd::new("dd-cancel").await else { return };
+    let inv = invoice(&mut w.ceo, &w.base, &w.customer, "100").await;
+    let mandates = w.dd("mandates");
+    let m = active_mandate(&mut w.adm, &w.fake, &mandates, &w.customer).await;
+    let plan = json!({ "invoice_id": inv, "mandate_id": m, "instalments": [{ "date": day(0), "amount": "105" }] });
+    let c = id(&w.ceo.ok("POST", &w.dd("collections"), Some(plan)).await);
+    let cancel = w.dd(&format!("mandates/{m}/cancel"));
+    let send = w.dd(&format!("collections/{c}/send"));
+    let mut held = w.db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM dd_collections WHERE id = $1::uuid FOR UPDATE")
+        .bind(&c)
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let mut sender = w.adm.clone();
+    let sending = tokio::spawn(async move {
+        sender.call("POST", &send, Some(json!({"live":false, "instalment":1, "amount":"105"}))).await
+    });
+    common::wait_behind(&w.db, holder, 1).await;
+    let (status, err) = w.ceo.call("POST", &cancel, None).await;
+    held.commit().await.unwrap();
+    assert_eq!(sending.await.unwrap().0, StatusCode::OK);
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("sync_running")));
+    assert_eq!(w.ceo.ok("POST", &cancel, None).await["status"], "cancelled");
+}
+
 /// The bank's "paid" for an instalment recorded while an accountant matches that instalment's bank line to the invoice:
 /// the match checked the invoice before the payment was recorded, so it stops rather than record the money twice.
 #[tokio::test]

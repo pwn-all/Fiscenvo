@@ -713,14 +713,18 @@ async fn cancel_mandate(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let mut m = load_mandate(&st, &ctx, id).await?;
-    if !matches!(m.status.as_str(), "unknown" | "pending" | "active") {
-        return Err(AppError::conflict("mandate_status", "Only a mandate that is not over is cancelled"));
-    }
-    m.status = "cancelled".into();
-    save_mandate(&st, &ctx, &mut m).await?;
-    ctx.audit(&st.db, "direct_debit.mandate_cancelled", json!({ "mandate_id": id })).await;
-    Ok(Json(mandate_json(&m)))
+    // Collection reservation and cancellation must see each other's committed state.
+    let cancel = async {
+        let mut m = load_mandate(&st, &ctx, id).await?;
+        if !matches!(m.status.as_str(), "unknown" | "pending" | "active") {
+            return Err(AppError::conflict("mandate_status", "Only a mandate that is not over is cancelled"));
+        }
+        m.status = "cancelled".into();
+        save_mandate(&st, &ctx, &mut m).await?;
+        ctx.audit(&st.db, "direct_debit.mandate_cancelled", json!({ "mandate_id": id })).await;
+        Ok(Json(mandate_json(&m)))
+    };
+    crate::with_lease(&st.db, &format!("dd-mandate:{id}"), cancel).await?.ok_or_else(busy)?
 }
 
 // ---------------------------------------------------------------------------
@@ -863,11 +867,23 @@ async fn load_collection(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult
 
 /// Saves the collection as it was loaded (`updated_at`): a write meanwhile wins and this one answers 409; a key rotated
 /// meanwhile too (`save_mandate`).
-async fn save_collection(st: &AppState, ctx: &CompanyCtx, c: &mut Collection) -> AppResult<()> {
+async fn save_collection(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    c: &mut Collection,
+    reserving: Option<&Mandate>,
+) -> AppResult<()> {
     if c.status == "approved" && c.data.instalments.iter().all(Instalment::is_final) {
         c.status = "done".into();
     }
     let mut tx = ctx.begin(&st.db).await?;
+    // A bank status update can also end a mandate. Check and hold the exact active version
+    // through reservation. Later answers must still be recorded after cancellation.
+    if let Some(m) = reserving {
+        sqlx::query("SELECT id FROM dd_mandates WHERE id = $1 AND company_id = $2 AND status = 'active' AND updated_at = $3 FOR SHARE")
+            .bind(c.mandate_id).bind(ctx.id).bind(m.updated_at)
+            .fetch_optional(&mut *tx).await?.ok_or_else(not_here)?;
+    }
     let at: Option<OffsetDateTime> = sqlx::query_scalar(
         "UPDATE dd_collections SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND updated_at = $5 RETURNING updated_at",
@@ -893,7 +909,7 @@ async fn collection_json(st: &AppState, ctx: &CompanyCtx, c: &Collection) -> App
     let today = due_day(st);
     let next = if c.data.instalments.iter().any(|i| i.due(today)) {
         let (m, last) = (load_mandate(st, ctx, c.mandate_id).await?, last_debit(st, ctx, c.mandate_id).await?);
-        next_due(&c.data.instalments, last, &m.data.frequency, today)
+        if m.status == "active" { next_due(&c.data.instalments, last, &m.data.frequency, today) } else { None }
     } else {
         None
     };
@@ -1465,7 +1481,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
         let i = &mut c.data.instalments[n];
         (i.status, i.sent_at, i.sent_on) = ("unknown".into(), Some(now()), Some(today.to_string()));
         c.data.paused |= pausing;
-        if let Err(e) = save_collection(st, ctx, &mut c).await {
+        if let Err(e) = save_collection(st, ctx, &mut c, Some(&m)).await {
             if went == 0 {
                 return Err(e);
             }
@@ -1507,7 +1523,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
         tracing::warn!("direct debit {id}: reminders not resumed: {e:?}");
     }
     // The bank's answer stands even if it cannot be kept now: what stays `unknown` is asked again.
-    if let Err(e) = save_collection(st, ctx, &mut c).await {
+    if let Err(e) = save_collection(st, ctx, &mut c, None).await {
         tracing::warn!("direct debit {id}: the bank's answer was not kept: {e:?}");
     }
     failure.map_or(Ok(c), Err)
@@ -1555,7 +1571,7 @@ async fn check_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRout
     }
     c.data.checked_at = Some(now());
     settle(st, ctx, &mut c, &statuses).await;
-    save_collection(st, ctx, &mut c).await?;
+    save_collection(st, ctx, &mut c, None).await?;
     failure.map_or(Ok(c), Err)
 }
 
@@ -1589,7 +1605,7 @@ async fn cancel(
     }
     c.status = "cancelled".into();
     resume(&st, &ctx, &mut c).await?;
-    save_collection(&st, &ctx, &mut c).await?;
+    save_collection(&st, &ctx, &mut c, None).await?;
     ctx.audit(&st.db, "direct_debit.cancelled", json!({ "collection_id": id })).await;
     Ok(Json(collection_json(&st, &ctx, &c).await?))
 }
