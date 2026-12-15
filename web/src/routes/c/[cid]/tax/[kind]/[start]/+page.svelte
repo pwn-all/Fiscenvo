@@ -306,8 +306,8 @@
 			? `/c/${source(id)}/expenses${id === '6' ? '' : `?open=${id}`}` // box 6 itself: customs reported imports none of the purchases has
 			: code.startsWith('bank_income')
 				? `/c/${source(id)}/bank`
-				: code.startsWith('correction_')
-					? `/c/${source(id)}/tax/vat/${id}`
+				: code.startsWith('correction_') || code === 'ct_filed_return_losses_changed'
+					? `/c/${source(id)}/tax/${code.startsWith('ct_') ? 'ct' : 'vat'}/${id}`
 					: code === 'income_outside_documents'
 						? `/c/${source(id)}/accounting?tab=journal`
 						: code === 'excise_content_missing'
@@ -574,7 +574,7 @@
 							<li class="stack tight check-row">
 								<span class="row check-line"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
 								{#if c.code === 'input_tax_supplier_unverified' && f.unverified_input_tax}<span class="small muted">{t('vf.return_at_risk', { amount: money(f.unverified_input_tax) })}</span>{/if}
-								{#if c.refs.length && !c.code.startsWith('ct_') && c.code !== 'domestic_reverse_charge_sales'}
+								{#if c.refs.length && (!c.code.startsWith('ct_') || c.code === 'ct_filed_return_losses_changed') && c.code !== 'domestic_reverse_charge_sales'}
 									<span class="row refs">
 										{#each c.refs.slice(0, 10) as id, i (id)}<a class="small" href={refHref(c.code, id)}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
 									</span>

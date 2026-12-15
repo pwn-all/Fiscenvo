@@ -1802,7 +1802,8 @@ tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, 
 `correction_later_than_required`, `input_tax_deferred`, `input_tax_released`, `delivery_emirate_missing` (an
 e-commerce invoice without a UAE delivery emirate in a reporting window); excise: `excise_credit_notes`,
 `excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`;
-Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, and for the R&D tax credit
+Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, `ct_filed_return_losses_changed`
+(approved or filed earlier periods whose losses no longer add up after a disclosure), and for the R&D tax credit
 `ct_rd_claim_blocked`, `ct_rd_project_not_approved`, `ct_rd_clawback`, `ct_rd_forfeited_continuity`,
 `ct_rd_audit_required`, `ct_rd_claim_documents`.
 
@@ -1897,11 +1898,11 @@ reference are sealed, the dates plaintext.
 | PUT | `/api/companies/:cid/disclosures/:id` | as POST | accountant+ | `Disclosure` (an approved one goes back to draft; `409 submitted`) |
 | DELETE | `/api/companies/:cid/disclosures/:id` | – | accountant+ | `204` (`409 submitted`) |
 | POST | `/api/companies/:cid/disclosures/:id/approve` | – | admin+ | draft → `approved` |
-| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on}` | admin+ | Finalises the disclosure and records the tax difference in the FTA account. A change to Corporate Tax can be submitted even when credits keep the payable at zero. Errors include `422 reference`, `422 submitted_on` (invalid date, before `aware_on` or after today), `409 period_locked`, `409 no_difference`, `409 already_corrected` if a later return including a draft already corrects that period and box, and `409 disclosure_order` when dated before a disclosure of the same return already submitted (on the same day, one recorded later). |
+| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on}` | admin+ | Finalises the disclosure and records the tax difference in the FTA account. A change to Corporate Tax can be submitted even when credits keep the payable at zero, or when only its losses change. Errors include `422 reference`, `422 submitted_on` (invalid date, before `aware_on` or after today), `409 period_locked`, `409 no_difference`, `409 already_corrected` if a later return including a draft already corrects that period and box, and `409 disclosure_order` when dated before a disclosure of the same return already submitted (on the same day, one recorded later). |
 | GET | `/api/companies/:cid/disclosures/:id/export?format=json\|csv\|xlsx\|pdf` | – | all (Tax) | sealed file |
 
 `rows`: `[{box, amount, vat, note}]`, 1 to 50; VAT boxes 1a–1g, 2–7, 9, 10 (no VAT on 4 and 5), Excise 1–5 and 7,
-Corporate Tax `taxable_income` (no tax column). `aware_on` not after today; `reason` 1–2000 characters; `book_to` an
+Corporate Tax `taxable_income` (taxable income before losses; no tax column). `aware_on` not after today; `reason` 1–2000 characters; `book_to` an
 expense or asset account of the chart (`422 book_to: invalid`; left out: nothing is booked for the tax). Audited
 `disclosure.created`, `.updated`, `.approved`, `.submitted`, `.deleted`, `.exported`.
 
@@ -1914,6 +1915,7 @@ type Disclosure = {
   rows: { box: string; amount: string; vat: string; note: string }[]; reason: string; audit_notified: boolean;
   notes: string | null; book_to: string | null; reference: string | null; approved: { by: string; at: string } | null;
   before: object; after: object;    // previously declared and corrected figures, including recalculated CT credits in `ct_result`
+                                    // and CT `income_before_losses` and `losses` ({available, used, created, forfeited, carried_forward})
   difference: string; route: "required" | "optional" | "next_return";
   penalty: { months: number; audit: boolean; amount: string };   // 1% a month or part, 15% more after an audit notice
   outstanding: string | null; paid: boolean;

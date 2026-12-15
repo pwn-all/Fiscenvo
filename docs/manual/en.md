@@ -1972,6 +1972,10 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
 
 A Corporate Tax disclosure recalculates the foreign tax and R&D credits. If the corrected tax uses less R&D credit,
 the unused amount carries forward. You can submit a change to the tax even when credits keep the payable at zero.
+It also works out the tax losses again: a correction that turns income into a loss, or changes a loss or the losses
+used, shows the corrected losses and carries them into the next open return, even when the tax does not change. If
+a later return was already filed with the old losses, the next open return names it in a warning: it may need its
+own disclosure.
 A second disclosure starts from the last submitted figures.
 
 Tax → **Disclosures** lists them all.
