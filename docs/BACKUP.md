@@ -123,8 +123,8 @@ and refuses with a reason:
 | Every part `1..NN` is present | `missing_part` (with the part numbers) |
 | Every entry decrypts (AE-2 authentication code) and has the listed size and SHA-256 | `entry_altered` (with the entry name) |
 | The backup's schema is not newer than this server's | `newer_version` |
-| Sales documents are what the app stores: each row's kind is its document's, only issued documents carry payments, payments are dated and in cents. A negative amount must reverse a previous receipt on the same invoice and match the cheque register and return date (a file re-signed by someone holding the password still passes the checks above) | `invalid_record` (with the entry name) |
-| While restoring: every row gets a new id, and a reference to another record (a foreign key, and the invoice or quote of a sent-email log, whose reminder stages are unique across companies) points to a record of this backup, never to one of another company | `invalid_record` (with the entry name) |
+| Sales documents are what the app stores: each row's kind is its document's, only issued documents carry payments, payments are dated and in cents. A negative amount must reverse a previous receipt on the same invoice and match the cheque register and return date, or, a card chargeback, take back no more than a Stripe receipt of the same payment intent holds (a file re-signed by someone holding the password still passes the checks above) | `invalid_record` (with the entry name) |
+| While restoring: every row gets a new id, and a reference to another record (a foreign key, the invoice or quote of a sent-email log, whose reminder stages are unique across companies, and that log's customer) points to a record of this backup, never to one of another company | `invalid_record` (with the entry name) |
 
 Whoever picks a backup password can sign a file, so the restore trusts nothing in it beyond the checks: every
 row's `company_id` is set to the restoring company whatever the file says, and the columns a backup leaves

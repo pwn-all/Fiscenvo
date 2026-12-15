@@ -907,6 +907,20 @@ async fn progress_certificates_recover_the_advance_and_hold_retention_upfront() 
         .collect();
     assert_eq!(held, vec![("upfront".to_string(), d("15000")), ("upfront".to_string(), d("35000"))]);
     assert_eq!(dec(&report["total_aed"]), d("50000"));
+    // As at a day, the report leaves out what is released after it.
+    let later = (today() + Duration::days(30)).to_string();
+    let release = json!({ "amount": "1000", "date": later });
+    let fut = b.ok("POST", &format!("{base}/invoices/{c2}/retention/release"), Some(release)).await;
+    assert_eq!(
+        (dec(&fut["retention_totals"]["held"]), fut["retention_totals"]["releasable"].as_bool()),
+        (d("34000"), Some(true))
+    );
+    let held_at = async |b: &mut Browser, day: &str| {
+        let r = b.ok("GET", &format!("{base}/reports/retention?as_of={day}"), None).await;
+        r["rows"].as_array().unwrap().iter().map(|r| dec(&r["held"])).collect::<Vec<_>>()
+    };
+    assert_eq!(held_at(&mut b, &today().to_string()).await, vec![d("15000"), d("35000")]);
+    assert_eq!(held_at(&mut b, &later).await, vec![d("15000"), d("34000")]);
     let closed = today();
     b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": closed.to_string() }))).await;
     let back = json!({ "amount": "100", "date": closed.to_string() });
@@ -1025,6 +1039,12 @@ async fn retention_on_release_is_invoiced_with_its_vat_and_bills_hold_retention_
     );
     let (status, err) = b.call("POST", &format!("{base}/invoices/{inv}/retention/release"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("no_retention")));
+    // Its card offers no release then.
+    let credited = b.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(
+        (credited["retention_totals"]["releasable"].as_bool(), dec(&credited["retention_totals"]["held"])),
+        (Some(false), Decimal::ZERO)
+    );
     let (status, err) = b.call("POST", &format!("{base}/invoices/{again}/issue"), None).await;
     let last = err["fields"].as_object().map(|f| f.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
     assert_eq!(

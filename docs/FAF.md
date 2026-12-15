@@ -306,8 +306,9 @@ Five tables, in this order:
 3. **Supply listing** (`SuppDataStart` … `SuppDataEnd,SupplyTotalAED,ExciseTaxTotalAED,TransactionCountTotal`):
    every invoice and credit note line of excise goods issued in the period. SupplyValueAED is the line's net
    AED value (credit notes negative). ExciseTaxValueAED is the excise due on a release from a designated
-   zone, or the deduction on an export (negative). Country is filled for exports. A document in another currency
-   shows its value (SupplyFCY) and the excise at its rate (ExciseTaxFCY).
+   zone, or the deduction on an export (negative) as box 7 takes it: the tax paid on what left (Executive Regulation
+   Art. 16; [EXCISE.md](EXCISE.md#taxable-events-and-deductions)), never more. Country is filled for exports. A
+   document in another currency shows its value (SupplyFCY) and the excise at its rate (ExciseTaxFCY).
 4. **General ledger**: the same table as in the VAT file, excise postings included (SourceType `Excise`).
 5. **Stock file** (`SFStart` … `SFEnd`): for each excise good and each location that held it, an
    `Opening balance` row at the start of the period, then every movement in the period. A period holding the
@@ -345,7 +346,7 @@ supply listing's TaxCode is `String[2]`.
 
 | Part | Reconciles when |
 | ---- | --------------- |
-| Purchases | The excise on the listed imports equals the excise due on imports in the period |
+| Purchases | The excise on the listed imports equals the excise due on imports in the period (`lines` counts the rows as `PurcDataEnd` does, corrections of earlier returns included) |
 | Supplies | The excise on the listed lines equals the excise due and deducted on invoices in the period |
 | Stock | For every good and location, the opening balance plus the movements equals the stock at the end of the period |
 | Ledger | As in the VAT file |

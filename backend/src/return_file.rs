@@ -712,7 +712,9 @@ fn xlsx_parts(bytes: &[u8], limit: usize) -> Result<(Vec<u8>, String), &'static 
 pub(crate) fn zip_parts(bytes: &[u8], limit: usize) -> Result<Vec<(String, Vec<u8>)>, &'static str> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "unsigned")?;
     // One part per central directory entry: two of one name would let a reader open another one than this check.
-    let entries = bytes.windows(4).filter(|w| *w == b"PK\x01\x02").count();
+    // Counted in the central directory only: a part's own bytes (a deflated stream by chance) may hold the signature.
+    let directory = bytes.get(zip.central_directory_start() as usize..).unwrap_or_default();
+    let entries = directory.windows(4).filter(|w| *w == b"PK\x01\x02").count();
     if entries != zip.len() || zip.len() > 32 {
         return Err("changed");
     }
@@ -934,6 +936,28 @@ mod tests {
         let twice = j.replacen("{\n", "{\n  \"figures\": { \"payable\": \"0.00\" },\n", 1);
         assert_eq!(status(twice.as_bytes()), "changed");
         assert_eq!(status(format!("{j}\n").as_bytes()), "unchanged", "a final line break is no change");
+    }
+
+    /// The central directory's entries are counted in the directory: a part's own bytes may hold its signature (a
+    /// deflated stream does by chance), which is no second entry; one directory entry more than the reader sees is.
+    #[test]
+    fn only_the_directory_counts_its_entries() {
+        let zip_of = |parts: &[(&str, &[u8])]| {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for (name, body) in parts {
+                w.start_file(*name, stored).unwrap();
+                std::io::Write::write_all(&mut w, body).unwrap();
+            }
+            w.finish().unwrap().into_inner()
+        };
+        let one = zip_of(&[("data.bin", b"PK\x01\x02 inside a part")]);
+        assert_eq!(zip_parts(&one, usize::MAX).map(|p| p.len()), Ok(1));
+        // Two directory entries of one name: the reader keeps one.
+        let mut twice = zip_of(&[("x1", b"a"), ("x2", b"b")]);
+        let at = twice.windows(2).rposition(|w| w == b"x2").unwrap();
+        twice[at + 1] = b'1';
+        assert!(zip_parts(&twice, usize::MAX).is_err());
     }
 
     #[test]

@@ -417,8 +417,13 @@ fn verify_tables(csv: &str, tables: &[Table]) -> Vec<Value> {
         at += 1;
         let first = at;
         let mut totals = vec![Decimal::ZERO; sums.len()];
-        while at < lines.len() && lines[at].split(',').next() != Some(end) {
+        while at < lines.len() {
             let cells: Vec<&str> = lines[at].split(',').collect();
+            // A counterparty literally named e.g. "PurcDataEnd" writes a full body row; only a non-body row starting
+            // with `end` terminates the table (so malformed footers still report `end: field_count`).
+            if cells.first().copied() == Some(end) && cells.len() != body.len() {
+                break;
+            }
             if cells.len() != body.len() {
                 err(at, start, "field_count");
             } else {
@@ -1346,7 +1351,13 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
             + corrected_imports;
 
     // 3. Supplies: invoice and credit note lines of excise goods, with the excise due on releases from a
-    // designated zone (T) and the excise deducted on exports (D, negative).
+    // designated zone (T) and the excise deducted on exports (D, negative). Read each line's tax from `events`
+    // (after `excise::allocate`, Executive Regulation Art. 16 / FTA Decision 11/2025) so capped export deductions
+    // match the EX200 return.
+    let mut invoice_tax: HashMap<(Uuid, Uuid), std::collections::VecDeque<Decimal>> = HashMap::new();
+    for e in events.iter().filter(|e| e.source == "invoice") {
+        invoice_tax.entry((e.source_id, e.item_id)).or_default().push_back(e.tax);
+    }
     let mut docs: Vec<&invoices::Stored> = b
         .invoices
         .iter()
@@ -1367,13 +1378,11 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
         let foreign = s.doc.input.currency != "AED";
         let fx = s.doc.fx();
         for (i, l) in s.doc.input.lines.iter().enumerate() {
-            let Some((item, x)) = l.item_id.and_then(|id| b.excise(id)) else { continue };
-            let tax = match kind {
-                Some(k) => {
-                    let t = excise::tax(x, day, l.quantity, b.half_up(day)).1;
-                    if k == "export" { -t } else { t }
-                }
-                None => Decimal::ZERO,
+            let Some((item, _)) = l.item_id.and_then(|id| b.excise(id)) else { continue };
+            let tax = if kind.is_some() && !l.quantity.is_zero() {
+                invoice_tax.get_mut(&(s.id, item.id)).and_then(|q| q.pop_front()).unwrap_or(Decimal::ZERO)
+            } else {
+                Decimal::ZERO
             };
             let value = sign * t.lines[i].net_aed;
             (s_value, s_tax, s_count) = (s_value + value, s_tax + tax, s_count + 1);
@@ -1551,7 +1560,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     let supplies_ok = round2(s_tax) == round2(return_supplies);
     let summary = json!({
         "from": from.to_string(), "to": to.to_string(), "version": FAF_VERSION, "tax": "excise",
-        "purchases": { "lines": receipts.len(), "value": round2(p_value), "excise": round2(p_tax),
+        "purchases": { "lines": p_count, "value": round2(p_value), "excise": round2(p_tax),
                        "return_excise": round2(return_imports), "ok": purchases_ok },
         "supplies": { "lines": s_count, "value": round2(s_value), "excise": round2(s_tax),
                       "return_excise": round2(return_supplies), "ok": supplies_ok },
@@ -1710,6 +1719,8 @@ mod tests {
             [p(12, "TransactionCountTotal", "total_mismatch")]
         );
         assert_eq!(problems(good.replace("SuppDataStart\r\n", "")), [p(7, "SuppDataStart", "missing")]);
+        // A counterparty literally named after a table's end marker stays a body row, not an early footer.
+        assert!(verify(&good.replace("DEWA,,", "PurcDataEnd,,")).is_empty());
     }
 
     /// The Excise file is read back too: its listings, the stock file's dates and columns, and the footer totals.

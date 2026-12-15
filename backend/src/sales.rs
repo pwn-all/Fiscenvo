@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::delete, routing::get, routing::post};
@@ -990,19 +990,23 @@ fn share_url(st: &AppState, id: Uuid, key: &[u8; 32]) -> String {
     format!("{}/s/{id}#{}", st.cfg.public_url.trim_end_matches('/'), crypto::b64u(key))
 }
 
-/// The document's active link, with a fresh snapshot (same key, new nonce), or a new link.
+/// The document's active link, with a fresh snapshot (same key, new nonce), or a new link. A quote's or order's
+/// proforma invoice (B157) has its own (`doc_kind` `proforma`), so sending one never turns the other's link into it.
 async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResult<ShareOut> {
+    let kind = if doc.print.proforma { "proforma" } else { doc.kind.as_str() };
     let snapshot = json!({
         "v": 1, "kind": doc.kind.as_str(), "doc": doc.json, "seller": doc.seller,
         "logo": company_logo(st, ctx).await?, "pay_url": doc.pay_url, "created_at": now(),
+        "proforma": doc.print.proforma,
     });
     let plain = zeroize::Zeroizing::new(serde_json::to_vec(&snapshot).expect("snapshot serialises"));
     let existing = sqlx::query(
-        "SELECT id, key_enc FROM shares WHERE company_id = $1 AND doc_id = $2 AND revoked_at IS NULL AND expires_at > now() \
-         ORDER BY created_at DESC LIMIT 1",
+        "SELECT id, key_enc FROM shares WHERE company_id = $1 AND doc_id = $2 AND doc_kind = $3 AND revoked_at IS NULL \
+         AND expires_at > now() ORDER BY created_at DESC LIMIT 1",
     )
     .bind(ctx.id)
     .bind(doc.id)
+    .bind(kind)
     .fetch_optional(&st.db)
     .await?;
     let nonce: [u8; 12] = crypto::random_bytes();
@@ -1036,7 +1040,7 @@ async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResu
             )
             .bind(id)
             .bind(ctx.id)
-            .bind(doc.kind.as_str())
+            .bind(kind)
             .bind(doc.id)
             .bind(nonce.as_slice())
             .bind(blob)
@@ -1044,12 +1048,7 @@ async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResu
             .bind(expires)
             .fetch_one(&mut *tx)
             .await?;
-            ctx.audit(
-                &st.db,
-                "share.created",
-                json!({ "share_id": id, "doc_kind": doc.kind.as_str(), "doc_id": doc.id }),
-            )
-            .await;
+            ctx.audit(&st.db, "share.created", json!({ "share_id": id, "doc_kind": kind, "doc_id": doc.id })).await;
             (id, key, row)
         }
     };
@@ -1092,13 +1091,16 @@ pub(crate) async fn new_share(
     Ok(share_url(st, id, &key))
 }
 
-async fn current_share(st: &AppState, ctx: &CompanyCtx, doc_id: Uuid) -> AppResult<Option<ShareOut>> {
+/// The document's live link, or (`proforma`) its proforma invoice's.
+async fn current_share(st: &AppState, ctx: &CompanyCtx, doc_id: Uuid, proforma: bool) -> AppResult<Option<ShareOut>> {
     let Some(r) = sqlx::query(
         "SELECT id, key_enc, expires_at, views, last_viewed_at, created_at FROM shares WHERE company_id = $1 \
-         AND doc_id = $2 AND revoked_at IS NULL AND expires_at > now() ORDER BY created_at DESC LIMIT 1",
+         AND doc_id = $2 AND (doc_kind = 'proforma') = $3 AND revoked_at IS NULL AND expires_at > now() \
+         ORDER BY created_at DESC LIMIT 1",
     )
     .bind(ctx.id)
     .bind(doc_id)
+    .bind(proforma)
     .fetch_optional(&st.db)
     .await?
     else {
@@ -1116,9 +1118,20 @@ async fn current_share(st: &AppState, ctx: &CompanyCtx, doc_id: Uuid) -> AppResu
     }))
 }
 
-pub(crate) async fn share(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<Json<ShareOut>> {
+/// `POST …/share` (`?proforma=1` on a quote or order: its proforma invoice's link, B157).
+pub(crate) async fn share(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: DocKind,
+    id: Uuid,
+    q: &PrintQuery,
+) -> AppResult<Json<ShareOut>> {
     ctx.require(Role::Accountant)?;
-    let doc = load_doc(st, ctx, kind, id).await?;
+    if q.proforma() && ![DocKind::Quote, DocKind::Order].contains(&kind) {
+        return Err(AppError::field("proforma", "invalid"));
+    }
+    let mut doc = load_doc(st, ctx, kind, id).await?;
+    doc.print.proforma = q.proforma();
     Ok(Json(ensure_share(st, ctx, &doc).await?))
 }
 
@@ -1126,16 +1139,18 @@ async fn share_invoice(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<PrintQuery>,
 ) -> AppResult<Json<ShareOut>> {
-    share(&st, &ctx, DocKind::Invoice, id).await
+    share(&st, &ctx, DocKind::Invoice, id, &q).await
 }
 
 async fn share_quote(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<PrintQuery>,
 ) -> AppResult<Json<ShareOut>> {
-    share(&st, &ctx, DocKind::Quote, id).await
+    share(&st, &ctx, DocKind::Quote, id, &q).await
 }
 
 async fn revoke_share(
@@ -1602,8 +1617,13 @@ pub(crate) async fn card(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uui
     } else {
         None
     };
+    let proforma = match kind {
+        DocKind::Quote | DocKind::Order => current_share(st, ctx, id, true).await?,
+        _ => None,
+    };
     Ok(Json(json!({
-        "share": current_share(st, ctx, id).await?,
+        "share": current_share(st, ctx, id, false).await?,
+        "proforma_share": proforma,
         "emails": emails,
         "origin": origin,
         "email_enabled": crate::smtp::enabled(st, ctx.id).await?,

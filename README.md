@@ -350,8 +350,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Subscriptions** on recurring invoices: plan changes prorated by days as an invoice or a credit note,
   cancellations, and MRR, ARR, new, expansion, contraction and churn by month, also in the customer portal
   ([details](docs/SALES.md#subscriptions)).
-- **Proforma invoices** from quotes and sales orders, printed or emailed, and the **UAE Dirham sign** in place of
-  "AED" in the app and on PDFs as an option ([details](docs/SALES-ORDERS.md#proforma-invoices)).
+- **Proforma invoices** from quotes and sales orders, printed, emailed or shared by a link of their own, and the
+  **UAE Dirham sign** in place of "AED" in the app and on PDFs as an option ([details](docs/SALES-ORDERS.md#proforma-invoices)).
 - **Receipt and payment vouchers** (RV and PV, each number given once, in English and Arabic with the amount in words,
   listed in the customer portal) and the **total in words** in English and Arabic on invoices, credit and debit notes,
   quotes and orders ([details](docs/SALES.md#vouchers)).
@@ -440,7 +440,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - **payment provider accounts** for Stripe, payment plugins and the till's card terminal: card payments booked
     there from a switch date, Stripe's balance read as their statement, fees booked as purchases (reverse charge for
     Stripe) and payouts matched as transfers;
-  - provider **disputes** and their fees booked through the clearing account, Stripe's balance compared with the
+  - provider **disputes** and their fees booked through the clearing account (a Stripe chargeback reopens the invoice
+    it took back, a dispute won pays it again), Stripe's balance compared with the
     books on the same day (also in the month-end check), a **payout CSV** for payment plugins that report their
     settlements, and the letter-of-credit margin a bank uses at settlement, deducted from the margin held for that
     letter of credit;

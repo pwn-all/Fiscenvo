@@ -543,6 +543,16 @@ async fn representative_files_outside_supplies_and_locks_both_members() {
     let xml = b.ok("GET", &format!("{other}/invoices/{external}/xml"), None).await;
     let xml = xml.as_str().unwrap();
     assert!(xml.contains("100444444400003") && xml.contains("1007654321"));
+    // Suppliers address the member as the group, by the group's TRN and its own TIN: its buyer while it is a member.
+    let bill = |date: &str| {
+        format!(
+            r#"<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"><cbc:CustomizationID>urn:peppol:pint:billing-1@ae-1</cbc:CustomizationID><cbc:ID>EXT-{date}</cbc:ID><cbc:IssueDate>{date}</cbc:IssueDate><cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode><cbc:DocumentCurrencyCode>AED</cbc:DocumentCurrencyCode><cac:AccountingSupplierParty><cac:Party><cac:PartyTaxScheme><cbc:CompanyID>100999888700003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme><cac:PartyLegalEntity><cbc:RegistrationName>External LLC</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty><cac:AccountingCustomerParty><cac:Party><cbc:EndpointID schemeID="0235">1007654321</cbc:EndpointID><cac:PartyTaxScheme><cbc:CompanyID>100444444400003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme><cac:PartyLegalEntity><cbc:RegistrationName>Falcon East LLC</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingCustomerParty><cac:TaxTotal><cbc:TaxAmount currencyID="AED">5.00</cbc:TaxAmount></cac:TaxTotal><cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID="AED">100.00</cbc:LineExtensionAmount><cbc:TaxExclusiveAmount currencyID="AED">100.00</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount currencyID="AED">105.00</cbc:TaxInclusiveAmount><cbc:PayableAmount currencyID="AED">105.00</cbc:PayableAmount></cac:LegalMonetaryTotal><cac:InvoiceLine><cbc:ID>1</cbc:ID><cbc:InvoicedQuantity unitCode="C62">1</cbc:InvoicedQuantity><cbc:LineExtensionAmount currencyID="AED">100.00</cbc:LineExtensionAmount><cac:Item><cbc:Name>Service</cbc:Name><cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:ClassifiedTaxCategory></cac:Item></cac:InvoiceLine></Invoice>"#
+        )
+    };
+    let got = b.ok("POST", &format!("{other}/inbound"), Some(json!({ "xml": bill("2027-05-01") }))).await;
+    assert_eq!(got["blocking"], json!([]), "{got}");
+    let got = b.ok("POST", &format!("{other}/inbound"), Some(json!({ "xml": bill("2027-07-01") }))).await;
+    assert_eq!(got["blocking"], json!(["buyer_not_us"]), "after it left: {got}");
     spend(&mut b, &c, "2027-05-01", "25", "External LLC", Some("100999888700003")).await;
     sell(&mut b, &a, &direct, "2027-05-02", &[("S", "100")]).await;
     sell(&mut b, &c, &outside, "2027-07-01", &[("S", "600")]).await;

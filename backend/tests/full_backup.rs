@@ -875,6 +875,15 @@ async fn full_backup_round_trip() {
     let copy = fresh(&mut ceo, "Falcon Copy Three LLC").await;
     let j = restore(&mut ceo, &copy, &crafted, ZIP_PW, true).await;
     assert_eq!((refused(&j).1.as_str(), j["info"]["detail"].as_str()), ("invalid_record", Some(emails)), "{j}");
+    // The customer whose timeline it is must be one of the backup's too.
+    let crafted = resign(&parts, emails, |_| {
+        let row = json!({ "id": Uuid::new_v4(), "company_id": cid, "doc_kind": "invoice", "doc_id": cid,
+                          "customer_id": theirs, "data": { "json": {} } });
+        format!("{row}\n").into_bytes()
+    });
+    let copy = fresh(&mut ceo, "Falcon Copy Four LLC").await;
+    let j = restore(&mut ceo, &copy, &crafted, ZIP_PW, true).await;
+    assert_eq!((refused(&j).1.as_str(), j["info"]["detail"].as_str()), ("invalid_record", Some(emails)), "{j}");
 
     // One job runs per company, also when two requests start one at once (a double click).
     let started =

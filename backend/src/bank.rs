@@ -866,21 +866,103 @@ pub(crate) async fn clearing_account(
     }))
 }
 
-/// A chargeback takes money from clearing, a win gives it back. Neither is
-/// a sales credit note. A generic Stripe adjustment stays for human review.
+/// Stripe's disputes on the clearing account's statement. A chargeback takes a card payment back: the receipt it
+/// reverses (a Stripe payment on an invoice under the dispute's payment intent, in the account's currency) is owed
+/// again, so the line records a negative payment on that invoice on its day (Dr 1100 / Cr clearing), and a dispute
+/// won pays it again (`match_chargeback`). Without such a receipt (a charge before the switch date, another currency)
+/// the money goes to 7900 as before. Neither is a sales credit note: the supply and its VAT stand. A generic Stripe
+/// adjustment stays for human review.
 pub(crate) async fn book_disputes(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<usize> {
+    let a = load_account(st, ctx, id).await?;
     let mut n = 0;
     for mut t in load_txs(st, ctx, Some(id), Some("unmatched")).await? {
-        if t.data.description == "Stripe dispute"
-            && t.data.counterparty.as_deref() == Some("Stripe")
-            && categorise_tx(st, ctx, &mut t, one(acct::OTHER_EXPENSES, None), None, None, None, None, false)
-                .await
-                .is_ok()
-        {
-            n += 1;
+        if t.data.description != "Stripe dispute" || t.data.counterparty.as_deref() != Some("Stripe") {
+            continue;
+        }
+        let done = match match_chargeback(st, ctx, &mut t, &a).await {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                categorise_tx(st, ctx, &mut t, one(acct::OTHER_EXPENSES, None), None, None, None, None, false).await
+            }
+            Err(e) => Err(e),
+        };
+        match done {
+            Ok(()) => n += 1,
+            Err(e) => tracing::warn!("bank: Stripe dispute line {} left for review: {e:?}", t.id),
         }
     }
     Ok(n)
+}
+
+/// A dispute line `t` of a clearing account against the invoice whose Stripe receipt it takes back (money out) or pays
+/// again (money in, a dispute won): recorded as the line's own payment on the invoice (`invoice` link, undone with
+/// the line), never more than the charge paid nor, won back, more than chargebacks took. `false`: no such receipt.
+async fn match_chargeback(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountData) -> AppResult<bool> {
+    let Some(intent) = t.data.reference.clone().filter(|r| r.starts_with("pi_")) else { return Ok(false) };
+    let receipt = |p: &invoices::Payment| {
+        p.provider.as_deref() == Some("stripe")
+            && p.reference.as_deref() == Some(intent.as_str())
+            && p.amount > Decimal::ZERO
+    };
+    let Some(found) = invoices::load_all(st, ctx).await?.into_iter().find(|s| {
+        s.issued() && s.kind == "invoice" && s.doc.input.currency == a.currency && s.doc.payments.iter().any(receipt)
+    }) else {
+        return Ok(false);
+    };
+    reconcilable(st, ctx, t).await?;
+    let lease = lock_line(st, t.id).await?;
+    let done = async {
+        let mut tx = ctx.begin(&st.db).await?;
+        let mut s = invoices::load_in(&mut tx, ctx, found.id).await?;
+        // What the charge holds on the invoice now: its receipt, less chargebacks, plus disputes won (each a payment a
+        // line of this intent recorded, `payment_reference`).
+        let ours = |p: &&invoices::Payment| {
+            receipt(p) || p.reference.as_deref().is_some_and(|r| r.starts_with(&format!("{intent} · ")))
+        };
+        let paid: Decimal = s.doc.payments.iter().filter(|p| receipt(p)).map(|p| p.amount).sum();
+        let holds: Decimal = s.doc.payments.iter().filter(ours).map(|p| p.amount).sum();
+        let amount = t.data.amount;
+        if holds + amount < Decimal::ZERO || holds + amount > paid || amount > s.doc.totals().due {
+            return Err(AppError::field("links", "amount_exceeds_due"));
+        }
+        crate::filings::ensure_unlocked(&st.db, ctx.id, t.date).await?;
+        let method = s.doc.payments.iter().find(|p| receipt(p)).map(|p| p.method.clone()).unwrap_or_default();
+        let pid = Uuid::now_v7();
+        s.doc.payments.push(invoices::Payment {
+            id: pid,
+            date: t.date.to_string(),
+            amount,
+            method,
+            reference: Some(payment_reference(t)),
+            account: Some(a.ledger_code.clone()),
+            rate: (a.currency != AED).then(|| a.rate()),
+            // A chargeback after full payment keeps the settlement as it was posted (as a returned cheque does).
+            reverse_settlement: amount < Decimal::ZERO,
+            ..Default::default()
+        });
+        if !s.doc.bad_debts().consistent {
+            return Err(AppError::field("date", "before_write_off"));
+        }
+        invoices::save_in(&mut tx, ctx, &mut [&mut s]).await?;
+        let label = s.number.clone().unwrap_or_default();
+        t.data.links = vec![Link {
+            kind: "invoice".into(),
+            id: s.id,
+            payment_id: Some(pid),
+            amount: amount.abs(),
+            label,
+            rate: (a.currency != AED).then(|| a.rate()),
+            ..Default::default()
+        }];
+        save_line(&mut tx, ctx, t, "unmatched").await?;
+        tx.commit().await?;
+        invoices::touch_portals(st, ctx, &[&mut s]).await;
+        ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "links": 1, "by": "dispute" })).await;
+        Ok(true)
+    }
+    .await;
+    lease.release().await;
+    done
 }
 
 /// Books the provider fees on a clearing account's statement (including refunds, not
@@ -1908,9 +1990,21 @@ pub(crate) async fn batch_links(
         let (amount, pid, line) = links[&e.id];
         if e.data.paid().iter().any(|p| Some(p.id) == pid && p.by == Some(line) && p.amount == amount.abs()) {
             result.insert(e.id, Some(amount));
+        } else if pid.is_none() && legacy_settled(&e, line) {
+            // Matched before bills had payments (the public release): the line settled the bill whole, as the batch
+            // asked (its credit notes negative).
+            let whole = e.payable_amount();
+            result.insert(e.id, Some(if e.data.credit_note { -whole } else { whole }));
         }
     }
     Ok(result)
+}
+
+/// A bill a batch line settled before its link kept the payment's id: paid by that line (an imported bill's payment
+/// under the bill's own id), or still paid the old way, by its paid date (`ExpenseData::upgrade`).
+fn legacy_settled(e: &expenses::StoredExpense, line: Uuid) -> bool {
+    e.data.paid().iter().any(|p| p.by == Some(line) || (p.by.is_none() && p.id == e.id))
+        || (e.data.paid().is_empty() && !e.is_bill() && e.data.paid_at.is_some())
 }
 
 /// A bank account supplier payments are made from (not a credit card, not archived).

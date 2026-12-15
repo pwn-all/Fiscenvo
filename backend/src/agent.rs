@@ -823,17 +823,17 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 data.address.region = s(&input, "region");
                 data.address.country = s(&input, "country").unwrap_or_else(|| "AE".into());
                 crate::custom_fields::check(st, ctx, "customer", None, &mut data.custom_fields).await?;
-                let c = customers::insert(st, ctx, data).await?;
+                let c = Box::pin(customers::insert(st, ctx, data)).await?;
                 Ok((json!({ "created": { "id": c.id, "name": c.data.name } }), action(true, format!("Customer {}", c.data.name), Some(format!("{base}/customers")))))
             }
             "create_invoice_draft" => {
                 stringify_numbers(&mut input);
                 let vat = ctx.profile(&st.db).await?.vat_registered;
                 let mut invoice = invoice_draft(&input, vat, &today);
-                invoices::sales_fields(st, ctx, None, &mut invoice).await?;
+                Box::pin(invoices::sales_fields(st, ctx, None, &mut invoice)).await?;
                 let self_billed = invoice.kind == "self_billed";
-                let (inv, customer) = invoices::insert_draft(st, ctx, invoice, true).await?;
-                crate::review::consider(st, ctx, "invoice", inv.id, Some("agent")).await?;
+                let (inv, customer) = Box::pin(invoices::insert_draft(st, ctx, invoice, true)).await?;
+                Box::pin(crate::review::consider(st, ctx, "invoice", inv.id, Some("agent"))).await?;
                 let t = inv.doc.totals();
                 let what = if self_billed { "self-billed invoice from" } else { "invoice for" };
                 let summary = format!("Draft {what} {}: {} {}", customer.data.name, inv.doc.input.currency, t.tax_inclusive);
@@ -879,7 +879,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     ..Default::default()
                 };
                 let amount = req.amount;
-                let saved = invoices::record_payment(st, ctx, inv.id, req).await?;
+                let saved = Box::pin(invoices::record_payment(st, ctx, inv.id, req)).await?;
                 let number = saved.number.clone().unwrap_or_default();
                 Ok((
                     json!({ "recorded": { "invoice": number, "amount": amount, "due_now": saved.doc.totals().due } }),
@@ -892,7 +892,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     Ok(p) => p.id,
                     Err(choice) => return Ok((choice, None)),
                 };
-                let saved = invoices::delete_payment(st, ctx, inv.id, pid).await?;
+                let saved = Box::pin(invoices::delete_payment(st, ctx, inv.id, pid)).await?;
                 let number = saved.number.clone().unwrap_or_default();
                 Ok((
                     json!({ "deleted_payment": pid, "invoice": number, "due": saved.doc.totals().due }),
@@ -908,7 +908,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 };
                 let amount = s(&input, "amount").and_then(|a| a.replace(',', "").parse().ok());
                 let req = invoices::ApplyIn { invoice_id, amount, date: s(&input, "date") };
-                let saved = invoices::apply_credit(st, ctx, cn.id, req).await?;
+                let saved = Box::pin(invoices::apply_credit(st, ctx, cn.id, req)).await?;
                 let number = saved.number.clone().unwrap_or_default();
                 Ok((
                     json!({ "applied": { "credit_note": number, "credit_left": saved.doc.totals().due } }),
@@ -917,7 +917,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "create_payment_link" => {
                 let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
-                let saved = payments::create_for(st, ctx, inv.id).await?;
+                let saved = Box::pin(payments::create_for(st, ctx, inv.id)).await?;
                 let url = saved.doc.online_payment.as_ref().map(|o| o.url.clone()).unwrap_or_default();
                 Ok((
                     json!({ "payment_link": url }),
@@ -941,7 +941,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 }
                 // Saved against the version the changes were made to: an edit since is not overwritten (409).
                 let edit = invoices::DraftEdit { input: draft, updated_at: Some(rfc3339(inv.updated_at)) };
-                let v = invoices::update(State(st.clone()), ctx.clone(), Path((ctx.id, inv.id)), Input(edit)).await?.0;
+                let v = Box::pin(invoices::update(State(st.clone()), ctx.clone(), Path((ctx.id, inv.id)), Input(edit))).await?.0;
                 Ok((
                     json!({ "updated": { "id": inv.id, "total": v["totals"]["tax_inclusive"] } }),
                     action(true, "Draft updated".into(), Some(format!("{base}/invoices/{}", inv.id))),
@@ -954,7 +954,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 match name {
                     "issue_invoice" => {
                         let (status, v) =
-                            invoices::issue(State(st.clone()), ctx.clone(), path, Default::default()).await?;
+                            Box::pin(invoices::issue(State(st.clone()), ctx.clone(), path, Default::default())).await?;
                         if status == axum::http::StatusCode::ACCEPTED {
                             // The company's rules send it for approval: a person decides, never the assistant.
                             return Ok((
@@ -971,7 +971,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     }
                     "submit_einvoice" => {
                         let q = axum::extract::Query(Default::default());
-                        let v = invoices::submit(State(st.clone()), ctx.clone(), path, q).await?.0;
+                        let v = Box::pin(invoices::submit(State(st.clone()), ctx.clone(), path, q)).await?.0;
                         let status = v["einvoice"]["status"].as_str().unwrap_or_default().to_string();
                         Ok((
                             json!({ "einvoice": v["einvoice"] }),
@@ -979,7 +979,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                         ))
                     }
                     _ => {
-                        invoices::remove(State(st.clone()), ctx.clone(), path).await?;
+                        Box::pin(invoices::remove(State(st.clone()), ctx.clone(), path)).await?;
                         Ok((json!({ "moved_to_trash": inv.id }), action(true, "Draft moved to trash".into(), Some(format!("{base}/trash")))))
                     }
                 }
@@ -989,7 +989,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let id = uuid_of(&input, "customer_id")?;
                 let c = customers::load(&st.db, ctx, id).await?;
                 let body = customers::CustomerIn { data: patched(&c.data, &input["changes"])?, updated_at: Some(c.updated_at) };
-                let c = customers::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(body)).await?.0;
+                let c = Box::pin(customers::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(body))).await?.0;
                 Ok((
                     json!({ "updated": { "id": id, "name": c.data.name } }),
                     action(true, format!("Customer {} updated", c.data.name), Some(format!("{base}/customers"))),
@@ -997,7 +997,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "delete_customer" => {
                 let id = uuid_of(&input, "customer_id")?;
-                customers::remove(State(st.clone()), ctx.clone(), Path((ctx.id, id))).await?;
+                Box::pin(customers::remove(State(st.clone()), ctx.clone(), Path((ctx.id, id)))).await?;
                 Ok((json!({ "moved_to_trash": id }), action(true, "Customer moved to trash".into(), Some(format!("{base}/trash")))))
             }
             "update_expense" => {
@@ -1019,13 +1019,13 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "delete_expense" => {
                 let id = uuid_of(&input, "expense_id")?;
-                expenses::remove(State(st.clone()), ctx.clone(), Path((ctx.id, id))).await?;
+                Box::pin(expenses::remove(State(st.clone()), ctx.clone(), Path((ctx.id, id)))).await?;
                 Ok((json!({ "moved_to_trash": id }), action(true, "Expense moved to trash".into(), Some(format!("{base}/trash")))))
             }
-            "list_trash" => Ok((json!({ "items": crate::trash::list(State(st.clone()), ctx.clone()).await?.0 }), None)),
+            "list_trash" => Ok((json!({ "items": Box::pin(crate::trash::list(State(st.clone()), ctx.clone())).await?.0 }), None)),
             "restore_from_trash" => {
                 let (kind, id) = (s(&input, "kind").unwrap_or_default(), uuid_of(&input, "id")?);
-                crate::trash::restore(State(st.clone()), ctx.clone(), Path((ctx.id, kind.clone(), id))).await?;
+                Box::pin(crate::trash::restore(State(st.clone()), ctx.clone(), Path((ctx.id, kind.clone(), id)))).await?;
                 Ok((json!({ "restored": { "kind": kind, "id": id } }), action(true, format!("Restored {kind}"), None)))
             }
             "request_tax_review" | "approve_tax_return" => {

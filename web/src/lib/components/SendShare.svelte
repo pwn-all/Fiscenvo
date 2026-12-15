@@ -72,13 +72,28 @@
 		toast(t('share.copied'));
 	}
 
-	async function revoke() {
-		if (!card?.share) return;
+	// A quote's or order's proforma invoice (B157) has a link of its own: made or refreshed, then copied.
+	async function copyProforma() {
+		busy = 'proforma';
+		try {
+			const s = await post<{ url: string }>(`${base}/share?proforma=1`);
+			await navigator.clipboard.writeText(s.url);
+			toast(t('share.copied'));
+			await load();
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
+	async function revoke(link = card?.share) {
+		if (!link) return;
 		const ok = await ask({ title: t('share.revoke_title'), body: t('share.revoke_body'), confirm: t('share.revoke'), danger: true });
 		if (!ok) return;
 		busy = 'revoke';
 		try {
-			await del(`/api/companies/${cid}/shares/${card.share.id}`);
+			await del(`/api/companies/${cid}/shares/${link.id}`);
 			toast(t('share.revoked'));
 			await load();
 		} catch (e) {
@@ -213,7 +228,7 @@
 				<a class="btn sm" href={card.share.url} target="_blank" rel="noopener noreferrer">{t('share.open')}</a>
 				{#if canWrite()}
 					<button class="btn sm" onclick={createLink} disabled={!!busy}><Icon name="refresh" size={16} />{t('share.refresh')}</button>
-					<button class="btn sm ghost danger" onclick={revoke} disabled={!!busy}>{t('share.revoke')}</button>
+					<button class="btn sm ghost danger" onclick={() => revoke()} disabled={!!busy}>{t('share.revoke')}</button>
 				{/if}
 			</div>
 			<p class="small muted">{t('share.views', { n: card.share.views, date: date(card.share.expires_at) })}</p>
@@ -222,6 +237,15 @@
 			{#if canWrite()}
 				<button class="btn" onclick={createLink} disabled={!!busy}>{busy === 'link' ? t('common.loading') : t('share.create')}</button>
 			{/if}
+		{/if}
+		{#if (kind === 'quote' || kind === 'sales-order') && canWrite()}
+			<div class="row wrap">
+				<button class="btn sm" onclick={copyProforma} disabled={!!busy} title={t('pf.hint')}><Icon name="copy" size={16} />{t('pf.copy_link')}</button>
+				{#if card.proforma_share}
+					<a class="btn sm" href={card.proforma_share.url} target="_blank" rel="noopener noreferrer">{t('share.open')}</a>
+					<button class="btn sm ghost danger" onclick={() => revoke(card?.proforma_share)} disabled={!!busy}>{t('share.revoke')}</button>
+				{/if}
+			</div>
 		{/if}
 
 		<h3 class="sub">{t('mail.history')}</h3>

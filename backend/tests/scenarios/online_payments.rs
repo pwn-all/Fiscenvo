@@ -334,6 +334,48 @@ async fn web_shop_paid_through_stripe() {
             assert_eq!(disputed.get(code) - after.get(code), dec(amount) * multiplier, "{code}");
         }
     }
+
+    // A chargeback of a card payment recorded on an invoice (the dispute names its payment intent) reopens it: the
+    // customer owes it again (1100) and the money left the Stripe account; undone with its line; a dispute won pays it
+    // again. Sales, VAT and 7900 do not move.
+    let before = check_books(&mut kamal, &base, &today, "before the chargeback", Expect::default()).await;
+    let sold = co.p(&format!("invoices/{}", invoices[2]));
+    let dispute = |n: i64, kind: &str, amount: i64| {
+        json!({"id":format!("txn_{n}"),"type":kind,"source":{"id":"dp_3","object":"dispute","charge":"ch_2",
+               "payment_intent":"pi_2"},"currency":"aed","created":now-50+n,"amount":amount,"fee":0})
+    };
+    balance.lock().unwrap().push(dispute(12, "dispute", -157_500));
+    assert_eq!(kamal.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 1);
+    let owed = |books: &Tb| (books.get("1100") - before.get("1100"), books.get("1011") - before.get("1011"));
+    let lost = check_books(&mut kamal, &base, &today, "chargeback", Expect::default()).await;
+    assert_eq!(owed(&lost), (dec("1575.00"), dec("-1575.00")));
+    for code in ["4000", "2100", "7900"] {
+        assert_eq!(lost.get(code), before.get(code), "{code}");
+    }
+    let inv = kamal.get(&sold).await;
+    assert_eq!((d(&inv["totals"]["due"]), inv["payments"][1]["amount"].as_str()), (dec("1575.00"), Some("-1575.00")));
+    let lines = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
+    let line = lines["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["description"] == "Stripe dispute" && l["reference"] == "pi_2")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (line["status"].as_str(), line["links"][0]["id"].as_str()),
+        (Some("matched"), Some(invoices[2].as_str()))
+    );
+    // Undone with its line, booked again by the next read.
+    kamal.post(&format!("{bank}/transactions/{}/reset", id(&line)), json!({})).await;
+    assert_eq!(d(&kamal.get(&sold).await["totals"]["due"]), Decimal::ZERO);
+    assert_eq!(kamal.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 1);
+    assert_eq!(d(&kamal.get(&sold).await["totals"]["due"]), dec("1575.00"));
+    balance.lock().unwrap().push(dispute(13, "dispute_reversal", 157_500));
+    assert_eq!(kamal.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 1);
+    let won = check_books(&mut kamal, &base, &today, "dispute won", Expect::default()).await;
+    assert_eq!(owed(&won), (Decimal::ZERO, Decimal::ZERO));
+    assert_eq!(d(&kamal.get(&sold).await["totals"]["due"]), Decimal::ZERO);
 }
 
 #[tokio::test]

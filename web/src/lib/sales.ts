@@ -100,6 +100,8 @@ export type EmailLog = {
 
 export type SalesCard = {
 	share: Share | null;
+	/** A quote's or order's proforma invoice link (B157), apart from its own. */
+	proforma_share?: Share | null;
 	emails: EmailLog[];
 	origin: { quote?: { id: string; number: string }; recurring?: { id: string; name: string; run_date: string } } | null;
 	email_enabled: boolean;
@@ -117,6 +119,8 @@ export type Snapshot = {
 	logo: string | null;
 	pay_url: string | null;
 	created_at: string;
+	/** A quote or order shown as a proforma invoice. */
+	proforma?: boolean;
 };
 
 /** A payslip sent as a share link (backend/src/payroll/payslip.rs): the statement's rows as printed. */

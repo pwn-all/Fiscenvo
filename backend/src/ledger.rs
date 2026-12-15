@@ -1226,7 +1226,11 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                 return out;
             }
             for m in payments_aed(s, gross, t.due.is_zero()) {
-                let memo = if m.amount < Decimal::ZERO { "Cheque returned" } else { "Payment received" };
+                let memo = match (m.amount < Decimal::ZERO, m.cheque) {
+                    (true, true) => "Cheque returned",
+                    (true, false) => "Payment reversed", // a card chargeback (`bank::match_chargeback`)
+                    _ => "Payment received",
+                };
                 out.push(normal(entry(
                     m.date,
                     "payment",

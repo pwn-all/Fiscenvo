@@ -341,7 +341,7 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
             e.add("delivery.address.street", "required");
         }
         let has_iban = seller.bank.as_ref().is_some_and(|b| b.iban.is_some());
-        if doc.input.kind == "invoice" && doc.input.payment_means == "30" && !has_iban {
+        if doc.input.payment_means == "30" && !has_iban {
             e.add("payment_means", "requires_iban"); // ibr-192-ae
         }
     }
@@ -391,8 +391,16 @@ fn check_self_billed(doc: &InvoiceDoc, us: &CompanyProfile, supplier: &CustomerD
     if supplier.legal_name.is_none() {
         e.add("customer.legal_name", "required");
     }
+    let untaxed = |c: &str| c == "E" || c == "O";
+    let all_untaxed = doc.input.lines.iter().all(|l| untaxed(&l.tax_category));
     if !matches!(doc.type_code.as_deref(), Some("389" | "261")) {
         e.add("lines", "not_taxable"); // only tax invoices and tax credit notes are self-billed
+    }
+    // A 389/261 needs a taxed line (ibr-151-ae): a taxed discount or charge on untaxed lines goes on a line of its own.
+    for (i, a) in doc.input.adjustments.iter().enumerate().filter(|(_, a)| !untaxed(&a.tax_category)) {
+        if a.tax_category == "AE" || all_untaxed {
+            e.add(format!("adjustments.{i}.tax_category"), "invalid");
+        }
     }
     if doc.input.transaction_flags.bytes().enumerate().any(|(i, b)| b == b'1' && !SELF_BILLING_FLAGS.contains(&i)) {
         e.add("transaction_flags", "not_for_self_billing");
@@ -2454,5 +2462,73 @@ pub mod tests {
         sb.input.payment_means = "20".into();
         sb.supplier_bank = None;
         assert!(refused(&sb).is_empty(), "a cheque names no account");
+    }
+
+    /// A credit transfer names the payee's account on a credit note as on an invoice (ibr-192-ae): ours.
+    #[test]
+    fn a_credit_note_paid_by_credit_transfer_needs_our_iban() {
+        let mut cn = doc_for(buyer().data, "00000000", vec![l("x", "S", None, "1", "100", None, "S")]);
+        cn.input.kind = "credit_note".into();
+        cn.type_code = Some(type_code(&cn.input).into());
+        assert_eq!((cn.type_code.as_deref(), cn.input.payment_means.as_str()), (Some("381"), "30"));
+        assert!(refused(&cn).is_empty(), "{:?}", refused(&cn));
+        cn.seller.as_mut().unwrap().bank = None;
+        assert_eq!(refused(&cn), ["payment_means=requires_iban"]);
+        cn.input.payment_means = "10".into();
+        assert!(refused(&cn).is_empty(), "cash names no account");
+    }
+
+    /// A self-billed tax invoice has a taxed line (ibr-151-ae): exempt lines with a taxed charge are refused as on a
+    /// sale (the charge goes on a line); flags other than a summary invoice or a continuous supply are for sales.
+    #[test]
+    fn a_self_billed_invoice_needs_a_taxed_line() {
+        let fee = Adjustment {
+            charge: true,
+            amount: Some(d("100")),
+            reason: Some("Admin fee".into()),
+            tax_category: "S".into(),
+            ..Default::default()
+        };
+        let mut sb = InvoiceDoc {
+            input: InvoiceInput {
+                kind: "self_billed".into(),
+                issue_date: "2027-01-15".into(),
+                payment_means: "10".into(),
+                lines: vec![l("Apartment rent", "S", None, "1", "6000", None, "E")],
+                adjustments: vec![fee],
+                ..Default::default()
+            },
+            seller: Some(Box::new(seller())),
+            customer: Some(Customer {
+                data: CustomerData { self_billing_agreed: Some("2026-12-01".into()), ..buyer().data },
+                ..buyer()
+            }),
+            ..Default::default()
+        };
+        sb.type_code = Some(type_code(&sb.input).into());
+        assert_eq!(sb.type_code.as_deref(), Some("389"));
+        assert_eq!(refused(&sb), ["adjustments.0.tax_category=invalid"]);
+        sb.input.lines.push(l("Cleaning", "S", None, "1", "200", None, "S"));
+        assert!(refused(&sb).is_empty(), "{:?}", refused(&sb));
+        sb.input.transaction_flags = "00100000".into();
+        assert_eq!(refused(&sb), ["transaction_flags=not_for_self_billing"]);
+    }
+
+    /// A GTIN goes out under scheme 0160 on any line (`StandardItemIdentification`): 8 to 14 digits wherever it is
+    /// given; only a reverse-charge line must have one (ibr-166/174-ae).
+    #[test]
+    fn a_gtin_is_checked_on_every_line() {
+        let mut input =
+            doc_for(buyer().data, "00000000", vec![l("x", "G", Some("847130"), "1", "100", None, "S")]).input;
+        let gtin = |input: &InvoiceInput| match crate::invoices::validate(input) {
+            Ok(()) => None,
+            Err(AppError::Validation(f)) => f.into_iter().find(|(f, _)| f == "lines.0.gtin").map(|(_, c)| c),
+            Err(e) => panic!("{e:?}"),
+        };
+        assert_eq!(gtin(&input), None);
+        input.lines[0].gtin = Some("INVALID".into());
+        assert_eq!(gtin(&input), Some("invalid"));
+        input.lines[0].gtin = Some("04012345123456".into());
+        assert_eq!(gtin(&input), None);
     }
 }

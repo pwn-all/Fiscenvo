@@ -246,7 +246,8 @@ debit card, `68` online payment service, `1` instrument not defined (deemed supp
 `42` (payment to bank account) or `48` (bank card) become `30` and `54`; any other code is refused
 (`payment_means: invalid`). A point-of-sale card sale is `54`.
 
-A credit transfer names the account paid (ibr-192-ae): ours on what we sell; on a **self-billed** invoice the
+A credit transfer names the account paid (ibr-192-ae): ours on what we sell, on a credit note as on an invoice
+(without our IBAN issuing is refused: `payment_means: requires_iban`); on a **self-billed** invoice the
 supplier's, the IBAN of its supplier profile (*Suppliers*, matched by TRN) frozen on issue; without one, issuing is
 refused (`payment_means: no_supplier_iban`): add it there or choose another method. Issued documents keep their
 code (their XML does not change).
@@ -368,7 +369,8 @@ e-invoicing system.
 - **Invoices → Self-billed → New self-billed invoice** opens the editor with the supplier in place of the
   customer (only suppliers with an agreement are listed). Issuing is refused without an agreement dated
   on or before the invoice (`customer.self_billing_agreed: required` / `out_of_range`), without the
-  supplier's TRN, TIN and legal ID or our TRN, when no line is taxable (`lines: not_taxable`), for a
+  supplier's TRN, TIN and legal ID or our TRN, when no line is taxable (`lines: not_taxable`) or a taxed discount
+  or charge sits on exempt and out-of-scope lines only (ibr-151-ae: `adjustments.N.tax_category: invalid`), for a
   credit transfer (the payee's IBAN would be the supplier's, which the app does not keep:
   `payment_means: requires_supplier_iban`), for reverse-charge lines and for flags other than summary
   invoice and continuous supply.
@@ -1122,6 +1124,7 @@ subject (MD 244/2025 Art. 5(2)): it reports the change to the FTA only, with no 
 | Item type | BTAE-13 | `CommodityClassification/CommodityCode` |
 | HS code | IBT-158 | `ItemClassificationCode[@listID='HS']` |
 | Reverse-charge goods type | BTAE-09 | `CommodityClassification/NatureCode` |
+| GTIN (required on a reverse-charge line; 8 to 14 digits on any line, else `lines.N.gtin: invalid`) | IBT-157 | `StandardItemIdentification/ID[@schemeID='0160']` |
 | Principal's TRN (agent billing) | BTAE-14 | `SellerSupplierParty/Party/PartyIdentification/ID` |
 | Buyer's Peppol participant (else its TIN, or a predefined endpoint) | IBT-049, scheme IBT-049-1 (EAS) | `AccountingCustomerParty/Party/EndpointID/@schemeID` |
 | Buyer's TIN (else its tax number abroad, or a person's Emirates ID) | IBT-046 | `AccountingCustomerParty/Party/PartyIdentification/ID` (`@schemeID="0235"` for a TIN) |

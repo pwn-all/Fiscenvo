@@ -9,7 +9,12 @@
 	import { en } from '#lib/i18n/en.ts';
 	import { ar } from '#lib/i18n/ar.ts';
 
-	let { invoice, seller, logo = null }: { invoice: Invoice; seller: CompanyProfile; logo?: string | null } = $props();
+	let {
+		invoice,
+		seller,
+		logo = null,
+		proforma = false
+	}: { invoice: Invoice; seller: CompanyProfile; logo?: string | null; /** A quote or order as a proforma invoice (B157). */ proforma?: boolean } = $props();
 
 	const n2 = new Intl.NumberFormat('en-AE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 	const nq = new Intl.NumberFormat('en-AE', { maximumFractionDigits: 4 });
@@ -50,7 +55,7 @@
 	const delivery = $derived(invoice.delivery?.address || invoice.delivery?.party_name ? invoice.delivery : undefined);
 	const title = $derived(
 		isQuote
-			? bi(isOrder ? 'p.sales_order' : 'p.quote')
+			? bi(proforma ? 'pf.title' : isOrder ? 'p.sales_order' : 'p.quote')
 			: invoice.deposit && invoice.kind === 'invoice'
 				? bi(invoice.b2c ? 'p.deposit_simplified' : 'p.deposit') // still a tax invoice (Decree-Law Art. 25(7))
 			: deemed && invoice.kind === 'invoice'
@@ -127,6 +132,10 @@
 		<div class="title">
 			<h1>{title.en}</h1>
 			<h1 lang="ar" dir="rtl">{title.ar}</h1>
+			{#if proforma && isQuote}
+				<p class="strong">{bi('p.not_tax_invoice').en}</p>
+				<p class="strong" lang="ar" dir="rtl">{bi('p.not_tax_invoice').ar}</p>
+			{/if}
 		</div>
 	</header>
 
@@ -415,6 +424,10 @@
 		font-size: 20px;
 		color: var(--accent);
 		letter-spacing: 0.02em;
+	}
+	.title p {
+		margin: 4px 0 0;
+		font-size: 12px;
 	}
 	.meta {
 		display: grid;

@@ -2908,47 +2908,90 @@ pub fn points(
     (lots.iter().map(|l| l.1).sum(), expired)
 }
 
+/// What one POS document holds for loyalty, as read when its invoice was last written (`status`, `updated_at`): its
+/// customer and movement, if any.
+#[derive(Clone)]
+struct Seen {
+    issued: bool,
+    updated_at: OffsetDateTime,
+    event: Option<(Uuid, PointsEvent)>,
+}
+
+/// The POS documents' loyalty facts per company, by document: an issued sale or refund never changes, so a balance opens
+/// only the documents written since the last one (each POS document is decrypted once per process, not on every
+/// balance). Rebuilt from the documents on each read, so removed ones drop out.
+// shortcut: in memory, about 150 bytes a POS document; a sealed points ledger per customer (a table) when shops with
+// millions of sales use loyalty.
+type SeenCache = std::sync::Mutex<HashMap<Uuid, HashMap<Uuid, Seen>>>;
+static SEEN: std::sync::LazyLock<SeenCache> = std::sync::LazyLock::new(Default::default);
+
 /// Every customer's loyalty movements from the POS documents (issued sales and refunds that name one); with
 /// `pending`, also the points that sales not issued yet redeem (a sale is issued after its lock is released, so a
 /// second till must count them to never spend the same points twice).
-// shortcut: a balance opens every POS document of the company (sealed, no customer column to filter on); keep a
-// sealed points ledger per customer when shops with many thousands of sales use loyalty.
 async fn points_events(
     db: &mut PgConnection,
     ctx: &CompanyCtx,
     pending: bool,
 ) -> AppResult<HashMap<Uuid, Vec<PointsEvent>>> {
-    let rows = sqlx::query(
-        "SELECT p.invoice_id, p.data, i.data AS doc, i.status FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
+    // Which documents there are and when each was last written: no sealed data.
+    let rows: Vec<(Uuid, String, OffsetDateTime)> = sqlx::query_as(
+        "SELECT p.invoice_id, i.status, i.updated_at FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
          WHERE p.company_id = $1 AND (i.status = 'issued' OR ($2 AND i.status = 'draft')) \
          ORDER BY p.created_at, p.invoice_id",
     )
     .bind(ctx.id)
     .bind(pending)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
-    let mut out: HashMap<Uuid, Vec<PointsEvent>> = HashMap::new();
-    for r in rows {
-        let id: Uuid = r.get("invoice_id");
-        let mut sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-        if r.get::<String, _>("status") == "draft" {
-            (sale.points, sale.redeemed) = (Decimal::ZERO, sale.redeemed.max(Decimal::ZERO));
+    let known = SEEN.lock().expect("points cache").get(&ctx.id).cloned().unwrap_or_default();
+    let fresh = |id: &Uuid, status: &str, at: &OffsetDateTime| {
+        known.get(id).is_some_and(|k| k.issued == (status == "issued") && k.updated_at == *at)
+    };
+    let stale: Vec<Uuid> = rows.iter().filter(|(id, st, at)| !fresh(id, st, at)).map(|r| r.0).collect();
+    let mut seen: HashMap<Uuid, Seen> = HashMap::with_capacity(rows.len());
+    if !stale.is_empty() {
+        let opened = sqlx::query(
+            "SELECT p.invoice_id, p.data, i.data AS doc, i.status, i.updated_at FROM pos_sales p \
+             JOIN invoices i ON i.id = p.invoice_id WHERE p.company_id = $1 AND p.invoice_id = ANY($2)",
+        )
+        .bind(ctx.id)
+        .bind(&stale)
+        .fetch_all(&mut *db)
+        .await?;
+        for r in opened {
+            let id: Uuid = r.get("invoice_id");
+            let issued = r.get::<String, _>("status") == "issued";
+            let mut sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            if !issued {
+                (sale.points, sale.redeemed) = (Decimal::ZERO, sale.redeemed.max(Decimal::ZERO));
+            }
+            let mut event = None;
+            if !(sale.points.is_zero() && sale.redeemed.is_zero()) {
+                let doc: InvoiceDoc = open_doc(&ctx.dek, "invoices", id, r.get::<Vec<u8>, _>("doc").as_slice())?;
+                if let (Some(c), Some(date)) =
+                    (doc.input.customer_id, crate::validate::parse_date(&doc.input.issue_date))
+                {
+                    let e =
+                        PointsEvent { id, date, earned: sale.points, redeemed: sale.redeemed, value: sale.point_value };
+                    event = Some((c, e));
+                }
+            }
+            seen.insert(id, Seen { issued, updated_at: r.get("updated_at"), event });
         }
-        if sale.points.is_zero() && sale.redeemed.is_zero() {
-            continue;
-        }
-        let doc: InvoiceDoc = open_doc(&ctx.dek, "invoices", id, r.get::<Vec<u8>, _>("doc").as_slice())?;
-        let (Some(c), Some(date)) = (doc.input.customer_id, crate::validate::parse_date(&doc.input.issue_date)) else {
-            continue;
-        };
-        out.entry(c).or_default().push(PointsEvent {
-            id,
-            date,
-            earned: sale.points,
-            redeemed: sale.redeemed,
-            value: sale.point_value,
-        });
     }
+    let mut out: HashMap<Uuid, Vec<PointsEvent>> = HashMap::new();
+    for (id, status, at) in &rows {
+        let s = match seen.get(id) {
+            Some(s) => s.clone(),
+            None if fresh(id, status, at) => known[id].clone(),
+            None => continue, // gone since the first read
+        };
+        if let Some((c, e)) = &s.event {
+            out.entry(*c).or_default().push(e.clone());
+        }
+        seen.insert(*id, s);
+    }
+    SEEN.lock().expect("points cache").insert(ctx.id, seen);
     Ok(out)
 }
 

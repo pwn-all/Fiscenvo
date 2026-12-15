@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{Date, OffsetDateTime};
@@ -682,14 +683,15 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
             ..p.clone()
         })
         .collect();
-    if kept.iter().map(|p| p.amount).sum::<rust_decimal::Decimal>() > d.gross() {
-        return Err(AppError::field("payments", "invalid"));
-    }
     // A supplier's bad-debt notice is recorded on the bill afterwards (`POST …/bad-debt-notice` checks it), never read.
     (d.payments, d.bad_debt_notice) = (Some(kept), None);
     d.plan_as_bill(crate::invoices::today());
     d.normalize();
     let date = d.validate()?;
+    let paid_total = d.paid().iter().try_fold(rust_decimal::Decimal::ZERO, |a, p| a.checked_add(p.amount));
+    if paid_total.is_none_or(|sum| sum > d.gross()) {
+        return Err(AppError::field("payments", "invalid"));
+    }
     if expenses::posting_dates(&d, None).iter().any(|date| filed.iter().any(|(s, e)| s <= date && date <= e)) {
         return Err(AppError::field("date", "period_locked"));
     }
@@ -986,6 +988,11 @@ pub(crate) fn restored_payments(
 ) -> AppResult<()> {
     let invalid = || AppError::field("payments", "invalid");
     let mut held = HashMap::new();
+    // What each card payment (its Stripe payment intent) holds: its receipt, less chargebacks, plus disputes won.
+    let mut card: HashMap<&str, Decimal> = HashMap::new();
+    fn intent(p: &invoices::Payment) -> Option<&str> {
+        p.reference.as_deref().and_then(|r| r.split(" · ").next()).map(str::trim).filter(|i| i.starts_with("pi_"))
+    }
     for p in &doc.payments {
         let date = v::parse_date(&p.date).ok_or_else(invalid)?;
         if !issued || p.amount.is_zero() || p.amount.scale() > 2 || p.method.trim().is_empty() {
@@ -1001,6 +1008,19 @@ pub(crate) fn restored_payments(
             if let Some(id) = p.cheque
                 && held.insert(id, p).is_some()
             {
+                return Err(invalid());
+            }
+            let won = p.reference.as_deref().is_some_and(|r| r.contains(" · "));
+            if let Some(i) = intent(p).filter(|_| p.provider.as_deref() == Some("stripe") || won) {
+                *card.entry(i).or_default() += p.amount;
+            }
+            continue;
+        }
+        // A card chargeback (`bank::match_chargeback`) takes back no more than its payment intent holds.
+        if p.cheque.is_none() && doc.input.kind == "invoice" && p.applied_with.is_none() && p.deposit.is_none() {
+            let left = intent(p).and_then(|i| card.get_mut(i)).ok_or_else(invalid)?;
+            *left += p.amount;
+            if *left < Decimal::ZERO {
                 return Err(invalid());
             }
             continue;
@@ -1369,15 +1389,17 @@ pub(crate) fn table_csv(header: &[String], rows: &[Vec<String>]) -> String {
     csv(header, rows.iter().map(|r| r.iter().map(|c| json!(c)).collect()))
 }
 
-/// The worksheet of a table: a column is numeric when every filled cell is a decimal.
+/// The worksheet of a table: a column is numeric when every filled cell is a decimal, except identifiers a spreadsheet
+/// would mangle (whole numbers of more than 11 digits such as TRNs, or multi-digit codes with a leading zero).
 pub(crate) fn table_sheet(title: &str, notes: Vec<String>, header: Vec<String>, rows: Vec<Vec<String>>) -> Sheet {
+    let is_num = |v: &str| {
+        if v.bytes().all(|b| b.is_ascii_digit()) && (v.len() > 11 || (v.len() > 1 && v.starts_with('0'))) {
+            return false;
+        }
+        v.parse::<rust_decimal::Decimal>().is_ok()
+    };
     let numeric = (0..header.len())
-        .map(|c| {
-            rows.iter()
-                .filter_map(|r| r.get(c))
-                .filter(|v| !v.is_empty())
-                .all(|v| v.parse::<rust_decimal::Decimal>().is_ok())
-        })
+        .map(|c| rows.iter().filter_map(|r| r.get(c)).filter(|v| !v.is_empty()).all(|v| is_num(v)))
         .collect();
     Sheet { title: title.into(), note: notes.join(" · "), header, numeric, rows, strong: vec![] }
 }
@@ -1399,6 +1421,43 @@ pub(crate) async fn table_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chargeback (`bank::match_chargeback`) reverses a Stripe receipt of the invoice, at most what it holds.
+    #[test]
+    fn a_card_chargeback_reverses_its_receipt() {
+        let mut doc = InvoiceDoc::default();
+        doc.input.kind = "invoice".into();
+        let receipt = invoices::Payment {
+            id: Uuid::now_v7(),
+            date: "2026-11-12".into(),
+            method: "54".into(),
+            amount: 100.into(),
+            reference: Some("pi_2".into()),
+            provider: Some("stripe".into()),
+            online: true,
+            ..Default::default()
+        };
+        let line = |amount: i64| invoices::Payment {
+            id: Uuid::now_v7(),
+            date: "2026-12-01".into(),
+            method: "54".into(),
+            amount: amount.into(),
+            reference: Some(format!("pi_2 · {}", Uuid::now_v7())),
+            account: Some("1011".into()),
+            reverse_settlement: amount < 0,
+            ..Default::default()
+        };
+        let valid = |payments: Vec<invoices::Payment>| {
+            restored_payments(&InvoiceDoc { payments, ..doc.clone() }, true, &[], None).is_ok()
+        };
+        assert!(valid(vec![receipt.clone(), line(-100)]));
+        assert!(valid(vec![receipt.clone(), line(-100), line(100), line(-60)]), "won, then charged back in part");
+        assert!(!valid(vec![receipt.clone(), line(-101)]), "more than the charge paid");
+        assert!(!valid(vec![receipt.clone(), line(-100), line(-1)]), "taken back twice");
+        assert!(!valid(vec![line(-100)]), "no receipt to reverse");
+        let other = invoices::Payment { reference: Some("pi_9".into()), ..receipt };
+        assert!(!valid(vec![other, line(-100)]), "another payment's");
+    }
 
     #[test]
     fn only_a_matching_cheque_receipt_can_be_returned() {
@@ -1582,5 +1641,17 @@ mod tests {
         let out = csv(&["a"], vec![vec![json!("x,\"y\"")]].into_iter());
         assert!(out.starts_with('\u{feff}'));
         assert!(out.contains("\"x,\"\"y\"\"\""));
+    }
+
+    /// A column of identifiers stays text in a workbook: a TRN as a number shows as 1.00123E+14, a code loses its
+    /// leading zero. Amounts and counts stay numbers.
+    #[test]
+    fn identifiers_stay_text_in_a_workbook() {
+        let header = ["TRN", "Amount", "Code", "Line"].map(String::from).to_vec();
+        let rows = vec![
+            vec!["100123456700003".into(), "1000.00".into(), "0501".into(), "12".into()],
+            vec!["".into(), "-0.50".into(), "".into(), "0".into()],
+        ];
+        assert_eq!(table_sheet("Checks", vec![], header, rows).numeric, [false, true, false, true]);
     }
 }
