@@ -198,6 +198,11 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Paying suppliers**: due bills in a payment batch, exported as an ISO 20022 **pain.001** file or a CSV in
   your bank's layout, a second approval above an amount the owner sets, remittance advice by email, and the
   bills paid when the bank line is reconciled ([details](docs/SUPPLIERS.md#paying-suppliers)).
+- **Paying through your bank**: where the bank connection makes payments and the owner allows it, an approved
+  batch is sent to the bank from the app (sandbox or live shown before confirming; one instruction per transfer,
+  never paid twice), the bank's statuses come back on the batch and its bills, and a rejected payment reopens its
+  bills; utility bills (the amount due checked with the biller) are paid the same way after approval
+  ([details](docs/BANK-PAYMENTS.md)).
 - **Approvals** (optional): expenses, sales invoices, credit notes, purchase orders and manual journals wait for an
   admin or the owner other than the maker (accountants always, admins above an amount set per kind). An invoice
   gets its number when approved, a journal posts when approved, and until approved an expense stays out of the VAT

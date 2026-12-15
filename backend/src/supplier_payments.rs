@@ -10,6 +10,12 @@
 //! later, or an open bill brought over from another app. Cash, card and employee-paid purchases are paid
 //! already. Open supplier credit notes of a supplier in a batch are set against its bills (`create_batch`): its
 //! transfer pays the rest, and the bank match settles bills and credit notes on one date.
+//!
+//! Through the bank (docs/BANK-PAYMENTS.md): where the owner allows it and the paying account is mapped to a bank
+//! connection whose bridge offers payments, an owner or admin sends an approved batch to the bank instead of a file
+//! (`send_bank`), one instruction per transfer with its idempotency key; utility bills are paid the same way from a
+//! batch of method `biller`. The bank's statuses come back on the batch and its bills (`check_bank`, also from
+//! `automate`); a rejected payment takes its bills out of the batch, open again; the bank line still pays the bills.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -21,10 +27,12 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
+use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::agent::ChatAction;
+use crate::bankfeeds::{self, Fail, PayRoute};
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
@@ -142,6 +150,10 @@ pub struct Settings {
     /// Batches above this total (AED) need a second member's approval; `None`: never.
     pub approval_threshold_aed: Option<Decimal>,
     pub csv: CsvLayout,
+    /// The owner lets owners and admins send approved batches through the company's bank connection.
+    pub bank_payments: bool,
+    /// Purpose of payment code sent with bank transfers (three capital letters), where the bank's scheme needs one.
+    pub bank_purpose: Option<String>,
 }
 
 pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
@@ -182,6 +194,8 @@ pub struct BatchRef {
     /// The profile a sent or paid batch paid the bill to, while the bill is still that supplier's
     /// (`Item::same_supplier`); one not sent yet pins nothing (`unchanged` checks it).
     pub payee: Option<Uuid>,
+    /// What the bank said of the bill's payment, when the batch went through the bank (`BankPayment::status`).
+    pub bank: Option<String>,
 }
 
 /// A purchase as a bill to pay, with its payment state: `unpaid`, `on_hold` (unpaid, held by its purchase order's
@@ -203,7 +217,7 @@ impl BillRow {
             "number": d.document_number, "date": d.date, "due_date": self.due, "currency": d.currency,
             "amount": self.amount, "state": self.state, "paid_at": (self.state == "paid").then(|| self.e.settled_on().map(|p| p.to_string())).flatten(),
             "overdue": matches!(self.state, "unpaid" | "on_hold") && self.due.as_deref().and_then(v::parse_date).is_some_and(|d| d < invoices::today()),
-            "batch": self.batch.as_ref().map(|b| json!({ "id": b.id, "number": b.number, "status": b.status })),
+            "batch": self.batch.as_ref().map(|b| json!({ "id": b.id, "number": b.number, "status": b.status, "bank": b.bank })),
         })
     }
 }
@@ -227,6 +241,7 @@ pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
                     .item
                     .supplier_id
                     .filter(|_| matches!(i.status.as_str(), "sent" | "paid") && i.item.same_supplier(&e.data)),
+                bank: i.bank.clone(),
             });
             let state = match batch.as_ref().map(|b| b.status.as_str()) {
                 Some("paid") => "paid",
@@ -325,6 +340,74 @@ pub struct BatchData {
     /// The cheques a batch paid by cheque issued.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cheques: Vec<Uuid>,
+    /// Method `biller`: the utility bill paid through the bank.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub biller: Option<BillerData>,
+    /// Sent through the company's bank connection: its instructions and what the bank said of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<BankSend>,
+}
+
+/// Who a utility bill batch pays: the bridge's biller and the company's account there.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct BillerData {
+    pub biller: String,
+    pub name: String,
+    pub consumer_number: String,
+    pub bill_type: Option<String>,
+    /// Some billers' PIN for the account: sent to the bank, never shown again.
+    pub auth_code: Option<String>,
+    /// What the biller said was due when it was checked.
+    pub amount_due: Option<Decimal>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct BankSend {
+    /// The bank connection (`bank_feeds`) and provider it went through.
+    pub feed: Uuid,
+    pub provider: String,
+    pub provider_name: String,
+    /// The bridge said this provider is a bank's test environment when it was sent.
+    pub sandbox: bool,
+    pub purpose: Option<String>,
+    pub sent_by_name: String,
+    /// When it was sent, and sent again after an unanswered attempt.
+    pub attempts: Vec<String>,
+    pub checked_at: Option<String>,
+    pub payments: Vec<BankPayment>,
+}
+
+/// One instruction: a transfer of the batch (`Item::end_to_end`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct BankPayment {
+    pub end_to_end: String,
+    /// `{batch id}:{end_to_end}`: the bank's reference is derived from it, so sending it again never pays twice.
+    pub key: String,
+    pub amount: Decimal,
+    /// `unknown` (no answer yet), `pending`, `completed`, `rejected` (final, nothing paid) or `not_sent` (the bank has
+    /// nothing under the key a while after it was sent).
+    pub status: String,
+    pub reference: Option<String>,
+    pub reason: Option<String>,
+    /// The bills and credit notes a rejection took out of the batch: they can be paid again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub released: Vec<Item>,
+}
+
+impl BankSend {
+    /// The bank may hold or have paid something of it: no cancelling.
+    pub fn live(&self) -> bool {
+        self.payments.iter().any(|p| matches!(p.status.as_str(), "unknown" | "pending" | "completed"))
+    }
+
+    /// The batch key its instructions went under, from their keys: a restored backup gives the batch a new id but keeps
+    /// the keys, and the bank knows the batch by the first.
+    fn batch_key(&self) -> &str {
+        self.payments.first().and_then(|p| p.key.split_once(':')).map_or("", |(batch, _)| batch)
+    }
 }
 
 impl Item {
@@ -644,6 +727,15 @@ fn summary(ctx: &CompanyCtx, b: &Batch, accounts: &HashMap<Uuid, String>) -> Val
         "remitted_at": b.data.remitted_at, "created_at": rfc3339(b.created_at), "updated_at": rfc3339(b.updated_at),
         "can_approve": b.status == "pending" && can_approve(ctx, b),
         "method": if b.data.method.is_empty() { "transfer" } else { b.data.method.as_str() }, "cheques": b.data.cheques,
+        "bank": b.data.bank.as_ref().map(|s| json!({
+            "provider_name": s.provider_name, "sandbox": s.sandbox, "sent_by_name": s.sent_by_name, "attempts": s.attempts,
+            "checked_at": s.checked_at, "purpose": s.purpose, "live": s.live(),
+            "payments": s.payments.iter().map(|p| json!({ "end_to_end": p.end_to_end, "amount": p.amount, "status": p.status,
+                "reference": p.reference, "reason": p.reason, "released": p.released })).collect::<Vec<_>>(),
+        })),
+        // The PIN some billers ask for is never shown again.
+        "biller": b.data.biller.as_ref().map(|x| json!({ "biller": x.biller, "name": x.name, "consumer_number": x.consumer_number,
+            "bill_type": x.bill_type, "has_auth_code": x.auth_code.is_some(), "amount_due": x.amount_due })),
     })
 }
 
@@ -671,6 +763,8 @@ pub struct LiveItem {
     pub item: Item,
     /// In a transfer its credit notes cover: settled when the batch is sent, never by a bank line.
     pub covered: bool,
+    /// Its transfer's status at the bank, when the batch went through it.
+    pub bank: Option<String>,
 }
 
 /// Bills in live batches, by expense id.
@@ -696,6 +790,9 @@ pub async fn live_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uu
                     currency: b.data.currency.clone(),
                     item: i.clone(),
                     covered: covered.contains(&i.end_to_end),
+                    bank: b.data.bank.as_ref().and_then(|s| {
+                        s.payments.iter().find(|p| p.end_to_end == i.end_to_end).map(|p| p.status.clone())
+                    }),
                 },
             );
         }
@@ -718,7 +815,7 @@ pub async fn payable_batches(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<C
         .await?
         .into_iter()
         // A batch paid by cheque leaves the bank cheque by cheque (`cheques.rs`), never as one debit.
-        .filter(|b| matches!(b.status.as_str(), "approved" | "sent") && b.data.method.is_empty())
+        .filter(|b| matches!(b.status.as_str(), "approved" | "sent") && b.data.method != "cheque")
         .map(|b| Candidate {
             id: b.id,
             total: b.data.total(),
@@ -908,6 +1005,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/payment-batches", get(list).post(create))
         .route("/api/companies/{cid}/payment-batches/bills", get(due_bills))
         .route("/api/companies/{cid}/payment-batches/settings", get(get_settings).put(put_settings))
+        .route("/api/companies/{cid}/payment-batches/bank", get(bank_options))
+        .route("/api/companies/{cid}/payment-batches/bill-inquiry", post(bill_inquiry))
+        .route("/api/companies/{cid}/payment-batches/{id}/bank-send", post(send_bank))
+        .route("/api/companies/{cid}/payment-batches/{id}/bank-status", post(bank_status))
         .route("/api/companies/{cid}/payment-batches/{id}", get(read))
         .route("/api/companies/{cid}/payment-batches/{id}/approve", post(approve))
         .route("/api/companies/{cid}/payment-batches/{id}/file", get(file))
@@ -928,7 +1029,17 @@ async fn read(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     let names = account_names(&st, &ctx).await?;
-    Ok(Json(detail(&ctx, &load_batch(&st, &ctx, id).await?, &names)))
+    let b = load_batch(&st, &ctx, id).await?;
+    let mut out = detail(&ctx, &b, &names);
+    // Whether "Send through your bank" applies (`sendable`) on a connection of its account offering it (a bridge call,
+    // cached).
+    if let (true, Ok(feature)) = (sendable(&b) && ctx.role >= Role::Admin, feature(&b)) {
+        let route = bankfeeds::pay_route(&st, &ctx, b.account_id, feature).await.ok().flatten();
+        let rules = settings(&st, &ctx).await?;
+        out["bank_route"] = json!(route.map(|r| json!({ "provider_name": r.provider_name, "sandbox": r.sandbox,
+            "enabled": rules.bank_payments, "purpose": rules.bank_purpose })));
+    }
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -978,8 +1089,33 @@ pub struct CreateIn {
     pub execution_date: Option<String>,
     pub expense_ids: Vec<Uuid>,
     pub note: Option<String>,
-    /// `transfer` (default: a bank file) or `cheque` (a cheque per supplier, no IBAN needed).
+    /// `transfer` (default: a bank file), `cheque` (a cheque per supplier, no IBAN needed) or `biller` (a utility
+    /// bill paid through the bank connection: `biller` says who).
     pub method: Option<String>,
+    pub biller: Option<BillerIn>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct BillerIn {
+    pub biller: String,
+    pub name: Option<String>,
+    pub consumer_number: String,
+    pub bill_type: Option<String>,
+    pub auth_code: Option<String>,
+    pub amount_due: Option<Decimal>,
+}
+
+/// A biller, a consumer number of letters, digits and dashes, and the optional bill type and code (as the bridge takes
+/// them: docs/BANK-CONNECTORS.md).
+fn check_biller(e: &mut Errors, biller: &str, consumer: &str, bill_type: &Option<String>, auth: &Option<String>) {
+    e.text("biller.biller", biller, 1, 40);
+    e.text("biller.consumer_number", consumer, 1, 40);
+    if !consumer.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        e.add("biller.consumer_number", "invalid");
+    }
+    e.opt_text("biller.bill_type", bill_type, 40);
+    e.opt_text("biller.auth_code", auth, 40);
 }
 
 pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> AppResult<Batch> {
@@ -1003,17 +1139,56 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         return Err(e.finish().expect_err("an error was added"));
     };
     let a = crate::bank::payer(st, ctx, account_id).await?;
-    let by_cheque = match req.method.as_deref() {
-        None | Some("transfer") => false,
-        Some("cheque") => true,
+    let (by_cheque, by_biller) = match req.method.as_deref() {
+        None | Some("transfer") => (false, false),
+        Some("cheque") => (true, false),
+        Some("biller") => (false, true),
         Some(_) => {
             e.add("method", "invalid");
-            false
+            (false, false)
         }
     };
-    if a.iban.is_none() && !by_cheque {
+    if a.iban.is_none() && !by_cheque && !by_biller {
         e.add("account_id", "no_iban"); // the debtor account of the file
     }
+    let rules = settings(st, ctx).await?;
+    // A utility bill is paid through the account's bank connection, where the owner allows it.
+    let biller = match (by_biller, req.biller) {
+        (false, _) => None,
+        (true, None) => {
+            e.add("biller.biller", "required");
+            None
+        }
+        (true, Some(x)) => {
+            let clean = |v: Option<String>| v.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            let x = BillerIn {
+                biller: x.biller.trim().to_string(),
+                consumer_number: x.consumer_number.trim().to_string(),
+                name: clean(x.name),
+                bill_type: clean(x.bill_type),
+                auth_code: clean(x.auth_code),
+                amount_due: x.amount_due,
+            };
+            check_biller(&mut e, &x.biller, &x.consumer_number, &x.bill_type, &x.auth_code);
+            e.opt_text("biller.name", &x.name, 140);
+            if let Some(d) = x.amount_due {
+                e.decimal("biller.amount_due", d, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
+            }
+            if !rules.bank_payments {
+                e.add("method", "bank_payments_off");
+            } else if bankfeeds::pay_route(st, ctx, account_id, "bill_payments").await?.is_none() {
+                e.add("method", "bank_unavailable");
+            }
+            Some(BillerData {
+                name: x.name.unwrap_or_else(|| x.biller.clone()),
+                biller: x.biller,
+                consumer_number: x.consumer_number,
+                bill_type: x.bill_type,
+                auth_code: x.auth_code,
+                amount_due: x.amount_due,
+            })
+        }
+    };
     let rows: HashMap<Uuid, BillRow> = linked_bills(st, ctx).await?.into_iter().map(|b| (b.e.id, b)).collect();
     let profiles = suppliers::load_all(st, ctx).await?;
     let mut items = Vec::new();
@@ -1032,7 +1207,7 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         let code = match (b.state, p.and_then(|p| p.data.iban.clone())) {
             ("unpaid", _) if b.e.data.currency != a.currency => Some("currency"),
             ("unpaid", _) if b.amount <= Decimal::ZERO => Some("not_payable"),
-            ("unpaid", None) if !by_cheque => Some("no_iban"),
+            ("unpaid", None) if !by_cheque && !by_biller => Some("no_iban"),
             ("unpaid", _) if by_cheque && p.is_none() => Some("no_supplier"),
             ("unpaid", _) => None,
             ("scheduled" | "in_progress", _) => Some("in_batch"),
@@ -1042,6 +1217,24 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         };
         if let Some(code) = code {
             e.add(f, code);
+            continue;
+        }
+        if by_biller {
+            // One payment to the biller for all its bills: no supplier bank details.
+            booked_aed += round2(b.amount * b.e.data.fx());
+            let d = &b.e.data;
+            items.push(Item {
+                expense_id: *id,
+                supplier_id: d.supplier_id,
+                supplier_name: d.supplier_name.clone(),
+                supplier_trn: d.supplier_trn.clone(),
+                country: "AE".into(),
+                bill_number: d.document_number.clone(),
+                bill_date: d.date.clone(),
+                amount: b.amount,
+                end_to_end: format!("{number_hint}-1"),
+                ..Default::default()
+            });
             continue;
         }
         let p = p.expect("checked above");
@@ -1071,12 +1264,12 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     // Open credit notes of these suppliers, oldest first, set against their bills up to what is left to pay (a
     // transfer they cover pays nothing: `set_off`); a larger one is set off in part and keeps the rest.
     let mut left: HashMap<Uuid, Decimal> = HashMap::new();
-    for i in &items {
+    for i in items.iter().filter(|_| !by_biller) {
         *left.entry(i.supplier_id.expect("a profile")).or_default() += i.amount;
     }
     // shortcut: a batch paid by cheque leaves supplier credit notes out (apply them on the bills by hand); set them off
     // as for transfers if cheque batches with credit notes show up.
-    for (c, p) in open_credits(st, ctx, &profiles).await?.into_iter().filter(|_| !by_cheque) {
+    for (c, p) in open_credits(st, ctx, &profiles).await?.into_iter().filter(|_| !by_cheque && !by_biller) {
         let open = payable(&c);
         let fits =
             |rest: &&mut Decimal| c.data.currency == a.currency && open > Decimal::ZERO && **rest > Decimal::ZERO;
@@ -1093,7 +1286,7 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
             ..bill.clone()
         });
     }
-    let threshold = settings(st, ctx).await?.approval_threshold_aed;
+    let threshold = rules.approval_threshold_aed;
     let mut data = BatchData {
         execution_date: execution,
         currency: a.currency.clone(),
@@ -1101,7 +1294,14 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         note,
         created_by_name: ctx.auth.name.clone(),
         rate: a.rate,
-        method: if by_cheque { "cheque".into() } else { String::new() },
+        method: if by_cheque {
+            "cheque".into()
+        } else if by_biller {
+            "biller".into()
+        } else {
+            String::new()
+        },
+        biller,
         ..Default::default()
     };
     let aed = data.total_aed().max(booked_aed);
@@ -1219,17 +1419,21 @@ async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> 
     let rows: HashMap<Uuid, StoredExpense> =
         expenses::load_range(st, ctx, None, None).await?.into_iter().map(|e| (e.id, e)).collect();
     let profiles = suppliers::load_all(st, ctx).await?;
+    // A utility bill is paid to its biller: only the bill itself must be unchanged.
+    let by_biller = b.data.method == "biller";
     let stale = b.data.items.iter().any(|i| {
         rows.get(&i.expense_id).is_none_or(|r| {
             let d = &r.data;
             !i.pays(r, &b.data.currency)
-                || (d.supplier_id.is_none()
+                || (!by_biller
+                    && d.supplier_id.is_none()
                     && suppliers::payee(&profiles, d.supplier_trn.as_deref(), &d.supplier_name).map(|p| p.id)
                         != i.supplier_id)
-                || profiles.iter().find(|p| Some(p.id) == i.supplier_id).is_none_or(|p| {
-                    // A cheque names its payee, not an account.
-                    b.data.method.is_empty() && (p.data.iban.as_ref() != Some(&i.iban) || p.data.bic != i.bic)
-                })
+                || (!by_biller
+                    && profiles.iter().find(|p| Some(p.id) == i.supplier_id).is_none_or(|p| {
+                        // A cheque names its payee, not an account.
+                        b.data.method.is_empty() && (p.data.iban.as_ref() != Some(&i.iban) || p.data.bic != i.bic)
+                    }))
         })
     });
     if stale {
@@ -1257,9 +1461,10 @@ async fn file(
     if !matches!(b.status.as_str(), "approved" | "sent" | "paid") {
         return Err(AppError::conflict("batch_status", "The batch needs its approval before the bank file"));
     }
-    if !b.data.method.is_empty() {
+    if b.data.method == "cheque" {
         return Err(AppError::conflict("cheque_batch", "This batch pays by cheque: print its cheques instead"));
     }
+    through_bank(&b)?;
     if b.status == "approved" {
         unchanged(&st, &ctx, &b).await?;
     }
@@ -1293,6 +1498,7 @@ async fn mark_sent(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut b = load_batch(&st, &ctx, id).await?;
+    through_bank(&b)?;
     if b.status == "approved" {
         unchanged(&st, &ctx, &b).await?;
     }
@@ -1346,6 +1552,12 @@ async fn cancel(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut b = load_batch(&st, &ctx, id).await?;
+    if b.data.bank.as_ref().is_some_and(BankSend::live) {
+        return Err(AppError::conflict(
+            "bank_batch",
+            "The bank has (or may have) this batch's payments: it cannot be cancelled",
+        ));
+    }
     let mut held = Vec::with_capacity(b.data.items.len());
     let done = async {
         for i in &b.data.items {
@@ -1515,12 +1727,17 @@ async fn put_settings(
         c.value = c.value.take().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     }
     let current = settings(&st, &ctx).await?;
-    if req.approval_threshold_aed != current.approval_threshold_aed {
+    // Money leaving through the bank connection is the owner's decision, as the approval amount is.
+    if req.approval_threshold_aed != current.approval_threshold_aed || req.bank_payments != current.bank_payments {
         ctx.require(Role::Owner)?;
     }
+    req.bank_purpose = req.bank_purpose.take().map(|p| p.trim().to_ascii_uppercase()).filter(|p| !p.is_empty());
     let mut e = Errors::default();
     if let Some(t) = req.approval_threshold_aed {
         e.decimal("approval_threshold_aed", t, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
+    }
+    if req.bank_purpose.as_ref().is_some_and(|p| p.len() != 3 || !p.bytes().all(|b| b.is_ascii_uppercase())) {
+        e.add("bank_purpose", "invalid");
     }
     req.csv.validate(&mut e);
     e.finish()?;
@@ -1538,10 +1755,499 @@ async fn put_settings(
     ctx.audit(
         &st.db,
         "payment_batch.settings_changed",
-        json!({ "threshold_changed": req.approval_threshold_aed != current.approval_threshold_aed }),
+        json!({ "threshold_changed": req.approval_threshold_aed != current.approval_threshold_aed,
+                "bank_payments": req.bank_payments, "bank_payments_changed": req.bank_payments != current.bank_payments }),
     )
     .await;
     Ok(Json(req))
+}
+
+// ---------------------------------------------------------------------------
+// Through the bank (docs/BANK-PAYMENTS.md)
+// ---------------------------------------------------------------------------
+
+/// An unanswered instruction the bank still has nothing of this long after it was sent never arrived.
+const NOT_SENT_AFTER: i64 = 15 * 60;
+/// Automation asks the bank about a batch's open instructions at most this often.
+const CHECK_EVERY: i64 = 15 * 60;
+
+/// A batch sent through the bank refuses what would pay it another way: its file, "mark sent". Unless the bank rejected
+/// all of it: an instruction it did not receive (`not_sent`) is sent again or the batch cancelled, as a file would
+/// leave it to be sent a second time.
+fn through_bank(b: &Batch) -> AppResult<()> {
+    let sent = |s: &BankSend| s.payments.iter().any(|p| p.status != "rejected");
+    if b.data.method == "biller" || b.data.bank.as_ref().is_some_and(sent) {
+        return Err(AppError::conflict("bank_batch", "This batch is paid through the bank connection"));
+    }
+    Ok(())
+}
+
+/// The bridge capability that pays a batch.
+fn feature(b: &Batch) -> AppResult<&'static str> {
+    match b.data.method.as_str() {
+        "" => Ok("payments"),
+        "biller" => Ok("bill_payments"),
+        _ => Err(AppError::conflict("cheque_batch", "This batch pays by cheque")),
+    }
+}
+
+fn no_route() -> AppError {
+    AppError::conflict("bank_payments_unavailable", "No bank connection of this account offers this payment")
+}
+
+fn mode_changed() -> AppError {
+    AppError::conflict("bank_mode_changed", "The connection's mode changed: review and confirm again")
+}
+
+/// What "Send through your bank" applies to: an approved batch not sent yet, or what the bank did not answer of a batch
+/// still in force (never of a cancelled or paid one, whose bills may be paid another way by now).
+fn sendable(b: &Batch) -> bool {
+    match &b.data.bank {
+        None => b.status == "approved",
+        Some(s) => {
+            matches!(b.status.as_str(), "approved" | "sent")
+                && s.payments.iter().any(|p| matches!(p.status.as_str(), "unknown" | "not_sent"))
+        }
+    }
+}
+
+/// The batch as stored now, under its row lock.
+async fn load_for_update(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<Batch> {
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM payment_batches WHERE id = $1 AND company_id = $2 FOR UPDATE"
+    )))
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode(ctx, &r)
+}
+
+/// The instructions not answered yet, as the bridge takes them (docs/BANK-CONNECTORS.md "Payments").
+fn instructions(b: &BatchData, s: &BankSend) -> Vec<Value> {
+    let ts = transfers(&b.items);
+    s.payments
+        .iter()
+        .filter(|p| matches!(p.status.as_str(), "unknown" | "not_sent"))
+        .filter_map(|p| {
+            let t = ts.iter().find(|t| t.first().end_to_end == p.end_to_end)?;
+            let (i, amount) = (t.first(), format!("{:.2}", p.amount));
+            Some(match &b.biller {
+                Some(x) => json!({ "idempotency_key": p.key, "biller": x.biller, "consumer_number": x.consumer_number,
+                    "bill_type": x.bill_type, "auth_code": x.auth_code, "amount": amount, "currency": b.currency,
+                    "amount_due": x.amount_due.filter(|d| *d > Decimal::ZERO).map(|d| format!("{d:.2}")) }),
+                // The name as the file has it: one line, at most 140 characters.
+                None => json!({ "idempotency_key": p.key, "amount": amount, "currency": b.currency,
+                    "creditor_name": i.supplier_name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect::<String>(),
+                    "creditor_iban": i.iban, "creditor_bic": i.bic,
+                    "creditor_country": i.country, "remittance": t.remittance() }),
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SendIn {
+    /// What the confirmation showed: `true` for a live connection, `false` for a sandbox. It must still be so.
+    live: Option<bool>,
+    purpose: Option<String>,
+}
+
+/// Sends an approved batch through the company's bank connection (owner or admin, after the batch's approval, never
+/// from automation or the assistant): one instruction per transfer with its idempotency key. Also sends again what
+/// got no answer, with the same keys: the bank never pays an instruction twice.
+async fn send_bank(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<SendIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    crate::integrations::require_full_scope(&ctx.auth)?;
+    let b = load_batch(&st, &ctx, id).await?;
+    let live = req.live.ok_or_else(|| AppError::field("live", "required"))?;
+    let rules = settings(&st, &ctx).await?;
+    if !rules.bank_payments {
+        return Err(AppError::conflict("bank_payments_off", "The owner has not allowed payments through the bank"));
+    }
+    let purpose = req.purpose.map(|p| p.trim().to_ascii_uppercase()).filter(|p| !p.is_empty()).or(rules.bank_purpose);
+    if purpose.as_ref().is_some_and(|p| p.len() != 3 || !p.bytes().all(|b| b.is_ascii_uppercase())) {
+        return Err(AppError::field("purpose", "invalid"));
+    }
+    st.guard.hit(&format!("bank-pay:{}", ctx.id), 30, 3600).await?;
+    let feature = feature(&b)?;
+    let route = bankfeeds::pay_route(&st, &ctx, b.account_id, feature).await?.ok_or_else(no_route)?;
+    if route.sandbox == live {
+        return Err(mode_changed());
+    }
+    let lease = bankfeeds::lease(&st, route.feed).await?;
+    let res = send_locked(&st, &ctx, id, &route, feature, purpose).await;
+    lease.release().await; // on errors too
+    let b = res?;
+    let names = account_names(&st, &ctx).await?;
+    Ok(Json(detail(&ctx, &b, &names)))
+}
+
+/// `send_bank` under the connection's lease. The instructions are recorded (`unknown`) before the bank is called, so
+/// nothing else pays the batch meanwhile (`BankSend::live`); an answer that never came leaves them so.
+async fn send_locked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    route: &PayRoute,
+    feature: &str,
+    purpose: Option<String>,
+) -> AppResult<Batch> {
+    let mut b = load_batch(st, ctx, id).await?;
+    let now = rfc3339(OffsetDateTime::now_utc());
+    let before = b.data.bank.clone();
+    if !sendable(&b) {
+        return Err(AppError::conflict("batch_status", "Nothing of this batch is left to send"));
+    }
+    match &mut b.data.bank {
+        None => {
+            unchanged(st, ctx, &b).await?;
+            for supplier in b.data.items.iter().filter_map(|i| i.supplier_id).collect::<HashSet<_>>() {
+                crate::sanctions::hold_supplier_confirmed(st, ctx, supplier).await?;
+            }
+            if crate::bank::payer(st, ctx, b.account_id).await?.currency != b.data.currency {
+                return Err(AppError::conflict(
+                    "batch_changed",
+                    "The paying account's currency changed; cancel this batch",
+                ));
+            }
+            let payments: Vec<BankPayment> = transfers(&b.data.items)
+                .iter()
+                .filter(|t| !t.amount.is_zero())
+                .map(|t| BankPayment {
+                    end_to_end: t.first().end_to_end.clone(),
+                    key: format!("{}:{}", b.id, t.first().end_to_end),
+                    amount: t.amount,
+                    status: "unknown".into(),
+                    ..Default::default()
+                })
+                .collect();
+            if payments.is_empty() {
+                return Err(AppError::conflict("nothing_to_pay", "Its credit notes cover every bill: mark it sent"));
+            }
+            b.data.bank = Some(BankSend {
+                feed: route.feed,
+                provider: route.provider.clone(),
+                provider_name: route.provider_name.clone(),
+                sandbox: route.sandbox,
+                purpose: purpose.filter(|_| feature == "payments"),
+                sent_by_name: ctx.auth.name.clone(),
+                attempts: vec![now],
+                checked_at: None,
+                payments,
+            });
+        }
+        // Sent again only where it was first sent: the same provider, the same sandbox or live.
+        Some(s) if s.provider != route.provider => return Err(no_route()),
+        Some(s) if s.sandbox != route.sandbox => return Err(mode_changed()),
+        Some(s) => s.attempts.push(now),
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, ctx, &b).await?;
+    let status = b.status.clone();
+    transition_tx(&mut tx, ctx, &mut b, &[status.as_str()], &status).await?;
+    tx.commit().await?;
+    let s = b.data.bank.as_ref().expect("recorded above");
+    ctx.audit(
+        &st.db,
+        "payment_batch.bank_sent",
+        json!({ "batch_id": id, "payments": s.payments.len(), "attempt": s.attempts.len() }),
+    )
+    .await;
+    let execution = v::parse_date(&b.data.execution_date).unwrap_or(Date::MIN).max(invoices::today());
+    let mut body = json!({ "account": route.account, "batch_key": s.batch_key(), "execution_date": execution.to_string(),
+                           "payments": instructions(&b.data, s) });
+    if feature == "payments" {
+        body["purpose"] = json!(s.purpose);
+    }
+    let path = if feature == "payments" { "payments" } else { "bill_payments" };
+    match bankfeeds::call_locked(st, ctx, route.feed, feature, path, body).await {
+        Ok(v) => apply(st, ctx, id, &v["payments"]).await,
+        // No answer: the bank may have it. It stays `unknown` until the bank says (`check_bank`) or it is sent again.
+        Err(Fail::Bridge("provider_unavailable")) => Err(Fail::Bridge("provider_unavailable").into()),
+        // Refused before reaching the bank: this attempt is undone.
+        Err(e) => {
+            let mut tx = ctx.begin(&st.db).await?;
+            let mut now = load_for_update(&mut tx, ctx, id).await?;
+            now.data.bank = before;
+            let status = now.status.clone();
+            transition_tx(&mut tx, ctx, &mut now, &[status.as_str()], &status).await?;
+            tx.commit().await?;
+            Err(e.into())
+        }
+    }
+}
+
+/// The bank's answer (`payments` of the bridge, untrusted) on the batch's instructions: a final status stays; a
+/// rejection takes its transfer's items out of `items` (returned, open again); `not_found` counts as `not_sent` only
+/// once `waited`. Keys the batch did not send are ignored; references and codes are cut to one short line.
+pub(crate) fn take_answer(s: &mut BankSend, items: &mut Vec<Item>, answer: &Value, waited: bool) -> Vec<Uuid> {
+    let mut released: Vec<Uuid> = Vec::new();
+    for a in answer.as_array().into_iter().flatten() {
+        let Some(p) = s.payments.iter_mut().find(|p| a["idempotency_key"].as_str() == Some(p.key.as_str())) else {
+            continue;
+        };
+        if matches!(p.status.as_str(), "completed" | "rejected") {
+            continue;
+        }
+        let text = |k: &str| {
+            a[k].as_str()
+                .map(|v| v.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+                .filter(|v| !v.is_empty())
+        };
+        match a["status"].as_str() {
+            Some(new @ ("pending" | "completed")) => p.status = new.into(),
+            Some("rejected") => {
+                p.status = "rejected".into();
+                let (gone, kept) = std::mem::take(items).into_iter().partition(|i| i.end_to_end == p.end_to_end);
+                *items = kept;
+                p.released = gone;
+                released.extend(p.released.iter().map(|i| i.expense_id));
+            }
+            // Nothing at the bank a while after it was sent: it never arrived (sending it again stays safe).
+            Some("not_found") if p.status == "unknown" && waited => p.status = "not_sent".into(),
+            _ => {}
+        }
+        p.reference = text("reference").or(p.reference.take());
+        p.reason = text("reason").or(p.reason.take());
+    }
+    released
+}
+
+/// What the bank said, applied under the batch's row lock: statuses recorded (a final one stays); a rejected payment's
+/// bills and credit notes leave the batch, open again; the batch is sent once the bank has any of it, and cancelled
+/// when it refused all of it. Bills are paid only by the bank line, as for a file.
+async fn apply(st: &AppState, ctx: &CompanyCtx, id: Uuid, answer: &Value) -> AppResult<Batch> {
+    let now = OffsetDateTime::now_utc();
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut b = load_for_update(&mut tx, ctx, id).await?;
+    let mut s = b.data.bank.take().ok_or_else(batch_changed)?;
+    let waited = s
+        .attempts
+        .last()
+        .and_then(|a| OffsetDateTime::parse(a, &Rfc3339).ok())
+        .is_none_or(|t| (now - t).whole_seconds() >= NOT_SENT_AFTER);
+    // A batch the bank line already paid (or a cancelled one) keeps its bills: the books are the truth there.
+    let mut settled = Vec::new();
+    let items = if matches!(b.status.as_str(), "approved" | "sent") { &mut b.data.items } else { &mut settled };
+    let released = take_answer(&mut s, items, answer, waited);
+    s.checked_at = Some(rfc3339(now));
+    let count = |w: &str| s.payments.iter().filter(|p| p.status == w).count();
+    let summary = json!({ "batch_id": id, "pending": count("pending"), "completed": count("completed"),
+                          "rejected": count("rejected"), "not_sent": count("not_sent"), "unknown": count("unknown") });
+    let accepted = count("pending") + count("completed") > 0;
+    b.data.bank = Some(s);
+    if !released.is_empty() {
+        sqlx::query("UPDATE payment_batch_items SET live = false WHERE batch_id = $1 AND expense_id = ANY($2)")
+            .bind(id)
+            .bind(&released)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let from = b.status.clone();
+    let to = if b.data.items.is_empty() {
+        "cancelled" // the bank refused every payment
+    } else if from == "approved" && accepted {
+        "sent"
+    } else {
+        from.as_str()
+    };
+    let to = to.to_string();
+    if to == "sent" && from == "approved" {
+        set_off(st, &mut tx, ctx, &b).await?;
+        b.data.sent_at.get_or_insert_with(|| rfc3339(now));
+    }
+    transition_tx(&mut tx, ctx, &mut b, &[from.as_str()], &to).await?;
+    tx.commit().await?;
+    b.status = to.clone();
+    ctx.audit(&st.db, "payment_batch.bank_status", summary).await;
+    if to != from {
+        if to == "sent" {
+            crate::rules::emit(st, ctx.id, "payment_batch", id, "sent", &[], &[]).await;
+        }
+        ctx.audit(&st.db, &format!("payment_batch.{to}"), json!({ "batch_id": id, "by": "bank" })).await;
+    }
+    if !released.is_empty() || to != from {
+        touch_portals(st, ctx, &b).await;
+    }
+    if !released.is_empty() && b.status == "sent" {
+        // What is left may be only transfers its credit notes cover: nothing for a bank line.
+        settle_batches(st, ctx, &HashSet::from([id])).await?;
+        b = load_batch(st, ctx, id).await?;
+    }
+    Ok(b)
+}
+
+/// Asks the bank about the batch's open instructions (`unknown` or `pending`) and applies its answer.
+pub async fn check_bank(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Batch> {
+    let b = load_batch(st, ctx, id).await?;
+    let s = b
+        .data
+        .bank
+        .as_ref()
+        .ok_or_else(|| AppError::conflict("not_bank_batch", "This batch was not sent through the bank"))?;
+    let open: Vec<Value> = s
+        .payments
+        .iter()
+        .filter(|p| matches!(p.status.as_str(), "unknown" | "pending"))
+        .map(|p| json!({ "idempotency_key": p.key, "reference": p.reference }))
+        .collect();
+    if open.is_empty() {
+        return Ok(b);
+    }
+    let feature = feature(&b)?;
+    // A live batch is never asked of a sandbox, whose "nothing here" would free bills the bank may still pay.
+    let route = bankfeeds::pay_route(st, ctx, b.account_id, feature)
+        .await?
+        .filter(|r| r.provider == s.provider && (s.sandbox || !r.sandbox))
+        .ok_or_else(no_route)?;
+    let path = if feature == "payments" { "payments/status" } else { "bill_payments/status" };
+    let lease = bankfeeds::lease(st, route.feed).await?;
+    let res =
+        bankfeeds::call_locked(st, ctx, route.feed, feature, path, json!({ "batch_key": s.batch_key(), "payments": open }))
+            .await;
+    lease.release().await;
+    apply(st, ctx, id, &res?["payments"]).await
+}
+
+async fn bank_status(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    st.guard.hit(&format!("bank-pay-status:{id}"), 60, 3600).await?;
+    let b = check_bank(&st, &ctx, id).await?;
+    let names = account_names(&st, &ctx).await?;
+    Ok(Json(detail(&ctx, &b, &names)))
+}
+
+/// When a member opens the company: the bank's statuses of batches with open instructions not asked for a while, a few
+/// per run. Statuses only: nothing is ever sent from here.
+pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    if ctx.role < Role::Accountant {
+        return Ok(json!({}));
+    }
+    let now = OffsetDateTime::now_utc();
+    let due: Vec<Uuid> = load_batches(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|b| matches!(b.status.as_str(), "approved" | "sent"))
+        .filter(|b| {
+            b.data.bank.as_ref().is_some_and(|s| {
+                s.payments.iter().any(|p| matches!(p.status.as_str(), "unknown" | "pending"))
+                    && s.checked_at
+                        .as_deref()
+                        .and_then(|c| OffsetDateTime::parse(c, &Rfc3339).ok())
+                        .is_none_or(|c| (now - c).whole_seconds() >= CHECK_EVERY)
+            })
+        })
+        .map(|b| b.id)
+        .take(5)
+        .collect();
+    let mut checked = 0;
+    for id in due {
+        // A bank that does not answer is asked again later, a few times an hour at most.
+        if st.guard.hit(&format!("bank-pay-auto:{id}"), 4, 3600).await.is_ok() && check_bank(st, ctx, id).await.is_ok()
+        {
+            checked += 1;
+        }
+    }
+    Ok(json!({ "checked": checked }))
+}
+
+#[derive(Deserialize)]
+struct AccountQuery {
+    account_id: Uuid,
+}
+
+/// What the account's bank connection offers: payments, bill payments with its billers, and whether the owner allows
+/// them; `null` where there is none.
+async fn bank_options(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<AccountQuery>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let rules = settings(&st, &ctx).await?;
+    let route_json = |r: &PayRoute| json!({ "provider_name": r.provider_name, "sandbox": r.sandbox });
+    let payments = bankfeeds::pay_route(&st, &ctx, q.account_id, "payments").await?;
+    let bills = bankfeeds::pay_route(&st, &ctx, q.account_id, "bill_payments").await?;
+    let mut bill_json = bills.as_ref().map(route_json);
+    if let (Some(r), Some(out), true) = (&bills, &mut bill_json, rules.bank_payments) {
+        let lease = bankfeeds::lease(&st, r.feed).await?;
+        let res = bankfeeds::call_locked(&st, &ctx, r.feed, "bill_payments", "bill_payments/billers", json!({})).await;
+        lease.release().await;
+        let text = |v: &Value, max: usize| v.as_str().map(|s| s.chars().take(max).collect::<String>());
+        let list: Vec<Value> = res?["billers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(200)
+            .filter_map(|b| {
+                Some(json!({ "id": text(&b["id"], 40)?, "name": text(&b["name"], 140)?,
+                             "needs_type": b["needs_type"] == true, "needs_auth_code": b["needs_auth_code"] == true }))
+            })
+            .collect();
+        out["billers"] = json!(list);
+    }
+    Ok(Json(json!({ "enabled": rules.bank_payments, "purpose": rules.bank_purpose,
+                    "payments": payments.as_ref().map(route_json), "bill_payments": bill_json })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct InquiryIn {
+    account_id: Option<Uuid>,
+    biller: String,
+    consumer_number: String,
+    bill_type: Option<String>,
+    auth_code: Option<String>,
+}
+
+/// What a biller says is due on a consumer account, through the account's bank connection.
+async fn bill_inquiry(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<InquiryIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut e = Errors::default();
+    check_biller(&mut e, &req.biller, &req.consumer_number, &req.bill_type, &req.auth_code);
+    if req.account_id.is_none() {
+        e.add("account_id", "required");
+    }
+    e.finish()?;
+    st.guard.hit(&format!("bill-inquiry:{}", ctx.id), 60, 3600).await?;
+    let account = req.account_id.expect("checked above");
+    let route = bankfeeds::pay_route(&st, &ctx, account, "bill_payments").await?.ok_or_else(no_route)?;
+    let lease = bankfeeds::lease(&st, route.feed).await?;
+    let body = json!({ "biller": req.biller, "consumer_number": req.consumer_number, "bill_type": req.bill_type,
+                       "auth_code": req.auth_code });
+    let res = bankfeeds::call_locked(&st, &ctx, route.feed, "bill_payments", "bill_payments/inquiry", body).await;
+    lease.release().await;
+    let v = res?;
+    let bad =
+        || AppError::new(StatusCode::BAD_GATEWAY, "bank_unavailable", "The bank bridge sent an unreadable answer");
+    let due = v["amount_due"]
+        .as_str()
+        .and_then(|a| a.parse::<Decimal>().ok())
+        .filter(|d| *d >= Decimal::ZERO)
+        .ok_or_else(bad)?;
+    let currency =
+        v["currency"].as_str().filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase())).ok_or_else(bad)?;
+    let text = |k: &str, max: usize| {
+        v[k].as_str().map(|s| s.chars().filter(|c| !c.is_control()).take(max).collect::<String>())
+    };
+    Ok(Json(json!({ "amount_due": round2(due), "currency": currency, "bill_reference": text("bill_reference", 64),
+                    "customer_name": text("customer_name", 140) })))
 }
 
 // ---------------------------------------------------------------------------
@@ -1620,6 +2326,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     expense_ids: ids,
                     note: s("note"),
                     method: s("method"),
+                    biller: None,
                 };
                 let b = create_batch(st, ctx, req).await?;
                 let summary_text = format!(
@@ -1647,7 +2354,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::str::FromStr;
 
@@ -1782,6 +2489,80 @@ mod tests {
         let mut b = batch();
         b.items[0].supplier_name = "=HYPERLINK(\"x\")".into();
         assert!(csv_file(&CsvLayout::default(), "PAY-1", "F", &debtor(), &b).contains("\"'=HYPERLINK(\"\"x\"\")\""));
+    }
+
+    /// A batch sent through the bank with two transfers (one with a credit note), statuses as given.
+    pub(crate) fn bank_batch(first: &str, second: &str) -> (BankSend, Vec<Item>) {
+        let items = vec![
+            item("Gulf Paper", "AE580260001015333439201", "GP-1", "105.00", "PAY-00001-1"),
+            item("Desert Ink", "AE070331234567890123456", "DI-1", "210.00", "PAY-00001-2"),
+            item("Desert Ink", "AE070331234567890123456", "DI-CN", "-10.00", "PAY-00001-2"),
+        ];
+        let pay = |e2e: &str, status: &str, amount: &str| BankPayment {
+            end_to_end: e2e.into(),
+            key: format!("b:{e2e}"),
+            amount: d(amount),
+            status: status.into(),
+            ..Default::default()
+        };
+        let s = BankSend {
+            payments: vec![pay("PAY-00001-1", first, "105.00"), pay("PAY-00001-2", second, "200.00")],
+            ..Default::default()
+        };
+        (s, items)
+    }
+
+    #[test]
+    fn bank_answers() {
+        let (mut s, mut items) = bank_batch("unknown", "pending");
+        let answer = json!([
+            { "idempotency_key": "b:PAY-00001-1", "status": "completed", "reference": "REF\u{7}-1" },
+            { "idempotency_key": "b:PAY-00001-2", "status": "rejected", "reason": "ACCOUNT_CLOSED" },
+            { "idempotency_key": "b:PAY-99999-9", "status": "rejected" }
+        ]);
+        assert_eq!(s.batch_key(), "b", "the keys' batch, whatever the batch's id is now");
+        let released = take_answer(&mut s, &mut items, &answer, false);
+        assert_eq!((s.payments[0].status.as_str(), s.payments[0].reference.as_deref()), ("completed", Some("REF-1")));
+        assert_eq!(s.payments[1].status, "rejected");
+        assert_eq!(released.len(), 2, "the bill and its credit note leave together");
+        assert_eq!(items.len(), 1);
+        assert!(s.live(), "the completed one keeps the batch from other ways of paying");
+        // Final statuses stay whatever comes later.
+        let again = json!([{ "idempotency_key": "b:PAY-00001-1", "status": "rejected" }, { "idempotency_key": "b:PAY-00001-2", "status": "completed" }]);
+        assert!(take_answer(&mut s, &mut items, &again, true).is_empty());
+        assert_eq!((s.payments[0].status.as_str(), s.payments[1].status.as_str()), ("completed", "rejected"));
+        // Nothing at the bank: "not sent" only once the wait is over, and only for what got no answer.
+        let (mut s, mut items) = bank_batch("unknown", "pending");
+        let none = json!([{ "idempotency_key": "b:PAY-00001-1", "status": "not_found" }, { "idempotency_key": "b:PAY-00001-2", "status": "not_found" }]);
+        take_answer(&mut s, &mut items, &none, false);
+        assert_eq!(s.payments[0].status, "unknown");
+        take_answer(&mut s, &mut items, &none, true);
+        assert_eq!((s.payments[0].status.as_str(), s.payments[1].status.as_str()), ("not_sent", "pending"));
+        assert!(s.live(), "pending at the bank");
+        assert!(take_answer(&mut s, &mut items, &json!({ "payments": "x" }), true).is_empty(), "not a list");
+    }
+
+    #[test]
+    fn not_received_is_sent_again_or_cancelled() {
+        let (s, items) = bank_batch("not_sent", "rejected");
+        let mut b = Batch {
+            id: Uuid::nil(),
+            number: "PAY-00001".into(),
+            status: "approved".into(),
+            account_id: Uuid::nil(),
+            created_by: None,
+            approved_by: None,
+            data: BatchData { items, bank: Some(s), ..Default::default() },
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        assert!(sendable(&b) && !b.data.bank.as_ref().unwrap().live(), "sent again, or cancelled");
+        assert!(through_bank(&b).is_err(), "no file or \"mark sent\": the instruction could then go twice");
+        b.status = "cancelled".into();
+        assert!(!sendable(&b), "a cancelled batch's bills may be paid another way by now");
+        b.data.bank.as_mut().unwrap().payments[0].status = "rejected".into();
+        b.status = "approved".into();
+        assert!(through_bank(&b).is_ok() && !sendable(&b), "all rejected: as if never sent");
     }
 
     #[test]

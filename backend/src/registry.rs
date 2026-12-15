@@ -370,6 +370,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "bills_mailbox": crate::bills_mailbox::automate(st, ctx).await?,
         // Feeds first, so rules and matching below also see the lines that just arrived.
         "bank_feeds": bankfeeds::automate(st, ctx).await?,
+        // The bank's statuses of supplier payments sent through it (statuses only: nothing is sent from here).
+        "bank_payments": crate::supplier_payments::automate(st, ctx).await?,
         // Stripe's balance transactions: the statement of its clearing account (docs/BANK.md "Payment providers").
         "stripe_balance": crate::payments::sync_balance(st, ctx, false).await.unwrap_or_else(|e| {
             tracing::warn!("stripe balance not read: {e:?}");

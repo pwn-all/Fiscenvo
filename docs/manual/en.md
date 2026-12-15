@@ -1353,6 +1353,22 @@ was made, the file is refused: cancel the batch and make a new one.
 back until the work is accepted: it waits in 2010 Retention payable, and payment batches, statements and ageing ask
 only for the rest. **Release** makes it payable again. Details: [PURCHASING.md](../PURCHASING.md#retention).
 
+**Paying through your bank.** If your bank connection (Bank → Bank feeds) can make payments and the owner turned on
+**Pay through the bank connection** in Payment rules, an approved batch shows **Send through your bank** to the owner
+and admins, instead of the file:
+
+1. Open the batch and choose **Send through your bank**. Check the purpose code and read the confirmation: it says
+   whether the connection is a **sandbox** (the bank's test environment, no real money) or **live**.
+2. The batch is sent: each transfer shows the bank's answer. **Check status** asks again (it is also asked when
+   someone opens the company). A **rejected** payment puts its bills back among the bills to pay. If the bank did not
+   answer, the batch shows **Not confirmed**: check the status, or choose **Send again** (the bank never pays the
+   same instruction twice).
+3. When the statement shows the payment, accept the bank line's suggestion as for a file.
+
+**Utility bills.** In **New payment batch**, choose **Utility bill through your bank**, pick the biller, enter your
+account number there and choose **Check amount due**; then tick the bill(s) entered for it and create the batch.
+It is approved and sent like any batch. Details: [BANK-PAYMENTS.md](../BANK-PAYMENTS.md).
+
 **Payment terms.** On a supplier's page (and in a customer's details) set **Payment terms**: days to pay, counted
 from the document's date or from the end of its month. A bill to pay later is then due on the supplier's terms, an
 invoice on the customer's (else the company's). Details:

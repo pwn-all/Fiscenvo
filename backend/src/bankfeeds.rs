@@ -128,9 +128,18 @@ struct FeedData {
     /// The account a sync cut short by its time budget had not finished: the next one starts there, so a
     /// slow first account cannot keep the others waiting forever.
     next_account: Option<String>,
-    /// Capabilities the bank answered `not_supported` for this client (its service is off), with the Unix time:
-    /// hidden for a day, then asked again.
+    /// Capabilities the bank answered `not_supported` for this connection (its service is off for the client), with
+    /// the Unix time: hidden for a day, or until the accounts are loaded again.
     refused: BTreeMap<String, i64>,
+    /// The last answer of a read capability (`wps_status`, `wage_verification`), for the pages that show it.
+    answers: BTreeMap<String, Answer>,
+}
+
+/// A capability's answer and when it came.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Answer {
+    pub at: String,
+    pub value: Value,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -155,8 +164,8 @@ struct Feed {
 // Bridge calls
 // ---------------------------------------------------------------------------
 
-/// A failed bridge call: the protocol's error code, or our own error (residency, network).
-enum Fail {
+/// A failed bridge call: the protocol's error code, or our own error (residency, a missing connection).
+pub enum Fail {
     Bridge(&'static str),
     App(AppError),
 }
@@ -555,6 +564,7 @@ async fn load_accounts(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<F
     };
     refresh(&mut f.data, &v);
     f.data.accounts = serde_json::from_value(v["accounts"].clone()).unwrap_or_default();
+    f.data.refused.clear(); // the bank is asked again
     save(st, ctx, &f).await?;
     Ok(f)
 }
@@ -884,30 +894,56 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 }
 
 // ---------------------------------------------------------------------------
-// Capabilities other modules call (docs/BANK-CONNECTORS.md "Capabilities")
+// Capabilities beyond statements, for other modules (docs/BANK-CONNECTORS.md "Capabilities"): one client for all of
+// them. `offers`/`offer` pick the connection, `capability`/`call_locked` call it; a capability the bank refuses is
+// hidden (`FeedData::refused`), and errors map the same way for every caller.
 // ---------------------------------------------------------------------------
 
-/// The connection a capability goes through.
+/// A connected bank connection and what it offers.
+#[derive(Clone, Debug)]
 pub struct Offer {
-    pub connection_id: Uuid,
-    /// The provider's name as the bridge lists it.
+    pub feed: Uuid,
+    /// The provider's id.
     pub provider: String,
-    /// A bank's test environment: its answers are test data.
+    /// The provider's name as the bridge lists it.
+    pub provider_name: String,
+    /// The bridge says the provider is a bank's test environment: no real money moves. Unsaid means live.
     pub sandbox: bool,
+    /// The provider's capabilities, less those the bank refused for this connection.
+    pub features: Vec<String>,
+    /// The bank's accounts as last listed: id, name, currency.
+    pub accounts: Vec<(String, String, String)>,
+    /// Accounts at the bank mapped to the app's bank accounts.
+    pub mapping: Vec<(String, Uuid)>,
 }
 
-/// The first connected connection whose provider lists `feature` and whose bank has not refused it in the last day;
-/// `None` without one, or while the bridge cannot be reached.
-pub async fn offer(st: &AppState, ctx: &CompanyCtx, feature: &str) -> AppResult<Option<Offer>> {
-    match find_offer(st, ctx, feature).await {
-        Err(Fail::Bridge(_)) => Ok(None),
-        r => r.map_err(AppError::from),
+impl Offer {
+    pub fn offers(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+
+    /// The account at the bank mapped to the app's bank `account`.
+    pub fn account(&self, account: Uuid) -> Option<&str> {
+        self.mapping.iter().find(|(_, app)| *app == account).map(|(ext, _)| ext.as_str())
     }
 }
 
-async fn find_offer(st: &AppState, ctx: &CompanyCtx, feature: &str) -> Result<Option<Offer>, Fail> {
+/// A capability refused for a connection stays hidden for a day, or until its accounts are loaded again.
+const REFUSAL_SECS: i64 = 86_400;
+
+fn refused(d: &FeedData, feature: &str) -> bool {
+    d.refused.get(feature).is_some_and(|at| *at > time::OffsetDateTime::now_utc().unix_timestamp() - REFUSAL_SECS)
+}
+
+/// The company's connections that can call their bank, with what each offers; none without a bridge. While the
+/// bridge does not answer: `502 bank_unavailable`.
+pub async fn offers(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Offer>> {
+    list_offers(st, ctx).await.map_err(AppError::from)
+}
+
+async fn list_offers(st: &AppState, ctx: &CompanyCtx) -> Result<Vec<Offer>, Fail> {
     if bridge(st, ctx).await.is_err() {
-        return Ok(None); // no bridge any more: its connections offer nothing
+        return Ok(Vec::new()); // no bridge any more: its connections offer nothing
     }
     let rows = sqlx::query(
         "SELECT id, provider, status, created_by, created_at, last_sync_at, last_error, data FROM bank_feeds \
@@ -918,62 +954,185 @@ async fn find_offer(st: &AppState, ctx: &CompanyCtx, feature: &str) -> Result<Op
     .await
     .map_err(AppError::from)?;
     if rows.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let list = providers(st, ctx).await?;
-    let day_ago = time::OffsetDateTime::now_utc().unix_timestamp() - 86_400;
+    let mut out = Vec::new();
     for r in &rows {
         let f = decode(ctx, r)?;
         let Some(p) = list.iter().find(|p| p["id"].as_str() == Some(f.provider.as_str())) else { continue };
-        let listed = p["features"].as_array().is_some_and(|a| a.iter().any(|x| x == feature));
-        if listed && f.data.refused.get(feature).is_none_or(|at| *at < day_ago) {
-            let provider = p["name"].as_str().unwrap_or(&f.provider).chars().take(100).collect();
-            return Ok(Some(Offer { connection_id: f.id, provider, sandbox: p["sandbox"] == true }));
+        if f.data.connection.is_none() {
+            continue;
         }
+        let features = p["features"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|c| !refused(&f.data, c))
+            .map(str::to_string)
+            .collect();
+        out.push(Offer {
+            feed: f.id,
+            provider: f.provider.clone(),
+            provider_name: p["name"].as_str().unwrap_or(&f.provider).chars().take(100).collect(),
+            sandbox: p["sandbox"] == true,
+            features,
+            accounts: f.data.accounts.iter().map(|a| (a.id.clone(), a.name.clone(), a.currency.clone())).collect(),
+            mapping: f.data.mapping.iter().map(|(ext, app)| (ext.clone(), *app)).collect(),
+        });
     }
-    Ok(None)
+    Ok(out)
 }
 
-/// Calls `feature` (`POST /v1/<feature>`) with `request` (the body besides `provider` and `connection`) through the
-/// connection that offers it: the bridge's answer and that offer. `409 bank_not_supported` without one, `502
-/// bank_unavailable` while the bridge cannot be reached; one call per connection at a time with its syncs (`409
-/// sync_running`), since a renewed connection is saved.
-pub async fn capability(st: &AppState, ctx: &CompanyCtx, feature: &str, request: Value) -> AppResult<(Value, Offer)> {
-    let offer = find_offer(st, ctx, feature).await?.ok_or(Fail::Bridge("not_supported"))?;
-    let lease = sync_lease(st, offer.connection_id).await?;
-    let res = capability_locked(st, ctx, offer.connection_id, feature, request).await;
-    lease.release().await; // on errors too: the next call may follow at once
-    res.map(|v| (v, offer))
+/// The first connection offering `feature` (and mapping the app's bank `account`, when given); none while the bridge
+/// does not answer.
+pub async fn offer(st: &AppState, ctx: &CompanyCtx, feature: &str, account: Option<Uuid>) -> AppResult<Option<Offer>> {
+    let list = match list_offers(st, ctx).await {
+        Err(Fail::Bridge(_)) => return Ok(None),
+        r => r?,
+    };
+    Ok(list.into_iter().find(|o| o.offers(feature) && account.is_none_or(|a| o.account(a).is_some())))
 }
 
-async fn capability_locked(
+/// A connection paying from one of the app's bank accounts: the offer and that account's id at the bank.
+#[derive(Clone, Debug)]
+pub struct PayRoute {
+    pub feed: Uuid,
+    pub provider: String,
+    pub provider_name: String,
+    /// The account's id at the bank.
+    pub account: String,
+    pub sandbox: bool,
+}
+
+/// `offer` for a capability that works on one of the app's bank accounts (`payments`, `direct_debits`).
+pub async fn pay_route(st: &AppState, ctx: &CompanyCtx, account: Uuid, feature: &str) -> AppResult<Option<PayRoute>> {
+    Ok(offer(st, ctx, feature, Some(account)).await?.map(|o| PayRoute {
+        account: o.account(account).unwrap_or_default().to_string(),
+        feed: o.feed,
+        provider: o.provider,
+        provider_name: o.provider_name,
+        sandbox: o.sandbox,
+    }))
+}
+
+/// The connection's lease (one bridge writer per connection: syncs, mapping, capability calls); `409 sync_running`
+/// while another holds it. Release it on every path.
+pub async fn lease(st: &AppState, feed: Uuid) -> AppResult<crate::Lease> {
+    sync_lease(st, feed).await
+}
+
+/// Calls `feature` on connection `feed` (`POST /v1/{path}` with `{ provider, connection, ...body }`), taking its lease
+/// for the call; with `keep`, the answer is kept as its last one (`answer`). See `call_locked`.
+pub async fn capability(
     st: &AppState,
     ctx: &CompanyCtx,
-    id: Uuid,
+    feed: Uuid,
     feature: &str,
-    mut body: Value,
+    path: &str,
+    body: Value,
+    keep: bool,
 ) -> AppResult<Value> {
-    let mut f = load(st, ctx, id).await?;
-    (body["provider"], body["connection"]) = (json!(f.provider), json!(connected(&f)?));
-    match call(st, ctx, Method::POST, &format!("/v1/{feature}"), Some(&body)).await {
-        Ok(v) => {
-            if v["connection"].as_str().is_some_and(|c| !c.is_empty()) {
-                refresh(&mut f.data, &v);
-                save(st, ctx, &f).await?;
+    let lease = sync_lease(st, feed).await?;
+    let res = call_feed(st, ctx, feed, feature, path, body, keep).await;
+    lease.release().await; // on errors too: the next call may follow at once
+    res.map_err(AppError::from)
+}
+
+/// `capability` for a caller holding the connection's `lease` across its own steps (money: the instruction is
+/// recorded before it leaves). `Fail::App` means nothing reached the bank (an app error, never `bank_*`);
+/// `Fail::Bridge(code)` is the bridge's answer, where `provider_unavailable` means "sent, answer unknown".
+pub async fn call_locked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    feed: Uuid,
+    feature: &str,
+    path: &str,
+    body: Value,
+) -> Result<Value, Fail> {
+    call_feed(st, ctx, feed, feature, path, body, false).await
+}
+
+async fn call_feed(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    feed: Uuid,
+    feature: &str,
+    path: &str,
+    body: Value,
+    keep: bool,
+) -> Result<Value, Fail> {
+    let mut f = load(st, ctx, feed).await?;
+    let conn = connected(&f)?.to_string();
+    // Listing the providers may call the bridge: its failure is still before the request leaves.
+    let listed = providers(st, ctx)
+        .await
+        .map_err(|_| AppError::new(StatusCode::BAD_GATEWAY, "bridge_unavailable", "The bank bridge did not answer"))?
+        .iter()
+        .any(|p| {
+            p["id"].as_str() == Some(f.provider.as_str())
+                && p["features"].as_array().is_some_and(|a| a.iter().any(|x| x == feature))
+        });
+    if !listed || refused(&f.data, feature) {
+        return Err(Fail::App(AppError::conflict("not_supported", "This bank connection does not offer it")));
+    }
+    let mut req = json!({ "provider": f.provider, "connection": conn });
+    if let (Value::Object(r), Value::Object(b)) = (&mut req, body) {
+        r.extend(b);
+    }
+    match call(st, ctx, Method::POST, &format!("/v1/{path}"), Some(&req)).await {
+        Ok(mut v) => {
+            let renewed = v["connection"].as_str().is_some_and(|c| !c.is_empty() && c != conn);
+            refresh(&mut f.data, &v);
+            if let Value::Object(o) = &mut v {
+                o.remove("connection"); // the bridge's own: never kept with an answer or passed on
+            }
+            if keep {
+                let at = rfc3339(time::OffsetDateTime::now_utc());
+                f.data.answers.insert(feature.into(), Answer { at, value: v.clone() });
+            }
+            // The answer stands even if it cannot be kept: the bank has acted on the request.
+            if (renewed || keep)
+                && let Err(e) = save(st, ctx, &f).await
+            {
+                tracing::warn!("bank connection {} not saved after a {feature} call: {e:?}", f.id);
             }
             Ok(v)
         }
-        Err(Fail::Bridge("not_supported")) => {
-            f.data.refused.insert(feature.into(), time::OffsetDateTime::now_utc().unix_timestamp());
-            save(st, ctx, &f).await?;
-            Err(Fail::Bridge("not_supported").into())
+        Err(Fail::Bridge(code)) => {
+            if code == "not_supported" {
+                f.data.refused.insert(feature.into(), time::OffsetDateTime::now_utc().unix_timestamp());
+            }
+            // The connection needs the user; any other failure belongs to this call, not to the connection.
+            let reconnect = matches!(code, "consent_expired" | "invalid_credentials");
+            if reconnect {
+                f.status = "needs_reconnect".into();
+                f.last_error = Some(code.into());
+            }
+            if code == "not_supported" || reconnect {
+                match save(st, ctx, &f).await {
+                    Err(e) => tracing::warn!("bank connection {} not saved after a refusal: {e:?}", f.id),
+                    Ok(()) if reconnect => {
+                        ctx.audit(&st.db, "bankfeed.failed", json!({ "connection_id": f.id, "error": code })).await
+                    }
+                    Ok(()) => {}
+                }
+            }
+            Err(Fail::Bridge(code))
         }
-        // The connection needs the user; any other failure belongs to this call, not to the connection.
-        Err(e @ Fail::Bridge("consent_expired" | "invalid_credentials")) => Err(failed(st, ctx, &mut f, e).await),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e),
     }
 }
 
+/// The last answer `feature` gave on this connection (`capability(.., keep)`); none for a connection that is gone.
+pub async fn answer(st: &AppState, ctx: &CompanyCtx, feed: Uuid, feature: &str) -> AppResult<Option<Answer>> {
+    match load(st, ctx, feed).await {
+        Ok(f) => Ok(f.data.answers.get(feature).cloned()),
+        Err(AppError::Api { code: "not_found", .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 // ---------------------------------------------------------------------------
 // Settings → Services → the company's own bridge (owners and admins, in the app)
 // ---------------------------------------------------------------------------

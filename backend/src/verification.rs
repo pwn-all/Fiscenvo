@@ -798,13 +798,13 @@ fn verifiable(iban: Option<&str>) -> Option<&str> {
 async fn iban_state(st: &AppState, ctx: &CompanyCtx, subject: &str, id: Uuid, iban: Option<&str>) -> AppResult<Value> {
     let iban = verifiable(iban);
     let offer = match iban {
-        Some(_) => crate::bankfeeds::offer(st, ctx, "verify_iban").await?,
+        Some(_) => crate::bankfeeds::offer(st, ctx, "verify_iban", None).await?,
         None => None,
     };
     let checks = iban_checks(st, ctx, subject, &[id]).await?;
     Ok(json!({
         "iban": iban, "available": offer.is_some(), "sandbox": offer.as_ref().is_some_and(|o| o.sandbox),
-        "provider": offer.map(|o| o.provider), "last": iban.and_then(|i| latest(&checks, id, i)).map(StoredIbanCheck::to_json),
+        "provider": offer.map(|o| o.provider_name), "last": iban.and_then(|i| latest(&checks, id, i)).map(StoredIbanCheck::to_json),
     }))
 }
 
@@ -830,13 +830,18 @@ async fn verify_iban(
         return Ok(out);
     }
     st.guard.hit(&format!("iban-check:{}", ctx.id), 60, 3600).await?;
-    let (answer, offer) =
-        crate::bankfeeds::capability(st, ctx, "verify_iban", json!({ "iban": iban, "name": name })).await?;
+    let offer = crate::bankfeeds::offers(st, ctx)
+        .await?
+        .into_iter()
+        .find(|o| o.offers("verify_iban"))
+        .ok_or_else(|| AppError::conflict("bank_not_supported", "The bank connection does not verify IBANs"))?;
+    let body = json!({ "iban": iban, "name": name });
+    let answer = crate::bankfeeds::capability(st, ctx, offer.feed, "verify_iban", "verify_iban", body, false).await?;
     let mut data = IbanCheck::from_bridge(&answer, iban).ok_or_else(|| {
         AppError::new(StatusCode::BAD_GATEWAY, "bank_unavailable", "The bank bridge sent an answer that is not one")
     })?;
     (data.name, data.provider, data.sandbox, data.by_name) =
-        (name.into(), offer.provider, offer.sandbox, Some(ctx.auth.name.clone()));
+        (name.into(), offer.provider_name, offer.sandbox, Some(ctx.auth.name.clone()));
     let check = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     let created_at: OffsetDateTime = sqlx::query_scalar(

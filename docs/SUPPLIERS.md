@@ -315,6 +315,13 @@ and make a new one). Each transfer pays a supplier's bills less its credit notes
   number, supplier email, or a **fixed text** (for a purpose or product code the bank requires on every row).
   Cells are quoted and spreadsheet formulas neutralised.
 
+**Through your bank.** Where the owner allows it and the paying account is mapped to a bank connection whose bridge
+makes payments, an owner or admin sends the approved batch from the app instead (**Send through your bank**, a
+confirmation that says sandbox or live): one instruction per transfer with its idempotency key, the bank's statuses
+back on the batch and its bills, a rejected payment's bills open again, no file and no "mark sent" while the bank
+has it. Utility bills are paid the same way from a batch of method *utility bill*. See
+[BANK-PAYMENTS.md](BANK-PAYMENTS.md).
+
 **Sent.** Upload the file in your online banking, then **Mark sent**: the bills show *payment in progress*
 (also on the supplier's portal) until the bank line is reconciled. **Email remittance advice** sends each
 supplier with an email on its profile what the batch pays it, bill by bill, each credit note set against them
@@ -337,12 +344,12 @@ in_payment_batch`), nor from another account (`wrong_account`), nor for another 
 or sent back for approval: `bill_changed`; restore or approve it first). Moving a bill's payment date needs both dates in open periods (`409 period_locked`).
 
 **Audit** (ids and counts only): `payment_batch.created`, `.approved`, `.exported` (with the format), `.sent`,
-`.remittance_emailed`, `.cancelled`, `.paid`, `.unpaid`, `.settings_changed`. Automation rules hear
+`.remittance_emailed`, `.cancelled`, `.paid`, `.unpaid`, `.settings_changed`, `.bank_sent`, `.bank_status`. Automation rules hear
 `payment_batch.approved` (by the second member, or when made below the owner's amount) and `.sent`, for
 members who see purchases and the bank.
 
 **Assistant and MCP.** `list_bills_to_pay` and `list_payment_batches` (read), `create_payment_batch` (write:
-it pays nothing; approving, the file and sending stay with people in the app).
+it pays nothing; approving, the file and sending, also through the bank, stay with people in the app).
 
 ### Judgement calls
 
@@ -350,8 +357,8 @@ it pays nothing; approving, the file and sending stay with people in the app).
   corporate file uploads, and the CSV layout covers the rest. Banks may also require Latin characters only and
   purpose-of-payment codes for UAEFTS transfers: keep supplier names in English on their profiles and add the
   code as a fixed CSV column; the pain.001 file carries no purpose code.
-- Payment batches are records, not payments: the app never moves money and the books change only when the bank
-  line is matched.
+- Payment batches are records, not payments: the app moves money only through a bank connection the owner allowed
+  ([BANK-PAYMENTS.md](BANK-PAYMENTS.md)), and the books change only when the bank line is matched.
 
 ## Credit cards
 

@@ -1,0 +1,559 @@
+//! Supplier payments and utility bills through the bank bridge (docs/BANK-PAYMENTS.md, protocol in
+//! docs/BANK-CONNECTORS.md): the owner's switch, roles and token scopes, the sandbox/live confirmation, one
+//! instruction per transfer with a stable idempotency key, statuses back on the batch and its bills, a rejected
+//! payment reopening its bills, an unanswered send kept from every other way of paying, sent again with the same
+//! keys, `not_supported` hiding the feature, a bridge that is down, another company, and the bank line paying the
+//! bills as for a file.
+mod common;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::{Json, Router, routing::get, routing::post};
+use common::{Browser, test_config};
+use fiscenvo::bankfeeds::Bridge;
+use fiscenvo::{AppState, app, crypto};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const TOKEN: &str = "bridge-secret";
+
+#[derive(Default)]
+struct Fake {
+    /// Every call: (path, body).
+    calls: Vec<(String, Value)>,
+    /// Status of each idempotency key the bank holds (sent and recorded).
+    held: HashMap<String, &'static str>,
+    /// The next payment request is answered with this error, recorded (`true`) or not.
+    fail_next: Option<(&'static str, bool)>,
+    /// Bill payments answer `not_supported` (the bank has them off for this client).
+    bills_off: bool,
+    /// Everything answers 503.
+    down: bool,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+fn reply(code: StatusCode, v: Value) -> (StatusCode, Json<Value>) {
+    (code, Json(v))
+}
+
+/// The answer to a payments or bill payments request (or a status call): each key as the bank holds it.
+fn states(f: &Fake, keys: &[Value]) -> Value {
+    let list: Vec<Value> = keys
+        .iter()
+        .map(|k| {
+            let key = k["idempotency_key"].as_str().unwrap();
+            match f.held.get(key) {
+                Some(s) => {
+                    json!({ "idempotency_key": key, "status": s, "reference": format!("REF-{}", &key[key.len() - 1..]),
+                                   "reason": (*s == "rejected").then_some("ACCOUNT_CLOSED") })
+                }
+                None => json!({ "idempotency_key": key, "status": "not_found" }),
+            }
+        })
+        .collect();
+    json!({ "payments": list })
+}
+
+async fn fake_bridge() -> (String, Shared) {
+    let fake: Shared = Arc::default();
+    let handle = |f: Shared, path: &'static str| {
+        post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+            let mut f = f.lock().unwrap();
+            f.calls.push((path.into(), b.clone()));
+            if h.get("authorization").and_then(|v| v.to_str().ok()) != Some(&format!("Bearer {TOKEN}")) {
+                return reply(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+            }
+            if f.down {
+                return reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "error": "provider_unavailable", "message": "down" }),
+                );
+            }
+            let bills = path.starts_with("/v1/bill_payments");
+            if bills && f.bills_off {
+                return reply(StatusCode::NOT_IMPLEMENTED, json!({ "error": "not_supported", "message": "off" }));
+            }
+            match path {
+                "/v1/connections" => reply(StatusCode::OK, json!({ "status": "connected", "connection": "conn-1" })),
+                "/v1/accounts" => reply(
+                    StatusCode::OK,
+                    json!({ "accounts": [
+                    { "id": "ext-aed", "name": "Current", "iban": "AE070331234567890123456", "currency": "AED" }] }),
+                ),
+                "/v1/bill_payments/billers" => reply(
+                    StatusCode::OK,
+                    json!({ "billers": [
+                    { "id": "POWER", "name": "Power and water", "needs_type": false, "needs_auth_code": false },
+                    { "id": "TOLLS", "name": "Road tolls", "needs_type": false, "needs_auth_code": true }] }),
+                ),
+                "/v1/bill_payments/inquiry" => {
+                    if b["consumer_number"] == "0" {
+                        return reply(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "invalid_request", "message": "no bill" }),
+                        );
+                    }
+                    reply(
+                        StatusCode::OK,
+                        json!({ "amount_due": "315.00", "currency": "AED", "bill_reference": "B-77",
+                                                  "customer_name": "Falcon Trading" }),
+                    )
+                }
+                "/v1/payments" | "/v1/bill_payments" => {
+                    let keys = b["payments"].as_array().unwrap().clone();
+                    if let Some((code, recorded)) = f.fail_next.take() {
+                        if recorded {
+                            for k in &keys {
+                                f.held.insert(k["idempotency_key"].as_str().unwrap().into(), "pending");
+                            }
+                        }
+                        let status = if code == "provider_unavailable" {
+                            StatusCode::BAD_GATEWAY
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        };
+                        return reply(status, json!({ "error": code, "message": "x" }));
+                    }
+                    for k in &keys {
+                        let key = k["idempotency_key"].as_str().unwrap().to_string();
+                        // A key the bank holds is never paid again: the first one's status comes back.
+                        let status = if k["amount"] == "13.13" { "rejected" } else { "pending" };
+                        f.held.entry(key).or_insert(status);
+                    }
+                    reply(StatusCode::OK, states(&f, &keys))
+                }
+                _ => reply(StatusCode::OK, states(&f, b["payments"].as_array().unwrap())),
+            }
+        })
+    };
+    let router = Router::new()
+        .route(
+            "/v1/providers",
+            get(|| async {
+                Json(json!({ "providers": [
+                    { "id": "paybank", "name": "Pay Bank", "country": "AE", "auth": "credentials",
+                      "fields": [{ "name": "client_id", "label": "Client id", "secret": false, "required": true }],
+                      "features": ["statements", "payments", "bill_payments"], "sandbox": true },
+                    { "id": "plainbank", "name": "Plain Bank", "country": "AE", "auth": "credentials", "fields": [],
+                      "features": ["statements"] }] }))
+            }),
+        )
+        .route("/v1/connections", handle(fake.clone(), "/v1/connections"))
+        .route("/v1/accounts", handle(fake.clone(), "/v1/accounts"))
+        .route("/v1/payments", handle(fake.clone(), "/v1/payments"))
+        .route("/v1/payments/status", handle(fake.clone(), "/v1/payments/status"))
+        .route("/v1/bill_payments", handle(fake.clone(), "/v1/bill_payments"))
+        .route("/v1/bill_payments/status", handle(fake.clone(), "/v1/bill_payments/status"))
+        .route("/v1/bill_payments/billers", handle(fake.clone(), "/v1/bill_payments/billers"))
+        .route("/v1/bill_payments/inquiry", handle(fake.clone(), "/v1/bill_payments/inquiry"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, fake)
+}
+
+async fn member(app: &Router, owner: &mut Browser, base: &str, role: &str, run: &str) -> Browser {
+    let email = format!("{role}-pay-{run}@falcon.ae");
+    let token =
+        owner.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let mut b = Browser::new(app);
+    b.register(role, &email, "correct horse battery staple").await;
+    b.ok("POST", "/api/invitations/accept", Some(json!({ "token": token }))).await;
+    b
+}
+
+async fn bearer(app: &Router, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn day(offset: i64) -> String {
+    (time::OffsetDateTime::now_utc().date() + time::Duration::days(offset)).to_string()
+}
+
+async fn company(b: &mut Browser, name: &str) -> String {
+    let profile = json!({
+        "legal_name": format!("{name} LLC"), "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn bill(supplier: &str, number: &str, net: &str, vat: &str) -> Value {
+    json!({ "date": day(-3), "supplier_name": supplier, "document_number": number, "description": "Supplies",
+            "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat,
+            "treatment": "standard", "paid_at": day(10), "payment_method": "bank_transfer" })
+}
+
+fn id(v: &Value) -> String {
+    v["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn supplier_payments_through_the_bank() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, fake) = fake_bridge().await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pay-{run}@falcon.ae"), "correct horse battery staple").await;
+    let cid = company(&mut ceo, "Falcon").await;
+    let base = format!("/api/companies/{cid}");
+    let mut adm = member(&app, &mut ceo, &base, "admin", &run).await;
+    let mut acc = member(&app, &mut ceo, &base, "accountant", &run).await;
+    let mut viewer = member(&app, &mut ceo, &base, "viewer", &run).await;
+    let batches = format!("{base}/payment-batches");
+
+    // --- The account, its bank connection and the bills -----------------------------------------------------
+    let main = id(&ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Current", "iban": "AE950210000000693123456" })),
+        )
+        .await);
+    let feeds = format!("{base}/bank-feeds");
+    let options = format!("{batches}/bank?account_id={main}");
+    assert_eq!(acc.ok("GET", &options, None).await["payments"], Value::Null, "no connection yet");
+    let feed =
+        id(&ceo.ok("POST", &feeds, Some(json!({ "provider": "paybank", "credentials": { "client_id": "c" } }))).await);
+    ceo.ok("POST", &format!("{feeds}/{feed}/accounts"), None).await;
+    ceo.ok("PUT", &format!("{feeds}/{feed}/mapping"), Some(json!({ "mapping": { "ext-aed": main } }))).await;
+    let o = acc.ok("GET", &options, None).await;
+    assert_eq!(
+        (&o["enabled"], &o["payments"]["sandbox"], &o["payments"]["provider_name"]),
+        (&json!(false), &json!(true), &json!("Pay Bank")),
+        "offered, not allowed yet: {o}"
+    );
+    assert_eq!(viewer.call("GET", &options, None).await.0, StatusCode::FORBIDDEN);
+    let sup = format!("{base}/suppliers");
+    acc.ok("POST", &sup, Some(json!({ "name": "Gulf Paper", "iban": "AE580260001015333439201", "bic": "EBILAEAD" })))
+        .await;
+    acc.ok("POST", &sup, Some(json!({ "name": "Desert Ink", "iban": "AE070331234567890123456" }))).await;
+    let exp = format!("{base}/expenses");
+    let g1 = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper", "GP-1", "100", "5"))).await);
+    let d1 = id(&ceo.ok("POST", &exp, Some(bill("Desert Ink", "DI-1", "200", "10"))).await);
+
+    // --- The owner's switch and the purpose code ---------------------------------------------------------------
+    let settings = format!("{batches}/settings");
+    let mut rules = ceo.ok("GET", &settings, None).await;
+    assert_eq!(rules["bank_payments"], false, "off until the owner allows it");
+    rules["bank_payments"] = json!(true);
+    assert_eq!(adm.call("PUT", &settings, Some(rules.clone())).await.0, StatusCode::FORBIDDEN, "the owner's decision");
+    let mut purpose = ceo.ok("GET", &settings, None).await;
+    purpose["bank_purpose"] = json!("goods");
+    let (s, e) = adm.call("PUT", &settings, Some(purpose.clone())).await;
+    assert_eq!((s, e["fields"]["bank_purpose"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    purpose["bank_purpose"] = json!(" gdi ");
+    assert_eq!(adm.ok("PUT", &settings, Some(purpose)).await["bank_purpose"], "GDI", "an admin sets the code");
+
+    let batch = acc.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [g1, d1] }))).await;
+    let (b1, number) = (id(&batch), batch["number"].as_str().unwrap().to_string());
+    assert_eq!(batch["status"], "approved");
+    let send = format!("{batches}/{b1}/bank-send");
+    let (s, e) = adm.call("POST", &send, Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_payments_off")));
+    let mut rules = ceo.ok("GET", &settings, None).await;
+    rules["bank_payments"] = json!(true);
+    ceo.ok("PUT", &settings, Some(rules)).await;
+    let detail = adm.ok("GET", &format!("{batches}/{b1}"), None).await;
+    assert_eq!(
+        detail["bank_route"],
+        json!({ "provider_name": "Pay Bank", "sandbox": true, "enabled": true, "purpose": "GDI" }),
+        "the confirmation step's facts"
+    );
+    assert!(acc.ok("GET", &format!("{batches}/{b1}"), None).await.get("bank_route").is_none(), "admins only");
+
+    // --- Who may send it ----------------------------------------------------------------------------------------
+    for (who, b) in [("accountant", &mut acc), ("viewer", &mut viewer)] {
+        assert_eq!(b.call("POST", &send, Some(json!({ "live": false }))).await.0, StatusCode::FORBIDDEN, "{who}");
+    }
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = |scope: &str| json!({ "name": format!("Bot {scope}"), "scope": scope, "expires_days": 30 });
+    let write =
+        ceo.ok("POST", &format!("{base}/tokens"), Some(token("write"))).await["token"].as_str().unwrap().to_string();
+    let (s, e) = bearer(&app, &write, &send, json!({ "live": false })).await;
+    assert_eq!(
+        (s, e["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("insufficient_scope")),
+        "money needs the full scope"
+    );
+    let (s, e) = adm.call("POST", &send, Some(json!({ "live": true }))).await;
+    assert_eq!(
+        (s, e["error"].as_str()),
+        (StatusCode::CONFLICT, Some("bank_mode_changed")),
+        "confirmed live, but a sandbox"
+    );
+    assert!(fake.lock().unwrap().calls.iter().all(|c| !c.0.starts_with("/v1/payments")), "nothing sent so far");
+
+    // --- Sent: one instruction per transfer, keys from the batch --------------------------------------------------
+    let sent = adm.ok("POST", &send, Some(json!({ "live": false }))).await;
+    assert_eq!(sent["status"], "sent", "{sent}");
+    assert_eq!(sent["bank"]["sandbox"], true);
+    let statuses: Vec<&str> =
+        sent["bank"]["payments"].as_array().unwrap().iter().map(|p| p["status"].as_str().unwrap()).collect();
+    assert_eq!(statuses, ["pending", "pending"]);
+    let body = fake.lock().unwrap().calls.iter().rev().find(|c| c.0 == "/v1/payments").unwrap().1.clone();
+    assert_eq!((body["provider"].as_str(), body["connection"].as_str()), (Some("paybank"), Some("conn-1")));
+    assert_eq!(
+        (body["account"].as_str(), body["batch_key"].as_str(), body["purpose"].as_str()),
+        (Some("ext-aed"), Some(b1.as_str()), Some("GDI"))
+    );
+    let p0 = &body["payments"][0];
+    assert_eq!(p0["idempotency_key"], format!("{b1}:{number}-1"));
+    assert_eq!(
+        (
+            p0["amount"].as_str(),
+            p0["currency"].as_str(),
+            p0["creditor_iban"].as_str(),
+            p0["creditor_bic"].as_str(),
+            p0["remittance"].as_str()
+        ),
+        (Some("105.00"), Some("AED"), Some("AE580260001015333439201"), Some("EBILAEAD"), Some("GP-1"))
+    );
+    assert_eq!(body["payments"][1]["amount"], "210.00");
+    let due = acc.ok("GET", &format!("{batches}/bills?account_id={main}"), None).await;
+    let row = due["bills"].as_array().unwrap().iter().find(|b| b["id"] == g1.as_str()).unwrap().clone();
+    assert_eq!((row["state"].as_str(), row["batch"]["bank"].as_str()), (Some("in_progress"), Some("pending")), "{row}");
+    let (s, e) = adm.call("POST", &send, Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("batch_status")), "never sent twice");
+    for path in [format!("{batches}/{b1}/cancel"), format!("{batches}/{b1}/mark-sent")] {
+        assert_eq!(acc.call("POST", &path, None).await.0, StatusCode::CONFLICT, "{path}");
+    }
+    assert_eq!(acc.call("GET", &format!("{batches}/{b1}/file?format=pain001"), None).await.0, StatusCode::CONFLICT);
+    let audit = ceo.ok("GET", &format!("{base}/audit"), None).await;
+    let row = audit.as_array().unwrap().iter().find(|a| a["action"] == "payment_batch.bank_sent").unwrap().clone();
+    assert_eq!(row["details"], json!({ "batch_id": b1, "payments": 2, "attempt": 1 }), "ids and counts only");
+
+    // --- The bank's answers: one paid, one rejected (its bill is open again) ---------------------------------------
+    {
+        let mut f = fake.lock().unwrap();
+        f.held.insert(format!("{b1}:{number}-1"), "completed");
+        f.held.insert(format!("{b1}:{number}-2"), "rejected");
+    }
+    let checked = acc.ok("POST", &format!("{batches}/{b1}/bank-status"), None).await;
+    let pays = checked["bank"]["payments"].as_array().unwrap();
+    assert_eq!((pays[0]["status"].as_str(), pays[1]["status"].as_str()), (Some("completed"), Some("rejected")));
+    assert_eq!(
+        (pays[1]["reason"].as_str(), pays[1]["released"][0]["expense_id"].as_str()),
+        (Some("ACCOUNT_CLOSED"), Some(d1.as_str()))
+    );
+    assert_eq!(
+        (checked["status"].as_str(), checked["total"].as_str(), checked["bills"].as_u64()),
+        (Some("sent"), Some("105.00"), Some(1))
+    );
+    let due = acc.ok("GET", &format!("{batches}/bills?account_id={main}"), None).await;
+    let row = due["bills"].as_array().unwrap().iter().find(|b| b["id"] == d1.as_str()).unwrap().clone();
+    assert_eq!((row["state"].as_str(), &row["batch"]), (Some("unpaid"), &Value::Null), "reopened: {row}");
+    let again = acc.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [d1] }))).await;
+    assert_eq!(again["status"], "approved", "the reopened bill is paid in a new batch");
+    acc.ok("POST", &format!("{batches}/{}/cancel", id(&again)), None).await;
+    // The bank line pays the bill as for a file.
+    let statement = format!("Date,Description,Amount\n{},TRANSFER {number}-1,-105.00\n", day(0));
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{main}/import"),
+        Some(json!({ "content": statement, "filename": "s.csv" })),
+    )
+    .await;
+    let lines = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={main}"), None).await;
+    let line = id(&lines["items"][0]);
+    acc.ok(
+        "POST",
+        &format!("{base}/bank/transactions/{line}/match"),
+        Some(json!({ "links": [{ "kind": "batch", "id": b1 }] })),
+    )
+    .await;
+    assert_eq!(acc.ok("GET", &format!("{batches}/{b1}"), None).await["status"], "paid");
+
+    // --- No answer: the batch is held from every other way of paying, then sent again with the same keys ------------
+    let g2 = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper", "GP-2", "300", "15"))).await);
+    let b2 = id(&acc.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [g2] }))).await);
+    fake.lock().unwrap().fail_next = Some(("provider_unavailable", false));
+    let send2 = format!("{batches}/{b2}/bank-send");
+    let (s, e) = adm.call("POST", &send2, Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("bank_unavailable")));
+    let held = acc.ok("GET", &format!("{batches}/{b2}"), None).await;
+    assert_eq!(
+        (held["status"].as_str(), held["bank"]["payments"][0]["status"].as_str()),
+        (Some("approved"), Some("unknown"))
+    );
+    assert_eq!(held["bank"]["live"], true);
+    assert_eq!(
+        acc.call("GET", &format!("{batches}/{b2}/file?format=csv"), None).await.0,
+        StatusCode::CONFLICT,
+        "no file"
+    );
+    assert_eq!(acc.call("POST", &format!("{batches}/{b2}/mark-sent"), None).await.0, StatusCode::CONFLICT);
+    assert_eq!(acc.call("POST", &format!("{batches}/{b2}/cancel"), None).await.0, StatusCode::CONFLICT);
+    // Automation asks the bank (statuses only): it has nothing yet, and so soon that stays "unknown".
+    let auto = acc.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(auto["bank_payments"]["checked"], 1, "{}", auto["bank_payments"]);
+    let held = acc.ok("GET", &format!("{batches}/{b2}"), None).await;
+    assert_eq!(held["bank"]["payments"][0]["status"], "unknown");
+    assert!(fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/payments").count() == 2, "automation never sends");
+    let resent = adm.ok("POST", &send2, Some(json!({ "live": false }))).await;
+    assert_eq!((resent["status"].as_str(), resent["bank"]["attempts"].as_array().unwrap().len()), (Some("sent"), 2));
+    let keys: Vec<Value> = fake
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|c| c.0 == "/v1/payments")
+        .rev()
+        .take(2)
+        .map(|c| c.1["payments"][0]["idempotency_key"].clone())
+        .collect();
+    assert_eq!(keys[0], keys[1], "the same key: the bank never pays it twice");
+    // A refusal before the bank (here: a rate limit) undoes the attempt: the batch is as it was.
+    let g3 = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper", "GP-3", "40", "2"))).await);
+    let b3 = id(&acc.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [g3] }))).await);
+    fake.lock().unwrap().fail_next = Some(("rate_limited", false));
+    let (s, e) = adm.call("POST", &format!("{batches}/{b3}/bank-send"), Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("bank_rate_limited")));
+    let undone = acc.ok("GET", &format!("{batches}/{b3}"), None).await;
+    assert_eq!((undone["status"].as_str(), &undone["bank"]), (Some("approved"), &Value::Null), "{e}");
+    acc.ok("POST", &format!("{batches}/{b3}/cancel"), None).await;
+    // Everything rejected: the batch is cancelled and its bills open.
+    let g4 = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper", "GP-4", "12.50", "0.63"))).await);
+    let b4 = id(&acc.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [g4] }))).await);
+    let out = adm.ok("POST", &format!("{batches}/{b4}/bank-send"), Some(json!({ "live": false }))).await;
+    assert_eq!(
+        (out["status"].as_str(), out["bank"]["payments"][0]["status"].as_str()),
+        (Some("cancelled"), Some("rejected"))
+    );
+
+    // --- The bridge is down; bill payments off at the bank; another company ------------------------------------
+    fake.lock().unwrap().down = true;
+    let (s, e) = acc.call("POST", &format!("{batches}/{b2}/bank-status"), None).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("bank_unavailable")));
+    fake.lock().unwrap().down = false;
+    fake.lock().unwrap().bills_off = true;
+    let q = json!({ "account_id": main, "biller": "POWER", "consumer_number": "2001234567" });
+    let (s, e) = acc.call("POST", &format!("{batches}/bill-inquiry"), Some(q.clone())).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_not_supported")));
+    assert_eq!(acc.ok("GET", &options, None).await["bill_payments"], Value::Null, "hidden for this connection now");
+    ceo.ok("POST", &format!("{feeds}/{feed}/accounts"), None).await; // loading the accounts asks again
+    fake.lock().unwrap().bills_off = false;
+    let mut other = Browser::new(&app);
+    other.register("Omar", &format!("pay-other-{run}@falcon.ae"), "correct horse battery staple").await;
+    let other_cid = company(&mut other, "Other").await;
+    let theirs = format!("/api/companies/{other_cid}/payment-batches");
+    assert_eq!(other.call("GET", &format!("{batches}/{b2}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        other.call("POST", &format!("{theirs}/{b2}/bank-send"), Some(json!({ "live": false }))).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let o = other.ok("GET", &format!("{theirs}/bank?account_id={main}"), None).await;
+    assert_eq!(
+        (&o["payments"], &o["bill_payments"]),
+        (&Value::Null, &Value::Null),
+        "another company's account and connection"
+    );
+    let (s, _) = other.call("POST", &format!("{theirs}/bill-inquiry"), Some(q.clone())).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // --- A utility bill: inquiry, a batch of method `biller`, the second approval, through the bank ---------------
+    let o = acc.ok("GET", &options, None).await;
+    assert_eq!(
+        o["bill_payments"]["billers"][1],
+        json!({ "id": "TOLLS", "name": "Road tolls", "needs_type": false, "needs_auth_code": true })
+    );
+    let due = acc.ok("POST", &format!("{batches}/bill-inquiry"), Some(q)).await;
+    assert_eq!(
+        due,
+        json!({ "amount_due": "315.00", "currency": "AED", "bill_reference": "B-77", "customer_name": "Falcon Trading" })
+    );
+    let (s, e) = acc
+        .call(
+            "POST",
+            &format!("{batches}/bill-inquiry"),
+            Some(json!({ "account_id": main, "biller": "POWER", "consumer_number": "12; DROP" })),
+        )
+        .await;
+    assert_eq!(
+        (s, e["fields"]["biller.consumer_number"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    let mut threshold = ceo.ok("GET", &settings, None).await;
+    threshold["approval_threshold_aed"] = json!("100");
+    ceo.ok("PUT", &settings, Some(threshold)).await;
+    let power = id(&ceo.ok("POST", &exp, Some(bill("Power Authority", "P-12", "300", "15"))).await);
+    let utility = json!({ "account_id": main, "expense_ids": [power], "method": "biller",
+                          "biller": { "biller": "TOLLS", "name": "Road tolls", "consumer_number": "50123", "auth_code": "4321", "amount_due": "315.00" } });
+    let ub = acc.ok("POST", &batches, Some(utility)).await;
+    let ubid = id(&ub);
+    assert_eq!(
+        (ub["status"].as_str(), ub["method"].as_str()),
+        (Some("pending"), Some("biller")),
+        "above the owner's amount"
+    );
+    assert_eq!(
+        (ub["biller"]["has_auth_code"].as_bool(), ub["biller"].get("auth_code")),
+        (Some(true), None),
+        "the code is never shown"
+    );
+    let usend = format!("{batches}/{ubid}/bank-send");
+    let (s, e) = adm.call("POST", &usend, Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("batch_status")), "after its approval only");
+    assert_eq!(acc.call("GET", &format!("{batches}/{ubid}/file?format=pain001"), None).await.0, StatusCode::CONFLICT);
+    adm.ok("POST", &format!("{batches}/{ubid}/approve"), None).await;
+    let paid = ceo.ok("POST", &usend, Some(json!({ "live": false }))).await;
+    assert_eq!(paid["status"], "sent", "{paid}");
+    let body = fake.lock().unwrap().calls.iter().rev().find(|c| c.0 == "/v1/bill_payments").unwrap().1.clone();
+    assert_eq!(
+        body["payments"][0],
+        json!({ "idempotency_key": format!("{ubid}:{}-1", ub["number"].as_str().unwrap()), "biller": "TOLLS", "consumer_number": "50123",
+                "bill_type": null, "auth_code": "4321", "amount": "315.00", "currency": "AED", "amount_due": "315.00" })
+    );
+    assert!(body.get("purpose").is_none());
+    fake.lock().unwrap().held.insert(format!("{ubid}:{}-1", ub["number"].as_str().unwrap()), "completed");
+    let done = acc.ok("POST", &format!("{batches}/{ubid}/bank-status"), None).await;
+    assert_eq!(done["bank"]["payments"][0]["status"], "completed");
+    let calls = fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/bill_payments/status").count();
+    assert_eq!(calls, 1);
+    // Nothing open: asking again does not call the bank.
+    acc.ok("POST", &format!("{batches}/{ubid}/bank-status"), None).await;
+    assert_eq!(fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/bill_payments/status").count(), calls);
+    // A biller batch is only for an account whose connection pays bills.
+    let other_account = id(&ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Savings" }))).await);
+    let p2 = id(&ceo.ok("POST", &exp, Some(bill("Power Authority", "P-13", "10", "0.5"))).await);
+    let (s, e) = acc
+        .call(
+            "POST",
+            &batches,
+            Some(json!({ "account_id": other_account, "expense_ids": [p2], "method": "biller",
+                                              "biller": { "biller": "POWER", "consumer_number": "1" } })),
+        )
+        .await;
+    assert_eq!((s, e["fields"]["method"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bank_unavailable")));
+}
