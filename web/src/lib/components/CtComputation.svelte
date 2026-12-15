@@ -37,7 +37,7 @@
 		CT_ADD_BACKS.filter((k) => !['connected_excess', 'pension_excess', 'interest_specific', 'exempt_income_costs', 'other'].includes(k) && Number(ct.add_backs[k] ?? 0) !== 0)
 	);
 	// The single foreign tax amount of returns before sources: shown only while a return still holds one.
-	const adjustments = $derived(CT_ADJUSTMENTS.filter((k) => (!k.startsWith('qfzp_') || ct.qfzp?.tax != null) && (k !== 'foreign_tax_credit' || Number(adj[k] ?? 0) !== 0)));
+	const adjustments = $derived(CT_ADJUSTMENTS.filter((k) => (!k.startsWith('qfzp_') || ct.qfzp?.tax != null) && (k !== 'foreign_tax_credit' || (!editable && Number(adj[k] ?? 0) !== 0))));
 
 	// The profile's participations, for the income lines of this return.
 	let held = $state<Participation[]>([]);
@@ -231,6 +231,9 @@
 		{/if}
 
 		<h3>{t('ctx.ftc_title')}</h3>
+		{#if editable && Number(adj.foreign_tax_credit ?? 0) > 0}
+			<p class="alert warn">{t('ctx.ftc_previous', { amount: money(adj.foreign_tax_credit) })}</p>
+		{/if}
 		<p class="small muted">{t('ctx.ftc_hint')}</p>
 		{#each sources as x, i (i)}
 			<div class="row line">

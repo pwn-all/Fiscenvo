@@ -295,14 +295,14 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     );
     // Below the AED 375,000 band the normal tax is nil: the credit is limited by the QFZP's own tax
     // (CTL Art. 47(2)), not by the tax it replaces.
-    let adj =
-        json!({ "qfzp_non_qualifying_income": "100000", "other_deductions": "800000", "foreign_tax_credit": "5000" });
-    let f = ceo.ok("PUT", &fct, Some(json!({ "adjustments": adj }))).await;
+    let adj = json!({ "qfzp_non_qualifying_income": "100000", "other_deductions": "800000" });
+    let foreign = json!({"foreign_tax":[{"country":"GB","income":"100000","tax_paid":"5000"}]});
+    let f = ceo.ok("PUT", &fct, Some(json!({ "adjustments": adj, "ct":foreign }))).await;
     assert_eq!(
         (f["ct"]["tax_due"].as_str(), f["ct"]["foreign_tax_credit"].as_str(), f["ct"]["payable"].as_str()),
         (Some("9000.00"), Some("5000.00"), Some("4000.00"))
     );
-    ceo.ok("PUT", &fct, Some(json!({ "adjustments": {} }))).await;
+    ceo.ok("PUT", &fct, Some(json!({ "adjustments": {}, "ct":{} }))).await;
     // Another 20,000 to the mainland breaches de minimis (110,000 > 105,500).
     sell(&mut ceo, &fz, &mainland, "2026-06-01", &[("S", "20000")]).await;
     let f = ceo.ok("GET", &fct, None).await;
@@ -2632,17 +2632,18 @@ async fn an_earlier_open_return_of_a_listed_company_adds_no_connected_excess_bac
     assert_eq!(f["ct"]["losses"]["available"], "50000.00", "{}", f["ct"]["losses"]);
 }
 
-/// An error of a filed return whose foreign tax credit was entered as one amount (before sources), capped by its tax:
+/// An error of a filed return whose foreign source exceeds total taxable income, with credit capped by its tax:
 /// the 50,000 paid still covers the 9,000 more tax of 100,000 more income, so correcting it costs nothing (Executive
 /// Regulation of the Tax Procedures Law, Art. 10(1)), not 9,000.
 #[tokio::test]
-async fn an_error_of_a_return_with_one_foreign_tax_amount_keeps_the_tax_paid() {
+async fn an_error_of_a_return_with_a_capped_foreign_credit_keeps_the_tax_paid() {
     let Some((mut ceo, _)) = owner("ctg-ftc").await else { return };
     let a = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
     let base = format!("/api/companies/{a}");
     ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2025-06-30", "1010", "4000", "475000"))).await;
     let ct25 = format!("{base}/filings/ct/2025-01-01");
-    let f = ceo.ok("PUT", &ct25, Some(json!({ "adjustments": { "foreign_tax_credit": "50000" }, "ct": {} }))).await;
+    let source = json!({"country":"GB","income":"575000","tax_paid":"50000"});
+    let f = ceo.ok("PUT", &ct25, Some(json!({ "ct": { "foreign_tax": [source] } }))).await;
     assert_eq!(
         (f["ct"]["tax_due"].as_str(), f["ct"]["foreign_tax_credit"].as_str()),
         (Some("9000.00"), Some("9000.00")),

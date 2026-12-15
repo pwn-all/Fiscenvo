@@ -647,15 +647,11 @@ async fn foreign_credit_participations_and_realisation() {
     );
     let (status, err) = ceo.call("PUT", &ct, Some(json!({ "ct": { "foreign_tax": [src("ZZ", "1", "1")] } }))).await;
     assert_eq!((status.as_u16(), err["fields"]["ct.foreign_tax.0.country"].as_str()), (422, Some("invalid")));
-    // Without its income a source has no limit of its own: only the single amount below goes without one.
+    // Every new claim must give its source income.
     let (status, err) = ceo
         .call("PUT", &ct, Some(json!({ "ct": { "foreign_tax": [{ "country": "GB", "tax_paid": "20000" }] } })))
         .await;
     assert_eq!((status.as_u16(), err["fields"]["ct.foreign_tax.0.income"].as_str()), (422, Some("required")));
-    // A return of the single amount: limited by the whole tax, as before.
-    let f = ceo.ok("PUT", &ct, Some(json!({ "adjustments": { "foreign_tax_credit": "50000" }, "ct": {} }))).await;
-    assert_eq!((f["ct"]["foreign_tax_credit"].as_str(), f["ct"].get("foreign_credits")), (Some("18000.00"), None));
-
     // Participations: a 5% holding bought 13 months before the dividend in a country taxing at 20% is exempt; a 4%
     // holding is not, and the return says why. What earning exempt income cost is added back.
     let p = ceo
@@ -1738,4 +1734,16 @@ async fn disclosure_retests_relief_on_corrected_revenue() {
     let f = b.ok("GET", &next, None).await;
     assert_eq!(f["ct"]["sbr_blockers"], json!(["earlier_period_above_limit"]));
     assert_eq!(f["ct"]["tax_due"], "56250.00");
+}
+
+#[tokio::test]
+async fn new_return_cannot_claim_credit_without_foreign_net_income() {
+    let Some(mut b) = owner("ct-ftc").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01", "ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2025-03-15", "1010", "4000", "575000"))).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let (status, error) = b.call("PUT", &ct, Some(json!({"adjustments":{"foreign_tax_credit":"20000"}}))).await;
+    assert_eq!((status.as_u16(), error["fields"]["adjustments.foreign_tax_credit"].as_str()), (422, Some("invalid")));
+    assert_eq!(b.ok("GET", &ct, None).await["ct"]["payable"], "18000.00");
 }

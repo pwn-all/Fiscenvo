@@ -2199,8 +2199,8 @@ What the computation includes:
   interest on related-party loans (Art. 31), and, when net interest with what was carried forward is above AED 12
   million (in proportion for a shorter or longer year), the limitation: deductible up to the higher of AED 12
   million and 30% of adjusted EBITDA, the rest carried forward ten years, the oldest used first (Schedule 19);
-- **foreign tax credit**: each source of foreign income with the tax paid on it; each source's credit is at most
-  the UAE tax on its income;
+- **foreign tax credit**. For each source, enter the net foreign income and tax paid. The credit is capped
+  at the UAE tax on that income. If an old draft shows a single amount, enter the details before saving.
 - **R&D tax credit** (Tax Periods from 1 January 2026; Cabinet Decision 215/2025, Ministerial Decision 24/2026): mark
   each project the Emirates Research and Development Council pre-approved (**Projects → Edit → Pre-approved by the
   Emirates Research and Development Council**, with the Council's reference and the approval date). The return then

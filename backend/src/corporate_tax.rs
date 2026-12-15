@@ -1332,8 +1332,7 @@ fn settle_available(out: &mut Result, sources: &[ForeignSource]) {
 /// as the period's tax at its average rate (`tax` x income / taxable income, the income at most the taxable income); a
 /// source without an income given is limited by the whole tax (the single amount of returns before sources). The
 /// total never exceeds the tax, and what a source cannot use is lost, never carried forward or back (Art. 47(3)).
-/// Judgement: the law says "Corporate Tax due on the relevant income"; the average rate is the method this app uses
-/// for it, for the adviser to confirm (docs/CORPORATE-TAX.md "Foreign tax credit").
+/// CTGDTI1 §4.9.2 applies the weighted average rate to the net income from each foreign source.
 pub fn foreign_tax_credit(
     sources: &[ForeignSource],
     tax: Decimal,
@@ -1637,8 +1636,8 @@ pub struct PeriodInputs {
     /// taken as met and reported (`ct_qfzp_conditions_unanswered`), as before the question existed.
     pub qfzp_conditions: BTreeMap<String, bool>,
     // Fields below are left out while empty: returns approved before they existed keep comparing equal.
-    /// Foreign income and the foreign tax paid on it, per source (Art. 47); replaces the single `foreign_tax_credit`
-    /// adjustment, which still counts as one source when there are none.
+    /// Foreign net income and tax paid per source (Art. 47). Only historical snapshots can have
+    /// a single credit without source income.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub foreign_tax: Vec<ForeignSource>,
     /// Income from the participations of the profile in this period (Art. 22-23).
@@ -1675,15 +1674,13 @@ pub const AUDIT_OPINIONS: [&str; 4] = ["unmodified", "qualified", "adverse", "di
 /// Manual adjustments a CT return accepts (AED). `qfzp_non_qualifying_income` is the signed
 /// result of the taxable operations before the general interest limitation and losses;
 /// `interest_specific` the interest on Related Party loans Art. 31 disallows (return field 9.2.6);
-/// `exempt_income_costs` what earning exempt income cost (Art. 28(2)(b)). `foreign_tax_credit` is the single amount
-/// of returns before foreign income was entered per source (`PeriodInputs::foreign_tax`).
-pub const ADJUSTMENTS: [&str; 12] = [
+/// `exempt_income_costs` what earning exempt income cost (Art. 28(2)(b)).
+pub const ADJUSTMENTS: [&str; 11] = [
     "exempt_income",
     "other_addbacks",
     "other_deductions",
     "connected_excess",
     "pension_excess",
-    "foreign_tax_credit",
     "qfzp_non_qualifying_income",
     "qfzp_interest_expense",
     "qfzp_interest_income",
@@ -2060,13 +2057,8 @@ pub fn period_input(
         unrealised: unrealised(books, &accrual, profile.realisation.as_ref(), start),
         ..figures(&accrual)
     };
-    // Sources per income; before them, one amount limited by the whole tax.
-    let legacy = adj.get("foreign_tax_credit").copied().filter(|a| *a > Decimal::ZERO);
-    let foreign_tax = match (&period.foreign_tax, legacy) {
-        (sources, _) if !sources.is_empty() => sources.clone(),
-        (_, Some(amount)) => vec![ForeignSource { tax_paid: amount, ..Default::default() }],
-        _ => vec![],
-    };
+    // CTGDTI1 §4.9.2. Only a historical approval can retain a single uncategorised claim.
+    let foreign_tax = period.foreign_tax.clone();
     let transfers = |direction: &str| -> Decimal {
         period.loss_transfers.iter().filter(|t| t.direction == direction).map(|t| t.amount).sum()
     };

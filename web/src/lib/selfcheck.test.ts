@@ -36,6 +36,10 @@ test('a blank Free Zone allocation restores the computed share and an explicit z
 	assert.deepEqual(ctAdjustmentEntries(values), [['qfzp_non_qualifying_income', '-2,000,000'], ['qfzp_interest_income', '0']]);
 });
 
+test('new Corporate Tax returns send foreign credits only by source', () => {
+	assert.deepEqual(ctAdjustmentEntries({ foreign_tax_credit: '20000', other_addbacks: '7' }), [['other_addbacks', '7']]);
+});
+
 test('Split relief excludes manual adjustments', () => {
 	assert.equal(automaticAdjustment('-50.00', undefined), '-50.00');
 	assert.equal(automaticAdjustment('-52.50', '-2.50'), '-50.00');

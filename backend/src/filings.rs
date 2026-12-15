@@ -5260,6 +5260,12 @@ pub async fn approve(
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
     unchanged(&f, req.updated_at.as_deref())?;
+    if kind == "ct" && f.data.adjustments.get("foreign_tax_credit").is_some_and(|x| *x > Decimal::ZERO) {
+        return Err(AppError::conflict(
+            "foreign_tax_sources_required",
+            "Enter the foreign net income and tax paid per source and save the return before approval.",
+        ));
+    }
     let missing: Vec<&&str> =
         checklist_items(&kind).iter().filter(|i| !f.data.checklist.iter().any(|c| c.item == **i)).collect();
     if !missing.is_empty() {
@@ -6461,6 +6467,24 @@ mod tests {
         assert_eq!(aup_period(&p, &cal, date!(2027 - 10 - 31)), None);
         p.qfzp_activities = vec!["logistics".into()];
         assert_eq!(aup_period(&p, &cal, date!(2027 - 01 - 01)), None, "not a distributor");
+    }
+
+    #[test]
+    fn legacy_approved_credit_retains_the_original_tax_paid() {
+        let figures = json!({"foreign_tax_credit":"9000.00","inputs":{}});
+        let data = FilingData {
+            adjustments: BTreeMap::from([("foreign_tax_credit".into(), Decimal::from(50000))]),
+            approved: Some(Approved {
+                by: "Owner".into(),
+                at: String::new(),
+                figures: figures.clone(),
+                submission: None,
+            }),
+            ..Default::default()
+        };
+        let copy = ct_working_copy("ct", &data).unwrap();
+        assert_eq!(copy["inputs"]["foreign_tax"][0]["tax_paid"], "50000");
+        assert_eq!(data.approved.unwrap().figures, figures);
     }
 
     /// A part of the figures a later version adds is no change to an approved return; a change in what it held is.

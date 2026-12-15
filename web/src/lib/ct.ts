@@ -4,7 +4,7 @@ import { sumAmounts } from './calc.ts';
 
 /** An empty allocation uses the revenue share. Only a typed zero overrides it. */
 export function ctAdjustmentEntries(values: Record<string, string | undefined>) {
-	return Object.entries(values).filter(([k, v]) => !k.startsWith('qfzp_') || v?.trim());
+	return Object.entries(values).filter(([k, v]) => k !== 'foreign_tax_credit' && (!k.startsWith('qfzp_') || v?.trim()));
 }
 
 export const TP_TYPES = ['goods', 'services', 'intellectual_property', 'interest', 'assets', 'liabilities', 'other', 'dividends'] as const;

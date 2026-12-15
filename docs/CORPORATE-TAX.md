@@ -308,11 +308,11 @@ income, foreign tax paid, evidence). A source's credit is the foreign tax paid, 
 income (Art. 47(2)), taken as the period's tax at its average rate: tax x income / taxable income (the income at most
 the taxable income). What a source cannot use is lost, never carried forward or back (Art. 47(3)), and another
 source's room is not used by it. A Qualifying Free Zone Person's base is its own tax; a Tax Group's, the group's.
-*Judgement:* the law says "Corporate Tax due on the relevant income"; the average rate is this app's method for it,
-for your adviser to confirm (the FTA has published no method). Example (test `foreign_tax_credit_per_source`): taxable
+The FTA Double Taxation Relief Guide (CTGDTI1 §4.9.2) applies the weighted average rate to net foreign income. Example (test `foreign_tax_credit_per_source`): taxable
 income 575,000 (tax 18,000) with two sources of 100,000, A paying 20,000 and B nothing: A's credit is 18,000 x 100,000
-/ 575,000 = 3,130.43. Each source needs its income (`ct.foreign_tax.<i>.income`: `required`); only returns of the
-single amount before sources (`adjustments.foreign_tax_credit`) read as one source limited by the whole tax, as before.
+/ 575,000 = 3,130.43. Each source needs its net income (`ct.foreign_tax.<i>.income`, required).
+Only historical approved and filed snapshots retain a single claim. Re-enter old drafts by source before approval.
+New submissions reject `adjustments.foreign_tax_credit`.
 
 ## R&D tax credit
 
@@ -882,7 +882,7 @@ type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'
 // interest_accounts: string[] (≤ 50 income or cost codes)
 // PeriodInputs (PUT /filings/ct/:start `ct`): qfzp_conditions?: { adequate_assets?, adequate_employees?,
 // adequate_opex?, audited_accounts?, no_election?, transfer_pricing?, tp_documentation?, substance? (older): boolean };
-// foreign_tax?: { country, income?, tax_paid, evidence? }[]; participation_income?: { participation, kind:
+// foreign_tax?: { country, income, tax_paid, evidence? }[]; participation_income?: { participation, kind:
 // 'dividend'|'disposal'|'fx'|'impairment', date, amount, description? }[]; ip_assets?: { name, overall_income,
 // qualifying_expenditure, overall_expenditure, records_kept }[]; audited?, audit_opinion?, auditor?; qfzp_opex?,
 // qfzp_capex?; loss_transfers (read only: the group writes them). Adjustments may hold `interest_specific` (Art. 31,
