@@ -55,7 +55,13 @@ Values the checks here refuse are not lost: a phone number that cannot be writte
 written the local way, `050…` or `04…`, gets `+971`) or a malformed email goes into the customer's notes;
 an address in a country that cannot be named keeps an empty country for the user to pick (no address at
 all gets the usual UAE default); the emirate comes from the region or city. Amounts that are not numbers
-come over as 0, unknown currencies as AED and unreadable dates as empty, each counted in the report.
+come over as 0 and unreadable dates as empty, each counted in the report. Unknown currency codes
+are reported and treated as AED except in Salesforce imports, which reject invalid codes.
+
+[Salesforce](https://developer.salesforce.com/docs/platform/object-reference/guide/field-types.html)
+omits `CurrencyIsoCode` for single-currency organisations. If any new deals lack a code, pick the
+organisation's currency at **Match** and check it in the preview. The choice fills only missing
+codes. It does not convert values or change deals that already have a currency.
 
 Every imported deal, note and task carries `source` (`salesforce:deal:006…`), returned by the CRM API,
 for traceability; customers keep theirs in the import ledger below.
@@ -189,7 +195,7 @@ All paths are under `/api/companies/:cid`.
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
 | GET | `/crm/import` | – | `{apis, redirect_uri, current: {id, source, status} \| null, imported: {app: records}}` (accountant) |
-| POST | `/crm/import` | `{source, bundle, stages?, owners?, dry_run?}` (files) or `{job, stages?, owners?, dry_run?}` (a connection, admin) | dry run `{dry_run: true, report: Report}`; else `{dry_run: false, result: Counts}`. `409 busy`, `409 import_not_ready` |
+| POST | `/crm/import` | `{source, bundle, source_currency?, stages?, owners?, dry_run?}` (files) or `{job, source_currency?, stages?, owners?, dry_run?}` (a connection, admin) | dry run `{dry_run: true, report: Report}`; else `{dry_run: false, result: Counts}`. `409 busy`, `409 import_not_ready` |
 | POST | `/crm/import/connect` | `{source, token?, host?, client_id?, client_secret?, sandbox?}` | `201 {id, status: "fetching" \| "connecting", authorize_url}` (Salesforce: the URL to send the browser to). Replaces an earlier connection. `422` per field (`required`, `invalid`); 20 per company per hour |
 | POST | `/crm/import/jobs/:id/callback` | `{state, code?, error?}` | `{id, status: "fetching"}`; `409 invalid_state`, `409 access_denied`, `502 source_error` |
 | GET / DELETE | `/crm/import/jobs/:id` | – | `{id, source, status, error, counts \| null, result \| null}` / `204` |
@@ -198,6 +204,9 @@ All paths are under `/api/companies/:cid`.
 `other`. `stages` maps the report's stage names to stage ids, `owners` its owner keys to member ids; what
 is left out takes the suggestion. Job `status`: `connecting` (Salesforce, waiting for consent),
 `fetching`, `ready`, `done`, `failed` (`error` says why).
+
+When `report.missing_currency` is positive, send a code from `report.currencies` as `source_currency`
+on import. A missing or invalid choice returns `422` and leaves the connection ready to retry.
 
 ```ts
 type Bundle = {
@@ -215,6 +224,8 @@ type Activity = { id?; kind?: "note" | "call" | "meeting" | "email" | "task"; su
                   account?; account_name?; contact?; contact_name?; deal?; deal_name?; parent?; parent_name?; owner? };
 type Report = {
   source: string;
+  missing_currency: number;
+  currencies: string[];
   counts: Counts;
   stages: { source: string; kind: string; deals: number; suggested: string; target: string }[];
   owners: { source: string; label: string; records: number; suggested: string | null; target: string | null }[];

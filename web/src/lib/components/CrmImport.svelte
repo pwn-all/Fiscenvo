@@ -33,6 +33,8 @@
 	let errs = $state<Record<string, string>>({});
 	let job = $state<ImportJob | null>(null);
 	let report = $state<ImportReport | null>(null);
+	let sourceCurrency = $state('');
+	const matched = $derived(!!report && (!report.missing_currency || !!sourceCurrency));
 	let stages = $state<Record<string, string>>({});
 	let owners = $state<Record<string, string>>({});
 	let error = $state('');
@@ -161,7 +163,7 @@
 
 	function body(dry_run: boolean) {
 		const data = method === 'api' && job ? { job: job.id } : { source, bundle };
-		return { ...data, stages, owners, dry_run };
+		return { ...data, stages, owners, source_currency: sourceCurrency, dry_run };
 	}
 
 	async function check() {
@@ -200,7 +202,11 @@
 	}
 
 	function go(n: number) {
-		if (n > step + 1 || (n > 2 && !ready)) return;
+		if (busy || n > step + 1 || (n > 2 && !ready) || (n === 4 && !matched)) return;
+		if (n === 3 && step < 3) {
+			sourceCurrency = '';
+			report = null;
+		}
 		step = n;
 		if (n >= 3) void check();
 	}
@@ -223,7 +229,7 @@
 
 <Modal bind:open title={t('crmi.title')} wide>
 	<div class="stack">
-		<Stepper steps={STEPS.map((k, i) => ({ label: t(k), done: i + 1 < step, disabled: i + 1 > step + 1 || (i >= 2 && !ready) }))} current={step} onpick={go} />
+		<Stepper steps={STEPS.map((k, i) => ({ label: t(k), done: i + 1 < step, disabled: busy || i + 1 > step + 1 || (i >= 2 && !ready) || (i === 3 && !matched) }))} current={step} onpick={go} />
 		{#if error}<div class="alert danger" role="alert" dir="auto">{error}</div>{/if}
 
 		{#if step === 1}
@@ -342,6 +348,12 @@
 		{:else if !report}
 			<div class="stack">{#each [1, 2] as n (n)}<div class="skeleton" style="height: 120px"></div>{/each}</div>
 		{:else if step === 3}
+			{#if report.missing_currency}
+				<section class="stack tight">
+					<Field id="crmi-currency" label={t('crmi.currency')} bind:value={sourceCurrency} placeholder="—" options={report.currencies.map((c) => ({ value: c, label: c }))} />
+					<p class="small muted" dir="auto">{t('crmi.currency_hint', { n: report.missing_currency })}</p>
+				</section>
+			{/if}
 			<section class="stack tight">
 				<h3>{t('crmi.stages')}</h3>
 				{#if report.stages.length}
@@ -396,6 +408,9 @@
 			</section>
 		{:else}
 			<h3>{t('crmi.will')}</h3>
+			{#if report.missing_currency}
+				<p dir="auto">{t('crmi.currency_review', { n: report.missing_currency, currency: sourceCurrency })}</p>
+			{/if}
 			<dl class="counts">
 				{#each COUNTS as k (k)}
 					<div><dt>{t(`crmi.count.${k}`)}</dt><dd>{report.counts[k]}</dd></div>
@@ -412,11 +427,11 @@
 		<div class="row between">
 			{#if step > 1}<button type="button" class="btn ghost" onclick={() => (step -= 1)} disabled={busy}>{t('common.back')}</button>{:else}<span></span>{/if}
 			{#if step < 4}
-				<button type="button" class="btn primary" disabled={busy || (step === 2 && !ready) || (step === 3 && !report)} onclick={() => go(step + 1)}>{t('common.next')}</button>
+				<button type="button" class="btn primary" disabled={busy || (step === 2 && !ready) || (step === 3 && !matched)} onclick={() => go(step + 1)}>{t('common.next')}</button>
 			{:else}
 				<span class="row">
 					<button type="button" class="btn" disabled={busy} onclick={check}><Icon name="refresh" size={18} />{t('crmi.check')}</button>
-					<button type="button" class="btn primary" disabled={busy || !report} onclick={run}><Icon name="database" size={18} />{t('crmi.import')}</button>
+					<button type="button" class="btn primary" disabled={busy || !matched} onclick={run}><Icon name="database" size={18} />{t('crmi.import')}</button>
 				</span>
 			{/if}
 		</div>

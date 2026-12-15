@@ -874,6 +874,9 @@ above) and explain it, then issue it. A debit note is the additional tax invoice
 Art. 62(1): it is numbered in the invoice series, prints as **Tax Invoice · Debit Note** with the
 original invoice and the reason, and counts in the VAT return of the period of its own date.
 
+**Importing from Salesforce** in CRM may ask for your organisation's currency. Check it in
+Salesforce, choose it at **Match** and review the count of deals that will use it before importing.
+
 **From a won deal** in CRM, save any changes and open the deal again before creating a quote
 or draft invoice. Check the currency and the AED rate for one unit of that currency.
 

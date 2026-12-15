@@ -534,6 +534,8 @@ async fn cancel(
 #[serde(default)]
 struct ImportIn {
     source: String,
+    /// Salesforce omits CurrencyIsoCode in a single-currency organisation.
+    source_currency: String,
     /// The mapped files.
     bundle: Option<Bundle>,
     /// Or what a connection read.
@@ -564,8 +566,8 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     result
 }
 
-async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppResult<Json<Value>> {
-    let (source, bundle, mut job) = match (req.job, req.bundle) {
+async fn import_locked(st: &AppState, ctx: &CompanyCtx, mut req: ImportIn) -> AppResult<Json<Value>> {
+    let (source, bundle, mut job) = match (req.job, req.bundle.take()) {
         (Some(id), _) => {
             let j = load_job(st, ctx, id).await?;
             if j.status != "ready" {
@@ -582,7 +584,7 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppRes
         }
         (None, None) => return Err(AppError::field("bundle", "required")),
     };
-    let p = plan(st, ctx, &source, &bundle, &req.stages, &req.owners).await?;
+    let p = plan(st, ctx, &source, &bundle, &req).await?;
     if req.dry_run {
         return Ok(Json(json!({ "dry_run": true, "report": p.report })));
     }
@@ -1049,14 +1051,7 @@ fn suggest_stage(ours: &[Stage], name: &str, kind: &str) -> String {
     first("open")
 }
 
-async fn plan(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    source: &str,
-    b: &Bundle,
-    stage_map: &HashMap<String, String>,
-    owner_map: &HashMap<String, Uuid>,
-) -> AppResult<Plan> {
+async fn plan(st: &AppState, ctx: &CompanyCtx, source: &str, b: &Bundle, req: &ImportIn) -> AppResult<Plan> {
     let tag = format!("crm:{source}");
     let done: HashMap<(String, String), Uuid> = sqlx::query_as::<_, (String, String, String)>(
         "SELECT kind, source_id, target FROM migration_records WHERE company_id = $1 AND source = $2",
@@ -1129,7 +1124,7 @@ async fn plan(
             .find(|m| email.as_ref().is_some_and(|e| m.email.eq_ignore_ascii_case(e.trim())))
             .or_else(|| members.iter().find(|m| fold(&m.name) == fold(&name)))
             .map(|m| m.id);
-        let target = owner_map.get(raw).copied().filter(|id| members.iter().any(|m| m.id == *id)).or(suggested);
+        let target = req.owners.get(raw).copied().filter(|id| members.iter().any(|m| m.id == *id)).or(suggested);
         owners.insert(raw.clone(), target);
         let label = match (&email, u) {
             (Some(e), Some(u)) if !u.name.is_empty() => format!("{} <{e}>", u.name),
@@ -1177,7 +1172,8 @@ async fn plan(
     let mut stage_report = Vec::new();
     for (label, (n, kind)) in &stage_rows {
         let suggested = suggest_stage(&settings.stages, label, kind);
-        let target = stage_map
+        let target = req
+            .stages
             .get(label)
             .filter(|t| settings.stages.iter().any(|s| &s.id == *t))
             .cloned()
@@ -1295,6 +1291,8 @@ async fn plan(
 
     // Deals.
     let mut deals = Vec::new();
+    let source_currency = req.source_currency.trim().to_ascii_uppercase();
+    let mut missing_currency = 0;
     let today = invoices::today();
     for d in &b.deals {
         let title = cut(&d.title, 200);
@@ -1327,8 +1325,20 @@ async fn plan(
             },
         };
         let currency = match d.currency.trim().to_ascii_uppercase() {
+            c if c.is_empty() && source == "salesforce" => {
+                missing_currency += 1;
+                if source_currency.is_empty() {
+                    if !req.dry_run {
+                        return Err(AppError::field("source_currency", "required"));
+                    }
+                } else if !v::is_currency(&source_currency) {
+                    return Err(AppError::field("source_currency", "invalid"));
+                }
+                source_currency.clone()
+            }
             c if c.is_empty() => "AED".to_string(),
             c if v::is_currency(&c) => c,
+            _ if source == "salesforce" => return Err(AppError::field("currency", "invalid")),
             _ => {
                 x.problem("invalid_currency");
                 "AED".to_string()
@@ -1452,6 +1462,8 @@ async fn plan(
             .collect();
     let report = json!({
         "source": source,
+        "missing_currency": missing_currency,
+        "currencies": if missing_currency > 0 { crate::codelists::CURRENCIES.split_whitespace().collect::<Vec<_>>() } else { Vec::new() },
         "counts": counts,
         "stages": stage_report,
         "owners": owner_report,

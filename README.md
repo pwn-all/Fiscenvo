@@ -551,6 +551,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   Kommo: export files with ready presets, or a direct connection with a token (Salesforce through your own
   app); companies, people, deals, notes and tasks keep their links, stages and owners are matched, and a
   second run brings only what is new ([details](docs/CRM-IMPORT.md)).
+  Choose the Salesforce currency for opportunities that arrive without a currency code.
 - **Contracts** on customers and suppliers, encrypted, with terms read by AI on request, linked to
   invoices and expenses, and expiry and notice reminders.
 - **"What was this payment for?"** in one click: a bank response pack with the invoice, the contract,

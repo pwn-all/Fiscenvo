@@ -508,6 +508,8 @@ export const TOO_BIG = 7_500_000;
 
 export type ImportReport = {
 	source: CrmSource;
+	missing_currency: number;
+	currencies: string[];
 	counts: Record<'customers' | 'customers_matched' | 'contacts' | 'deals' | 'notes' | 'tasks' | 'already', number>;
 	stages: { source: string; kind: string; deals: number; suggested: string; target: string }[];
 	owners: { source: string; label: string; records: number; suggested: string | null; target: string | null }[];
