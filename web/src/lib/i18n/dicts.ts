@@ -28,6 +28,7 @@ import * as messengers from './modules/messengers.ts';
 import * as bankfeeds from './modules/bankfeeds.ts';
 import * as bankpay from './modules/bankpay.ts';
 import * as paybank from './modules/paybank.ts';
+import * as bankevents from './modules/bankevents.ts';
 import * as webhooks from './modules/webhooks.ts';
 import * as practice from './modules/practice.ts';
 import * as payrollimport from './modules/payrollimport.ts';
@@ -119,6 +120,7 @@ export const en = {
 	...bankfeeds.en,
 	...bankpay.en,
 	...paybank.en,
+	...bankevents.en,
 	...migrate.en,
 	...security.en,
 	...mfa.en,
@@ -220,6 +222,7 @@ export const ar: Record<Key, string> = {
 	...bankfeeds.ar,
 	...bankpay.ar,
 	...paybank.ar,
+	...bankevents.ar,
 	...migrate.ar,
 	...security.ar,
 	...mfa.ar,

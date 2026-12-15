@@ -394,6 +394,24 @@ mod bank {
         fuzz("bank qif", seeds(&[QIF]), DICT, nasty_texts(), 3000, target("qif"));
     }
 
+    /// A bank bridge's answer of notifications (`bankfeeds::read_events`): never a panic, never more ids
+    /// or lines than events, ids printable and short.
+    #[test]
+    fn fuzz_bank_notifications() {
+        let answer = r#"{"events":[{"id":"e1","at":"2026-12-14T09:00:00+04:00","kind":"transaction","account":"A1",
+"line":{"id":"n1","booking_date":"2026-12-14","amount":"-100.00","currency":"AED","description":"Transfer","bank_reference":"R1"}},
+{"id":"e2","at":"2026-12-14T10:00:00Z","kind":"payment_status","status":"completed","reference":"P1"}],"more":true}"#;
+        let now = time::OffsetDateTime::now_utc();
+        fuzz("bank notifications", seeds(&[answer]), DICT, nasty_texts(), 3000, move |b| {
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(b) else { return };
+            let (ack, lines, newest) = crate::bankfeeds::read_events(&v, now);
+            let n = v["events"].as_array().map_or(0, Vec::len);
+            assert!(ack.len() <= n && lines.values().map(Vec::len).sum::<usize>() <= ack.len());
+            assert!(ack.iter().all(|i| !i.is_empty() && i.len() <= 128 && i.bytes().all(|c| c.is_ascii_graphic())));
+            assert!(newest.is_none_or(|t| t <= now));
+        });
+    }
+
     /// Regressions: running balances and amounts at the edge of `Decimal` are refused, not a panic.
     #[test]
     fn fuzz_bank_extreme_amounts() {

@@ -98,6 +98,8 @@ type Feed = {
   last: { at: string; accounts: { account: string; bank_account_id: string; imported: number; duplicates: number;
           skipped: number; invalid: number;
           balance: { bank: string; book: string; currency: string; as_of: string; difference: string | null } | null }[] } | null;
+  // The bank's notifications (BANK-CONNECTORS.md "Bank notifications"): switched on, refused by the bank, newest one.
+  events: { enabled: boolean; refused: boolean; last_at: string | null };
 };
 ```
 
@@ -109,7 +111,8 @@ type Feed = {
 | POST | `/api/companies/:cid/bank-feeds/:id/complete` | `{state, callback}` | `Feed`. Owner/admin who started it, within 15 minutes; `422 state: invalid \| expired` |
 | POST | `/api/companies/:cid/bank-feeds/:id/accounts` | – | `Feed` with the bank's accounts. Owner/admin |
 | PUT | `/api/companies/:cid/bank-feeds/:id/mapping` | `{mapping: {<bank account id>: <app bank account id> \| null}}` | `Feed`. Owner/admin; `422 mapping.<id>: invalid \| other_currency`; `409 sync_running` |
-| POST | `/api/companies/:cid/bank-feeds/:id/sync` | – | `{imported, accounts, automation}` (`accounts[].incomplete`: the page cap or the 8-minute limit was hit, the next sync resumes). Accountant+; `409 not_connected \| bank_consent_expired` |
+| PUT | `/api/companies/:cid/bank-feeds/:id/events` | `{enabled}` | `Feed`. Owner/admin: the bank's notifications on or off for this connection (audited `bankfeed.events_changed`); `409 sync_running` |
+| POST | `/api/companies/:cid/bank-feeds/:id/sync` | – | `{imported, accounts, notifications: {received, imported, error} \| null, automation}` (`accounts[].incomplete`: the page cap or the 8-minute limit was hit, the next sync resumes). Accountant+; `409 not_connected \| bank_consent_expired` |
 | DELETE | `/api/companies/:cid/bank-feeds/:id` | – | `204`; revoked at the bridge when possible, removed in any case. Owner/admin |
 | GET | `/api/companies/:cid/bank-feeds/bridge` | – | `{own, url, has_token, instance, allowed}`: the company's own bridge (never the token). Owner/admin |
 | PUT | `/api/companies/:cid/bank-feeds/bridge` | `{url, token?}` | Same. `token` write-only: empty keeps it for the same URL. `422 url: required \| public_https \| residency_blocked \| invalid`, `token: required \| invalid`; `409 bank_feeds_connected` (the bridge would change under existing connections). Owner/admin |

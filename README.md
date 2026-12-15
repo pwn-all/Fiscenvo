@@ -428,6 +428,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - **virtual accounts**: a customer's own IBAN at your bank, opened on request through the bank bridge, printed on
     its invoices (e-invoices included) and statements; its payments are matched to its invoices by themselves, and the
     bank's statement of it is kept as evidence ([details](docs/VIRTUAL-ACCOUNTS.md));
+  - **bank notifications**: when the bank announces a credit or a debit, a new bank line appears before the next
+    statement sync; it stays marked until the statement's own line is paired with it by the bank's reference and the
+    amount, so nothing is counted twice ([details](docs/BANK-CONNECTORS.md#bank-notifications));
   - **credit card accounts** on a liability ledger code, reconciled like bank lines and paid from the bank;
   - **payment provider accounts** for Stripe, payment plugins and the till's card terminal: card payments booked
     there from a switch date, Stripe's balance read as their statement, fees booked as purchases (reverse charge for

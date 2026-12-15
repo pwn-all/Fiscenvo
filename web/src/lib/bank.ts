@@ -61,6 +61,8 @@ export type BankTx = {
 	manual?: boolean;
 	facility?: { id: string; part: FacilityPart } | null;
 	einvoice_reason?: string | null;
+	/** From the bank's notification: its statement has not brought the line yet. */
+	provisional?: boolean;
 };
 export type BankSplit = { account: string; amount: string; vat?: string | null; note?: string | null };
 export type BankSuggestion = {

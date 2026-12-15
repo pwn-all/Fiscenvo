@@ -1453,6 +1453,13 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   balance for a date. The ledger balance is reconciled to it through the entries not on the statement yet and the lines
   not in the books. With no difference, **Sign off**: the lines up to that date are locked until the owner reopens it
   (the reopening is in the audit log). Download it as PDF or Excel for your auditor.
+- **Bank notifications.** When your bank connection offers them (Bank → Bank feeds), a credit or debit appears as soon
+  as the bank announces it, marked **Notified**, and you can reconcile it at once (bank rules and automatic matching
+  wait for the statement). When the statement brings the same posting (the bank's reference and the amount), the line
+  takes the statement's text and balance and keeps your reconciliation; nothing is added twice. A line the statement
+  never brings stays marked **Notified**: undo its bank notification under **Imports** to remove it (lines the
+  statement brought stay). The connection shows the time of the last notification; an owner or admin turns them off
+  there.
 - **Zero-rated income after your e-invoicing go-live** needs an e-invoice: post it with the reason there is none (a
   consumer, an excluded transaction) or use **Create invoice from this line**.
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments

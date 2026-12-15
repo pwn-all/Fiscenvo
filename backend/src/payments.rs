@@ -1505,6 +1505,7 @@ pub(crate) fn balance_lines(page: &Value) -> Vec<crate::bank::FeedLine> {
                 counterparty: Some("Stripe".into()),
                 balance: None,
             },
+            bank_reference: None,
         };
         let what = match kind.as_str() {
             "charge" | "payment" => "Stripe charge".to_string(),
@@ -1590,7 +1591,7 @@ pub async fn sync_balance(st: &AppState, ctx: &CompanyCtx, force: bool) -> AppRe
             from += WEEK;
         }
         let last = from.min(now - 3600).max(start);
-        let (imported, duplicates, skipped) = crate::bank::feed_import(st, ctx, account, "stripe", &lines).await?;
+        let (imported, duplicates, skipped) = crate::bank::feed_import(st, ctx, account, "stripe", &lines, false).await?;
         // Stripe Payments Europe, Limited (Ireland) is the Stripe of UAE accounts (stripe.com/ae/legal/ssa, s. 12).
         let fees = crate::bank::book_fees(st, ctx, account, None, ("Stripe", "IE")).await?;
         let disputes = crate::bank::book_disputes(st, ctx, account).await?;

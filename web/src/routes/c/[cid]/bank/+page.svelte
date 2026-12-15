@@ -434,6 +434,7 @@
 										{#if x.status === 'matched'}· {x.links.map((l) => l.label).join(', ')}{:else if x.status === 'categorised'}· {ledgerName(x.account)}{/if}
 									</span>
 								</span>
+								{#if x.provisional}<span class="badge info notified" title={t('bn.provisional_hint')}>{t('bn.provisional')}</span>{/if}
 								<span class="badge {statusTone[x.status]}">{tc('bank.status', x.status)}{#if x.by} · {tc('bank.by', x.by)}{/if}</span>
 								<span class="num amt" class:in={Number(x.amount) > 0}><Amount value={x.amount} currency={a?.currency ?? 'AED'} signed /></span>
 							</button>
@@ -711,11 +712,12 @@
 		.when {
 			display: none;
 		}
-		.line .badge {
+		.line .badge:not(.notified) {
 			display: none;
 		}
 		.amt {
 			min-width: 0;
+			flex: none;
 		}
 		.search {
 			width: 100%;
