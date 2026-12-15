@@ -126,6 +126,9 @@ pub(crate) struct TxData {
     counterparty: Option<String>,
     balance: Option<Decimal>,
     links: Vec<Link>,
+    /// Created from this receipt. Reset removes its payment but the invoice keeps its number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_invoice: Option<Uuid>,
     /// Ledger account the line is categorised to.
     account: Option<String>,
     ignored: bool,
@@ -1312,6 +1315,18 @@ async fn delete_account(
         return Err(AppError::conflict("lines_kept", "Payments are recorded into this account; archive it instead"));
     }
     let mut tx = ctx.begin(&st.db).await?;
+    // Sign-off holds the exclusive company lock. Keep the supporting records even after reopening
+    // (Cabinet Decision 74/2023, Arts. 2–3).
+    let history: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM bank_reconciliations WHERE company_id = $1 AND account_id = $2)",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if history {
+        return Err(AppError::conflict("lines_kept", "This account has reconciliation statements; archive it instead"));
+    }
     // Checked on locked lines: a match or categorisation meanwhile waits, then finds its line gone (409).
     sqlx::query("SELECT 1 FROM bank_transactions WHERE account_id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await?;
     let reconciled: i64 = sqlx::query_scalar(
@@ -1853,7 +1868,7 @@ async fn undo_import(
     .fetch_optional(&mut *tx)
     .await?;
     if let Some((account, date)) = first {
-        reconciliation::ensure_open(&st, &ctx, account, date).await?;
+        reconciliation::ensure_open_in(&mut tx, &ctx, account, date).await?;
     }
     // Lines with an amendment history were reconciled, categorised or ignored at some point: record
     // retention keeps them, voided (out of lists, balances and matching), with that history. Their
@@ -1987,6 +2002,7 @@ struct Book {
 /// A payment recorded on a document that a bank line may be: money in on an invoice, money out on a credit note.
 struct Receipt {
     doc: Uuid,
+    cutover: Option<Date>,
     payment: Uuid,
     number: String,
     customer: String,
@@ -1998,6 +2014,12 @@ struct Receipt {
     account: String,
     in_hand: bool,
     reference: Option<String>,
+}
+
+impl Receipt {
+    fn available(&self, date: Date, currency: &str) -> bool {
+        self.currency == currency && self.cutover.is_none_or(|cut| self.date > cut && date > cut)
+    }
 }
 
 /// The bank line of each matched marketplace payout: payout id → (line id, booking date).
@@ -2091,16 +2113,13 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
             s.doc
                 .payments
                 .iter()
-                // A marketplace's receipts are its payout's (`payout`); credit applied moves no money; a cheque of the
-                // register clears as one (`cheque`).
-                .filter(|p| {
-                    p.applied_with.is_none() && p.deposit.is_none() && p.method != "marketplace" && p.cheque.is_none()
-                })
-                .filter(|p| !reconciled.contains(&p.id))
+                .filter(|p| bank_receipt(p) && p.deposit.is_none())
+                .filter(|p| !reconciled.contains(s.id, p))
                 .filter_map(move |p| {
                     let account = ledger::payment_account(p).to_string();
                     Some(Receipt {
                         doc: s.id,
+                        cutover: s.imported,
                         payment: p.id,
                         number: s.number.clone().unwrap_or_default(),
                         customer: customer.clone(),
@@ -2300,7 +2319,7 @@ fn suggest(d: &TxData, (id, date): (Uuid, Date), (currency, code): (&str, &str),
     // Payments already recorded (B064): a cheque or transfer typed on its invoice, a provider's charge on its clearing
     // account. Alone for the exact amount; together, those of the line's day on its own account (a provider's batch) or
     // all in hand of the 30 days before it (a deposit of the cheques received), when they add up to the line.
-    let receipts: Vec<&Receipt> = book.receipts.iter().filter(|r| r.currency == currency).collect();
+    let receipts: Vec<&Receipt> = book.receipts.iter().filter(|r| r.available(date, currency)).collect();
     for r in receipts.iter().filter(|r| r.amount == d.amount) {
         let (mut score, mut reasons) = (50i32, vec!["amount"]);
         let days = (date - r.date).whole_days().abs();
@@ -2485,7 +2504,7 @@ fn browse(d: &TxData, date: Date, currency: &str, book: &Book, q: &str, kind: Op
             add(b.date, candidate("batch", b.id, b.number.clone(), b.date.to_string(), b.total, 0, vec![]));
         }
     }
-    for r in book.receipts.iter().filter(|r| r.currency == currency && (r.amount > Decimal::ZERO) == incoming) {
+    for r in book.receipts.iter().filter(|r| r.available(date, currency) && (r.amount > Decimal::ZERO) == incoming) {
         let mut c = candidate("payment", r.doc, r.number.clone(), r.customer.clone(), r.amount.abs(), 0, vec![]);
         c.payment_id = Some(r.payment);
         add(r.date, c);
@@ -2667,8 +2686,7 @@ fn require_open(t: &Tx) -> AppResult<()> {
 }
 
 /// Match and reset of one line run one at a time: a reset during a match would undo documents the
-/// match is still writing, and the match's rollback could then undo those of the next match. Only
-/// database work runs under it, so it ends well within the lease (Stripe is called after release).
+/// match is still writing, and the match's rollback could then undo those of the next match.
 /// Reconciling (or undoing it) posts on the line's date, so not in a filed VAT period, and not on an archived
 /// account. Ignoring a line posts nothing and is not checked.
 async fn reconcilable(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<()> {
@@ -2703,14 +2721,14 @@ fn need_areas<'a>(ctx: &CompanyCtx, kinds: impl IntoIterator<Item = &'a str>) ->
     Ok(())
 }
 
-async fn lock_line(st: &AppState, t: &Tx) -> AppResult<crate::Lease> {
-    crate::try_lock(&st.db, &format!("bank-line:{}", t.id))
+async fn lock_line(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
+    crate::try_lock(&st.db, &format!("bank-line:{id}"))
         .await?
         .ok_or_else(|| AppError::conflict("already_reconciled", "This line is being reconciled right now; reload it"))
 }
 
 /// Holds document (or recorded payment) `id` for one match: another line matched to it at once gets a 409.
-async fn claim(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
+pub(crate) async fn claim(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
     crate::try_lock(&st.db, &format!("bank-doc:{id}"))
         .await?
         .ok_or_else(|| AppError::conflict("already_reconciled", "This document is being matched right now; reload it"))
@@ -2718,13 +2736,38 @@ async fn claim(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
 
 /// Payments on invoices and credit notes that a bank line already stands for: recorded by a match, or reconciled by a
 /// `payment` link.
-async fn reconciled_payments(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashSet<Uuid>> {
-    Ok(load_txs(st, ctx, None, Some("matched"))
-        .await?
-        .into_iter()
-        .flat_map(|t| t.data.links.into_iter().filter(|l| ["invoice", "payment"].contains(&l.kind.as_str())))
-        .filter_map(|l| l.payment_id)
-        .collect())
+#[derive(Default)]
+pub(crate) struct ReconciledPayments {
+    ids: HashSet<Uuid>,
+    // A match saves its plan before it records a new receipt and fills in its payment id.
+    pending: Vec<(Uuid, Uuid)>,
+}
+
+impl ReconciledPayments {
+    pub(crate) fn contains(&self, invoice: Uuid, p: &invoices::Payment) -> bool {
+        self.ids.contains(&p.id) || self.pending.iter().any(|&(doc, line)| doc == invoice && recorded_by(p, line))
+    }
+}
+
+pub(crate) async fn reconciled_payments(st: &AppState, ctx: &CompanyCtx) -> AppResult<ReconciledPayments> {
+    let mut matched = ReconciledPayments::default();
+    for t in load_txs(st, ctx, None, Some("matched")).await? {
+        for l in t.data.links {
+            match (l.kind.as_str(), l.payment_id) {
+                ("invoice" | "payment", Some(pid)) => {
+                    matched.ids.insert(pid);
+                }
+                ("invoice", None) => matched.pending.push((l.id, t.id)),
+                _ => {}
+            }
+        }
+    }
+    Ok(matched)
+}
+
+// Applied credit and loyalty points move no money. Marketplaces and cheques reconcile through their own links.
+fn bank_receipt(p: &invoices::Payment) -> bool {
+    p.applied_with.is_none() && p.cheque.is_none() && !matches!(p.method.as_str(), "loyalty" | "marketplace")
 }
 
 /// A `payment` link (B064): a receipt already recorded on invoice `l.id` (money in) or a refund on a credit note (money
@@ -2737,7 +2780,7 @@ async fn receipt_link(
     t: &Tx,
     a: &AccountData,
     l: &LinkIn,
-    reconciled: &HashSet<Uuid>,
+    reconciled: &ReconciledPayments,
 ) -> AppResult<Link> {
     let invalid = || AppError::field("links", "invalid");
     let pid = l.payment_id.ok_or_else(invalid)?;
@@ -2749,12 +2792,15 @@ async fn receipt_link(
     if !doc.issued() || doc.kind != kind || doc.doc.input.currency != a.currency {
         return Err(AppError::field("links", "payment_not_matchable"));
     }
-    let p = doc.doc.payments.iter().find(|p| p.id == pid && p.applied_with.is_none()).ok_or_else(invalid)?;
-    // A cheque of the register clears as the cheque (`cheque` links), so its status follows.
-    if p.cheque.is_some() {
+    let p = doc.doc.payments.iter().find(|p| p.id == pid).ok_or_else(invalid)?;
+    // Opening settlements stay in the opening journal. A later receipt must remain in the ledger.
+    if doc.imported.is_some_and(|cut| t.date <= cut || v::parse_date(&p.date).is_none_or(|d| d <= cut)) {
+        return Err(AppError::field("links", "before_cutover"));
+    }
+    if !bank_receipt(p) {
         return Err(AppError::field("links", "payment_not_matchable"));
     }
-    if p.deposit.is_some() || reconciled.contains(&pid) {
+    if p.deposit.is_some() || reconciled.contains(doc.id, p) {
         return Err(AppError::conflict("already_reconciled", "This payment is already reconciled with a bank line"));
     }
     if l.amount.is_some_and(|x| round2(x) != p.amount) {
@@ -2834,9 +2880,21 @@ async fn apply_match(
             _ => Err(AppError::field("links", "cheque_only")),
         };
     }
-    let lease = lock_line(st, t).await?;
+    let lease = lock_line(st, t.id).await?;
+    match_documents(st, ctx, t, a, MatchIn { links, difference }, by, lease).await
+}
+
+async fn match_documents(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    a: &AccountData,
+    plan: MatchIn,
+    by: Option<&str>,
+    lease: crate::Lease,
+) -> AppResult<()> {
     let (mut retired, mut claimed) = (Vec::new(), Vec::new());
-    let done = match_locked(st, ctx, t, a, (links, difference), by, &mut retired, &mut claimed).await;
+    let done = match_locked(st, ctx, t, a, plan, by, &mut retired, &mut claimed).await;
     // Released here on every path: a refused match must not leave the next one waiting for dropped leases.
     for doc in claimed {
         doc.release().await;
@@ -2854,7 +2912,7 @@ async fn match_locked(
     ctx: &CompanyCtx,
     t: &mut Tx,
     a: &AccountData,
-    (links, difference): (Vec<LinkIn>, Option<DifferenceIn>),
+    MatchIn { links, difference }: MatchIn,
     by: Option<&str>,
     retired: &mut Vec<String>,
     claimed: &mut Vec<crate::Lease>,
@@ -2925,10 +2983,15 @@ async fn match_locked(
     if incoming || links.iter().all(|l| l.kind == "payment") {
         // Validate every allocation before recording anything. Money out reconciles refunds recorded on credit notes.
         let mut remaining = t.data.amount.abs();
+        // Claim the whole set before reading it. A match may finish while we wait for an earlier payment.
         let reconciled = if links.iter().any(|l| l.kind == "payment") {
+            for l in links.iter().filter(|l| l.kind == "payment") {
+                let pid = l.payment_id.ok_or_else(|| AppError::field("links", "invalid"))?;
+                claimed.push(claim(st, pid).await?);
+            }
             reconciled_payments(st, ctx).await?
         } else {
-            HashSet::new()
+            ReconciledPayments::default()
         };
         let batched = if links.iter().any(|l| l.kind == "expense") {
             crate::supplier_payments::live_items(st, ctx).await?
@@ -2937,7 +3000,6 @@ async fn match_locked(
         };
         for l in &links {
             if l.kind == "payment" {
-                claimed.push(claim(st, l.payment_id.unwrap_or(l.id)).await?);
                 let link = receipt_link(st, ctx, t, a, l, &reconciled).await?;
                 remaining -= link.amount;
                 stale.push(None);
@@ -3353,11 +3415,10 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         payments.push((l.id, pid));
     }
     let paid: Vec<&Link> = links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())).collect();
-    // The payment this line recorded on a bill: by its id; a match from before bills had payments recorded an imported
-    // bill's under the bill's own id (`ExpenseData::upgrade`).
-    let recorded = |l: &Link, e: &expenses::StoredExpense| {
-        let id = l.payment_id.unwrap_or(l.id);
-        e.data.paid().iter().any(|p| p.id == id).then_some(id)
+    // A crash between the payment and the final link leaves only the line id on the payment.
+    // Before bills had payments, imported settlements used the bill id (ExpenseData::upgrade).
+    let recorded = |l: &Link, p: &expenses::BillPayment| {
+        l.payment_id.map_or_else(|| p.by == Some(line) || (p.by.is_none() && p.id == l.id), |id| p.id == id)
     };
     // The expenses' payments go back (date, account): no entry of a closed period may change.
     for l in &paid {
@@ -3367,12 +3428,11 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
             Err(e) => return Err(e),
         };
         let mut back = now.clone();
-        match recorded(l, &now) {
-            Some(pid) => back.data.payments = Some(now.data.paid().iter().filter(|p| p.id != pid).cloned().collect()),
-            None => {
-                let p = l.before.clone().unwrap_or_default();
-                (back.data.paid_at, back.data.payment_method, back.data.paid_account) = (p.at, p.method, p.account);
-            }
+        if l.settled {
+            back.data.payments = Some(now.data.paid().iter().filter(|p| !recorded(l, p)).cloned().collect());
+        } else if let Some(p) = &l.before {
+            (back.data.paid_at, back.data.payment_method, back.data.paid_account) =
+                (p.at.clone(), p.method.clone(), p.account.clone());
         }
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, expenses::changed_dates(&now, &back)).await?;
     }
@@ -3399,27 +3459,20 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         }
     }
     for l in paid {
-        let now = match expenses::load_one(st, ctx, l.id).await {
-            Ok(e) => Some(e),
-            Err(AppError::Api { code: "not_found", .. }) => None, // in the trash: undone below
-            Err(e) => return Err(e),
-        };
-        let pid = l.payment_id.or_else(|| now.as_ref().and_then(|e| recorded(l, e)));
-        let done = match pid {
-            Some(pid) => {
-                async {
-                    let mut tx = ctx.begin(&st.db).await?;
-                    expenses::change_payments(st, &mut tx, ctx, l.id, true, |_, list| {
-                        list.retain(|p| p.id != pid);
-                        Ok(())
-                    })
-                    .await?;
-                    tx.commit().await?;
+        let done = if l.settled {
+            async {
+                let mut tx = ctx.begin(&st.db).await?;
+                expenses::change_payments(st, &mut tx, ctx, l.id, true, |_, list| {
+                    list.retain(|p| !recorded(l, p));
                     Ok(())
-                }
-                .await
+                })
+                .await?;
+                tx.commit().await?;
+                Ok(())
             }
-            None => expenses::set_paid(st, ctx, l.id, l.before.clone().unwrap_or_default(), true).await,
+            .await
+        } else {
+            expenses::set_paid(st, ctx, l.id, l.before.clone().unwrap_or_default(), true).await
         };
         match done {
             Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {} // a bill purged from the trash
@@ -3430,7 +3483,7 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         // The invoice may be written meanwhile (a payment page, automation): each try reloads it.
         let mut tries = 0;
         loop {
-            match invoices::delete_payment(st, ctx, id, pid).await {
+            match invoices::remove_payment_locked(st, ctx, id, pid, true).await {
                 Ok(_) => break,
                 Err(AppError::Api { code: "not_found", .. }) => break, // already gone
                 Err(AppError::Api { code: "invoice_changed", .. }) if tries < 3 => tries += 1,
@@ -3457,7 +3510,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
     ctx.require(Role::Accountant)?;
     need_areas(ctx, t.data.links.iter().map(|l| l.kind.as_str()).chain(t.data.payout.map(|_| "payout")))?;
     reconcilable(st, ctx, t).await?;
-    let lease = lock_line(st, t).await?;
+    let lease = lock_line(st, t.id).await?;
     let mut undone = Vec::new();
     let done: AppResult<()> = async {
         // The undo is of the links as they are now: a match may have completed since the line was read.
@@ -3580,7 +3633,7 @@ async fn match_cheque(
     if a.card() || a.clearing() {
         return Err(AppError::field("links", "payment_not_matchable"));
     }
-    let lease = lock_line(st, t).await?;
+    let lease = lock_line(st, t.id).await?;
     let done = async {
         let mut tx = ctx.begin(&st.db).await?;
         let account = (t.account_id, a.ledger_code.as_str(), a.currency.as_str());
@@ -3616,7 +3669,7 @@ async fn match_payroll(
         return Err(AppError::field("links", "invalid"));
     }
     let aed = round2(t.data.amount * a.rate());
-    let lease = lock_line(st, t).await?;
+    let lease = lock_line(st, t.id).await?;
     let doc = match crate::try_lock(&st.db, &format!("bank-doc:{}", l.id)).await {
         Ok(Some(d)) => d,
         other => {
@@ -4070,11 +4123,19 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
         _ => Ok(()),
     };
     if let Err(err) = done {
-        sqlx::query("DELETE FROM bank_transactions WHERE id = $1 AND company_id = $2 AND status = 'unmatched'")
-            .bind(tid)
-            .bind(ctx.id)
-            .execute(&st.db)
-            .await?;
+        // A sign-off could have included the entry while its categorisation was running.
+        let mut tx = ctx.begin(&st.db).await?;
+        reconciliation::ensure_open_in(&mut tx, ctx, id, date).await?;
+        sqlx::query(
+            "DELETE FROM bank_transactions WHERE id = $1 AND company_id = $2 AND status = 'unmatched' \
+             AND updated_at = $3",
+        )
+        .bind(tid)
+        .bind(ctx.id)
+        .bind(updated_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         return Err(err);
     }
     crate::review::consider(st, ctx, "bank_transaction", tid, None).await?;
@@ -4100,7 +4161,8 @@ async fn delete_entry(
     if !matches!(t.data.status(), "unmatched" | "ignored") {
         return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));
     }
-    reconciliation::ensure_open(&st, &ctx, t.account_id, t.date).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    reconciliation::ensure_open_in(&mut tx, &ctx, t.account_id, t.date).await?;
     let n = sqlx::query(
         "UPDATE bank_transactions t SET voided_at = now(), updated_at = clock_timestamp() \
          WHERE t.id = $1 AND t.company_id = $2 AND t.updated_at = $3 AND t.voided_at IS NULL",
@@ -4108,11 +4170,12 @@ async fn delete_entry(
     .bind(id)
     .bind(ctx.id)
     .bind(t.updated_at)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
     if n.rows_affected() == 0 {
         return Err(AppError::conflict("already_reconciled", "This line was just changed elsewhere; reload it"));
     }
+    tx.commit().await?;
     ctx.audit(&st.db, "bank.entry_removed", json!({ "transaction_id": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -4252,10 +4315,31 @@ async fn invoice_from_line(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     ctx.need(Area::Sales, true)?;
-    let mut t = load_tx(&st, &ctx, id).await?;
-    let a = load_account(&st, &ctx, t.account_id).await?;
+    let lease = lock_line(&st, id).await?;
+    let (mut t, a, issued) = match Box::pin(issue_for_line(&st, &ctx, id, req)).await {
+        Ok(result) => result,
+        Err(e) => {
+            lease.release().await;
+            return Err(e);
+        }
+    };
+    let link =
+        LinkIn { kind: "invoice".into(), id: issued.id, amount: None, employee_id: None, payment_id: None, part: None };
+    let plan = MatchIn { links: vec![link], difference: None };
+    match_documents(&st, &ctx, &mut t, &a, plan, None, lease).await?;
+    Ok(Json(json!({ "invoice_id": issued.id, "number": issued.number, "transaction": tx_json(&t) })))
+}
+
+async fn issue_for_line(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    req: InvoiceFromLineIn,
+) -> AppResult<(Tx, AccountData, invoices::Stored)> {
+    let mut t = load_tx(st, ctx, id).await?;
+    let a = load_account(st, ctx, t.account_id).await?;
     require_open(&t)?;
-    reconcilable(&st, &ctx, &t).await?;
+    reconcilable(st, ctx, &t).await?;
     if t.data.amount <= Decimal::ZERO || a.card() {
         return Err(AppError::field("amount", "money_in_only"));
     }
@@ -4270,12 +4354,37 @@ async fn invoice_from_line(
                     "unit_code": "C62", "unit_price": t.data.amount.to_string(), "tax_category": "Z" }],
     }))
     .map_err(|_| AppError::field("lines", "invalid"))?;
-    let (draft, _) = invoices::insert_draft(&st, &ctx, input, false).await?;
-    let issued = invoices::issue_one(&st, &ctx, draft.id).await?;
-    let link =
-        LinkIn { kind: "invoice".into(), id: issued.id, amount: None, employee_id: None, payment_id: None, part: None };
-    apply_match(&st, &ctx, &mut t, &a, vec![link], None, None).await?;
-    Ok(Json(json!({ "invoice_id": issued.id, "number": issued.number, "transaction": tx_json(&t) })))
+    // Only drafts can be deleted, and they carry no number: a deleted one frees the line for a new draft.
+    let saved = match t.data.created_invoice {
+        Some(id) => match invoices::load(st, ctx, id).await {
+            Err(AppError::Api { code: "not_found", .. }) => None,
+            other => Some(other?),
+        },
+        None => None,
+    };
+    let draft = if let Some(saved) = saved {
+        let original = &saved.doc.input;
+        if original.customer_id != input.customer_id
+            || original.currency != input.currency
+            || original.issue_date != input.issue_date
+            || saved.doc.totals().tax_inclusive != t.data.amount
+            || !matches!(original.lines.as_slice(), [l] if l.tax_category == "Z" && l.description == input.lines[0].description)
+        {
+            return Err(AppError::conflict("invoice_changed", "Check the invoice already created from this line"));
+        }
+        saved
+    } else {
+        // Persist the association before numbering. A retry after interruption resumes this draft or its issued sale.
+        let (draft, _, mut tx) = invoices::insert_draft_tx(st, ctx, input, false).await?;
+        t.data.created_invoice = Some(draft.id);
+        save_line(&mut tx, ctx, &mut t, "unmatched").await?;
+        tx.commit().await?;
+        invoices::draft_inserted(st, ctx, &draft).await;
+        draft
+    };
+    let issued =
+        if draft.issued() { draft } else { Box::pin(invoices::issue_loaded(st, ctx, draft, None, None)).await? };
+    Ok((t, a, issued))
 }
 
 async fn create_expense(

@@ -1407,6 +1407,28 @@ async fn loyalty_points_are_earned_redeemed_and_taken_back() {
     );
     let s2 = ceo.ok("POST", &format!("{pos}/sales"), Some(paid)).await;
     assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), ("99".into(), "4.95".into()), "105 − 105 + 99");
+    // A redemption releases the loyalty liability. No bank line can take it as a receipt.
+    let account = ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({"name":"Current"}))).await;
+    let entries = format!("{base}/bank/accounts/{}/entries", account["id"].as_str().unwrap());
+    let line = ceo
+        .ok(
+            "POST",
+            &entries,
+            Some(json!({"date":fiscenvo::invoices::today().to_string(),"description":"Deposit","amount":"5.25"})),
+        )
+        .await;
+    let path = format!("{base}/bank/transactions/{}", line["id"].as_str().unwrap());
+    let invoice = s2["document"]["id"].as_str().unwrap();
+    let doc = ceo.ok("GET", &format!("{base}/invoices/{invoice}"), None).await;
+    let points = doc["payments"].as_array().unwrap().iter().find(|p| p["method"] == "loyalty").unwrap();
+    let candidates = ceo.ok("GET", &format!("{path}/candidates?kind=payment"), None).await;
+    let body = json!({"links":[{"kind":"payment","id":invoice,"payment_id":points["id"]}]});
+    let (status, err) = ceo.call("POST", &format!("{path}/match"), Some(body)).await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("payment_not_matchable"))
+    );
+    assert!(!candidates.as_array().unwrap().iter().any(|c| c["payment_id"] == points["id"]));
     // The walk-in customer neither earns nor pays with points.
     let walk_in = json!({ "lines": [{ "item_id": beans, "quantity": "1" }], "payments": [{ "method": "loyalty", "amount": "1" }, { "method": "cash", "amount": "104" }], "device": "d1" });
     let (status, _) = ceo.call("POST", &format!("{pos}/sales"), Some(walk_in)).await;

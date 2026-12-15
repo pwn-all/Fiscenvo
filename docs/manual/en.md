@@ -1425,7 +1425,10 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - Sync Stripe at least an hour after the last sale on month end. Compare its balance in Bank and investigate
   differences before closing. For supported plugins download the payout CSV the day after a settlement, import it
   into clearing and match the payout to the bank.
-- A signed statement blocks later imports through its date. Ask the owner to reopen it first.
+- A signed statement blocks imports and removal of manual entries through its date. Ask the owner to reopen it first.
+  Archive accounts with statement history to keep the statements available for audit.
+- To remove a reconciled payment, undo its bank match first. On imported invoices, both the transfer and the bank line
+  must be dated after the cutover. Loyalty points never appear as bank receipts.
 - When the bank uses LC margin, match the full bill and credit the shortfall to Margin deposits.
 - **Find and match.** In a bank line's panel, **Find and match** searches every open invoice, bill, claim, batch and
   recorded payment; tick several and set what each takes. When they do not add up to the line (a customer's bank kept
@@ -1442,7 +1445,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   not in the books. With no difference, **Sign off**: the lines up to that date are locked until the owner reopens it
   (the reopening is in the audit log). Download it as PDF or Excel for your auditor.
 - **Zero-rated income after your e-invoicing go-live** needs an e-invoice: post it with the reason there is none (a
-  consumer, an excluded transaction) or use **Create invoice from this line**.
+  consumer, an excluded transaction) or use **Create invoice from this line**. If interrupted, retry with the same customer
+  and description. Undoing the match removes the payment and keeps the invoice for reuse.
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
   split from the bank, the part due within 12 months), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and

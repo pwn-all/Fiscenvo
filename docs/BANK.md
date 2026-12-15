@@ -65,7 +65,8 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   expenses matched with them (at what the supplier is paid: self-assessed VAT is left out; supplier credit notes
   count negative) must add up to the line (`422 links: allocations_must_equal_amount`). Suggestions offer a bill for
   what is left of it; a bill its credit notes cover in a payment batch is never matched or suggested alone
-  (`422 links: batch_not_payable`). Undoing the match removes the payment it recorded. Only expenses whose payment the ledger books on the
+  (`422 links: batch_not_payable`). Undoing the match removes the payment it recorded, even if the match was
+  interrupted before it saved the payment ID on the line. Only expenses whose payment the ledger books on the
   bank count: not one paid or refunded in cash, nor one pending approval or rejected. Each document is
   listed once (`422 links: duplicate`). An expense can be created from the line in one step (net and 5% VAT split from the amount paid,
   editable; for reverse charge and imports the amount paid is the net and 5% of it is self-assessed);
@@ -214,7 +215,9 @@ statement_balance }` **signs it off** (accountant), sealed with who and when, af
 not_after_last`). The account's lines dated on or before a signed-off statement are then locked: matching, categorising,
 ignoring, undoing, removing or adding them, and undoing an import that holds them, answer `409 reconciliation_locked`
 until an **owner reopens** it (`POST /reconciliations/:id/reopen`, audited `bank.reconciliation_reopened`; API tokens
-need `full`). Statements are listed at `GET /reconciliations?account_id`, and each comes as PDF, XLSX or CSV for
+need `full`). Sign-off and removal of manual entries run one at a time. An account with a signed or reopened
+statement can be archived but deletion returns `409 lines_kept`. This preserves supporting records under Cabinet
+Decision 74/2023, Arts. 2–3. Statements are listed at `GET /reconciliations?account_id`, and each comes as PDF, XLSX or CSV for
 auditors (`GET /reconciliations/:id?format=`). Example (`tests/bank.rs`): an opening balance of 10,000, a cheque of 500
 not cleared and a 25 fee not categorised: the ledger shows 9,500, the statement 9,975, the difference is 0.
 
@@ -229,7 +232,12 @@ MD 243/2025 Art. 4(1) (`financial_services`, `sovereign`, `airline_ticket`, `air
 interest, Executive Regulation Art. 42) and out-of-scope income need none. **Create invoice from this line** (`POST
 /transactions/:id/invoice/issue { customer_id, description }`, sales area; API tokens: `full`) issues an invoice of one
 zero-rated service line for the line's amount on its date (credit transfer when the profile has an IBAN), queued for
-e-invoicing, and matches the line to it. The VAT return lists such lines that record no reason (booked before this
+e-invoicing, and matches the line to it. Concurrent requests for the same line return `409 already_reconciled`
+while the first runs. The line keeps its invoice ID through reset. Retrying with the same customer and description
+on an unmatched line resumes the draft or matches the existing issued invoice. Check the original invoice if the
+details differ (`409 invoice_changed`). Deleting a draft left that way lets the line create a new one.
+
+The VAT return lists such lines that record no reason (booked before this
 guard) in the check `bank_income_zero_rated` (warning); all bank income stays in the `bank_income` check (info).
 
 ## Recorded receipts
@@ -237,6 +245,9 @@ guard) in the check `bank_income_zero_rated` (warning); all bank income stays in
 A cheque or transfer typed on its invoice ([API.md](API.md#payments)) is reconciled with its statement line without
 recording it again: a link `{ kind: "payment", id: <invoice>, payment_id: <payment> }` (money in; money out: a refund on
 a credit note, for a payment provider's statement). The line must add up to the payments it names, in its currency.
+Loyalty points, applied credit, marketplace settlements and register cheques cannot be matched as receipts
+(`422 links: payment_not_matchable`). On imported documents both the payment and the bank line must fall after the
+cutover (`422 links: before_cutover`).
 
 - **Where it was recorded.** A payment typed on an invoice can name the account the money went to (`account`):
   a bank account, 1000 Cash or **1170 Undeposited funds** (cheques and cash waiting to be deposited;
@@ -248,6 +259,7 @@ a credit note, for a payment provider's statement). The line must add up to the 
   open, `409 period_locked`).
 - **Once.** A payment a line already reconciled (or recorded) cannot be reconciled by another (`409
   already_reconciled`; two lines at once: one of them). Undoing the line puts each payment back where it was.
+  To delete a reconciled transfer, undo its bank match first (`409 payment_linked`).
 - **Suggestions** offer a recorded payment of exactly the line's amount (higher with its reference or the invoice
   number in the bank text, the customer's name, a near date, the same account), and **sets**: the payments in hand of
   the 30 days before a deposit (or those of the line's day on its own account, a provider's day of card payments) when
@@ -470,7 +482,7 @@ All under `/api/companies/:cid/bank`.
 | ------ | ---- | ---- | ------ |
 | GET | `/accounts` | – | `{ accounts: Account[], ledger_accounts: { code, name }[] }` with balances and counts |
 | POST / PUT | `/accounts[/:id]` | `{ name, kind?: "bank" \| "card" \| "clearing", bank?, iban?, bic?, currency?, exchange_rate?, opening_balance?, opening_date?, provider?, fee_vat?, fee_tax_invoice? }` (`kind` only when adding: `422 kind: locked` later). `clearing` (owner or admin): `provider` (`stripe`, `pos`, `plugin:<install>`; one account each, `422 provider: taken`; fixed, `422 provider: locked`), `fee_vat` (`reverse_charge` default for Stripe, `standard`), `opening_date` required (the switch date) | `Account` (with `kind`, `bic`, `provider`, `fee_vat`, `fee_tax_invoice`) |
-| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while payments are recorded into it; 409 `payment_batches` while a supplier payment batch pays from it) |
+| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while payments or reconciliation statements are recorded against it; 409 `payment_batches` while a supplier payment batch pays from it) |
 | POST | `/accounts/:id/archive` | `{ archived }` | `Account` (admin) |
 | POST | `/accounts/:id/preview` | `{ content, format?, mapping? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
 | POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }` |
