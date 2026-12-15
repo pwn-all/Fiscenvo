@@ -891,6 +891,7 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                 let mut tx = ctx.begin(&st.db).await?;
                 // Kept from the payout by the marketplace, not a member's purchase: booked without approval.
                 let e = expenses::insert_row(&mut tx, ctx, data, date, None, None, Some(ctx.auth.user_id)).await?;
+                crate::review::consider_in(&mut tx, ctx, "expense", e.id, Some("import")).await?;
                 s.steps[i].id = Some(e.id);
                 save(&mut tx, ctx, id, s, "importing").await?;
                 tx.commit().await?;

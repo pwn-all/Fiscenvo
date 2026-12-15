@@ -117,6 +117,13 @@ bridge (`POST /v1/events`), after the statement sync when one is due (and so doe
    batches ask the bank for their status themselves.
 5. **No keys outside a run.** Like statements, notifications need the company key: they are taken only
    while a member has the company open, never by the server alone. Until then the bridge holds them.
+6. **Pushed to the bridge, pulled by the app.** A bank that announces postings calls the bridge, never
+   Fiscenvo: the app only pulls them from the bridge, over HTTPS with the bridge token, so it has no endpoint a
+   push could reach. How the bridge authenticates the bank's calls depends on what the bank offers (a signature,
+   mutual TLS, an IP allow-list); until a bank documents one, the bridge's push URL carries a long secret path
+   (compared in constant time; any other path is a 404) and what arrives is treated as a hint: a notified line is
+   never booked on its own (above), and a payment status changes no books (they change when the statement line is
+   matched).
 
 ## Protocol v1
 

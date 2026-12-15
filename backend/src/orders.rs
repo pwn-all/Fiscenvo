@@ -1615,6 +1615,7 @@ async fn update_order(
     if !untouched(&o, &Book::load(&st, &ctx).await?) {
         return Err(changed());
     }
+    crate::revisions::track(&mut tx, &ctx, "sales_orders", id, &o.doc).await?;
     save_order(&mut tx, &ctx, &mut o).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "sales_order.updated", json!({ "sales_order_id": id })).await;

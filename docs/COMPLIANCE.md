@@ -312,9 +312,12 @@ related parties and connected persons; nothing is saved onto the transfer pricin
 ### Review
 
 A record enters review when it is created with an API token or by a member below accountant (purchases, invoices and
-credit notes, journals, bank lines entered by hand), by the assistant (invoices, journals), by an import (invoices of
-a migration, a backup, opening items, a marketplace settlement or a buyer's self-billed e-invoice; journals of a
-migration) or by a rule (recurring invoices and journals, automatic reversals) (`backend/src/review.rs`). Statement
+credit notes, journals, bank lines entered by hand; a purchase also when such a member or token changes it or confirms
+an expected bill), by the assistant (invoices, journals, purchases made or changed), by an import (invoices of a
+migration, a backup, opening items, a marketplace settlement or a buyer's self-billed e-invoice; purchases of a CSV
+import, a backup, a migration, opening items or a marketplace settlement's fees; journals of a migration) or by a rule
+(recurring invoices, bills and journals, automatic reversals, purchases a bank rule makes from a line)
+(`backend/src/review.rs`). Statement
 lines are not flagged on import (they post nothing until reconciled, and a provider's feed brings one per
 transaction), nor are sales at the till (the register session is counted and closed). The queue shows only the record
 kinds whose area the member's role and restrictions reach (payroll runs: owners and admins). A note is sealed; a
@@ -413,6 +416,7 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | GET | `/registers/export?as_of=&format=pdf\|xlsx&lang=en\|ar` | – | the file |
 | GET | `/registers/related-parties` | – | `{suggestions: [{name, percent, related_party, connected_person}]}` |
 | GET | `/review?open=true\|false` | – | `[{kind, record_id, open, flagged_by, reason, notes, reviewed_by, reviewed_at, created_at}]` |
+| GET | `/review/count` | – | `{open}`: the open items this member's areas reach (the nav badge reads this, not the records; an auditor's reads of it are not logged) |
 | PUT | `/review/:kind/:id` | `{reviewed?: true, note?, mention?: user_id}` | the item (`403 area_restricted`) |
 | GET/PUT | `/aml/settings` | `{profile: "none"\|"dpms"\|"broker", window_days?: 1..365, enabled_on?, mlro?}` | `{profile, window_days, enabled_on}` |
 | GET | `/aml/cases` | – | `[{id, contact_id, name, report_kind: "dpmsr"\|"rear", status, due_on, goaml_ref, created_at}]` |

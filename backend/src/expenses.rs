@@ -1862,8 +1862,10 @@ pub(crate) async fn insert_row(
     .bind(file.map(|(_, m)| m.to_string()))
     .bind(&approval)
     .bind(submitted_by)
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await?;
+    // Every new purchase, whatever made it: one an accountant typed in stays out of the review queue.
+    crate::review::consider_in(conn, ctx, "expense", id, None).await?;
     Ok(StoredExpense {
         id,
         data,
@@ -1955,7 +1957,6 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
     crate::ledger::purchase_dims(&st, &ctx, &mut data, true).await?;
     let mut e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
-    crate::review::consider(&st, &ctx, "expense", e.id, None).await?;
     // A purchase paid when bought, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
     if let Some(m) = e.data.payment_method.as_deref() {
         let ev = crate::aml::Event {
@@ -2119,6 +2120,7 @@ pub async fn update(
     let next = StoredExpense { data: data.clone(), approval: None, ..e.clone() };
     crate::assembly::ensure_cost_kept(&st, &ctx, &mut tx, &next).await?;
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
+    crate::review::consider_in(&mut tx, &ctx, "expense", id, None).await?;
     let sealed = crate::chain::seal(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: time::OffsetDateTime = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, \
@@ -2213,6 +2215,7 @@ async fn confirm(
         ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
+    crate::review::consider_in(&mut tx, &ctx, "expense", id, None).await?;
     let sealed = crate::chain::seal(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: Option<time::OffsetDateTime> = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, submitted_by = $6, \

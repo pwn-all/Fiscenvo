@@ -32,8 +32,9 @@ Transmission](E-INVOICING.md#transmission)).
   provider, URL or account starts from the beginning; documents already here are skipped. A position the
   provider no longer knows starts over too.
 - The received time is the provider's when it says (Flick), else the time it was stored.
-- At most 100 new documents a fetch (10 pages of a list or feed); the rest come with the next one.
-- A document larger than 2 MB (as an upload may be) or not UTF-8 text is not brought in: it is listed as invalid,
+- At most 100 new documents and 64 MB of XML a fetch (10 pages of a list or feed); the rest come with the next one.
+- A document larger than 10 MB (as an upload may be: room for the 5 MB of files an e-invoice may embed, base64 in
+  its XML) or not UTF-8 text is not brought in: it is listed as invalid,
   "Not brought in", with the provider's reference to open it at the provider, so it is known and never holds up
   the documents after it (Flick's feed moves on past it). A download that breaks off is read again next time.
 - A provider that does not answer leaves the automation run going; the documents come next time.
@@ -78,7 +79,7 @@ Transmission](E-INVOICING.md#transmission)).
 - **Envelopes.** A Peppol delivery in its Standard Business Document (as Flick serves received documents) is
   opened to the invoice or credit note inside.
 - **Safety.** The XML parser (`roxmltree`) refuses DTDs, so external entities are never resolved.
-  Documents are limited to 2 MB.
+  Documents are limited to 10 MB (a JSON upload also to the 8 MB request limit).
 
 ## Converting to an expense
 
@@ -152,7 +153,7 @@ When a document is delivered to `POST /api/inbound/:token`:
 
 1. The token is looked up by its hash. Wrong tokens get `404`. Rate limits apply: 120 deliveries per
    hour per IP address, and 1,000 per day per company.
-2. The body must be a UBL invoice or credit note of at most 2 MB. Anything else gets `422` and is
+2. The body must be a UBL invoice or credit note of at most 10 MB (`413` above). Anything else gets `422` and is
    not stored.
 3. The document is sealed (X25519 + XChaCha20-Poly1305, `crypto::seal`) to the company's inbox public
    key. It is stored in `inbound_invoices.sealed`. The answer is `202 { id, status: "received" }`.

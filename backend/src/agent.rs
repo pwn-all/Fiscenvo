@@ -862,6 +862,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 // Boxed, like the other large writes below: this match is polled deep inside assistant turns.
                 // Never a duplicate: a repeated call records nothing twice.
                 let e = Box::pin(expenses::insert(st, ctx, data, date, None, false)).await?;
+                crate::review::consider(st, ctx, "expense", e.id, Some("agent")).await?;
                 let t = e.data.totals();
                 Ok((
                     json!({ "created": { "id": e.id, "net_aed": t.net_aed, "vat_aed": t.vat_aed } }),
@@ -1012,6 +1013,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     pay_later: false,
                 };
                 let v = Box::pin(expenses::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(body))).await?.0;
+                crate::review::consider(st, ctx, "expense", id, Some("agent")).await?;
                 Ok((
                     json!({ "updated": { "id": id, "totals": v["totals"] } }),
                     action(true, format!("Expense {} updated", v["supplier_name"].as_str().unwrap_or_default()), Some(format!("{base}/expenses?open={id}"))),

@@ -23,6 +23,7 @@
 	import CustomFields from '#lib/components/CustomFields.svelte';
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import History from '#lib/components/History.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -453,6 +454,7 @@
 				{/if}
 				<CustomValues {cid} object="sales_order" id={order.id} values={order.custom_fields} editable={canWrite()} onsaved={(v) => order && (order.custom_fields = v)} />
 				<LinkedFiles {cid} kind="sales_order" id={order.id} />
+				{#key order}<History {cid} kind="sales_orders" id={order.id} />{/key}
 			</aside>
 		</div>
 

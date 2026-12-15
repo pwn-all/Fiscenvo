@@ -279,6 +279,13 @@ read), in the Tax area, and keeps its files 5 years after the year they were add
 (`409 retention` on a deletion); lengthen it for real estate. Archiving a period again adds a version to each file;
 the earlier copy stays. The archive is in the full backup like every file ([TAX-FILING.md](TAX-FILING.md#tax-archive)).
 
+**Bank files** (Tax archive → Bank files): each file the app makes for a bank, exactly as it leaves, linked to its
+record: a supplier payment batch's pain.001 or CSV at each download (`<batch number>.xml|csv`, a new version each time:
+[SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)), and a payroll run's WPS salary file when it is downloaded or sent through
+the bank connection ([PAYROLL.md](PAYROLL.md#wps-salary-information-file-sif)), in its own **Payroll** folder (Payroll
+area). Like the rest of the archive they are for owners and admins only, and the salary files only for those of them
+who reach Payroll.
+
 ## Backup
 
 Folders, files and every version, with their bytes, are in the [full backup](BACKUP.md) (`file_folders`,

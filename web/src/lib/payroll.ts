@@ -195,6 +195,8 @@ export type PayrollSettings = {
 	full_time_hours?: string | null;
 	/** What a day of unused leave is worth in the leave-salary provision. */
 	leave_salary_basis?: 'basic' | 'gross' | null;
+	/** Write EVP records (variable pay by kind) in the WPS file: some banks ask for them. */
+	evp?: boolean;
 	/** Saved on its own route (PUT /payroll/bank/settings). */
 	bank?: PayrollBankSettings | null;
 };
