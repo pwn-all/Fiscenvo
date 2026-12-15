@@ -1659,6 +1659,37 @@ fn bill_payment_entries(e: &StoredExpense, m: &BillMoney, memo: &str, currency: 
 }
 
 pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
+    expense_with_suspension(e, basis, acct::VAT_SUSPENDED)
+}
+
+fn expense_with_suspension(e: &StoredExpense, basis: Basis, suspended: &str) -> Vec<Posting> {
+    let mut postings = purchase_postings(e, basis);
+    // Arts. 25, 48, 55. Book the full liability on import and release it from suspense instead
+    // of crediting output again when the purchase is recognised (on cash books, as it is paid).
+    if e.imported.is_none()
+        && let Some(day) = e.data.earlier_liability()
+    {
+        let amount: Decimal = e.data.parts().iter().filter(|p| p.self_assessed()).map(|p| p.totals().vat_aed).sum();
+        if !amount.is_zero() {
+            for p in &mut postings {
+                for l in p.lines.iter_mut().filter(|l| l.account == acct::VAT_OUTPUT) {
+                    l.account = suspended.into();
+                }
+            }
+            postings.push(entry(
+                day,
+                INPUT_VAT,
+                e.id,
+                e.data.document_number.as_deref().unwrap_or(""),
+                "Reverse charge before input recovery",
+                vec![signed(suspended, amount), signed(acct::VAT_OUTPUT, -amount)],
+            ));
+        }
+    }
+    postings
+}
+
+fn purchase_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     if e.data.credit_note {
         // A supplier credit note: the entries of the same purchase, debits and credits swapped.
         let purchase = StoredExpense {
@@ -1674,7 +1705,7 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
             updated_at: e.updated_at,
             deferral: None,
         };
-        return expense_postings(&purchase, basis).into_iter().map(flipped).collect();
+        return purchase_postings(&purchase, basis).into_iter().map(flipped).collect();
     }
     let d = &e.data;
     let reference = d.document_number.clone().unwrap_or_default();
@@ -2825,7 +2856,7 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     let mut out: Vec<Posting> = src.invoices.iter().flat_map(|s| invoice_postings(s, basis)).collect();
     let suspended = role_code(&src.custom, acct::VAT_SUSPENDED).unwrap_or_else(|| acct::VAT_SUSPENDED.into());
     let with_vat = |e: &StoredExpense| {
-        let mut p = expense_postings(e, basis);
+        let mut p = expense_with_suspension(e, basis, &suspended);
         if basis == Basis::Accrual {
             p.extend(input_vat_postings_with(e, &suspended, src.residual.of(e.id)));
         }

@@ -542,7 +542,15 @@ async fn build_for(
 
     // 2. Purchase listing: one line per purchase document line (RD Appendix 5 `LineNo`), by invoice date: the
     // supplier's date, whichever return claims it (`received_on`). An advance to a supplier is no purchase.
-    let mut expenses: Vec<_> = snap.expenses.iter().filter(|e| e.data.category != "supplier_advance").collect();
+    // List an RC line once, in the period of the import. Reconcile its input VAT on the recovery date.
+    let due: HashSet<_> = snap.liabilities.iter().map(|e| e.id).collect();
+    let claimed: HashSet<_> = snap.expenses.iter().map(|e| e.id).collect();
+    let mut expenses: Vec<_> = snap
+        .expenses
+        .iter()
+        .filter(|e| e.data.category != "supplier_advance")
+        .chain(snap.liabilities.iter().filter(|e| !claimed.contains(&e.id)))
+        .collect();
     expenses.sort_by(|a, b| (&a.data.date, &a.data.document_number).cmp(&(&b.data.date, &b.data.document_number)));
     let (mut p_net, mut p_vat, mut p_recoverable) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
     // The reverse charge listed (RC rows and corrections of boxes 3 and 6), against boxes 3 and 6.
@@ -552,6 +560,13 @@ async fn build_for(
     out += "PurcDataStart\r\n";
     for e in &expenses {
         for (n, d) in e.data.parts().iter().enumerate() {
+            if claimed.contains(&e.id) {
+                p_recoverable += d.totals().recoverable_vat_aed;
+            }
+            let listing = if d.self_assessed() { &due } else { &claimed };
+            if !listing.contains(&e.id) {
+                continue;
+            }
             listed.push(Listed {
                 listing: "PURC",
                 number: text(d.document_number.as_deref().unwrap_or(""), 50),
@@ -563,7 +578,7 @@ async fn build_for(
             let foreign = d.currency != "AED";
             let sign = if d.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
             (p_net, p_vat) = (p_net + t.net_aed, p_vat + t.vat_aed);
-            (p_recoverable, p_count) = (p_recoverable + t.recoverable_vat_aed, p_count + 1);
+            p_count += 1;
             if purchase_code(d) == "RC" {
                 rc_vat += t.vat_aed;
             }
@@ -1089,7 +1104,8 @@ async fn master_files(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Que
             gl.entry(id).or_default().push(format!("T{:06}", n + 1));
         }
     }
-    let expenses: HashMap<Uuid, &crate::expenses::StoredExpense> = snap.expenses.iter().map(|e| (e.id, e)).collect();
+    let expenses: HashMap<Uuid, &crate::expenses::StoredExpense> =
+        snap.expenses.iter().chain(&snap.liabilities).map(|e| (e.id, e)).collect();
     let invoices: HashMap<Uuid, &invoices::Stored> = snap.invoices.iter().map(|s| (s.id, s)).collect();
     // Master rows by id (each party and product once), and each listing row's party and product.
     let (mut suppliers, mut customers, mut products) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());

@@ -1062,7 +1062,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                 for x in e.data.parts() {
                     let tot = x.totals();
                     out.push(rec([
-                        ("date", day(&x.date)),
+                        ("date", x.tax_point().map_or(Cell::Empty, Cell::Date)),
                         ("side", t("input")),
                         ("number", opt(&x.document_number)),
                         ("party", t(&x.supplier_name)),

@@ -1373,7 +1373,8 @@ type BillPayment = {            // set by the server; in the bill's currency
 };
 
 type ExpenseInput = {
-  date: string;                 // tax invoice date (decides the VAT period)
+  date: string;                 // tax invoice date
+  supply_date?: string;         // date of supply or customs clearance for reverse charge, defaults to date
   supplier_name: string;        // required
   supplier_trn?: string;        // ^1\d{12}03$; needed to recover standard-rated VAT
   supplier_country: string;     // ISO alpha-2, default "AE"

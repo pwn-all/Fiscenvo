@@ -487,6 +487,8 @@ struct Inputs {
     invoices: Vec<Stored>,
     drafts: Vec<Stored>,
     expenses: Vec<StoredExpense>,
+    /// Self-assessments due in the period, including those recovered later (Arts. 25, 48, 55).
+    liabilities: Vec<StoredExpense>,
     /// Expenses dated in the period that still wait for approval (not counted).
     pending: Vec<Uuid>,
     /// Issued invoices of other periods (the wash-up of a tax year reads them).
@@ -605,6 +607,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         invoices,
         drafts,
         expenses,
+        liabilities: Vec::new(),
         pending,
         others,
         recovery: None,
@@ -906,6 +909,10 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
         inp.expenses.retain(|e| !internal(e));
     }
     let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
+    let due = |e: &&StoredExpense| e.data.liability_day().is_some_and(|d| p.start <= d && d <= p.end);
+    inp.liabilities = inp.expenses.iter().filter(due).cloned().collect();
+    inp.liabilities
+        .extend(expenses::earlier_liabilities(st, ctx, p.start, p.end).await?.into_iter().filter(|e| !internal(e)));
     inp.self_billed = invoices::load_self_billed(st, ctx)
         .await?
         .into_iter()
@@ -1040,6 +1047,7 @@ pub(crate) struct VatSnapshot {
     pub residual: recovery::Residual,
     pub invoices: Vec<Stored>,
     pub expenses: Vec<StoredExpense>,
+    pub liabilities: Vec<StoredExpense>,
     pub income: Vec<crate::bank::Income>,
     /// Corrections reported in the returns of the dates, with the last day of the return reporting each.
     pub corrections: Vec<(Date, Correction)>,
@@ -1088,6 +1096,7 @@ pub(crate) async fn snapshot(
         figures,
         invoices: inp.invoices,
         expenses: inp.expenses,
+        liabilities: inp.liabilities,
         income: inp.income,
         corrections,
         box7,
@@ -1392,6 +1401,10 @@ fn vat_figures(
             }
         }
     }
+    // VAT Decree-Law Arts. 25 and 48. A later Art. 55 claim moves only the input side.
+    for d in inp.liabilities.iter().flat_map(|e| e.data.parts()).filter(|d| d.self_assessed()) {
+        add(if d.treatment == "import_goods" { "6" } else { "3" }, d.vat_base_aed(), d.totals().vat_aed);
+    }
     // Line by line: one bill can mix standard, exempt and reverse-charge supplies, each in its own box.
     for d in inp.expenses.iter().flat_map(|e| e.data.parts()) {
         let (d, t) = (&d, d.totals());
@@ -1404,13 +1417,7 @@ fn vat_figures(
             ("standard", _) | ("import_goods", "paid_at_customs") if !t.recoverable_vat_aed.is_zero() => {
                 add("9", round2(d.vat_base_aed() * direct), t.recoverable_vat_aed)
             }
-            ("reverse_charge", _) => {
-                add("3", t.net_aed, t.vat_aed);
-                add("10", round2(d.vat_base_aed() * direct), t.recoverable_vat_aed);
-            }
-            // A registered importer's reverse charge (Decree-Law Art. 48(1); Executive Regulation Art. 48(1)).
-            ("import_goods", "reverse_charge") => {
-                add("6", d.vat_base_aed(), t.vat_aed);
+            ("reverse_charge", _) | ("import_goods", "reverse_charge") => {
                 add("10", round2(d.vat_base_aed() * direct), t.recoverable_vat_aed);
             }
             // Goods bought to resell under the profit margin scheme: their price in box 9, without VAT, in the
@@ -1579,7 +1586,12 @@ fn vat_figures(
     if let Some((amount6, vat6)) = prefilled("6").filter(|p| *p != get("6")) {
         let (recorded, box7) = (get("6"), (amount7, vat7));
         let explained = box7 == (recorded.0 - amount6, recorded.1 - vat6);
-        let mut imports = lines(&|d| d.treatment == "import_goods" && d.customs == "reverse_charge");
+        let mut imports: Vec<String> = inp
+            .liabilities
+            .iter()
+            .filter(|e| e.data.parts().iter().any(|d| d.treatment == "import_goods" && d.self_assessed()))
+            .map(|e| e.id.to_string())
+            .collect();
         // No import recorded (customs reported one this company did not book): name box 6 itself.
         if imports.is_empty() {
             imports.push("6".into());
@@ -3394,7 +3406,7 @@ async fn group_inputs(
             .chain(&x.self_billed)
             .chain(&x.drafts)
             .map(|i| i.id)
-            .chain(x.expenses.iter().chain(&x.history).map(|e| e.id))
+            .chain(x.expenses.iter().chain(&x.liabilities).chain(&x.history).map(|e| e.id))
             .chain(x.income.iter().map(|i| i.id))
             .chain(x.bad_debts.iter().map(|r| r.invoice))
             .chain(
@@ -3403,6 +3415,7 @@ async fn group_inputs(
         all.ref_companies.extend(ids.map(|id| (id, c.id)));
         all.invoices.extend(x.invoices);
         all.expenses.extend(x.expenses);
+        all.liabilities.extend(x.liabilities);
         all.pending.extend(x.pending);
         all.drafts.extend(x.drafts);
         all.income.extend(x.income);
@@ -4370,8 +4383,8 @@ impl Thresholds {
             t.first = Some(t.first.map_or(month, |f| f.min(month)));
         }
         for e in expenses {
-            let Some(month) = e.data.tax_point().map(month_index) else { continue };
             for d in e.data.parts() {
+                let Some(month) = d.liability_day().or_else(|| d.tax_point()).map(month_index) else { continue };
                 // A supplier credit note lowers the signed purchase value.
                 let net = d.vat_base_aed();
                 // Goods under a customs suspension are not imported yet (Executive Regulation Art. 47(1)): their

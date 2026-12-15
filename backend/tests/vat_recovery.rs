@@ -2124,3 +2124,44 @@ async fn import_vat_includes_excise_without_increasing_the_supplier_bill() {
     assert_eq!(balance(&mut b, &base, "5000", "2026-12-31").await, dec("400"));
     assert_eq!(balance(&mut b, &base, "2100", "2026-12-31").await, dec("-45"));
 }
+
+#[tokio::test]
+async fn reverse_charge_is_due_before_deferred_input_recovery() {
+    let Some((mut b, base)) = setup().await else { return };
+    let goods = import("2026-03-31", "10000", "500", "reverse_charge", "IMP-1", json!({"vat_date": "2026-04-01"}));
+    let id = post(&mut b, &base, goods.clone()).await;
+    post(
+        &mut b,
+        &base,
+        purchase(
+            "2026-03-30",
+            "200",
+            "10",
+            "taxable",
+            json!({"treatment":"reverse_charge","received_on":"2026-04-02"}),
+        ),
+    )
+    .await;
+    for (start, end, due, recovered) in
+        [("2026-01-01", "2026-03-31", "500", "0"), ("2026-04-01", "2026-06-30", "0", "510")]
+    {
+        let f = b.ok("GET", &format!("{base}/filings/vat/{start}"), None).await;
+        assert_eq!(vat_box(&f, "6").1, due);
+        assert_eq!(vat_box(&f, "3").1, if due == "0" { "0" } else { "10" });
+        assert_eq!(vat_box(&f, "10").1, recovered);
+        assert_eq!(balance(&mut b, &base, "2100", end).await, dec("-510"));
+        assert_eq!(balance(&mut b, &base, "1310", end).await, dec("510") - dec(recovered));
+        assert_eq!(balance(&mut b, &base, "1300", end).await, dec(recovered));
+        let faf = b.ok("GET", &format!("{base}/faf?from={start}&to={end}"), None).await;
+        assert_eq!(faf["summary"]["ok"], true, "{}", faf["summary"]);
+        assert_eq!(faf["summary"]["vat_accounts"]["ok"], true, "{}", faf["summary"]);
+        assert_eq!(faf["content"].as_str().unwrap().contains("IMP-1"), due != "0");
+    }
+    file_vat(&base, "2026-01-01", "2026-03-31").await;
+    for (method, path, body) in
+        [("DELETE", format!("{base}/expenses/{id}"), None), ("POST", format!("{base}/expenses"), Some(goods))]
+    {
+        let (status, error) = b.call(method, &path, body).await;
+        assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    }
+}

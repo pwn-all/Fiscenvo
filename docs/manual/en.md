@@ -1426,6 +1426,9 @@ Record the remaining payment on the purchase when you pay the supplier.
 
 ### 5.7 Imported goods and customs
 
+For a reverse-charge purchase, enter **Supply or customs clearance date** when it differs from the invoice date.
+The return declares the VAT then, even if you receive the documents or claim the input tax in a later period.
+
 For **Imported goods (customs)** enter the supplier price as the net. When the customs declaration shows
 a different VAT base, enter **Import value for VAT** in the document currency. Include insurance, freight,
 customs fees and Excise paid at import. Check the VAT amount against the declaration and record separate

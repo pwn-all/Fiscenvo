@@ -223,6 +223,7 @@ pub const TOOLS: &[Tool] = &[
                     "paid_at": { "type": "string", "description": "YYYY-MM-DD the money left (today or before); default the expense date" },
                     "due_date": { "type": "string", "description": "YYYY-MM-DD: a bill to pay later, owed until a payment is recorded" },
                     "received_on": { "type": "string", "description": "YYYY-MM-DD the tax invoice was received, when later than its date" },
+                    "supply_date": { "type": "string", "description": "YYYY-MM-DD date of supply or customs clearance, when different from the invoice date" },
                     "payment_method": { "type": "string", "enum": expenses::PAYMENT_METHODS },
                     "service_start": { "type": "string", "description": "YYYY-MM-DD, first day the cost covers" },
                     "service_end": { "type": "string", "description": "YYYY-MM-DD, last day the cost covers" },

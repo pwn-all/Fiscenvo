@@ -494,6 +494,9 @@ pub struct ExpenseData {
     /// needs a voluntary disclosure, check `input_tax_recovered_late`). Not on credit notes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vat_date: Option<String>,
+    /// Date of supply (customs clearance for imported goods), independent of receipt and input recovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supply_date: Option<String>,
     /// A bill: owed from its tax point until its payments settle it, due on this day (docs/PURCHASING.md "Bills").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due_date: Option<String>,
@@ -585,6 +588,7 @@ impl Default for ExpenseData {
             employee_benefit: None,
             received_on: None,
             vat_date: None,
+            supply_date: None,
             due_date: None,
             payments: None,
             supplier_office: None,
@@ -855,7 +859,27 @@ impl ExpenseData {
 
     pub(crate) fn received(&self) -> Option<Date> {
         let date = v::parse_date(&self.date)?;
-        Some(self.received_on.as_deref().and_then(v::parse_date).map_or(date, |r| r.max(date)))
+        let received = self.received_on.as_deref().and_then(v::parse_date).map_or(date, |r| r.max(date));
+        Some(self.supply_date.as_deref().and_then(v::parse_date).map_or(received, |s| s.max(received)))
+    }
+
+    fn has_reverse_charge(&self) -> bool {
+        self.self_assessed()
+            || self.lines.iter().any(|l| {
+                l.treatment == "reverse_charge" || (l.treatment == "import_goods" && l.customs == "reverse_charge")
+            })
+    }
+
+    /// VAT Decree-Law Arts. 25, 48 and 55. Legacy purchases without a separate day keep their original posting.
+    pub(crate) fn liability_day(&self) -> Option<Date> {
+        if !self.has_reverse_charge() {
+            return None;
+        }
+        self.supply_date.as_deref().and_then(v::parse_date).or_else(|| self.tax_point())
+    }
+
+    pub(crate) fn earlier_liability(&self) -> Option<Date> {
+        self.liability_day().filter(|d| Some(*d) < self.tax_point())
     }
 
     /// The day the purchase enters the books and the VAT return (docs/TAX-FILING.md "When input tax is
@@ -1011,17 +1035,21 @@ impl ExpenseData {
             &mut self.permit_no,
             &mut self.received_on,
             &mut self.vat_date,
+            &mut self.supply_date,
             &mut self.due_date,
             &mut self.intended_payment_method,
         ] {
             *s = s.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
         }
+        if self.has_reverse_charge() && self.supply_date.is_none() && self.tax_point() != v::parse_date(&self.date) {
+            self.supply_date = Some(self.date.clone());
+        }
         // Received on its date, or claimed when received: nothing to keep.
         if self.received_on.as_deref().is_some_and(|r| r == self.date) {
             self.received_on = None;
         }
-        let received = self.received_on.clone().unwrap_or_else(|| self.date.clone());
-        if self.vat_date.as_deref().is_some_and(|c| c == received) {
+        let received = self.received();
+        if self.vat_date.as_deref().and_then(v::parse_date).is_some_and(|c| Some(c) == received) {
             self.vat_date = None;
         }
     }
@@ -1178,6 +1206,14 @@ impl ExpenseData {
             }
             (r, d) => r.flatten().or(d),
         };
+        if let Some(s) = &self.supply_date {
+            match (v::parse_date(s), date) {
+                (None, _) => e.add("supply_date", "invalid_date"),
+                (Some(s), Some(d)) if days(d, s).abs() > 366 * 5 => e.add("supply_date", "out_of_range"),
+                _ => {}
+            }
+        }
+        let received = received.map(|r| self.supply_date.as_deref().and_then(v::parse_date).map_or(r, |s| s.max(r)));
         match (self.vat_date.as_deref().map(v::parse_date), received) {
             (None, _) => {}
             (Some(_), _) if self.credit_note => e.add("vat_date", "invalid"), // reduced when received (Art. 63(2))
@@ -1665,11 +1701,38 @@ pub async fn awaiting(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredEx
     rows.iter().map(|r| decode(ctx, r)).collect()
 }
 
+/// A liability that falls in this period, with the input claim in a later period. The purchase itself
+/// is selected by its recovery day everywhere else.
+pub(crate) async fn earlier_liabilities(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+) -> AppResult<Vec<StoredExpense>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IS NULL \
+         AND liability_on BETWEEN $2 AND $3 AND date > $3 AND imported_cutover IS NULL ORDER BY liability_on, id"
+    )))
+    .bind(ctx.id)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&st.db)
+    .await?;
+    let mut due = Vec::new();
+    for row in &rows {
+        let e = decode(ctx, row)?;
+        if e.data.reversal.is_none() {
+            due.push(e);
+        }
+    }
+    Ok(due)
+}
+
 /// Ids of expenses dated in `[from, to]` that wait for approval (a filing check).
 pub async fn pending_ids(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval = 'pending' \
-         AND date >= $2 AND date <= $3 ORDER BY date",
+         AND (date BETWEEN $2 AND $3 OR liability_on BETWEEN $2 AND $3) ORDER BY date",
     )
     .bind(ctx.id)
     .bind(from)
@@ -1835,7 +1898,9 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Range
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let mut all = load_range_all(&st, &ctx, from, to).await?;
     let residual = vat_context(&st, &ctx, &mut all).await?;
-    let locked = |e: &StoredExpense| locked_until.is_some_and(|l| e.data.tax_point().is_some_and(|d| d <= l));
+    let locked = |e: &StoredExpense| {
+        locked_until.is_some_and(|l| e.data.earlier_liability().or_else(|| e.data.tax_point()).is_some_and(|d| d <= l))
+    };
     let g = crate::vat_group::load(&st, &ctx).await?;
     let shown = |e: &StoredExpense| tagged(out(e, residual.of(e.id), locked(e), frozen), &ctx, &e.data, g.as_ref());
     Ok(Json(all.iter().map(shown).collect()))
@@ -1859,7 +1924,7 @@ async fn read(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     let mut e = load_one(&st, &ctx, id).await?;
-    let locked = filings::is_locked(&st.db, ctx.id, e.data.tax_point()).await?;
+    let locked = filings::is_locked(&st.db, ctx.id, e.data.earlier_liability().or_else(|| e.data.tax_point())).await?;
     let v = shown(&st, &ctx, &mut e, locked, filings::adjusting_only(&st.db, ctx.id).await?).await?;
     Ok(Json(tagged(v, &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())))
 }
@@ -1926,8 +1991,8 @@ pub(crate) async fn insert_row(
     // Every version of a purchase goes into the posting chain (B159).
     let sealed = crate::chain::seal(&mut *conn, ctx, "expenses", id, &data).await?;
     let r = sqlx::query(
-        "INSERT INTO expenses (id, company_id, date, data, attachment_enc, attachment_type, approval, submitted_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING created_at, updated_at",
+        "INSERT INTO expenses (id, company_id, date, data, attachment_enc, attachment_type, approval, submitted_by, liability_on) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING created_at, updated_at",
     )
     .bind(id)
     .bind(ctx.id)
@@ -1937,6 +2002,7 @@ pub(crate) async fn insert_row(
     .bind(file.map(|(_, m)| m.to_string()))
     .bind(&approval)
     .bind(submitted_by)
+    .bind(data.earlier_liability())
     .fetch_one(&mut *conn)
     .await?;
     // Every new purchase, whatever made it: one an accountant typed in stays out of the review queue.
@@ -2060,6 +2126,7 @@ fn same_supply(a: &ExpenseData, b: &ExpenseData) -> bool {
         && a.supplier_country == b.supplier_country
         && a.supplier_office == b.supplier_office
         && a.date == b.date
+        && a.supply_date == b.supply_date
         && a.document_number == b.document_number
         && a.description == b.description
         && a.currency == b.currency
@@ -2092,9 +2159,19 @@ pub async fn update(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
+    let default_supply = data.supply_date.is_none();
     data.normalize();
     data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
     let mut e = load_one(&st, &ctx, id).await?;
+    // Editing a note or an account on a legacy bill must not move VAT to a previous return.
+    if default_supply
+        && e.data.supply_date.is_none()
+        && e.data.has_reverse_charge()
+        && data.date == e.data.date
+        && data.tax_point() == e.data.tax_point()
+    {
+        data.supply_date = None;
+    }
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
@@ -2203,7 +2280,7 @@ pub async fn update(
     let sealed = crate::chain::seal(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: time::OffsetDateTime = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, \
-         submitted_by = CASE WHEN $6 THEN $7 ELSE submitted_by END, \
+         submitted_by = CASE WHEN $6 THEN $7 ELSE submitted_by END, liability_on = $9, \
          updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND updated_at = $8 AND deleted_at IS NULL RETURNING updated_at",
     )
@@ -2215,6 +2292,7 @@ pub async fn update(
     .bind(resubmit)
     .bind(ctx.auth.user_id)
     .bind(version)
+    .bind(data.earlier_liability())
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(changed)?;
@@ -2297,7 +2375,7 @@ async fn confirm(
     crate::review::consider_in(&mut tx, &ctx, "expense", id, None).await?;
     let sealed = crate::chain::seal(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: Option<time::OffsetDateTime> = sqlx::query_scalar(
-        "UPDATE expenses SET date = $3, data = $4, approval = $5, submitted_by = $6, \
+        "UPDATE expenses SET date = $3, data = $4, approval = $5, submitted_by = $6, liability_on = $8, \
          updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND approval = 'expected' AND updated_at = $7 AND deleted_at IS NULL \
          RETURNING updated_at",
@@ -2309,6 +2387,7 @@ async fn confirm(
     .bind(&approval)
     .bind(ctx.auth.user_id)
     .bind(version)
+    .bind(data.earlier_liability())
     .fetch_optional(&mut *tx)
     .await?;
     e.updated_at = updated
@@ -2395,7 +2474,11 @@ pub(crate) fn posting_dates(data: &ExpenseData, imported: Option<Date>) -> Vec<D
         .into_iter()
         .flat_map(|b| crate::ledger::expense_postings(&e, b))
         .map(|p| p.date);
-    posted.chain(e.vat_dates_at_risk().into_iter().map(|c| c.date)).chain(data.tax_point()).collect()
+    posted
+        .chain(e.vat_dates_at_risk().into_iter().map(|c| c.date))
+        .chain(data.tax_point())
+        .chain(data.earlier_liability())
+        .collect()
 }
 
 /// An expense's payment fields: when it was paid, how, and from which bank account (its ledger code).
@@ -3543,7 +3626,7 @@ async fn put_attachment(
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let e = load_one(&st, &ctx, id).await?;
-    if let Some(d) = e.data.tax_point() {
+    if let Some(d) = e.data.earlier_liability().or_else(|| e.data.tax_point()) {
         filings::ensure_unlocked(&st.db, ctx.id, d).await?;
     }
     let file = req.file.as_deref().map(parse_file).transpose()?;

@@ -115,6 +115,7 @@
 		notes: expense?.notes ?? '',
 		original_document: expense?.original_document ?? '',
 		permit_no: expense?.permit_no ?? '',
+		supply_date: expense?.supply_date ?? '',
 		import_value: expense?.import_value ?? '',
 		attribution: expense?.attribution ?? 'taxable',
 		customs: expense?.customs ?? 'reverse_charge'
@@ -403,6 +404,7 @@
 	function validate() {
 		return clean({
 			date: isDate(x.date) ? null : 'invalid_date',
+			supply_date: x.supply_date && !isDate(x.supply_date) ? 'invalid_date' : null,
 			supplier_name: length(x.supplier_name, 1, 200),
 			supplier_trn: optTrn(x.supplier_trn.trim()),
 			supplier_country: /^[A-Za-z]{2}$/.test(x.supplier_country.trim()) ? null : 'invalid',
@@ -482,6 +484,7 @@
 			account: split ? undefined : more.account || null,
 			employee_benefit: !split && x.category === 'employee_benefits' ? benefit : undefined,
 			received_on: more.received_on || undefined,
+			supply_date: x.supply_date || undefined,
 			vat_date: more.vat_later && more.doc !== 'credit_note' ? more.vat_date : undefined,
 			due_date: more.bill ? more.due_date || undefined : undefined,
 			pay_later: more.bill,
@@ -625,6 +628,7 @@
 		<div class="grid c2">
 			<div class:ai={ai('date')}><Field id="ex-date" disabled={frozen} label={t('exp.date')} type="date" bind:value={x.date} error={errors.date} /></div>
 			<div class:ai={ai('document_number')}><Field id="ex-doc" disabled={frozen} label={t('exp.document_number')} bind:value={x.document_number} optional dir="ltr" error={errors.document_number} /></div>
+			<div><Field id="ex-supply-date" disabled={frozen} label={t('vr.supply_date')} type="date" bind:value={x.supply_date} optional hint={t('vr.supply_date_hint')} error={errors.supply_date} /></div>
 			<div><Field id="ex-received" disabled={frozen} label={t('bill.received_on')} type="date" bind:value={more.received_on} optional hint={t('bill.received_hint')} error={errors.received_on} /></div>
 			{#if more.doc !== 'credit_note'}
 				<div class="stack tight">

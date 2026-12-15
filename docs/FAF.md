@@ -72,7 +72,8 @@ VATFCY.
 - A supplier credit note is negative; a supplier debit note (an extra invoice that raises an earlier
   one) is positive, like any purchase.
 
-The rows are the expenses the VAT return uses. The recoverable VAT (boxes 9 and 10 of the return) is
+A reverse-charge line appears once, on the liability side in the period of supply. Its input tax contributes
+to the reconciliation in the period of recovery, which may be later (VAT Decree-Law Arts. 25, 48 and 55). The recoverable VAT (boxes 9 and 10 of the return) is
 part of the check, but it is not a FAF column: VATValueAED is the VAT on the document, including
 VAT that cannot be recovered. The Requirements Document has no field for the recoverable part or for
 partial exemption (test case 1, item 14), so the file is unchanged: the check adds the residual input
@@ -157,7 +158,7 @@ The check and the download return the same summary:
 | Part | Reconciles when |
 | ---- | --------------- |
 | Supplies | The standard-rated, zero-rated and exempt net values in the file equal the return's boxes 1a–1g, 4 and 5, and the standard-rated VAT equals the VAT in boxes 1a–1g. |
-| Purchases | The recoverable VAT on the listed purchases, plus the residual input tax the period's partial exemption percentage recovers, equals boxes 9 and 10 of the return. |
+| Purchases | The purchases’ direct input tax at the recovery date, plus the residual input tax the period's partial exemption percentage recovers, equals boxes 9 and 10 of the return. |
 | Reverse charge | The VAT of the purchase rows coded `RC` and of the corrections of boxes 3 and 6 equals the VAT of boxes 3 and 6 (`reverse_charge: { listed, return, ok }`). |
 | Ledger | Debits equal credits, and every account's closing balance in the file equals the trial balance at the end of the period. |
 | VAT accounts | What the books credit to 2100 and debit to 1300 in the period against boxes 12 and 13, split into figures entered in the returns, timing and the unexplained rest (`vat_accounts`; [TAX-FILING.md → Reconciliation with the books](TAX-FILING.md#reconciliation-with-the-books)). Shown; the file's `ok` does not depend on it. |

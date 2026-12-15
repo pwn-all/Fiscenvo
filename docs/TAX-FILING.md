@@ -1072,6 +1072,12 @@ by Decree-Law No. 16 of 2025: no self-invoice), 49 and 50-51; Executive Regulati
 | Paid at customs | Not registered at import, Art. 48(1) not met, or goods going on to another GCC state (Decree-Law Art. 48(2)): the VAT is paid "before these Goods may be released" (Art. 50(1)) | Box 9 (see below); not box 6 | The VAT is paid with the goods and recovered (1300) | `SR` |
 | Customs suspension or designated zone | Temporary admission, customs warehouse, transit, goods to be re-exported by the same person, or goods brought into a designated zone: "not treated as imported" (Art. 47(1)) | None: VAT must be 0 | Cost only | `OS` |
 
+**When to declare.** For new reverse-charge purchases, enter the date of customs clearance or supply if it differs
+from the invoice date. Under Decree-Law Arts. 25, 48 and 55, boxes 3 and 6 use the supply date even if the purchase
+is received or claimed later. Box 10 uses the recovery date. Both dates are checked against closed periods. The books
+credit 2100 and debit 1310 on the earlier day, clearing suspense as the purchase posts. Existing purchases without a
+separate date keep their recorded tax point. Check earlier returns before correcting a delayed entry.
+
 **Import value.** Enter the VAT base under Decree-Law Art. 35 in the document currency, including insurance,
 freight, customs fees and Excise paid at import, excluding VAT. It defaults to the supplier net. Check the VAT
 amount against the declaration. Each import line can have its own value. The supplier cost and the FAF purchase

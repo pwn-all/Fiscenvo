@@ -839,7 +839,7 @@ async fn insert_expenses(
         let d = &d;
         let id = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO expenses (id, company_id, date, data, approval, submitted_by) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO expenses (id, company_id, date, data, approval, submitted_by, liability_on) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id)
         .bind(ctx.id)
@@ -847,6 +847,7 @@ async fn insert_expenses(
         .bind(seal_doc(&ctx.dek, "expenses", id, d))
         .bind(approval)
         .bind(submitted_by)
+        .bind(d.earlier_liability())
         .execute(&mut *tx)
         .await?;
         crate::review::consider_in(&mut *tx, ctx, "expense", id, Some("import")).await?;
