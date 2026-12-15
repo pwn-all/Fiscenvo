@@ -218,13 +218,25 @@ async fn bills_left_unpaid_and_cash_above_the_limit() {
     let f = check_vat(u, &base, "2027-08-01", "2027-08-31", "August").await;
     assert_eq!(vat_box(&f, "9").2, dec("-600"), "GS-1 on 1 August, GS-2 on 5 August; its own six months add nothing");
 
-    // --- October: both paid by bank, the input tax recovered again -------------------------------------------------
-    for (bill, amount, day) in [(&a, "10500", "2027-10-12"), (&b, "2100", "2027-10-20")] {
-        let pay = json!({ "date": day, "amount": amount, "method": "bank_transfer", "reference": "TT" });
-        u.post(&p(&format!("expenses/{bill}/payments")), pay).await;
-    }
+    // October. A bank transfer and a loan disbursed directly to the supplier both restore input VAT.
+    let pay = json!({ "date": "2027-10-12", "amount": "10500", "method": "bank_transfer", "reference": "TT" });
+    u.post(&p(&format!("expenses/{a}/payments")), pay).await;
+    let loan = u
+        .post(
+            &p("bank/facilities"),
+            json!({
+                "kind": "loan", "name": "Supplier loan", "bank": "ADCB", "amount": "2100",
+                "start": "2027-10-20", "expiry": "2028-01-20", "loan": { "method": "bullet", "rate": "0" }
+            }),
+        )
+        .await;
+    u.post(
+        &p(&format!("bank/facilities/{}/events", id(&loan))),
+        json!({ "kind": "bill_paid", "date": "2027-10-20", "amount": "2100", "expense_id": b }),
+    )
+    .await;
     let t = check_books(u, &base, "2027-10-31", "October", Expect::default()).await;
-    assert_eq!((t.get("1310"), t.get("2000")), (Decimal::ZERO, Decimal::ZERO));
+    assert_eq!((t.get("1310"), t.get("2000"), t.get("2610")), (Decimal::ZERO, Decimal::ZERO, dec("-2100")));
     let f = check_vat(u, &base, "2027-10-01", "2027-10-31", "October").await;
     assert_eq!(vat_box(&f, "9").2, dec("600"));
 }

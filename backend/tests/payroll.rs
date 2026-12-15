@@ -363,7 +363,9 @@ async fn payroll_runs_and_settings_survive_concurrent_changes() {
         .unwrap();
     let (mut tab, url) = (ceo.clone(), format!("{base}/payroll/runs/{dec}/approve"));
     let (approved, _) = tokio::join!(tab.call("POST", &url, None), async move {
-        common::wait_blocked(db, 1, "UPDATE payroll_runs").await;
+        // Approval now locks this month's runs before checking salary coverage.
+        common::wait_blocked(db, 1, "FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE")
+            .await;
         tx.commit().await.unwrap();
     });
     assert_eq!((approved.0, approved.1["error"].as_str()), (StatusCode::CONFLICT, Some("run_changed")));
@@ -1269,4 +1271,72 @@ async fn payslips_certificates_and_provisions() {
         (StatusCode::CONFLICT, Some("employee_left")),
         "a leaver's is an experience certificate"
     );
+}
+
+/// A leaver's last month is paid once, whichever is approved first: an AED 6,000 employee leaving on 15 April whose
+/// approved settlement pays 15 salary days (AED 3,000) cannot be paid them again by April's run, which leaves them out
+/// once created again; days April's approved run already paid cannot be paid again by a settlement.
+#[tokio::test]
+async fn a_leavers_last_month_is_paid_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("once-{run}@payroll.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    let rami =
+        ceo.ok("POST", &p("employees"), Some(person("Rami", "301", "IN", "2024-01-01", "4000", "2000", None))).await;
+    let sara =
+        ceo.ok("POST", &p("employees"), Some(person("Sara", "302", "IN", "2024-01-01", "4000", "2000", None))).await;
+    let settle = |e: &Value, days: u32| json!({ "employee_id": e["id"], "last_day": "2026-04-15", "reason": "resignation", "leave_days": "0", "salary_days": days });
+    let april = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-04" }))).await;
+    // A partial settlement for a mid-month joiner leaves only the earlier five days on payroll.
+    let ali =
+        ceo.ok("POST", &p("employees"), Some(person("Ali", "303", "IN", "2026-04-06", "4000", "2000", None))).await;
+    assert_eq!(
+        ceo.call("POST", &p("payroll/settlements"), Some(settle(&ali, 11))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let partial = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&ali, 5))).await;
+    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", partial["id"].as_str().unwrap())), None).await;
+    // Rami's settlement pays his 15 days of April: 6,000 × 15 / 30.
+    let rs = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&rami, 15))).await;
+    assert_eq!(dec(&rs["settlement"]["salary"]), Decimal::from(3000));
+    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", rs["id"].as_str().unwrap())), None).await;
+    let (status, err) =
+        ceo.call("POST", &p(&format!("payroll/runs/{}/approve", april["id"].as_str().unwrap())), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("salary_paid_by_settlement")), "{err}");
+    // Sara's draft settlement would pay her 15 days too; April's run, made again, leaves Rami out and pays her.
+    let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&sara, 15))).await;
+    assert!(
+        ceo.call("DELETE", &p(&format!("payroll/runs/{}", april["id"].as_str().unwrap())), None).await.0.is_success()
+    );
+    let april = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-04" }))).await;
+    let lines = april["lines"].as_array().unwrap();
+    assert!(lines.iter().all(|l| l["employee_id"] != rami["id"]), "{april}");
+    assert_eq!(dec(&line_of(&april, &sara).1["fixed_paid"]), Decimal::from(6000));
+    assert_eq!(dec(&line_of(&april, &ali).1["fixed_paid"]), Decimal::from(1000));
+    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", april["id"].as_str().unwrap())), None).await;
+    let (status, err) =
+        ceo.call("POST", &p(&format!("payroll/runs/{}/approve", ss["id"].as_str().unwrap())), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("salary_paid_by_run")), "{err}");
+    assert!(ceo.call("DELETE", &p(&format!("payroll/runs/{}", ss["id"].as_str().unwrap())), None).await.0.is_success());
+    let (status, err) = ceo.call("POST", &p("payroll/settlements"), Some(settle(&sara, 1))).await;
+    assert_eq!(
+        (status, err["fields"]["salary_days"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("paid_by_run")),
+        "April's run paid her whole month"
+    );
+    let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&sara, 0))).await;
+    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", ss["id"].as_str().unwrap())), None).await;
+    // Rami's April salary was paid once: by his settlement.
+    let runs = ceo.ok("GET", &p("payroll/runs"), None).await;
+    assert_eq!(runs.as_array().unwrap().iter().filter(|r| r["status"] == "approved").count(), 4, "{runs}");
 }

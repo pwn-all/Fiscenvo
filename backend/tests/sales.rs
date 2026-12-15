@@ -1342,10 +1342,11 @@ async fn receipt_and_payment_vouchers() {
         .await;
 }
 
-/// Subscriptions (B154): a 1,000 a month plan from 1 January 2027 upgraded to 1,500 on 16 January drafts a prorated
-/// invoice of 258.06 (16/31 of 500); MRR at the end of January is 1,500 with 1,000 new and 500 expansion; a
-/// downgrade credits the period's invoice; a cancellation effective 1 April ends the schedule on 31 March and shows
-/// as churn in April. A plain schedule is no subscription.
+/// Subscriptions (B154): a 1,000 a month plan from 1 January 2027 upgraded to 1,500 on 16 January, before January is
+/// invoiced: January's invoice bills 1,500 less 241.94 (15/31 of 500 at the old price); MRR at the end of January is
+/// 1,500 with 1,000 new and 500 expansion; a prorated change beyond the next invoice's period is refused; a
+/// cancellation effective 1 April ends the schedule on 31 March and shows as churn in April. A plain schedule is no
+/// subscription.
 #[tokio::test]
 async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subs").await else { return };
@@ -1393,10 +1394,14 @@ async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
                "date": "2027-01-16", "prorate": true, "reason": "More dashboards" })),
         )
         .await;
-    let inv = up["prorated_document_id"].as_str().unwrap().to_string();
-    let doc = ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
-    assert_eq!((doc["kind"].as_str(), doc["lines"][0]["unit_price"].as_str()), (Some("invoice"), Some("258.06")));
-    assert!(doc["lines"][0]["description"].as_str().unwrap().contains("16 of 31 days"));
+    assert!(up["prorated_document_id"].is_null(), "January's own invoice takes the difference: {up}");
+    let allowance = &up["subscription"]["pending"][0];
+    assert_eq!(
+        (allowance["amount"].as_str(), allowance["charge"].as_bool(), allowance["tax_category"].as_str()),
+        (Some("241.94"), Some(false), Some("S")),
+        "{up}"
+    );
+    assert!(allowance["reason"].as_str().unwrap().contains("15 of 31 days"));
     assert_eq!(up["template"]["lines"][0]["unit_price"], "1500", "the next runs bill the new plan");
     let mrr = ceo.ok("GET", &format!("{base}/reports/mrr?from=2027-01&to=2027-04"), None).await;
     let jan = &mrr["months"][0];
@@ -1404,7 +1409,7 @@ async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
         (jan["mrr"].as_str(), jan["arr"].as_str(), jan["new"].as_str(), jan["expansion"].as_str()),
         (Some("1500.00"), Some("18000.00"), Some("1000.00"), Some("500.00"))
     );
-    // A downgrade with nothing issued yet to credit.
+    // February's change while January's invoice is still to make: January's run would bill it too early.
     let (status, err) = ceo
         .call(
             "POST",
@@ -1412,7 +1417,10 @@ async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
             Some(json!({ "lines": [line("1200")], "date": "2027-02-10", "prorate": true })),
         )
         .await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("nothing_to_credit")));
+    assert_eq!(
+        (status, err["fields"]["date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("beyond_next_period"))
+    );
     // Cancelled from 1 April: the schedule ends on 31 March, April shows the churn.
     let (status, _) =
         ceo.call("POST", &format!("{base}/recurring/{id}/cancel"), Some(json!({ "date": "2027-01-01" }))).await;
@@ -1440,4 +1448,142 @@ async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
     let (status, _) =
         ceo.call("POST", &format!("{base}/recurring/{id}/change"), Some(json!({ "lines": [line("1")] }))).await;
     assert_eq!(status, StatusCode::CONFLICT, "a cancelled subscription changes no more");
+}
+
+/// The first day of the month `back` months before this one.
+fn month_start(back: i32) -> time::Date {
+    let t = today();
+    let m = t.year() * 12 + (u8::from(t.month()) as i32 - 1) - back;
+    let month = time::Month::try_from((m.rem_euclid(12) + 1) as u8).unwrap();
+    time::Date::from_calendar_date(m.div_euclid(12), month, 1).unwrap()
+}
+
+/// A monthly subscription of `lines` from `start` (`max_runs` runs at most); its id.
+async fn subscription(ceo: &mut Browser, base: &str, lines: Value, start: time::Date, max_runs: Option<u32>) -> String {
+    let cust = customer(ceo, base, "Oasis", None, "100765432100003").await;
+    let template = json!({ "kind": "invoice", "customer_id": cust, "issue_date": start.to_string(), "currency": "AED",
+                           "payment_means": "30", "transaction_flags": "00000000", "lines": lines });
+    let sub = ceo
+        .ok(
+            "POST",
+            &format!("{base}/recurring"),
+            Some(json!({ "template": template, "frequency": "monthly", "start_date": start.to_string(), "max_runs": max_runs,
+                         "subscription": { "plan": "Analytics" } })),
+        )
+        .await;
+    sub["id"].as_str().unwrap().to_string()
+}
+
+fn plan_line(price: &str, category: &str) -> Value {
+    json!({ "description": format!("Analytics {category}"), "item_type": "S", "quantity": "1", "unit_code": "C62",
+            "unit_price": price, "tax_category": category })
+}
+
+/// The invoice the run of `day` made.
+async fn run_invoice(ceo: &mut Browser, base: &str, id: &str, day: time::Date) -> Value {
+    let detail = ceo.ok("GET", &format!("{base}/recurring/{id}"), None).await;
+    let run = detail["history"].as_array().unwrap().iter().find(|h| h["run_date"] == day.to_string()).cloned();
+    let inv = run.unwrap_or_else(|| panic!("no run on {day}: {detail}"))["invoice_id"].as_str().unwrap().to_string();
+    ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await
+}
+
+/// A prorated upgrade on the 16th of a period not invoiced yet bills each day once: the period's invoice and any
+/// prorated document together come to 1,000 × 15 / N + 1,500 × (N − 15) / N, and the next period bills 1,500.
+#[tokio::test]
+async fn a_change_before_the_periods_invoice_bills_each_day_once() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subrun").await else { return };
+    let start = month_start(1);
+    let days = rust_decimal::Decimal::from(time::util::days_in_month(start.month(), start.year()));
+    let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), start, None).await;
+    let change =
+        json!({ "lines": [plan_line("1500", "S")], "date": (start + Duration::days(15)).to_string(), "prorate": true });
+    let up = ceo.ok("POST", &format!("{base}/recurring/{id}/change"), Some(change)).await;
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let first = run_invoice(&mut ceo, &base, &id, start).await;
+    let mut billed = dec(&first["totals"]["tax_exclusive"]);
+    if let Some(doc) = up["prorated_document_id"].as_str() {
+        let doc = ceo.ok("GET", &format!("{base}/invoices/{doc}"), None).await;
+        let sign = if doc["kind"] == "credit_note" { -rust_decimal::Decimal::ONE } else { rust_decimal::Decimal::ONE };
+        billed += sign * dec(&doc["totals"]["tax_exclusive"]);
+    }
+    let fifteen = rust_decimal::Decimal::from(15);
+    let owed =
+        (rust_decimal::Decimal::from(1000) * fifteen + rust_decimal::Decimal::from(1500) * (days - fifteen)) / days;
+    assert!((billed - owed).abs() <= rust_decimal::Decimal::new(1, 2), "billed {billed}, owed {owed}: {first}");
+    let next = run_invoice(&mut ceo, &base, &id, month_start(0)).await;
+    assert_eq!(dec(&next["totals"]["tax_exclusive"]), rust_decimal::Decimal::from(1500), "{next}");
+}
+
+/// A prorated change bills each VAT category at its own rate: only the zero-rated line goes up by 310 from the 16th,
+/// so the prorated invoice is zero-rated, with no VAT, even though the first line is standard-rated.
+#[tokio::test]
+async fn a_prorated_change_keeps_each_lines_vat_category() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subvat").await else { return };
+    let start = month_start(1);
+    let days = rust_decimal::Decimal::from(time::util::days_in_month(start.month(), start.year()));
+    let id =
+        subscription(&mut ceo, &base, json!([plan_line("1000", "S"), plan_line("500", "Z")]), start, Some(1)).await;
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let change = json!({ "lines": [plan_line("1000", "S"), plan_line("810", "Z")], "date": (start + Duration::days(15)).to_string(),
+                         "prorate": true });
+    let up = ceo.ok("POST", &format!("{base}/recurring/{id}/change"), Some(change)).await;
+    let doc = up["prorated_document_id"].as_str().unwrap_or_else(|| panic!("{up}"));
+    let doc = ceo.ok("GET", &format!("{base}/invoices/{doc}"), None).await;
+    let left = (rust_decimal::Decimal::from(310) * (days - rust_decimal::Decimal::from(15)) / days).round_dp(2);
+    let lines = doc["lines"].as_array().unwrap();
+    assert_eq!(
+        (lines.len(), lines[0]["tax_category"].as_str(), dec(&lines[0]["unit_price"])),
+        (1, Some("Z"), left),
+        "{doc}"
+    );
+    assert_eq!(dec(&doc["totals"]["tax_total"]), rust_decimal::Decimal::ZERO, "{doc}");
+
+    // An equal net price can still require a taxable credit and a zero-rated invoice.
+    let original = run_invoice(&mut ceo, &base, &id, start).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", original["id"].as_str().unwrap()), None).await;
+    let change = json!({ "lines": [plan_line("690", "S"), plan_line("1120", "Z")],
+        "date": (start + Duration::days(15)).to_string(), "prorate": true });
+    let mixed = ceo.ok("POST", &format!("{base}/recurring/{id}/change"), Some(change)).await;
+    for (field, kind, category) in
+        [("prorated_document_id", "invoice", "Z"), ("prorated_credit_id", "credit_note", "S")]
+    {
+        let doc = ceo.ok("GET", &format!("{base}/invoices/{}", mixed[field].as_str().unwrap()), None).await;
+        assert_eq!((&doc["kind"], &doc["lines"][0]["tax_category"]), (&json!(kind), &json!(category)));
+        assert_eq!(dec(&doc["totals"]["tax_exclusive"]), left);
+    }
+}
+
+/// A downgrade needs its period's own issued invoice, even if a later one has been issued.
+#[tokio::test]
+async fn a_downgrade_credits_the_invoice_of_its_period() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subcn").await else { return };
+    let (first, second) = (month_start(2), month_start(1));
+    let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), first, Some(2)).await;
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let jan = run_invoice(&mut ceo, &base, &id, first).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", jan["id"].as_str().unwrap()), None).await;
+    let down =
+        |from: time::Date| json!({ "lines": [plan_line("800", "S")], "date": from.to_string(), "prorate": true });
+    let path = format!("{base}/recurring/{id}/change");
+    // No third run is scheduled. Neither a credit nor a stand-alone increase belongs to it.
+    let absent = month_start(0);
+    let (status, err) = ceo.call("POST", &path, Some(down(absent))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("nothing_to_credit")));
+    let change = json!({"lines":[plan_line("1100", "S")], "date":absent.to_string(), "prorate":true});
+    assert_eq!(ceo.call("POST", &path, Some(change)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, err) = ceo.call("POST", &path, Some(down(second + Duration::days(9)))).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::CONFLICT, Some("nothing_to_credit")),
+        "the second period's invoice is a draft: never the first period's: {err}"
+    );
+    let feb = run_invoice(&mut ceo, &base, &id, second).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", feb["id"].as_str().unwrap()), None).await;
+    let up = ceo.ok("POST", &path, Some(down(first + Duration::days(15)))).await;
+    let cn = ceo.ok("GET", &format!("{base}/invoices/{}", up["prorated_document_id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (cn["kind"].as_str(), &cn["credit_note"]["original_invoice_id"]),
+        (Some("credit_note"), &jan["id"]),
+        "{cn}"
+    );
 }

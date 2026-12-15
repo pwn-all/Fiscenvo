@@ -1918,8 +1918,9 @@ async fn runs_done(st: &AppState, rid: Uuid) -> AppResult<u32> {
 pub(crate) struct RecurringRow {
     id: Uuid,
     kind: String,
-    next_run: Option<Date>,
+    pub(crate) next_run: Option<Date>,
     paused: bool,
+    updated_at: OffsetDateTime,
     pub(crate) data: RecurringData,
     created_at: OffsetDateTime,
 }
@@ -1946,44 +1947,66 @@ pub(crate) fn period_of(d: &RecurringData, date: Date) -> Option<(Date, Date)> {
     Some((run, period_end(d, run)?))
 }
 
-/// Saves a schedule's data as the app changed it (a subscription's change or cancellation), with its next run.
-pub(crate) async fn save_recurring_data(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    id: Uuid,
-    data: &RecurringData,
-) -> AppResult<()> {
-    let last: Option<Date> = sqlx::query_scalar("SELECT max(run_date) FROM recurring_runs WHERE recurring_id = $1")
-        .bind(id)
-        .fetch_one(&st.db)
-        .await?;
-    let next = next_after(data, last, runs_done(st, id).await?);
-    let mut tx = ctx.begin(&st.db).await?;
-    crate::revisions::track(&mut tx, ctx, "recurring", id, data).await?;
-    sqlx::query("UPDATE recurring SET next_run = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
-        .bind(id)
+impl RecurringRow {
+    /// Serialize schedule edits with run_once. A change computed before a run
+    /// claimed the period must be retried against the resulting invoice.
+    pub(crate) async fn lock(&self, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+        let version: Option<OffsetDateTime> =
+            sqlx::query_scalar("SELECT updated_at FROM recurring WHERE id = $1 AND company_id = $2 FOR UPDATE")
+                .bind(self.id)
+                .bind(ctx.id)
+                .fetch_optional(tx)
+                .await?;
+        if version != Some(self.updated_at) {
+            return Err(AppError::conflict("conflict", "This schedule changed. Reload and retry."));
+        }
+        Ok(())
+    }
+
+    /// A price change keeps the next date. Cancellation can also end the schedule.
+    pub(crate) async fn save_subscription(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        ctx: &CompanyCtx,
+        data: &RecurringData,
+    ) -> AppResult<()> {
+        let next =
+            self.next_run.filter(|d| data.end_date.as_deref().and_then(v::parse_date).is_none_or(|end| *d <= end));
+        crate::revisions::track(&mut *tx, ctx, "recurring", self.id, data).await?;
+        sqlx::query(
+            "UPDATE recurring SET next_run = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+        )
+        .bind(self.id)
         .bind(ctx.id)
         .bind(next)
-        .bind(seal_doc(&ctx.dek, "recurring", id, data))
-        .execute(&mut *tx)
+        .bind(seal_doc(&ctx.dek, "recurring", self.id, data))
+        .execute(tx)
         .await?;
-    tx.commit().await?;
-    Ok(())
+        Ok(())
+    }
 }
 
 pub(crate) async fn recurring_json(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     recurring_detail(st, ctx, id, "invoice").await
 }
 
-/// The latest invoice a schedule's runs made that is issued.
-pub(crate) async fn last_issued_run(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<Uuid>> {
+/// VAT Executive Regulation Art. 60(1)(g). Identify the supply by the
+/// scheduled period, even when a late invoice has a different issue date.
+pub(crate) async fn period_invoice(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    start: Date,
+) -> AppResult<Option<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT r.invoice_id FROM recurring_runs r JOIN invoices i ON i.id = r.invoice_id \
-         WHERE r.recurring_id = $1 AND i.company_id = $2 AND i.status = 'issued' ORDER BY r.run_date DESC LIMIT 1",
+         WHERE r.recurring_id = $1 AND i.company_id = $2 AND r.run_date = $3 \
+         AND i.status IN ('draft', 'issued') AND i.deleted_at IS NULL FOR UPDATE OF i",
     )
     .bind(id)
     .bind(ctx.id)
-    .fetch_optional(&st.db)
+    .bind(start)
+    .fetch_optional(tx)
     .await?)
 }
 
@@ -2025,7 +2048,7 @@ pub(crate) async fn portal_subscriptions(st: &AppState, ctx: &CompanyCtx) -> App
 
 async fn load_recurring(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>, kind: &str) -> AppResult<Vec<RecurringRow>> {
     let rows = sqlx::query(
-        "SELECT id, kind, next_run, paused, data, created_at FROM recurring WHERE company_id = $1 \
+        "SELECT id, kind, next_run, paused, data, created_at, updated_at FROM recurring WHERE company_id = $1 \
          AND ($2::uuid IS NULL OR id = $2) AND kind = $3 ORDER BY created_at DESC",
     )
     .bind(ctx.id)
@@ -2040,6 +2063,7 @@ async fn load_recurring(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>, kind:
                 id,
                 kind: r.get("kind"),
                 next_run: r.get("next_run"),
+                updated_at: r.get("updated_at"),
                 paused: r.get("paused"),
                 data: open_doc(&ctx.dek, "recurring", id, &r.get::<Vec<u8>, _>("data"))?,
                 created_at: r.get("created_at"),
@@ -2075,6 +2099,16 @@ pub(crate) async fn forecast(
                 if date > to {
                     break;
                 }
+                let amount = match &r.data.subscription {
+                    Some(sub) if !sub.adjustments_on(date).is_empty() => {
+                        let t = &r.data.template;
+                        let mut adjustments = t.adjustments.clone();
+                        adjustments.extend_from_slice(sub.adjustments_on(date));
+                        calc::compute_doc(&t.lines, &adjustments, &[], t.exchange_rate.unwrap_or(Decimal::ONE))
+                            .tax_inclusive_aed
+                    }
+                    _ => amount,
+                };
                 out.push((date + Duration::days(days.into()), amount, r.data.name.clone()));
             }
         }
@@ -2206,7 +2240,7 @@ pub async fn insert_kind(st: &AppState, ctx: &CompanyCtx, data: RecurringData, k
         let start = v::parse_date(&data.start_date).unwrap_or_else(invoices::today);
         let mrr =
             crate::subscriptions::monthly(crate::subscriptions::net(&data.template).1, &data.frequency, data.interval);
-        (sub.changes, sub.cancelled_on, sub.cancel_reason) = (Vec::new(), None, None);
+        *sub = crate::subscriptions::Subscription { plan: std::mem::take(&mut sub.plan), ..Default::default() };
         sub.record(start, mrr, None, None);
     }
     let id = Uuid::now_v7();
@@ -2249,12 +2283,10 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
         let mrr =
             crate::subscriptions::monthly(crate::subscriptions::net(&data.template).1, &data.frequency, data.interval);
         let today = invoices::today();
-        match before.data.subscription {
-            Some(old) => {
-                (sub.changes, sub.cancelled_on, sub.cancel_reason) = (old.changes, old.cancelled_on, old.cancel_reason)
-            }
-            None => sub.changes = Vec::new(),
-        }
+        *sub = crate::subscriptions::Subscription {
+            plan: std::mem::take(&mut sub.plan),
+            ..before.data.subscription.clone().unwrap_or_default()
+        };
         if sub.cancelled_on.is_none() {
             let from = v::parse_date(&data.start_date).filter(|s| *s > today).unwrap_or(today);
             sub.record(from, mrr, None, None);
@@ -2266,6 +2298,7 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
         .await?;
     let next = next_after(&data, last, runs_done(st, id).await?);
     let mut tx = ctx.begin(&st.db).await?;
+    before.lock(&mut tx, ctx).await?;
     let history = match kind {
         "bill" => "recurring_bills",
         "journal" => "recurring_journals",
@@ -2313,6 +2346,7 @@ async fn pause_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, paused: bool, kin
         r.data.last_error = None;
     }
     let mut tx = ctx.begin(&st.db).await?;
+    r.lock(&mut tx, ctx).await?;
     sqlx::query("UPDATE recurring SET paused = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
@@ -2525,6 +2559,9 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
         "journal" => run_journal(st, ctx, &mut tx, &data, date).await.map(|(id, pending)| (id, None, pending)),
         _ => {
             let mut input = data.template.clone();
+            if let Some(sub) = &data.subscription {
+                input.adjustments.extend_from_slice(sub.adjustments_on(date));
+            }
             input.issue_date = date.to_string();
             // Facts of one supply never repeat: a scrap buyer's declarations, a customs declaration, a tax-free tag.
             (input.rc_declared_on, input.customs_declaration, input.tax_free_tag) = (None, None, None);
@@ -2562,6 +2599,17 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
             return Ok(RunOutcome::Failed);
         }
     };
+    if let Some(sub) = &mut data.subscription
+        && !sub.adjustments_on(date).is_empty()
+    {
+        sub.pending.clear();
+        sub.pending_on = None;
+        sqlx::query("UPDATE recurring SET data = $2 WHERE id = $1")
+            .bind(rid)
+            .bind(seal_doc(&ctx.dek, "recurring", rid, &data))
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query("UPDATE recurring_runs SET invoice_id = $3 WHERE recurring_id = $1 AND run_date = $2")
         .bind(rid)
         .bind(date)
