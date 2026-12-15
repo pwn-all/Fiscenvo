@@ -2002,7 +2002,8 @@ the unused amount carries forward. You can submit a change to the tax even when 
 It also works out the tax losses again: a correction that turns income into a loss, or changes a loss or the losses
 used, shows the corrected losses and carries them into the next open return, even when the tax does not change. If
 a later return was already filed with the old losses, the next open return names it in a warning: it may need its
-own disclosure.
+own disclosure, which then starts from the losses that reach it now. Losses given back keep the year they arose in,
+and a year whose ownership changed by more than half passes none on.
 A second disclosure starts from the last submitted figures. When the corrected tax uses more R&D credit than a later
 filed return left, the disclosure lists that return: it needs a disclosure of its own. The same credits count when an
 error of an earlier year is corrected in a later return: the tax difference is what the earlier year would really have
@@ -2095,7 +2096,9 @@ What the computation includes:
   the same or a similar business carried on (Art. 39(1)(b)), tick the continuity box: your answer wins. A company
   whose shares are listed on a recognised stock exchange ticks **Shares listed on a Recognised Stock Exchange** in the
   Corporate Tax profile: its losses and R&D credits carry forward whoever owns it, and the question is not asked
-  (Art. 39(3));
+  (Art. 39(3)). Such a company, or one under the oversight of a UAE regulator (tick **Under the regulatory oversight
+  of a competent authority**; a bank or insurer is), pays its connected persons without the market value limit:
+  nothing is added back for them, though they are still disclosed (Art. 36(6));
 - 0% on the first AED 375,000 and 9% above;
 - for a Qualifying Free Zone Person: income classified as qualifying, non-qualifying, excluded or Qualifying IP
   income, the de minimis test (5% of revenue or AED 5 million, whichever is lower; within it all but the excluded
@@ -2148,7 +2151,13 @@ What the computation includes:
   computed as one return, with trade between members removed and the transfer pricing values recorded in each
   member's return on its dealings outside the group added. Defining a group needs the owner role in
   every member. **Mark as filed** keeps a filed group return as it was, and later years start from what it carried
-  forward. **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
+  forward. On a filed year, **Prepare a voluntary disclosure**: say what each member's taxable income before losses
+  changes by, why and when you found the error, and **Work it out**: the group's losses and each member's
+  pre-grouping losses are worked out again, with the figures before and after, the tax difference, the deadline and
+  the penalty. File it on EmaraTax, then **Record as submitted** with its reference: later years start from it. It
+  books nothing, as the group return does not: book the tax and penalty in the parent's books. If a member's own
+  return from before it joined is corrected by a disclosure, the group page says what it now brings in: update its
+  pre-grouping losses in the group's setup. **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
   common ownership, both returns open, at most what the first has left after its own use): both returns show it,
   and the receiver uses it after its own losses within 75% of its taxable income.
 

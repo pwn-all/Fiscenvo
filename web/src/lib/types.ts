@@ -1387,6 +1387,8 @@ export type CtProfile = {
 	bank_or_insurer: boolean;
 	/** Shares listed on a Recognised Stock Exchange: no ownership continuity test (Art. 39(3)). */
 	listed?: boolean;
+	/** Under the regulatory oversight of a competent authority in the UAE: no Market Value limit for Connected Persons (Art. 36(6)(b)). */
+	regulated?: boolean;
 	/** Own accounts holding interest, besides 4150 / 7150 (or the codes those roles moved to). */
 	interest_accounts: string[];
 	basis: CtBasis;

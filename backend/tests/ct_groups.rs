@@ -1613,3 +1613,262 @@ async fn the_group_return_and_its_files_carry_every_member() {
         "{files:?}"
     );
 }
+
+fn journal(date: &str, debit: &str, credit: &str, amount: &str) -> Value {
+    json!({ "date": date, "memo": "Entry", "lines": [{ "account": debit, "debit": amount }, { "account": credit, "credit": amount }] })
+}
+
+/// A browser of a new owner on the test database, with the database.
+async fn owner(prefix: &str) -> Option<(Browser, sqlx::PgPool)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &format!("{prefix}-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
+    Some((b, db))
+}
+
+/// A voluntary disclosure of a filed group return (Tax Procedures Law Art. 10) works the group's losses and each
+/// member's pre-grouping losses out again (CT Law Art. 37, 42(3); MD 301/2024 Art. 7): 2025 filed on 1,200,000 (the
+/// Subsidiary's 200,000 using 200,000 of its 500,000 pre-grouping losses), corrected by +400,000 for the Parent and
+/// -150,000 for the Subsidiary (1,450,000), is taxed on 1,400,000 (92,250, 36,000 more), the Subsidiary using 50,000;
+/// 2026 then starts from the 450,000 it has left, not 300,000. A member's own disclosure from before it joined is
+/// reported against what is declared for it.
+#[tokio::test]
+async fn a_group_return_is_corrected_by_a_voluntary_disclosure() {
+    let Some((mut ceo, _)) = owner("ctg-vd").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    // The Subsidiary's own 2024 return, filed with a loss of 500,000, later corrected to 600,000.
+    let s24 = format!("/api/companies/{s}/filings/ct/2024-01-01");
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/ledger/journals"),
+        Some(journal("2024-06-30", "6300", "1010", "500000")),
+    )
+    .await;
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{s24}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{s24}/approve"), None).await;
+    ceo.ok("POST", &format!("{s24}/mark-filed"), Some(json!({ "reference": "CT-S-24", "filed_at": "2025-09-01" })))
+        .await;
+    for (date, debit, credit, amount, cid) in [
+        ("2025-03-31", "1010", "4000", "1000000", &p),
+        ("2025-03-31", "1010", "4000", "200000", &s),
+        ("2026-03-31", "1010", "4000", "1000000", &s),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, debit, credit, amount)))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let tg = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "500000" } });
+    ceo.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    let report = format!("/api/groups/{gid}/corporate-tax");
+    let vd = format!("{report}/disclosures");
+    let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(
+        (r25["result"]["pre_grouping_used"].as_str(), r25["result"]["tax"].as_str()),
+        (Some("200000.00"), Some("56250.00")),
+        "{}",
+        r25["result"]
+    );
+    assert_eq!(r25["pre_grouping_changed"], json!([]));
+    let body = |rows: Value, on: &str| {
+        json!({ "start": "2025-01-01", "rows": rows, "reason": "Sales booked to the wrong member",
+                                               "aware_on": "2026-11-20", "submitted_on": on, "reference": format!("VD-G-{on}") })
+    };
+    let rows =
+        json!([{ "company": p, "amount": "400000" }, { "company": s, "amount": "-150000", "note": "Duplicate sale" }]);
+    // Only a return marked filed is disclosed.
+    let (status, err) = ceo.call("POST", &format!("{vd}?preview=true"), Some(body(rows.clone(), "2026-12-01"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_filed")), "{err}");
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    let other = json!([{ "company": uuid::Uuid::now_v7(), "amount": "1" }]);
+    let (status, err) = ceo.call("POST", &format!("{vd}?preview=true"), Some(body(other, "2026-12-01"))).await;
+    assert_eq!((status, err["fields"]["rows.0.company"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+
+    let seen = ceo.ok("POST", &format!("{vd}?preview=true"), Some(body(rows.clone(), "2026-12-01"))).await;
+    let figures = |f: &Value| {
+        [
+            "/income_before_losses",
+            "/ct_result/pre_grouping_used",
+            "/losses/carried_forward",
+            "/taxable_income",
+            "/tax_due",
+        ]
+        .map(|p| f.pointer(p).and_then(Value::as_str).unwrap_or("-").to_string())
+    };
+    assert_eq!(figures(&seen["before"]), ["1200000.00", "200000.00", "0.00", "1000000.00", "56250.00"]);
+    assert_eq!(
+        figures(&seen["after"]),
+        ["1450000.00", "50000.00", "0.00", "1400000.00", "92250.00"],
+        "{}",
+        seen["after"]
+    );
+    // Due 30 September 2026, disclosed 1 December: three months or part at 1%.
+    assert_eq!(
+        (seen["difference"].as_str(), seen["route"].as_str(), seen["penalty"]["amount"].as_str()),
+        (Some("36000.00"), Some("required"), Some("1080.00"))
+    );
+    assert_eq!(seen["lines"][1]["pre_grouping_used"], "50000.00");
+    // A preview records nothing; the submission needs its reference.
+    assert_eq!(ceo.ok("GET", &report, None).await["result"]["pre_grouping_used"], "300000.00");
+    let mut missing = body(rows.clone(), "2026-12-01");
+    missing["reference"] = json!(" ");
+    let (status, err) = ceo.call("POST", &vd, Some(missing)).await;
+    assert_eq!((status, err["fields"]["reference"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let recorded = ceo.ok("POST", &vd, Some(body(rows, "2026-12-01"))).await;
+    assert_eq!(
+        (recorded["submitted_on"].as_str(), recorded["difference"].as_str()),
+        (Some("2026-12-01"), Some("36000.00"))
+    );
+
+    // 2026 starts from the Subsidiary's 450,000 left: 75% of its 1,000,000 has room for all of it.
+    let r26 = ceo.ok("GET", &report, None).await;
+    assert_eq!(
+        (r26["result"]["pre_grouping_used"].as_str(), r26["result"]["taxable_income"].as_str()),
+        (Some("450000.00"), Some("550000.00")),
+        "{}",
+        r26["result"]
+    );
+    assert_eq!(r26["losses_changed"], json!([]));
+    // The filed return shows its disclosure; it stays filed; the next disclosure starts from this one, in order.
+    let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r25["disclosures"][0]["reference"], "VD-G-2026-12-01", "{}", r25["disclosures"]);
+    assert_eq!(r25["result"]["tax"], "56250.00", "the return as filed");
+    let (status, err) = ceo.call("DELETE", &format!("{report}/filed?start=2025-01-01"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("disclosed")));
+    let back = json!([{ "company": p, "amount": "-400000" }]);
+    let (status, err) = ceo.call("POST", &vd, Some(body(back.clone(), "2026-11-30"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("disclosure_order")));
+    let seen = ceo.ok("POST", &format!("{vd}?preview=true"), Some(body(back, "2026-12-02"))).await;
+    assert_eq!(figures(&seen["before"])[4], "92250.00");
+    assert_eq!(figures(&seen["after"])[..2], ["1050000.00", "50000.00"]);
+
+    // The Subsidiary's own 2024 return, disclosed: it brings 600,000 into the group, 500,000 is declared.
+    let d = ceo
+        .ok(
+            "POST",
+            &format!("{s24}/disclosures"),
+            Some(json!({ "rows": [{ "box": "taxable_income", "amount": "-100000" }], "reason": "Costs left out",
+                         "aware_on": "2026-12-01" })),
+        )
+        .await;
+    let did = d["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("/api/companies/{s}/disclosures/{did}/approve"), None).await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/disclosures/{did}/submit"),
+        Some(json!({ "reference": "VD-S-24", "submitted_on": "2026-12-01" })),
+    )
+    .await;
+    let r26 = ceo.ok("GET", &report, None).await;
+    assert_eq!(
+        r26["pre_grouping_changed"],
+        json!([{ "company": s, "declared": "500000.00", "corrected": "600000.00" }])
+    );
+}
+
+/// An R&D Tax Credit claimed in a group return filed after its due date is not considered unless the FTA accepted the
+/// late claim (Cabinet Decision 215/2025 Art. 9(3)). The Parent's short first Tax Period (January 2026, due 2 November
+/// 2026) is set in the database: the API keeps a first period to 6-18 months.
+#[tokio::test]
+async fn a_late_rd_claim_in_a_group_return_needs_the_ftas_acceptance() {
+    let Some((mut ceo, db)) = owner("ctg-rd").await else { return };
+    let p = company(&mut ceo, "Falcon Labs LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    sqlx::query(
+        "UPDATE companies SET ct_first_period_start = '2026-01-01', ct_first_period_end = '2026-01-31' WHERE id = $1::uuid",
+    )
+    .bind(&p)
+    .execute(&db)
+    .await
+    .unwrap();
+    let base = format!("/api/companies/{p}");
+    let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+    let project = json!({ "name": "Solid-state cells", "billing": "non_billable", "members": [{ "user_id": me, "cost_rate": "500" }],
+                          "rd": { "council_ref": "ERDC-2026-0042", "approved_on": "2026-01-01" } });
+    let pid = ceo.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].as_str().unwrap().to_string();
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    let claim = |late: bool| {
+        json!({ "adjustments": {}, "ct": { "rd": { "staff": "2", "accepted_late": late,
+        "projects": [{ "project_id": pid, "consumables": "600000" }] } } })
+    };
+    ceo.ok("PUT", &ct, Some(claim(false))).await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Labs", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let tg = json!({ "parent": p, "effective_from": "2026-01-01", "ownership": { s.clone(): "100" } });
+    ceo.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    let report = format!("/api/groups/{gid}/corporate-tax");
+    let r = ceo.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(
+        (r["period"]["end"].as_str(), r["period"]["due"].as_str(), r["result"]["rd"]["credit"].as_str()),
+        (Some("2026-01-31"), Some("2026-11-02"), Some("90000.00")),
+        "{}",
+        r["result"]
+    );
+    let filed = json!({ "start": "2026-01-01", "filed_on": "2026-12-01", "reference": "CT-G-26" });
+    let (status, err) = ceo.call("POST", &format!("{report}/filed"), Some(filed.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("rd_claim_late")), "{err}");
+    // Filed by the due date, the claim stands as it is.
+    let on_time = json!({ "start": "2026-01-01", "filed_on": "2026-11-02", "reference": "CT-G-26" });
+    ceo.ok("POST", &format!("{report}/filed"), Some(on_time)).await;
+    ceo.ok("DELETE", &format!("{report}/filed?start=2026-01-01"), None).await;
+    // The FTA accepted the late claim (confirmed in the member's return): the group return is marked filed with it.
+    ceo.ok("PUT", &ct, Some(claim(true))).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(filed)).await;
+    let r = ceo.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(
+        (r["filed"]["reference"].as_str(), r["result"]["rd"]["credit"].as_str()),
+        (Some("CT-G-26"), Some("90000.00"))
+    );
+}
+
+/// Art. 36(6): Clause 1, which limits what is paid to a Connected Person to its Market Value, does not apply to a company
+/// whose shares are listed on a Recognised Stock Exchange nor to one under the regulatory oversight of a competent
+/// authority in the State: the 50,000 paid above Market Value is not added back, a manual add-back is dropped with a
+/// warning, and the payments are still disclosed.
+#[tokio::test]
+async fn listed_or_regulated_companies_pay_connected_persons_without_the_market_value_limit() {
+    let Some((mut ceo, _)) = owner("ctg-36").await else { return };
+    let a = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let base = format!("/api/companies/{a}");
+    spend(&mut ceo, &a, "2026-04-02", "600000", "Falasi Consulting LLC", Some("100888999000003")).await;
+    let parties = json!({ "parties": [{ "name": "Falasi Consulting LLC", "trn": "100888999000003", "country": "AE",
+                                         "connected_person": true, "basis": "related_to_owner_or_director" }] });
+    let party = ceo.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await["related_parties"][0]
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    let values = json!({ "tp_values": { format!("{party}:connected"): { "market_expenditure": "550000" } } });
+    ceo.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+    let seen = |f: &Value| {
+        let tp = &f["ct"]["transfer_pricing"];
+        (
+            tp["upward"].as_str().unwrap_or("0").to_string(),
+            tp["connected_required"].as_bool(),
+            f["ct"]["add_backs"]["transfer_pricing"].clone(),
+        )
+    };
+    let f = ceo.ok("GET", &ct, None).await;
+    assert_eq!(seen(&f), ("50000.00".into(), Some(true), json!("50000.00")), "{}", f["ct"]["transfer_pricing"]);
+    for flag in ["listed", "regulated"] {
+        let mut profile = ceo.ok("GET", &format!("{base}/ct-profile"), None).await;
+        profile[flag] = json!(true);
+        ceo.ok("PUT", &format!("{base}/ct-profile"), Some(profile.clone())).await;
+        let f = ceo.ok("PUT", &ct, Some(json!({ "adjustments": { "connected_excess": "10000" }, "ct": {} }))).await;
+        assert_eq!(seen(&f), ("0".into(), Some(true), Value::Null), "{flag}: {}", f["ct"]["transfer_pricing"]);
+        assert_eq!(f["ct"]["add_backs"]["connected_excess"], "0.00", "{flag}");
+        assert!(has_check(&f, "ct_connected_excess_exempt") && !has_check(&f, "ct_connected_persons_review"), "{flag}");
+        profile[flag] = json!(false);
+        ceo.ok("PUT", &format!("{base}/ct-profile"), Some(profile)).await;
+    }
+    let f = ceo.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["add_backs"]["connected_excess"], "10000.00", "unlisted and unregulated: the add-back counts");
+}

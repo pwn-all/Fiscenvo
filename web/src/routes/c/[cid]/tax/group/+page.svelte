@@ -10,7 +10,7 @@
 	import { decimalInput } from '#lib/calc.ts';
 	import Modal from '#lib/components/Modal.svelte';
 	import type { Group } from '#lib/reporting.ts';
-	import { memberRow, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
+	import { memberRow, type GroupDisclosureView, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
 	import { page } from '$app/state';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -153,6 +153,49 @@
 		}
 	}
 
+	// --- A voluntary disclosure of a filed group return: worked out, then recorded as submitted (TPL Art. 10) ------
+	type VdRow = { company: string; amount: string; note: string };
+	let vd = $state<{ rows: VdRow[]; reason: string; aware_on: string; audit_notified: boolean; submitted_on: string; reference: string; view: GroupDisclosureView | null } | null>(null);
+	let vdErrs = $state<Record<string, string>>({});
+	let vdBusy = $state(false);
+	function openDisclosure() {
+		vd = { rows: [{ company: group?.tax_group?.parent ?? '', amount: '', note: '' }], reason: '', aware_on: today(), audit_notified: false, submitted_on: today(), reference: '', view: null };
+		vdErrs = {};
+	}
+	async function disclose(e: SubmitEvent, record: boolean) {
+		e.preventDefault();
+		if (!vd) return;
+		vdErrs = {};
+		vdBusy = true;
+		const body = { ...vd, start, view: undefined, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', note: r.note.trim() })) };
+		try {
+			const view = await post<GroupDisclosureView>(`/api/groups/${selected}/corporate-tax/disclosures${record ? '' : '?preview=true'}`, body);
+			if (!record) vd.view = view;
+			else {
+				vd = null;
+				toast(t('tg.vd_recorded'));
+				await loadReport(selected, start);
+			}
+		} catch (err) {
+			vdErrs = fieldErrors(err);
+			if (vd && Object.keys(vdErrs).some((k) => !['reference', 'submitted_on'].includes(k))) vd.view = null;
+			toastError(err);
+		} finally {
+			vdBusy = false;
+		}
+	}
+	const vdLines = (x: GroupDisclosureView) =>
+		[
+			['ct.income_before_losses', x.before.income_before_losses, x.after.income_before_losses],
+			['ct.loss.used', x.before.losses.used, x.after.losses.used],
+			['tg.of_which_pre', x.before.ct_result.pre_grouping_used, x.after.ct_result.pre_grouping_used],
+			['ct.loss.created', x.before.losses.created, x.after.losses.created],
+			['ct.loss.carried_forward', x.before.losses.carried_forward, x.after.losses.carried_forward],
+			['ct.taxable_income', x.before.taxable_income, x.after.taxable_income],
+			['ct.tax_due', x.before.tax_due, x.after.tax_due],
+			['ct.payable', x.before.payable, x.after.payable]
+		] as const;
+
 	// --- Tax Losses moved between two companies of the group (CT Law Art. 38) ------------------------------------
 	type Transfer = { from: string; to: string; amount: string; ownership: string };
 	let ltStart = $state(`${new Date().getFullYear()}-01-01`);
@@ -293,6 +336,10 @@
 						<div class="alert warn">{t('tg.mismatch', { seller: report.members[m.seller]?.name ?? '', buyer: report.members[m.buyer]?.name ?? '', amount: money(m.difference) })}</div>
 					{/each}
 					{#if report.result.warnings.includes('sbr_available')}<div class="alert">{t('tg.sbr_available')}</div>{/if}
+					{#if report.losses_changed?.length}<div class="alert warn" role="status">{t('tg.losses_changed', { periods: report.losses_changed.map(date).join(', ') })}</div>{/if}
+					{#each report.pre_grouping_changed ?? [] as x (x.company)}
+						<div class="alert warn" role="status">{t('tg.pre_grouping_changed', { name: companyName(x.company), amount: money(x.corrected), declared: money(x.declared) })}</div>
+					{/each}
 				{/if}
 
 				<section class="card flush" class:dim={loading} aria-busy={loading}>
@@ -367,6 +414,28 @@
 						<div class="skeleton" style="height: 240px"></div>
 					{/if}
 				</section>
+				{#if report?.filed}
+					<section class="card stack">
+						<div class="row between wrap">
+							<h2>{t('vd.title')}</h2>
+							<button class="btn sm" onclick={openDisclosure}><Icon name="edit" size={16} />{t('vd.prepare')}</button>
+						</div>
+						<p class="small muted">{t('tg.vd_hint')}</p>
+						{#if report.disclosures?.length}
+							<ul class="list">
+								{#each report.disclosures as x, i (i)}
+									<li class="stack tight">
+										<span class="row between wrap"><strong dir="ltr">{x.reference}</strong><span class="small muted">{t('vd.submitted_on')}: {date(x.submitted_on ?? '')}</span></span>
+										<span class="small">{t('vd.difference')}: <span class="num">{money(x.difference)}</span> · {t('vd.penalty')}: <span class="num">{money(x.penalty.amount)}</span> · {t('ct.loss.carried_forward')}: <span class="num">{money(x.after.losses.carried_forward)}</span></span>
+										<span class="small muted">{x.reason}</span>
+									</li>
+								{/each}
+							</ul>
+						{:else}
+							<p class="small muted">{t('vd.none')}</p>
+						{/if}
+					</section>
+				{/if}
 				{#if report?.schedule && report.tax_summary}
 					<CtEmaraTax schedule={report.schedule} summary={report.tax_summary} audit={{ required: !!report.audit?.required, reasons: report.audit?.required ? ['tax_group'] : [], audited: report.audit?.audited }} />
 				{/if}
@@ -423,7 +492,86 @@
 	{/if}
 </Modal>
 
+<Modal open={!!vd} onclose={() => (vd = null)} title={t('vd.new_title')}>
+	{#if vd && !vd.view}
+		<form class="stack" onsubmit={(e) => disclose(e, false)} novalidate>
+			<p class="small muted">{t('tg.vd_rows_hint')}</p>
+			{#each vd.rows as r, i (i)}
+				<div class="stack tight vd-row">
+					<div class="grid c2">
+						<Field id="tgvd-co-{i}" label={t('tg.member')} bind:value={r.company} options={(group?.companies ?? []).map((c) => ({ value: c, label: companyName(c) }))} error={vdErrs[`rows.${i}.company`]} />
+						<Field id="tgvd-amount-{i}" label={t('tg.vd_amount')} bind:value={r.amount} inputmode="decimal" dir="ltr" error={vdErrs[`rows.${i}.amount`]} />
+					</div>
+					<Field id="tgvd-note-{i}" label={t('vd.note')} bind:value={r.note} optional maxlength={300} error={vdErrs[`rows.${i}.note`]} />
+					{#if vd.rows.length > 1}<div><button type="button" class="btn sm ghost" onclick={() => vd!.rows.splice(i, 1)}>{t('common.delete')}</button></div>{/if}
+				</div>
+			{/each}
+			{#if vdErrs.rows}<span class="err" role="alert">{tc('v', vdErrs.rows)}</span>{/if}
+			<div><button type="button" class="btn sm" onclick={() => vd!.rows.push({ company: group?.tax_group?.parent ?? '', amount: '', note: '' })}>{t('tg.vd_add')}</button></div>
+			<Field id="tgvd-reason" label={t('vd.reason')} type="textarea" rows={3} bind:value={vd.reason} maxlength={2000} error={vdErrs.reason} />
+			<Field id="tgvd-aware" label={t('vd.aware_on')} type="date" bind:value={vd.aware_on} error={vdErrs.aware_on} />
+			<label class="check"><input type="checkbox" bind:checked={vd.audit_notified} /><span>{t('vd.audit')}</span></label>
+			<p class="small muted">{t('vd.audit_hint')}</p>
+			<div class="row end">
+				<button type="button" class="btn ghost" onclick={() => (vd = null)}>{t('common.cancel')}</button>
+				<button class="btn primary" type="submit" disabled={vdBusy}>{vdBusy ? t('common.loading') : t('tg.vd_check')}</button>
+			</div>
+		</form>
+	{:else if vd?.view}
+		{@const x = vd.view}
+		<form class="stack" onsubmit={(e) => disclose(e, true)} novalidate>
+			<div class="vd-grid">
+				<span class="blank"></span><span class="small muted num">{t('vd.before')}</span><span class="small muted num">{t('vd.after')}</span>
+				{#each vdLines(x) as [key, before, after] (key)}
+					<span class="lbl">{t(key)}</span><span class="num">{money(before)}</span><span class="num">{money(after)}</span>
+				{/each}
+			</div>
+			<dl class="ct">
+				<dt class="strong">{t('vd.difference')}</dt><dd class="num strong">{money(x.difference)}</dd>
+				<dt>{t('vd.deadline')}</dt><dd>{date(x.deadline)}</dd>
+				<dt>{t('vd.penalty')}</dt><dd>{t('vd.penalty_line', { months: x.penalty.months, audit: x.penalty.audit ? t('vd.penalty_audit') : '', amount: money(x.penalty.amount) })}</dd>
+			</dl>
+			<p class="small">{tc('vd.route', x.route)}</p>
+			<p class="small muted">{t('tg.vd_books')}</p>
+			<div class="grid c2">
+				<Field id="tgvd-ref" label={t('vd.reference')} bind:value={vd.reference} maxlength={60} dir="ltr" error={vdErrs.reference} />
+				<Field id="tgvd-on" label={t('vd.submitted_on')} type="date" bind:value={vd.submitted_on} error={vdErrs.submitted_on} />
+			</div>
+			<div class="row between wrap">
+				<button type="button" class="btn ghost" onclick={() => (vd!.view = null)}>{t('tg.vd_edit')}</button>
+				<button class="btn primary" type="submit" disabled={vdBusy}>{vdBusy ? t('common.loading') : t('vd.submit')}</button>
+			</div>
+		</form>
+	{/if}
+</Modal>
+
 <style>
+	.vd-row {
+		padding-block-end: var(--s2);
+		border-block-end: 1px solid var(--border);
+	}
+	.vd-grid {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto auto;
+		gap: 8px var(--s2);
+		align-items: baseline;
+	}
+	.vd-grid .num {
+		white-space: nowrap;
+	}
+	/* Narrow: each label on its own line above its two amounts. */
+	@media (max-width: 560px) {
+		.vd-grid {
+			grid-template-columns: 1fr 1fr;
+		}
+		.vd-grid .blank {
+			display: none;
+		}
+		.vd-grid .lbl {
+			grid-column: 1 / -1;
+			margin-block-start: 6px;
+		}
+	}
 	.back {
 		display: inline-block;
 		margin-block-end: var(--s2);

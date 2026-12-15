@@ -385,6 +385,17 @@ pub struct Schedule {
     pub downward_pending: Decimal,
 }
 
+impl Schedule {
+    /// A person Art. 36(6) takes out of Clause 1 (`Profile::connected_limit_exempt`): what it pays a Connected Person is
+    /// not limited to Market Value, so nothing is added back; the payments are still disclosed (16.2).
+    pub fn without_connected_limit(&mut self) {
+        for c in &mut self.connected {
+            self.upward -= c.upward;
+            c.upward = Decimal::ZERO;
+        }
+    }
+}
+
 /// Values are gross: a credit note reduces its own direction, and income and expenditure add up.
 pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpValue>) -> Schedule {
     let party = |id: Uuid| parties.iter().find(|p| p.id == id);

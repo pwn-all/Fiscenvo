@@ -548,6 +548,14 @@ pub struct Result {
     pub losses_forfeited: Decimal,
     /// Pool to carry into the next period.
     pub losses_after: Vec<LossBlock>,
+    /// The pool brought in, by the period each loss arose in: a disclosure gives back what the period used with its
+    /// dates (`brought_in`). Results before it was kept leave it out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub losses_brought_in: Vec<LossBlock>,
+    /// Ownership continuity failed (Art. 39): nothing carried in passes this period, a loss restored since neither.
+    /// Always written, so a result from before it is told apart (`filings::ct_result`).
+    #[serde(default)]
+    pub continuity_failed: bool,
     pub taxable_income: Decimal,
     pub zero_rate_band: Decimal,
     pub tax: Decimal,
@@ -738,11 +746,13 @@ pub fn compute(inp: &Input) -> Result {
 
     let pool: Decimal = inp.losses.iter().map(|l| l.amount).sum();
     out.losses_available = round2(pool);
+    out.losses_brought_in = inp.losses.iter().filter(|l| l.amount > Decimal::ZERO).cloned().collect();
     let band = out.zero_rate_band;
     let tax_on = |ti: Decimal| round2((ti - band).max(Decimal::ZERO) * Decimal::new(9, 2));
 
     // 5. Losses and tax.
     let continuity = inp.loss_continuity || inp.listed || inp.entity == Entity::NaturalPerson;
+    out.continuity_failed = !continuity;
     let a = apply_losses(
         inp.losses.clone(),
         continuity,
@@ -954,15 +964,34 @@ pub(crate) fn rd_shortfall(r: &Result, carried: &RdCarry) -> Decimal {
     round2((s.used - available).max(Decimal::ZERO))
 }
 
+/// The pool a filed Tax Period ending `end` brought in, by the period each loss arose in: as recorded, or for a result
+/// that did not keep it, what it still carries out (its own loss aside) and the rest dated from the start of Corporate
+/// Tax, the strictest continuity test.
+pub(crate) fn brought_in(r: &Result, end: Date) -> Vec<LossBlock> {
+    if !r.losses_brought_in.is_empty() || r.losses_available.is_zero() {
+        return r.losses_brought_in.clone();
+    }
+    let mut pool: Vec<LossBlock> = r.losses_after.iter().filter(|b| b.origin_end != end).cloned().collect();
+    let gone = r.losses_available - pool.iter().map(|b| b.amount).sum::<Decimal>();
+    if gone > Decimal::ZERO {
+        pool.push(LossBlock { origin_end: sbr_window().0, amount: gone });
+    }
+    pool
+}
+
 /// A filed Tax Period's loss relief worked out again with its taxable income before losses changed by `change` (a
-/// voluntary disclosure, `disclosures::corrected`), as `compute` does it: the losses its return brought in, received
-/// and transferred stay; the loss of the period, the losses used within 75% (Art. 37(2), (4)) and those carried out
-/// follow. Under Small Business Relief taxable income stays nil and no loss is used or created (Art. 21(2)(d)). The tax
-/// is the caller's.
-// shortcut: a filed result keeps no dates for the losses it used up; given back, they are dated from the start of
-// Corporate Tax (the strictest continuity test). Only the oldest period `filings::ct_figures` replays hands them on so;
-// the others pass the exact blocks through (`losses_through`).
-pub(crate) fn relieve_again(r: &Result, change: Decimal, end: Date) -> Result {
+/// voluntary disclosure, `disclosures::corrected`), as `compute` does it, from the losses brought in (`pool`: its own,
+/// `brought_in`, or what a disclosure of an earlier period left it) and a Tax Group's members' pre-grouping losses
+/// usable (`pre_grouping`): the losses received and transferred stay; the loss of the period, the losses used within 75%
+/// (Art. 37(2), (4)) and those carried out follow. Under Small Business Relief taxable income stays nil and no loss is
+/// used or created (Art. 21(2)(d)). The tax is the caller's.
+pub(crate) fn relieve_again(
+    r: &Result,
+    change: Decimal,
+    end: Date,
+    pool: Vec<LossBlock>,
+    pre_grouping: Decimal,
+) -> Result {
     let mut out = r.clone();
     if !r.taxable_person {
         return out;
@@ -975,18 +1004,20 @@ pub(crate) fn relieve_again(r: &Result, change: Decimal, end: Date) -> Result {
         r.taxable_income + r.losses_used + r.losses_received - r.loss_created
     };
     let before = round2(before + change);
-    // What it brought in and still carries out (its own loss aside); the rest it used or transferred.
-    let mut pool: Vec<LossBlock> = r.losses_after.iter().filter(|b| b.origin_end != end).cloned().collect();
-    let gone = r.losses_available - r.losses_forfeited - pool.iter().map(|b| b.amount).sum::<Decimal>();
-    if gone > Decimal::ZERO {
-        pool.push(LossBlock { origin_end: sbr_window().0, amount: gone });
-    }
     let received = r.losses_received + r.losses_received_unused;
-    let continuity = r.losses_forfeited.is_zero();
-    let a = apply_losses(pool, continuity, r.pre_grouping_used, received, r.losses_transferred, end, before);
+    let continuity = !r.continuity_failed && r.losses_forfeited.is_zero();
+    let a = apply_losses(pool.clone(), continuity, pre_grouping, received, r.losses_transferred, end, before);
     out.income_before_losses = before;
+    // What the pool lost to continuity follows the pool; a Tax Group's pre-grouping losses lost are the caller's.
+    let lost = if continuity { Decimal::ZERO } else { r.losses_available };
+    out.losses_forfeited = r.losses_forfeited - lost + a.forfeited;
+    out.losses_available = round2(pool.iter().map(|b| b.amount).sum());
+    out.losses_brought_in = pool;
     if r.sbr_applied {
         out.tax_without_sbr = Some(round2((a.taxable - r.zero_rate_band).max(Decimal::ZERO) * RATE));
+        if continuity {
+            out.losses_after = out.losses_brought_in.clone();
+        }
     } else {
         (out.taxable_income, out.losses_used, out.pre_grouping_used, out.loss_created) =
             (a.taxable, a.used, a.pre, a.created);
@@ -998,12 +1029,12 @@ pub(crate) fn relieve_again(r: &Result, change: Decimal, end: Date) -> Result {
 
 /// The losses a filed Tax Period ending `end` carries out when what it carried in (`carried`) changed after it was
 /// filed (a disclosure of an earlier period): it used and transferred what its return did, oldest first, and adds its
-/// own loss (Art. 37(4), 38(2)(c)); a pool lost to continuity stays lost (Art. 39). `false` when its return no longer
+/// own loss (Art. 37(4), 38(2)(c)); when its continuity failed nothing carried in passes it, even with nothing lost then
+/// (Art. 39). `false` when its return no longer
 /// adds up: it used or transferred more than is now there, or used less than the 75% it now had to (Art. 37(2), (4));
 /// that return needs its own disclosure.
-// shortcut: a return whose continuity failed with nothing carried in passes a loss restored since through.
 pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (Vec<LossBlock>, bool) {
-    if !r.losses_forfeited.is_zero() {
+    if r.continuity_failed || !r.losses_forfeited.is_zero() {
         return (r.losses_after.clone(), true);
     }
     let take = |pool: &mut Vec<LossBlock>, mut left: Decimal| {
@@ -1247,6 +1278,10 @@ pub struct Profile {
     /// apply (Art. 39(3); MD 24/2026 Art. 5(2)).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub listed: bool,
+    /// Subject to the regulatory oversight of a competent authority in the State (Art. 36(6)(b)), as the user judges it;
+    /// a bank or insurer is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub regulated: bool,
     /// Codes of the company's own accounts that hold interest income or expense, besides the accounts kept for those
     /// roles (`ledger::ROLE_ACCOUNTS`), e.g. a "Loan interest" account brought over from another app.
     pub interest_accounts: Vec<String>,
@@ -1294,6 +1329,15 @@ pub struct Realisation {
 
 pub const REALISATION_OPTIONS: [&str; 2] = ["fair_value", "capital_account"];
 
+impl Profile {
+    /// Art. 36(6)(a)-(b): Clause 1, which limits what is paid to a Connected Person to its Market Value, does not apply to
+    /// a person whose shares are traded on a Recognised Stock Exchange or one under the regulatory oversight of a
+    /// competent authority in the State (a bank or insurer is). No Cabinet Decision under (c) was found.
+    pub fn connected_limit_exempt(&self) -> bool {
+        self.listed || self.regulated || self.bank_or_insurer
+    }
+}
+
 impl Default for Profile {
     fn default() -> Self {
         Self {
@@ -1305,6 +1349,7 @@ impl Default for Profile {
             exemption: None,
             bank_or_insurer: false,
             listed: false,
+            regulated: false,
             interest_accounts: vec![],
             basis: Basis::Accrual,
             opening_losses: vec![],
@@ -2515,21 +2560,31 @@ mod tests {
             for change in ["-3000000", "-800000", "-100000", "0", "250000", "4000000"] {
                 let mut j = i.clone();
                 j.accrual.accounting_income += d(change);
-                let again = relieve_again(&filed, d(change), e27);
-                assert_eq!(figures(&again), figures(&compute(&j)), "{income} {change}");
-                assert_eq!(relieve_again(&again, -d(change), e27).taxable_income, filed.taxable_income);
+                let again = relieve_again(&filed, d(change), e27, brought_in(&filed, e27), Decimal::ZERO);
+                let want = compute(&j);
+                assert_eq!(figures(&again), figures(&want), "{income} {change}");
+                assert_eq!(again.losses_after, want.losses_after, "the losses given back keep their dates");
+                let back = relieve_again(&again, -d(change), e27, brought_in(&again, e27), Decimal::ZERO);
+                assert_eq!(back.taxable_income, filed.taxable_income);
             }
         }
-        // 1,000,000 filed used 750,000 of the 800,000; -900,000 gives back 675,000 of it, dated from CT's start.
+        // 1,000,000 filed used 750,000 of the 800,000; -900,000 gives back 675,000 of it: 225,000 of 2025 (75,000 used
+        // now) and the 450,000 of 2026, with their dates. A result that did not record its pool dates them from CT's start.
         let mut i = input(s27, e27, "1000000", "5000000");
         i.losses = pool.clone();
-        let again = relieve_again(&compute(&i), d("-900000"), e27);
+        let filed = compute(&i);
+        let block = |y: i32, a: &str| LossBlock { origin_end: date(y, Month::December, 31), amount: d(a) };
+        let again = relieve_again(&filed, d("-900000"), e27, brought_in(&filed, e27), Decimal::ZERO);
+        assert_eq!(again.losses_after, [block(2025, "225000.00"), block(2026, "500000")]);
+        let old = Result { losses_brought_in: vec![], ..filed };
+        let again = relieve_again(&old, d("-900000"), e27, brought_in(&old, e27), Decimal::ZERO);
+        let given_back = LossBlock { origin_end: sbr_window().0, amount: d("675000.00") };
+        assert_eq!(again.losses_after, [given_back, block(2026, "50000")]);
+        // The pool a disclosure of an earlier period left it: 500,000 of 2026 instead of the 800,000 filed.
+        let again = relieve_again(&old, Decimal::ZERO, e27, vec![block(2026, "500000")], Decimal::ZERO);
         assert_eq!(
-            again.losses_after,
-            [
-                LossBlock { origin_end: sbr_window().0, amount: d("675000.00") },
-                LossBlock { origin_end: date(2026, Month::December, 31), amount: d("50000") },
-            ]
+            (again.losses_available, again.losses_used, again.taxable_income, again.losses_after),
+            (d("500000.00"), d("500000.00"), d("500000.00"), vec![])
         );
     }
 
@@ -2558,6 +2613,9 @@ mod tests {
             ([block("400000"), vec![own.clone()]].concat(), true)
         );
         l.loss_continuity = false;
+        assert_eq!(losses_through(&compute(&l), &block("400000"), e27), (vec![own.clone()], true));
+        // Continuity failed with nothing carried in: a loss restored since does not pass either (Art. 39).
+        l.losses = vec![];
         assert_eq!(losses_through(&compute(&l), &block("400000"), e27), (vec![own], true));
     }
 

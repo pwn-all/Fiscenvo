@@ -267,12 +267,14 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - The 0%/9% bands, a first Tax Period of 6–18 months, and natural persons above AED 1M.
   - **Tax Groups**: a parent and its 95% subsidiaries computed as one return, intra-group trade
     removed, one 0% band, group and pre-grouping losses, with a per-member breakdown; a filed group return keeps
-    what it carried forward, so no loss is dropped however old. **Tax Losses moved between group companies**
+    what it carried forward, so no loss is dropped however old, and is corrected by a voluntary disclosure that works the
+    group's and each member's pre-grouping losses out again. **Tax Losses moved between group companies**
     (Art. 38) into both returns, used within the receiver's 75% cap.
   - **Transfer pricing disclosure**: tag related parties and connected persons (a connected person tested with
     its related parties), aggregate their transactions by type and see whether the AED 40M / 4M / 500K schedules
     are required; record the TP method and arm's length value per row (upward adjustments taxed, downward ones once
-    the FTA approved them); master file and local file test (MD 97/2023) with the local file export; CSV, XLSX, PDF.
+    the FTA approved them); listed and regulated companies pay connected persons without the market value limit
+    (Art. 36(6)); master file and local file test (MD 97/2023) with the local file export; CSV, XLSX, PDF.
   - **Qualifying Free Zone Persons**: revenue classified by rule or per document, the de minimis test
     (5% / AED 5M; within it only excluded revenue is taxed at 9%), Qualifying IP by the nexus fraction, the
     yearly confirmations, and the loss of the status for the failing period and the next four. The **Free Zone

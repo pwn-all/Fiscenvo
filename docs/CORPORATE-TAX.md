@@ -132,7 +132,14 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - The owner's private share of mixed costs. The rules above apply to the business share only, so a
      cost is never added back beyond its amount.
    - Payments to connected persons above market value (Art. 36; you assess the excess), or the excess the transfer
-     pricing values recorded in the return show ([Transfer pricing values](#transfer-pricing-values)).
+     pricing values recorded in the return show ([Transfer pricing values](#transfer-pricing-values)). Not for a
+     company whose shares are listed on a Recognised Stock Exchange or one under the regulatory oversight of a
+     competent authority in the UAE (Art. 36(6)(a)-(b): the CT profile's *listed*, *regulated*, or *bank or insurance
+     provider*): nothing is added back for its connected persons, a `connected_excess` entered is dropped with the
+     warning `ct_connected_excess_exempt`, the market value review (`ct_connected_persons_review`) is not asked, and
+     the payments are still disclosed (test
+     `listed_or_regulated_companies_pay_connected_persons_without_the_market_value_limit`). In a Tax Group each
+     member's own profile decides for its payments. No Cabinet Decision under Art. 36(6)(c) was found.
    - Costs of earning exempt income (Art. 28(2)(b)): the adjustment `exempt_income_costs`.
    - Interest on Related Party loans that Art. 31 disallows (return field 9.2.6): a manual add-back.
    - Exempt income is deducted only when it is included in accounting income; income from
@@ -172,9 +179,20 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      a disclosure of its own. Under Small Business Relief the corrected period still neither uses nor creates a loss
      (Art. 21(2)(d)). Test `a_disclosure_that_changes_a_loss_carries_it_on`: 2026 filed on 500,000 and corrected by
      -1,300,000 is a loss of 800,000; 2027 uses 750,000 of it; 2027 corrected by +400,000 uses all 800,000.
-     *Shortcut:* a filed result does not keep the dates of losses it used up. When a disclosure gives them back,
-     they are dated from the start of Corporate Tax, the strictest continuity test. Only the oldest of the eight
-     periods a return replays hands them on with that date; the others pass the exact blocks through.
+   - A return's result keeps the pool it brought in, each loss with the period it arose in (`losses_brought_in`), so
+     a disclosure gives back what the period used with its own dates (`corporate_tax::brought_in`), for the
+     continuity test of later periods. Results kept before December 2026 do not have it: what they used comes back
+     dated from the start of Corporate Tax, the strictest test.
+   - A later return's own disclosure starts from the losses it carries in now, when a submitted disclosure of an
+     earlier return changed them: that disclosure's result passed through the returns approved or filed between
+     (`filings::ct_carried_in`). The check `ct_filed_return_losses_changed` still names such a return. In the test,
+     2026's loss reduced to 500,000 and 2027 then corrected by -1,000,000: 2027 relieves 300,000 of its 400,000 from
+     the 500,000 and 200,000 of 2026 reaches 2028. *Shortcut:* a period between that is neither approved nor filed in
+     the app ends the chain, and the return then starts from what it carried in when filed.
+   - A return whose ownership continuity failed passes nothing carried in on, even when it had nothing then: a loss a
+     disclosure of an earlier period restores stops there (`continuity_failed` in its result; test
+     `a_loss_restored_later_does_not_pass_a_return_whose_continuity_failed`). Results kept before it take it from the
+     return's answer (`filings::ct_result`), which alone decides when nothing is carried in.
 8. **Tax.** 0% on the first AED 375,000 of each Tax Period, never pro-rated (CD116), and 9% above. It is settled in
    the order of CTL Art. 44 (as replaced by Federal Decree-Law 28/2025): the [foreign tax credit](#foreign-tax-credit),
    limited per source of income, then the [R&D tax credit](#rd-tax-credit); the rest is payable (EmaraTax's tax
@@ -347,7 +365,8 @@ foreign tax credit.
   (`ct.rd.accepted_late`; test `rd_claim_after_the_due_date_needs_the_ftas_acceptance`). Marking a return with a
   credit filed after its due date answers `409 rd_claim_late` unless that box is ticked: reopen it and remove the claim
   or confirm the FTA's acceptance. A Tax Group return marked filed late is refused the same way unless a member's
-  return confirms it.
+  return confirms it (test `a_late_rd_claim_in_a_group_return_needs_the_ftas_acceptance`, with the Parent's short
+  first Tax Period set in the test database).
 - **Use and carry-forward.** The credit reduces the tax left after the foreign tax credit. Credits carried in go
   first, the oldest first, then the period's own (CD215 Art. 6(1)-(2)). The rest is carried forward without a time
   limit (Art. 6(3)) and never refunded (MD24 Art. 2(2)). The return shows `ct.rd` (per project `lines`, `tiers`,
@@ -547,16 +566,36 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    carried forward, the members' pre-grouping balances and its lines; it shows as filed from then on, and later periods
    replay from the latest filed one (the revenue of every filed period counts for the relief test). Without one they
    replay from the group's first period, so no loss is dropped however old (`DELETE …/filed?start=` takes the mark
-   back). The interest limitation applies to the group as one person, its disallowed interest carried like its
-   losses. A group return has no voluntary disclosure here (disclosures correct a company's own filed return). Once
-   the members' books hold the correction filed on EmaraTax, take the mark back and mark the period filed again: later
-   periods then carry the group's corrected losses.
+   back; `409 disclosed` once it has a voluntary disclosure). The interest limitation applies to the group as one
+   person, its disallowed interest carried like its losses.
+   **Voluntary disclosure of a group return** (*Voluntary disclosures* on a filed period; `POST
+   /api/groups/:id/corporate-tax/disclosures`), on the path of a company's ([TAX-FILING.md](TAX-FILING.md#voluntary-disclosures)):
+   each row says what a member's taxable income before losses changes by. The group's loss relief is worked out again
+   (`corporate_tax::relieve_again` through `disclosures::ct_corrected`): each member's pre-grouping losses reach at
+   most its corrected income (MD301 Art. 7(1)) and go first within the shared 75% (Art. 7(2)), then the group's pool;
+   the members' pre-grouping balances after the period follow. The tax follows at 9% above the band, less the
+   credits. `?preview=true` shows the figures before and after, the difference, the route, the deadline (20 Business
+   Days from finding the error) and the penalty (1% a month or part from the day after the due date, 15% more after an
+   audit notice); without it, the disclosure is recorded as submitted on EmaraTax with its reference and date (owner of
+   every member), final, in order (`409 disclosure_order`), and refused when it changes nothing (`409 no_difference`).
+   The report of the filed period keeps showing the return as filed, with its disclosures. Later periods replay from
+   the last disclosure, through the group returns filed after it, which keep what they used
+   (`corporate_tax::losses_through`); one that used more losses or pre-grouping losses than now reach it, or less than
+   it had to, is listed in the report (`losses_changed`) for a disclosure of its own, and a later return's own
+   disclosure starts from what reaches it now. Like the group return, a disclosure books nothing: book its tax and
+   penalty in the Parent's books. Test `a_group_return_is_corrected_by_a_voluntary_disclosure`: 2025 filed on 1,200,000
+   (the Subsidiary's 200,000 using 200,000 of its 500,000 pre-grouping losses) and corrected by +400,000 for the Parent
+   and -150,000 for the Subsidiary (1,450,000) is taxed on 1,400,000 (92,250, 36,000 more, penalty 1,080); the Subsidiary uses
+   50,000, so 2026 starts from its 450,000 left. A group return filed before its pass-through was recorded keeps no
+   `continuity_failed`: one whose continuity failed with nothing carried in still passes a loss restored since.
 5. **Pre-grouping losses** you declare per member are used first (MD301 Art. 7(2)), each only up to
    that member's own taxable income before losses, and all together within the 75% cap of the
    group's income (MD301 Art. 7(1); the FTA's example 36). Unused amounts stay with the member.
    They meet the same continuity test as the group's losses (Art. 39, 42(5)): when the Parent's
-   return says it fails, both are forfeited for good. A disclosure of a member's own return from before it joined
-   does not change the amount declared here: update it when that disclosure changes the member's losses (Art. 42(3)).
+   return says it fails, both are forfeited for good. When a submitted disclosure of a member's own return from before
+   it joined changes the losses it brings into the group (`filings::ct_carried_in` to the group's first day), the
+   report says so against the amount declared (`pre_grouping_changed`: `{ company, declared, corrected }`): the
+   declaration is yours to update (Art. 42(3)).
    *Judgement:* MD301 Art. 8 wants the member's income at arm's length; the app uses its income as
    booked.
 6. Revenue for the thresholds is the members' aggregate, intra-group sales included (our cautious
@@ -624,9 +663,10 @@ Each schedule row can record what the return asks of it (`PUT /filings/ct/:start
 description; Art. 34(3)-(4), field 16.1.6), the arm's length value of the income and of the expenditure (16.1.8), or a
 Connected Person's Market Value (16.2.6), and the evidence. Income below its arm's length value and expenditure above
 it are **upward adjustments**, added to taxable income (`add_backs.transfer_pricing`; a Connected Person paid above
-Market Value, Art. 36(1)). The opposite are **downward adjustments**, nil unless the FTA approved them (CTGTXR1
-16.1.9: tick *The FTA approved the decrease*; `ct_tp_downward_not_approved` until then), then deducted. Enter either
-these values or the manual `connected_excess` for a Connected Person, not both.
+Market Value, Art. 36(1), except for a listed or regulated company, Art. 36(6): see
+[How the CT pack computes the tax](#how-the-ct-pack-computes-the-tax)). The opposite are **downward adjustments**, nil
+unless the FTA approved them (CTGTXR1 16.1.9: tick *The FTA approved the decrease*; `ct_tp_downward_not_approved` until
+then), then deducted. Enter either these values or the manual `connected_excess` for a Connected Person, not both.
 
 ### Master file and local file
 
@@ -750,8 +790,9 @@ predates MD229.
 | GET | `/api/companies/:cid/filings/ct/:start/qfzp-evidence?format=csv\|xlsx\|pdf` | read (tax, sales, purchases) | a Designated Zone distributor's evidence, sealed |
 | PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED } }` |
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
-| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited } }` or the file |
-| POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future); DELETE `?start=` → 204 |
+| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[] }` or the file |
+| POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future); DELETE `?start=` → 204 (409 `disclosed`) |
+| POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount } }`; `preview=true` records nothing and needs no reference or date |
 | GET / PUT | `/api/groups/:id/loss-transfers` | owner of both companies, session | GET `?start=` → `{ period_start, transfers: { from, to, amount, ownership }[] }`; PUT `{ from, to, period_start, amount, ownership, confirmed }` (amount 0 takes it back) → the same |
 
 ```ts
@@ -799,6 +840,7 @@ minimis test, `status_lost_from`, `status_lost_reason`, `status_lost_until`, `ip
 `ct.tp_documentation`; the checks `ct_tp_downward_not_approved`, `ct_tp_documentation_required`,
 `ct_participation_not_exempt`, `ct_participation_clawback`, `ct_loss_transfer_not_allowed`, `ct_loss_transfer_unused`,
 `ct_loss_transfer_exceeds_available`, `ct_loss_transfer_under_sbr`, `ct_filed_return_losses_changed`,
+`ct_connected_excess_exempt`,
 `ct_qfzp_ip_assets_missing`, `ct_qfzp_ip_records`,
 `ct_qfzp_aup_due`, and
 `ct_audit_required`, `ct_tp_disclosure_required`, `ct_connected_disclosure_required`, `ct_connected_untagged`,
@@ -818,7 +860,9 @@ Errors (422 `fields`): `parties.<i>.*`, `rules.<i>.*`, `qfzp.<id>`, `tp.<id>`, `
 `ct.rd.projects.<i>.<category>`, for projects `rd.council_ref` and `rd.approved_on` (`out_of_range` in the future),
 `tp_values.<key>[.*]`, `parties.<i>.related_parties`; for loss transfers `from`, `to`, `amount` (`exceeds_available`), `ownership`,
 `confirmed`, `period_start` (409 `tax_group_members`, `conflict` when a return is not open); for a filed group return
-`filed_on`, `reference`; 409 `election_irrevocable`;
+`filed_on`, `reference`; for a group disclosure `rows` (`required`, `too_long`), `rows.<i>.company` (`invalid`: not a
+member), `rows.<i>.amount`, `rows.<i>.note`, `reason`, `aware_on`, `reference`, `submitted_on` (409 `not_filed`,
+`disclosure_order`, `no_difference`, `changed`); 409 `election_irrevocable`;
 for Tax Groups `tax_group.parent`, `tax_group.ownership.<id>` (`ownership_below_95`),
 `tax_group.effective_from` (`not_period_start`), `tax_group.effective_to` (`not_period_end`) and
 `companies.<i>` (`owner_required`, `not_resident`, `not_juridical`, `qualifying_free_zone_person`,
