@@ -631,6 +631,10 @@
 						<Field id="prl-acct" label={t('prl.f_payment_account')} bind:value={settings.payment_account} optional inputmode="numeric" dir="ltr" hint={t('prl.f_payment_account_hint')} error={setErrors.payment_account} />
 					</div>
 					<p class="small muted">{t('prl.sif_hint')}</p>
+					<div class="stack tight">
+						<label class="check"><input type="checkbox" bind:checked={settings.evp} />{t('prl.evp')}</label>
+						<p class="small muted">{t('prl.evp_hint')}</p>
+					</div>
 					<div class="grid c2">
 						<Field id="prl-fulltime" label={t('hx.full_time')} bind:value={settings.full_time_hours} optional inputmode="decimal" dir="ltr" hint={t('hx.full_time_hint')} error={setErrors.full_time_hours} />
 						<Picker
@@ -890,6 +894,7 @@
 				{/if}
 			{/if}
 			{#key run.id}<LinkedFiles {cid} kind="payroll_run" id={run.id} />{/key}
+			{#key run}<History {cid} kind="payroll_runs" id={run.id} />{/key}
 		</div>
 	{/if}
 </Modal>

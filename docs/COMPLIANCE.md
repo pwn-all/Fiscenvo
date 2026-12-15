@@ -312,9 +312,12 @@ related parties and connected persons; nothing is saved onto the transfer pricin
 ### Review
 
 A record enters review when it is created with an API token or by a member below accountant (purchases, invoices and
-credit notes, journals, bank lines entered by hand), by the assistant (invoices, journals), by an import (invoices of
-a migration, a backup, opening items, a marketplace settlement or a buyer's self-billed e-invoice; journals of a
-migration) or by a rule (recurring invoices and journals, automatic reversals) (`backend/src/review.rs`). Statement
+credit notes, journals, bank lines entered by hand; a purchase also when such a member or token changes it or confirms
+an expected bill), by the assistant (invoices, journals, purchases made or changed), by an import (invoices of a
+migration, a backup, opening items, a marketplace settlement or a buyer's self-billed e-invoice; purchases of a CSV
+import, a backup, a migration, opening items or a marketplace settlement's fees; journals of a migration) or by a rule
+(recurring invoices, bills and journals, automatic reversals, purchases a bank rule makes from a line)
+(`backend/src/review.rs`). Statement
 lines are not flagged on import (they post nothing until reconciled, and a provider's feed brings one per
 transaction), nor are sales at the till (the register session is counted and closed). The queue shows only the record
 kinds whose area the member's role and restrictions reach (payroll runs: owners and admins). A note is sealed; a
@@ -363,8 +366,13 @@ latest status unless the reviewer explicitly changes it.
 Filing a case needs an evidence note (`409 evidence_required`); the goAML reference is kept. A case is kept for five
 years and is not part of the 30-day trash. The XML and the CSV are a data pack in the app's own layout, not a goAML
 schema. The [FIU filing guide](https://www.uaefiu.gov.ae/media/vmuh0d3q/5-goaml-web-pnmr-ffr-submission-guide-v1-3-20-07-2022.pdf#page=8)
-describes web reporting and compliant XML. No public UAE validation XSD was located. Use the pack to
-complete the report in the portal. Nothing is sent to goAML. One reminder email a week before the due date carries a count, not the case.
+describes web reporting and compliant XML. No public UAE validation XSD was located (searched again on 15 December
+2026: uaefiu.gov.ae's guides answer 403 to automated access and name no schema; the UNODC goAML site publishes none;
+a DFSA circular said to attach "XSD (XML Schema)" is not reachable; the goAML 5.0.2 schemas Malta's FIAU and
+Switzerland's fedpol publish carry their own report types and code lists, so XML valid against them would not be a
+UAE DPMSR or REAR report). The UAE schema and lookup values come with registration on the FIU's goAML portal
+(services.uaefiu.gov.ae) or from goaml@uaefiu.gov.ae. Use the pack to complete the report in the
+portal. Nothing is sent to goAML. One reminder email a week before the due date carries a count, not the case.
 Members restricted from the AML area get `403`.
 
 ### Sanctions screening
@@ -389,14 +397,14 @@ sent anywhere, and the server never downloads a list itself.
 
 ### UAE PASS
 
-Partly built (`backend/src/uaepass.rs`, docs [FILES.md](FILES.md)). A company stores its UAE PASS service-provider
-credentials (the secret is write-only and is not in backups), a signature request can be marked `uaepass`, and
-`POST /uaepass/complete` exchanges an authorisation code with the company's provider host and stores the returned PDF
-as a new version only when the provider reports SOP2 (advanced) or SOP3 (qualified, the only kind equal to a
-handwritten signature: Decree-Law 46/2021, Article 18(3)) and a verified signature; SOP1 is refused. The signer's own
-flow (being sent to UAE PASS from the signing page and back) is not built, and the exchange follows the app's own
-contract, not the UAE PASS API: it needs an adapter for the provider before it can be offered. A UAE PASS Service
-Provider Agreement is organisational and is not obtained by the app.
+Built (`backend/src/uaepass.rs`, `files/links.rs`): a company stores its own UAE PASS client (staging or production;
+the secret is write-only and is not in backups), and a PDF sent for signature with `method: "uaepass"` is signed in
+UAE PASS following its signature integration guide: the signer process created with the document, the signer sent
+to UAE PASS from the link's page and back with UAE PASS's status, the signed PDF fetched at a member's next visit and
+kept only when it is the document sent with a signature added; a qualified signature (Decree-Law 46/2021, Article
+18(3)). Steps, checks and what is not done (UAE PASS's LTV call, whose published examples contradict each other, and
+hash signing) in [FILES.md](FILES.md). A UAE PASS Service Provider Agreement is organisational and is not obtained by
+the app.
 
 ### API
 
@@ -413,6 +421,7 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | GET | `/registers/export?as_of=&format=pdf\|xlsx&lang=en\|ar` | – | the file |
 | GET | `/registers/related-parties` | – | `{suggestions: [{name, percent, related_party, connected_person}]}` |
 | GET | `/review?open=true\|false` | – | `[{kind, record_id, open, flagged_by, reason, notes, reviewed_by, reviewed_at, created_at}]` |
+| GET | `/review/count` | – | `{open}`: the open items this member's areas reach (the nav badge reads this, not the records; an auditor's reads of it are not logged) |
 | PUT | `/review/:kind/:id` | `{reviewed?: true, note?, mention?: user_id}` | the item (`403 area_restricted`) |
 | GET/PUT | `/aml/settings` | `{profile: "none"\|"dpms"\|"broker", window_days?: 1..365, enabled_on?, mlro?}` | `{profile, window_days, enabled_on}` |
 | GET | `/aml/cases` | – | `[{id, contact_id, name, report_kind: "dpmsr"\|"rear", status, due_on, goaml_ref, created_at}]` |
@@ -422,7 +431,7 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`, `409 version_exists`) |
 | GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, list_version, status, deadline, reason}]` |
 | PUT | `/screening/hits/:id` | `{decision: "false_positive"\|"confirmed"\|"potential", reason}` | `{id, status}` |
-| GET/PUT | `/uaepass/settings`, POST `/uaepass/complete` | see [FILES.md](FILES.md#api) | |
+| GET/PUT | `/uaepass/settings`; public POST `/api/file-links/:id/uaepass` | see [FILES.md](FILES.md#api) | |
 
 ```ts
 type Person = { name: string; kind: "natural" | "legal"; percent: string; control?: boolean; senior?: boolean;

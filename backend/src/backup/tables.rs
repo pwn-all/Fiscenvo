@@ -148,6 +148,11 @@ pub const EXCLUDED: &[(&str, &str, &str)] = &[
     ("stripe_grants", "secrets", "Payment provider access for payment notifications"),
     ("plugin_grants", "secrets", "Plugins' access for background work: grant it again"),
     ("einvoice_grants", "secrets", "Access for applying the e-invoicing provider's status webhooks: grant it again"),
+    (
+        "vat_group_grants",
+        "secrets",
+        "A VAT group member's access for the representative's group return: grant it again",
+    ),
     ("messenger_bots", "secrets", "Messenger bot tokens"),
     ("messenger_links", "secrets", "Members' messenger links"),
     ("webhook_endpoints", "secrets", "Webhook endpoints and their signing secrets"),

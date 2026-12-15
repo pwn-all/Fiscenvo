@@ -23,6 +23,7 @@
 	import CustomFields from '#lib/components/CustomFields.svelte';
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import History from '#lib/components/History.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -260,7 +261,7 @@
 	{:else}
 		<div class="page-head no-print">
 			<div class="stack tight">
-				<a href="/c/{cid}/orders" class="small">← {t('so.title')}</a>
+				<a href="/c/{cid}/orders" class="small"><span class="back-arrow">←</span> {t('so.title')}</a>
 				<div class="row wrap">
 					<h1 class="mono">{order.number}</h1>
 					<span class="badge {ORDER_TONE[order.status]}">{tc('sos', order.status)}</span>
@@ -453,6 +454,7 @@
 				{/if}
 				<CustomValues {cid} object="sales_order" id={order.id} values={order.custom_fields} editable={canWrite()} onsaved={(v) => order && (order.custom_fields = v)} />
 				<LinkedFiles {cid} kind="sales_order" id={order.id} />
+				{#key order}<History {cid} kind="sales_orders" id={order.id} />{/key}
 			</aside>
 		</div>
 

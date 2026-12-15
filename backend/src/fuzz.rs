@@ -2030,6 +2030,36 @@ mod asp_answers {
             assert!(url.query().is_none() && url.fragment().is_none(), "{r:?} -> {url}");
         });
     }
+
+    /// A-Cube's legal entity as it answers (asp.rs `registration_json`) and a signed PDF from UAE PASS (uaepass.rs
+    /// `signs`): whatever arrives, what is shown is bounded and named, and nothing panics.
+    #[test]
+    fn fuzz_provider_registrations_and_signed_pdfs() {
+        let s = seeds(&[
+            r#"{"uuid":"le-1","tin":"1001234567","status":"Active","nameEn":"Falcon","vatTrn":"100123456700003","isEnabled":true,"enabledCapabilities":[{"key":"billing.invoice"}],"smpSyncAt":"2026-12-01T10:00:00+00:00"}"#,
+            r#"{"status":null,"enabledCapabilities":{"key":1},"nameEn":"","vatTrn":12}"#,
+            "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n/Sig",
+        ]);
+        const D: &[&[u8]] = &[b"\"key\":", b"null", b"[", b"{", b"\"nameEn\":", b"/Sig", b"%PDF", b"%%EOF"];
+        let profile = crate::company::CompanyProfile {
+            legal_name: "Falcon".into(),
+            trn: Some("100123456700003".into()),
+            vat_registered: true,
+            ..Default::default()
+        };
+        fuzz("provider registrations", s, D, nasty_texts(), 3000, move |b| {
+            if let Ok(v) = serde_json::from_slice::<Value>(b) {
+                let r = crate::asp::registration_json(&v, &profile);
+                assert!(r["capabilities"].as_array().is_some_and(|c| c.len() <= 50), "{r}");
+                for k in ["id", "status", "name_en", "vat_trn", "smp_sync_at", "registry_sync_at"] {
+                    assert!(r[k].as_str().is_none_or(|s| s.chars().count() <= 200), "{r}");
+                }
+                assert!(r["differs"].as_array().unwrap().iter().all(|d| d == "legal_name" || d == "trn"), "{r}");
+            }
+            let half = b.len() / 2;
+            let _ = crate::uaepass::signs(&b[..half], b);
+        });
+    }
 }
 
 mod hooks {
@@ -2711,6 +2741,11 @@ mod emaratax_template {
         b" t=\"s\"",
         b" t=\"inlineStr\"",
         b"<f>H13</f>",
+        // The totals' formulas the filler evaluates for their cached values: a chain, a negated sum, a loop.
+        b"<f>H54-H56</f>",
+        b"<f>-(O13+O15)</f>",
+        b"<f>H58+H39</f>",
+        b"<v>-0.5</v>",
         b"<si><t>1b</t></si>",
         b"<protection locked=\"0\"/>",
         b"<calcPr",

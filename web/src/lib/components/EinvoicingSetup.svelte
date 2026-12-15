@@ -4,10 +4,11 @@
 	// they were given for. Self-contained (company id, on-done callback) so onboarding can embed it.
 	import { onMount } from 'svelte';
 	import { get, post, put } from '#lib/api.ts';
-	import { app, fieldErrors, isAdmin, residency, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, errorText, fieldErrors, isAdmin, residency, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import type { EinvoicingSettings } from '#lib/types.ts';
 	import EinvoiceWebhook from './EinvoiceWebhook.svelte';
+	import AcubeRegistration from './AcubeRegistration.svelte';
 	import EinvoicingProfile from './EinvoicingProfile.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -38,13 +39,16 @@
 		errs = {};
 	}
 
-	onMount(async () => {
+	let failed = $state('');
+	async function load() {
+		failed = '';
 		try {
 			fill(await get<EinvoicingSettings>(`/api/companies/${cid}/einvoicing`));
 		} catch (e) {
-			toastError(e);
+			failed = errorText(e);
 		}
-	});
+	}
+	onMount(load);
 
 	const native = $derived(form.provider === 'acube' || form.provider === 'flick');
 	const endpointUrl = $derived(form.provider === 'acube' ? form.env : form.provider === 'http' || form.provider === 'flick' ? form.endpoint.trim() : undefined);
@@ -109,7 +113,9 @@
 <section class="card stack">
 	<p class="muted">{t('einv.intro')}</p>
 	{#if peppolId}<p class="small">{t('einv.peppol_id', { id: peppolId })}</p>{/if}
-	{#if !einv}
+	{#if failed}
+		<div class="alert danger row between wrap" role="alert">{failed}<button class="btn sm" onclick={load}>{t('common.retry')}</button></div>
+	{:else if !einv}
 		<div class="skeleton" style="height: 120px"></div>
 	{:else}
 		<form class="stack" onsubmit={save} novalidate>
@@ -201,6 +207,9 @@
 {#if einv && (einv.provider === 'flick' || einv.provider === 'acube')}
 	<!-- Saving another provider, URL or account revokes the grant (company.rs `put_asp`): shown afresh. -->
 	{#key `${einv.provider}|${einv.endpoint_url}|${einv.account}`}<EinvoiceWebhook {cid} provider={einv.provider} />{/key}
+{/if}
+{#if einv?.provider === 'acube' && isAdmin()}
+	{#key `${einv.endpoint_url}|${einv.account}`}<AcubeRegistration {cid} />{/key}
 {/if}
 
 <EinvoicingProfile {cid} />

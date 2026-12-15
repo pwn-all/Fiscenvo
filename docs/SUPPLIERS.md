@@ -162,6 +162,13 @@ and by whom it was completed: the day the deferral of its input tax reads. Chang
 the purchase (including price, goods or payment method) requires fresh supply checks under Art. 5(2). The previous
 answers stay in history.
 
+**A transfer to an account abroad.** A payment batch does not pay by transfer a purchase the decision covers whose
+supplier's IBAN is of another country than the supplier's (a UAE company paid into a London account, say) until the
+purchase's supply check records the commercial explanation (Art. 4(2)(a)): `422 expense_ids.N: foreign_account`. Record
+it under the purchase → **Checks before input tax**, then make the batch. Purchases the decision does not cover (under
+AED 10,000 per Art. 6, or dated before 1 October 2026) and payments by cheque are not held. This is the one place the
+decision holds something up: the money would otherwise leave on a payment the decision asks to justify first.
+
 **The policy** (Art. 5(4)): Settings → Tax → **Supplier verification policy** (owners and admins): the members who
 implement, review and supervise the checks, their powers and responsibilities, and the day it was adopted. Kept with
 its history; complete only while each person named is still a member of the company.
@@ -452,10 +459,10 @@ the rules):
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/payment-batches` | – | `{ batches: Batch[], settings }` |
 | GET | `/api/companies/:cid/payment-batches/bills?account_id=&due_by=` | – | `{ account: { id, currency, iban, ready }, bills }` (with `supplier_id` the bill is linked to, its `iban`, `ready`) |
-| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque" }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; `422 expense_ids: too_many` for over 50 bills on one cheque, `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
+| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque" }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; `422 expense_ids: too_many` for over 50 bills on one cheque, `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable \| foreign_account` (an account outside the supplier's country without the supply check's explanation, [above](#verification-before-input-tax-is-deducted)), `account_id: invalid \| no_iban` |
 | GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
 | POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |
-| GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file; `409 batch_status \| batch_changed \| no_iban \| nothing_to_pay` |
+| GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file, kept first exactly as it leaves in Files → Tax archive → Bank files and linked to the batch (a new version at each download; [FILES.md](FILES.md#tax-archive)); `409 batch_status \| batch_changed \| no_iban \| nothing_to_pay` |
 | POST | `/api/companies/:cid/payment-batches/:id/mark-sent` | – | `Batch`; `409 batch_status \| batch_changed` |
 | POST | `/api/companies/:cid/payment-batches/:id/email` | `{ language? }` | `{ sent, skipped, failed }` |
 | POST | `/api/companies/:cid/payment-batches/:id/cancel` | – | `Batch`; `409 batch_paid \| already_reconciled` |

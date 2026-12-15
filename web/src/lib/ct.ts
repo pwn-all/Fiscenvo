@@ -280,7 +280,7 @@ export type GroupDisclosureView = {
 	after: DisclosedCt;
 	difference: string;
 	route: 'required' | 'optional' | 'next_return';
-	penalty: { months: number; audit: boolean; amount: string };
+	penalty: { months: number; rate: string; rule: '2026' | '2021'; audit: boolean; amount: string };
 };
 
 // R&D Tax Credit (Cabinet Decision 215/2025, Ministerial Decision 24/2026; backend corporate_tax.rs `rd_credit`).

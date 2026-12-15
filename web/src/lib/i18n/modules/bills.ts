@@ -5,6 +5,11 @@ export const en = {
 	'cat.supplier_advance': 'Advance to a supplier',
 	'chk.employee_benefit_input_claimed': 'Input VAT claimed on employee benefits without an exception that allows it (Art. 53(1)(c))',
 	'chk.input_tax_recovered_late': 'Input VAT claimed later than the return after the one its tax invoice arrived in: correct it by voluntary disclosure',
+	'chk.deferred_input_tax_expired': 'Input VAT deferred until verified that no return can recover any more: recover it by voluntary disclosure of one of its two returns, then mark it handled',
+	'chk.mark_handled': 'Mark handled',
+	'chk.handled_title': 'Mark the late input VAT handled',
+	'chk.handled_reason': 'How it was handled (for example the voluntary disclosure’s reference, or not recovered)',
+	'chk.handled_toast': 'Marked handled',
 
 	'terms.label': 'Payment terms',
 	'terms.days': 'Days to pay',
@@ -109,6 +114,11 @@ export const ar: Record<keyof typeof en, string> = {
 	'cat.supplier_advance': 'دفعة مقدمة لمورد',
 	'chk.employee_benefit_input_claimed': 'ضريبة مدخلات مُطالب بها على مزايا الموظفين دون استثناء يسمح بذلك (المادة 53(1)(ج))',
 	'chk.input_tax_recovered_late': 'ضريبة مدخلات مُطالب بها بعد الإقرار التالي لإقرار استلام فاتورتها الضريبية: صحّحها بإفصاح طوعي',
+	'chk.deferred_input_tax_expired': 'Input VAT deferred until verified that no return can recover any more: recover it by voluntary disclosure of one of its two returns, then mark it handled',
+	'chk.mark_handled': 'Mark handled',
+	'chk.handled_title': 'Mark the late input VAT handled',
+	'chk.handled_reason': 'How it was handled (for example the voluntary disclosure’s reference, or not recovered)',
+	'chk.handled_toast': 'Marked handled',
 
 	'terms.label': 'شروط الدفع',
 	'terms.days': 'أيام السداد',

@@ -67,8 +67,9 @@ pub(crate) fn parse_audio(data_url: &str) -> AppResult<(Vec<u8>, &'static str, &
 }
 
 /// `multipart/form-data` by hand (this reqwest build has no multipart feature). The file goes last,
-/// as xAI requires.
-fn multipart(fields: &[(&str, String)], file: &[u8], mime: &str, ext: &str) -> (String, Vec<u8>) {
+/// as xAI requires; `file` is `(part name, file name, bytes)`.
+pub(crate) fn multipart(fields: &[(&str, String)], file: (&str, &str, &[u8]), mime: &str) -> (String, Vec<u8>) {
+    let (part, filename, file) = file;
     let boundary = format!("einv-{}", crate::crypto::hex(&crate::crypto::random_bytes::<12>()));
     let mut body = Vec::with_capacity(file.len() + 512);
     for (name, value) in fields {
@@ -78,7 +79,7 @@ fn multipart(fields: &[(&str, String)], file: &[u8], mime: &str, ext: &str) -> (
     }
     body.extend_from_slice(
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.{ext}\"\r\nContent-Type: {mime}\r\n\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{part}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
         )
         .as_bytes(),
     );
@@ -203,7 +204,7 @@ async fn cloud_transcribe(
     } else {
         format!("{}/v1/stt", st.cfg.ai_xai_url)
     };
-    let (content_type, body) = multipart(&fields, audio, mime, ext);
+    let (content_type, body) = multipart(&fields, ("file", &format!("speech.{ext}"), audio), mime);
     let res = st
         .outbound(reqwest::Method::POST, &url)?
         .bearer_auth(key)
@@ -362,7 +363,7 @@ mod tests {
 
     #[test]
     fn multipart_puts_the_file_last() {
-        let (ct, body) = multipart(&[("model", "m".into())], b"AUDIO", "audio/webm", "webm");
+        let (ct, body) = multipart(&[("model", "m".into())], ("file", "speech.webm", b"AUDIO"), "audio/webm");
         let boundary = ct.strip_prefix("multipart/form-data; boundary=").unwrap();
         let text = String::from_utf8(body).unwrap();
         assert!(

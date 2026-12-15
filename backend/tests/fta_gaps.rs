@@ -2418,6 +2418,48 @@ async fn input_vat_deferred_until_verified() {
     assert_eq!(accountant.call("PUT", &format!("{base}/tax-settings"), Some(off)).await.0, StatusCode::FORBIDDEN);
 }
 
+/// Input tax deferred until verified and never released by the two returns that could take it is listed in every later
+/// return (`deferred_input_tax_expired`) until marked handled (a voluntary disclosure, or given up): with a reason,
+/// audited, and taken back.
+#[tokio::test]
+async fn expired_deferred_input_tax_is_marked_handled() {
+    let Some((app, mut b, base, run)) = setup(true).await else { return };
+    let dubai = json!({ "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let supplier =
+        json!({ "name": "Echo Trading", "trn": "100000000005003", "address": dubai, "expected_annual_aed":"120000" });
+    b.ok("POST", &format!("{base}/suppliers"), Some(supplier)).await;
+    let body = json!({ "date": "2026-10-05", "supplier_name": "Echo Trading", "supplier_trn": "100000000005003",
+        "description": "Goods", "category": "cost_of_sales", "currency": "AED", "net_amount": "8000", "vat_amount": "400",
+        "treatment": "standard", "document_number": "E-1" });
+    let bill = id(&b.ok("POST", &format!("{base}/expenses"), Some(body)).await);
+    let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": true });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    file_vat(&mut b, &base, "2026-10-01", "2027-01-15").await;
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert!(refs_of(&q1, "deferred_input_tax_expired").is_none(), "Q1 2027 may still take it");
+    file_vat(&mut b, &base, "2027-01-01", "2027-04-15").await;
+    let q2 = format!("{base}/filings/vat/2027-04-01");
+    assert_eq!(
+        refs_of(&b.ok("GET", &q2, None).await, "deferred_input_tax_expired"),
+        Some(("warning".into(), vec![bill.clone()]))
+    );
+    let mark = format!("{base}/expenses/{bill}/late-recovery");
+    let (status, err) = b.call("POST", &mark, Some(json!({ "reason": " " }))).await;
+    assert_eq!((status, err["fields"]["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let mut viewer = member(&app, &mut b, &base, "viewer", &run).await;
+    assert_eq!(viewer.call("POST", &mark, Some(json!({ "reason": "VD" }))).await.0, StatusCode::FORBIDDEN);
+    // Marked although its period is filed: no figure changes.
+    let marked =
+        b.ok("POST", &mark, Some(json!({ "reason": "Voluntary disclosure VD-2027-1 of the Q1 2027 return" }))).await;
+    assert_eq!(marked["late_recovery"]["reason"], "Voluntary disclosure VD-2027-1 of the Q1 2027 return");
+    assert!(refs_of(&b.ok("GET", &q2, None).await, "deferred_input_tax_expired").is_none());
+    let audit = b.ok("GET", &format!("{base}/audit?action=expense.late_recovery_handled"), None).await;
+    assert_eq!(audit[0]["details"], json!({ "expense_id": bill }));
+    b.ok("DELETE", &mark, None).await;
+    assert!(refs_of(&b.ok("GET", &q2, None).await, "deferred_input_tax_expired").is_some());
+    assert_eq!(b.call("DELETE", &mark, None).await.0, StatusCode::NOT_FOUND, "nothing to take back");
+}
+
 /// B177 for residual input tax: an unverified purchase paid when bought, all of its 1,000 VAT residual, recovers 500 at
 /// the quarter's 50%; those 500 are deferred (out of box 9, in 1310) until verified, then released once.
 #[tokio::test]
@@ -2656,6 +2698,12 @@ async fn reverse_and_re_enter_a_reconciled_purchase() {
     let item =
         |r: &Value, k: &str| r["items"].as_array().unwrap().iter().find(|x| x["key"] == k).unwrap()["ok"].clone();
     assert_eq!((item(&r, "adjusting_entries_only"), r["conforming"].clone()), (json!(false), json!(false)));
+    // Each item links to the page showing it: the build and the signing key are on Settings → Preferences.
+    let href = |k: &str| r["items"].as_array().unwrap().iter().find(|x| x["key"] == k).unwrap()["href"].clone();
+    let company = base.replace("/api/companies/", "/c/");
+    for k in ["official_build", "vendor_metadata"] {
+        assert_eq!(href(k), json!(format!("{company}/settings?tab=preferences")), "{k}");
+    }
     b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
     assert_eq!(item(&b.ok("GET", &format!("{base}/certification"), None).await, "adjusting_entries_only"), json!(true));
     // A company created with it on (the web app's onboarding, for a registrant).
@@ -2723,8 +2771,10 @@ async fn the_emaratax_template_is_filled_from_the_approved_return() {
     approve_vat(&mut b, &base, "2026-01-01").await;
     let ret = b.ok("GET", &q1, None).await;
 
-    let (status, name, filled) = fill(&b, &path, TEMPLATE).await;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&filled));
+    // An accountant fills it too; two fills at once keep one file in the archive (`files::archive_file`'s lock).
+    let mut accountant = member(&app, &mut b, &base, "accountant", &run).await;
+    let ((status, name, filled), again) = tokio::join!(fill(&b, &path, TEMPLATE), fill(&accountant, &path, TEMPLATE));
+    assert_eq!((status, again.0), (StatusCode::OK, StatusCode::OK), "{}", String::from_utf8_lossy(&filled));
     assert!(name.contains("filename=\"VAT201-100123456700003-2026-01-01-2026-03-31.xlsx\""), "{name}");
     let parts = unzip(&filled);
     let sheet = String::from_utf8(parts.iter().find(|p| p.0 == "xl/worksheets/sheet1.xml").unwrap().1.clone()).unwrap();
@@ -2768,6 +2818,8 @@ async fn the_emaratax_template_is_filled_from_the_approved_return() {
         ],
         ["1000.00", "50.00", "10.00", "-200.00", "7.50", "2000.00", "100.00", "2", "2"]
     );
+    // The totals' cached values: box 11's VAT and the payable tax (box 14), as the formulas add them up.
+    assert_eq!((cell("K49"), cell("H58")), (figure("11", "vat"), figure("14", "vat")));
     assert!(figure("10", "adjustment").is_empty() && cell("N47").is_empty(), "box 10 has no adjustment");
     // Every other part is the template's; the workbook recalculates its totals on open.
     let template = unzip(TEMPLATE);
@@ -2791,8 +2843,6 @@ async fn the_emaratax_template_is_filled_from_the_approved_return() {
     assert!(xml.contains("<Box id=\"10\"><Label>Supplies subject to the reverse charge provisions</Label><Amount>2000.00</Amount><VAT>100.00</VAT></Box>"), "{xml}");
 
     // Kept with the return (filled again: a new version of the same file) and audited, identifiers only.
-    let mut accountant = member(&app, &mut b, &base, "accountant", &run).await;
-    assert_eq!(fill(&accountant, &path, TEMPLATE).await.0, StatusCode::OK, "an accountant fills it too");
     let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
     let period =
         archive["periods"].as_array().unwrap().iter().find(|p| p["name"] == "VAT 2026-01-01 – 2026-03-31").unwrap();

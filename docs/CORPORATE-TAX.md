@@ -159,9 +159,10 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      `relief_year_leaves_interest_carried_out_of_line_19`).
    - The pack shows the tax without the relief so you can compare.
 7. **Losses** (Art. 37–39).
-   - A loss is added to a pool, kept however old: a return replays up to eight earlier Tax Periods and an approved or
-     filed one hands on its snapshot's pool, so an older loss arrives while one of those eight returns is approved in
-     the app (test `loss_from_ten_periods_back_still_available`: a 2024 loss in the 2034 return).
+   - A loss is added to a pool, kept however old: a return replays every earlier Tax Period back to the first one
+     (none before June 2023), and an approved or filed one hands on its snapshot's pool (test
+     `loss_from_ten_periods_back_still_available`: a 2024 loss in the 2034 return, with or without a return approved
+     in between).
    - Use of the pool is mandatory: oldest first, at most 75% of taxable income before relief.
    - The pool is lost unless at least 50% of ownership is unchanged or the same business continues.
      Natural persons are not tested, nor a company whose shares are listed on a Recognised Stock Exchange (Art.
@@ -791,7 +792,7 @@ predates MD229.
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
 | GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[] }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future); DELETE `?start=` → 204 (409 `disclosed`) |
-| POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, amount } }`; `preview=true` records nothing and needs no reference or date |
+| POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount } }`; `preview=true` records nothing and needs no reference or date |
 | GET / PUT | `/api/groups/:id/loss-transfers` | owner of both companies, session | GET `?start=` → `{ period_start, transfers: { from, to, amount, ownership }[] }`; PUT `{ from, to, period_start, amount, ownership, confirmed }` (amount 0 takes it back) → the same |
 
 ```ts

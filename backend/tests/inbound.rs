@@ -443,10 +443,15 @@ async fn received_from_the_provider_and_checked_before_booking() {
     assert!(rows.as_array().unwrap().iter().all(|r| r["status"] == "ready" && r["blocking"] == json!([])), "{rows}");
 
     assert_eq!(fake.lock().unwrap().downloads, 3, "the alias is known too");
-    // A received document larger than a fetch takes (2 MB: a supplier's files embedded) is recorded as not brought
-    // in, with the provider's reference, and never holds up the documents after it.
-    let big = format!("<Invoice>{}</Invoice>", " ".repeat(2 * 1024 * 1024));
+    // A received document larger than a fetch takes (10 MB: more than the 5 MB of files an e-invoice embeds) is
+    // recorded as not brought in, with the provider's reference, and never holds up the documents after it; one of
+    // 3 MB (a supplier's files embedded) is brought in.
+    let big = format!("<Invoice>{}</Invoice>", " ".repeat(fiscenvo::asp::INBOX_XML_MAX));
     let e = sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Nickel", "400", "S")]).await;
+    let e = match e.find("?>") {
+        Some(at) => format!("{}<!--{}-->{}", &e[..at + 2], " ".repeat(3 * 1024 * 1024), &e[at + 2..]),
+        None => format!("<!--{}-->{e}", " ".repeat(3 * 1024 * 1024)),
+    };
     fake.lock().unwrap().acube.extend([("ac-big".to_string(), big.clone()), ("ac-in-4".to_string(), e)]);
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 2);
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
@@ -462,6 +467,7 @@ async fn received_from_the_provider_and_checked_before_booking() {
         found.len()
     };
     assert_eq!(not_taken(&mut ceo, "ac-big").await, 1);
+    assert_eq!(not_taken(&mut ceo, "ac-in-4").await, 0, "3 MB is brought in");
     // --- Flick: the incoming feed, acknowledged only once what it gave is stored ----------------------------
     let c = sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Zinc", "300", "S")]).await;
     fake.lock().unwrap().flick = vec![(uuid::Uuid::new_v4().to_string(), c)];
@@ -527,6 +533,30 @@ async fn received_from_the_provider_and_checked_before_booking() {
     .await
     .unwrap();
     assert_eq!(audit["overridden"], json!(["buyer_not_us"]));
+
+    // --- Purchase lines that differ from the supplier's totals: booked as they are only with a reason ----------
+    let zinc = sale(&mut ceo, &seller, ours, "2027-01-26", "AED", &[("Zinc", "100", "S")]).await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": zinc }))).await;
+    let zinc = up["id"].as_str().unwrap().to_string();
+    let read = ceo.ok("GET", &format!("{buyer}/inbound/{zinc}?treatment=exempt"), None).await;
+    assert_eq!(read["totals_match"], false, "{read}");
+    let path = format!("{buyer}/inbound/{zinc}/convert");
+    let (status, err) = ceo.call("POST", &path, Some(json!({ "treatment": "exempt" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("totals_mismatch")), "{err}");
+    let reason = "Residential rent, exempt: the supplier charged VAT in error and will credit it";
+    let done = ceo.ok("POST", &path, Some(json!({ "treatment": "exempt", "confirm": reason }))).await;
+    let notes = done["expense"]["notes"].as_str().unwrap();
+    assert!(notes.contains("totals_mismatch") && notes.contains(reason), "{done}");
+    let vat: rust_decimal::Decimal = done["expense"]["vat_amount"].as_str().unwrap().parse().unwrap();
+    assert_eq!((vat.is_zero(), done["inbound"]["status"].as_str()), (true, Some("converted")), "{done}");
+    let audit = sqlx::query_scalar::<_, Value>(
+        "SELECT details FROM audit_log WHERE action = 'inbound.converted' AND details->>'inbound_id' = $1",
+    )
+    .bind(&zinc)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audit["overridden"], json!(["totals_mismatch"]));
 
     // --- An amount due that does not add up is not booked silently; a foreign-currency one that adds up is --
     let ours_xml = sale(&mut ceo, &seller, ours, "2027-01-25", "AED", &[("Iron", "100", "S")]).await;

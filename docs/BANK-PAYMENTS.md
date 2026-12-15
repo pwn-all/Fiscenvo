@@ -71,6 +71,13 @@ A refusal before the request reaches the bank (a rate limit, refused credentials
 about what is not final; when a member opens the company, automation does the same for batches not asked for 15
 minutes (five per run, a few times an hour each). Automation and the assistant never send anything.
 
+**Only the bank's own answer counts.** A status changes the batch only as the answer to the app's status query
+(`…/status`), which the bridge answers from the bank's enquiry API. A status the bank pushed (a webhook to the
+bridge) is no proof, as only a secret URL authenticates it: it reaches the app as a `payment_status` event that is
+counted and never applied, so a forged "rejected" cannot release bills to be paid again, nor a forged "completed"
+settle anything. The same holds for WPS files, direct debits and virtual accounts, whose statuses also come only from
+the app's queries ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)).
+
 ## Utility bills
 
 A batch of method **Utility bill through your bank** (`method: "biller"`) pays bills of one biller account:

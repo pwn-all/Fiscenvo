@@ -229,13 +229,19 @@
 		}
 	}
 
+	async function takeBack(x: Transfer) {
+		const line = t('ctx.lt_line', { from: companyName(x.from), to: companyName(x.to), amount: money(x.amount), pct: x.ownership });
+		if (await ask({ title: t('ctx.lt_remove'), body: line, confirm: t('ctx.lt_remove'), danger: true }))
+			await transfer(undefined, { from: x.from, to: x.to, period_start: ltStart, amount: '0', ownership: x.ownership, confirmed: true });
+	}
+
 	const carried = $derived(String((report?.result.losses_after ?? []).reduce((s, l) => s + Number(l.amount), 0)));
 </script>
 
 <svelte:head><title>{t('tg.title')} · {t('app.name')}</title></svelte:head>
 
 <div class="page">
-	<a class="small back" href="/c/{cid}/tax">← {t('nav.tax')}</a>
+	<a class="small back" href="/c/{cid}/tax"><span class="back-arrow">←</span> {t('nav.tax')}</a>
 	<div class="page-head">
 		<div class="stack tight">
 			<h1>{t('tg.title')}</h1>
@@ -391,15 +397,15 @@
 							<h3>{t('tg.result')}</h3>
 							<dl class="ct">
 								<dt>{t('tg.income_before_losses')}</dt><dd class="num">{money(report.result.income_before_losses)}</dd>
-								<dt>{t('tg.losses_used')}</dt><dd class="num">− {money(report.result.losses_used)}</dd>
+								<dt>{t('tg.losses_used')}</dt><dd class="num"><span dir="ltr">− {money(report.result.losses_used)}</span></dd>
 								{#if Number(report.result.pre_grouping_used)}<dt class="muted">{t('tg.of_which_pre')}</dt><dd class="num muted">{money(report.result.pre_grouping_used)}</dd>{/if}
 								{#if Number(report.result.loss_created)}<dt>{t('tg.loss_created')}</dt><dd class="num">{money(report.result.loss_created)}</dd>{/if}
 								<dt>{t('tg.carried')}</dt><dd class="num">{money(carried)}</dd>
 								<dt>{t('tg.taxable_income')}</dt><dd class="num">{money(report.result.taxable_income)}</dd>
 								<dt>{t('tg.band')}</dt><dd class="num">{money(report.result.zero_rate_band)}</dd>
 								<dt>{t('tg.tax')}</dt><dd class="num">{money(report.result.tax)}</dd>
-								{#if Number(report.result.foreign_tax_credit)}<dt>{t('tg.ftc')}</dt><dd class="num">− {money(report.result.foreign_tax_credit)}</dd>{/if}
-								{#if Number(report.result.rd_tax_credit ?? 0)}<dt>{t('rd.less')}</dt><dd class="num">− {money(report.result.rd_tax_credit!)}</dd>{/if}
+								{#if Number(report.result.foreign_tax_credit)}<dt>{t('tg.ftc')}</dt><dd class="num"><span dir="ltr">− {money(report.result.foreign_tax_credit)}</span></dd>{/if}
+								{#if Number(report.result.rd_tax_credit ?? 0)}<dt>{t('rd.less')}</dt><dd class="num"><span dir="ltr">− {money(report.result.rd_tax_credit!)}</span></dd>{/if}
 								<dt class="strong">{t('tg.payable')}</dt><dd class="num big">{money(report.result.payable)}</dd>
 							</dl>
 							<p class="small muted">{t('tg.how')} {t('fw.disclaimer_ct')}</p>
@@ -448,7 +454,7 @@
 							{#each transfers as x (x.from + x.to)}
 								<li class="row between">
 									<span class="grow">{t('ctx.lt_line', { from: companyName(x.from), to: companyName(x.to), amount: money(x.amount), pct: x.ownership })}</span>
-									<button class="btn sm ghost" onclick={() => transfer(undefined, { from: x.from, to: x.to, period_start: ltStart, amount: '0', ownership: x.ownership, confirmed: true })}>{t('ctx.lt_remove')}</button>
+									<button class="btn sm ghost" onclick={() => takeBack(x)}>{t('ctx.lt_remove')}</button>
 								</li>
 							{/each}
 						</ul>

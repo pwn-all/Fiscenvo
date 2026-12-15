@@ -489,22 +489,36 @@ SCR,<employer id, 13 digits>,<employer bank routing code>,<creation date YYYY-MM
   date and time (UAE time). The API returns the name and the content together, for that reason.
 - **Employer reference.** If you set no reference, `NONE` is used. It cannot contain commas or line
   breaks, which would split the `SCR` record.
+- **EVP records** (only with **Add EVP records** on): `EVP,<person id, 14 digits>,<agent routing code>,<housing>,
+  <conveyance>,<medical>,<annual passage>,<overtime>,<all other allowances>,<leave encashment>` right after the `EDR`
+  of an employee whose variable income is above 0, counted neither in the `SCR`'s record count nor in its total (the
+  `EDR` holds the amount). The seven amounts add up to the `EDR`'s variable income: fixed allowances are fixed pay, so
+  housing, conveyance and medical stay 0.00; the air ticket is annual passage, approved timesheets' overtime is
+  overtime, encashed leave is leave encashment and the rest of the variable pay is all other allowances. Deductions
+  come off them as they come off the variable income: other allowances first, then overtime, the ticket and the
+  encashed leave. Which banks need the record and how they check it is bank-dependent: ask yours.
+- **Archive.** Each salary file downloaded or sent through the bank is kept as it left in Files → Tax archive → Bank
+  files → Payroll, linked to the run ([FILES.md](FILES.md#tax-archive)).
 - **Expense claims** paid with a run ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#with-a-payroll-run)) are not
   wages and stay out of the SIF and the run's net pay. The run lists them separately
   (`reimbursements`, `totals.reimbursements`); marking the run paid marks them reimbursed and posts
   Dr 2210 Employee reimbursements payable, Cr the payment account on the payment date.
 
 **Sources:**
+- [Emirates Islamic WPS file creation guide](https://www.emiratesislamic.ae/-/media/ei/pdfs/Business-Online/Salary-and-utility-payments/EI_businessONLINE_Salary_WPS_File_Creation_User_Guide.pdf)
+  (the `EVP` record after an `EDR` with variable pay, "mandatory only if variable amount is provided"; its seven
+  allowance columns in that order as [HSBC's WPS notice](http://connect-content.us.hsbc.com/hsbc_pcm/onetime/15_r45_uae_wps.html)
+  lists them).
 - [Mashreq WPS file format](https://netbanking.mashreqbank.com/B001/WPS_File_Format_eng.html), via
   search results; the page could not be fetched directly.
-- [Emirates Islamic WPS file creation guide](https://www.emiratesislamic.ae/-/media/ei/pdfs/Business-Online/Salary-and-utility-payments/EI_businessONLINE_Salary_WPS_File_Creation_User_Guide.pdf).
 - [WPS SIF validation guide (dev.to)](https://dev.to/monu180/check-a-uae-wps-salary-file-sif-in-python-before-the-bank-rejects-it-2m3b)
   and [peko.one](https://peko.one/ae/blogs/wps-payroll-and-hr/sif-file-format-uae).
 
 **Not verified — check with your bank or exchange house (the WPS agent) before the first upload:**
 - Some agents expect the `SCR` line first instead of last.
-- Some accept an extra `EVP` line for allowances (one bank's guide asks for it after an `EDR` with variable pay;
-  no CBUAE source we could check makes it mandatory, so the app does not write it).
+- Some ask for an extra `EVP` line after each `EDR` with variable pay (one bank's WPS file guide makes it mandatory
+  then; no CBUAE source we could check does). Turn on **Add EVP records** in Payroll → Settings (`evp: true` on
+  `PUT /payroll/settings`, owners and admins; off by default) only if your bank or exchange house asks for it.
 - Some limit the reference field differently.
 - Some reject `NONE` as a reference.
 
@@ -579,7 +593,7 @@ All routes require Owner or Admin.
 
 | Method | Path | Body / result |
 | ------ | ---- | ------------- |
-| GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, payment_account?, import_presets? }` (PUT keeps the presets) |
+| GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, evp?, payment_account?, import_presets? }` (PUT keeps the presets; `evp`: write EVP records in the SIF, default `false`) |
 | PUT | `/api/companies/:cid/payroll/import-presets` | `{ presets: [{ name, columns: { field: header }, date_format }] }`, at most 20 |
 | POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
 | GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?` |

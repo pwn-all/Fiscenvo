@@ -499,6 +499,8 @@ struct Inputs {
     /// Purchases of the period claiming input tax more than one period after the one they could first be claimed in
     /// (`vat_inputs`).
     late: Vec<Uuid>,
+    /// Input tax deferred until verified past the last return that could recover it, not marked handled.
+    expired: Vec<Uuid>,
     /// Purchases whose input tax the supplier charged and FTA Decision 13/2026 wants verified, not verified yet, with
     /// that input tax (`verification::at_risk`).
     unverified: Vec<(Uuid, Decimal)>,
@@ -601,6 +603,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         income: Vec::new(),
         corrections: Vec::new(),
         late: Vec::new(),
+        expired: Vec::new(),
         unverified: Vec::new(),
         prefilled: BTreeMap::new(),
         box7: None,
@@ -706,9 +709,9 @@ fn deferral_window(
 
 /// The deferral of every purchase it applies to (`deferral_window`), worked out from the verification records, the VAT
 /// calendar and the filed returns each time. Nothing at all for a company that never switched it on. A VAT group
-/// member's periods in the group are filed by the representative (`group`: it and the member's membership), whose
-/// setting and filed returns say what is deferred and released then; without its key (the member's books) they are not
-/// read.
+/// member's periods in the group are filed by the representative, whose setting decides them (read in plaintext, so the
+/// member's own books follow it too) and whose filed returns say what was deferred and released then, read only with
+/// its key (`group`: it and the member's membership).
 pub(crate) async fn deferrals(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -720,10 +723,19 @@ pub(crate) async fn deferrals(
             .bind(ctx.id)
             .fetch_one(&st.db)
             .await?;
-    let (rep_on, rep_since): (bool, Option<Date>) = match group {
+    // The representative's setting is plaintext: a member's own books follow it for its days in the group too, without
+    // the representative's key; its filed returns are read only with it (`group`).
+    let membership = match group {
+        Some((rep, m)) => Some((rep.id, m.clone())),
+        None => Box::pin(crate::vat_group::load(st, ctx)).await?.and_then(|g| {
+            let rep = g.representative;
+            g.member(ctx.id).filter(|_| rep != ctx.id).cloned().map(|m| (rep, m))
+        }),
+    };
+    let (rep_on, rep_since): (bool, Option<Date>) = match &membership {
         Some((rep, _)) => {
             sqlx::query_as("SELECT defer_unverified_vat, defer_unverified_vat_since FROM companies WHERE id = $1")
-                .bind(rep.id)
+                .bind(rep)
                 .fetch_one(&st.db)
                 .await?
         }
@@ -736,7 +748,7 @@ pub(crate) async fn deferrals(
     if let Some((representative, m)) = group {
         filed.extend(filed_deferrals(st, representative).await?.into_iter().filter(|(start, _)| m.covers(*start)));
     }
-    let setting_at = |d: Date| match group {
+    let setting_at = |d: Date| match &membership {
         Some((_, m)) if m.covers(d) => rep_on,
         _ => own_on,
     };
@@ -872,9 +884,9 @@ async fn vat_inputs(
         .collect();
     let Some(cal) = settings(&st.db, ctx.id).await? else { return Ok(inp) };
     inp.late = claimed_late(&cal, &inp.expenses, p);
-    // Historical purchases are absent from this period's expenses. Flag expired
-    // suspensions for voluntary disclosure, including any legacy late release.
-    inp.late.extend(inp.history.iter().filter_map(|e| {
+    // Historical purchases are absent from this period's expenses. Flag expired suspensions for voluntary disclosure,
+    // including any legacy late release, until marked handled (`expenses::mark_late_recovery`).
+    inp.expired.extend(inp.history.iter().filter(|e| e.data.late_recovery.is_none()).filter_map(|e| {
         let expenses::Deferral { until: release, .. } = e.deferral?;
         let next = vat_period(&cal, vat_period(&cal, e.data.received()?).end.next_day()?);
         (next.end < p.start && release.is_none_or(|d| d >= p.start)).then_some(e.id)
@@ -1469,6 +1481,7 @@ fn vat_figures(
         }),
     );
     check(&mut checks, "input_tax_recovered_late", "warning", inp.late.iter().map(Uuid::to_string).collect());
+    check(&mut checks, "deferred_input_tax_expired", "warning", inp.expired.iter().map(Uuid::to_string).collect());
     // A warning, never a figure: Decree-Law Art. 54 (bis) lets the FTA deny input tax the buyer did not verify as FTA
     // Decision 13/2026 says; deferring it is the company's choice (docs/SUPPLIERS.md "Verification").
     let unverified = inp.unverified.iter().map(|(id, _)| id.to_string()).collect();
@@ -1880,18 +1893,21 @@ async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value
     let in_group = |id: Uuid| group.as_ref().and_then(|(g, _)| Some((ctx, g.member(id)?, &inp.residual)));
     let books = Box::pin(ledger::Books::load_in_group(st, ctx, in_group(ctx.id))).await?;
     let (mut accrual, mut held) = (books.postings(ledger::Basis::Accrual), books.postings(basis));
+    let mut period = (f.period.start, f.period.end);
     let mut mixed = false;
     let mut accrual_ids: std::collections::HashSet<Uuid> = if basis == ledger::Basis::Accrual {
         books.expenses().iter().map(|e| e.id).collect()
     } else {
         Default::default()
     };
-    if let Some((_, members)) = &group {
+    if let Some((g, members)) = &group {
         for c in members.iter().filter(|c| c.id != ctx.id) {
             let member_basis = ledger::settings(st, c).await?.basis;
             let b = Box::pin(ledger::Books::load_in_group(st, c, in_group(c.id))).await?;
-            accrual.extend(b.postings(ledger::Basis::Accrual));
-            held.extend(b.postings(member_basis));
+            // A member in the group for part of the period (a day the FTA set): its entries of those days.
+            let days = |p: &ledger::Posting| g.member(c.id).is_some_and(|m| m.covers(p.date));
+            accrual.extend(b.postings(ledger::Basis::Accrual).into_iter().filter(days));
+            held.extend(b.postings(member_basis).into_iter().filter(days));
             if member_basis != basis {
                 mixed = true;
             }
@@ -1899,9 +1915,11 @@ async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value
                 accrual_ids.extend(b.expenses().iter().map(|e| e.id));
             }
         }
+    } else {
+        let own = Box::pin(own_days(st, ctx, &f.period)).await?;
+        period = (own.start, own.end);
     }
     let ids = inp.invoices.iter().map(|s| s.id).chain(inp.expenses.iter().map(|e| e.id)).collect();
-    let period = (f.period.start, f.period.end);
     let entered = entered(shown, &f.data.corrections, basis, inp.members_adjustment, mixed.then_some(&accrual_ids));
     let mut out = vat_accounts((&accrual, &held), period, &ids, shown, entered);
     out["basis"] = json!(basis);
@@ -2026,12 +2044,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let books = ledger::Books::load(st, ctx).await?;
     let ct_start = corporate_tax::sbr_window().0;
 
-    // Earlier Tax Periods, oldest first (at most 8; none before CT started or before the first period). An approved or
-    // filed one carries its snapshot's pools forward, so a loss or interest older than the eight still arrives.
+    // Every earlier Tax Period, oldest first, back to the first one (none before CT started): a loss is kept however
+    // old (Art. 37), and the revenue of each counts for Small Business Relief. An approved or filed one carries its
+    // snapshot's pools forward; the others are worked out again.
     let mut earlier = Vec::new();
     let mut cursor = f.period.start;
-    while earlier.len() < 8 {
-        let Some(prev_day) = cursor.previous_day() else { break };
+    while let Some(prev_day) = cursor.previous_day() {
         let q = ct_period(&s, prev_day);
         // Nothing before the first Tax Period is one: the regular year holding the day before a short first period
         // overlaps it.
@@ -2058,8 +2076,6 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     };
     let postings = |b: corporate_tax::Basis| &derived[usize::from(b == corporate_tax::Basis::Cash)];
     // A Qualifying Free Zone Person: why each Tax Period failed a condition, if it did, oldest first (`qfzp::lost`).
-    // shortcut: only the 8 periods replayed here are read; a chain of failures older than that is not seen (CT
-    // started in June 2023, so not before about 2035). Store the status per period when such histories appear.
     let mut failed: Vec<Option<&'static str>> = Vec::new();
     // Approved or filed periods whose losses no longer add up with what is carried into them now.
     let mut losses_changed = Vec::new();
@@ -2933,10 +2949,13 @@ async fn begin_for(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<sqlx::
         if changed.rows_affected() != 1 {
             return Err(AppError::conflict("company_changed", "Reload the group"));
         }
+        // The days the group's return took: a member in it for part of the period keeps the rest for its own.
+        let member = group.as_ref().and_then(|(g, _)| g.member(c.id));
+        let days = member.and_then(|m| m.part(&f.period)).unwrap_or(f.period);
         sqlx::query("INSERT INTO vat_group_periods (company_id, period_start, period_end) VALUES ($1, $2, $3)")
             .bind(c.id)
-            .bind(f.period.start)
-            .bind(f.period.end)
+            .bind(days.start)
+            .bind(days.end)
             .execute(&mut *tx)
             .await?;
         c.audit_tx(
@@ -3010,8 +3029,10 @@ async fn group_inputs(
         if left < from || joined > p.end {
             continue;
         }
-        let c = CompanyCtx::load(st, ctx.auth.clone(), m.company).await?;
-        c.require(Role::Owner)?;
+        let c = match members.iter().find(|c| c.id == m.company) {
+            Some(c) => c.clone(),
+            None => crate::vat_group::member_ctx(st, ctx, g, m.company).await?,
+        };
         let (bills, sales, assets) = ledger::recovery_sources(st, &c, from.max(joined), p.end.min(left)).await?;
         expenses.extend(
             bills
@@ -3027,7 +3048,8 @@ async fn group_inputs(
             all.others.retain(valid);
             continue;
         }
-        let mut x = vat_inputs(st, &c, p, Some((ctx, m))).await?;
+        // A member in the group for part of the period (a day the FTA set) brings its documents of those days only.
+        let mut x = vat_inputs(st, &c, &m.part(p).unwrap_or(*p), Some((ctx, m))).await?;
         x.others.retain(valid);
         // Box 1a-1g of the member's own establishment when a document names none (`vat_figures` takes the profile's).
         for i in x.invoices.iter_mut().chain(&mut x.others) {
@@ -3065,6 +3087,7 @@ async fn group_inputs(
         all.income.extend(x.income);
         all.income_journals.extend(x.income_journals);
         all.late.extend(x.late);
+        all.expired.extend(x.expired);
         all.unverified.extend(x.unverified);
         all.self_billed.extend(x.self_billed);
         owner.extend(x.history.iter().map(|e| (e.id, m)));
@@ -3116,7 +3139,7 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
         let mut inp = if let Some((g, members)) = &group {
             Box::pin(group_inputs(st, ctx, &f.period, g, members)).await?
         } else {
-            Box::pin(vat_inputs(st, ctx, &f.period, None)).await?
+            Box::pin(vat_inputs(st, ctx, &Box::pin(own_days(st, ctx, &f.period)).await?, None)).await?
         };
         inp.corrections = f.data.corrections.clone();
         inp.prefilled = f.data.prefilled.clone();
@@ -3137,6 +3160,16 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
         fig["members"] = json!(members.iter().map(|m| m.id).collect::<Vec<_>>())
     }
     Ok((fig, checks, inp))
+}
+
+/// The days of VAT period `p` a company's own return reports: all of them, but those it spent in a VAT group when the
+/// FTA set its first or last day within the period (`vat_group::Member::outside`).
+async fn own_days(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Period> {
+    let me = crate::vat_group::load(st, ctx).await?.and_then(|g| g.member(ctx.id).cloned());
+    Ok(match me {
+        Some(m) => m.outside(p)?.unwrap_or(*p),
+        None => *p,
+    })
 }
 
 fn ledger_basis(b: corporate_tax::Basis) -> ledger::Basis {
@@ -3391,12 +3424,26 @@ pub fn routes() -> Router<AppState> {
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let mut out = settings_json(settings(&st.db, ctx.id).await?);
+    let decides = group_decides_deferral(&st, &ctx).await?;
     let defer: bool = sqlx::query_scalar("SELECT defer_unverified_vat FROM companies WHERE id = $1")
-        .bind(ctx.id)
+        .bind(decides.unwrap_or(ctx.id))
         .fetch_one(&st.db)
         .await?;
     out["defer_unverified_vat"] = json!(defer);
+    if decides.is_some() {
+        out["defer_set_by_group"] = json!(true);
+    }
     Ok(Json(out))
+}
+
+/// The representative of the VAT group `ctx` is a member of (or is to join), when it is another company: the group is one
+/// taxable person (Decree-Law Art. 14), so its representative's "defer input VAT until verified" decides the member's
+/// days in the group (`deferrals`), and the member's own setting only its days outside it.
+async fn group_decides_deferral(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Uuid>> {
+    let g = crate::vat_group::load(st, ctx).await?;
+    let now = today();
+    Ok(g.filter(|g| g.representative != ctx.id && g.member(ctx.id).is_some_and(|m| m.current(now)))
+        .map(|g| g.representative))
 }
 
 fn settings_json(s: Option<Settings>) -> Value {
@@ -3584,7 +3631,22 @@ async fn put_settings(
     .execute(&mut *tx)
     .await?;
     // Deferring input VAT until verified: the first day it was ever on stays, so what it deferred is released when off.
-    if let Some(on) = req.defer_unverified_vat {
+    // A VAT group member shows its representative's setting (`group_decides_deferral`): it is saved back unchanged, and
+    // another value is refused.
+    let decides = group_decides_deferral(&st, &ctx).await?;
+    if let (Some(rep), Some(on)) = (decides, req.defer_unverified_vat) {
+        let group_on: bool = sqlx::query_scalar("SELECT defer_unverified_vat FROM companies WHERE id = $1")
+            .bind(rep)
+            .fetch_one(&mut *tx)
+            .await?;
+        if on != group_on {
+            return Err(AppError::conflict(
+                "vat_group_setting",
+                "The VAT group's representative decides whether input VAT is deferred until verified",
+            ));
+        }
+    }
+    if let Some(on) = req.defer_unverified_vat.filter(|_| decides.is_none()) {
         let before: bool =
             sqlx::query_scalar("SELECT defer_unverified_vat FROM companies WHERE id = $1 FOR NO KEY UPDATE")
                 .bind(ctx.id)
@@ -5428,6 +5490,14 @@ async fn emaratax_template(
     let approved = approved.ok_or_else(|| {
         AppError::conflict("not_approved", "Approve the return first: the template is filled from the approved figures")
     })?;
+    // A qualifying e-commerce registrant's box 1 rows are split into e-commerce and other supplies (`emirate_split`):
+    // EmaraTax asks that split, and the template carrying it has not been seen, so it is not guessed at.
+    if approved.figures.get("emirate_split").is_some_and(|x| !x.is_null()) {
+        return Err(AppError::conflict(
+            "template_ecommerce",
+            "This return splits box 1 into e-commerce and other supplies: enter it on EmaraTax from the return's figures",
+        ));
+    }
     let bytes = (req.file.split_once(";base64,"))
         .and_then(|(_, d)| base64::engine::general_purpose::STANDARD.decode(d).ok())
         .ok_or_else(|| AppError::field("file", "invalid"))?;

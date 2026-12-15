@@ -29,7 +29,7 @@
 <div class="page">
 	<div class="page-head">
 		<div class="stack tight">
-			<a href="/c/{cid}/recurring/{id}" class="small">← {existing?.name ?? t('rec.title')}</a>
+			<a href="/c/{cid}/recurring/{id}" class="small"><span class="back-arrow">←</span> {existing?.name ?? t('rec.title')}</a>
 			<h1>{t('rec.edit')}</h1>
 		</div>
 	</div>

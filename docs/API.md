@@ -59,7 +59,7 @@ Each module documents its own endpoints and behaviour:
 | AI outreach campaigns (email, calls, replies) | [OUTREACH.md](OUTREACH.md) (endpoints below) |
 | Plugins: packages, consent, actions, widgets, providers, webhooks in (`/plugins`, `/api/plugin-hooks`; session only) | [PLUGINS.md](PLUGINS.md#api) |
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
-| Registers of shareholders and beneficial owners (also Corporate Tax loss continuity), review queue, AML for dealers and brokers, sanctions screening, UAE PASS settings | [COMPLIANCE.md](COMPLIANCE.md#api) (`/registers/{settings,shareholders,shareholders/:id,beneficial,export,related-parties}`, `/review`, `/review/:kind/:id`, `/aml/settings`, `/aml/cases`, `/aml/cases/:id`, `/aml/cases/:id/{goaml.xml,pack}`, `/screening/lists`, `/screening/hits`, `/screening/hits/:id`, `/uaepass/settings`, `/uaepass/complete`; token writes need the `full` scope) |
+| Registers of shareholders and beneficial owners (also Corporate Tax loss continuity), review queue, AML for dealers and brokers, sanctions screening, UAE PASS settings | [COMPLIANCE.md](COMPLIANCE.md#api) (`/registers/{settings,shareholders,shareholders/:id,beneficial,export,related-parties}`, `/review`, `/review/count`, `/review/:kind/:id`, `/aml/settings`, `/aml/cases`, `/aml/cases/:id`, `/aml/cases/:id/{goaml.xml,pack}`, `/screening/lists`, `/screening/hits`, `/screening/hits/:id`, `/uaepass/settings`; token writes need the `full` scope) |
 | Custom fields and automation rules (custom fields on sales documents and orders, delivery notes, purchases, supplier profiles, employees in Payroll and People, files…; rule events of every module) | [CUSTOMIZATION.md](CUSTOMIZATION.md#api) (`GET/PUT /custom-fields`, `PUT /custom-fields/values/:object/:id`, `/automation-rules`, `/automation-rules/:id`, `POST /automation-rules/test`, `DELETE /notifications/:id`) |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices, bills and
@@ -1056,6 +1056,8 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 | GET | `/api/companies/:cid/einvoicing/readiness` | – | `{checklist: [{item, done}], company: string[], customers: [{id, name, missing}], items: [{id, name, missing}]}` (customers and items with sales access) |
 | PUT | `/api/companies/:cid/einvoicing/changes/:id` | `{fta_confirmed_on?, asp_notified_on?, evidence?}` | the change `{id, changed_on, fields, fta_confirmed_on, asp_notified_on, evidence, fta_due, asp_due, open, exposure_aed}` (`exposure_aed`: CD 173/2026 item 4 for the days late from the mandatory date, none for a `b2c_only` company). Owner/admin; API tokens need `full`; audited `einvoicing.data_change_updated`. `422 …: out_of_range` for a date in the future, an FTA confirmation before the change, or the provider told before the FTA confirmed (the dates given checked against those already recorded) |
 | POST | `/api/companies/:cid/einvoicing/test` | – | `{ok: true}`; `424 asp_error` (owner/admin; API tokens need `full`) |
+| GET | `/api/companies/:cid/einvoicing/registration` | – | `{provider, registration: null \| {found: false} \| {found: true, id, status, enabled, name_en, vat_trn, capabilities: string[], smp_sync_at, registry_sync_at, differs: ("legal_name" \| "trn")[]}}`: the company's legal entity at A-Cube, read from A-Cube ([E-INVOICING.md](E-INVOICING.md#a-cube-acube)); `null` for other providers. Owner/admin; `424 asp_error` |
+| POST | `/api/companies/:cid/einvoicing/registration/sync` | – | same as GET, after A-Cube published the capabilities on Peppol again (`POST /legal-entities/{uuid}/sync`). Owner/admin; API tokens need `full`; audited `einvoicing.capabilities_published`; `409 not_supported` (not A-Cube), `424 asp_error` |
 | GET | `/api/companies/:cid/einvoicing/webhook` | – | `{available, on, has_secret, url, token_header}`: the provider's status webhooks applied at once ([E-INVOICING.md](E-INVOICING.md), "Status webhooks"). `available`: the server has `PLUGIN_KEY`; `url` (owners and admins, while `on`): the address to give Flick or A-Cube; `token_header`: where A-Cube's token goes |
 | PUT | `/api/companies/:cid/einvoicing/webhook` | `{on, secret?}` | same as GET. Owner only, browser session only (`403` for admins and API tokens). `on: true` grants the server the company key for this purpose (audited `einvoice.webhook_granted`); `secret`: Flick's signing secret or A-Cube's token, write-only (`einvoice.webhook_secret_updated`); `on: false` deletes the grant and rotates the company key (`einvoice.webhook_revoked`). Saving another provider, URL or account in `…/einvoicing` revokes it too. `409 webhooks_unsupported` (provider not Flick or A-Cube), `409 background_unavailable` (no `PLUGIN_KEY`), `422 secret: invalid` (16–256 printable characters) |
 | POST | `/api/einvoice-hooks/flick/:company/:secret` | Flick's webhook body | Public, for Flick. `401` without a valid `X-Flick-Signature` (`sha256=<hex HMAC-SHA256 of the raw body>`), `404` for an unknown or revoked address, `202` taken (the document it names is checked at once), `200` an event `id` already taken. 64 KiB at most, 120 a minute per company |
@@ -1176,7 +1178,7 @@ notifications go through it, and `email_enabled` on sales cards and settings is 
 | GET | `/api/companies/:cid/audit?from&to&user_id&action&record&before&limit` | – | `[{id, at, actor, action, ip, details}]` newest first: `limit` entries (default 100, at most 500) older than `before` (the last `id` of the page before: keyset paging, each entry once). `from`/`to`: days in UAE time, both included; `action`: an action, or every action of a kind when it ends with a dot (`invoice.`); `record`: entries naming that id. Owners, admins and auditors. `422 from \| to: invalid_date`, `to: out_of_range`, `user_id \| record \| before \| action: invalid`, `limit: out_of_range` |
 | GET | `/api/companies/:cid/audit/export?from&to&user_id&action&record&format=csv\|json` | – | The entries the filters select, oldest first, as a file sealed like the return files (`audit-log-<from>-<to>.csv`: `id, at, actor, action, ip, details` then the seal row; `.json`: `{list: "audit_log", company, trn, from, to, generator, generated_at, rows, signature}`); `POST /filings/check-file` verifies it. At most 100,000 entries (`409 too_many`). Owners, admins and auditors; audited `audit.exported` |
 | GET | `/api/companies/:cid/audit/amendments?from&to&user_id&kind&record&before&limit[&format=csv\|json]` | – | The amendments of the period across records (`revisions`), newest first: `[{id, at, kind, record_id, user_id, user, via, changes: [{field, old, new}]}]`, paged by `before` (an amendment `id`); only the kinds of record the member's access reaches. With `format`, a sealed file of every amendment selected, one row per changed field (`at, kind, record_id, user, via, field, old, new`), audited `audit.amendments_exported`. Owners, admins and auditors; `422 kind: invalid` |
-| GET | `/api/companies/:cid/integrity[?audit=<seq>:<hash>&postings=<seq>:<hash>]` | – | `Integrity` (B159): both chains and posted records checked in one repeatable-read snapshot; the heads given (from a sealed return file, the FAF summary or a backup manifest) looked up. Owners, admins and auditors; `422 audit \| postings: invalid`; audited `integrity.checked {ok}` |
+| GET | `/api/companies/:cid/integrity[?audit=<seq>:<hash>&postings=<seq>:<hash>]` | – | `Integrity` (B159): both chains and posted records checked in one repeatable-read snapshot; the heads given (from a sealed return file, the FAF summary or a backup manifest) looked up. Owners, admins and auditors; `422 audit \| postings: invalid`; `429 rate_limited` after 30 checks of the company in an hour (each decrypts every posted record); audited `integrity.checked {ok}` |
 
 ```ts
 type Member = { user_id: string; name: string; email: string; role: Role; joined_at: string; has_key: boolean;
@@ -1432,6 +1434,7 @@ type Expense = ExpenseInput & {
   open_balance?: string;        // bills and advances: what is left; bills: paid_at = the day it was settled
   overdue?: boolean;            // a bill with something left past its due date
   bad_debt_notice?: { date: string; amount: string }; // the supplier's write-off notice (POST …/bad-debt-notice)
+  late_recovery?: { reason: string; by: string; on: string }; // expired deferred input VAT marked handled
   cash_blocked: boolean;        // the cash limit took its input tax at its tax point (recoverable_vat_aed is 0)
   // how the input tax the bill recovered changes after its tax point (`box9`, and `box10` for the reverse charge), each
   // in box 9's adjustment column of the return of `date` (TAX-FILING.md "Unpaid bills and cash payments"); future days
@@ -1461,6 +1464,7 @@ type Expense = ExpenseInput & {
 | DELETE | `/api/companies/:cid/expenses/:id/payments/:pid` | – | `Expense`: removes a payment recorded by hand or credit applied (from both documents). `409 payment_linked`: a bank line or batch recorded it; `409 retention_released`: a retention hold a release draws on (any change of a bill's payments that would leave it releasing more retention than it holds on a day) |
 | POST | `/api/companies/:cid/expenses/:id/apply-credit` | `{ credit_note_id, amount? }` | `Expense`: applies an open supplier credit note or an advance of the same supplier and currency, today (default: as much as both have); at another exchange rate the bill books the difference (docs/LEDGER.md "Exchange differences"). `409 in_payment_batch`, `422 credit_note_id: not_applicable`, `amount: amount_exceeds_due` |
 | POST | `/api/companies/:cid/expenses/:id/bad-debt-notice` | `{ date, amount }` | `Expense` (accountant): records the supplier's notice that it wrote off `amount` (VAT included, the bill's currency) as a bad debt; its input tax is taken back in the return of `date` and recovered as the bill is paid (Decree-Law Art. 64(2)-(3)); a later notice replaces it. `409 not_a_bill \| not_posted \| not_applicable` (a credit note, an advance, a bill brought over at a cut-over), `period_locked`, `no_free_code`; `422 date: too_early` (not more than six months after the date of supply, Art. 64(1)(c)), `date: out_of_range` (before its tax point), `amount: amount_exceeds_due` (more than it owed that day) |
+| POST | `/api/companies/:cid/expenses/:id/late-recovery` | `{ reason }` (1-500 characters) | `Expense` (accountant): marks input tax deferred until verified that no return can recover any more as handled (a voluntary disclosure, or given up); the VAT returns stop listing it under `deferred_input_tax_expired`. No figure changes, so a purchase in a filed period takes it too. `DELETE` takes it back (`404` without a mark). Audited `expense.late_recovery_handled` / `expense.late_recovery_reopened` |
 | DELETE | `/api/companies/:cid/expenses/:id/bad-debt-notice` | – | `Expense`: removes a notice recorded by mistake (`404` without one, `409 period_locked` once a return it changed is filed) |
 
 `extract` sends the image/PDF to the company's AI provider and returns a **suggestion only** (nothing is
@@ -1549,7 +1553,9 @@ type TaxSettings = {
                                   // refused on issue (default) or issued and flagged in the VAT return (PUT: left
                                   // out, unchanged; 422 rc_declarations: invalid)
   defer_unverified_vat: boolean;  // keep input VAT out of box 9 until the supplier and the supply are verified
-                                  // (TAX-FILING.md "Deferring unverified input VAT"; PUT: left out, unchanged)
+                                  // (TAX-FILING.md "Deferring unverified input VAT"; PUT: left out, unchanged; a VAT
+                                  // group member: its representative's value, another one 409 vat_group_setting)
+  defer_set_by_group?: true;      // GET: a VAT group member, whose representative decides defer_unverified_vat
 };
 ```
 
@@ -1608,27 +1614,39 @@ Account-level, like consolidation, and only in a browser session (API tokens: `4
   or a member's last day. `422` field errors: `trn: invalid_trn`, `members: vat_group_members` (not exactly the
   consolidation group's companies, or fewer than two), `representative: invalid`, and per member
   `members.<company>.joined` (`invalid_date`, `not_period_start`, `period_locked`), `.left` (`invalid_date`,
-  `not_period_end`: not the last day of one of its own VAT periods and of the representative's, `required` once the
-  representative left, `deregistered`, `period_locked`), `.tin`
+  `not_period_end`: not the last day of one of its own VAT periods and of the representative's, unless `fta_set`;
+  `same_period`: joined and left within one period; `required` once the representative left, `deregistered`,
+  `period_locked`), `.fta_set` (`invalid` for the representative), `.tin`
   (`vat_group_tin`: not VAT registered, no TIN of its own, the group TRN's or another member's), `.calendar`
   (`no_calendar`, `period_mismatch`); `409 vat_group_history` (another registration, TRN, representative or first
   day; a last day already set), `409 company_changed` (a member changed meanwhile). Audited `vat_group.updated`
   (`group_id`) in every member.
-- The consolidation group's companies cannot change, nor the group be deleted, once a member holds its registration
-  (`409 vat_group_history`).
+- The consolidation group's companies cannot be removed, nor the group be deleted, once a member holds its
+  registration (`409 vat_group_history`); a company added to it joins the registration by the next `PUT`.
 
 ```ts
 type VatGroup = {
   representative: string;          // a member company
   trn: string;                     // the group's TRN
-  members: { company: string; joined: string; left?: string | null; trn?: string /* GET: its TRN on registering */ }[];
+  members: { company: string; joined: string; left?: string | null; trn?: string /* GET: its TRN on registering */;
+             fta_set?: boolean /* a day the FTA set within a period (ER Art. 11(2)(b)), not the representative */ }[];
   group_id: string;                // GET: the consolidation group
 };
 ```
 
+- `GET /api/companies/:cid/vat-group/grant`: `{available, on, member, representative}`: whether the member's owner
+  lets the representative's return read this member without an owner signed in (`member`: the company is a member
+  of a registered group other than its representative; `available`: the server has `PLUGIN_KEY`).
+- `PUT /api/companies/:cid/vat-group/grant` with `{on}`: same answer. Owner only, browser session only (`403` for
+  admins and API tokens); `on: true` seals the member's key to a token of its own wrapped under `PLUGIN_KEY`
+  (audited `vat_group.access_granted`), `on: false` deletes it and rotates the member's key
+  (`vat_group.access_revoked`). `409 not_vat_group_member`, `409 background_unavailable`.
+
 The group's VAT returns and audit file are the representative's (`/api/companies/:rep/filings/vat/:start`, `/faf`):
-`403 vat_group_owner` without an owner of every member signed in; a member's own return for a period in the group is
-`409 vat_representative`; `409 vat_group_changed` when the members' copies differ; FAF dates across a day a member
+each other member is read with the key of the person preparing them when they are an owner of it in a browser
+session, else with that member's grant (above); `403 vat_group_owner` when a member has neither; a member's own
+return for a period in the group is `409 vat_representative` (for a period it spent partly in the group, a day the
+FTA set, its own return holds the other days); `409 vat_group_changed` when the members' copies differ; FAF dates across a day a member
 joined or left `409 vat_group_membership_changed`. Filing the group's return closes the period in every member
 (audited `vat_group.filed` there, with the representative and the period). Invoices of a member carry the group TRN;
 one to another member is out of scope (`intra_group: true`, `einvoice_excluded: "tax_group"`), and a purchase from one
@@ -1794,7 +1812,8 @@ type Stockpile = { item_id: string; date: string; previous_duty: string; exclude
 
 Check codes ([TAX-FILING.md → Automatic checks](TAX-FILING.md#automatic-checks)): `drafts_in_period`,
 `expense_missing_trn`, `expense_vat_mismatch`, `blocked_input_claimed`, `employee_benefit_input_claimed`,
-`input_tax_recovered_late`, `customer_missing_trn`, `einvoice_not_sent` (from 1 January 2027, documents not sent
+`input_tax_recovered_late`, `deferred_input_tax_expired` (deferred input VAT no return can recover, until marked
+handled), `customer_missing_trn`, `einvoice_not_sent` (from 1 January 2027, documents not sent
 through a live provider), `einvoice_not_reported` (sent, but the provider has not confirmed the FTA's receipt of their
 tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, `expense_import_suspended`,
 `bank_income`, `expense_pending_approval`, `income_outside_documents`, `box6_differs_from_customs`,
@@ -1917,7 +1936,9 @@ type Disclosure = {
   before: object; after: object;    // previously declared and corrected figures, including recalculated CT credits in `ct_result`
                                     // and CT `income_before_losses` and `losses` ({available, used, created, forfeited, carried_forward})
   difference: string; route: "required" | "optional" | "next_return";
-  penalty: { months: number; audit: boolean; amount: string };   // 1% a month or part, 15% more after an audit notice
+  penalty: { months: number; rate: string; rule: "2026" | "2021"; audit: boolean; amount: string };
+  // rule "2026": 1% a month or part (rate), 15% more after an audit notice; "2021" (VAT and Excise submitted before
+  // 14 April 2026): rate 5%-40% by year, or after an audit notice 50% and 4% (rate) a month or part
   outstanding: string | null; paid: boolean;
 };
 ```
@@ -2037,7 +2058,8 @@ documents), `customers`, `items`, `bank_transactions` (categorisation, matching,
 `fixed_assets`, `suppliers` (profiles, bank details included), `supplier_checks`, `employees` (pay, bank details and WPS person ID, also as People changes them),
 `bank_rules` (made, edited and deleted), `bank_facilities` (made, edited, events, deleted), `recurring` (recurring
 invoices; `recurring_bills` and `recurring_journals`, each read with the purchases or the accounting area),
-`purchase_orders` (edits of drafts), or a company-wide one with `id` =
+`purchase_orders` (edits of drafts), `sales_orders` (edits of draft and confirmed orders, sales area), `payroll_runs`
+(edits of draft runs: payroll's members only), or a company-wide one with `id` =
 company id: `companies` (profile), `tax_settings`, `ct_profiles`, `ledger_settings`, `purchasing_settings` (approval
 rules and matching), `payment_batch_settings` (supplier payment approvals and the CSV layout), `supplier_check_settings` (the
 supplier verification policy). Creating a record is not an amendment (the audit log records it), except a bank rule,

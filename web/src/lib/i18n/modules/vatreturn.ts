@@ -65,6 +65,12 @@ export const en = {
 	'v.template_unrecognised': 'This is not the EmaraTax VAT 201 offline template, or EmaraTax has changed its layout. Download it from EmaraTax again; if it still fails, type the figures into EmaraTax.',
 	'v.use_box_9': 'EmaraTax has no box 10 adjustment: enter input tax adjustments in box 9.',
 	'err.template_out_of_range': 'A figure of this return is outside what the EmaraTax template accepts: type the return into EmaraTax instead.',
+	'err.template_ecommerce': 'This return splits box 1 into e-commerce and other supplies for each emirate. EmaraTax asks for that split on its online form, and the offline template for it is not known yet: enter this return on EmaraTax from the figures above.',
+	'fw.submit_q': 'Send the return to your tax integrator?',
+	'fw.submit_body': 'The approved figures go to the integrator to file with the FTA. Once sent, they may be filed even if you reopen the return.',
+	'fw.reopen_q': 'Reopen the return?',
+	'fw.reopen_body': 'Its approval is withdrawn: the return must be approved again before it is filed.',
+	'fw.reopen_submitted_body': 'Its approval is withdrawn, but the integrator may still file the figures it was sent. Approving the return again sends it as a new submission.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -133,4 +139,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.template_unrecognised': 'هذا ليس نموذج الإقرار VAT 201 من EmaraTax الذي يعمل دون اتصال بالإنترنت، أو أن EmaraTax غيّرت تصميمه. نزّله من EmaraTax مرة أخرى؛ وإذا استمرت المشكلة، فأدخل الأرقام يدويًّا في EmaraTax.',
 	'v.use_box_9': 'لا يتضمن نموذج EmaraTax تعديلاً في الخانة 10: أدخل تعديلات ضريبة المدخلات في الخانة 9.',
 	'err.template_out_of_range': 'أحد أرقام هذا الإقرار الضريبي يتجاوز الحدود التي يقبلها نموذج EmaraTax: يرجى إدخال الإقرار الضريبي في EmaraTax يدويًا بدلاً من ذلك.',
+	'err.template_ecommerce': 'This return splits box 1 into e-commerce and other supplies for each emirate. EmaraTax asks for that split on its online form, and the offline template for it is not known yet: enter this return on EmaraTax from the figures above.',
+	'fw.submit_q': 'Send the return to your tax integrator?',
+	'fw.submit_body': 'The approved figures go to the integrator to file with the FTA. Once sent, they may be filed even if you reopen the return.',
+	'fw.reopen_q': 'Reopen the return?',
+	'fw.reopen_body': 'Its approval is withdrawn: the return must be approved again before it is filed.',
+	'fw.reopen_submitted_body': 'Its approval is withdrawn, but the integrator may still file the figures it was sent. Approving the return again sends it as a new submission.',
 };

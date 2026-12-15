@@ -32,7 +32,7 @@ use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Input};
 use crate::{AppState, auth, crypto, rfc3339};
 
-const XML_MAX: usize = 2 * 1024 * 1024;
+const XML_MAX: usize = crate::asp::INBOX_XML_MAX;
 const CBC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
 const CAC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2";
 
@@ -69,6 +69,12 @@ pub struct ParsedLine {
     pub item_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exemption_code: Option<String>,
+    /// The seller's item identifier (BT-155, `Item/SellersItemIdentification/ID`) and the item's GTIN (BT-157,
+    /// `Item/StandardItemIdentification/ID`, scheme 0160 or none): what `line_items` matches the company's items by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seller_item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gtin: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -254,6 +260,10 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
                 tax_percent: tax.and_then(|t| percent(at(t, "cbc:Percent"))),
                 item_type: text(at(l, "cac:Item/cac:CommodityClassification/cbc:CommodityCode")),
                 exemption_code: tax.and_then(|t| text(at(t, "cbc:TaxExemptionReasonCode"))),
+                seller_item_id: text(at(l, "cac:Item/cac:SellersItemIdentification/cbc:ID")),
+                gtin: at(l, "cac:Item/cac:StandardItemIdentification/cbc:ID")
+                    .filter(|n| n.attribute("schemeID").is_none_or(|s| s == "0160"))
+                    .and_then(|n| text(Some(n))),
             }
         })
         .collect();
@@ -783,11 +793,15 @@ impl InboundDoc {
     // Older ready rows kept the totals but no category detail (VAT Decree-Law Art. 39).
     // Only the pending view is refreshed. Never rewrite a booked document.
     fn refresh(mut self, status: &str) -> Self {
+        // Rows read before the item identifiers were kept: read again for `line_items`.
+        let ids = |p: &Parsed| {
+            p.lines.iter().all(|l| l.seller_item_id.is_none() && l.gtin.is_none())
+                && (self.xml.contains("SellersItemIdentification") || self.xml.contains("StandardItemIdentification"))
+        };
         if status == "ready"
-            && self
-                .parsed
-                .as_ref()
-                .is_some_and(|p| p.allowance_charges.is_empty() && (!p.allowances.is_zero() || !p.charges.is_zero()))
+            && self.parsed.as_ref().is_some_and(|p| {
+                (p.allowance_charges.is_empty() && (!p.allowances.is_zero() || !p.charges.is_zero())) || ids(p)
+            })
         {
             if let Ok(p) = parse_ubl(&self.xml) {
                 self.parsed = Some(p);
@@ -823,6 +837,33 @@ struct Stored {
 struct Duplicate {
     kind: &'static str,
     id: Uuid,
+}
+
+/// The company's item each received line is: the one whose barcode is the line's GTIN, else the one whose SKU is the
+/// seller's item identifier (case aside); `None` when none or more than one is.
+pub(crate) fn line_items<'a>(
+    lines: &[ParsedLine],
+    items: &'a [crate::items::Item],
+) -> Vec<Option<&'a crate::items::Item>> {
+    let only = |mut found: Vec<&'a crate::items::Item>| if found.len() == 1 { found.pop() } else { None };
+    lines
+        .iter()
+        .map(|l| {
+            let by_gtin = l
+                .gtin
+                .as_deref()
+                .and_then(|g| only(items.iter().filter(|i| i.data.barcode.as_deref() == Some(g)).collect()));
+            by_gtin.or_else(|| {
+                let id = l.seller_item_id.as_deref()?;
+                only(
+                    items
+                        .iter()
+                        .filter(|i| i.data.sku.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(id)))
+                        .collect(),
+                )
+            })
+        })
+        .collect()
 }
 
 /// The rule a purchase entered by hand is checked with (`expenses::same_document`).
@@ -1298,7 +1339,7 @@ async fn convert(
     if po.is_some() && p.kind != "invoice" {
         return Err(AppError::field("purchase_order_id", "invalid")); // a credit note bills no order
     }
-    let blocked = blocking(&checks(p, &us));
+    let mut blocked = blocking(&checks(p, &us));
     e_reason(&opts.confirm)?;
     // A reason, not a blank: the person's decision is what the notes and the audit trail keep.
     let confirm = opts.confirm.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
@@ -1312,7 +1353,14 @@ async fn convert(
         return Err(AppError::conflict("duplicate", "This invoice looks like one that is already recorded"));
     }
     let mut data = expense_from(p, opts.treatment, opts.category, opts.recoverable_percent, opts.exchange_rate);
-    reconcile(p, &data)?;
+    // Lines that do not add up to the supplier's totals (a rounding of its own, a treatment chosen here): booked as the
+    // lines say only with an accountant's reason, kept in the notes and the audit trail like a failed check's.
+    if reconcile(p, &data).is_err() {
+        if confirm.is_none() {
+            reconcile(p, &data)?;
+        }
+        blocked.push("totals_mismatch".into());
+    }
     // Input tax is recovered from the day the tax invoice is received, and a credit note reduces it then (Decree-Law
     // Art. 55(1), 63(2)): the supplier's date stays, the received date decides the period and the lock (B039).
     let received = item.received_at.to_offset(time::macros::offset!(+4)).date();
@@ -1329,10 +1377,14 @@ async fn convert(
     // The order's lines it bills (B089): matched and checked line by line against what was ordered and received.
     let billing = match po.as_ref() {
         Some(po) => {
+            let items = crate::items::load_items(st, ctx).await?;
             let lines: Vec<_> = p
                 .lines
                 .iter()
-                .map(|l| (l.order_line.clone(), l.description.clone(), l.quantity, l.unit_price, l.net))
+                .zip(line_items(&p.lines, &items))
+                .map(|(l, i)| {
+                    (l.order_line.clone(), i.map(|i| i.id), l.description.clone(), l.quantity, l.unit_price, l.net)
+                })
                 .collect();
             Some((crate::purchasing::map_lines(&po.doc, &lines), crate::purchasing::settings(st, ctx).await?.matching))
         }
@@ -1486,6 +1538,16 @@ async fn read(
     let mut out = s.preview(s.duplicate(&all, &exp), &us, choices);
     if s.status == "ready" {
         advances(&mut out, &exp, &s.doc);
+        // The items are the sales area's: a member without it is not shown their names.
+        if let Some(p) = s.doc.parsed.as_ref().filter(|_| ctx.reaches(crate::access::Area::Sales, false)) {
+            let items = crate::items::load_items(&st, &ctx).await?;
+            out["line_items"] = json!(
+                line_items(&p.lines, &items)
+                    .into_iter()
+                    .map(|i| i.map(|i| json!({ "id": i.id, "name": i.data.name })))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
     // Only an invoice bills an order (a credit note is converted on its own).
     let invoice = s.doc.parsed.as_ref().is_some_and(|p| p.kind == "invoice");
@@ -1763,9 +1825,10 @@ async fn receive(State(st): State<AppState>, Path(token): Path<String>, req: Req
         .ok_or_else(AppError::not_found)?;
     let company: Uuid = row.get("company_id");
     st.guard.hit(&format!("inbox:{company}"), 1000, 86_400).await?;
-    let bytes = axum::body::to_bytes(req.into_body(), XML_MAX)
-        .await
-        .map_err(|_| AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The document is larger than 2 MB"))?;
+    let bytes = axum::body::to_bytes(req.into_body(), XML_MAX).await.map_err(|_| {
+        let msg = format!("The document is larger than {} MB", XML_MAX / (1024 * 1024));
+        AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", msg)
+    })?;
     let xml = std::str::from_utf8(&bytes).map_err(|_| AppError::bad_request("The document is not UTF-8 text"))?;
     // Refuse anything that is not a UBL invoice before storing it; the content stays sealed.
     parse_ubl(xml).map_err(|e| AppError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_document", e))?;
@@ -1964,6 +2027,58 @@ mod tests {
             1,
         );
         assert_eq!(parse_ubl(&debit).unwrap().preceding.as_deref(), Some("SUP-000"));
+    }
+
+    /// A received line is the company's item with its GTIN as barcode, else the one whose SKU is the seller's item id;
+    /// a GTIN of another scheme, an unknown code or two candidates match none.
+    #[test]
+    fn received_lines_find_the_companys_items() {
+        let ids = |seller: &str, standard: &str| {
+            SAMPLE.replace(
+                "<cac:Item><cbc:Name>Cloud hosting subscription</cbc:Name>",
+                &format!("<cac:Item><cbc:Name>Cloud hosting subscription</cbc:Name>{seller}{standard}"),
+            )
+        };
+        let gtin = |scheme: &str, v: &str| {
+            format!(
+                "<cac:StandardItemIdentification><cbc:ID schemeID=\"{scheme}\">{v}</cbc:ID></cac:StandardItemIdentification>"
+            )
+        };
+        let sku =
+            |v: &str| format!("<cac:SellersItemIdentification><cbc:ID>{v}</cbc:ID></cac:SellersItemIdentification>");
+        let item = |name: &str, sku: Option<&str>, barcode: Option<&str>| crate::items::Item {
+            id: Uuid::new_v4(),
+            data: crate::items::ItemData {
+                name: name.into(),
+                sku: sku.map(str::to_string),
+                barcode: barcode.map(str::to_string),
+                ..Default::default()
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let items = [
+            item("Hosting", Some("HOST-12"), None),
+            item("Hosting EU", None, Some("5901234123457")),
+            item("Spare", Some("X"), None),
+        ];
+        let found = |xml: String, items: &[crate::items::Item]| {
+            let p = parse_ubl(&xml).unwrap();
+            line_items(&p.lines, items).into_iter().map(|i| i.map(|i| i.data.name.clone())).collect::<Vec<_>>()
+        };
+        let both = ids(&sku("host-12"), &gtin("0160", "5901234123457"));
+        let p = parse_ubl(&both).unwrap();
+        assert_eq!(
+            (p.lines[0].seller_item_id.as_deref(), p.lines[0].gtin.as_deref()),
+            (Some("host-12"), Some("5901234123457"))
+        );
+        assert_eq!(found(both, &items), [Some("Hosting EU".to_string())], "the GTIN first");
+        assert_eq!(found(ids(&sku("host-12"), &gtin("0088", "5901234123457")), &items), [Some("Hosting".to_string())]);
+        assert_eq!(found(ids(&sku("HOST-12"), ""), &items), [Some("Hosting".to_string())], "the SKU, case aside");
+        assert_eq!(found(ids(&sku("HOST-99"), ""), &items), [None]);
+        assert_eq!(found(SAMPLE.to_string(), &items), [None]);
+        let twice = [item("A", Some("HOST-12"), None), item("B", Some("host-12"), None)];
+        assert_eq!(found(ids(&sku("HOST-12"), ""), &twice), [None], "two candidates: none");
     }
 
     #[test]
