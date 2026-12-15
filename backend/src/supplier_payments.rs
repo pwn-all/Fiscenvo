@@ -1234,6 +1234,14 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     };
     let rows: HashMap<Uuid, BillRow> = linked_bills(st, ctx).await?.into_iter().map(|b| (b.e.id, b)).collect();
     let profiles = suppliers::load_all(st, ctx).await?;
+    let foreign = match by_cheque || by_biller {
+        true => HashSet::new(),
+        false => {
+            let asked: Vec<&StoredExpense> =
+                req.expense_ids.iter().filter_map(|id| rows.get(id)).map(|b| &b.e).collect();
+            crate::verification::unexplained_foreign(st, ctx, &asked).await?
+        }
+    };
     let mut items = Vec::new();
     // One transfer per supplier account, numbered in the order of the request.
     let mut transfer_of: BTreeMap<String, usize> = BTreeMap::new();
@@ -1251,6 +1259,9 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
             ("unpaid", _) if b.e.data.currency != a.currency => Some("currency"),
             ("unpaid", _) if b.amount <= Decimal::ZERO => Some("not_payable"),
             ("unpaid", None) if !by_cheque && !by_biller => Some("no_iban"),
+            // To an account outside the supplier's country: its supply check explains why first (FTA Decision
+            // 13/2026 Art. 4(2)(a)).
+            ("unpaid", Some(_)) if foreign.contains(id) => Some("foreign_account"),
             ("unpaid", _) if by_cheque && p.is_none() => Some("no_supplier"),
             ("unpaid", _) => None,
             ("scheduled" | "in_progress", _) => Some("in_batch"),
@@ -1556,8 +1567,11 @@ async fn file(
         ),
         _ => return Err(AppError::field("format", "invalid")),
     };
+    // The exact file that leaves, kept (Tax archive → Bank files) before it does.
+    let (name, mime) = (format!("{}.{ext}", b.number), kind.split(';').next().unwrap_or(kind));
+    crate::files::archive_bank_file(&st, &ctx, &name, body.as_bytes(), mime, ("payment_batch", id)).await?;
     ctx.audit(&st.db, "payment_batch.exported", json!({ "batch_id": id, "format": q.format })).await;
-    let mut res = crate::io::download(kind, format!("{}.{ext}", b.number), body);
+    let mut res = crate::io::download(kind, name, body);
     res.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
     Ok(res)
 }

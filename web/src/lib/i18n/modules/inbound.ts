@@ -11,7 +11,9 @@ export const en = {
 	'inb.duplicate_inbound': 'The same invoice was received earlier.',
 	'inb.advance': 'Apply the recorded supplier advance of {amount}',
 	'inb.no_advance': 'Record the supplier advance before converting this invoice. If the prepayment covers several advances, record the bill and apply them separately.',
-	'err.totals_mismatch': 'These lines differ from the supplier’s totals. Check the VAT treatment or record the purchase manually.',
+	'inb.record_advance': 'Record the supplier advance of {amount}',
+	'inb.advance_for': 'Advance for invoice {number}',
+	'err.totals_mismatch': 'These lines differ from the supplier’s totals. Check the VAT treatment, or give a reason to record them as they are.',
 	'inb.checks_ok': 'Totals add up',
 	'inb.checks_issues': '{n} check(s) failed',
 	'inb.supplier': 'Supplier',
@@ -22,6 +24,7 @@ export const en = {
 	'inb.currency': 'Currency',
 	'inb.lines': 'Lines',
 	'inb.description': 'Description',
+	'inb.item': 'Your item: {name}',
 	'inb.qty': 'Qty',
 	'inb.price': 'Price',
 	'inb.net': 'Net',
@@ -74,6 +77,8 @@ export const en = {
 	'inbchk.exchange_rate_missing': 'Foreign currency without an AED exchange rate: enter it when creating the expense.',
 	'err.not_ready': 'This e-invoice cannot be turned into an expense.',
 	'err.duplicate': 'This invoice looks like one that is already recorded.',
+	'inb.dismiss_q': 'Dismiss this received document?',
+	'inb.dismiss_body': 'It stays in the list as dismissed and can no longer be booked. Dismiss only a duplicate or a document that is not for you.',
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -88,7 +93,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'inb.duplicate_inbound': 'وصلت الفاتورة نفسها من قبل.',
 	'inb.advance': 'Apply the recorded supplier advance of {amount}',
 	'inb.no_advance': 'Record the supplier advance before converting this invoice. If the prepayment covers several advances, record the bill and apply them separately.',
-	'err.totals_mismatch': 'These lines differ from the supplier’s totals. Check the VAT treatment or record the purchase manually.',
+	'inb.record_advance': 'Record the supplier advance of {amount}',
+	'inb.advance_for': 'Advance for invoice {number}',
+	'err.totals_mismatch': 'These lines differ from the supplier’s totals. Check the VAT treatment, or give a reason to record them as they are.',
 	'inb.checks_ok': 'المجاميع متطابقة',
 	'inb.checks_issues': 'فشل {n} من الفحوصات',
 	'inb.supplier': 'المورد',
@@ -99,6 +106,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'inb.currency': 'العملة',
 	'inb.lines': 'البنود',
 	'inb.description': 'الوصف',
+	'inb.item': 'Your item: {name}',
 	'inb.qty': 'الكمية',
 	'inb.price': 'السعر',
 	'inb.net': 'الصافي',
@@ -151,4 +159,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'inbchk.exchange_rate_missing': 'عملة أجنبية دون سعر صرف إلى الدرهم: أدخله عند إنشاء المصروف.',
 	'err.not_ready': 'لا يمكن تحويل هذه الفاتورة الإلكترونية إلى مصروف.',
 	'err.duplicate': 'تبدو هذه الفاتورة مسجلة من قبل.',
+	'inb.dismiss_q': 'Dismiss this received document?',
+	'inb.dismiss_body': 'It stays in the list as dismissed and can no longer be booked. Dismiss only a duplicate or a document that is not for you.',
 };

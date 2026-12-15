@@ -800,7 +800,7 @@ pub fn figures(p: &ProjectData, entries: &[&Entry], costs: &[Cost], billed: &[Bi
     let expenses: Decimal = costs.iter().map(|c| c.aed).sum();
     let time_cost: Decimal = entries.iter().map(|e| e.data.cost()).sum();
     let margin = revenue - expenses - time_cost;
-    // Billable time is valued in the project currency; its cost and the expenses are AED (review agy#42).
+    // Billable time is valued in the project currency; its cost and the expenses are AED.
     let time_used: Option<Decimal> = entries
         .iter()
         .map(|e| if e.data.rate.is_some() { fx.map(|r| round2(e.data.value() * r)) } else { Some(e.data.cost()) })
@@ -1806,7 +1806,7 @@ mod tests {
         p.billing = "fixed_fee".into();
         p.fixed_fee = Some(d("2000"));
         assert_eq!(figures(&p, &refs, &costs, &billed, Some(Decimal::ONE)).fee_remaining, Some(d("400")));
-        // A USD project (review agy#42): 3.5 h × USD 400 = USD 1,400 at 3.6725 is AED 5,141.50, plus 1 hour at
+        // A USD project: 3.5 h × USD 400 = USD 1,400 at 3.6725 is AED 5,141.50, plus 1 hour at
         // cost (AED 150) and AED 500 of expenses; without a rate the amount used is unknown, not mixed.
         p.currency = "USD".into();
         let f = figures(&p, &refs, &costs, &billed, Some(d("3.6725")));

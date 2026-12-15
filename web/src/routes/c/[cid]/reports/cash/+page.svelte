@@ -73,7 +73,7 @@
 <svelte:head><title>{t('cash.title')} · {t('app.name')}</title></svelte:head>
 
 <div class="page">
-	<a class="small back" href="/c/{cid}/tax">← {t('nav.tax')}</a>
+	<a class="small back" href="/c/{cid}/tax"><span class="back-arrow">←</span> {t('nav.tax')}</a>
 	<div class="page-head">
 		<div class="stack tight">
 			<h1>{t('cash.title')}</h1>

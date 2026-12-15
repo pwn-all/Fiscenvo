@@ -531,8 +531,9 @@ company profile (TRN, VAT registration), tax settings (VAT periods, Corporate Ta
 Tax profile and the ledger settings (basis, accounts). The records whose changes move money or decide who
 approves keep it too: supplier profiles (bank details included) and their checks, employees (pay, bank
 details and WPS person ID, from Payroll or People; readable only by members who reach payroll), bank rules (made and deleted: they book lines on their
-own), the approval thresholds of purchases and supplier payments, recurring invoices, draft purchase orders, and
-the supplier verification policy. Creating a record is not an amendment; the audit log records it. The web app shows it as **History** on each of these records, and
+own), the approval thresholds of purchases and supplier payments, recurring invoices, draft purchase orders, sales
+orders (their edits while nothing is delivered or invoiced), draft payroll runs (variable pay, deductions, leave;
+readable only by members who reach payroll), and the supplier verification policy. Creating a record is not an amendment; the audit log records it. The web app shows it as **History** on each of these records, and
 `GET /api/companies/:cid/history/:kind/:id` returns it (docs/API.md).
 
 Why not post every edit as a dated adjustment: the VAT return and the FAF report a purchase in the
@@ -603,7 +604,10 @@ A purchase matched to a bank line is reversed and entered again in one step with
 asks): the line's match moves to the corrected copy in the same transaction, so the line stays reconciled. The copy must
 keep the amount paid to the supplier, the currency and the supplier, and must not wait for approval (`422
 replacement: rematch_mismatch`, `409 approval_pending`); a bill whose payments are recorded on it is corrected after its
-payments are removed, as before.
+payments are removed, as before. Moving the match writes the bank line, so a line inside a signed-off bank
+reconciliation keeps its match: `409 reconciliation_locked` until an owner reopens that reconciliation
+([BANK.md](BANK.md#reconciliation-statements)), as for every change of a line it covers. This is intended: what a
+signed-off statement shows does not change under it.
 
 Not reversed so, and why: a purchase matched to a bank line without `rematch` (`409 reconciled`), one booked from an
 approved expense claim (`409 claim_expense`: the claim fixes
@@ -662,6 +666,7 @@ the one after the current close date (the start of the year when the books were 
 | Items with negative stock at the day | no |
 | Foreign-currency balances and no revaluation run on the day ([Exchange differences](#exchange-differences)) | no |
 | VAT and Excise returns of the period not filed | no |
+| A payment provider's clearing account on 1010 with the receipts recorded without an account (made before clearing accounts started at 1011; `clearing_on_bank_code` lists them in `accounts`: [BANK.md](BANK.md#payment-providers)) | no |
 
 The company's own **tasks** (`PUT /close/:period_end { tasks }`: title, the member they are for, `open` or `done`;
 who marked one done and when is kept) are sealed with the company key. **Closing** (`POST /close/:period_end/close`,

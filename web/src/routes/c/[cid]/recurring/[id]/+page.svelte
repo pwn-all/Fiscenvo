@@ -141,7 +141,7 @@
 	{:else}
 		<div class="page-head">
 			<div class="stack tight">
-				<a href="/c/{cid}/recurring" class="small">← {t('rec.title')}</a>
+				<a href="/c/{cid}/recurring" class="small"><span class="back-arrow">←</span> {t('rec.title')}</a>
 				<div class="row">
 					<h1>{r.name}</h1>
 					<span class="badge {stateClass[phase]}">{t(stateKey[phase])}</span>

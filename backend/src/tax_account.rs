@@ -43,11 +43,15 @@ fn day(y: i32, m: Month, d: u8) -> Date {
     Date::from_calendar_date(y, m, d).expect("valid date")
 }
 
+/// The day Cabinet Decision 129/2025 changed the VAT and Excise penalties (14% a year for late payment, 1% a month for a
+/// voluntary disclosure), and the day Cabinet Decision 49/2021 had changed them before (60 days after 28 April 2021).
+pub const RULE_2026: Date = time::macros::date!(2026 - 04 - 14);
+pub const RULE_2021: Date = time::macros::date!(2021 - 06 - 28);
+
 /// The first day the 14% a year rule charges a late payment of `kind`: VAT and Excise from 14 April 2026 (Cabinet
-/// Decision 129/2025); Corporate Tax from 1 August 2023 (Cabinet Decision 75/2023). Earlier charges followed the rule
-/// before (2%, 4%, then 1% a day): no estimate is shown for them.
+/// Decision 129/2025); Corporate Tax from 1 August 2023 (Cabinet Decision 75/2023).
 fn monthly_rule_from(kind: &str) -> Date {
-    if kind == "ct" { day(2023, Month::August, 1) } else { day(2026, Month::April, 14) }
+    if kind == "ct" { day(2023, Month::August, 1) } else { RULE_2026 }
 }
 
 /// The last day a credit that arose in the period ending `origin_end` can be used or refunded: five years on (Art.
@@ -81,22 +85,25 @@ pub fn months_or_part(first: Date, until: Date) -> u32 {
 }
 
 /// The late-payment penalty on tax `tax` due on `due`, settled by `settled` (`(date, amount)`, applied in order),
-/// charged up to `today`: 14% a year, a twelfth on each monthly date on what was still unsettled the day before.
-/// `None` before the monthly rule applies to `kind`.
+/// charged up to `today`, each charge by the rule in force on its day on what was still unsettled the day before: from
+/// `monthly_rule_from` 14% a year, a twelfth on each monthly date from the day after the due date; before, for VAT and
+/// Excise (Cabinet Decision 49/2021 Table 1 item 9), 2% on the day after the due date and 4% on each monthly date from
+/// a month later (its 300% cap is out of reach before 14 April 2026). `None` for tax due before 28 June 2021 (the 2017
+/// schedule, not estimated).
 pub fn late_payment(kind: &str, tax: Decimal, due: Date, settled: &[(Date, Decimal)], today: Date) -> Option<Decimal> {
     let first = due.next_day()?;
-    if first < monthly_rule_from(kind) {
+    if first < RULE_2021 {
         return None;
     }
-    let rate = Decimal::new(14, 2) / Decimal::from(12);
+    let (rate, new_from) = (Decimal::new(14, 2) / Decimal::from(12), monthly_rule_from(kind));
     let mut total = Decimal::ZERO;
-    for charge in monthly(first).take_while(|d| *d <= today).take(1200) {
+    for (k, charge) in monthly(first).take_while(|d| *d <= today).take(1200).enumerate() {
         let paid: Decimal = settled.iter().filter(|(d, _)| *d < charge).map(|(_, a)| *a).sum();
         let unsettled = tax - paid;
         if unsettled <= Decimal::ZERO {
             break;
         }
-        total += unsettled * rate;
+        total += unsettled * if charge >= new_from { rate } else { Decimal::new(if k == 0 { 2 } else { 4 }, 2) };
     }
     Some(round2(total))
 }
@@ -1172,10 +1179,33 @@ mod tests {
             late_payment("vat", d("10000"), date!(2026 - 10 - 28), &parts, date!(2027 - 06 - 01)),
             Some(d("93.33"))
         );
-        // Before 14 April 2026 the old rule applied: no estimate; Corporate Tax had the monthly rule from August 2023.
-        assert_eq!(late_payment("vat", d("1000"), date!(2026 - 04 - 12), &[], date!(2026 - 06 - 01)), None);
-        assert!(late_payment("vat", d("1000"), date!(2026 - 04 - 13), &[], date!(2026 - 06 - 01)).is_some());
-        assert!(late_payment("ct", d("1000"), date!(2025 - 09 - 30), &[], date!(2026 - 06 - 01)).is_some());
+        // Corporate Tax had the monthly rule from August 2023.
+        let ct = late_payment("ct", d("1200"), date!(2025 - 09 - 30), &[], date!(2025 - 12 - 01));
+        assert_eq!(ct, Some(d("42.00")), "14 a month on 1 October, 1 November and 1 December");
+    }
+
+    #[test]
+    fn late_payment_before_14_april_2026_follows_the_earlier_rule() {
+        let p = |due, today| late_payment("vat", d("10000"), due, &[], today);
+        // Due 28 January 2026: 2% on 29 January, 4% on 1 March and 29 March, then 14% a year from 29 April.
+        let due = date!(2026 - 01 - 28);
+        assert_eq!(p(due, date!(2026 - 01 - 28)), Some(d("0.00")));
+        assert_eq!(p(due, date!(2026 - 01 - 29)), Some(d("200.00")));
+        assert_eq!(p(due, date!(2026 - 03 - 01)), Some(d("600.00")));
+        assert_eq!(p(due, date!(2026 - 03 - 29)), Some(d("1000.00")));
+        assert_eq!(p(due, date!(2026 - 04 - 28)), Some(d("1000.00")));
+        assert_eq!(p(due, date!(2026 - 04 - 29)), Some(d("1116.67")));
+        // A charge on 13 April 2026 is the earlier 4%, one on 14 April the new twelfth of 14%.
+        assert_eq!(p(date!(2026 - 03 - 12), date!(2026 - 04 - 13)), Some(d("600.00")));
+        assert_eq!(p(date!(2026 - 03 - 13), date!(2026 - 04 - 14)), Some(d("316.67")));
+        // Paid on 28 February, before the first 4%: only the 2%.
+        let paid = late_payment("vat", d("10000"), due, &[(date!(2026 - 02 - 28), d("10000"))], date!(2026 - 12 - 01));
+        assert_eq!(paid, Some(d("200.00")));
+        // From the first day of Cabinet Decision 49/2021: 2% and 57 times 4% to 13 April 2026.
+        assert_eq!(p(date!(2021 - 06 - 28), date!(2026 - 04 - 13)), Some(d("23000.00")));
+        // Due before 28 June 2021 (the 2017 schedule): no estimate.
+        assert_eq!(p(date!(2021 - 06 - 26), date!(2026 - 06 - 01)), None);
+        assert!(p(date!(2021 - 06 - 27), date!(2026 - 06 - 01)).is_some());
     }
 
     #[test]

@@ -1,17 +1,23 @@
-//! UAE PASS signatures (Decree-Law 46/2021 Art. 18(3): only a qualified signature equals a handwritten one).
+//! UAE PASS signatures (docs/COMPLIANCE.md "UAE PASS signatures"; Decree-Law 46/2021 Art. 18(3): only a qualified
+//! signature equals a handwritten one), the eSign flow of the UAE PASS signature integration guide (docs.uaepass.ae):
 //!
-//! SOP1 is refused. SOP2 is an advanced signature. SOP3 is qualified. The company stores its own
-//! OAuth client (write-only). The token request goes through `AppState::outbound`, so residency mode
-//! blocks a host that is not on the allow-list, and plain http is only for this machine. Nothing here
-//! submits a document to a host that the allow-list refuses.
+//! 1. The company stores its own UAE PASS client (staging or production; the secret write-only).
+//! 2. A member asks someone to sign a PDF with UAE PASS (`files/links.rs` `sign`): with an access token of that client
+//!    (`client_credentials`) the server creates a signer process with the PDF, for a qualified PAdES signature, and
+//!    puts its signing address on the link's page; the link's data keeps the process (sealed).
+//! 3. The signer opens the link, is sent to UAE PASS, signs there (UAE PASS identifies them; SOP1 accounts cannot
+//!    sign) and comes back to the link's page with `status` and `signer_process_id` (`links::public_uaepass`).
+//! 4. A member's next visit fetches the signed PDF from UAE PASS (`fetch_signed`), keeps it as the file's newest
+//!    version only if it is the document sent with a signature added (`signs`), and deletes the process.
+//!
+//! Every call goes through `AppState::outbound` (residency allow-list; plain http only for this machine), and the
+//! addresses UAE PASS returns must be on its own host.
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get};
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::Row;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -35,10 +41,12 @@ struct CredsIn {
     client_secret: Option<String>,
 }
 
+/// UAE PASS's staging or production host; plain http only on this machine (a test double).
 fn check_url(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|u| {
-        u.scheme() == "https" || (u.scheme() == "http" && crate::config::is_local(u.host_str().unwrap_or("")))
-    })
+    url == STAGING
+        || url == PRODUCTION
+        || reqwest::Url::parse(url)
+            .is_ok_and(|u| u.scheme() == "http" && crate::config::is_local(u.host_str().unwrap_or("")))
 }
 
 async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Creds>> {
@@ -96,89 +104,178 @@ async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
     }))
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct CompleteIn {
-    link_id: Option<Uuid>,
-    code: String,
+/// The staging and production hosts (docs.uaepass.ae "Endpoints"); plain http only for this machine (tests).
+pub const STAGING: &str = "https://stg-id.uaepass.ae";
+pub const PRODUCTION: &str = "https://id.uaepass.ae";
+const SCOPE: &str = "urn:safelayer:eidas:sign:process:document";
+
+fn environment(base: &str) -> &'static str {
+    if base == PRODUCTION { "production" } else { "staging" }
 }
 
-#[derive(Deserialize, Default)]
+/// A signer process UAE PASS created for a signature link (sealed in the link's data): its id and the address of the
+/// document to fetch once signed.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
-struct TokenOut {
-    user_type: String,
-    signer_id: String,
-    pdf_b64: String,
-    valid: bool,
+pub struct Process {
+    pub id: String,
+    pub document_url: String,
 }
 
-async fn complete(
-    State(st): State<AppState>,
-    ctx: CompanyCtx,
-    Input(req): Input<CompleteIn>,
-) -> AppResult<Json<Value>> {
-    ctx.require(Role::Accountant)?;
-    let link = req.link_id.ok_or_else(|| AppError::field("link_id", "required"))?;
-    if req.code.trim().is_empty() {
-        return Err(AppError::field("code", "required"));
-    }
-    let creds = load(&st, &ctx)
-        .await?
-        .ok_or_else(|| AppError::conflict("not_configured", "Set the UAE PASS credentials first"))?;
-    let row = sqlx::query(
-        "SELECT file_id, sign_method FROM file_links WHERE id = $1 AND company_id = $2 AND kind = 'signature'",
-    )
-    .bind(link)
-    .bind(ctx.id)
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(AppError::not_found)?;
-    if row.get::<String, _>("sign_method") != "uaepass" {
-        return Err(AppError::field("link_id", "not_uaepass"));
-    }
-    let file: Uuid = row.get::<Option<Uuid>, _>("file_id").ok_or_else(|| AppError::field("link_id", "no_file"))?;
-    let url = format!("{}/token", creds.base_url);
-    let http = st.outbound(reqwest::Method::POST, &url)?;
-    let res = http
-        .json(&json!({ "code": req.code, "client_id": creds.client_id, "client_secret": creds.client_secret }))
+/// An access token of the company's UAE PASS client (`client_credentials`, the signing scope; valid 10 minutes).
+async fn token(st: &AppState, c: &Creds) -> AppResult<String> {
+    let url = format!("{}/trustedx-authserver/oauth/main-as/token", c.base_url);
+    let form = format!(
+        "grant_type=client_credentials&scope={}",
+        url::form_urlencoded::byte_serialize(SCOPE.as_bytes()).collect::<String>()
+    );
+    let res = st
+        .outbound(reqwest::Method::POST, &url)?
+        .basic_auth(&c.client_id, Some(&c.client_secret))
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(form)
         .send()
         .await
-        .map_err(|e| AppError::bad_request(e.to_string()))?;
-    let body = crate::json_capped(res, 8_000_000).await;
-    let tok: TokenOut = serde_json::from_value(body.clone()).unwrap_or_default();
-    let sop = tok.user_type.to_ascii_uppercase();
-    if sop == "SOP1" || sop.is_empty() {
-        return Err(AppError::new(StatusCode::FORBIDDEN, "sop1_refused", "UAE PASS SOP1 cannot sign a document"));
+        .map_err(|_| unavailable())?;
+    let code = res.status();
+    let body = crate::json_capped(res, 64 * 1024).await;
+    match body["access_token"].as_str().filter(|t| code.is_success() && !t.is_empty() && t.len() < 4096) {
+        Some(t) => Ok(t.to_string()),
+        None if code == StatusCode::UNAUTHORIZED || code == StatusCode::BAD_REQUEST => Err(AppError::conflict(
+            "uaepass_refused",
+            "UAE PASS refused the client id or secret (Settings → Compliance)",
+        )),
+        None => Err(unavailable()),
     }
-    if sop != "SOP2" && sop != "SOP3" {
-        return Err(AppError::field("user_type", "invalid"));
+}
+
+fn unavailable() -> AppError {
+    AppError::new(StatusCode::FAILED_DEPENDENCY, "uaepass_unavailable", "UAE PASS did not answer; try again")
+}
+
+/// An address UAE PASS gave: on its own host (the signer's browser is sent there, and the server fetches from it).
+fn same_host(base: &str, url: &str) -> bool {
+    let (Ok(b), Ok(u)) = (reqwest::Url::parse(base), reqwest::Url::parse(url)) else { return false };
+    b.scheme() == u.scheme() && b.host_str() == u.host_str() && b.port_or_known_default() == u.port_or_known_default()
+}
+
+/// The signer process of a link (docs.uaepass.ae "Creating the document signature process"): the PDF and a qualified
+/// PAdES signature on its last page; the signer comes back to the link's page (`finish_callback_url`). Returns the
+/// process, sealed into the link, and the address to send the signer to, put on the link's page.
+pub(crate) async fn start(st: &AppState, ctx: &CompanyCtx, link: Uuid, pdf: &[u8]) -> AppResult<(Process, String)> {
+    let c = load(st, ctx)
+        .await?
+        .ok_or_else(|| AppError::conflict("not_configured", "Set the UAE PASS credentials first"))?;
+    let token = token(st, &c).await?;
+    let process = json!({
+        "process_type": "urn:safelayer:eidas:processes:document:sign:esigp",
+        "labels": [["digitalid", "server", "qualified"]],
+        "signer": {
+            "signature_policy_id": "urn:safelayer:eidas:policies:sign:document:pdf",
+            "parameters": {
+                "type": "pades-baseline",
+                "signature_field": {
+                    "name": "Sign1",
+                    "location": { "page": { "number": "last" }, "rectangle": { "x": 100, "y": 110, "height": 150, "width": 400 } },
+                    "appearance": { "signature_details": { "details": [
+                        { "type": "subject", "title": "Signer Name: " }, { "type": "date", "title": "Signature Date: " }] } }
+                }
+            }
+        },
+        "ui_locales": ["en_US"],
+        "finish_callback_url": format!("{}/f/{link}", st.cfg.public_url.trim_end_matches('/')),
+        "views": { "document_agreement": { "skip_server_id": "true" } },
+        "timestamp": { "provider_id": "urn:uae:tws:generation:policy:digitalid" }
+    });
+    let (content_type, body) = crate::voice::multipart(
+        &[("process", process.to_string())],
+        ("document", "document.pdf", pdf),
+        "application/pdf",
+    );
+    let url = format!("{}/trustedx-resources/esignsp/v2/signer_processes", c.base_url);
+    let res = st
+        .outbound(reqwest::Method::POST, &url)?
+        .bearer_auth(&token)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let code = res.status();
+    let v = crate::json_capped(res, 256 * 1024).await;
+    let id = v["id"].as_str().filter(|i| {
+        !i.is_empty() && i.len() <= 100 && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    });
+    let sign_url = v["tasks"]["pending"][0]["url"].as_str().filter(|u| same_host(&c.base_url, u));
+    let document_url = v["documents"][0]["url"].as_str().filter(|u| same_host(&c.base_url, u));
+    match (code.is_success(), id, sign_url, document_url) {
+        (true, Some(id), Some(sign), Some(doc)) => {
+            Ok((Process { id: id.to_string(), document_url: doc.to_string() }, sign.to_string()))
+        }
+        _ if code.is_client_error() => {
+            Err(AppError::conflict("uaepass_refused", format!("UAE PASS refused the document (HTTP {code})")))
+        }
+        _ => Err(unavailable()),
     }
-    if !tok.valid {
-        return Err(AppError::conflict("verification_failed", "The signed PDF did not verify"));
+}
+
+/// SHA-256 of a signer process id, as `file_links.uaepass_process` keeps it.
+pub(crate) fn process_hash(id: &str) -> Vec<u8> {
+    crate::crypto::sha256(id.as_bytes()).to_vec()
+}
+
+/// The signed PDF of a finished process, fetched with the company's client: `Ok(None)` when UAE PASS no longer has it
+/// (deleted or expired: the link opens for signing again). The process is deleted at UAE PASS once fetched.
+pub(crate) async fn fetch_signed(st: &AppState, ctx: &CompanyCtx, p: &Process) -> AppResult<Option<Vec<u8>>> {
+    let c = load(st, ctx)
+        .await?
+        .ok_or_else(|| AppError::conflict("not_configured", "Set the UAE PASS credentials first"))?;
+    if !same_host(&c.base_url, &p.document_url) {
+        return Ok(None); // another environment since: that process is not this client's
     }
-    let pdf = base64::engine::general_purpose::STANDARD
-        .decode(tok.pdf_b64.as_bytes())
-        .map_err(|_| AppError::conflict("verification_failed", "The signed PDF did not verify"))?;
-    if pdf.is_empty() || !pdf.starts_with(b"%PDF") {
-        return Err(AppError::conflict("verification_failed", "The signed PDF did not verify"));
+    let token = token(st, &c).await?;
+    let res = st
+        .outbound(reqwest::Method::GET, &format!("{}/content", p.document_url))?
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    match res.status() {
+        StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(None),
+        c if !c.is_success() => return Err(unavailable()),
+        _ => {}
     }
-    let level = if sop == "SOP3" { "qualified" } else { "advanced" };
-    let version = crate::files::add_signed_version(
-        &st,
-        &ctx,
-        file,
-        &pdf,
-        json!({ "method": "uaepass", "sop": sop, "level": level, "signer_id": tok.signer_id }),
-    )
-    .await?;
-    ctx.audit(
-        &st.db,
-        "uaepass.signed",
-        // The signer's UAE PASS identity is personal data: it stays in the sealed signature of the version.
-        json!({ "file_id": file, "link_id": link, "sop": sop, "version_id": version }),
-    )
-    .await;
-    Ok(Json(json!({ "file_id": file, "version_id": version, "sop": sop, "level": level, "valid": true })))
+    let pdf = crate::body_capped(res, crate::files::FILE_MAX + 2 * 1024 * 1024).await.ok_or_else(unavailable)?;
+    let url = format!("{}/trustedx-resources/esignsp/v2/signer_processes/{}", c.base_url, p.id);
+    if let Ok(req) = st.outbound(reqwest::Method::DELETE, &url) {
+        let _ = req.bearer_auth(&token).send().await; // shortcut: a process left behind expires at UAE PASS
+    }
+    Ok(Some(pdf))
+}
+
+/// A signed PDF is the document sent with UAE PASS's signature added: a PAdES signature is an incremental update, so
+/// the file starts with every byte of the original and adds a signature dictionary after it.
+pub(crate) fn signs(original: &[u8], signed: &[u8]) -> bool {
+    signed.len() > original.len()
+        && signed.starts_with(original)
+        && original.starts_with(b"%PDF")
+        && signed[original.len()..].windows(4).any(|w| w == b"/Sig")
+}
+
+/// The evidence a UAE PASS signed version carries (sealed with the file): a qualified signature (Decree-Law 46/2021
+/// Art. 18(3)) made in UAE PASS, which identified the signer; the signer's identity is in the PDF's signature.
+pub(crate) fn evidence(base_url: &str, p: &Process, original: &[u8], signed: &[u8]) -> Value {
+    json!({
+        "method": "uaepass", "level": "qualified", "environment": environment(base_url), "process_id": p.id,
+        "sha256": crate::crypto::hex(&crate::crypto::sha256(original)),
+        "signed_sha256": crate::crypto::hex(&crate::crypto::sha256(signed)),
+        "kind": "qualified electronic signature through UAE PASS (Federal Decree-Law No. 46 of 2021, Art. 18)",
+    })
+}
+
+/// The base URL of the company's client (its environment for the evidence), when set.
+pub(crate) async fn base_url(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<String>> {
+    Ok(load(st, ctx).await?.map(|c| c.base_url))
 }
 
 pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
@@ -189,9 +286,7 @@ pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
 }];
 
 pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/api/companies/{cid}/uaepass/settings", get(get_settings).put(put_settings))
-        .route("/api/companies/{cid}/uaepass/complete", axum::routing::post(complete))
+    Router::new().route("/api/companies/{cid}/uaepass/settings", get(get_settings).put(put_settings))
 }
 
 /// Whether this company has stored UAE PASS credentials (the onboarding step).

@@ -1405,6 +1405,7 @@ mod tests {
                 joined: "2027-04-01".into(),
                 left: Some("2027-09-30".into()),
                 trn: None,
+                fta_set: false,
             }],
         };
         let s = Settings { membership: g.boundaries(cid), ..Default::default() };

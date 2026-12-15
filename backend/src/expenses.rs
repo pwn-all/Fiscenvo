@@ -350,6 +350,15 @@ pub struct BadDebtNotice {
     pub amount: Decimal,
 }
 
+/// How expired deferred input tax was dealt with: a voluntary disclosure of the return that should have recovered it,
+/// or giving it up (`reason`), by whom and when.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LateRecovery {
+    pub reason: String,
+    pub by: String,
+    pub on: String,
+}
+
 /// A change of the input tax a bill recovers after its tax point (`StoredExpense::input_vat_changes`), reported in box
 /// 9's adjustment column of the return holding `date`, the reverse charge's too (EmaraTax's VAT 201 has no other input
 /// adjustment column).
@@ -504,6 +513,10 @@ pub struct ExpenseData {
     /// The supplier's bad-debt notice (set by the server only, `record_notice`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bad_debt_notice: Option<BadDebtNotice>,
+    /// Input tax deferred until verified and no longer recoverable in a return, marked handled (set by the server only,
+    /// `mark_late_recovery`): later returns stop listing it (`filings::vat_inputs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub late_recovery: Option<LateRecovery>,
     /// The payment voucher of a purchase paid when bought (a bill's are on its payments), given once when first
     /// printed (B087, `vouchers.rs`); set by the server only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -571,6 +584,7 @@ impl Default for ExpenseData {
             intended_payment_method: None,
             paid_in_cash: false,
             bad_debt_notice: None,
+            late_recovery: None,
             voucher: None,
             part: false,
         }
@@ -988,6 +1002,7 @@ impl ExpenseData {
         // A bill's due date, payments, how it is to be paid and a supplier's write-off notice are its settlement too;
         // the benefit record is a tag (its share posts). The supplier's office and the supply's checks are evidence.
         (d.due_date, d.payments, d.employee_benefit, d.bad_debt_notice) = (None, None, None, None);
+        d.late_recovery = None; // a note on the returns, not on the purchase
         (d.intended_payment_method, d.paid_in_cash) = (None, false);
         (d.supplier_office, d.supply_check) = (None, None);
         // "1000" and "1000.00" are the same amount.
@@ -1729,6 +1744,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/expenses/{id}/payments/{pid}", axum::routing::delete(delete_payment))
         .route("/api/companies/{cid}/expenses/{id}/apply-credit", post(apply_credit))
         .route("/api/companies/{cid}/expenses/{id}/bad-debt-notice", post(record_notice).delete(remove_notice))
+        .route(
+            "/api/companies/{cid}/expenses/{id}/late-recovery",
+            post(mark_late_recovery).delete(unmark_late_recovery),
+        )
         .route("/api/companies/{cid}/expenses/{id}/attachment", put(put_attachment).get(get_attachment))
         .route("/api/companies/{cid}/expenses/{id}/attachments", get(list_versions))
         .route("/api/companies/{cid}/expenses/{id}/attachments/{version}", get(get_version))
@@ -1844,7 +1863,7 @@ pub(crate) async fn insert_row(
     }
     data.plan_as_bill(crate::invoices::today());
     // Recorded afterwards only (`change_payments`, `record_notice`, `vouchers.rs`), never taken from a body.
-    (data.payments, data.bad_debt_notice, data.voucher) = (Some(Vec::new()), None, None);
+    (data.payments, data.bad_debt_notice, data.voucher, data.late_recovery) = (Some(Vec::new()), None, None, None);
     crate::ledger::hold_lease(conn, ctx, &data).await?;
     crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
     let id = Uuid::now_v7();
@@ -1862,8 +1881,10 @@ pub(crate) async fn insert_row(
     .bind(file.map(|(_, m)| m.to_string()))
     .bind(&approval)
     .bind(submitted_by)
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await?;
+    // Every new purchase, whatever made it: one an accountant typed in stays out of the review queue.
+    crate::review::consider_in(conn, ctx, "expense", id, None).await?;
     Ok(StoredExpense {
         id,
         data,
@@ -1956,7 +1977,6 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
     crate::ledger::purchase_dims(&st, &ctx, &mut data, true).await?;
     let mut e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
-    crate::review::consider(&st, &ctx, "expense", e.id, None).await?;
     // A purchase paid when bought, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
     if let Some(m) = e.data.payment_method.as_deref() {
         let ev = crate::aml::Event {
@@ -2023,6 +2043,7 @@ pub async fn update(
     // Payments are recorded on their own (`add_payment`, bank lines, payment batches); an edit keeps them, and a
     // supplier's bad-debt notice.
     (data.payments, data.bad_debt_notice) = (e.data.payments.clone(), e.data.bad_debt_notice.clone());
+    data.late_recovery = e.data.late_recovery.clone();
     if e.imported.is_some() {
         data.paid_at = e.data.paid_at.clone();
     }
@@ -2120,6 +2141,7 @@ pub async fn update(
     let next = StoredExpense { data: data.clone(), approval: None, ..e.clone() };
     crate::assembly::ensure_cost_kept(&st, &ctx, &mut tx, &next).await?;
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
+    crate::review::consider_in(&mut tx, &ctx, "expense", id, None).await?;
     let sealed = crate::chain::seal(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: time::OffsetDateTime = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, \
@@ -2214,6 +2236,7 @@ async fn confirm(
         ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
+    crate::review::consider_in(&mut tx, &ctx, "expense", id, None).await?;
     let sealed = crate::chain::seal(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: Option<time::OffsetDateTime> = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, submitted_by = $6, \
@@ -3016,6 +3039,58 @@ async fn remove_notice(
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "expense.bad_debt_notice_removed", json!({ "expense_id": id })).await;
+    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LateRecoveryIn {
+    reason: String,
+}
+
+/// Marks the input tax of purchase `id`, deferred until verified past the last return that could recover it, as dealt
+/// with: by a voluntary disclosure (its reference in `reason`) or given up. No figure changes, so a filed period's
+/// purchase takes it too; the VAT returns stop listing it under `input_tax_recovered_late`.
+async fn mark_late_recovery(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<LateRecoveryIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut e = Errors::default();
+    e.text("reason", req.reason.trim(), 1, 500);
+    e.finish()?;
+    let mark = LateRecovery {
+        reason: req.reason.trim().into(),
+        by: ctx.auth.name.clone(),
+        on: crate::invoices::today().to_string(),
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    let (_, mut after) = change_settlement(&st, &mut tx, &ctx, id, false, |_, d| {
+        d.late_recovery = Some(mark);
+        Ok(())
+    })
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.late_recovery_handled", json!({ "expense_id": id })).await;
+    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
+}
+
+/// Takes the mark back: the returns list the purchase again.
+async fn unmark_late_recovery(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let (_, mut after) = change_settlement(&st, &mut tx, &ctx, id, false, |_, d| {
+        d.late_recovery.take().map(|_| ()).ok_or_else(AppError::not_found)
+    })
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.late_recovery_reopened", json!({ "expense_id": id })).await;
     Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 

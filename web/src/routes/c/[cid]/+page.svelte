@@ -300,7 +300,8 @@
 					</div>
 					<div class="vat-value">
 						{#if profile?.vat_registered}
-							<Amount value={vat?.vat?.payable ?? data.vat_month} animate />
+							<!-- A refund is shown as the amount refundable, the label says which (as on the return page). -->
+							<Amount value={vat?.vat?.payable ? Math.abs(Number(vat.vat.payable)) : data.vat_month} animate />
 						{:else}
 							<Amount value={data.revenue_year} animate />
 						{/if}
@@ -449,16 +450,15 @@
 		color: var(--danger);
 	}
 
-	/* The deadline card fills with elapsed time, like a progress bar. */
+	/* The deadline card fills with elapsed time, like a progress bar, from the start of the line. */
 	.goal {
+		--towards: to right;
 		background:
-			linear-gradient(to right, var(--surface-2) var(--fill), transparent var(--fill)),
+			linear-gradient(var(--towards), var(--surface-2) var(--fill), transparent var(--fill)),
 			var(--surface);
 	}
 	:global([dir='rtl']) .goal {
-		background:
-			linear-gradient(to left, var(--surface-2) var(--fill), transparent var(--fill)),
-			var(--surface);
+		--towards: to left;
 	}
 
 	a.card.hero {
@@ -771,7 +771,7 @@
 		}
 		.goal {
 			background:
-				linear-gradient(to right, var(--surface-3) var(--fill), transparent var(--fill)),
+				linear-gradient(var(--towards), var(--surface-3) var(--fill), transparent var(--fill)),
 				var(--surface-2);
 		}
 		.pair {

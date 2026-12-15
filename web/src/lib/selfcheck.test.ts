@@ -1132,10 +1132,10 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(areaOf(`${c}/trash`), null);
 	assert.equal(areaOf(`${c}/constructor`), null, 'no prototype keys');
 	assert.equal(areaOf('/onboarding'), null);
-	// The dashboard and projects show sales and purchases too, as on the server (review agy#37, codex#3).
+	// The dashboard and projects show sales and purchases too, as on the server.
 	assert.deepEqual(areasOf(c), ['reports', 'sales', 'purchases']);
 	assert.deepEqual(areasOf(`${c}/projects/x`), ['projects', 'sales', 'purchases']);
-	assert.deepEqual(areasOf(`${c}/projects`), ['projects'], 'time tracking needs projects only (review codex#3)');
+	assert.deepEqual(areasOf(`${c}/projects`), ['projects'], 'time tracking needs projects only');
 	assert.deepEqual(areasOf(`${c}/reports/vat`), ['tax']);
 	assert.deepEqual(areasOf(`${c}/reports/cash`), ['tax', 'purchases']);
 	assert.deepEqual(areasOf(`${c}/reports/retention`), ['sales']);
@@ -1157,7 +1157,7 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(areaOf(`${c}/files`), 'files', 'the document store is its own area');
 	// Every area has a label in the access editor.
 	for (const a of AREAS) assert.ok(`acc.area.${a}` in en, a);
-	// Whole-company copies: payroll closed by an accountant's role is no restriction, an admin's is (review agy#3).
+	// Whole-company copies: payroll closed by an accountant's role is no restriction, an admin's is.
 	const levels = (set: Partial<Record<Area, Level>>) => (a: Area): Level => set[a] ?? 'full';
 	assert.equal(seesAll(levels({ payroll: 'none', people: 'none', team: 'view' }), false), true, 'an unrestricted accountant');
 	assert.equal(seesAll(levels({ people: 'none' }), true), false, 'an admin without people');
@@ -1970,6 +1970,24 @@ test('R&D claim: a line per pre-approved project, blanks as 0, nothing when all 
 	assert.equal(rdInputs({ staff: '2', projects: [], accepted_late: true }, rd)!.accepted_late, true);
 	c.projects[0].subcontracting = '12.345';
 	assert.deepEqual(rdErrors(c, (v) => isDecimal(decimalInput(v), 2)), { 'ct.rd.projects.0.subcontracting': 'invalid_decimal' });
+});
+
+import { checkLinks } from './types.ts';
+test('return checks open what they list: bank lines, earlier excise months, purchases, sales; each once, in its company', () => {
+	const c = () => 'c1';
+	assert.deepEqual(checkLinks('bank_income_zero_rated', ['b1', 'b1', 'b2'], c), ['/c/c1/bank?line=b1', '/c/c1/bank?line=b2'], 'a split bank line once');
+	assert.deepEqual(checkLinks('bank_income', ['b1'], c), ['/c/c1/bank?line=b1']);
+	assert.deepEqual(checkLinks('excise_correction_needs_voluntary_disclosure', ['2026-05-01'], c), ['/c/c1/tax/excise/2026-05-01']);
+	assert.deepEqual(checkLinks('correction_needs_voluntary_disclosure', ['2026-01-01'], c), ['/c/c1/tax/vat/2026-01-01']);
+	assert.deepEqual(checkLinks('ct_filed_return_losses_changed', ['2027-01-01'], c), ['/c/c1/tax/ct/2027-01-01']);
+	assert.deepEqual(checkLinks('input_tax_recovered_late', ['e1'], c), ['/c/c1/expenses?open=e1']);
+	assert.deepEqual(checkLinks('box6_differs_from_customs', ['6'], c), ['/c/c1/expenses'], 'box 6 itself: the purchases');
+	assert.deepEqual(checkLinks('excise_deduction_evidence_missing', ['i1', 'i1'], c), ['/c/c1/invoices/i1'], 'one link per document');
+	assert.deepEqual(checkLinks('income_outside_documents', ['j1', 'j2'], c), ['/c/c1/accounting?tab=journal']);
+	assert.equal(checkLinks('drafts_in_period', Array.from({ length: 12 }, (_, i) => `s${i}`), c).length, 10);
+	// A VAT group's return: a member's document opens in the member's company.
+	const member = (id: string) => (id === 'b2' ? 'm2' : 'c1');
+	assert.deepEqual(checkLinks('bank_income', ['b1', 'b2'], member), ['/c/c1/bank?line=b1', '/c/m2/bank?line=b2']);
 });
 
 import { debitCounts, dueTotal, plan, type DdCollection } from './directdebits.ts';

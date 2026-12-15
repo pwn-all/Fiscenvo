@@ -35,6 +35,30 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/invoices/{id}/einvoice/correct", post(correct))
         .route("/api/companies/{cid}/invoices/{id}/reissue", post(reissue))
         .route("/api/companies/{cid}/einvoicing/webhook", get(get_hook).put(put_hook))
+        .route("/api/companies/{cid}/einvoicing/registration", get(get_registration))
+        .route("/api/companies/{cid}/einvoicing/registration/sync", post(sync_registration))
+}
+
+/// Settings → E-invoicing, "Registration at the provider" (docs/E-INVOICING.md "A-Cube"): the company as the provider
+/// has it registered (A-Cube's legal entity: onboarding status, registry data, Peppol capabilities), read on request.
+/// `{ "provider", "registration": null }` when the provider's API shows none.
+async fn get_registration(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let s = load_asp(&st, &ctx).await?;
+    let registration = crate::asp::registration(&st, &s, &ctx.profile(&st.db).await?).await?;
+    Ok(Json(json!({ "provider": s.provider, "registration": registration })))
+}
+
+/// Has the provider publish the company's Peppol capabilities again (A-Cube's `sync`), e.g. once a change of
+/// registered data is confirmed. Audited `einvoicing.capabilities_published`.
+async fn sync_registration(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let s = load_asp(&st, &ctx).await?;
+    let profile = ctx.profile(&st.db).await?;
+    crate::asp::republish(&st, &s, &profile).await?;
+    ctx.audit(&st.db, "einvoicing.capabilities_published", json!({ "provider": s.provider })).await;
+    let registration = crate::asp::registration(&st, &s, &profile).await?;
+    Ok(Json(json!({ "provider": s.provider, "registration": registration })))
 }
 
 /// Attempts kept on a document (the oldest go first).
@@ -426,14 +450,11 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
     let xml = xml(st, ctx, &s).await?;
     match asp::submit(st, settings, &xml, s.doc.uuid.unwrap_or_default(), retry).await {
         Ok(answer) => {
-            let answer = match earlier_version(st, ctx, &s, &answer).await? {
+            let answer = match earlier_version(st, ctx, &s, &answer, settings).await? {
                 // Not filed: recorded as refused, and its XML not kept as sent.
                 Some(r) => EInvoiceState {
                     status: "rejected".into(),
-                    message: Some(format!(
-                        "The provider still holds this number with the version sent before (reference {r}) and did \
-                         not take the corrected one: credit and re-issue the invoice"
-                    )),
+                    message: Some(format!("{} (reference {r})", asp::EARLIER)),
                     ..Default::default()
                 },
                 None => answer,
@@ -454,13 +475,19 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
 
 /// The provider's reference when it answered a hand-over with a document it took under an earlier UUID of this one
 /// (a version since corrected): it still holds the number and filed nothing new. Flick answers a number it holds
-/// with that document (`no_error`), and A-Cube's retry finds a document by its number.
+/// with that document (`no_error`), and A-Cube's retry finds a document by its number: their references are their
+/// own per document. The bridge took this version under its `Idempotency-Key` (the UUID), so a reference it reuses
+/// across versions (the number, say) says nothing; it names another version's UUID itself (`asp::submit`).
 async fn earlier_version(
     st: &AppState,
     ctx: &CompanyCtx,
     s: &Stored,
     answer: &EInvoiceState,
+    settings: &AspSettings,
 ) -> AppResult<Option<String>> {
+    if settings.provider == "http" {
+        return Ok(None);
+    }
     let Some(r) = answer.asp_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()) else { return Ok(None) };
     let earlier = entries(st, ctx, s.id, Some("status")).await?.into_iter().any(|(.., e)| {
         e.uuid != s.doc.uuid && e.state.as_ref().and_then(|x| x.asp_ref.as_deref()).map(str::trim) == Some(r)

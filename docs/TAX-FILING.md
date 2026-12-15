@@ -113,8 +113,9 @@ from the approved return, so nothing is typed by hand:
 2. On the approved return in Fiscenvo (approved, submitted or filed), *Upload to EmaraTax with its offline template* →
    choose the file (`POST /filings/vat/:start/emaratax-template`, at most 2 MB; accountants, admins and owners).
    Fiscenvo writes the approved figures into the template's input cells and gives the file back as
-   `VAT201-<TRN>-<start>-<end>.xlsx` (a VAT group's: the group TRN); a copy is kept with the return in the [tax archive](#tax-archive) (filled again: a
-   new version) and the audit trail records `filing.template_filled` (the period and the file's id).
+   `VAT201-<TRN>-<start>-<end>.xlsx` (a VAT group's: the group TRN); a copy is kept with the return in the
+   [tax archive](#tax-archive) (filled again: a new version; two fills at once wait for each other, so they make one
+   file with two versions) and the audit trail records `filing.template_filled` (the period and the file's id).
 3. In EmaraTax, upload the completed template, check boxes 2 and 6 and submit.
 
 What is written, from the approved snapshot (a return approved before 14 December 2026 reads as today's form: a box 10
@@ -128,7 +129,7 @@ adjustment it held is box 9's):
 | 9 | Amount, VAT and the adjustment (either sign): every input tax adjustment |
 | 10 | Amount and VAT: the template, like the online form, has no box 10 adjustment |
 | 2, 6 | Nothing: the template has no input cells for them, EmaraTax fills them from the tourist refund operator and customs, so the template's own totals leave them out until then |
-| 8, 11–14 | Nothing: they are the template's formulas. The workbook is set to recalculate on open (`fullCalcOnLoad`) |
+| 8, 11–14 | The template's formulas stay; their cached values are what the formulas add up to (boxes 2 and 6 at the template's 0), so a reader that does not recalculate sees the totals too. The workbook is also set to recalculate on open (`fullCalcOnLoad`) |
 | Refund, profit margin scheme | The Yes/No answer: the cell the buttons are linked to (1 Yes, 2 No) and the checked button |
 
 Every other part of the file stays byte for byte as EmaraTax made it (styles, protection, formulas, the other cells).
@@ -139,7 +140,10 @@ each row and the unlocked input cells. Any other file, or a template whose layou
 carrying macros (a VBA project, refused in every Office upload) or a part named to unpack outside its folder or over
 another part, as the filled file is kept in the tax archive. A figure outside the template's validation (more than
 99,999,999,999.99 either way, or a positive box 1 adjustment) is refused too (`409 template_out_of_range`). The
-voluntary disclosure (VD) template is not filled yet: no blank one was available to check against.
+voluntary disclosure (VD) template is not filled yet: no blank one was available to check against. Nor is the return
+of a qualifying e-commerce registrant ([E-commerce supplies by emirate](#e-commerce-supplies-by-emirate)): EmaraTax
+asks its box 1 rows split into e-commerce and other supplies, and the template that carries that split has not been
+seen, so it is refused (`409 template_ecommerce`); enter that return on EmaraTax from the return's figures.
 
 ## Tax calendar
 
@@ -192,7 +196,7 @@ filing reference stay encrypted.
 | Box | Source in the app |
 | --- | ----------------- |
 | 1a–1g | Standard-rated (`S`) sales and credit notes, each in the box of the emirate of the establishment that made the supply ([Emirate of each sale](#emirate-of-each-sale)), sales of fixed assets on an invoice line included ([LEDGER.md](LEDGER.md#selling-a-fixed-asset); zero-rated ones in box 4, exempt ones in box 5). Credit notes reduce the amounts. Profit margin scheme sales (`N`): the selling price less the VAT on the margin in the amount column, that VAT in the VAT column (FTA guide VATGPM1, January 2026, section 6.2). Adjustment column: the [bad debt relief](#bad-debt-relief) of write-offs dated in the period (VAT only, negative, added by the app) plus your own entry (negative values only); the VAT of a bad debt recovered is in the VAT column. |
-| 2 | Tourist refunds. **Prefilled by EmaraTax** from the scheme's operator. A retailer in the Tax Refunds for Tourists Scheme (setting above) enters the amount and VAT as the portal shows them, zero or negative (`prefilled["2"]`); they lower boxes 8, 12 and 14. Without the setting box 2 is 0 and an entry is refused (`422 prefilled.2: invalid`). |
+| 2 | Tourist refunds. **Prefilled by EmaraTax** from the scheme's operator. A retailer in the Tax Refunds for Tourists Scheme (setting above) enters the amount and VAT as the portal shows them, zero or negative (`prefilled["2"]`); they lower boxes 8, 12 and 14. Without the setting box 2 is 0 and an entry is refused (`422 prefilled.2: invalid`); a figure entered while the setting was on stays on its return. |
 | 3 | Expenses with treatment *reverse charge* (imported services, domestic reverse-charge purchases): self-assessed VAT. |
 | 4 | Zero-rated (`Z`) sales, and income booked from a bank line as zero-rated ([Income outside invoices](#income-outside-invoices)). |
 | 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (the default, e.g. deposit interest). |
@@ -407,6 +411,7 @@ with box 1 as a whole.
 | `employee_benefit_input_claimed` | Employee benefits dated from 1 October 2026 claiming input tax without an exception that fully holds (a larger family than the employee, one spouse and three children; a new hire housed over 30 days): Executive Regulation Art. 53(1)(c) as amended by Cabinet Decision 149/2026, FTA Decision 17/2026 ([PURCHASING.md](PURCHASING.md#employee-benefits)). |
 | `input_tax_recovered_late` | Input tax claimed later than the return after the one its tax invoice was received in (VATP017): needs a voluntary disclosure instead. A purchase used for exempt supplies recovers none, so it is never listed. |
 | `input_tax_supplier_unverified` | Purchases dated from 1 October 2026 whose input tax the supplier charged and FTA Decision 13/2026 wants verified, without a supplier check in force on the purchase date (an enhanced one above AED 375,000) or without their supply checks; the return shows that input tax at risk (`unverified_input_tax`, live and outside the approved figures, so recording a check after approval does not flag the return as changed). A warning, and a figure only when the company [defers unverified input VAT](#deferring-unverified-input-vat): Decree-Law Art. 54 (bis) lets the FTA deny it ([SUPPLIERS.md](SUPPLIERS.md#verification-before-input-tax-is-deducted)). |
+| `deferred_input_tax_expired` | Input tax deferred until verified that neither its own return nor the next one recovered: only a voluntary disclosure recovers it ([Deferring unverified input VAT](#deferring-unverified-input-vat)). Listed in every later return until the purchase is marked handled (a warning). |
 | `input_tax_deferred` | Purchases whose input tax this return keeps out of box 9 until their supplier and supply checks are complete (the setting [Deferring unverified input VAT](#deferring-unverified-input-vat); information). |
 | `input_tax_released` | Deferred input tax whose checks were completed, recovered in this return (information). |
 | `input_tax_adjusted` | Bills whose input tax this return takes back (unpaid six months after the due date, written off by the supplier, paid in cash above the limit after the tax point) or recovers again (paid): in box 9's adjustment column ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments); information). |
@@ -890,13 +895,31 @@ Arts. 10-12; FTA Taxable Person Guide, tax groups).
 the group TRN from the certificate, then each member's first day in the group and, when it leaves, its last day (the
 first and the last day of one of its VAT periods, and the last day of one of the group's: a member whose registration
 ends mid-quarter leaves at the end of a group period, Executive Regulation Art. 11(2)(a), `422 members.<id>.left:
-not_period_end`). Every member needs its tax calendar with the representative's
+not_period_end`; or any day the FTA set: below). Every member needs its tax calendar with the representative's
 period length and period ends, its VAT registration, and its own TIN in its company profile, which cannot be the
 group TRN's first ten digits (MoF E-invoicing Guidelines §2 and §13.2: each member keeps its own Peppol identifier).
 The registration is sealed into every member and marks its profile as a VAT group member; joining is recorded as a
 change of registered data to report to the FTA and the provider ([E-INVOICING.md](E-INVOICING.md)). Once saved, the
 representative, the group TRN and a member's first day stay, and a last day once entered stays; a first day on or
-before a filed period or closed books is refused, and the consolidation group's companies can no longer change.
+before a filed period or closed books is refused. The consolidation group's companies can no longer be removed; a
+company that joins the VAT group later is added to the consolidation group, then to the registration with its first
+day (an owner of every member signed in, as at registration; the members' records are sealed again with it).
+
+**A day the FTA set within a period.** The FTA accepts a member's joining or leaving from the first day of the next
+period or from "any date as determined by the Authority" (Executive Regulation Art. 11(2)). For a member other than the
+representative, tick *The FTA set a day within a VAT period* (`fta_set`) and enter that day: the group's return of that
+period takes the member's documents of its days in the group only, and the member's own return of that period the
+rest (its days before joining, or after leaving), with the VAT accounts' reconciliation on the same days; filing the
+group's return locks the member's days in it only. A member that would join and leave within one period is refused
+(`422 left: same_period`), as its own return would be two pieces. The FTA Audit File still covers dates no member
+joined or left within (`409 vat_group_membership_changed`: split them on that day).
+
+**Deferring unverified input VAT.** The group is one taxable person: the representative's setting
+([Deferring unverified input VAT](#deferring-unverified-input-vat)) decides every member's days in the group. It is
+plaintext like the setting itself, so a member's own books follow it without the representative's key (its filed
+returns, which record what was deferred and released, are read only by the group's return); the member's own setting
+covers its days outside the group. A member's settings show the group's setting; changing it there answers
+`409 vat_group_setting`.
 
 **Documents.** From a member's first day its invoices carry the group TRN with its own endpoint. A sale to another
 member (the customer's TRN is the group's or that member's own) is issued out of scope, without VAT, and kept out of
@@ -939,10 +962,23 @@ this was kept show each member's own figures until the group's return is approve
 `409 vat_group_membership_changed`: split them on the day a member joined or left), as [FAF.md](FAF.md#vat-group-export)
 describes.
 
-**Limits.** The group's return and audit file open with the keys of every member: they need a browser session of an
-owner of every member (`403 vat_group_owner` for API tokens and other roles). A backup restored into a new company
-leaves the registration out, because it names the other members: register the restored company again. A company
-that joins an existing group later is not modelled (the members are fixed when the group is registered); capital
+**Preparing it without every owner signed in.** The group's return and audit file read every member's books, which
+needs each member's key. Whoever prepares them at the representative reads a member with their own key when they are
+an owner of that member in a browser session; otherwise with that member's **grant**: in the member's **Settings →
+Tax → VAT group return**, its owner (in a session of their own: never an admin, never an API token) lets the
+representative prepare the group's return (`PUT /api/companies/{cid}/vat-group/grant {on}`, `409
+not_vat_group_member` for a company that is not a member other than the representative, `409 background_unavailable`
+without `PLUGIN_KEY`; audited `vat_group.access_granted`, `vat_group.access_revoked`). The grant is made like the
+e-invoice webhooks' grant ([SECURITY-MODEL.md](SECURITY-MODEL.md)): the member's key sealed to a token of its own,
+whose secret is wrapped under `PLUGIN_KEY`. Only the group return's reading of members (`vat_group::participants`)
+opens it, and only while that member's own sealed registration is the group's; it reads with the granting owner's
+access capped at accountant. Then whoever may prepare VAT returns at the representative (an accountant, an API token
+with the scope the route needs) prepares and files the group return and its FAF. Turning it off deletes the sealed
+key and rotates the member's key; the granting owner losing the membership, a replaced `PLUGIN_KEY` or a restore
+ends it too. Without an owner signed in or a grant for every member: `403 vat_group_owner`.
+
+**Limits.** A backup restored into a new company
+leaves the registration out, because it names the other members: register the restored company again. Capital
 assets moved into or out of the group are entered as the table above says.
 
 ### E-commerce supplies by emirate
@@ -1084,7 +1120,7 @@ The Tax page also shows **notices**:
 
 Penalties since 14 Apr 2026 (Cabinet Decision 129/2025):
 - late filing: AED 1,000 (AED 2,000 for a repeat within 24 months);
-- late payment: 14% a year, charged monthly.
+- late payment: 14% a year, charged monthly (before, 2% and then 4% a month: [FTA account](#fta-account)).
 
 ## FTA account
 
@@ -1121,9 +1157,12 @@ them without the company key; they carry identifiers and FTA references only.
   same day of each month after it, a month without that day on the 1st of the next (Cabinet Decision 40/2017 Table 1
   item 9 as amended by Cabinet Decision 129/2025 from 14 April 2026, with Cabinet Decision 49/2021; Corporate Tax:
   Cabinet Decision 75/2023). 100,000.00 due 28 January 2027: 1,166.67 on 29 January, then on 1 March and 29 March. A
-  payment counts from the charge after it; charges are summed unrounded and the total rounded. Payments due before 14
-  April 2026 followed the earlier rule (2%, 4%, then 1% a day): no estimate is shown for them. The estimate is not part
-  of what is outstanding; the FTA's own charge is recorded as a penalty.
+  payment counts from the charge after it; charges are summed unrounded and the total rounded. Each charge follows
+  the rule in force on its day (Cabinet Decision 129/2025 has no transitional provision): a VAT or Excise charge
+  before 14 April 2026 is Cabinet Decision 49/2021's, 2% on the day after the due date and 4% on each monthly date
+  from a month later (its 300% cap cannot be reached before then). 10,000 due 28 January 2026: 200 on 29 January, 400
+  on 1 March and on 29 March, then 116.67 from 29 April. Tax due before 28 June 2021 (the 2017 schedule) has no
+  estimate. The estimate is not part of what is outstanding; the FTA's own charge is recorded as a penalty.
 
 Owners and admins record entries; every entry and removal is audited (`tax_account.entry_added`,
 `tax_account.entry_removed`). What filing recorded, and a payment a bank line recorded, are not removed here.
@@ -1139,12 +1178,20 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   company's favour makes it *optional*; up to AED 10,000 a later return may correct it instead.
 - **Deadline.** 20 Business Days from the day the error was found (`aware_on`), official holidays skipped; a notice
   shows it until it is submitted.
-- **Penalty.** 1% of the Tax Difference for each month or part from the day after the return's due date to the
-  disclosure (Cabinet Decision 40/2017 Table 1 item 11 as amended); 15% more when it follows an FTA audit notice (item
-  12). 10,001 on a return due 28 April 2026, disclosed 1 July: three months, 300.03; 12,000 disclosed 20 August: four
-  months, 480.
+- **Penalty.** By the rule in force on the day of the disclosure. From 14 April 2026 (and always for Corporate Tax,
+  Cabinet Decision 75/2023): 1% of the Tax Difference for each month or part from the day after the return's due date
+  to the disclosure (Cabinet Decision 40/2017 Table 1 item 11 as amended by Cabinet Decision 129/2025); 15% more when
+  it follows an FTA audit notice (item 12). 10,001 on a return due 28 April 2026, disclosed 1 July: three months,
+  300.03; 12,000 disclosed 20 August: four months, 480. A VAT or Excise disclosure submitted before 14 April 2026
+  follows Cabinet Decision 49/2021 (items 11-12): 5%, 10%, 20%, 30% or 40% of the difference as it falls within the
+  first, second, third or fourth year after the due date or later (on the anniversary still the year ending then);
+  after an audit notice 50% and 4% for each month or part from the due date. 10,000 on a return due 28 April 2024:
+  1,000 disclosed on 13 April 2026, 2,400 on 14 April. The fixed penalty for an incorrect return (item 10) is not
+  estimated. A submission dated before 28 June 2021 (the 2017 schedule) is refused (`422 submitted_on:
+  out_of_range`).
 - **Workflow.** Accountants prepare and change drafts; owners and admins approve and record the submission (EmaraTax
-  reference and date): it is final from then on. Its tax is due 20 Business Days after the submission and goes into
+  reference and date): it is final from then on. *Approve* asks first and saves the form as shown, so what is approved
+  is what was on screen. Its tax is due 20 Business Days after the submission and goes into
   the [FTA account](#fta-account), where late payment then runs.
 - **Books.** On its submission day the disclosure books the tax difference against the account it names (an expense
   account; none when the books already hold the right figures, as after filing approved figures that differed from
@@ -1227,8 +1274,13 @@ Decree-Law Art. 54 (bis) lets the FTA deny what was not verified; the setting ma
   VAT paid at customs on the same purchase remains outside this verification check.
 - Complete the checks by the return's due date to recover the input VAT in that return. After a deferral, only
   the immediately following return can release it automatically, by that return's deadline and before filing
-  (Decree-Law Art. 55(2), VATP017 p. 4). After both periods, the late recovery warning directs you to a voluntary
-  disclosure for one of those returns. The amount stays suspended.
+  (Decree-Law Art. 55(2), VATP017 p. 4). After both periods, every later return warns
+  (`deferred_input_tax_expired`) and directs you to a voluntary disclosure for one of those returns. The amount stays
+  suspended. Once dealt with (the disclosure submitted, with 1310 as the account it books against, or the input tax
+  given up and 1310 written off by a journal), **Mark handled** on the warning, with how it was handled (accountants,
+  `POST /expenses/:id/late-recovery { reason }`, audited `expense.late_recovery_handled`; also for a purchase in a
+  filed period, as no figure changes), stops the warning; `DELETE` takes the mark back
+  (`expense.late_recovery_reopened`).
 - Filed deferrals and releases keep their recorded amounts and dates. Turning off deferral or falling below the
   verification threshold releases an outstanding amount only within that same recovery window.
 - A VAT group member's periods in the group follow the representative's setting and filed returns.

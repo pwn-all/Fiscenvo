@@ -115,7 +115,7 @@
 	{:else}
 		<div class="page-head no-print">
 			<div class="stack tight">
-				<a href="/c/{cid}/quotes" class="small">← {t('sq.title')}</a>
+				<a href="/c/{cid}/quotes" class="small"><span class="back-arrow">←</span> {t('sq.title')}</a>
 				<div class="row">
 					<h1 class="mono">{quote.number}</h1>
 					<span class="badge {badge[quote.status]}">{tc('sqs', quote.status)}</span>

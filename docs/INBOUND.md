@@ -32,8 +32,9 @@ Transmission](E-INVOICING.md#transmission)).
   provider, URL or account starts from the beginning; documents already here are skipped. A position the
   provider no longer knows starts over too.
 - The received time is the provider's when it says (Flick), else the time it was stored.
-- At most 100 new documents a fetch (10 pages of a list or feed); the rest come with the next one.
-- A document larger than 2 MB (as an upload may be) or not UTF-8 text is not brought in: it is listed as invalid,
+- At most 100 new documents and 64 MB of XML a fetch (10 pages of a list or feed); the rest come with the next one.
+- A document larger than 10 MB (as an upload may be: room for the 5 MB of files an e-invoice may embed, base64 in
+  its XML) or not UTF-8 text is not brought in: it is listed as invalid,
   "Not brought in", with the provider's reference to open it at the provider, so it is known and never holds up
   the documents after it (Flick's feed moves on past it). A download that breaks off is read again next time.
 - A provider that does not answer leaves the automation run going; the documents come next time.
@@ -74,11 +75,14 @@ Transmission](E-INVOICING.md#transmission)).
   (`409 blocking_checks` without one). The supplier TRN, exchange rate and `not_pint_ae` checks are for review
   only. A reverse-charge (`AE`) subtotal states the recipient's rate with no supplier VAT, and a profit margin scheme
   (`N`) one the rate on the supplier's margin with no VAT shown (Executive Regulation Art. 29(7)): neither is a rate
-  mismatch.
+  mismatch. Purchase lines that do not add up to the supplier's totals (a treatment chosen here, a rounding of the
+  supplier's) answer `409 totals_mismatch`; with an accountant's reason they are booked as the lines say, the reason in
+  the notes and `totals_mismatch` among the checks overridden in the audit entry, and the received document stays
+  linked to the purchase.
 - **Envelopes.** A Peppol delivery in its Standard Business Document (as Flick serves received documents) is
   opened to the invoice or credit note inside.
 - **Safety.** The XML parser (`roxmltree`) refuses DTDs, so external entities are never resolved.
-  Documents are limited to 2 MB.
+  Documents are limited to 10 MB (a JSON upload also to the 8 MB request limit).
 
 ## Converting to an expense
 
@@ -111,6 +115,8 @@ Transmission](E-INVOICING.md#transmission)).
 - **Payment terms.** A positive amount due creates an open bill, payable on the stated due date or, if
   missing, the invoice date. For a partially prepaid invoice, select an existing advance from the same
   supplier in the same currency covering the prepayment. Conversion applies it in the same transaction.
+  Without one, the page offers **Record the supplier advance**: a new purchase in category *Supplier advance*
+  with the supplier, currency and prepaid amount filled in; back in the inbox it can be selected.
   Where several advances or prior approval are needed, record the bill and apply the advances manually.
 - **Attachment.** The original XML is attached to the expense (`application/xml`).
 - **Duplicates.**
@@ -152,7 +158,7 @@ When a document is delivered to `POST /api/inbound/:token`:
 
 1. The token is looked up by its hash. Wrong tokens get `404`. Rate limits apply: 120 deliveries per
    hour per IP address, and 1,000 per day per company.
-2. The body must be a UBL invoice or credit note of at most 2 MB. Anything else gets `422` and is
+2. The body must be a UBL invoice or credit note of at most 10 MB (`413` above). Anything else gets `422` and is
    not stored.
 3. The document is sealed (X25519 + XChaCha20-Poly1305, `crypto::seal`) to the company's inbox public
    key. It is stored in `inbound_invoices.sealed`. The answer is `202 { id, status: "received" }`.
@@ -172,9 +178,9 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 | ------ | ---- | ----- |
 | GET | `/api/companies/:cid/inbound` | All members. Opens pending deliveries, returns summaries with `checks`, `blocking`, `duplicate_of`, `raised_by_buyer` and `invoice_id`; `source` is `upload`, `inbox`, `supplier`, `asp` or `email` (a copy emailed to the mailbox for bills, with its `sender`: [PURCHASING.md](PURCHASING.md#bills-by-email)). The detail suggests the open `purchase_order` it bills and the `expected_bill` of a recurring schedule it is; `POST …/convert` takes `purchase_order_id` (its lines are matched to the order's) and `replaces` (that expected bill goes to the trash as it is booked). |
 | POST | `/api/companies/:cid/inbound` | Accountant+. `{ xml, filename? }` → detail (`status: ready \| invalid`). |
-| GET | `/api/companies/:cid/inbound/:id` | Accepts optional `category`, `treatment`, `exchange_rate` and `recoverable_percent` query parameters for the preview. Returns eligible `advances` for part-prepaid invoices, `totals_match` on purchases and `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category) and `preview` (the purchase lines a conversion makes). |
+| GET | `/api/companies/:cid/inbound/:id` | Accepts optional `category`, `treatment`, `exchange_rate` and `recoverable_percent` query parameters for the preview. Returns eligible `advances` for part-prepaid invoices, `totals_match` on purchases and `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category), `preview` (the purchase lines a conversion makes) and, while ready, `line_items` (per parsed line, the company's item it is: `{id, name}` or `null`; by GTIN, BT-157, as an item's barcode, else the seller's item id, BT-155, as its SKU; [PURCHASING.md](PURCHASING.md)). |
 | GET | `/api/companies/:cid/inbound/:id/xml` | The original XML. |
-| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, advance_id? (required for partial prepayment), allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 totals_mismatch` (check the treatment or record manually), `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). A document a customer raised for the company (`raised_by_buyer`) is booked as a sale instead (sales area, full): `{ allow_duplicate?, confirm? }` → `{ inbound, invoice: { id, number, kind } }`; `409 written_off` (reverse any remaining write-off on the original sale before crediting it), `409 customer_missing` (no customer with its TRN or TIN), `409 totals_differ`, `409 unsupported` (a negative line), `409 duplicate` (booked already), `422` field errors of the draft rules. |
+| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, advance_id? (required for partial prepayment), allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 totals_mismatch` (check the treatment, or give `confirm`: booked as the lines say), `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). A document a customer raised for the company (`raised_by_buyer`) is booked as a sale instead (sales area, full): `{ allow_duplicate?, confirm? }` → `{ inbound, invoice: { id, number, kind } }`; `409 written_off` (reverse any remaining write-off on the original sale before crediting it), `409 customer_missing` (no customer with its TRN or TIN), `409 totals_differ`, `409 unsupported` (a negative line), `409 duplicate` (booked already), `422` field errors of the draft rules. |
 | POST | `/api/companies/:cid/inbound/fetch` | Accountant+ (an API token needs the `full` scope). Fetches what the provider received → `{ fetched }`. `409 conflict` without a provider that receives, `409 busy` while another fetch runs, `424 asp_error` when the provider does not answer. |
 | POST | `/api/companies/:cid/inbound/:id/dismiss` | Accountant+. |
 | GET, POST, DELETE | `/api/companies/:cid/inbox` | Admin+. Status; create or replace the address (returns `{ url }` once); turn off (`409 conflict` if a delivery arrived meanwhile: retry, it is opened first). |

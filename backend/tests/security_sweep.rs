@@ -253,6 +253,7 @@ pub const PUBLIC: &[&str] = &[
     "/api/file-links/{id}",
     "/api/file-links/{id}/items/{item}",
     "/api/file-links/{id}/accept",
+    "/api/file-links/{id}/uaepass",
     "/api/file-links/{id}/upload",
     "/api/pay/{install}/{invoice}/{token}",
     "/api/inbound/{token}",
@@ -1519,6 +1520,10 @@ mod ladder {
         if role == Role::Admin && write && template == "einvoicing/webhook" {
             return Some("owner only");
         }
+        // A VAT group member's grant for the representative's return: the owner's alone.
+        if role == Role::Admin && write && template == "vat-group/grant" {
+            return Some("owner only");
+        }
         None
     }
 
@@ -2363,6 +2368,12 @@ pub mod public {
         ("/api/file-links/{id}", "GET", "", &[404]),
         ("/api/file-links/{id}/items/{item}", "GET", "", &[404]),
         ("/api/file-links/{id}/accept", "POST", "{}", &[404]),
+        (
+            "/api/file-links/{id}/uaepass",
+            "POST",
+            r#"{"status":"finished","signer_process_id":"sp_' OR 1=1 --"}"#,
+            &[404],
+        ),
         (
             "/api/file-links/{id}/upload",
             "POST",

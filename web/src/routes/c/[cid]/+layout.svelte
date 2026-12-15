@@ -101,8 +101,8 @@
 				() => {}
 			);
 		if (app.company && app.company.role !== 'cashier' && app.company.role !== 'employee')
-			get<unknown[]>(`/api/companies/${id}/review`).then(
-				(rows) => void (id === cid && (reviewCount = rows.length)),
+			get<{ open: number }>(`/api/companies/${id}/review/count`).then(
+				(c) => void (id === cid && (reviewCount = c.open)),
 				() => {}
 			);
 		if (!app.company || readOnly(app.company.role)) return void (approvalCount = 0);

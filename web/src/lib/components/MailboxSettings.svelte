@@ -6,7 +6,7 @@
 	import { del, get, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { MAIL_PRESETS, preset, presetOf } from '#lib/mailpresets.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -30,6 +30,8 @@
 
 	let { cid, kind = 'outreach' }: { cid: string; kind?: 'outreach' | 'bills' } = $props();
 	const bills = $derived(kind === 'bills');
+	// Both mailboxes can be open on one page: their fields need their own ids.
+	const idp = $derived(bills ? 'bmb' : 'mb');
 	const url = $derived(bills ? `/api/companies/${cid}/smtp/bills-mailbox` : `/api/companies/${cid}/outreach/mailbox`);
 	let current = $state<Mailbox | null>(null);
 	let form = $state(blank());
@@ -52,13 +54,16 @@
 		editServer = provider === 'other';
 	}
 
-	onMount(async () => {
+	let failed = $state('');
+	async function load() {
+		failed = '';
 		try {
 			fill(await get<Mailbox>(url));
 		} catch (e) {
-			toastError(e);
+			failed = errorText(e);
 		}
-	});
+	}
+	onMount(load);
 
 	const providerOpts = $derived(
 		MAIL_PRESETS.map((p) => ({
@@ -190,7 +195,7 @@
 
 	const status = $derived(
 		!current
-			? t('common.loading')
+			? failed || t('common.loading')
 			: current.configured
 				? t('out.mb_status_on', { user: current.username ?? '', host: current.host ?? '' }) +
 					(bills && current.state?.last_result ? ` · ${summary(current.state.last_result)}` : '')
@@ -202,6 +207,7 @@
 
 <SetupCard id={bills ? 'bmb' : 'mb'} icon="inbox" title={bills ? t('wf.mail.title') : t('mbw.title')} {status} done={!!current?.configured} bind:open>
 	{#snippet actions()}
+		{#if !current && failed}<button type="button" class="btn sm" onclick={load}>{t('common.retry')}</button>{/if}
 		{#if current?.configured}<button type="button" class="btn" onclick={test} disabled={!!busy}><Icon name="inbox" size={18} />{busy === 'test' ? t('common.loading') : t('out.mb_test')}</button>{/if}
 		{#if bills && current?.configured}<button type="button" class="btn" onclick={checkNow} disabled={!!busy}><Icon name="refresh" size={18} />{busy === 'check' ? t('common.loading') : t('wf.mail.check')}</button>{/if}
 	{/snippet}
@@ -219,7 +225,7 @@
 	>
 		{#if step === 1}
 			<p class="muted">{bills ? t('wf.mail.intro') : t('out.mb_intro')}</p>
-			<Picker id="mb-provider" label={t('mailp.provider')} bind:value={provider} options={providerOpts} placeholder={t('mailp.choose')} error={errs.provider} onchange={pickProvider} />
+			<Picker id="{idp}-provider" label={t('mailp.provider')} bind:value={provider} options={providerOpts} placeholder={t('mailp.choose')} error={errs.provider} onchange={pickProvider} />
 			{#if provider}
 				{#if !editServer}
 					<div class="summary row">
@@ -230,8 +236,8 @@
 					{#if provider === 'zoho'}<p class="small muted">{t('mailp.zoho_region')}</p>{/if}
 				{:else}
 					<div class="grid host">
-						<Field id="mb-host" label={t('out.mb_host')} bind:value={form.host} dir="ltr" placeholder="imap.example.ae" autocomplete="off" error={errs.host} />
-						<Field id="mb-port" label={t('out.mb_port')} type="number" bind:value={form.port} dir="ltr" inputmode="numeric" min="1" max="65535" error={errs.port} />
+						<Field id="{idp}-host" label={t('out.mb_host')} bind:value={form.host} dir="ltr" placeholder="imap.example.ae" autocomplete="off" error={errs.host} />
+						<Field id="{idp}-port" label={t('out.mb_port')} type="number" bind:value={form.port} dir="ltr" inputmode="numeric" min="1" max="65535" error={errs.port} />
 					</div>
 				{/if}
 			{/if}
@@ -239,9 +245,9 @@
 		{:else if step === 2}
 			{#if provider && provider !== 'other'}<p class="small muted">{tc('mailp.auth', provider)}</p>{/if}
 			<div class="grid c2">
-				<Field id="mb-user" label={t('out.mb_username')} bind:value={form.username} dir="ltr" autocomplete="off" placeholder="billing@example.ae" error={errs.username} />
+				<Field id="{idp}-user" label={t('out.mb_username')} bind:value={form.username} dir="ltr" autocomplete="off" placeholder="billing@example.ae" error={errs.username} />
 				<Field
-					id="mb-pass"
+					id="{idp}-pass"
 					label={t('out.mb_password')}
 					type="password"
 					bind:value={form.password}
@@ -252,9 +258,9 @@
 				/>
 			</div>
 		{:else}
-			<Field id="mb-folder" label={t('out.mb_folder')} bind:value={form.folder} dir="ltr" hint={t('mbw.folder_hint')} error={errs.folder} />
+			<Field id="{idp}-folder" label={t('out.mb_folder')} bind:value={form.folder} dir="ltr" hint={t('mbw.folder_hint')} error={errs.folder} />
 			{#if bills}
-				<Field id="mb-senders" label={t('wf.mail.senders')} type="textarea" rows={3} bind:value={form.senders} dir="ltr" hint={t('wf.mail.senders_hint')} optional error={errs.senders ?? Object.entries(errs).find(([k]) => k.startsWith('senders.'))?.[1]} />
+				<Field id="{idp}-senders" label={t('wf.mail.senders')} type="textarea" rows={3} bind:value={form.senders} dir="ltr" hint={t('wf.mail.senders_hint')} optional error={errs.senders ?? Object.entries(errs).find(([k]) => k.startsWith('senders.'))?.[1]} />
 			{/if}
 			<dl class="review">
 				<dt>{t('mailp.provider')}</dt><dd>{tc('mailp', provider || 'other')}</dd>
@@ -279,7 +285,8 @@
 <style>
 	.summary {
 		gap: 10px;
-		padding: 10px 10px 10px 16px;
+		padding: 10px;
+		padding-inline-start: 16px;
 		border-radius: 14px;
 		background: var(--surface-2);
 		color: var(--muted);

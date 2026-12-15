@@ -263,7 +263,7 @@ export const readDataUrl = (blob: Blob) =>
 export type SentFile = { item: string; name: string; mime: string; size: number };
 export type LinkPage =
 	| { kind: 'share'; company: string; name: string; folder?: boolean; files: SentFile[]; created_at: string }
-	| { kind: 'signature'; company: string; name: string; signer: string; message: string | null; sha256: string; files: SentFile[] }
+	| { kind: 'signature'; company: string; name: string; signer: string; message: string | null; sha256: string; files: SentFile[]; uaepass_url?: string }
 	| { kind: 'request'; company: string; title: string; message: string | null; recipient: string; due_date: string | null; max_files: number };
 export type OpenLink = { page: LinkPage; status: PublicLink['status']; expires_at: string | null; done_at: string | null; uploads: number };
 export type Link = { id: string; key: Uint8Array<ArrayBuffer>; proof: string; password?: string };
@@ -360,6 +360,18 @@ export async function accept(l: Link, typedName: string, sha256: string): Promis
 	const res = await call(l, '/accept', await encrypt(l, `files-link-answer:${l.id}`, plain));
 	return ((await res.json()) as { done_at: string }).done_at;
 }
+
+/**
+ * The signer is back from UAE PASS with `status` and `signer_process_id` in the address (files/links.rs
+ * `public_uaepass`): `accepted` once UAE PASS says the signature finished, else UAE PASS's status.
+ */
+export async function uaepassBack(l: Link, status: string, processId: string): Promise<string> {
+	const res = await call(l, '/uaepass', { status, signer_process_id: processId });
+	return ((await res.json()) as { status: string }).status;
+}
+
+/** The link's key while the signer is at UAE PASS: the address UAE PASS sends them back to has no fragment. */
+export const uaepassKey = (id: string) => `uaepass-link:${id}`;
 
 /** One file for a request: `{"name": …}` and a newline, then the bytes, encrypted with the link key. */
 export async function upload(l: Link, file: File): Promise<number> {

@@ -30,11 +30,40 @@ pub struct Member {
     /// The TRN on the member's profile when it was registered: sales to it are internal too.
     #[serde(default)]
     pub trn: Option<String>,
+    /// The FTA set the first or last day within a VAT period (Executive Regulation Art. 11(2)(b)): the group's return
+    /// takes the member's documents of its days only, the member's own return the rest of that period.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fta_set: bool,
 }
 impl Member {
+    /// In the group on `on` or later: not left before it.
+    pub fn current(&self, on: Date) -> bool {
+        self.left.as_deref().and_then(v::parse_date).is_none_or(|d| on <= d)
+    }
     pub fn covers(&self, on: Date) -> bool {
         v::parse_date(&self.joined).is_some_and(|d| d <= on)
             && self.left.as_deref().and_then(v::parse_date).is_none_or(|d| on <= d)
+    }
+    /// The days of `p` in the group (`None`: none).
+    pub fn part(&self, p: &filings::Period) -> Option<filings::Period> {
+        let joined = v::parse_date(&self.joined)?;
+        let left = self.left.as_deref().and_then(v::parse_date).unwrap_or(p.end);
+        let (start, end) = (p.start.max(joined), p.end.min(left));
+        (start <= end).then_some(filings::Period { start, end, due: p.due })
+    }
+    /// The days of `p` outside the group, for the member's own return: `p` without the days `part` takes, `None` when
+    /// it takes them all. Joining and leaving within one period would leave two pieces: `409`.
+    pub fn outside(&self, p: &filings::Period) -> AppResult<Option<filings::Period>> {
+        let Some(inside) = self.part(p) else { return Ok(Some(*p)) };
+        match (inside.start > p.start, inside.end < p.end) {
+            (false, false) => Ok(None),
+            (true, false) => Ok(Some(filings::Period { end: inside.start.previous_day().expect("a day"), ..*p })),
+            (false, true) => Ok(Some(filings::Period { start: inside.end.next_day().expect("a day"), ..*p })),
+            (true, true) => Err(AppError::conflict(
+                "vat_group_membership_changed",
+                "This company joined and left the VAT group within one VAT period: its return is not modelled",
+            )),
+        }
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -194,15 +223,29 @@ pub async fn put(
             .ok_or_else(|| AppError::field(format!("{key}.calendar"), "no_calendar"))?;
         let joined =
             v::parse_date(&m.joined).ok_or_else(|| AppError::field(format!("{key}.joined"), "invalid_date"))?;
-        if !(cal.registered(joined) && filings::vat_period(&cal, joined).start == joined && rep.covers(joined)) {
+        // A day the FTA set (Art. 11(2)(b)) may fall within a period, for a member other than the representative, whose
+        // days are the group's.
+        if m.fta_set && m.company == group.representative {
+            return Err(AppError::field(format!("{key}.fta_set"), "invalid"));
+        }
+        let boundary = |d: Date, start: bool| {
+            let p = filings::vat_period(&cal, d);
+            m.fta_set || if start { p.start == d } else { p.end == d }
+        };
+        if !(cal.registered(joined) && boundary(joined, true) && rep.covers(joined)) {
             return Err(AppError::field(format!("{key}.joined"), "not_period_start"));
         }
         let left = match m.left.as_deref() {
             None => None,
             Some(s) => {
                 let d = v::parse_date(s).ok_or_else(|| AppError::field(format!("{key}.left"), "invalid_date"))?;
-                if d < joined || filings::vat_period(&cal, d).end != d || !rep.covers(d) {
+                if d < joined || !boundary(d, false) || !rep.covers(d) {
                     return Err(AppError::field(format!("{key}.left"), "not_period_end"));
+                }
+                // Its own return would be two pieces of one period (`Member::outside`).
+                let p = filings::vat_period(&cal, d);
+                if p.start < joined && d < p.end {
+                    return Err(AppError::field(format!("{key}.left"), "same_period"));
                 }
                 Some(d)
             }
@@ -253,14 +296,16 @@ pub async fn put(
         // One return for all: the same period length and ends as the representative's from the day it joins.
         if !rep_cal.registered(*joined)
             || cal.vat_months != rep_cal.vat_months
-            || filings::vat_period(&rep_cal, *joined).start != *joined
+            || (!m.fta_set && filings::vat_period(&rep_cal, *joined).start != *joined)
             || filings::vat_period(&rep_cal, *joined).end != filings::vat_period(cal, *joined).end
         {
             return Err(AppError::field(format!("{key}.calendar"), "period_mismatch"));
         }
-        // And it leaves at the end of one of the group's periods (Executive Regulation Art. 11(2)(a)): the group's
-        // return holds a member for whole periods (`participants`), even one whose own last period ends mid-quarter.
-        if m.left.as_deref().and_then(v::parse_date).is_some_and(|d| filings::vat_period(&rep_cal, d).end != d) {
+        // And it leaves at the end of one of the group's periods (Executive Regulation Art. 11(2)(a)), even one whose own
+        // last period ends mid-quarter; unless the FTA set the day (Art. 11(2)(b): `Member::part`).
+        if !m.fta_set
+            && m.left.as_deref().and_then(v::parse_date).is_some_and(|d| filings::vat_period(&rep_cal, d).end != d)
+        {
             return Err(AppError::field(format!("{key}.left"), "not_period_end"));
         }
         // Deregistering (a final VAT period) ends the membership by then.
@@ -315,8 +360,11 @@ pub async fn put(
     Ok(Json(group))
 }
 
-/// The members whose books a VAT return of `[start, end]` of `ctx` pools: `None` outside a group. The group's return
-/// is opened only from its representative, by an owner of every member in a browser session (their keys).
+/// The members whose books a VAT return of `[start, end]` of `ctx` pools, a member in the group for part of the dates
+/// with its days only (`Member::part`): `None` outside a group, and for a member's own return of the days it was not
+/// in it. The group's return is opened only from its representative; each other member is read with the key of the
+/// person preparing it, an owner of that member in a browser session, else with the grant that member's owner made for
+/// the group return (`put_grant`), and only while that member's own sealed registration is this group's.
 pub async fn participants(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -329,28 +377,154 @@ pub async fn participants(
     if !overlaps(me) {
         return Ok(None);
     }
+    // In the group for part of a period only (a day the FTA set): its own return takes the rest (`Member::outside`).
+    if ctx.id != g.representative && !(me.covers(start) && me.covers(end)) {
+        return Ok(None);
+    }
     if ctx.id != g.representative {
         return Err(AppError::conflict("vat_representative", "The VAT group's representative files this period"));
     }
     let mut members = vec![];
     for m in g.members.iter().filter(|m| overlaps(m)) {
-        if !m.covers(start) || !m.covers(end) {
-            return Err(AppError::conflict(
-                "vat_group_membership_changed",
-                "A member joined or left the VAT group within these dates: split them on that day",
-            ));
-        }
-        let c = owner(st, &ctx.auth, m.company).await.map_err(|_| {
-            AppError::new(
-                StatusCode::FORBIDDEN,
-                "vat_group_owner",
-                "The VAT group's return is prepared by an owner of every member, signed in",
-            )
-        })?;
-        if load(st, &c).await?.as_ref() != Some(&g) {
-            return Err(AppError::conflict("vat_group_changed", "Review VAT group membership"));
-        }
-        members.push(c);
+        members.push(member_ctx(st, ctx, &g, m.company).await?);
     }
     Ok(Some((g, members)))
+}
+
+/// Member `company` of group `g` for the group's return at its representative `ctx`: read with the key of the person
+/// preparing it when they are an owner of that member in a browser session, the representative itself as `ctx`, else
+/// with the grant that member's owner made (`put_grant`); only while the member's own sealed registration is `g`.
+pub(crate) async fn member_ctx(st: &AppState, ctx: &CompanyCtx, g: &Group, company: Uuid) -> AppResult<CompanyCtx> {
+    let c = match owner(st, &ctx.auth, company).await {
+        Ok(c) => c,
+        // The representative's own books: whoever may prepare its return reads them already.
+        Err(_) if company == ctx.id => ctx.clone(),
+        Err(_) => crate::plugins::jobs::company_ctx(st, crate::plugins::jobs::Grant::VatGroup, company).await.map_err(
+            |_| {
+                AppError::new(
+                    StatusCode::FORBIDDEN,
+                    "vat_group_owner",
+                    "The VAT group's return needs an owner of every member signed in, or each member owner's grant",
+                )
+            },
+        )?,
+    };
+    if load(st, &c).await?.as_ref() != Some(g) {
+        return Err(AppError::conflict("vat_group_changed", "Review VAT group membership"));
+    }
+    Ok(c)
+}
+
+/// Settings → Tax, "VAT group return": whether this member's owner granted the representative's return access
+/// (`put_grant`) and whether it can be granted here.
+async fn grant_out(st: &AppState, ctx: &CompanyCtx) -> AppResult<serde_json::Value> {
+    let on: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM vat_group_grants WHERE company_id = $1)")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    let group = load(st, ctx).await?;
+    let member = group.as_ref().is_some_and(|g| g.representative != ctx.id && g.member(ctx.id).is_some());
+    Ok(json!({ "available": st.cfg.plugins.key.is_some(), "on": on, "member": member,
+               "representative": group.filter(|_| member).map(|g| g.representative) }))
+}
+
+pub async fn get_grant(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(grant_out(&st, &ctx).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct GrantIn {
+    on: bool,
+}
+
+/// Grants (or revokes) the representative's VAT group return this member's company key: whoever prepares the group's
+/// return or FAF at the representative then reads this member's books without an owner of it signed in. The owner's
+/// own decision in a session of their own: never an admin, never an API token. Revoking deletes the sealed copy and
+/// rotates the key.
+pub async fn put_grant(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<GrantIn>,
+) -> AppResult<Json<serde_json::Value>> {
+    if ctx.auth.token.is_some() {
+        return Err(AppError::forbidden());
+    }
+    ctx.require(Role::Owner)?;
+    if req.on && !load(&st, &ctx).await?.is_some_and(|g| g.representative != ctx.id && g.member(ctx.id).is_some()) {
+        return Err(AppError::conflict("not_vat_group_member", "Only a member of a registered VAT group grants this"));
+    }
+    let had: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM vat_group_grants WHERE company_id = $1)")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let rotated =
+        crate::plugins::jobs::sync_company_grant(&mut tx, &st, &ctx, crate::plugins::jobs::Grant::VatGroup, req.on)
+            .await?;
+    tx.commit().await?;
+    let ctx = if rotated { CompanyCtx::load(&st, ctx.auth.clone(), ctx.id).await? } else { ctx };
+    match (had, req.on) {
+        (false, true) => ctx.audit(&st.db, "vat_group.access_granted", json!({})).await,
+        (true, false) => ctx.audit(&st.db, "vat_group.access_revoked", json!({})).await,
+        _ => {}
+    }
+    Ok(Json(grant_out(&st, &ctx).await?))
+}
+
+/// `participants` for dates no member joined or left within, as the FTA Audit File needs: its general ledger is every
+/// member's whole books of the dates.
+pub async fn participants_whole(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    start: Date,
+    end: Date,
+) -> AppResult<Option<(Group, Vec<CompanyCtx>)>> {
+    let changed = || {
+        AppError::conflict(
+            "vat_group_membership_changed",
+            "A member joined or left the VAT group within these dates: split them on that day",
+        )
+    };
+    let partly =
+        |m: &Member| m.part(&filings::Period { start, end, due: end }).is_some() && !(m.covers(start) && m.covers(end));
+    if let Some(g) = load(st, ctx).await?
+        && g.member(ctx.id).is_some_and(|me| partly(me) || (ctx.id == g.representative && g.members.iter().any(partly)))
+    {
+        return Err(changed());
+    }
+    participants(st, ctx, start, end).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::date;
+
+    #[test]
+    fn a_day_the_fta_set_splits_the_period() {
+        let q3 =
+            filings::Period { start: date!(2026 - 07 - 01), end: date!(2026 - 09 - 30), due: date!(2026 - 10 - 28) };
+        let m = |joined: &str, left: Option<&str>| Member {
+            company: Uuid::nil(),
+            joined: joined.into(),
+            left: left.map(str::to_string),
+            trn: None,
+            fta_set: true,
+        };
+        let days = |p: Option<filings::Period>| p.map(|p| (p.start, p.end));
+        // Left on 15 August: the group's to the 15th, its own from the 16th.
+        let leaving = m("2026-04-01", Some("2026-08-15"));
+        assert_eq!(days(leaving.part(&q3)), Some((date!(2026 - 07 - 01), date!(2026 - 08 - 15))));
+        assert_eq!(days(leaving.outside(&q3).unwrap()), Some((date!(2026 - 08 - 16), date!(2026 - 09 - 30))));
+        // Joined on 16 August: its own to the 15th.
+        let joining = m("2026-08-16", None);
+        assert_eq!(days(joining.outside(&q3).unwrap()), Some((date!(2026 - 07 - 01), date!(2026 - 08 - 15))));
+        // The whole period in the group: no own return; none of it: all its own.
+        assert_eq!(days(m("2026-07-01", Some("2026-09-30")).outside(&q3).unwrap()), None);
+        assert_eq!(days(m("2026-10-01", None).outside(&q3).unwrap()), Some((q3.start, q3.end)));
+        assert_eq!(m("2026-10-01", None).part(&q3), None);
+        // Joined and left within the period: two pieces, refused.
+        assert!(m("2026-07-10", Some("2026-08-15")).outside(&q3).is_err());
+    }
 }

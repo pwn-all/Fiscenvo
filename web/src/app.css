@@ -440,6 +440,11 @@ a:hover > .go,
 .go svg {
 	transition: transform 0.3s var(--spring);
 }
+/* A back link's arrow points to the start of the line: right in Arabic. */
+[dir='rtl'] .back-arrow {
+	display: inline-block;
+	transform: scaleX(-1);
+}
 
 /* Forms ---------------------------------------------------------------------------- */
 

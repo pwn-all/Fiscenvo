@@ -49,6 +49,13 @@ in AED or USD only.
   currency, never above the amount due, dated by the payment's creation date. Other states
   (`processing`, `failed`, `voided`…) record nothing. A refund leaves a payment `captured`, so it does not
   undo the recorded payment; refund it from a credit note (below) or record the refund in Fiscenvo.
+- The payment's settlement goes to the clearing account's payout
+  ([Clearing account payouts](../PLUGINS.md#clearing-account-payouts)) as Mamo's [charge object](https://docs.mamopay.com/reference/charge-object) gives it: `settlement_amount`, a
+  string with thousands separators (`"1,356.42"`; `"0.00"` until settled), `settlement_currency` and
+  `settlement_date`, an expected date (`"-"` until scheduled). Fiscenvo keeps it only once the amount and the
+  date can be read. Mamo has no settlements API: this is the only settlement data it offers. (Changed in 1.1.2:
+  1.1.1 passed the separators on, so a settlement of 1,000 or more was dropped. Field names checked against
+  Mamo's API reference on 15 December 2026.)
 
 **No webhook.** Mamo signs its webhooks, but polling is needed anyway (a webhook can be missed), and a
 webhook would only record a payment sooner while nobody is signed in, at the price of three more

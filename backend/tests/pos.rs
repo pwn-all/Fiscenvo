@@ -1093,7 +1093,7 @@ async fn offline_prices_till_payments_and_closing_during_an_issue() {
         limit,
         "archived before the session: not on the till"
     );
-    // Out-of-range input is refused field by field, never an arithmetic overflow (review diff agy#10).
+    // Out-of-range input is refused field by field, never an arithmetic overflow.
     let huge = "79228162514264337593543950335";
     let r = till.call("POST", &format!("{pos}/sales"), Some(offline(1, &tea, huge))).await;
     assert_eq!(
