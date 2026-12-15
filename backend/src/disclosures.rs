@@ -339,19 +339,44 @@ pub fn route(kind: &str, difference: Decimal, rows: &[Row]) -> &'static str {
     }
 }
 
-/// The penalty for disclosing a Tax Difference of `difference` (positive: tax understated) on a return due `due`, the
-/// disclosure made (or to be made) on `on`: 1% for each month or part from the day after the due date, and 15% more
-/// after an audit notice (Table 1 items 11-12).
-pub fn penalty(difference: Decimal, due: Date, on: Date, audit_notified: bool) -> (u32, Decimal) {
+/// What disclosing costs: the months or part counted, the rate (a month's, or the fixed one of the rule before 14 April
+/// 2026), the rule (`2026`, or `2021` for Cabinet Decision 49/2021) and the amount.
+#[derive(Debug, PartialEq)]
+pub struct Penalty {
+    pub months: u32,
+    pub rate: Decimal,
+    pub rule: &'static str,
+    pub amount: Decimal,
+}
+
+/// The penalty for disclosing a Tax Difference of `difference` (positive: tax understated) of a `kind` return due `due`,
+/// the disclosure made (or to be made) on `on`, by the rule in force that day (Cabinet Decision 129/2025 has no
+/// transitional provision). From 14 April 2026, and for Corporate Tax (Cabinet Decision 75/2023): 1% for each month or
+/// part from the day after the due date, and 15% more after an audit notice (Table 1 items 11-12). Before, for VAT and
+/// Excise (Cabinet Decision 49/2021 Table 1 items 11-12): 5%, 10%, 20%, 30% or 40% as the disclosure falls within the
+/// first, second, third, fourth year after the due date or later; after an audit notice 50% and 4% for each month or
+/// part from the due date. The fixed AED 1,000/2,000 of the older item 10 is not estimated, as the newer AED 500.
+pub fn penalty(kind: &str, difference: Decimal, due: Date, on: Date, audit_notified: bool) -> Penalty {
+    let old = kind != "ct" && on < crate::tax_account::RULE_2026;
+    let rule = if old { "2021" } else { "2026" };
     if difference <= Decimal::ZERO {
-        return (0, round2(Decimal::ZERO));
+        return Penalty { months: 0, rate: Decimal::ZERO, rule, amount: round2(Decimal::ZERO) };
     }
     let months = due.next_day().map_or(0, |first| crate::tax_account::months_or_part(first, on));
-    let mut rate = Decimal::new(1, 2) * Decimal::from(months);
-    if audit_notified {
-        rate += Decimal::new(15, 2);
-    }
-    (months, round2(difference * rate))
+    let (rate, total) = match (old, audit_notified) {
+        (false, audit) => {
+            let month = Decimal::new(1, 2);
+            (month, month * Decimal::from(months) + if audit { Decimal::new(15, 2) } else { Decimal::ZERO })
+        }
+        (true, true) => (Decimal::new(4, 2), Decimal::new(50, 2) + Decimal::new(4, 2) * Decimal::from(months)),
+        (true, false) => {
+            // Within the nth year: on or before the nth anniversary of the due date (a 29 February's on 1 March).
+            let years = crate::tax_account::monthly(due).step_by(12).skip(1).take(4).take_while(|d| *d < on).count();
+            let rate = [5, 10, 20, 30, 40].map(|r| Decimal::new(r, 2))[years];
+            (rate, rate)
+        }
+    };
+    Penalty { months, rate, rule, amount: round2(difference * total) }
 }
 
 /// The return's approved figures and due date, or the last submitted disclosure's figures before `id`.
@@ -379,7 +404,7 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
     let difference = round2(num(&after["payable"]) - num(&before["payable"]));
     let h = filings::holidays(&st.db, ctx.id).await?;
     let on = d.submitted_on.unwrap_or_else(filings::today);
-    let (months, penalty) = penalty(difference, due, on, d.data.audit_notified);
+    let penalty = penalty(&d.kind, difference, due, on, d.data.audit_notified);
     let paid = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, filings::today())
         .obligations
         .into_iter()
@@ -394,7 +419,8 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
         "book_to": d.data.book_to, "reference": d.data.reference,
         "approved": d.data.approved_by.as_ref().map(|by| json!({ "by": by, "at": d.data.approved_at })),
         "before": before, "after": after, "difference": difference, "route": route(&d.kind, difference, &d.data.rows),
-        "penalty": { "months": months, "rate_months": "0.01", "audit": d.data.audit_notified, "amount": penalty },
+        "penalty": { "months": penalty.months, "rate": penalty.rate, "rule": penalty.rule, "audit": d.data.audit_notified,
+                     "amount": penalty.amount },
         "outstanding": paid.as_ref().map(|o| o.outstanding), "paid": paid.as_ref().is_some_and(|o| o.state == "paid"),
     }))
 }
@@ -427,7 +453,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>
                 lines.extend([PostLine::debit(payable, -difference), PostLine::credit(account, -difference)]);
             }
         }
-        let (_, penalty) = penalty(difference, due, on, d.data.audit_notified);
+        let penalty = penalty(&d.kind, difference, due, on, d.data.audit_notified).amount;
         if penalty > Decimal::ZERO {
             lines.extend([PostLine::debit(&penalties, penalty), PostLine::credit(payable, penalty)]);
         }
@@ -717,7 +743,10 @@ async fn submit(
     let on = v::parse_date(&req.submitted_on);
     match on {
         None => e.add("submitted_on", "invalid_date"),
-        Some(x) if x > filings::today() || x < d.aware_on => e.add("submitted_on", "out_of_range"),
+        // Before 28 June 2021 the 2017 penalty schedule applied, which `penalty` does not model.
+        Some(x) if x > filings::today() || x < d.aware_on || x < crate::tax_account::RULE_2021 => {
+            e.add("submitted_on", "out_of_range")
+        }
         _ => {}
     }
     e.finish()?;
@@ -853,13 +882,45 @@ mod tests {
 
     #[test]
     fn penalty_is_one_percent_a_month_or_part() {
+        let p = |difference: &str, due, on, audit| {
+            let x = penalty("vat", d(difference), due, on, audit);
+            (x.months, x.amount)
+        };
         // 10,001 against a return due 28 April 2026, disclosed 1 July: three months, 300.03.
-        assert_eq!(penalty(d("10001"), date!(2026 - 04 - 28), date!(2026 - 07 - 01), false), (3, d("300.03")));
+        assert_eq!(p("10001", date!(2026 - 04 - 28), date!(2026 - 07 - 01), false), (3, d("300.03")));
         // 12,000 disclosed 20 August: four months, 480; after an audit notice 1,800 more.
-        assert_eq!(penalty(d("12000"), date!(2026 - 04 - 28), date!(2026 - 08 - 20), false), (4, d("480.00")));
-        assert_eq!(penalty(d("12000"), date!(2026 - 04 - 28), date!(2026 - 08 - 20), true), (4, d("2280.00")));
+        assert_eq!(p("12000", date!(2026 - 04 - 28), date!(2026 - 08 - 20), false), (4, d("480.00")));
+        assert_eq!(p("12000", date!(2026 - 04 - 28), date!(2026 - 08 - 20), true), (4, d("2280.00")));
         // In the taxpayer's favour: none.
-        assert_eq!(penalty(d("-5000"), date!(2026 - 04 - 28), date!(2026 - 08 - 20), true).1, d("0.00"));
+        assert_eq!(p("-5000", date!(2026 - 04 - 28), date!(2026 - 08 - 20), true).1, d("0.00"));
+    }
+
+    #[test]
+    fn before_14_april_2026_the_earlier_schedule_applies() {
+        let due = date!(2024 - 04 - 28);
+        let p = |kind: &str, on, audit| penalty(kind, d("10000"), due, on, audit);
+        // Disclosed on 13 April 2026, within the second year after the due date: 10% (Cabinet Decision 49/2021).
+        assert_eq!(
+            (p("vat", date!(2026 - 04 - 13), false).rule, p("vat", date!(2026 - 04 - 13), false).amount),
+            ("2021", d("1000.00"))
+        );
+        // On 14 April 2026 the monthly rule: 24 months or part, 24%.
+        let new = p("vat", date!(2026 - 04 - 14), false);
+        assert_eq!((new.rule, new.months, new.amount), ("2026", 24, d("2400.00")));
+        // On an anniversary of the due date still the year ending then; the day after, the next year's rate.
+        let year = |on| p("excise", on, false).rate;
+        assert_eq!(year(date!(2024 - 05 - 01)), d("0.05"));
+        assert_eq!(year(date!(2025 - 04 - 28)), d("0.05"));
+        assert_eq!(year(date!(2025 - 04 - 29)), d("0.10"));
+        assert_eq!(year(date!(2026 - 04 - 13)), d("0.10"));
+        let early = |on| penalty("vat", d("10000"), date!(2021 - 07 - 28), on, false).rate;
+        assert_eq!((early(date!(2024 - 07 - 28)), early(date!(2024 - 07 - 29))), (d("0.20"), d("0.30")));
+        assert_eq!((early(date!(2025 - 07 - 28)), early(date!(2025 - 07 - 29))), (d("0.30"), d("0.40")));
+        // After an audit notice: 50% and 4% for each month or part from the due date, 24 to 13 April 2026.
+        let audit = p("vat", date!(2026 - 04 - 13), true);
+        assert_eq!((audit.months, audit.amount), (24, d("14600.00")));
+        // Corporate Tax had the monthly rule from its start (Cabinet Decision 75/2023).
+        assert_eq!(p("ct", date!(2026 - 04 - 13), false).amount, d("2400.00"));
     }
 
     #[test]

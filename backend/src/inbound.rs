@@ -1211,7 +1211,7 @@ async fn convert(
     if po.is_some() && p.kind != "invoice" {
         return Err(AppError::field("purchase_order_id", "invalid")); // a credit note bills no order
     }
-    let blocked = blocking(&checks(p, &us));
+    let mut blocked = blocking(&checks(p, &us));
     e_reason(&opts.confirm)?;
     // A reason, not a blank: the person's decision is what the notes and the audit trail keep.
     let confirm = opts.confirm.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
@@ -1225,7 +1225,14 @@ async fn convert(
         return Err(AppError::conflict("duplicate", "This invoice looks like one that is already recorded"));
     }
     let mut data = expense_from(p, opts.treatment, opts.category, opts.recoverable_percent, opts.exchange_rate);
-    reconcile(p, &data)?;
+    // Lines that do not add up to the supplier's totals (a rounding of its own, a treatment chosen here): booked as the
+    // lines say only with an accountant's reason, kept in the notes and the audit trail like a failed check's.
+    if reconcile(p, &data).is_err() {
+        if confirm.is_none() {
+            reconcile(p, &data)?;
+        }
+        blocked.push("totals_mismatch".into());
+    }
     // Input tax is recovered from the day the tax invoice is received, and a credit note reduces it then (Decree-Law
     // Art. 55(1), 63(2)): the supplier's date stays, the received date decides the period and the lock (B039).
     let received = item.received_at.to_offset(time::macros::offset!(+4)).date();

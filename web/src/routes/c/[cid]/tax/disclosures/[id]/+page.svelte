@@ -165,7 +165,11 @@
 							<dd>{date(d.deadline)}</dd>
 						{/if}
 						<dt>{t('vd.penalty')}</dt>
-						<dd>{t('vd.penalty_line', { months: d.penalty.months, audit: d.penalty.audit ? t('vd.penalty_audit') : '', amount: money(d.penalty.amount) })}</dd>
+						{#if d.penalty.rule === '2021'}
+							<dd>{d.penalty.audit ? t('vd.penalty_2021_audit', { months: d.penalty.months, amount: money(d.penalty.amount) }) : t('vd.penalty_2021', { rate: Math.round(Number(d.penalty.rate) * 100), amount: money(d.penalty.amount) })}</dd>
+						{:else}
+							<dd>{t('vd.penalty_line', { months: d.penalty.months, audit: d.penalty.audit ? t('vd.penalty_audit') : '', amount: money(d.penalty.amount) })}</dd>
+						{/if}
 					</dl>
 				</section>
 

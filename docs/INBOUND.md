@@ -69,7 +69,10 @@ Transmission](E-INVOICING.md#transmission)).
   person's reason (`confirm`), kept in the expense's notes, and the audit entry names the checks overridden
   (`409 blocking_checks` without one). The supplier TRN, exchange rate and `not_pint_ae` checks are for review
   only. A reverse-charge (`AE`) subtotal states the recipient's rate with no supplier VAT, so it is not a rate
-  mismatch.
+  mismatch. Purchase lines that do not add up to the supplier's totals (a treatment chosen here, a rounding of
+  the supplier's) answer `409 totals_mismatch`; with an accountant's reason they are booked as the lines say, the
+  reason in the notes and `totals_mismatch` among the checks overridden in the audit entry, and the received
+  document stays linked to the purchase.
 - **Envelopes.** A Peppol delivery in its Standard Business Document (as Flick serves received documents) is
   opened to the invoice or credit note inside.
 - **Safety.** The XML parser (`roxmltree`) refuses DTDs, so external entities are never resolved.
@@ -104,6 +107,8 @@ Transmission](E-INVOICING.md#transmission)).
 - **Payment terms.** A positive amount due creates an open bill, payable on the stated due date or, if
   missing, the invoice date. For a partially prepaid invoice, select an existing advance from the same
   supplier in the same currency covering the prepayment. Conversion applies it in the same transaction.
+  Without one, the page offers **Record the supplier advance**: a new purchase in category *Supplier advance*
+  with the supplier, currency and prepaid amount filled in; back in the inbox it can be selected.
   Where several advances or prior approval are needed, record the bill and apply the advances manually.
 - **Attachment.** The original XML is attached to the expense (`application/xml`).
 - **Duplicates.**
@@ -161,7 +166,7 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 | POST | `/api/companies/:cid/inbound` | Accountant+. `{ xml, filename? }` → detail (`status: ready \| invalid`). |
 | GET | `/api/companies/:cid/inbound/:id` | Accepts optional `category`, `treatment`, `exchange_rate` and `recoverable_percent` query parameters for the preview. Returns eligible `advances` for part-prepaid invoices, `totals_match` on purchases and `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category) and `preview` (the purchase lines a conversion makes). |
 | GET | `/api/companies/:cid/inbound/:id/xml` | The original XML. |
-| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, advance_id? (required for partial prepayment), allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 totals_mismatch` (check the treatment or record manually), `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). A document a customer raised for the company (`raised_by_buyer`) is booked as a sale instead (sales area, full): `{ allow_duplicate?, confirm? }` → `{ inbound, invoice: { id, number, kind } }`; `409 written_off` (reverse any remaining write-off on the original sale before crediting it), `409 customer_missing` (no customer with its TRN or TIN), `409 totals_differ`, `409 unsupported` (a negative line), `409 duplicate` (booked already), `422` field errors of the draft rules. |
+| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, advance_id? (required for partial prepayment), allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 totals_mismatch` (check the treatment, or give `confirm`: booked as the lines say), `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). A document a customer raised for the company (`raised_by_buyer`) is booked as a sale instead (sales area, full): `{ allow_duplicate?, confirm? }` → `{ inbound, invoice: { id, number, kind } }`; `409 written_off` (reverse any remaining write-off on the original sale before crediting it), `409 customer_missing` (no customer with its TRN or TIN), `409 totals_differ`, `409 unsupported` (a negative line), `409 duplicate` (booked already), `422` field errors of the draft rules. |
 | POST | `/api/companies/:cid/inbound/fetch` | Accountant+ (an API token needs the `full` scope). Fetches what the provider received → `{ fetched }`. `409 conflict` without a provider that receives, `409 busy` while another fetch runs, `424 asp_error` when the provider does not answer. |
 | POST | `/api/companies/:cid/inbound/:id/dismiss` | Accountant+. |
 | GET, POST, DELETE | `/api/companies/:cid/inbox` | Admin+. Status; create or replace the address (returns `{ url }` once); turn off (`409 conflict` if a delivery arrived meanwhile: retry, it is opened first). |

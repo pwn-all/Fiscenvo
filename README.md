@@ -178,7 +178,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   FTA-approved percentage can replace it ([details](docs/TAX-FILING.md#partial-exemption)).
 - **VAT groups and special periods**: the representative company of the VAT group prepares a single VAT return and a
   single FTA Audit File from the books of all its member companies. Sales between the member companies are outside the
-  scope of VAT and stay out of e-invoicing until 2028. VAT periods assigned by the FTA (first, final and annual) are
+  scope of VAT and stay out of e-invoicing until 2028. Companies can join later, and a member can join or leave on a
+  day the FTA sets within a period (its own return takes the rest); the representative's input VAT deferral setting
+  applies to every member. VAT periods assigned by the FTA (first, final and annual) are
   supported, and a shorter tax year gets a proportional actual-use threshold. E-commerce supplies above AED 100
   million are reported per emirate of receipt ([details](docs/TAX-FILING.md#vat-groups)).
 - **Receipt scanning on the device.** A photo of a receipt fills the expense form: supplier, TRN, date, number,
@@ -287,7 +289,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     Tax Group's aggregated statements; Excel and PDF, sealed; a warning when audited statements are required (MD
     84/2025).
 - **After filing**: an **FTA account** with what each return owes, payments (recorded or from the bank line), the
-  late-payment penalty estimate (14% a year, monthly), credits with their five-year lapse, the FTA's offsets and refund
+  late-payment penalty estimate (14% a year, monthly; the earlier 2% and 4% a month before 14 April 2026, as for a
+  disclosure's penalty), credits with their five-year lapse, the FTA's offsets and refund
   applications. **Voluntary disclosures** start from the last declared figures and include recalculated Corporate Tax
   credits, the 20-business-day deadline, the penalty and sealed exports. Earlier Corporate Tax and Excise returns
   can be corrected up to AED 10,000. The **tax archive** keeps each filed period's audit file and return files

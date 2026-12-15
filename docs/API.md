@@ -1428,6 +1428,7 @@ type Expense = ExpenseInput & {
   open_balance?: string;        // bills and advances: what is left; bills: paid_at = the day it was settled
   overdue?: boolean;            // a bill with something left past its due date
   bad_debt_notice?: { date: string; amount: string }; // the supplier's write-off notice (POST …/bad-debt-notice)
+  late_recovery?: { reason: string; by: string; on: string }; // expired deferred input VAT marked handled
   cash_blocked: boolean;        // the cash limit took its input tax at its tax point (recoverable_vat_aed is 0)
   // how the input tax the bill recovered changes after its tax point (`box9`, and `box10` for the reverse charge), each
   // in box 9's adjustment column of the return of `date` (TAX-FILING.md "Unpaid bills and cash payments"); future days
@@ -1455,6 +1456,7 @@ type Expense = ExpenseInput & {
 | DELETE | `/api/companies/:cid/expenses/:id/payments/:pid` | – | `Expense`: removes a payment recorded by hand or credit applied (from both documents). `409 payment_linked`: a bank line or batch recorded it; `409 retention_released`: a retention hold a release draws on (any change of a bill's payments that would leave it releasing more retention than it holds on a day) |
 | POST | `/api/companies/:cid/expenses/:id/apply-credit` | `{ credit_note_id, amount? }` | `Expense`: applies an open supplier credit note or an advance of the same supplier and currency, today (default: as much as both have); at another exchange rate the bill books the difference (docs/LEDGER.md "Exchange differences"). `409 in_payment_batch`, `422 credit_note_id: not_applicable`, `amount: amount_exceeds_due` |
 | POST | `/api/companies/:cid/expenses/:id/bad-debt-notice` | `{ date, amount }` | `Expense` (accountant): records the supplier's notice that it wrote off `amount` (VAT included, the bill's currency) as a bad debt; its input tax is taken back in the return of `date` and recovered as the bill is paid (Decree-Law Art. 64(2)-(3)); a later notice replaces it. `409 not_a_bill \| not_posted \| not_applicable` (a credit note, an advance, a bill brought over at a cut-over), `period_locked`, `no_free_code`; `422 date: too_early` (not more than six months after the date of supply, Art. 64(1)(c)), `date: out_of_range` (before its tax point), `amount: amount_exceeds_due` (more than it owed that day) |
+| POST | `/api/companies/:cid/expenses/:id/late-recovery` | `{ reason }` (1-500 characters) | `Expense` (accountant): marks input tax deferred until verified that no return can recover any more as handled (a voluntary disclosure, or given up); the VAT returns stop listing it under `deferred_input_tax_expired`. No figure changes, so a purchase in a filed period takes it too. `DELETE` takes it back (`404` without a mark). Audited `expense.late_recovery_handled` / `expense.late_recovery_reopened` |
 | DELETE | `/api/companies/:cid/expenses/:id/bad-debt-notice` | – | `Expense`: removes a notice recorded by mistake (`404` without one, `409 period_locked` once a return it changed is filed) |
 
 `extract` sends the image/PDF to the company's AI provider and returns a **suggestion only** (nothing is
@@ -1543,7 +1545,10 @@ type TaxSettings = {
                                   // refused on issue (default) or issued and flagged in the VAT return (PUT: left
                                   // out, unchanged; 422 rc_declarations: invalid)
   defer_unverified_vat: boolean;  // keep input VAT out of box 9 until the supplier and the supply are verified
-                                  // (TAX-FILING.md "Deferring unverified input VAT"; PUT: left out, unchanged)
+                                  // (TAX-FILING.md "Deferring unverified input VAT"; PUT: left out, unchanged; a VAT
+                                  // group member's change: 409 vat_group_setting; the representative's goes to its
+                                  // members, audited with their ids)
+  defer_set_by_group?: true;      // GET: a VAT group member, whose representative decides defer_unverified_vat
 };
 ```
 
@@ -1602,26 +1607,29 @@ Account-level, like consolidation, and only in a browser session (API tokens: `4
   or a member's last day. `422` field errors: `trn: invalid_trn`, `members: vat_group_members` (not exactly the
   consolidation group's companies, or fewer than two), `representative: invalid`, and per member
   `members.<company>.joined` (`invalid_date`, `not_period_start`, `period_locked`), `.left` (`invalid_date`,
-  `not_period_end`, `required` once the representative left, `deregistered`, `period_locked`), `.tin`
+  `not_period_end`, `same_period` (joined and left within one period), `required` once the representative left,
+  `deregistered`, `period_locked`), `.fta_set` (`invalid` for the representative), `.tin`
   (`vat_group_tin`: not VAT registered, no TIN of its own, the group TRN's or another member's), `.calendar`
   (`no_calendar`, `period_mismatch`); `409 vat_group_history` (another registration, TRN, representative or first
   day; a last day already set), `409 company_changed` (a member changed meanwhile). Audited `vat_group.updated`
   (`group_id`) in every member.
-- The consolidation group's companies cannot change, nor the group be deleted, once a member holds its registration
-  (`409 vat_group_history`).
+- The consolidation group's companies cannot be removed, nor the group be deleted, once a member holds its
+  registration (`409 vat_group_history`); a company added to it joins the registration by the next `PUT`.
 
 ```ts
 type VatGroup = {
   representative: string;          // a member company
   trn: string;                     // the group's TRN
-  members: { company: string; joined: string; left?: string | null; trn?: string /* GET: its TRN on registering */ }[];
+  members: { company: string; joined: string; left?: string | null; trn?: string /* GET: its TRN on registering */;
+             fta_set?: boolean /* a day the FTA set within a period (ER Art. 11(2)(b)), not the representative */ }[];
   group_id: string;                // GET: the consolidation group
 };
 ```
 
 The group's VAT returns and audit file are the representative's (`/api/companies/:rep/filings/vat/:start`, `/faf`):
 `403 vat_group_owner` without an owner of every member signed in; a member's own return for a period in the group is
-`409 vat_representative`; `409 vat_group_changed` when the members' copies differ; FAF dates across a day a member
+`409 vat_representative` (for a period it spent partly in the group, a day the FTA set, its own return holds the
+other days); `409 vat_group_changed` when the members' copies differ; FAF dates across a day a member
 joined or left `409 vat_group_membership_changed`. Filing the group's return closes the period in every member
 (audited `vat_group.filed` there, with the representative and the period). Invoices of a member carry the group TRN;
 one to another member is out of scope (`intra_group: true`, `einvoice_excluded: "tax_group"`), and a purchase from one
@@ -1787,7 +1795,8 @@ type Stockpile = { item_id: string; date: string; previous_duty: string; exclude
 
 Check codes ([TAX-FILING.md → Automatic checks](TAX-FILING.md#automatic-checks)): `drafts_in_period`,
 `expense_missing_trn`, `expense_vat_mismatch`, `blocked_input_claimed`, `employee_benefit_input_claimed`,
-`input_tax_recovered_late`, `customer_missing_trn`, `einvoice_not_sent` (from 1 January 2027, documents not sent
+`input_tax_recovered_late`, `deferred_input_tax_expired` (deferred input VAT no return can recover, until marked
+handled), `customer_missing_trn`, `einvoice_not_sent` (from 1 January 2027, documents not sent
 through a live provider), `einvoice_not_reported` (sent, but the provider has not confirmed the FTA's receipt of their
 tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, `expense_import_suspended`,
 `bank_income`, `expense_pending_approval`, `income_outside_documents`, `box6_differs_from_customs`,
@@ -1908,7 +1917,9 @@ type Disclosure = {
   notes: string | null; book_to: string | null; reference: string | null; approved: { by: string; at: string } | null;
   before: object; after: object;    // previously declared and corrected figures, including recalculated CT credits in `ct_result`
   difference: string; route: "required" | "optional" | "next_return";
-  penalty: { months: number; audit: boolean; amount: string };   // 1% a month or part, 15% more after an audit notice
+  penalty: { months: number; rate: string; rule: "2026" | "2021"; audit: boolean; amount: string };
+  // rule "2026": 1% a month or part (rate), 15% more after an audit notice; "2021" (VAT and Excise submitted before
+  // 14 April 2026): rate 5%-40% by year, or after an audit notice 50% and 4% (rate) a month or part
   outstanding: string | null; paid: boolean;
 };
 ```

@@ -360,8 +360,8 @@
 								<span class="stack tight">{t('ts.tourist_refunds')}<span class="hint" id="ts-tourist-hint">{t('ts.tourist_refunds_hint')}</span></span>
 							</label>
 							<label class="check">
-								<input type="checkbox" bind:checked={tax.defer_unverified_vat} aria-describedby="ts-defer-hint" />
-								<span class="stack tight">{t('def.setting')}<span class="hint" id="ts-defer-hint">{t('def.setting_hint')}</span></span>
+								<input type="checkbox" bind:checked={tax.defer_unverified_vat} disabled={tax.defer_set_by_group} aria-describedby="ts-defer-hint" />
+								<span class="stack tight">{t('def.setting')}<span class="hint" id="ts-defer-hint">{t(tax.defer_set_by_group ? 'def.setting_group' : 'def.setting_hint')}</span></span>
 							</label>
 							<Field
 								id="ts-rc"

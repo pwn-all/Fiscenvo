@@ -528,6 +528,30 @@ async fn received_from_the_provider_and_checked_before_booking() {
     .unwrap();
     assert_eq!(audit["overridden"], json!(["buyer_not_us"]));
 
+    // --- Purchase lines that differ from the supplier's totals: booked as they are only with a reason ----------
+    let zinc = sale(&mut ceo, &seller, ours, "2027-01-26", "AED", &[("Zinc", "100", "S")]).await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": zinc }))).await;
+    let zinc = up["id"].as_str().unwrap().to_string();
+    let read = ceo.ok("GET", &format!("{buyer}/inbound/{zinc}?treatment=exempt"), None).await;
+    assert_eq!(read["totals_match"], false, "{read}");
+    let path = format!("{buyer}/inbound/{zinc}/convert");
+    let (status, err) = ceo.call("POST", &path, Some(json!({ "treatment": "exempt" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("totals_mismatch")), "{err}");
+    let reason = "Residential rent, exempt: the supplier charged VAT in error and will credit it";
+    let done = ceo.ok("POST", &path, Some(json!({ "treatment": "exempt", "confirm": reason }))).await;
+    let notes = done["expense"]["notes"].as_str().unwrap();
+    assert!(notes.contains("totals_mismatch") && notes.contains(reason), "{done}");
+    let vat: rust_decimal::Decimal = done["expense"]["vat_amount"].as_str().unwrap().parse().unwrap();
+    assert_eq!((vat.is_zero(), done["inbound"]["status"].as_str()), (true, Some("converted")), "{done}");
+    let audit = sqlx::query_scalar::<_, Value>(
+        "SELECT details FROM audit_log WHERE action = 'inbound.converted' AND details->>'inbound_id' = $1",
+    )
+    .bind(&zinc)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audit["overridden"], json!(["totals_mismatch"]));
+
     // --- An amount due that does not add up is not booked silently; a foreign-currency one that adds up is --
     let ours_xml = sale(&mut ceo, &seller, ours, "2027-01-25", "AED", &[("Iron", "100", "S")]).await;
     let bad = ours_xml.replacen(

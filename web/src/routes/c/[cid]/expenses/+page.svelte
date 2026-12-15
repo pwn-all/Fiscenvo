@@ -7,7 +7,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
-	import type { AiSettings, Expense } from '#lib/types.ts';
+	import type { AiSettings, Expense, ExpenseInput } from '#lib/types.ts';
 	import { payeeOf, type Supplier } from '#lib/suppliers.ts';
 	import ExpenseForm from '#lib/components/ExpenseForm.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -25,6 +25,7 @@
 	let from = $state('');
 	let to = $state('');
 	let editing = $state<Expense | null>(null);
+	let prefill = $state<Partial<ExpenseInput>>();
 	let open = $state(false);
 	let aiEnabled = $state(false);
 	let profiles = $state<Supplier[]>([]);
@@ -44,7 +45,13 @@
 			const want = page.url.searchParams.get('open');
 			const hit = want && items.find((e) => e.id === want);
 			if (hit) edit(hit);
-			else if (page.url.searchParams.has('new')) edit(null); // dashboard quick action
+			else if (page.url.searchParams.has('new')) {
+				// Dashboard quick action; the received-invoice inbox also starts the supplier advance it needs.
+				const q = page.url.searchParams;
+				const keys = ['category', 'treatment', 'vat_amount', 'supplier_name', 'supplier_trn', 'currency', 'net_amount', 'description'] as const;
+				prefill = Object.fromEntries(keys.filter((k) => q.get(k)).map((k) => [k, q.get(k)!])) as Partial<ExpenseInput>;
+				edit(null);
+			}
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -293,6 +300,7 @@
 		<ExpenseForm
 			{cid}
 			expense={editing}
+			prefill={editing ? undefined : prefill}
 			{aiEnabled}
 			{correcting}
 			{profiles}

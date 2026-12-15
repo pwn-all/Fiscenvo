@@ -659,7 +659,7 @@ credit note cancels it and a copy opens as a new draft to correct and issue.
 
 **Deadlines.** Each e-invoice must be issued and sent within 14 days of its date of supply (a credit note:
 within 14 days of the event it records, which you enter as **Date of the event**; if you are not VAT
-registered, within 14 business days). The invoice shows its deadline; **Invoices → E-invoices late** and the
+registered, or the invoice has only exempt or out-of-scope lines, within 14 business days). The invoice shows its deadline; **Invoices → E-invoices late** and the
 bell list those past it, and the e-invoice filters show what is left to do with the penalties at stake (AED 100
 each, at most AED 5,000 a month for invoices and as much for credit notes, from your mandatory date; none for an
 excluded transaction you sent voluntarily or its credit notes). The VAT return also warns about tax invoices and
@@ -1358,8 +1358,10 @@ is listed as **Not brought in**, with your provider's reference: open it in your
 after it still arrive.
 
 Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or
-gross total, check the selection or record the purchase manually. Unpaid self-billed invoices also appear as
-open bills. For a part-paid invoice, select the matching supplier advance when recording the bill.
+gross total, check the selection; to book them as they are, give a reason (kept in the notes and the audit trail).
+Unpaid self-billed invoices also appear as open bills. For a part-paid invoice, select the matching supplier advance
+when recording the bill; if none is recorded yet, **Record the supplier advance** opens a new purchase filled in for
+it, and you come back to the invoice afterwards.
 Record the remaining payment on the purchase when you pay the supplier.
 
 ### 5.7 Imported goods and customs
@@ -1793,7 +1795,7 @@ filing before the period locks. When it reports the return rejected, reopen the 
   a voluntary disclosure (6.13).
 - The return's **Payment** card shows what it owes the FTA, what came from your credits and what is still
   outstanding, with an estimate of the late-payment penalty (14% a year, charged monthly from the day after the due
-  date). An owner or admin records the payment there, or categorises the bank line to **2100 VAT payable** (2150
+  date; for VAT and Excise charges before 14 April 2026 the earlier 2%, then 4% a month). An owner or admin records the payment there, or categorises the bank line to **2100 VAT payable** (2150
   Excise, 2600 Corporate Tax) and picks the return it pays. Until it is paid, the return stays **overdue** on the Tax
   page and you get one reminder email.
 - A VAT or Excise return's audit file with its seal, its return files, the filled EmaraTax template (if one was made)
@@ -1945,7 +1947,8 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
 2. Choose the account the extra tax is booked against, or *Nothing* when the books are already right.
 3. Fiscenvo shows the figures previously declared and the corrected ones, the tax difference, the deadline and the
    penalty: 1% of the difference for each month or part since the return's due date, 15% more if the FTA had
-   already notified a tax audit.
+   already notified a tax audit. A VAT or Excise disclosure submitted before 14 April 2026 shows the earlier rule:
+   5% to 40% by the years since the due date, or 50% and 4% a month after an audit notice.
 4. An owner or admin approves it, you file it on EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then
    choose **Record as submitted** with the EmaraTax reference. It is final from then on: its tax is due 20 business
    days later and appears in the FTA account, the penalty is booked on 7370 Tax penalties, and a later return cannot

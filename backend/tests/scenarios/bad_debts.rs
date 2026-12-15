@@ -172,6 +172,13 @@ async fn a_release_a_write_off_or_a_filed_recovery_rests_on_stays() {
     }
     let (a, b) = (&issued[0], &issued[1]);
     file_vat(u, &base, "2026-01-01", "FTA-JAN", "2026-02-20").await;
+    // Relief needs the return settled by the claim (Decree-Law Art. 64(1)(a)): its VAT paid on time.
+    let account = u.get(&p("tax-account")).await;
+    let owed = account["obligations"].as_array().unwrap().iter().find(|o| o["period_start"] == "2026-01-01").unwrap()
+        ["outstanding"]
+        .clone();
+    let paid = json!({ "entry": "payment", "kind": "vat", "period_start": "2026-01-01", "on_date": "2026-02-25", "amount": owed });
+    u.post(&p("tax-account/entries"), paid).await;
     let release = |x: &str, date: &str| {
         (format!("{base}/invoices/{x}/retention/release"), json!({ "amount": "500", "date": date }))
     };

@@ -502,7 +502,7 @@ fn range(q: &RangeIn) -> AppResult<(Date, Date)> {
 async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built> {
     ctx.require(Role::Accountant)?;
     let (from, to) = range(q)?;
-    let group = crate::vat_group::participants(st, ctx, from, to).await?;
+    let group = crate::vat_group::participants_whole(st, ctx, from, to).await?;
     let mut summaries = Vec::new();
     if let Some((_, members)) = &group {
         for (i, c) in members.iter().enumerate() {
@@ -1023,6 +1023,23 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Ran
 
 /// The companion file (`COMPANION_TABLES`) of the FAF of the same dates, its check and its seal. The FAF itself is the
 /// same file byte for byte: the companion only reads what built it.
+/// `ids` joined by spaces in pieces of at most `max` characters, at least one (empty without ids).
+fn id_chunks(ids: &[String], max: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
+    for id in ids {
+        let last = out.last_mut().expect("one piece");
+        if !last.is_empty() && last.len() + 1 + id.len() > max {
+            out.push(String::new());
+        }
+        let last = out.last_mut().expect("one piece");
+        if !last.is_empty() {
+            last.push(' ');
+        }
+        last.push_str(id);
+    }
+    out
+}
+
 async fn master_files(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<RangeIn>) -> AppResult<Json<Value>> {
     let b = build(&st, &ctx, &q).await?;
     let (from, to) = range(&q)?;
@@ -1121,16 +1138,19 @@ async fn master_files(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Que
             }
         }
         let source = r.source.map(|id| id.to_string()).unwrap_or_default();
-        let entries = r.source.and_then(|id| gl.get(&id)).map(|t| t.join(" ")).unwrap_or_default();
-        xref.push(row(vec![
-            r.listing.into(),
-            r.number.clone(),
-            r.line.to_string(),
-            source,
-            party,
-            product,
-            text(&entries, 250),
-        ]));
+        // A document with more general ledger transactions than one field holds (String[250]) continues on rows of the
+        // same listing row, so none is cut off.
+        for entries in id_chunks(r.source.and_then(|id| gl.get(&id)).map_or(&[][..], Vec::as_slice), 250) {
+            xref.push(row(vec![
+                r.listing.into(),
+                r.number.clone(),
+                r.line.to_string(),
+                source.clone(),
+                party.clone(),
+                product.clone(),
+                entries,
+            ]));
+        }
     }
     let mut out = company_table(&profile, profile.trn.as_deref(), from, to);
     // Parties by name, then id; products by code, then id.
@@ -1540,6 +1560,17 @@ async fn excise_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gl_ids_continue_on_more_rows_never_cut() {
+        let ids: Vec<String> = (1..=40).map(|n| format!("T{n:06}")).collect();
+        let pieces = id_chunks(&ids, 250);
+        // 31 ids of 7 characters with their spaces fill 247 characters; the other 9 go on a second row.
+        assert_eq!(pieces.iter().map(String::len).collect::<Vec<_>>(), [247, 71]);
+        assert_eq!(pieces.join(" ").split(' ').collect::<Vec<_>>(), ids.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(id_chunks(&ids[..31], 247), [ids[..31].join(" ")], "exactly full stays one");
+        assert_eq!(id_chunks(&[], 250), [String::new()]);
+    }
 
     #[test]
     fn fields_follow_the_format() {

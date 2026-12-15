@@ -161,7 +161,8 @@ async fn update(
     session_only(&auth)?;
     let old = load_group(&st, &auth, id).await?;
     let g = validate(&st, &auth, req, old.tax_group).await?;
-    if old.companies != g.companies {
+    // A registered VAT group keeps its members; a company that joins it later is added here first (`vat_group::put`).
+    if old.companies.iter().any(|c| !g.companies.contains(c)) {
         protect_members(&st, &auth, id, &old.companies).await?;
     }
     store(&st, &auth, id, &g).await?;
@@ -710,8 +711,9 @@ async fn stock_eliminations(
                 .filter(|a| links.get(&a.source_id) == Some(&e.id) && a.kind == EventKind::Receipt)
                 .map(|a| a.value - a.variance)
                 .sum();
-            // shortcut: full bill receipts only, split mixed invoices before tracing their margin.
-            if receipts != net
+            // A part received traces its share; the rest is on its way, out of the group's profit and stock (the
+            // elimination keeps the seller's cost of it as a difference) until its own receipt.
+            if receipts > net
                 || net <= Decimal::ZERO
                 || net != s.doc.totals().tax_inclusive_aed - s.doc.totals().tax_total_aed
             {

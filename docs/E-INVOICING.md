@@ -50,7 +50,8 @@ The tax invoice and tax credit note deadlines of the VAT law carry their own pen
   transactions and VAT groups](#excluded-transactions-and-vat-groups).
 - A person who is not a VAT registrant issues and transmits within **14 Business Days** of the Date of
   Business Transaction (the earlier of the transaction and its payment); a registrant within the VAT law's
-  timeline (Art. 6(4)-(5)). See [Deadlines and penalties](#deadlines-and-penalties).
+  timeline (Art. 6(4)-(5)), which covers tax documents only, so a registrant's exempt or out-of-scope invoice
+  (`480`, `81`) has the 14 Business Days too. See [Deadlines and penalties](#deadlines-and-penalties).
 - Storage (new Art. 11): e-invoices, e-credit notes and their associated data are kept for the Tax Procedures
   Law period and produced to the FTA on request ([Records](#records)).
 - Art. 12 (notifying the FTA of a system failure within 2 Business Days) and the definition of System Failure
@@ -960,9 +961,11 @@ consumer, not excluded), it gets the last day to issue and transmit it (`einvoic
   note 14 days from the event it records (Art. 62(2)), its **date of the event** (the supply cancelled, the
   price reduced, the goods returned; the credit note's own date when not given); a self-billed document the
   same (both parties are registrants: MD 243/2025 Art. 9);
-- anyone else: 14 Business Days (weekends and the [official holidays](TAX-FILING.md) skipped) from the Date
-  of Business Transaction, the earlier of the date of supply and a payment already recorded (MD 243/2025
-  Art. 6(5) as replaced by MD 197/2026).
+- anyone else, and a registrant's document that is no tax document (`480` and `81`: only exempt or
+  out-of-scope lines, for which the VAT law sets no timeline): 14 Business Days (weekends and the [official
+  holidays](TAX-FILING.md) skipped) from the Date of Business Transaction, the earlier of the date of supply
+  and a payment already recorded (MD 243/2025 Art. 6(5) as replaced by MD 197/2026); 14 days for a Date of
+  Business Transaction before 1 October 2026, when MD 197/2026 came into force.
 
 The deadline is set on issue and never moves. The invoice list's **E-invoices late** filter, the bell and the
 worklist (`GET …/einvoices/worklist`) show documents past it without a live transmission; the worklist also

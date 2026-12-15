@@ -296,13 +296,27 @@
 		}
 	}
 
+	// Deferred input VAT no return can recover: recovered by a voluntary disclosure, or given up (docs/TAX-FILING.md).
+	async function markHandled(id: string) {
+		const reason = await ask({ title: t('chk.handled_title'), reason: t('chk.handled_reason'), confirm: t('chk.mark_handled') });
+		if (typeof reason !== 'string') return;
+		await act(
+			'handled',
+			async () => {
+				await post(`/api/companies/${source(id)}/expenses/${id}/late-recovery`, { reason });
+				return await get<Filing>(base);
+			},
+			t('chk.handled_toast')
+		);
+	}
+
 	// Check references point at expenses or invoices depending on the check.
 	const source = (id: string) => f?.ref_companies?.[id] ?? cid;
 	const refHref = (code: string, id: string) =>
 		code.startsWith('expense_') ||
 		code.startsWith('input_tax_') ||
 		code.startsWith('cash_') ||
-		['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'input_tax_recovered_late'].includes(code)
+		['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'input_tax_recovered_late', 'deferred_input_tax_expired'].includes(code)
 			? `/c/${source(id)}/expenses?open=${id}`
 			: code.startsWith('bank_income')
 				? `/c/${source(id)}/bank`
@@ -486,7 +500,7 @@
 				<VatBoxEntries {f} {tourist} {editable} bind:pre2 bind:pre6 bind:box7 errors={corrErrors} onbox7={() => (box7Dirty = true)} />
 			{/if}
 
-			{#if f.vat && f.approved && f.status !== 'open' && f.status !== 'in_review' && canWrite()}<EmaraTaxTemplate {cid} {start} />{/if}
+			{#if f.vat && f.approved && f.status !== 'open' && f.status !== 'in_review' && canWrite()}<EmaraTaxTemplate {cid} {start} ecommerce={!!f.vat.emirate_split} />{/if}
 
 			{#if f.vat_accounts}<VatAccountsCard accounts={f.vat_accounts} />{/if}
 
@@ -576,7 +590,10 @@
 								{#if c.code === 'input_tax_supplier_unverified' && f.unverified_input_tax}<span class="small muted">{t('vf.return_at_risk', { amount: money(f.unverified_input_tax) })}</span>{/if}
 								{#if c.refs.length && !c.code.startsWith('ct_') && c.code !== 'domestic_reverse_charge_sales'}
 									<span class="row refs">
-										{#each c.refs.slice(0, 10) as id, i (id)}<a class="small" href={refHref(c.code, id)}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
+										{#each c.refs.slice(0, 10) as id, i (id)}
+											<a class="small" href={refHref(c.code, id)}>{t('fw.open_ref', { n: i + 1 })}</a>
+											{#if c.code === 'deferred_input_tax_expired' && canWrite()}<button class="btn sm ghost" onclick={() => markHandled(id)} disabled={!!busy}>{t('chk.mark_handled')}</button>{/if}
+										{/each}
 									</span>
 								{/if}
 							</li>

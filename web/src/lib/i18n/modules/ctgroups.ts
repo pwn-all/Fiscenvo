@@ -227,6 +227,7 @@ export const en = {
 
 	'v.not_period_start': 'Pick the first day of a Tax Period',
 	'v.not_period_end': 'Pick the last day of a Tax Period',
+	'v.same_period': 'It joined in this VAT period: leave at its end, or record the leaving in a later period',
 	'v.owner_required': 'You must be an owner of this company',
 	'v.ownership_below_95': 'At least 95% is needed',
 	'v.qualifying_free_zone_person': 'A Qualifying Free Zone Person cannot join',
@@ -476,6 +477,7 @@ export const ar: Record<keyof typeof en, string> = {
 
 	'v.not_period_start': 'اختر أول يوم من فترة ضريبية',
 	'v.not_period_end': 'اختر آخر يوم من فترة ضريبية',
+	'v.same_period': 'It joined in this VAT period: leave at its end, or record the leaving in a later period',
 	'v.owner_required': 'يجب أن تكون مالكًا لهذه الشركة',
 	'v.ownership_below_95': 'يلزم 95% على الأقل',
 	'v.qualifying_free_zone_person': 'لا يمكن للشخص المؤهل في المنطقة الحرة الانضمام',

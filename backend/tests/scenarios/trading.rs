@@ -650,3 +650,51 @@ async fn intercompany_margin_follows_the_billed_receipt_until_resale() {
     assert_eq!(profit(&u.get(&pl("2026-03-01", "2026-04-30")).await), dec("20"));
     check_books(u, &buyer, "2026-04-30", "sold", Expect::default()).await;
 }
+
+/// A purchase from another member received in part: each receipt traces its share of the seller's cost and margin, the
+/// part not received yet stays out of the group's profit and stock (in transit, an elimination difference), and the
+/// next receipt brings it into the group's stock. Untraced, the receipt's credit to the buyer's cost was profit.
+#[tokio::test]
+async fn intercompany_margin_follows_a_part_received_bill() {
+    let a = "100123456700003";
+    let b = "100765432100003";
+    let Some(mut co) = Co::start("Owner", profile("Seller LLC", "", a)).await else { return };
+    let u = &mut co.owner;
+    let buyer = id(&u.post("/api/companies", json!({"profile":profile("Buyer LLC","",b)})).await["company"]);
+    let group = id(&u.post("/api/groups", json!({"name":"Trading","companies":[co.cid,buyer]})).await);
+    let seller = co.base;
+    let buyer = format!("/api/companies/{buyer}");
+    let contact = json!({"kind":"business","name":"Buyer LLC","legal_name":"Buyer LLC","trn":b,
+        "address":{"street":"Street","city":"Dubai","country":"AE","emirate":"DXB"}});
+    let inside = id(&u.post(&format!("{seller}/customers"), contact).await);
+    let product = json!({"name":"Scanner","sku":"SCAN","item_type":"G","unit_code":"H87","hs_code":"847130","price":"100","track_stock":true});
+    let a_item = id(&u.post(&format!("{seller}/items"), product.clone()).await);
+    let b_item = id(&u.post(&format!("{buyer}/items"), product).await);
+    u.post(
+        &format!("{seller}/items/{a_item}/movements"),
+        json!({"date":"2026-03-01","kind":"opening","quantity":"2","unit_cost":"80"}),
+    )
+    .await;
+    let sale = json!({"customer_id":inside,"issue_date":"2026-03-02","kind":"invoice","currency":"AED","payment_means":"30",
+        "lines":[{"item_id":a_item,"description":"Scanner","item_type":"G","unit_code":"H87","hs_code":"847130","quantity":"2","unit_price":"100","tax_category":"S"}]});
+    let invoice = id(&u.post(&format!("{seller}/invoices"), sale).await);
+    let issued = u.post(&format!("{seller}/invoices/{invoice}/issue"), json!({})).await;
+    let bill=id(&u.post(&format!("{buyer}/expenses"),json!({"date":"2026-03-02","supplier_trn":a,"supplier_country":"AE","supplier_name":"Seller LLC",
+        "document_number":issued["number"],"description":"Scanners","category":"cost_of_sales","currency":"AED","net_amount":"200","vat_amount":"10",
+        "treatment":"standard","recoverable_percent":"100","due_date":"2026-04-30"})).await);
+    let receive = |date: &str| json!({"date":date,"kind":"receipt","quantity":"1","unit_cost":"100","expense_id":bill});
+    u.post(&format!("{buyer}/items/{b_item}/movements"), receive("2026-03-02")).await;
+    let pl = |from: &str, to: &str| format!("/api/groups/{group}/report?kind=pl&from={from}&to={to}");
+    let profit =
+        |p: &Value| d(&p["totals"].as_array().unwrap().iter().find(|r| r["key"] == "net_profit").unwrap()["total"]);
+    // One scanner in the buyer's stock at the group's 80, the other on its way: nothing earned or spent.
+    let march = u.get(&pl("2026-03-01", "2026-03-31")).await;
+    assert_eq!(march["mismatches"], json!([]));
+    assert_eq!(profit(&march), dec("0"));
+    check_books(u, &buyer, "2026-03-31", "half received", Expect::default()).await;
+    // The second one arrives: both in the group's stock, still nothing earned or spent.
+    u.post(&format!("{buyer}/items/{b_item}/movements"), receive("2026-04-02")).await;
+    assert_eq!(profit(&u.get(&pl("2026-04-01", "2026-04-30")).await), dec("0"));
+    assert_eq!(profit(&u.get(&pl("2026-03-01", "2026-04-30")).await), dec("0"));
+    check_books(u, &buyer, "2026-04-30", "all received", Expect::default()).await;
+}

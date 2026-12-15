@@ -371,19 +371,27 @@ fn base_date(s: &Stored) -> Option<Date> {
 }
 
 /// The last day to issue and transmit `s` as an e-invoice (MD 243/2025 Art. 6(4)-(5) as amended by MD 197/2026). A
-/// registrant (and a self-billed document, both parties being registrants: Art. 9) within the VAT law's timeline: a tax
-/// invoice 14 days from its date of supply (Decree-Law Art. 67(1)), a summary one 14 days after the month of supply
-/// (Executive Regulation Art. 59(13)(b)), a tax credit note 14 days from the event it records (Art. 62(2)). Anyone else
-/// 14 Business Days from the Date of Business Transaction, the earlier of the transaction and its payment.
+/// registrant's tax document (and a self-billed one, both parties being registrants: Art. 9) within the VAT law's
+/// timeline: a tax invoice 14 days from its date of supply (Decree-Law Art. 67(1)), a summary one 14 days after the
+/// month of supply (Executive Regulation Art. 59(13)(b)), a tax credit note 14 days from the event it records (Art.
+/// 62(2)). The VAT law sets no timeline for a document that is no tax document (480, 81: only exempt or out-of-scope
+/// lines), so it, and anyone else's, is due 14 Business Days from the Date of Business Transaction, the earlier of the
+/// transaction and its payment (14 days before MD 197/2026 came into force on 1 October 2026).
 pub fn deadline(s: &Stored, h: &Holidays) -> Option<Date> {
     let base = base_date(s)?;
+    let tax_document = !matches!(s.doc.type_code.as_deref(), Some("480" | "81"));
     let registrant = s.kind == "self_billed" || s.doc.seller.as_ref().is_some_and(|p| p.vat_registered);
-    if registrant {
+    if registrant && tax_document {
         let summary = !s.doc.input.credit() && s.doc.input.flag(pint_ae::FLAG_SUMMARY);
         return Some(if summary { month_end(base) } else { base } + Duration::days(14));
     }
     let paid = s.doc.payments.iter().filter(|p| p.applied_with.is_none()).filter_map(|p| v::parse_date(&p.date)).min();
-    Some(filings::business_days_after(h, paid.map_or(base, |p| p.min(base)), 14))
+    let transaction = paid.map_or(base, |p| p.min(base));
+    Some(if transaction < date!(2026 - 10 - 01) {
+        transaction + Duration::days(14)
+    } else {
+        filings::business_days_after(h, transaction, 14)
+    })
 }
 
 /// The days a tax invoice or tax credit note was issued after the VAT law's period (Decree-Law Art. 67(1), 62(2);
@@ -1061,6 +1069,18 @@ mod tests {
         let mut paid = unregistered.clone_for_test();
         paid.doc.payments.push(Payment { date: "2027-03-16".into(), ..Default::default() });
         assert_eq!(deadline(&paid, &Holidays::default()), Some(date!(2027 - 04 - 05)));
+        // A registrant's invoice that is no tax invoice (only exempt lines, 480) or its credit note (81): Business
+        // Days too, as the VAT law sets no timeline for it.
+        let mut exempt = doc("invoice", "2027-03-18", None, true);
+        exempt.doc.type_code = Some("480".into());
+        assert_eq!(deadline(&exempt, &h), Some(date!(2027 - 04 - 08)));
+        exempt.doc.type_code = Some("380".into());
+        assert_eq!(deadline(&exempt, &h), Some(date!(2027 - 04 - 01)));
+        // Before 1 October 2026 (MD 197/2026) the 14 days were calendar days.
+        let early = doc("invoice", "2026-09-30", None, false);
+        assert_eq!(deadline(&early, &h), Some(date!(2026 - 10 - 14)));
+        let first = doc("invoice", "2026-10-01", None, false);
+        assert_eq!(deadline(&first, &Holidays::default()), Some(date!(2026 - 10 - 21)));
     }
 
     impl Stored {

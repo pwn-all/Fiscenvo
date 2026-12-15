@@ -179,10 +179,12 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
             if p.end <= to {
                 let exists: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2) \
-                     OR EXISTS (SELECT 1 FROM vat_group_periods WHERE company_id = $1 AND period_start = $2)",
+                     OR EXISTS (SELECT 1 FROM vat_group_periods WHERE company_id = $1 AND period_start = $2 \
+                     AND period_end = $3)",
                 )
                 .bind(c)
                 .bind(p.start)
+                .bind(p.end)
                 .fetch_one(&st.db)
                 .await?;
                 vat_missing += usize::from(!exists);
