@@ -1055,16 +1055,21 @@ pub(crate) async fn filed_figures(
         .map_err(|_| AppError::internal(format!("cannot decrypt {aad}")))?;
     let data: FilingData =
         serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?;
-    let mut a = data.approved.ok_or_else(not_filed)?;
-    // Older single-amount claims kept the foreign tax paid in adjustments, only the capped
-    // credit in the result. Supply the original amount on the disclosure's working copy.
+    let figures = ct_working_copy(kind, &data).ok_or_else(not_filed)?;
+    Ok((figures, Period { start, end, due }))
+}
+
+/// A return's approved figures to correct. Older single-amount foreign tax claims kept the foreign tax paid in
+/// adjustments, only the capped credit in the result: the original amount is supplied on this working copy.
+fn ct_working_copy(kind: &str, data: &FilingData) -> Option<Value> {
+    let mut figures = data.approved.as_ref()?.figures.clone();
     if kind == "ct"
         && let Some(paid) = data.adjustments.get("foreign_tax_credit")
-        && a.figures["inputs"]["foreign_tax"].as_array().is_none_or(Vec::is_empty)
+        && figures["inputs"]["foreign_tax"].as_array().is_none_or(Vec::is_empty)
     {
-        a.figures["inputs"]["foreign_tax"] = json!([{ "tax_paid": paid }]);
+        figures["inputs"]["foreign_tax"] = json!([{ "tax_paid": paid }]);
     }
-    Ok((a.figures, Period { start, end, due }))
+    Some(figures)
 }
 
 /// A submitted disclosure must not repeat a correction carried by a later return, even a draft.
@@ -2022,16 +2027,17 @@ pub(crate) fn ct_result(figures: &Value) -> Option<corporate_tax::Result> {
     Some(r)
 }
 
-/// The losses the filed Corporate Tax return starting `start` carries in now, when a submitted disclosure of an earlier
-/// return changed them: the oldest such disclosure's corrected result passed through the returns approved or filed after
-/// it (`corporate_tax::losses_through`), as `ct_figures` replays them. `None` without one: the return's own as filed.
+/// The losses and R&D credits the filed Corporate Tax return starting `start` carries in now, when a submitted disclosure
+/// of an earlier return changed them: the oldest such disclosure's corrected result passed through the returns approved
+/// or filed after it (`corporate_tax::losses_through`, `rd_through`), as `ct_figures` replays them. `None` without one:
+/// the return's own as filed.
 // shortcut: a period between that is neither approved nor filed here ends the chain (it would need its books replayed):
 // the return then starts from what it carried in when filed. Returns are filed in order, so this is not expected.
 pub(crate) async fn ct_carried_in(
     st: &AppState,
     ctx: &CompanyCtx,
     start: Date,
-) -> AppResult<Option<Vec<corporate_tax::LossBlock>>> {
+) -> AppResult<Option<(Vec<corporate_tax::LossBlock>, corporate_tax::RdCarry)>> {
     // In submission order: the last one of a period wins.
     let corrected: BTreeMap<Date, Value> = crate::disclosures::load_all(st, ctx)
         .await?
@@ -2043,15 +2049,16 @@ pub(crate) async fn ct_carried_in(
         return Ok(None);
     };
     let s = require_settings(st, ctx).await?;
-    let (mut q, mut carry) = (ct_period(&s, first), r.losses_after);
+    let (mut q, mut carry, mut rd) = (ct_period(&s, first), r.losses_after, r.rd_after);
     while let Some(next) = q.end.next_day().filter(|d| *d < start) {
         q = ct_period(&s, next);
         let past = load(st, ctx, "ct", q).await?;
         let figures = corrected.get(&q.start).or(past.data.approved.as_ref().map(|a| &a.figures));
         let Some(r) = figures.and_then(ct_result) else { return Ok(None) };
         carry = corporate_tax::losses_through(&r, &carry, q.end).0;
+        rd = corporate_tax::rd_through(&r, &rd, q.end);
     }
-    Ok((q.end.next_day() == Some(start)).then_some(carry))
+    Ok((q.end.next_day() == Some(start)).then_some((carry, rd)))
 }
 
 async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> AppResult<(Value, Vec<Check>)> {
@@ -2061,6 +2068,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let profile = corporate_tax::load_profile(st, ctx).await?;
     let books = ledger::Books::load(st, ctx).await?;
     let ct_start = corporate_tax::sbr_window().0;
+    // Art. 36(6): no Market Value limit on payments to Connected Persons, so no add-back of theirs either.
+    let connected_exempt = profile.connected_limit_exempt();
 
     // Every earlier Tax Period, oldest first, back to the first one (none before CT started): a loss is kept however
     // old (Art. 37), and the revenue of each counts for Small Business Relief. An approved or filed one carries its
@@ -2117,6 +2126,10 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                 let first = s.ct_first.is_some_and(|(a, _)| a == q.start);
                 // shortcut: a period worked out again here has no transfer pricing adjustments (they need its
                 // documents) nor prior-period errors; approving it keeps them in its snapshot.
+                let mut adj = past.data.adjustments.clone();
+                if connected_exempt {
+                    adj.remove("connected_excess"); // Art. 36(6), as for this period
+                }
                 let (mut input, _) = corporate_tax::period_input(
                     &books,
                     &profile,
@@ -2124,7 +2137,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                     q.end,
                     first,
                     &past.data.ct,
-                    &past.data.adjustments,
+                    &adj,
                     past.data.sbr_elected,
                     losses.clone(),
                     prior.clone(),
@@ -2138,6 +2151,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                 // shortcut: a Qualifying Free Zone Person's period is replayed at the normal rates, not its 0%/9% tax,
                 // so R&D credits look used up to that tax; approving the period stores the right carry-forward.
                 rd_claim(&mut input, &rd, &rd_projects);
+                // Not approved yet, it is submitted today at the earliest, as this period's (CD 215/2025 Art. 9(3)).
+                input.rd_late = today() > q.due;
                 if let Some(keep) =
                     register_continuity(st, ctx, &s, &past.data.ct, oldest_credit(&input), input.end).await?
                 {
@@ -2198,7 +2213,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         let earlier = match start {
             Some(d) => match corrected.get(&d) {
                 Some(figures) => Some(figures.clone()),
-                None => load(st, ctx, "ct", ct_period(&s, d)).await?.data.approved.map(|a| a.figures),
+                None => ct_working_copy("ct", &load(st, ctx, "ct", ct_period(&s, d)).await?.data),
             },
             None => None,
         };
@@ -2224,8 +2239,6 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let txns =
         transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &f.data.tp_overrides, &f.data.tp_manual);
     let mut tp = transfer_pricing::schedule(parties, &txns, &f.data.tp_values);
-    // Art. 36(6): no Market Value limit on payments to Connected Persons, so no add-back of theirs either.
-    let connected_exempt = profile.connected_limit_exempt();
     let mut connected_excess_dropped = false;
     if connected_exempt {
         tp.without_connected_limit();
@@ -3339,11 +3352,13 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
         if let (Some(l), Some(a)) = (live.as_object_mut(), approved.as_object()) {
             l.retain(|k, _| a.contains_key(k));
         }
-        // The breakdown of credits used and the losses brought in were absent on older approvals. The totals still
-        // compare.
+        // The breakdown of credits used, why the credits carried in were lost and the losses brought in were absent on
+        // older approvals. The totals still compare.
         for (path, key) in [
             ("/rd", "used_from"),
             ("/ct_result/rd", "used_from"),
+            ("/rd", "carried_lost"),
+            ("/ct_result/rd", "carried_lost"),
             ("/ct_result", "losses_brought_in"),
             ("/ct_result", "continuity_failed"),
         ] {
@@ -5249,6 +5264,22 @@ pub(crate) async fn set_loss_transfer(
     Ok(())
 }
 
+/// An R&D claim submitted after the due date is not considered unless the FTA accepted it (CD 215/2025 Art. 9(3)): the
+/// approved figures of a Corporate Tax return filed `on` would carry a credit the FTA refused (`409 rd_claim_late`).
+fn rd_claim_in_time(f: &Ctx, on: Date) -> AppResult<()> {
+    let claimed = f.data.approved.as_ref().is_some_and(|a| {
+        <Decimal as Deserialize>::deserialize(&a.figures["rd"]["credit"]).unwrap_or_default() > Decimal::ZERO
+            && a.figures["inputs"]["rd"]["accepted_late"] != true
+    });
+    if f.kind == "ct" && on > f.period.due && claimed {
+        return Err(AppError::conflict(
+            "rd_claim_late",
+            "The return claims an R&D tax credit but was filed after its due date: reopen it and remove the claim, or confirm that the FTA accepted the late claim",
+        ));
+    }
+    Ok(())
+}
+
 async fn mark_filed(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -5271,19 +5302,7 @@ async fn mark_filed(
     }
     e.finish()?;
     let filed_on = v::parse_date(&req.filed_at).expect("validated");
-    // An R&D claim submitted after the due date is not considered unless the FTA accepted it (CD 215/2025 Art. 9(3)):
-    // the approved figures would carry a credit the FTA refused.
-    let approved_figures = f.data.approved.as_ref().map(|a| &a.figures);
-    let claimed = approved_figures.is_some_and(|a| {
-        <Decimal as Deserialize>::deserialize(&a["rd"]["credit"]).unwrap_or_default() > Decimal::ZERO
-            && a["inputs"]["rd"]["accepted_late"] != true
-    });
-    if kind == "ct" && filed_on > p.due && claimed {
-        return Err(AppError::conflict(
-            "rd_claim_late",
-            "The return claims an R&D tax credit but was filed after its due date: reopen it and remove the claim, or confirm that the FTA accepted the late claim",
-        ));
-    }
+    rd_claim_in_time(&f, filed_on)?;
     let via = f.data.filing.as_ref().map(|r| r.via.clone()).unwrap_or_else(|| "manual".into());
     // Confirming what an integrator reported (B167): the approved figures must be those it was sent.
     let approved = f.data.approved.as_ref().map(|a| figures_hash(&a.figures));
@@ -5595,6 +5614,8 @@ async fn submit(
             "No integrator configured: export the figures and file on EmaraTax",
         ));
     }
+    // Sent today: refused before the integrator has it.
+    rd_claim_in_time(&f, today())?;
     let body = export_json(&st, &ctx, &f).await?;
     let sent = f.data.approved.clone();
     // Per approval: a return reopened and approved again is a new submission, not a retry of the old one.

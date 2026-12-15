@@ -198,7 +198,10 @@ async fn update(
     }
     // The Tax Group's filed returns as stored now: one marked filed meanwhile stays.
     let (g, ()) = update_locked(&st, &auth, id, |cur| {
-        let filed = cur.tax_group.take().map(|tg| tg.filed);
+        let filed = cur.tax_group.take().map(|mut tg| {
+            tax_group::name_lines(&mut tg, &cur.companies);
+            tg.filed
+        });
         *cur = g;
         if let (Some(tg), Some(filed)) = (cur.tax_group.as_mut(), filed) {
             tg.filed = filed;
@@ -213,6 +216,9 @@ async fn delete(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) ->
     session_only(&auth)?;
     let old = load_group(&st, &auth, id).await?;
     protect_members(&st, &auth, id, &old.companies).await?;
+    // shortcut: checked before the delete, not under the row lock; a Tax Group return marked filed by the same user in
+    // that moment is deleted with the group. Lock the row in one transaction if groups get shared between users.
+    tax_group::filed_kept(&old)?;
     let done = sqlx::query("DELETE FROM consolidation_groups WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(auth.user_id)

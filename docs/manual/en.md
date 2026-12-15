@@ -2144,8 +2144,11 @@ What the computation includes:
   five years of a claim, applying Small Business Relief, becoming a Qualifying Free Zone Person or stopping being
   taxable means repaying the credits used: the return shows the amount (credits not used yet are only lost). The claim
   goes with the return: a return prepared after its due date earns no credit unless the FTA accepted the late claim
-  (tick **The FTA accepted this claim after the due date**), and such a return cannot be marked filed late with the
-  claim otherwise;
+  (tick **The FTA accepted this claim after the due date**), and such a return cannot be marked filed late, nor sent
+  to your integrator after its due date, with the claim otherwise. A voluntary disclosure that leaves a later filed
+  return less credit than it used names that return: its own disclosure then uses the credit it has now and shows the
+  tax to pay. Credits lost to a change of ownership or a repayment stay lost, even when a disclosure of an earlier
+  year gives some back;
 - **participations** (**Settings → Tax & filing → Participations**): each holding with its share, date and the
   conditions of Art. 23; in the return, enter the dividends and gains from them: each line shows whether it is
   exempt or which condition failed. Enter what earning exempt income cost as **Costs of earning exempt income**;
@@ -2165,7 +2168,10 @@ What the computation includes:
   changes by, why and when you found the error, and **Work it out**: the group's losses and each member's
   pre-grouping losses are worked out again, with the figures before and after, the tax difference, the deadline and
   the penalty. File it on EmaraTax, then **Record as submitted** with its reference: later years start from it. It
-  books nothing, as the group return does not: book the tax and penalty in the parent's books. If a member's own
+  books nothing, as the group return does not: book the tax and penalty in the parent's books. When a disclosure
+  gives a member back pre-grouping losses that a later filed year had to use, the group page names that year for a
+  disclosure of its own. A Tax Group with years marked filed cannot be removed: take the filed marks back first (a
+  year with a disclosure stays filed). If a member's own
   return from before it joined is corrected by a disclosure, the group page says what it now brings in: update its
   pre-grouping losses in the group's setup. **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
   common ownership, both returns open, at most what the first has left after its own use): both returns show it,
