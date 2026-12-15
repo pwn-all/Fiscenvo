@@ -1497,6 +1497,98 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
     assert_eq!(s["exchange_rate"], "3.6725", "{s}");
 }
 
+/// A VAT group member books the sales its customer raised for it under the group's TRN (Decree-Law Art. 14), and a
+/// self-billed domestic reverse charge (Art. 48) with its goods type and GTIN (ibr-166/174-ae); without the buyer's
+/// declarations and a verified registration it is refused, as issuing one is (Cabinet Decision 127/2024).
+#[tokio::test]
+async fn customers_self_billed_reverse_charge_and_group_sales() {
+    let Some((app, mut ceo, _falcon)) = company("sbgroup").await else { return };
+    let new_company = async |b: &mut Browser, name: &str, trn: &str, tin: &str| {
+        let profile = json!({ "legal_name": name, "legal_form": "llc", "legal_id_type": "TL", "legal_id": "CN-1",
+            "legal_id_authority": "DED", "vat_registered": true, "trn": trn, "tin": tin,
+            "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" },
+            "bank": { "iban": "AE950210000000693123456" } });
+        let cid = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let calendar =
+            json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+        b.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(calendar)).await;
+        cid
+    };
+    let copper_id = new_company(&mut ceo, "Copper Recyclers LLC", "100765432100003", "1007654321").await;
+    let east = new_company(&mut ceo, "Copper East LLC", "100765432200003", "1007654322").await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Copper", "companies": [copper_id, east] }))).await;
+    let group_trn = "100444444400003";
+    let registration = json!({ "trn": group_trn, "representative": copper_id, "members": [
+        { "company": copper_id, "joined": "2026-04-01" }, { "company": east, "joined": "2026-04-01" }] });
+    ceo.ok("PUT", &format!("/api/groups/{}/vat-group", g["id"].as_str().unwrap()), Some(registration)).await;
+    let copper = format!("/api/companies/{copper_id}");
+    let mut falcon = contact("Falcon Trading", Some("100123456700003"));
+    let customer = add_contact(&mut ceo, &copper, falcon.clone()).await;
+    // The buyer's documents, as Copper's own sales to it would read (issued here only to have their XML), raised
+    // by the buyer instead (389) under its own number.
+    let rc = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12,
+        "rc_declarations": "warn" });
+    ceo.ok("PUT", &format!("{copper}/tax-settings"), Some(rc.clone())).await;
+    let raised = async |b: &mut Browser, number: &str, line: Value| {
+        let draft = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2027-01-15", "currency": "AED",
+            "payment_means": "30", "transaction_flags": "00000000", "lines": [line] });
+        let id = b.ok("POST", &format!("{copper}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+        let issued = b.ok("POST", &format!("{copper}/invoices/{id}/issue"), None).await;
+        let xml = xml_of(b, &copper, &id).await;
+        assert!(xml.contains(&format!(">{group_trn}<")), "the group's TRN: {xml}");
+        xml.replace(issued["number"].as_str().unwrap(), number)
+            .replace(">380</cbc:InvoiceTypeCode>", ">389</cbc:InvoiceTypeCode>")
+    };
+    let standard = raised(&mut ceo, "SB-STD-1", work("1000")).await;
+    let phones = json!({ "description": "Smartphones", "item_type": "G", "hs_code": "851713", "quantity": "1",
+        "unit_code": "H87", "unit_price": "20000", "tax_category": "AE", "rc_goods_type": "DL8.48.8.2",
+        "gtin": "12345678" });
+    let reverse = raised(&mut ceo, "SB-RC-1", phones).await;
+    let mut refuse = rc;
+    refuse["rc_declarations"] = json!("refuse");
+    ceo.ok("PUT", &format!("{copper}/tax-settings"), Some(refuse)).await;
+    falcon["self_billed_by"] = json!({ "agreed_on": "2026-01-01" });
+    ceo.ok("PUT", &format!("{copper}/customers/{customer}"), Some(falcon.clone())).await;
+    let upload = async |b: &mut Browser, xml: &str| {
+        let got = b.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": xml }))).await;
+        assert_eq!((got["raised_by_buyer"].as_bool(), &got["blocking"]), (Some(true), &json!([])), "{got}");
+        format!("{copper}/inbound/{}/convert", got["id"].as_str().unwrap())
+    };
+
+    // A sale under the group's TRN: the TRN it keeps is the group's, not Copper's own.
+    let convert = upload(&mut ceo, &standard).await;
+    let done = ceo.ok("POST", &convert, Some(json!({}))).await;
+    let sale = done["invoice"]["id"].as_str().unwrap().to_string();
+    let link = ceo.ok("POST", &format!("{copper}/invoices/{sale}/share"), None).await;
+    let snap = open_share(&app, link["url"].as_str().unwrap()).await;
+    assert_eq!(snap["seller"]["trn"], group_trn, "{}", snap["seller"]);
+
+    // Reverse charge: refused while the buyer's declarations and verified registration are missing, then booked.
+    let convert = upload(&mut ceo, &reverse).await;
+    let (status, err) = ceo.call("POST", &convert, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(
+        (err["fields"]["lines.0.tax_category"].as_str(), err["fields"]["customer.trn_verified_on"].as_str()),
+        (Some("rc_conditions_unmet"), Some("required")),
+        "{err}"
+    );
+    falcon["rc_declarations"] = json!([{ "goods_types": ["DL8.48.8.2"], "received_on": "2026-01-02" }]);
+    falcon["trn_verified_on"] = json!("2026-01-02");
+    ceo.ok("PUT", &format!("{copper}/customers/{customer}"), Some(falcon)).await;
+    let done = ceo.ok("POST", &convert, Some(json!({}))).await;
+    let s = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+    let l = &s["lines"][0];
+    assert_eq!(
+        (l["tax_category"].as_str(), l["rc_goods_type"].as_str(), l["gtin"].as_str(), s["type_code"].as_str()),
+        (Some("AE"), Some("DL8.48.8.2"), Some("12345678"), Some("389")),
+        "{s}"
+    );
+    assert_eq!((num(&s["totals"]["tax_total"]), num(&s["totals"]["tax_inclusive"])), (dec("0"), dec("20000")));
+}
+
 /// Continuous supplies and summary invoices (B106): a summary invoice covers one calendar month (Executive Regulation
 /// Art. 59(6), 59(13)(b)): 1 January to 5 February is refused, to 31 January taken; the billing frequency (IBT-008)
 /// sits in the invoice period, "other" needs a note (ibr-160-ae); the contract and its value (IBT-012, BTAE-05) are in
