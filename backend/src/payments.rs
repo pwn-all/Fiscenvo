@@ -821,6 +821,8 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             }
         }
         if let Some(d) = crate::validate::parse_date(&date) {
+            // Validate the actual receipt before moving a closed-period posting to the next open day.
+            invoices::check_receipt_date(s, d)?;
             date = crate::filings::first_open_day(&locked, d).to_string();
         }
         let id = Uuid::now_v7();

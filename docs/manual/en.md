@@ -877,6 +877,10 @@ original invoice and the reason, and counts in the VAT return of the period of i
 
 ### 4.6 Payments
 
+Record payments received before supply as [advances](../SALES-ORDERS.md#deposits-tax-invoices-for-advances)
+on the day of receipt. Only the amount received is taxed then. Deduct the advance on the final invoice.
+If that invoice has already been issued, correct it before matching an earlier receipt.
+
 1. Open an issued invoice and choose **Record payment**.
 2. Enter the date, amount, method and reference. The amount cannot be more than what is due.
 3. Optionally choose **Received into**: a bank account, cash, or **Undeposited funds** for a cheque you have not

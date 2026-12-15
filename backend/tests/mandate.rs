@@ -575,3 +575,16 @@ async fn summary_requires_a_supply_date_in_the_month_it_covers() {
     let f = b.ok("GET", &format!("{base}/faf?from=2026-01-01&to=2026-03-31"), None).await;
     assert_eq!(f["summary"]["supplies"]["return_vat"], "500.00");
 }
+
+#[tokio::test]
+async fn payment_before_the_issued_tax_point_requires_an_advance() {
+    let Some((_, mut b)) = setup("prepay").await else { return };
+    let base = company(&mut b, "Prepay LLC", 12).await;
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    let sale = issue(&mut b, &base, draft(&buyer, "2026-04-02", Some("2026-04-01"), service("1000"))).await;
+    let path = format!("{base}/invoices/{}/payments", sale["id"].as_str().unwrap());
+    let pay = |date: &str| json!({"date":date,"amount":"525","method":"bank_transfer"});
+    let (status, err) = b.call("POST", &path, Some(pay("2026-03-31"))).await;
+    assert_eq!((status, err["fields"]["date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("advance_required")));
+    b.ok("POST", &path, Some(pay("2026-04-01"))).await;
+}

@@ -3707,6 +3707,18 @@ pub async fn record_payment_replacing(
     record_payment_to(st, ctx, s, req, replacing).await
 }
 
+/// A receipt before the sale is a separate tax point to the extent paid (VAT Arts. 25, 26,
+/// ER Art. 19; MD 243/2025 Art. 1). The issued document and its transmission deadline are fixed.
+pub(crate) fn check_receipt_date(s: &Stored, day: Date) -> AppResult<()> {
+    if s.imported.is_some_and(|cut| day <= cut) {
+        return Err(AppError::field("date", "before_cutover"));
+    }
+    if !s.doc.input.credit() && crate::filings::tax_date(s).is_some_and(|supply| day < supply) {
+        return Err(AppError::field("date", "advance_required"));
+    }
+    Ok(())
+}
+
 async fn record_payment_to(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -3732,12 +3744,8 @@ async fn record_payment_to(
     // back what was written off as a bad debt.
     let due = s.doc.totals().due - crate::payments::held_by_refunds(st, ctx, &s).await? + s.doc.bad_debts().unrecovered;
     let mut e = Errors::default();
-    match v::parse_date(&req.date) {
-        None => e.add("date", "invalid_date"),
-        // Brought over at a cut-over: the opening journal holds everything up to it, so an earlier
-        // payment would change the balance without ever reaching the books.
-        Some(d) if s.imported.is_some_and(|c| d <= c) => e.add("date", "before_cutover"),
-        Some(_) => {}
+    if v::parse_date(&req.date).is_none() {
+        e.add("date", "invalid_date");
     }
     if req.amount <= Decimal::ZERO || req.amount > due {
         e.add("amount", "out_of_range");
@@ -3762,6 +3770,7 @@ async fn record_payment_to(
     e.finish()?;
     let mut rate = req.rate;
     if let Some(d) = v::parse_date(&req.date) {
+        check_receipt_date(&s, d)?;
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // payments post on their date
         // Unsaid, a foreign-currency payment is worth the day's rate of the company's provider (IAS 21.21-22; the
         // Central Bank's unless it chose another, docs/FX-RATES.md): not a tax document's rate.

@@ -108,6 +108,11 @@ invoiced need a voluntary disclosure.
 
 ## Deposits: tax invoices for advances
 
+Record the advance on its actual receipt date. A receipt before an issued invoice's tax point is refused
+(`422 date: advance_required`), including a partial payment or cheque. Correct an already issued invoice
+and account for the advance on its own document so the VAT and e-invoicing deadlines are preserved
+(MD 243/2025 Art. 1 and Art. 6 as amended by MD 197/2026).
+
 An advance payment is a date of supply in its own right (Art. 25(7): "the date of receipt of payment or the
 date on which the Tax Invoice was issued"), to the extent of the payment (Executive Regulation Art. 19: the
 tax is due "to the extent of the payment made or stated in the Tax Invoice", the rest of the supply when it
