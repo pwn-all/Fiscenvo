@@ -2008,6 +2008,24 @@ test('UAE payment day changes at 20:00 UTC, including year end', () => {
 	assert.equal(uaeToday(new Date('2026-12-31T20:00:00Z')), '2027-01-01');
 });
 
+test('the day forms default to is the UAE day in a browser at UTC+14 or UTC-10', () => {
+	const zone = process.env.TZ;
+	try {
+		for (const [tz, local] of [['Pacific/Kiritimati', 1], ['Pacific/Honolulu', 31]] as const) {
+			process.env.TZ = tz;
+			// 15:00 in the UAE on 31 December: already 1 January at UTC+14, still the 31st at UTC-10.
+			const at = new Date('2026-12-31T11:00:00Z');
+			assert.equal(at.getDate(), local, tz);
+			assert.equal(uaeToday(at), '2026-12-31', tz);
+			// 01:00 in the UAE on 1 January: still 31 December in UTC and at UTC-10.
+			assert.equal(uaeToday(new Date('2026-12-31T21:00:00Z')), '2027-01-01', tz);
+		}
+	} finally {
+		if (zone === undefined) delete process.env.TZ;
+		else process.env.TZ = zone;
+	}
+});
+
 const variable = { amount_type: 'variable', min_amount: null, max_amount: '2000', start_date: '2026-12-15', expiry_date: null, frequency: 'monthly' } as const;
 
 test('direct debits: a fixed mandate must cover the exact balance in 1 to 24 payments', () => {

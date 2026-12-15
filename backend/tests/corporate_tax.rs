@@ -1210,6 +1210,90 @@ async fn a_disclosure_that_changes_a_loss_carries_it_on() {
     assert!(!has_check(&f, "ct_filed_return_losses_changed"), "{}", f["checks"]);
 }
 
+/// An earlier Tax Period that is neither approved nor filed is worked out again as its own return works it out (B096,
+/// CT Law Art. 34, 37): 2026's sale to a related party at 100,000 is worth 300,000 at arm's length, so its loss is
+/// 200,000, not 400,000, and 2027 gets 200,000.
+#[tokio::test]
+async fn an_earlier_return_worked_out_again_keeps_its_transfer_pricing() {
+    let Some(mut ceo) = owner("ct-replay-tp").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Trading LLC", calendar).await;
+    let india = customer(&mut ceo, &base, "Falcon India Pvt Ltd").await;
+    let parties = json!({ "parties": [{ "name": "Falcon India Pvt Ltd", "customer_id": india, "country": "IN",
+                                        "related_party": true, "basis": "ownership" }] });
+    let p = ceo.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await;
+    let party = p["related_parties"][0]["id"].as_str().unwrap().to_string();
+    sell(&mut ceo, &base, &india, "2026-03-10", "100000").await;
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-06-30", "6300", "1010", "500000"))).await;
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2027-03-15", "1010", "4000", "1000000"))).await;
+    let ct26 = format!("{base}/filings/ct/2026-01-01");
+    let values =
+        json!({ "tp_values": { format!("{party}:services"): { "method": "cup", "market_income": "300000" } } });
+    ceo.ok("PUT", &format!("{ct26}/classification"), Some(values)).await;
+    let f = ceo.ok("GET", &ct26, None).await;
+    assert_eq!(f["ct"]["losses"]["carried_forward"], "200000.00", "{}", f["ct"]);
+    let f = ceo.ok("GET", &format!("{base}/filings/ct/2027-01-01"), None).await;
+    assert_eq!(f["ct"]["losses"]["available"], "200000.00", "{}", f["ct"]["losses"]);
+}
+
+/// What a filed return carries in once a disclosure of an earlier one changed it passes through a period between that
+/// was never approved, worked out again from its books: 2026 filed on 500,000 and corrected to a loss of 800,000;
+/// 2027 (1,000,000, not approved) uses 750,000 of it; 2028, filed, now starts from the 50,000 left.
+#[tokio::test]
+async fn a_disclosure_reaches_a_filed_return_through_a_period_never_approved() {
+    let Some(mut ceo) = owner("ct-vd-gap").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Trading LLC", calendar).await;
+    let (ct26, ct28) = (format!("{base}/filings/ct/2026-01-01"), format!("{base}/filings/ct/2028-01-01"));
+    for (date, amount) in [("2026-03-15", "500000"), ("2027-03-15", "1000000"), ("2028-03-15", "1000000")] {
+        ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, "1010", "4000", amount))).await;
+    }
+    for (ct, on) in [(&ct26, "2026-12-01"), (&ct28, "2026-12-02")] {
+        approve(&mut ceo, ct).await;
+        ceo.ok("POST", &format!("{ct}/mark-filed"), Some(json!({ "reference": format!("CT-{on}"), "filed_at": on })))
+            .await;
+    }
+    let vd = disclose(&mut ceo, &base, &ct26, "-1300000", "2026-12-03").await;
+    assert_eq!(vd["after"]["losses"]["carried_forward"], "800000.00");
+    let body = json!({ "rows": [{ "box": "taxable_income", "amount": "-100000" }], "reason": "Costs left out",
+                       "aware_on": "2026-12-04" });
+    let vd = ceo.ok("POST", &format!("{ct28}/disclosures"), Some(body)).await;
+    assert_eq!(vd["after"]["losses"]["available"], "50000.00", "{}", vd["after"]["losses"]);
+}
+
+/// A Qualifying Free Zone Person's earlier period worked out again pays its own 0% on Qualifying Income, not the normal
+/// rates: its R&D Tax Credit of 108,000 is all carried into 2027 (CT Law Art. 18; CD 215/2025 Art. 3(2), 8).
+#[tokio::test]
+async fn an_earlier_qfzp_period_worked_out_again_keeps_its_rd_credit() {
+    let Some(mut ceo) = owner("ct-replay-fz").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Labs FZCO", calendar).await;
+    ceo.ok("PUT", &format!("{base}/ct-profile"), Some(json!({ "resident": true, "qualifying_free_zone": true }))).await;
+    let fz = customer(&mut ceo, &base, "Jafza Trading FZE").await;
+    let rules = json!({ "rules": [{ "by": "customer", "key": fz, "class": "qualifying" }] });
+    ceo.ok("PUT", &format!("{base}/ct-profile/qfzp-rules"), Some(rules)).await;
+    let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+    let project = json!({ "name": "Solid-state cells", "billing": "non_billable", "members": [{ "user_id": me, "cost_rate": "500" }],
+                          "rd": { "council_ref": "ERDC-2026-0042", "approved_on": "2026-02-01" } });
+    let pid = ceo.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].as_str().unwrap().to_string();
+    sell(&mut ceo, &base, &fz, "2026-03-15", "3500000").await;
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-06-30", "6300", "1010", "2950000"))).await;
+    sell(&mut ceo, &base, &fz, "2027-03-15", "3500000").await;
+    let ct26 = format!("{base}/filings/ct/2026-01-01");
+    let late = fiscenvo::invoices::today().to_string().as_str() > "2027-09-30";
+    let rd = json!({ "staff": "2", "qfzp_taxed": true, "accepted_late": late,
+                     "projects": [{ "project_id": pid, "staff_costs": "400000", "consumables": "200000" }] });
+    let f = ceo.ok("PUT", &ct26, Some(json!({ "adjustments": {}, "ct": { "rd": rd } }))).await;
+    let r = &f["ct"];
+    assert_eq!(
+        (r["tax_due"].as_str(), r["rd"]["credit"].as_str(), r["rd"]["carried_forward"].as_str()),
+        (Some("0.00"), Some("108000.00"), Some("108000.00")),
+        "{r}"
+    );
+    let f = ceo.ok("GET", &format!("{base}/filings/ct/2027-01-01"), None).await;
+    assert_eq!(f["ct"]["rd"]["brought_forward"], "108000.00", "{}", f["ct"]["rd"]);
+}
+
 /// A return whose ownership continuity failed passes nothing on (Art. 39), even when it had no losses then: 2027 said
 /// more than 50% changed hands while nothing was carried in, and was filed; a disclosure then gives 2026 a loss of
 /// 800,000, which does not reach 2028.

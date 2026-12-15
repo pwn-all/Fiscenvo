@@ -723,6 +723,11 @@ pub fn expense_from(
     let treatment = treatment.unwrap_or_else(|| suggest_treatment(p).into());
     let category = category.unwrap_or_else(|| suggest_category(p).into());
     let blocked = crate::expenses::BLOCKED_CATEGORIES.contains(&category.as_str());
+    // A debit note by its type code (UNTDID 1001 383, other UBL profiles). PINT AE has 380 and 480 only: a supplier's
+    // further tax invoice for an increase (Decree-Law Art. 62(1)) and a final invoice naming its advance invoice (MoF
+    // e-invoicing guidelines App. 5 §17.1) are both 380 with a reference, so neither is marked; the purchase's "debit
+    // note" box says which one it is.
+    let debit_note = p.kind == "invoice" && p.type_code.as_deref() == Some("383");
     let mut data = ExpenseData {
         date: p.issue_date.clone(),
         // An amount still payable is a bill, even if due on receipt. Credit notes are
@@ -755,21 +760,15 @@ pub fn expense_from(
         vat_amount: round2(p.tax),
         treatment,
         recoverable_percent: recoverable_percent.unwrap_or(if blocked { Decimal::ZERO } else { Decimal::ONE_HUNDRED }),
-        notes: Some(format!(
-            "Imported from supplier {} {}",
-            if p.kind == "credit_note" { "credit note" } else { "e-invoice" },
-            p.number
-        )),
+        notes: Some(match (p.kind == "credit_note", &p.preceding) {
+            (true, _) => format!("Imported from supplier credit note {}", p.number),
+            (false, Some(earlier)) if !debit_note => {
+                format!("Imported from supplier e-invoice {}, referring to {earlier}", p.number)
+            }
+            (false, _) => format!("Imported from supplier e-invoice {}", p.number),
+        }),
         credit_note: p.kind == "credit_note",
-        // PINT AE has no debit-note type: an invoice that refers to an earlier one is the supplier's debit note,
-        // unless it deducts what was paid before, a final invoice naming its advance invoices (a paid amount or a
-        // negative line: MoF e-invoicing guidelines §12.2(9)-(10), App. 5 §17.1).
-        // shortcut: one that deducts nothing on its face (App. 5 §17.1's example) still reads as a debit note; match
-        // the referenced number with the supplier's advance invoices if that matters.
-        debit_note: p.kind == "invoice"
-            && p.preceding.is_some()
-            && p.prepaid.is_zero()
-            && p.lines.iter().all(|l| l.net >= Decimal::ZERO),
+        debit_note,
         original_document: p.preceding.clone().map(|n| n.chars().take(100).collect()),
         ..Default::default()
     };
@@ -2060,24 +2059,22 @@ mod tests {
         assert!(p.checks.is_empty(), "{:?}", p.checks);
         assert_eq!((suggest_treatment(&p), suggest_category(&p)), ("standard", "software"));
         assert_eq!(p.preceding, None);
-        // An invoice that names an earlier one (IBG-03) is the supplier's debit note.
-        let debit = SAMPLE.replacen(
+        // A PINT AE invoice (380) that names an earlier one (IBG-03) and deducts nothing on its face: the final invoice
+        // of App. 5 §17.1 as much as a further tax invoice for an increase, so a purchase, the reference in its notes.
+        let referring = SAMPLE.replacen(
             "<cbc:DocumentCurrencyCode>",
             "<cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>SUP-000</cbc:ID></cac:InvoiceDocumentReference></cac:BillingReference><cbc:DocumentCurrencyCode>",
             1,
         );
-        let p = parse_ubl(&debit).unwrap();
-        assert_eq!(p.preceding.as_deref(), Some("SUP-000"));
+        let p = parse_ubl(&referring).unwrap();
+        assert_eq!((p.preceding.as_deref(), p.type_code.as_deref()), (Some("SUP-000"), Some("380")));
+        let e = expense_from(&p, None, None, None, None);
+        assert_eq!((e.debit_note, e.original_document.as_deref()), (false, None));
+        assert_eq!(e.notes.as_deref(), Some("Imported from supplier e-invoice SUP-001, referring to SUP-000"));
+        // A debit note by its type code (383, UBL outside PINT AE) keeps the invoice it adds to.
+        let p = parse_ubl(&referring.replace(">380</cbc:InvoiceTypeCode>", ">383</cbc:InvoiceTypeCode>")).unwrap();
         let e = expense_from(&p, None, None, None, None);
         assert_eq!((e.debit_note, e.original_document.as_deref()), (true, Some("SUP-000")));
-        // A final invoice naming its advance invoice, deducting it as paid (MoF guidelines §12.2(9)-(10)) or on a
-        // negative line (App. 5 §17.1.1), is no debit note.
-        let mut fin = p.clone();
-        (fin.prepaid, fin.payable) = (dec("210"), dec("1050"));
-        assert!(!expense_from(&fin, None, None, None, None).debit_note);
-        let mut fin = p.clone();
-        fin.lines.push(ParsedLine { net: dec("-200"), ..fin.lines[0].clone() });
-        assert!(!expense_from(&fin, None, None, None, None).debit_note);
     }
 
     /// A received line is the company's item with its GTIN as barcode, else the one whose SKU is the seller's item id;

@@ -134,12 +134,14 @@ Transmission](E-INVOICING.md#transmission)).
   figures fall (see docs/LEDGER.md). It keeps the supplier's date and reduces input tax in the period it was
   received (Decree-Law Art. 63(2)): one dated 31 March and received 2 April counts in April, whether March is
   open, approved or filed.
-- **Debit notes.** PINT AE has no debit-note type: a supplier invoice that references an earlier
-  invoice (`BillingReference`) converts into an expense marked `debit_note`, with that invoice in
-  `original_document`; a credit note's reference is kept there too. A final invoice that deducts an advance (a
-  paid amount, `PrepaidAmount`, or a negative line) and names the advance's tax invoice there (MoF e-invoicing
-  guidelines §12.2(9)-(10), App. 5 §17.1) is a purchase like any other, not a debit note; one that deducts nothing
-  on its face cannot be told from a debit note and is marked as one.
+- **Debit notes.** A document is classified by its type code, not by a `BillingReference`: a debit note's
+  type code (383, UBL profiles other than PINT AE) converts into an expense marked `debit_note`, with the invoice it
+  adds to in `original_document`; a credit note's reference is kept there too. PINT AE has only 380 and 480 for
+  invoices (its UNCL1001 subset), so a supplier's further tax invoice for an increase (Decree-Law Art. 62(1)) and a
+  final invoice naming the tax invoice of its advance (MoF e-invoicing guidelines §12.2(9)-(10), App. 5 §17.1) look
+  the same: both convert into a purchase like any other, the invoice they refer to in its notes ("referring to …").
+  Tick **Debit note** on the purchase when the supplier meant one (it matters for a VAT group member's purchase from
+  another member: a debit note charging VAT is for a supply made before the membership).
 
 ## Booking a sale a customer raised
 

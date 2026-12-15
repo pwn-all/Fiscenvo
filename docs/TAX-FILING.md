@@ -932,6 +932,13 @@ next period's first day), so the member's own return filed for its days does not
 (`422 left: same_period`), as its own return would be two pieces. The FTA Audit File still covers dates no member
 joined or left within (`409 vat_group_membership_changed`: split them on that day).
 
+**Supplier verification.** The group is one taxable person (Executive Regulation Art. 12): the value of supplies
+received from a supplier that decides which checks FTA Decision 13/2026 asks for (the AED 10,000 exception's AED
+100,000 test of Art. 6(2), the AED 375,000 of Art. 3(4)) counts every member's purchases from it (by its TRN) in their
+membership, for a member's purchases of its days in the group. The group's return reads them with each member's key
+or grant, once per return; approving it keeps the other members' purchases of the period in each member's share, so
+the member's own books, purchase screens and supplier list count them too (before approval they count its own).
+
 **Deferring unverified input VAT.** The group is one taxable person: the representative's setting
 ([Deferring unverified input VAT](#deferring-unverified-input-vat)) decides every member's days in the group. It is
 plaintext like the setting itself, so a member's own books follow it without the representative's key (its filed
@@ -981,8 +988,12 @@ registered in the group), so its new purchases are apportioned at its own percen
 the group recovered, which is what Art. 54(2) and 55(7) take back or recover again. The tax year that ends as it
 leaves was the group's: the group's wash-up at the end of its own tax year takes the member's purchases of those days,
 and the member's own first return reports no wash-up of that year, nor do its books post one (the representative's own
-return does when the group ends with it). A member that left keeps no share of that later group wash-up, so its books
-do not post it: the group return's reconciliation shows it as unexplained. Group periods approved before
+return does when the group ends with it). A member that left before that later group wash-up keeps its share of it
+too: approving the group's return reads it with its owner's key or grant like the other members and seals the
+adjustments of its purchases from its days in the group into it (`left`), which its books post on the day the group's
+return reports them (its own capital assets scheme entries and its own wash-up of the year after it left stay its
+own). The group's return shows that share as entered (it reads the books of its members of the period only), and the
+member's own return of those days as booked by another return (entered, negative). Group periods approved before
 this was kept show each member's own figures until the group's return is approved again (a filed one stays as filed).
 
 **FTA Audit File.** Exported from the representative for dates within one membership (otherwise
@@ -1330,6 +1341,11 @@ Decree-Law Art. 54 (bis) lets the FTA deny what was not verified; the setting ma
 - Filed deferrals and releases keep their recorded amounts and dates. Turning off deferral or falling below the
   verification threshold releases an outstanding amount only within that same recovery window.
 - A VAT group member's periods in the group follow the representative's setting and filed returns.
+- A purchase's share of its tax year's [wash-up and actual-use adjustment](#partial-exemption) is input tax of that
+  purchase: while the purchase is still deferred on the day the wash-up is reported, its share waits with it. The
+  return reporting the wash-up leaves it out (`recovery.annual.deferred`, in box 9's adjustment), the return holding
+  the purchase's release reports it (`recovery.released`), and the books keep it in 7260 until that day. A VAT group
+  does the same by purchase (each member's share is posted on the release day).
 - A bill the [cash limit](#cash-payments) took at its tax point (to be paid in cash above AED 100,000) claims its
   input tax on the day it is paid another way: the deferral starts that day, the two returns that can release it are
   that one's and the next, and from then the bill is listed as unverified (`input_tax_supplier_unverified`) in the

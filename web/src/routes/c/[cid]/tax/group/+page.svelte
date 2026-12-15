@@ -203,7 +203,7 @@
 
 	// --- Tax Losses moved between two companies of the group (CT Law Art. 38) ------------------------------------
 	type Transfer = { from: string; to: string; amount: string; ownership: string };
-	let ltStart = $state(`${new Date().getFullYear()}-01-01`);
+	let ltStart = $state(`${uaeToday().slice(0, 4)}-01-01`);
 	let transfers = $state<Transfer[]>([]);
 	let lt = $state({ from: '', to: '', amount: '', ownership: '100', confirmed: false });
 	let ltErrs = $state<Record<string, string>>({});

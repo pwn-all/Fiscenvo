@@ -162,7 +162,10 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - A loss is added to a pool, kept however old: a return replays every earlier Tax Period back to the first one
      (none before June 2023), and an approved or filed one hands on its snapshot's pool (test
      `loss_from_ten_periods_back_still_available`: a 2024 loss in the 2034 return, with or without a return approved
-     in between).
+     in between). One not approved is worked out as its own return works it out (`filings::ct_replay`): from the books,
+     with its own errors of earlier periods, its transfer pricing adjustments from its documents and the values its
+     return recorded (test `an_earlier_return_worked_out_again_keeps_its_transfer_pricing`), and a Qualifying Free Zone
+     Person's 0%/9% tax.
    - Use of the pool is mandatory: oldest first, at most 75% of taxable income before relief.
    - The pool is lost unless at least 50% of ownership is unchanged or the same business continues.
      Natural persons are not tested, nor a company whose shares are listed on a Recognised Stock Exchange (Art.
@@ -187,8 +190,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      earlier return changed them: that disclosure's result passed through the returns approved or filed between
      (`filings::ct_carried_in`). The check `ct_filed_return_losses_changed` still names such a return. In the test,
      2026's loss reduced to 500,000 and 2027 then corrected by -1,000,000: 2027 relieves 300,000 of its 400,000 from
-     the 500,000 and 200,000 of 2026 reaches 2028. *Shortcut:* a period between that is neither approved nor filed in
-     the app ends the chain, and the return then starts from what it carried in when filed.
+     the 500,000 and 200,000 of 2026 reaches 2028. A period between that is neither approved nor filed in the app is
+     worked out again from its books on the way (test `a_disclosure_reaches_a_filed_return_through_a_period_never_approved`).
    - A return whose ownership continuity failed passes nothing carried in on, even when it had nothing then: a loss a
      disclosure of an earlier period restores stops there (`continuity_failed` in its result; test
      `a_loss_restored_later_does_not_pass_a_return_whose_continuity_failed`). Results kept before it take it from the
@@ -399,8 +402,8 @@ foreign tax credit.
   - test `rd_unused_credit_used_next_year_oldest_first`: 2026's 90,000 against a tax of 11,250 carries 78,750; in 2027
     (tax 90,000, its own credit 75,000) the 78,750 goes first, then 11,250 of 2027's, and 63,750 is carried.
 
-  *Shortcut:* a Qualifying Free Zone Person's earlier period not approved yet is worked out again at the normal rates,
-  so the credits carried from it are what that tax would have used; approving it stores the right amount.
+  A Qualifying Free Zone Person's earlier period not approved yet is worked out again at its own 0%/9% tax, so the
+  credits carried from it are what that tax used (test `an_earlier_qfzp_period_worked_out_again_keeps_its_rd_credit`).
 - **Ownership** (MD24 Art. 5): the credits carried in are lost when less than 50% of the ownership stayed with the
   same persons since the oldest of them arose and the same or a similar business did not continue (check
   `ct_rd_forfeited_continuity`). The return's continuity answer (the losses question) decides; without one, the

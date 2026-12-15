@@ -909,7 +909,7 @@ pub(crate) async fn book_disputes(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> 
     // Oldest first, a day's chargebacks before its disputes won: each recovery pays back what an earlier one took.
     lines.sort_by_key(|t| (t.date, t.data.amount));
     for mut t in lines {
-        if t.data.description != "Stripe dispute" || t.data.counterparty.as_deref() != Some("Stripe") {
+        if !dispute_line(&t.data) {
             continue;
         }
         let done = match match_chargeback(st, ctx, &mut t, &a).await {
@@ -925,6 +925,12 @@ pub(crate) async fn book_disputes(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> 
         }
     }
     Ok(n)
+}
+
+/// A line of Stripe's disputes (a chargeback or a dispute won, `payments::balance_lines`): it moves a charge's receipt
+/// (`match_chargeback`), it is never that receipt.
+fn dispute_line(d: &TxData) -> bool {
+    d.description == "Stripe dispute" && d.counterparty.as_deref() == Some("Stripe")
 }
 
 /// A dispute line `t` of a clearing account against the invoice whose Stripe receipt it takes back (money out) or pays
@@ -2661,7 +2667,8 @@ fn suggest(
     // Payments already recorded (B064): a cheque or transfer typed on its invoice, a provider's charge on its clearing
     // account. Alone for the exact amount; together, those of the line's day on its own account (a provider's batch) or
     // all in hand of the 30 days before it (a deposit of the cheques received), when they add up to the line.
-    let receipts: Vec<&Receipt> = book.receipts.iter().filter(|r| r.available(date, currency)).collect();
+    let receipts: Vec<&Receipt> =
+        book.receipts.iter().filter(|r| r.available(date, currency) && !dispute_line(d)).collect();
     for r in receipts.iter().filter(|r| r.amount == d.amount) {
         let (mut score, mut reasons) = (50i32, vec!["amount"]);
         let days = (date - r.date).whole_days().abs();
@@ -2846,7 +2853,8 @@ fn browse(d: &TxData, date: Date, currency: &str, book: &Book, q: &str, kind: Op
             add(b.date, candidate("batch", b.id, b.number.clone(), b.date.to_string(), b.total, 0, vec![]));
         }
     }
-    for r in book.receipts.iter().filter(|r| r.available(date, currency) && (r.amount > Decimal::ZERO) == incoming) {
+    let receipts = book.receipts.iter().filter(|_| !dispute_line(d));
+    for r in receipts.filter(|r| r.available(date, currency) && (r.amount > Decimal::ZERO) == incoming) {
         let mut c = candidate("payment", r.doc, r.number.clone(), r.customer.clone(), r.amount.abs(), 0, vec![]);
         c.payment_id = Some(r.payment);
         add(r.date, c);
@@ -3128,6 +3136,9 @@ async fn receipt_link(
 ) -> AppResult<Link> {
     let invalid = || AppError::field("links", "invalid");
     let pid = l.payment_id.ok_or_else(invalid)?;
+    if dispute_line(&t.data) {
+        return Err(AppError::field("links", "payment_not_matchable"));
+    }
     let doc = match invoices::load(st, ctx, l.id).await {
         Err(AppError::Api { code: "not_found", .. }) => return Err(invalid()),
         other => other?,

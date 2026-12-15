@@ -542,3 +542,78 @@ async fn a_purchase_in_a_filed_period_settles_when_the_goods_arrive() {
     let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-05-31"), None).await;
     assert_eq!((line(&bs["assets"], "1200"), line(&bs["liabilities"], "2000")), (Decimal::from(8000), Decimal::ZERO));
 }
+
+/// A transfer received while its FTA reference is entered: the receive read the transfer before the reference was
+/// saved, so it would write the transfer back without it; it is refused instead (the version it read is gone).
+#[tokio::test]
+async fn a_receive_read_before_a_reference_was_saved_keeps_it() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ref-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, stock) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/stock"));
+    let item = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Paper A4", "sku": "PA4", "item_type": "G", "unit_code": "H87", "price": "25",
+                         "hs_code": "480256", "cost": "10", "track_stock": true })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let shop =
+        ceo.ok("POST", &format!("{stock}/locations"), Some(json!({ "name": "Shop", "code": "SHP" }))).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let opening = json!({ "kind": "opening", "date": "2026-11-01", "quantity": "100", "unit_cost": "10" });
+    ceo.ok("POST", &format!("{base}/items/{item}/movements"), Some(opening)).await;
+    let tr = ceo
+        .ok(
+            "POST",
+            &format!("{stock}/transfers"),
+            Some(json!({ "from_location_id": main, "to_location_id": shop, "lines": [{ "item_id": item, "quantity": "5" }] })),
+        )
+        .await;
+    let id: uuid::Uuid = tr["id"].as_str().unwrap().parse().unwrap();
+    let url = format!("{stock}/transfers/{id}");
+    let sent = ceo.ok("POST", &format!("{url}/send"), Some(json!({ "date": "2026-11-05" }))).await;
+
+    // The row held here: the reference is saved first, the receive read before it writes second.
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM stock_transfers WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *hold).await.unwrap();
+    let (mut a, mut b) = (ceo.clone(), ceo.clone());
+    let mut with_reference = sent.clone();
+    with_reference["fta_reference"] = json!("DZ-7");
+    let put = url.clone();
+    let reference = tokio::spawn(async move { a.call("PUT", &put, Some(with_reference)).await });
+    common::wait_blocked(&db, 1, "UPDATE stock_transfers").await;
+    let receive = format!("{url}/receive");
+    let received = tokio::spawn(async move { b.call("POST", &receive, Some(json!({ "date": "2026-11-06" }))).await });
+    common::wait_blocked(&db, 2, "UPDATE stock_transfers").await;
+    hold.commit().await.unwrap();
+    assert_eq!(reference.await.unwrap().0, StatusCode::OK);
+    let (status, err) = received.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("status")));
+    let now = ceo.ok("GET", &url, None).await;
+    assert_eq!((now["fta_reference"].as_str(), now["status"].as_str()), (Some("DZ-7"), Some("sent")));
+    // Read again, it is received with the reference.
+    let now = ceo.ok("POST", &format!("{url}/receive"), Some(json!({ "date": "2026-11-06" }))).await;
+    assert_eq!((now["fta_reference"].as_str(), now["status"].as_str()), (Some("DZ-7"), Some("received")));
+}

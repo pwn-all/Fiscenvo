@@ -179,6 +179,8 @@ copy was changed).
 
 Judgement calls: the decision does not say which supplies count towards the AED 100,000 and 375,000, nor how "the
 next 12 months" are known in advance; Fiscenvo counts the purchases in the books and adds the expectation you enter.
+A VAT group member counts the whole group's purchases from the supplier (by its TRN) for its days in the group: the
+group is one taxable person ([TAX-FILING.md](TAX-FILING.md#vat-groups)).
 Reverse-charge and import VAT are left out of the warning (no supplier collects that tax).
 
 ## Supplier portal

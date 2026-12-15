@@ -167,6 +167,13 @@ pub(crate) struct Share {
     pub deferred: std::collections::BTreeMap<Uuid, rust_decimal::Decimal>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub released: std::collections::BTreeMap<Uuid, Date>,
+    /// Kept by a member that left before the period: the yearly adjustments of its purchases from its days in the group
+    /// only; its own capital assets scheme entries and wash-up of the period stay its own (`filings::residual_bills`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
+    /// The other members' purchases of its days (`verification::GroupSupply`): its own checks count them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplies: Vec<crate::verification::GroupSupply>,
 }
 
 /// Seals each member's share of the group's return being approved into that member (`companies.vat_group_shares_enc`),

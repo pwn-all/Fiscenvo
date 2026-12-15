@@ -558,4 +558,22 @@ async fn stripe_disputes_follow_their_charges() {
     assert_eq!(left["status"], "unmatched", "left for review: {left}");
     assert_eq!(co.owner.get(&invoices[1]).await["payments"].as_array().unwrap().len(), 2);
     check_books(&mut co.owner, &base, &end, "chargeback left for review", Expect::default()).await;
+
+    // The dispute won for that charge cannot be booked before its chargeback: it stays for review too, never matched
+    // as the charge's own receipt (no charge line reconciled it), by the automation or by hand.
+    let mut won = dispute(4, "dispute_reversal", 10_500, "pi_b", &ago(1));
+    won["created"] = json!(time::OffsetDateTime::now_utc().unix_timestamp() - 30);
+    balance.lock().unwrap().push(won);
+    assert_eq!(co.owner.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 0);
+    let lines = co.owner.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
+    let won = lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == "pi_b" && l["amount"] == "105.00");
+    let won = won.unwrap_or_else(|| panic!("{lines}")).clone();
+    assert_eq!(won["status"], "unmatched", "left for review: {won}");
+    let inv = co.owner.get(&invoices[1]).await;
+    let receipt = inv["payments"].as_array().unwrap().iter().find(|p| p["reference"] == "pi_b").unwrap()["id"].clone();
+    let links = json!({ "links": [{ "kind": "payment", "id": inv["id"], "payment_id": receipt }] });
+    let path = format!("{bank}/transactions/{}/match", id(&won));
+    let err = co.owner.fails(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "POST", &path, Some(links)).await;
+    assert_eq!(err["fields"]["links"], "payment_not_matchable");
+    check_books(&mut co.owner, &base, &end, "dispute won left for review", Expect::default()).await;
 }

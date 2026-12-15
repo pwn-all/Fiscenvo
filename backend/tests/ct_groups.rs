@@ -836,6 +836,45 @@ async fn a_company_joins_a_registered_vat_group_later() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_representative")));
 }
 
+/// A VAT group is one taxable person (Executive Regulation Art. 12): the supplies it receives from a supplier are every
+/// member's (FTA Decision 13/2026 Art. 6(2)). Falcon Trading bought 60,000 from Echo Trading and Falcon East 40,000.01:
+/// East's purchase of 5,000 is no longer under the AED 10,000 exception, in the group's return and, once that is
+/// approved, on East's own screen (before, East counts its own purchases only).
+#[tokio::test]
+async fn a_groups_purchases_from_one_supplier_count_together() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_db, mut b, [a, c, _], _) = vat_group_of_two("vgv").await;
+    let buy = async |b: &mut Browser, cid: &str, date: &str, net: &str| {
+        let vat =
+            (net.parse::<rust_decimal::Decimal>().unwrap() * rust_decimal::Decimal::new(5, 2)).round_dp(2).to_string();
+        let body = json!({ "date": date, "supplier_name": "Echo Trading", "supplier_trn": "100000000005003", "description": "Goods",
+            "category": "cost_of_sales", "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard",
+            "document_number": format!("E-{date}") });
+        b.ok("POST", &format!("/api/companies/{cid}/expenses"), Some(body)).await["id"].as_str().unwrap().to_string()
+    };
+    buy(&mut b, &a, "2026-10-05", "60000").await;
+    buy(&mut b, &c, "2026-10-06", "40000.01").await;
+    let small = buy(&mut b, &c, "2026-11-10", "5000").await;
+    let q4 = format!("/api/companies/{a}/filings/vat/2026-10-01");
+    let r = b.ok("GET", &q4, None).await;
+    let refs = |r: &Value, code: &str| -> Vec<String> {
+        let c = r["checks"].as_array().unwrap().iter().find(|c| c["code"] == code).cloned().unwrap_or_default();
+        c["refs"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
+    };
+    assert!(refs(&r, "input_tax_supplier_unverified").contains(&small), "{}", r["checks"]);
+    let state = format!("/api/companies/{c}/expenses/{small}/verification");
+    let need = |v: &Value| (v["need"].as_str().unwrap().to_string(), v["previous"].as_str().unwrap().to_string());
+    assert_eq!(need(&b.ok("GET", &state, None).await), ("none".into(), "40000.01".into()));
+    for item in r["checklist"].as_array().unwrap() {
+        b.ok("POST", &format!("{q4}/confirm"), Some(json!({"item":item["item"],"confirmed":true,"note":"Reviewed"})))
+            .await;
+    }
+    b.ok("POST", &format!("{q4}/approve"), None).await;
+    assert_eq!(need(&b.ok("GET", &state, None).await), ("standard".into(), "100000.01".into()));
+}
+
 /// Confirms every checklist item of the return at `path`, approves it and marks it filed on `filed_at`.
 async fn file(b: &mut Browser, path: &str, filed_at: &str) {
     let r = b.ok("GET", path, None).await;
@@ -1198,6 +1237,42 @@ async fn the_groups_percentage_reaches_its_members_books_bills_and_later_returns
     // The tax year that ended as it left (April to September) was the group's, which washes its purchases up with the
     // rest (Executive Regulation Art. 55(4)(c)): its own return does not again.
     assert!(q4["vat"]["recovery"]["annual"].is_null(), "{}", q4["vat"]["recovery"]);
+
+    // The group's return holding 1 April 2026 washes that year up with the member's purchases of its days in: the 40 are
+    // all its purchases'. Approved, the member that left keeps its share, read with its owner's key, and its own books
+    // post it on that day (Art. 12(1)(g)); the group's return and the member's own return of those days both reconcile.
+    let gl = |b: &mut Browser| {
+        let path =
+            format!("/api/companies/{c}/ledger/reports/general-ledger?account=7260&from=2026-04-01&to=2026-04-01");
+        let mut b = b.clone();
+        async move { b.ok("GET", &path, None).await }
+    };
+    let q2_26 = format!("/api/companies/{a}/filings/vat/2026-04-01");
+    let r = b.ok("GET", &q2_26, None).await;
+    assert_eq!(d(&r["vat"]["recovery"]["annual"]["adjustment"]), "40", "{}", r["vat"]["recovery"]);
+    assert_eq!(r["vat_accounts"]["ok"], true, "{}", r["vat_accounts"]);
+    for item in r["checklist"].as_array().unwrap() {
+        b.ok(
+            "POST",
+            &format!("{q2_26}/confirm"),
+            Some(json!({"item":item["item"],"confirmed":true,"note":"Reviewed"})),
+        )
+        .await;
+    }
+    b.ok("POST", &format!("{q2_26}/approve"), None).await;
+    let posted = gl(&mut b).await;
+    let line = posted["lines"].as_array().unwrap().iter().find(|l| l["memo"].as_str().unwrap().contains("VAT group"));
+    assert_eq!(line.map(|l| d(&l["credit"])).as_deref(), Some("40"), "{posted}");
+    let r = b.ok("GET", &q2_26, None).await;
+    assert_eq!(r["vat_accounts"]["ok"], true, "{}", r["vat_accounts"]);
+    let own = b.ok("GET", &format!("/api/companies/{c}/filings/vat/2026-04-01"), None).await;
+    assert!(own["vat"]["recovery"]["annual"].is_null(), "{}", own["vat"]["recovery"]);
+    assert_eq!(own["vat_accounts"]["ok"], true, "{}", own["vat_accounts"]);
+    // Reopened, the share has no effect; approved again, it posts again.
+    b.ok("POST", &format!("{q2_26}/reopen"), None).await;
+    assert!(gl(&mut b).await["lines"].as_array().unwrap().is_empty());
+    b.ok("POST", &format!("{q2_26}/approve"), None).await;
+    assert_eq!(gl(&mut b).await["lines"].as_array().unwrap().len(), 1);
 }
 
 /// A bill from before the company joined: its own Q1 return recovered 25 of its 50 residual VAT at 50%; unpaid when its
@@ -2320,6 +2395,41 @@ async fn a_tax_group_with_filed_returns_is_not_removed() {
     }
     let (status, _) = ceo.call("DELETE", &format!("/api/groups/{gid}/tax-group"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// A Tax Group return marked filed while its group is being removed keeps the group: the removal checks the filed
+/// returns under the group's row lock, after the marking that took the lock first.
+#[tokio::test]
+async fn a_return_marked_filed_during_the_removal_keeps_the_group() {
+    let Some((mut ceo, db)) = owner("ctg-race").await else { return };
+    let (_, _, gid, report) = filed_group(&mut ceo).await;
+    for start in ["2024-01-01", "2025-01-01"] {
+        ceo.ok("DELETE", &format!("{report}/filed?start={start}"), None).await;
+    }
+    // The row held here: both requests wait for it, the marking first.
+    let mut hold = db.begin().await.unwrap();
+    let id: uuid::Uuid = gid.parse().unwrap();
+    sqlx::query("SELECT 1 FROM consolidation_groups WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let mut marker = ceo.clone();
+    let filed = format!("{report}/filed");
+    let mark = tokio::spawn(async move {
+        marker.call("POST", &filed, Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await
+    });
+    common::wait_blocked(&db, 1, "consolidation_groups").await;
+    let mut remover = ceo.clone();
+    let path = format!("/api/groups/{gid}");
+    let remove = tokio::spawn(async move { remover.call("DELETE", &path, None).await });
+    common::wait_blocked(&db, 2, "consolidation_groups").await;
+    hold.commit().await.unwrap();
+    assert_eq!(mark.await.unwrap().0, StatusCode::OK);
+    let (status, err) = remove.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_filed")));
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    assert!(groups.as_array().unwrap().iter().any(|x| x["id"] == gid.as_str()), "{groups}");
 }
 
 /// A Corporate Tax return approved with an R&D claim before its due date and sent to the integrator after it is refused
