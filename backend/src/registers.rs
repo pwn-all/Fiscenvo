@@ -741,4 +741,44 @@ mod tests {
         assert!(!keeps_losses(continuity(&[holdings(&[h]), holdings(&[sold])])));
         assert!(exempt("DIFC") && exempt("adgm") && exempt("government") && !exempt("mainland"));
     }
+
+    #[test]
+    fn a_nominee_holds_for_the_person_represented() {
+        let mut nominee = pct("Nominee Services LLC", "legal", "40");
+        nominee.represented = Some(Box::new(n("Real Owner", 0)));
+        let (bos, _) = beneficial(&[n("A", 60), nominee.clone()]);
+        let named: Vec<(&str, Decimal)> = bos.iter().map(|b| (b.name.as_str(), b.percent)).collect();
+        assert_eq!(named, [("A", Decimal::from(60)), ("Real Owner", Decimal::from(40))], "never the nominee");
+        let held = holdings(&[n("A", 60), nominee]);
+        assert_eq!(held, [("A".to_string(), Decimal::from(60)), ("Real Owner".to_string(), Decimal::from(40))]);
+        // The nominee hands the shares to the person it held them for: the same persons hold all (CT Law Art. 39).
+        assert_eq!(continuity(&[held, holdings(&[n("A", 60), n("Real Owner", 40)])]), Decimal::from(100));
+        // A holder without a name is nobody's share.
+        let (nobody, warn) = beneficial(&[n(" ", 100)]);
+        assert!(nobody.is_empty() && warn);
+    }
+
+    #[test]
+    fn holders_are_checked_through_chains_and_nominees() {
+        let mut e = Errors::default();
+        check_people(&[], &mut e, "people", true);
+        assert_eq!(e.0, [("people".to_string(), "required")]);
+        let mut chain = pct("B Ltd", "legal", "60");
+        chain.owners = vec![pct("", "natural", "120")];
+        let mut nominee = n("N", 40);
+        nominee.represented = Some(Box::new(pct("X", "robot", "100")));
+        let mut e = Errors::default();
+        check_people(&[chain, nominee], &mut e, "people", true);
+        let mut got: Vec<String> = e.0.iter().map(|(f, c)| format!("{f}:{c}")).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "people.0.owners.0.name:invalid",
+                "people.0.owners.0.percent:invalid",
+                "people.0.owners:percent_total",
+                "people.1.represented.0.kind:invalid",
+            ]
+        );
+    }
 }

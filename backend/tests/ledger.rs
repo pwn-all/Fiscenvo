@@ -705,3 +705,162 @@ async fn cash_forecast_from_open_documents_and_what_ifs() {
         "the forecast posts nothing"
     );
 }
+
+/// One MCP tool call with an API token: the JSON-RPC answer.
+async fn mcp(app: &axum::Router, token: &str, tool: &str, args: Value) -> Value {
+    use tower::ServiceExt;
+    let rpc =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(axum::body::Body::from(rpc.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+}
+
+/// The text a successful tool call answered, as JSON.
+fn tool_ok(v: &Value) -> Value {
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// The assistant's journal tools follow a member's rules: no VAT account in a manual journal (only documents move
+/// VAT), balanced lines, a write-scope token; a recurring journal is scheduled as the page schedules it.
+/// A VAT-registered company and its owner: the app, the owner's browser and the company's API base.
+async fn falcon(tag: &str) -> Option<(axum::Router, Browser, String)> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("{tag}-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    Some((app, ceo, format!("/api/companies/{cid}")))
+}
+
+#[tokio::test]
+async fn the_assistant_posts_journals_by_the_rules() {
+    let Some((app, mut ceo, base)) = falcon("tools").await else { return };
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = |scope: &str| json!({ "name": format!("Assistant {scope}"), "scope": scope, "expires_days": 30 });
+    let write =
+        ceo.ok("POST", &format!("{base}/tokens"), Some(token("write"))).await["token"].as_str().unwrap().to_string();
+    let read =
+        ceo.ok("POST", &format!("{base}/tokens"), Some(token("read"))).await["token"].as_str().unwrap().to_string();
+    let entry = |credit: &str, amount: &str| {
+        json!({ "date": "2026-06-30", "memo": "Accrued rent", "reference": "AR-6",
+                "lines": [{ "account": "6100", "debit": "500", "credit": "0" }, { "account": credit, "debit": "0", "credit": amount }] })
+    };
+    let tb = format!("{base}/ledger/reports/trial-balance?as_of=2026-12-31");
+    let before = ceo.ok("GET", &tb, None).await;
+    for (args, why) in [(entry("1300", "500"), "VAT moves with documents only"), (entry("2500", "499"), "unbalanced")] {
+        let v = mcp(&app, &write, "create_journal_entry", args).await;
+        assert_eq!(v["result"]["isError"], true, "{why}: {v}");
+    }
+    let v = mcp(&app, &read, "create_journal_entry", entry("2500", "500")).await;
+    assert!(v["result"]["isError"] == true || v["error"].is_object(), "a read-only token writes nothing: {v}");
+    assert_eq!(ceo.ok("GET", &tb, None).await, before, "nothing posted");
+    let posted = tool_ok(&mcp(&app, &write, "create_journal_entry", entry("2500", "500")).await);
+    assert_eq!((posted["posted"].as_bool(), posted["submitted_for_approval"].as_bool()), (Some(true), Some(false)));
+    let after = ceo.ok("GET", &tb, None).await;
+    let bal = |code: &str| -> Decimal {
+        after["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["code"] == code)
+            .map(|r| num(&r["debit"]) - num(&r["credit"]))
+            .sum()
+    };
+    assert_eq!((bal("6100"), bal("2500")), (dec("500"), dec("-500")), "{after}");
+    let pl = tool_ok(
+        &mcp(
+            &app,
+            &read,
+            "get_profit_and_loss",
+            json!({ "from": "2026-01-01", "to": "2026-12-31", "dimension": "none" }),
+        )
+        .await,
+    );
+    assert!(pl.to_string().contains("6100"), "{pl}");
+
+    let made = tool_ok(
+        &mcp(
+            &app,
+            &write,
+            "create_recurring_journal",
+            json!({ "memo": "Monthly accrual", "start_date": "2026-07-31", "reverse": "true",
+                    "lines": [{ "account": "6100", "debit": "300" }, { "account": "2500", "credit": "300" }] }),
+        )
+        .await,
+    );
+    assert_eq!(made["created"]["next_run"], "2026-07-31", "{made}");
+    let listed = ceo.ok("GET", &format!("{base}/ledger/recurring-journals"), None).await;
+    let j = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == made["created"]["id"])
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(
+        (j["reverse"].as_bool(), j["total"].as_str(), j["frequency"].as_str()),
+        (Some(true), Some("300"), Some("monthly"))
+    );
+    let v = mcp(
+        &app,
+        &write,
+        "create_recurring_journal",
+        json!({ "memo": "VAT", "start_date": "2026-07-31",
+        "lines": [{ "account": "6100", "debit": "300" }, { "account": "1300", "credit": "300" }] }),
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert_eq!(tool_ok(&mcp(&app, &read, "list_fixed_assets", json!({})).await), json!({ "assets": [] }));
+}
+
+/// A capitalised purchase and its register entry agree: once the register gives it a residual value, the purchase cannot
+/// be cut below it (an asset worth more at the end than it cost would depreciate below zero); within it, it can.
+#[tokio::test]
+async fn a_purchased_asset_keeps_its_residual_within_its_cost() {
+    let Some((_app, mut ceo, base)) = falcon("residual").await else { return };
+    let laptop = json!({ "date": "2026-07-01", "supplier_name": "Supplier", "supplier_country": "AE", "description": "Laptop",
+                         "category": "office", "currency": "AED", "net_amount": "7200", "vat_amount": "0", "treatment": "zero",
+                         "recoverable_percent": "100", "capitalize": true, "useful_life_months": 36 });
+    let laptop = ceo.ok("POST", &format!("{base}/expenses"), Some(laptop)).await;
+    let id = laptop["id"].as_str().unwrap();
+    ceo.ok("PUT", &format!("{base}/ledger/fixed-assets/{id}"), Some(json!({ "residual": "3000", "name": "Laptop" })))
+        .await;
+    let url = format!("{base}/expenses/{id}");
+    let mut edit = ceo.ok("GET", &url, None).await;
+    edit["net_amount"] = json!("2999.99");
+    let (status, err) = ceo.call("PUT", &url, Some(edit.clone())).await;
+    assert_eq!(
+        (status, err["fields"]["capitalize"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")),
+        "{err}"
+    );
+    edit["net_amount"] = json!("3600");
+    ceo.ok("PUT", &url, Some(edit)).await;
+    let register = ceo.ok("GET", &format!("{base}/ledger/fixed-assets"), None).await;
+    let row =
+        register.as_array().unwrap().iter().find(|a| a["source"] == "expense").unwrap_or_else(|| panic!("{register}"));
+    // (3,600 - 3,000) over 36 months.
+    assert_eq!((num(&row["cost"]), num(&row["monthly_depreciation"])), (dec("3600"), dec("16.67")), "{row}");
+}

@@ -93,7 +93,12 @@ async fn fake_bridge(db: &sqlx::PgPool, sandbox: bool) -> (String, Shared) {
                 }
             }),
         )
-        .route("/v1/connections/revoke", post(|| async { Json(json!({ "ok": true })) }));
+        .route("/v1/connections/revoke", post(|| async { Json(json!({ "ok": true })) }))
+        // An e-invoicing provider on the bridge protocol that refuses every document.
+        .route(
+            "/asp/documents",
+            post(|| async { (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "message": "Buyer unknown" }))) }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -605,6 +610,54 @@ async fn restored_pending_virtual_account_keeps_its_key() {
     ceo.ok("DELETE", &va, None).await;
     let close = fake.lock().unwrap().calls.last().unwrap().clone();
     assert_eq!(close["idempotency_key"], format!("{}:close", pending["id"].as_str().unwrap()));
+}
+
+/// A refused e-invoice corrected and handed over again still names the customer's virtual account as the payee account
+/// (IBT-084), as it was issued: the company's own IBAN only for a customer without one.
+#[tokio::test]
+async fn a_corrected_e_invoice_keeps_the_virtual_account() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, _fake) = fake_bridge(&db, true).await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("va-correct-{run}@falcon.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo, "Falcon Trading LLC").await;
+    let main = ceo
+        .ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Main", "opening_balance": "0" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let feeds = format!("{base}/bank-feeds");
+    let feed = ceo.ok("POST", &feeds, Some(json!({ "provider": "gulf" }))).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{feeds}/{feed}/accounts"), None).await;
+    ceo.ok("PUT", &format!("{feeds}/{feed}/mapping"), Some(json!({ "mapping": { "ext-aed": main } }))).await;
+    let oasis = customer(&mut ceo, &base, "Oasis Retail").await;
+    let va = ceo
+        .ok("POST", &format!("{base}/customers/{oasis}/virtual-account"), Some(json!({ "bank_account_id": main })))
+        .await;
+    assert_eq!(va["iban"], IBAN);
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2026-07-01" }))).await;
+    let asp = json!({ "provider": "http", "endpoint_url": format!("{bridge_url}/asp"), "api_key": "k" });
+    ceo.ok("PUT", &format!("{base}/einvoicing"), Some(asp)).await;
+
+    let inv = invoice(&mut ceo, &base, &oasis, "1000").await;
+    let id = inv["id"].as_str().unwrap();
+    assert_eq!(payee(&mut ceo, &base, &inv).await, IBAN);
+    let refused = ceo.ok("POST", &format!("{base}/invoices/{id}/submit"), None).await;
+    assert_eq!(refused["einvoice"]["status"], "rejected", "{refused}");
+    let corrected = ceo.ok("POST", &format!("{base}/invoices/{id}/einvoice/correct"), Some(json!({}))).await;
+    assert_ne!(corrected["uuid"], inv["uuid"], "corrected and handed over again: {corrected}");
+    assert_eq!(payee(&mut ceo, &base, &corrected).await, IBAN, "still the virtual account");
 }
 
 /// Two statements of one virtual account asked at once, the bank naming another reference in each: both references are

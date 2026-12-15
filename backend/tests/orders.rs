@@ -1087,3 +1087,79 @@ async fn retention_on_release_is_invoiced_with_its_vat_and_bills_hold_retention_
     let tb = trial(&mut b, &base).await;
     assert_eq!((account(&tb, "2000"), account(&tb, "2010")), (d("-52500"), d("0")));
 }
+
+/// Each line a certificate bills is checked on its own: a line of the order, one measure (a percent, a quantity or an
+/// amount) within the line, goods no further than delivered, each line once. A variation is for a confirmed order and
+/// its errors name the request's lines. An order's retention cap is shared by its invoices: the first withholds up to
+/// it, the next nothing, and the progress report holds what is withheld.
+#[tokio::test]
+async fn certificates_check_every_line_and_share_the_retention_cap() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    let mut body = order_body(&oasis, &paper);
+    body["retention"] = json!({ "percent": "10", "cap": "40", "vat": "upfront" });
+    let so = b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await;
+    let o = format!("{base}/sales-orders/{}", so["id"].as_str().unwrap());
+    let extra = json!({ "lines": [{ "description": "Extra hour", "item_type": "S", "quantity": "1", "unit_code": "HUR",
+                                   "unit_price": "100", "tax_category": "S" }] });
+    let (status, err) = b.call("POST", &format!("{o}/variation"), Some(extra.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("status")), "a draft order is edited");
+    b.ok("POST", &format!("{o}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let mut wrong = extra.clone();
+    wrong["lines"][0]["tax_category"] = json!("Q");
+    let (status, err) = b.call("POST", &format!("{o}/variation"), Some(wrong)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(err["fields"]["lines.0.tax_category"].is_string(), "the request's first line: {err}");
+
+    // Paper: 10 at 25 (goods, none delivered); installation: 1 at 500.
+    let cases = [
+        (json!([{ "line": 5, "percent": "10" }]), "lines.0.line", "invalid"),
+        (json!([{ "line": 0, "quantity": "11" }]), "lines.0.quantity", "out_of_range"),
+        (json!([{ "line": 1, "amount": "500.01" }]), "lines.0.amount", "out_of_range"),
+        (json!([{ "line": 1 }]), "lines.0.percent", "required"),
+        (json!([{ "line": 1, "percent": "10", "amount": "50" }]), "lines.0.percent", "invalid"),
+        (json!([{ "line": 0, "quantity": "2" }]), "lines.0.quantity", "not_delivered"),
+        (json!([{ "line": 1, "percent": "10" }, { "line": 1, "percent": "20" }]), "lines.1.line", "duplicate"),
+    ];
+    for (lines, field, code) in cases {
+        let (status, err) = b.call("POST", &format!("{o}/invoice"), Some(json!({ "lines": lines }))).await;
+        assert_eq!(
+            (status, err["fields"][field].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+            "{lines}: {err}"
+        );
+    }
+    let many: Vec<Value> = (0..501).map(|_| json!({ "line": 1, "percent": "1" })).collect();
+    let (status, err) = b.call("POST", &format!("{o}/invoice"), Some(json!({ "lines": many }))).await;
+    assert_eq!((status, err["fields"]["lines"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("too_long")));
+
+    // The installation in full: 10% of 500 would be 50, the cap keeps it at 40.
+    let c1 = b.ok("POST", &format!("{o}/invoice"), Some(json!({ "lines": [{ "line": 1, "percent": "100" }] }))).await
+        ["invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first = b.ok("POST", &format!("{base}/invoices/{c1}/issue"), None).await;
+    assert_eq!(dec(&first["retention_totals"]["withheld"]), Decimal::from(40), "{first}");
+    // Four reams delivered, then billed: the cap is used up, nothing more is withheld.
+    b.ok("POST", &format!("{o}/deliver"), Some(json!({ "lines": [{ "line": 0, "quantity": "4" }], "deliver": true })))
+        .await;
+    let c2 = b.ok("POST", &format!("{o}/invoice"), Some(json!({ "lines": [{ "line": 0, "quantity": "4" }] }))).await
+        ["invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = b.ok("POST", &format!("{base}/invoices/{c2}/issue"), None).await;
+    assert!(second.get("retention_totals").is_none(), "{second}");
+    assert_eq!(
+        (dec(&second["totals"]["tax_exclusive"]), dec(&second["totals"]["due"])),
+        (Decimal::from(100), Decimal::from(105))
+    );
+    let report = b.ok("GET", &format!("{base}/sales-orders/report?view=progress"), None).await;
+    let row = report["rows"].as_array().unwrap().iter().find(|r| r["order_id"] == so["id"]).unwrap().clone();
+    assert_eq!(dec(&row["retention_held"]), Decimal::from(40), "{report}");
+    assert_eq!(dec(&report["total_aed"]), Decimal::from(40));
+}

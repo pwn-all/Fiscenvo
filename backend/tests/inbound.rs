@@ -259,6 +259,12 @@ struct Received {
     flick: Vec<(String, String)>,
     bridge: Vec<(String, String)>,
     asked: Vec<String>,
+    /// Flick forgets the next stored position it is asked to acknowledge (400); its XML of `pending` documents is not
+    /// ready yet (404) and with `broken` fails (500); the bridge's inbox with `bridge_down` is a proxy's page (503).
+    forget: bool,
+    pending: Vec<String>,
+    broken: bool,
+    bridge_down: bool,
 }
 type Shared = Arc<Mutex<Received>>;
 const PARTICIPANT: &str = "019fc2bd-5623-7e33-aeca-a95afb39541a";
@@ -309,6 +315,10 @@ fn providers(fake: Shared) -> axum::Router {
                     let mut f = fake.lock().unwrap();
                     let at = q.get("ack_cursor").or(q.get("cursor")).cloned().unwrap_or_default();
                     f.asked.push(format!("flick:{at}"));
+                    if !at.is_empty() && std::mem::take(&mut f.forget) {
+                        let body = json!({ "status": "error", "message": "Invalid cursor" });
+                        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+                    }
                     // Everything after the position asked for, oldest first; the cursor is the count read.
                     let from: usize = at.trim_start_matches('c').parse().unwrap_or(0);
                     let events: Vec<Value> = f.flick.iter().enumerate().skip(from).map(|(i, (id, _))| {
@@ -318,6 +328,7 @@ fn providers(fake: Shared) -> axum::Router {
                     let next = format!("c{}", f.flick.len().max(from));
                     Json(json!({ "status": "success", "data": { "direction": "incoming", "events": events,
                                  "pagination": { "next_cursor": next, "has_more": false, "limit": 100 } } }))
+                    .into_response()
                 }
             }),
         )
@@ -327,6 +338,16 @@ fn providers(fake: Shared) -> axum::Router {
                 let fake = f4.clone();
                 async move {
                     assert_eq!(q.get("raw").map(String::as_str), Some("true"));
+                    let (pending, broken) = {
+                        let f = fake.lock().unwrap();
+                        (f.pending.contains(&id), f.broken)
+                    };
+                    if pending {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if broken {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "<html>error</html>").into_response();
+                    }
                     let xml = fake.lock().unwrap().flick.iter().find(|(i, _)| *i == id).map(|(_, x)| x.clone()).unwrap();
                     // The document as received: in its Standard Business Document envelope.
                     let body = xml.split_once("?>").map_or(xml.as_str(), |(_, b)| b).to_string();
@@ -344,10 +365,13 @@ fn providers(fake: Shared) -> axum::Router {
                     let mut f = fake.lock().unwrap();
                     let after = q.get("after").cloned().unwrap_or_default();
                     f.asked.push(format!("bridge:{after}"));
+                    if f.bridge_down {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "<html>maintenance</html>").into_response();
+                    }
                     let from: usize = after.trim_start_matches('b').parse().unwrap_or(0);
                     let docs: Vec<Value> =
                         f.bridge.iter().skip(from).map(|(id, xml)| json!({ "id": id, "xml": xml })).collect();
-                    Json(json!({ "documents": docs, "next": format!("b{}", f.bridge.len().max(from)) }))
+                    Json(json!({ "documents": docs, "next": format!("b{}", f.bridge.len().max(from)) })).into_response()
                 }
             }),
         )
@@ -719,4 +743,105 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
     let flagged =
         march["checks"].as_array().unwrap().iter().find(|c| c["code"] == "expense_reverse_charge_no_vat").cloned();
     assert_eq!(flagged.map(|c| c["refs"].clone()), Some(json!([rc["id"]])), "{march}");
+}
+
+/// A provider misbehaving loses no received document and stores none twice: Flick's XML not ready yet is read from
+/// the same event next time; an error answer fails the fetch (the automation run goes on and says why); a stored
+/// position Flick no longer knows restarts its feed, which skips what is stored already; a bridge that gives no list
+/// is an error, never an empty inbox.
+#[tokio::test]
+async fn a_misbehaving_feed_loses_and_doubles_nothing() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let fake = Shared::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = providers(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("feed-{run}@inbound.ae"), "correct horse battery staple").await;
+    let seller = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
+    let ours = "100765432100003";
+    let mut xml = Vec::new();
+    for (item, net) in [("Steel", "1000"), ("Copper", "500"), ("Zinc", "300")] {
+        xml.push(sale(&mut ceo, &seller, ours, "2027-01-20", "AED", &[(item, net, "S")]).await);
+    }
+    let ids: Vec<String> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    {
+        let mut f = fake.lock().unwrap();
+        f.flick = vec![(ids[0].clone(), xml[0].clone()), (ids[1].clone(), xml[1].clone())];
+        f.pending = vec![ids[1].clone()];
+    }
+    let flick = json!({ "provider": "flick", "endpoint_url": fake_url, "account": PARTICIPANT, "api_key": "flick_key",
+                        "fetch_inbound": true });
+    ceo.ok("PUT", &format!("{buyer}/einvoicing"), Some(flick)).await;
+    let fetch = format!("{buyer}/inbound/fetch");
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1, "the second's XML is not ready yet");
+    fake.lock().unwrap().pending.clear();
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1, "read again from its own event");
+    assert_eq!(fake.lock().unwrap().asked, ["flick:", "flick:c1"]);
+
+    // Flick fails on the third: the fetch fails, the automation run goes on and names the error.
+    {
+        let mut f = fake.lock().unwrap();
+        f.flick.push((ids[2].clone(), xml[2].clone()));
+        f.broken = true;
+    }
+    let (status, err) = ceo.call("POST", &fetch, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")), "{err}");
+    let auto = ceo.ok("POST", &format!("{buyer}/automation/run"), None).await;
+    assert_eq!(auto["einvoices_in"], json!({ "fetched": 0, "error": "asp_error" }), "{auto}");
+    fake.lock().unwrap().broken = false;
+
+    // Flick forgot the stored position: the feed starts over, and only the third is new.
+    fake.lock().unwrap().forget = true;
+    assert_eq!(ceo.ok("POST", &fetch, None).await, json!({ "fetched": 0, "restarted": true }));
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1);
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 0);
+    let asked = fake.lock().unwrap().asked.clone();
+    assert_eq!(asked[asked.len() - 3..], ["flick:c2", "flick:", "flick:c3"].map(String::from), "{asked:?}");
+    let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
+    assert_eq!(rows.as_array().unwrap().iter().filter(|r| r["source"] == "asp").count(), 3, "{rows}");
+
+    // A bridge answering with a proxy's page: an error, not an empty inbox.
+    let bridge =
+        json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "bridge-key", "fetch_inbound": true });
+    ceo.ok("PUT", &format!("{buyer}/einvoicing"), Some(bridge)).await;
+    fake.lock().unwrap().bridge_down = true;
+    let (status, err) = ceo.call("POST", &fetch, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")), "{err}");
+    assert!(err["message"].as_str().unwrap().contains("no list of received documents"), "{err}");
+
+    // The assistant's tools: what was received is listed, one document booked by its number, never twice.
+    ceo.ok("PUT", &format!("{buyer}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let scope = json!({ "name": "Agent", "scope": "write", "expires_days": 30 });
+    let token = ceo.ok("POST", &format!("{buyer}/tokens"), Some(scope)).await["token"].as_str().unwrap().to_string();
+    let mut api = Browser::new(&ceo.app);
+    let mut tool = async |name: &str, args: Value| {
+        let rpc =
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+        let mut req = api.request("POST", "/mcp", &rpc.to_string(), false);
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let (status, v) = api.send(req).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        v["result"].clone()
+    };
+    let listed = tool("list_inbound_invoices", json!({ "status": "ready" })).await;
+    let ready = listed["structuredContent"]["inbound_invoices"].as_array().cloned().unwrap_or_default();
+    assert_eq!(ready.len(), 3, "{listed}");
+    let number = ready[0]["number"].as_str().unwrap().to_string();
+    let booked = tool("import_inbound_invoice", json!({ "invoice": number, "category": "office" })).await;
+    assert_eq!(booked["isError"], false, "{booked}");
+    let expense = booked["structuredContent"]["expense_id"].as_str().unwrap().to_string();
+    assert_eq!(ceo.ok("GET", &format!("{buyer}/expenses/{expense}"), None).await["category"], "office");
+    assert_eq!(tool("import_inbound_invoice", json!({ "invoice": number })).await["isError"], true, "booked once");
 }
