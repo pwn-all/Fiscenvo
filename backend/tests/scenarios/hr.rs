@@ -856,3 +856,56 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     // The accountant with payroll totals sees the same books.
     assert_eq!(tb(&mut priya, &base, &now).await.bal, tb(&mut fatima, &base, &now).await.bal);
 }
+
+#[tokio::test]
+async fn final_salary_carries_its_share_of_the_months_pension() {
+    let Some(co) = Co::start(
+        "Fatima Al Hashemi",
+        profile("Al Noor Facilities Management LLC", "النور لإدارة المرافق ذ.م.م", "100123456700003"),
+    )
+    .await
+    else {
+        return;
+    };
+    let (base, mut u) = (co.base, co.owner);
+    let p = |t: &str| format!("{base}/{t}");
+    u.put(&p("payroll/settings"), json!({ "employer_id": "330894", "routing_code": "203526101" })).await;
+    for (number, days) in [("401", 30), ("402", 11)] {
+        let employee = u
+            .post(
+                &p("employees"),
+                json!({
+                    "name": format!("Mariam {number}"), "nationality": "AE", "person_id": number,
+                    "joining_date": "2024-01-01", "routing_code": "803320101", "iban": "AE070331234567890123456",
+                    "basic": "10000", "pension": { "scheme": "gpssa", "registered_on": "2024-01-01" }
+                }),
+            )
+            .await;
+        let s = u
+            .post(
+                &p("payroll/settlements"),
+                json!({
+                    "employee_id": id(&employee), "last_day": "2026-04-30", "reason": "resignation",
+                    "salary_days": days, "leave_days": "0"
+                }),
+            )
+            .await;
+        if days == 30 {
+            let t = &s["totals"];
+            assert_eq!(d(&t["net"]), dec("8900"));
+            assert_eq!((d(&t["pension_employee"]), d(&t["pension_employer"])), (dec("1100"), dec("1250")));
+        }
+        let run = p(&format!("payroll/runs/{}", id(&s)));
+        u.post(&format!("{run}/approve"), json!({})).await;
+        u.post(&format!("{run}/paid"), json!({ "date": "2026-04-30" })).await;
+    }
+    let april = u.post(&p("payroll/runs"), json!({ "month": "2026-04" })).await;
+    assert_eq!(april["lines"].as_array().unwrap().len(), 1);
+    let run = p(&format!("payroll/runs/{}", id(&april)));
+    u.post(&format!("{run}/approve"), json!({})).await;
+    u.post(&format!("{run}/paid"), json!({ "date": "2026-04-30" })).await;
+    let t =
+        check_books(&mut u, &base, "2026-04-30", "April", Expect { payroll_clear: true, ..Default::default() }).await;
+    assert_eq!((t.get("2310"), t.get("6305")), (dec("-4700"), dec("2500")));
+    assert_eq!(t.get("1010"), dec("-17800"));
+}

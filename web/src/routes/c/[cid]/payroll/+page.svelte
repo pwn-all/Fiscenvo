@@ -713,6 +713,7 @@
 						{#if Number(s.notice_pay)}<dt>{t('stl.notice_pay', { days: s.notice_days })}</dt><dd class="num">{money(s.notice_pay)}</dd>{/if}
 						{#if Number(s.ticket)}<dt>{t('stl.ticket')}</dt><dd class="num">{money(s.ticket)}</dd>{/if}
 						{#if Number(s.salary)}<dt>{t('stl.salary', { days: s.salary_days })}</dt><dd class="num">{money(s.salary)}</dd>{/if}
+						{#if run.lines[0]?.pension}<dt>{t('pen.column')}</dt><dd class="num">−{money(run.lines[0].pension.employee)}</dd>{/if}
 						{#each run.lines[0]?.deduction_items ?? [] as d, k (k)}<dt>{d.note || tc('dedk', d.kind)}</dt><dd class="num">−{money(d.amount)}</dd>{/each}
 						<dt class="strong">{t('prl.net')}</dt><dd class="num strong">{money(run.totals.net)}</dd>
 					</dl>

@@ -135,8 +135,12 @@ share is deducted from pay, the employer's share is a cost, the government's sha
 
 - **Contribution salary**: the salary registered with the fund (set from the January salary each year,
   Decree-Law 57/2023 Art. 10(2)), or the fixed pay components chosen (all by default), raised to the floor and
-  capped. Joiners and leavers pay for their days in the month, and nothing is due before the day first
-  insured; unpaid leave does not reduce it.
+  capped. For private-sector GPSSA, [Decree-Law 57/2023, Art. 11(3)](https://uaelegislation.gov.ae/en/legislations/2254)
+  counts a partial month in full. [Law 7/1999, Art. 10(b)](https://gpssa.gov.ae/pages/en/laws-and-regulations/chapter-two-rules-calculation-subscriptions-article-10)
+  counts the joining month in full and excludes a partial final month. Other funds use insured days in the month.
+  Unpaid leave does not reduce the salary base. If the settlement pays the last salary days, it carries their
+  share of the contribution. Earlier days on the regular run carry the remainder. A settlement without salary
+  days makes no second deduction. Where pension details changed, recreate the draft before approval.
 - **Rates** can be overridden per employee (the Cabinet may change them).
 - Example: an Emirati first insured in 2024 with a contribution salary of AED 10,000: AED 1,100 deducted,
   AED 1,250 booked as the employer's cost, AED 250 paid by the government (shown, not booked).

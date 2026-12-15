@@ -197,8 +197,45 @@ impl Pension {
         .sum()
     }
 
-    /// The contributions of `days` employed out of `month_days`: the month's contributions pro rata, for
-    /// joiners and leavers (unpaid leave does not reduce them).
+    /// Allocate the month's contribution by cumulative insured days. A regular line and a settlement
+    /// splitting the same month then add to exactly the one contribution, including rounding.
+    pub(super) fn for_salary(
+        &self,
+        data: &super::EmployeeData,
+        start: Date,
+        end: Date,
+        through: Date,
+    ) -> Option<Contribution> {
+        let (first, last) = super::month_bounds(end);
+        let (joined, left) = data.active_in(first, through.min(last))?;
+        let registered = v::parse_date(&self.registered_on)?;
+        let insured = joined.max(registered);
+        let (start, end) = (start.max(insured), end.min(left));
+        if start > end {
+            return None;
+        }
+        let days = |a: Date, b: Date| ((b - a).whole_days() + 1) as u32;
+        let denominator = if self.scheme == "gpssa" {
+            // Private sector: Decree-Law 57/2023 Art. 11(3) counts a partial month in full.
+            // Under Law 7/1999 Art. 10(b) a partial final month is excluded.
+            if registered < GPSSA_2023 && left < last {
+                return None;
+            }
+            days(insured, left)
+        } else {
+            u32::from(last.day())
+        };
+        let mut amount = self.contribution(data, days(insured, end), denominator)?;
+        if start > insured {
+            let prior = self.contribution(data, days(insured, start) - 1, denominator)?;
+            amount.employee -= prior.employee;
+            amount.employer -= prior.employer;
+            amount.government -= prior.government;
+        }
+        Some(amount)
+    }
+
+    /// The contributions for a share of the month. Unpaid leave does not reduce the salary base.
     pub fn contribution(&self, data: &super::EmployeeData, days: u32, month_days: u32) -> Option<Contribution> {
         let r = self.rates()?;
         let mut salary = self.base(data).max(r.floor);
@@ -280,8 +317,26 @@ mod tests {
             (d("2200.00"), d("2500.00"), d("500.00"))
         );
         assert_eq!(shares(&p.contribution(&pay("20000.00"), 30, 30).unwrap()), (d("2200.00"), d("3000.00"), d("0.00")));
-        // A joiner's first 10 days of 30.
+        // A ten-day allocation from a full month of thirty days.
         assert_eq!(p.contribution(&pay("10000"), 10, 30).unwrap().employee, d("366.67"));
+    }
+
+    #[test]
+    fn gpssa_final_month_depends_on_the_law_and_the_end_date() {
+        let data = EmployeeData { joining_date: "2024-01-01".into(), ..pay("10000") };
+        let first = date!(2026 - 04 - 01);
+        let last = date!(2026 - 04 - 30);
+        let part = date!(2026 - 04 - 29);
+        let old = scheme("gpssa", "2023-10-30");
+        assert!(old.for_salary(&data, first, part, part).is_none());
+        assert_eq!(old.for_salary(&data, first, last, last).unwrap().employee, d("500"));
+        let new = scheme("gpssa", "2023-10-31");
+        let a = new.for_salary(&data, first, date!(2026 - 04 - 10), part).unwrap();
+        let b = new.for_salary(&data, date!(2026 - 04 - 11), part, part).unwrap();
+        assert_eq!(
+            (a.employee + b.employee, a.employer + b.employer, a.government + b.government),
+            (d("1100"), d("1250"), d("250"))
+        );
     }
 
     #[test]

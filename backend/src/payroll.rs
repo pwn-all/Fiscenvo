@@ -1055,8 +1055,11 @@ fn overlaps_salary(regular: &Run, settlement: &RunData) -> bool {
             l.employee_id == s.employee_id
                 && (regular.month > last
                     || (s.salary_days > 0
-                        && !l.fixed_paid().is_zero()
-                        && l.days().saturating_sub(l.leave_days) + s.salary_days > settlement.lines[0].days()))
+                        && ((!l.fixed_paid().is_zero()
+                            && l.days().saturating_sub(l.leave_days) + s.salary_days > settlement.lines[0].days())
+                            || (l.pension.is_some()
+                                && settlement.lines[0].pension.is_some()
+                                && l.period().1 > last - time::Duration::days(s.salary_days.into())))))
         })
 }
 
@@ -1160,12 +1163,7 @@ fn new_line(e: &Employee, from: Date, to: Date, terms: &provisions::Terms) -> Ru
 /// is now; the savings-scheme contribution likewise.
 fn set_pension(l: &mut RunLine, e: &Employee) {
     let (start, end) = l.period();
-    let month_days = u32::from(month_bounds(start).1.day());
-    l.pension = e.data.pension.as_ref().and_then(|p| {
-        let from = v::parse_date(&p.registered_on)?.max(start);
-        let days = u32::try_from((end - from).whole_days() + 1).ok().filter(|d| *d > 0)?;
-        p.contribution(&e.data, days, month_days)
-    });
+    l.pension = e.data.pension.as_ref().and_then(|p| p.for_salary(&e.data, start, end, month_bounds(end).1));
     l.scheme = provisions::contribution(&e.data, start, end);
 }
 
@@ -1221,6 +1219,12 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: O
     if let Some(s) = &run.data.settlement {
         let employee = employees.iter().find(|e| e.id == s.employee_id).ok_or_else(AppError::not_found)?;
         settlement::check_leave(st, ctx, s, employee, &runs).await?;
+        if run.data.lines[0].pension != s.pension(employee) {
+            return Err(AppError::conflict(
+                "pension_changed",
+                "Check pension contributions and recreate the settlement",
+            ));
+        }
     }
     let mut e = Errors::default();
     loans::check(&loans::load(st, ctx, None).await?, &runs, &run, &mut e);
@@ -1736,7 +1740,8 @@ fn run_postings(
                     PostLine::debit(acct::SALARIES, pay),
                     PostLine::debit(&roles.leave_cost, if leave.is_some() { s.leave_pay } else { Decimal::ZERO }),
                     PostLine::debit(ticket_cost, s.ticket),
-                    PostLine::credit(acct::SALARIES, other),
+                    // On the cash basis the employee share becomes a cost when the fund is paid.
+                    PostLine::credit(acct::SALARIES, other + pension),
                 ];
                 ("Final settlement", costs)
             }

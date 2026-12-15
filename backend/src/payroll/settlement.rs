@@ -63,6 +63,15 @@ impl Settlement {
         v::parse_date(&self.last_day).expect("validated settlement")
     }
 
+    pub(super) fn pension(&self, employee: &Employee) -> Option<super::pension::Contribution> {
+        if self.salary_days == 0 {
+            return None;
+        }
+        let last = self.last_day();
+        let start = last - Duration::days(i64::from(self.salary_days) - 1);
+        employee.data.pension.as_ref()?.for_salary(&employee.data, start, last, last)
+    }
+
     /// Art. 53: within 14 days of the contract's end.
     pub fn due_on(&self) -> Date {
         self.last_day() + Duration::days(14)
@@ -168,7 +177,8 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
     s.leave_balance = balance;
     let first = month_bounds(last).0;
     let mut line = new_line(&e, joining.max(first), last, &terms);
-    (line.pension, line.scheme) = (None, None);
+    line.pension = s.pension(&e);
+    line.scheme = None;
     line.paid_fixed = Some(s.salary);
     line.variable = s.gratuity + s.leave_pay + s.notice_pay + s.ticket;
     line.deduction_items = loans::outstanding(&loans::load(st, ctx, Some(id)).await?, &runs, id);
@@ -422,6 +432,9 @@ async fn statement(
         (String::new(), String::new()),
     ];
     rows.extend(entitlements(s));
+    if let Some(p) = &l.pension {
+        rows.push((bi("Pension contribution", "مساهمات التقاعد"), format!("- {}", aed(p.employee))));
+    }
     for d in &l.deduction_items {
         let what = match d.kind.as_str() {
             "loan" => bi("Loan recovered", "القرض المسترد"),
