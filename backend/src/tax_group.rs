@@ -468,9 +468,20 @@ async fn put_tax_group(
     let mut e = Errors::default();
     validate(&st, &auth, &g.companies, &mut tg, &mut e).await;
     e.finish()?;
-    // The filed returns are the group's own record, not part of its definition: kept as stored now.
+    // The filed returns are the group's own record, not part of its definition: kept as stored now, and within its dates
+    // (later periods replay from them).
+    let (from, to) = (v::parse_date(&tg.effective_from), tg.effective_to.as_deref().and_then(v::parse_date));
     let (g, ()) = consolidation::update_locked(&st, &auth, id, |g| {
         tg.filed = g.tax_group.take().map(|old| old.filed).unwrap_or_default();
+        let outside = |f: &GroupFiling| {
+            v::parse_date(&f.start) < from || to.is_some_and(|to| v::parse_date(&f.end).is_some_and(|end| end > to))
+        };
+        if tg.filed.iter().any(outside) {
+            return Err(AppError::conflict(
+                "tax_group_filed",
+                "The Tax Group has returns marked filed outside these dates: take the marks back first (a return with a voluntary disclosure stays filed)",
+            ));
+        }
         g.tax_group = Some(tg);
         Ok(())
     })
@@ -537,8 +548,8 @@ struct Computed {
     result: corporate_tax::Result,
     lines: Vec<MemberOut>,
     mismatches: Vec<consolidation::Mismatch>,
-    /// What the period carried forward: pre-grouping balances per member, in member order.
-    balances: Vec<Decimal>,
+    /// What the period carried forward: pre-grouping balances per member.
+    balances: BTreeMap<Uuid, Decimal>,
     filed: Option<GroupFiling>,
     /// Filed returns before it whose losses no longer add up with what now reaches them (`Carry::changed`).
     changed: Vec<String>,
@@ -597,11 +608,11 @@ pub(crate) fn name_lines(tg: &mut TaxGroup, companies: &[Uuid]) {
 /// The group's computation of period `idx`: a filed period as it was filed; otherwise replayed (`replay`).
 async fn compute_period(st: &AppState, l: &Loaded, idx: usize) -> AppResult<Computed> {
     if let Some(f) = filed_at(&l.tg, &l.all[idx]) {
-        let balances = l.ms.iter().map(|m| f.balances.get(&m.id).copied().unwrap_or_default()).collect();
+        let balances = f.balances.clone();
         let (result, lines, filed) = (f.result.clone(), named(&f.lines, l.ms.iter().map(|m| m.id)), Some(f.clone()));
         return Ok(Computed { result, lines, mismatches: vec![], balances, filed, changed: vec![] });
     }
-    replay(st, l, idx).await?.1.ok_or_else(AppError::not_found)
+    replay(st, l, &l.tg, idx).await?.1.ok_or_else(AppError::not_found)
 }
 
 /// What the group's periods before one carry into it.
@@ -609,8 +620,9 @@ struct Carry {
     pool: Vec<LossBlock>,
     interest: Vec<InterestBlock>,
     rd: corporate_tax::RdCarry,
-    /// The members' pre-grouping losses, in member order.
-    balances: Vec<Decimal>,
+    /// The pre-grouping losses of each company that was a member: one that left keeps its own in the returns it was
+    /// filed with.
+    balances: BTreeMap<Uuid, Decimal>,
     prior: Vec<PriorPeriod>,
     /// A disclosure of an earlier filed return reaches it.
     corrected: bool,
@@ -623,20 +635,19 @@ struct Carry {
 /// disclosure left it), or from an earlier filed one a disclosure corrected, so that correction passes through the
 /// returns after it; else from the group's first period, so no loss is dropped however old. A filed return keeps what it
 /// used (`corporate_tax::losses_through`, `rd_through`); the others are computed from the books. Returns what reaches
-/// `idx` and, when it is not filed, its computation.
-async fn replay(st: &AppState, l: &Loaded, idx: usize) -> AppResult<(Carry, Option<Computed>)> {
-    let (ms, tg, all) = (&l.ms, &l.tg, &l.all);
+/// `idx` and, when it is not filed, its computation. `tg` is the group's (or one with a disclosure not recorded yet).
+/// An earlier period not marked filed by its due date claims R&D Tax Credit late: none unless the FTA accepted it (CD
+/// 215/2025 Art. 9(3)), as `file_period` refuses it.
+async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResult<(Carry, Option<Computed>)> {
+    let (ms, all) = (&l.ms, &l.all);
     let filed = |p: &Period| filed_at(tg, p);
-    let balances_of = |b: &BTreeMap<Uuid, Decimal>| -> Vec<Decimal> {
-        ms.iter().map(|m| b.get(&m.id).copied().unwrap_or_default()).collect()
-    };
     let earlier: Vec<usize> = (0..idx).filter(|i| filed(&all[*i]).is_some()).collect();
     let disclosed = earlier.iter().copied().find(|i| filed(&all[*i]).is_some_and(|f| !f.disclosures.is_empty()));
     let mut c = Carry {
         pool: Vec::new(),
         interest: Vec::new(),
         rd: corporate_tax::RdCarry::default(),
-        balances: ms.iter().map(|m| tg.pre_grouping_losses.get(&m.id).copied().unwrap_or_default()).collect(),
+        balances: tg.pre_grouping_losses.clone(),
         prior: Vec::new(),
         corrected: disclosed.is_some(),
         changed: Vec::new(),
@@ -650,8 +661,10 @@ async fn replay(st: &AppState, l: &Loaded, idx: usize) -> AppResult<(Carry, Opti
             }
         }
         let (r, b, _) = filed(&all[s]).expect("filed").latest();
-        (c.pool, c.interest, c.rd, c.balances, from) =
-            (r.losses_after.clone(), r.interest_after.clone(), r.rd_after.clone(), balances_of(b), s + 1);
+        // A member that joined after it starts from what was declared for it.
+        c.balances.extend(b.iter().map(|(id, x)| (*id, *x)));
+        (c.pool, c.interest, c.rd, from) =
+            (r.losses_after.clone(), r.interest_after.clone(), r.rd_after.clone(), s + 1);
     }
     let until = if filed(&all[idx]).is_some() { idx } else { idx + 1 };
     let open = all[from..until].iter().any(|p| filed(p).is_none());
@@ -681,8 +694,8 @@ async fn replay(st: &AppState, l: &Loaded, idx: usize) -> AppResult<(Carry, Opti
             // Pre-grouping losses go first within the 75%, each up to its member's income, and must be used (Art. 37(2),
             // (4), 42(5); MD 301/2024 Art. 7): the return used too little when more of them reach it now.
             let mut usable = Decimal::ZERO;
-            for (b, m) in c.balances.iter_mut().zip(ms) {
-                let Some(line) = lines.iter().find(|l| l.company == m.id) else { continue };
+            for line in &lines {
+                let b = c.balances.entry(line.company).or_insert(line.pre_grouping_available);
                 usable += (*b).min(line.standalone_income.max(Decimal::ZERO));
                 fits &= lost || line.pre_grouping_used <= *b;
                 *b = if lost { Decimal::ZERO } else { (*b - line.pre_grouping_used).max(Decimal::ZERO) };
@@ -743,11 +756,15 @@ async fn replay(st: &AppState, l: &Loaded, idx: usize) -> AppResult<(Carry, Opti
                 )
                 .unrounded(),
                 foreign_tax: input.foreign_tax,
-                pre_grouping: c.balances[i],
+                pre_grouping: c.balances.get(&m.id).copied().unwrap_or_default(),
                 mne_member: m.profile.mne_member,
                 interest_excluded: m.profile.bank_or_insurer,
                 rd: input.rd,
             });
+        }
+        let late = p.start != all[idx].start && filings::today() > p.due;
+        if late && !inputs.iter().any(|m| m.rd.as_ref().is_some_and(|c| c.accepted_late)) {
+            inputs.iter_mut().for_each(|m| m.rd = None);
         }
         let first = l.settings.ct_first.is_some_and(|(a, _)| a == p.start);
         let (r, lines) = compute(
@@ -764,7 +781,8 @@ async fn replay(st: &AppState, l: &Loaded, idx: usize) -> AppResult<(Carry, Opti
         c.rd = r.rd_after.clone();
         if r.taxable_person {
             (c.pool, c.interest) = (r.losses_after.clone(), r.interest_after.clone());
-            for (b, l) in c.balances.iter_mut().zip(&lines) {
+            for l in &lines {
+                let b = c.balances.entry(l.company).or_default();
                 *b = if continuity { *b - l.pre_grouping_used } else { Decimal::ZERO };
             }
             c.prior.push(PriorPeriod { start: p.start, end: p.end, revenue: r.revenue });
@@ -830,17 +848,15 @@ async fn report(
     };
     let summary = crate::ct_schedule::summary(&c.result, &AddBacks::default());
     let h = filings::holidays(&st.db, ms[l.parent].id).await?;
-    let disclosures: Vec<Value> = c.filed.as_ref().map_or_else(Vec::new, |f| {
-        f.disclosures
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let mut v = disclosure_json(&p, if i == 0 { &f.result } else { &f.disclosures[i - 1].result }, d, &h);
-                v["rd_overused"] = rd_overused(&l, idx, &d.result);
-                v
-            })
-            .collect()
-    });
+    let mut disclosures = Vec::new();
+    if let Some(f) = &c.filed {
+        for (i, d) in f.disclosures.iter().enumerate() {
+            let before = if i == 0 { &f.result } else { &f.disclosures[i - 1].result };
+            let mut v = disclosure_json(&p, before, d, &h, return_left(&l, &d.aware_on));
+            v["rd_overused"] = rd_overused(&st, &l, idx, &f.disclosures[..=i]).await?;
+            disclosures.push(v);
+        }
+    }
     Ok(Json(json!({
         "group": consolidation::group_json(gid, g),
         "period": { "start": p.start.to_string(), "end": p.end.to_string(), "due": p.due.to_string() },
@@ -952,7 +968,7 @@ async fn file_period(
         filed_on: req.filed_on,
         reference: req.reference,
         result: c.result,
-        balances: l.ms.iter().map(|m| m.id).zip(c.balances).collect(),
+        balances: l.ms.iter().map(|m| (m.id, c.balances.get(&m.id).copied().unwrap_or_default())).collect(),
         lines: c.lines,
         schedule,
         disclosures: Vec::new(),
@@ -1022,16 +1038,20 @@ fn group_corrected(
         let change: Decimal = rows.iter().filter(|r| r.company == line.company).map(|r| r.amount).sum();
         line.standalone_income += change;
         line.contribution += change;
-        if let Some(c) = carry
-            && let Some(i) = ms.iter().position(|m| m.id == line.company)
-        {
-            line.pre_grouping_available = c.balances[i];
+        if let Some(b) = carry.and_then(|c| c.balances.get(&line.company)) {
+            line.pre_grouping_available = *b;
         }
         usable.push(line.pre_grouping_available.min(line.standalone_income.max(Decimal::ZERO)));
     }
     let delta: Decimal = rows.iter().map(|r| r.amount).sum();
     let carried = carry.map(|c| (c.pool.clone(), c.rd.clone()));
-    let after = crate::disclosures::ct_corrected(&figures_of(filed), delta, end, carried, Some(usable.iter().sum()));
+    let after = crate::disclosures::ct_corrected(
+        &figures_of(filed),
+        (delta, Decimal::ZERO),
+        end,
+        carried,
+        Some(usable.iter().sum()),
+    );
     let mut r: corporate_tax::Result =
         serde_json::from_value(after["ct_result"].clone()).unwrap_or_else(|_| filed.clone());
     let kept = !r.continuity_failed && r.losses_forfeited.is_zero();
@@ -1051,28 +1071,48 @@ fn group_corrected(
     (r, lines, balances)
 }
 
-/// Later group returns marked filed that used R&D credit the return of period `idx`, as `r` leaves it, no longer leaves
-/// them, each with the credit it used beyond what is left: each needs its own disclosure (CD 215/2025 Art. 6;
-/// `disclosures::rd_overused` for a company's). Their figures are their last disclosure's, else as filed; a period not
-/// marked filed ends the chain (it is computed from the books).
-fn rd_overused(l: &Loaded, idx: usize, r: &corporate_tax::Result) -> Value {
-    let (mut carry, mut out) = (r.rd_after.clone(), Vec::new());
-    for p in &l.all[idx + 1..] {
-        let Some(f) = filed_at(&l.tg, p) else { break };
-        let (later, _, _) = f.latest();
-        let short = corporate_tax::rd_shortfall(later, &carry, p.end);
+/// Later group returns marked filed that used R&D credit the return of period `idx`, with its disclosures `upto` (the
+/// last one this disclosure), no longer leaves them, each with the credit it used beyond what is left: each needs its own
+/// disclosure (CD 215/2025 Art. 6; `disclosures::rd_overused` for a company's). Their figures are their last
+/// disclosure's, else as filed; what reaches each passes through the periods between as the group replays them
+/// (`replay`: one not marked filed is computed from the books).
+async fn rd_overused(st: &AppState, l: &Loaded, idx: usize, upto: &[GroupDisclosure]) -> AppResult<Value> {
+    let mut tg = l.tg.clone();
+    if let Some(f) = tg.filed.iter_mut().find(|f| v::parse_date(&f.start) == Some(l.all[idx].start)) {
+        f.disclosures = upto.to_vec();
+    }
+    let mut out = Vec::new();
+    for (j, p) in l.all.iter().enumerate().skip(idx + 1) {
+        let Some(f) = filed_at(&tg, p) else { continue };
+        let (carry, _) = replay(st, l, &tg, j).await?;
+        let short = corporate_tax::rd_shortfall(f.latest().0, &carry.rd, p.end);
         if short > Decimal::ZERO {
             out.push(json!({ "period_start": p.start.to_string(), "amount": short }));
         }
-        carry = corporate_tax::rd_through(later, &carry, p.end);
     }
-    json!(out)
+    Ok(json!(out))
+}
+
+/// A group return is left to correct an error found on `aware` in (Executive Regulation of the Tax Procedures Law, Art.
+/// 10(1)(b)(1)) unless the group ended and its last return is marked filed, or was due, by then: the error is then
+/// disclosed whatever its amount (Art. 10(1)(b)(2); `disclosures::no_return_left` for a company's VAT).
+fn return_left(l: &Loaded, aware: &str) -> bool {
+    let Some(last) = l.tg.effective_to.as_deref().and_then(v::parse_date).map(|d| ct_period(&l.settings, d)) else {
+        return true;
+    };
+    filed_at(&l.tg, &last).is_none() && v::parse_date(aware).is_none_or(|a| a <= last.due)
 }
 
 /// A group disclosure as the API shows it, after `before` (the return as filed or its previous disclosure's result): the
 /// figures before and after, the difference and how the law routes it, the deadline and the penalty (the rules of a
-/// company's, `disclosures`).
-fn disclosure_json(p: &Period, before: &corporate_tax::Result, d: &GroupDisclosure, h: &filings::Holidays) -> Value {
+/// company's, `disclosures`); `return_left`: a group return is left to correct the error in (`return_left`).
+fn disclosure_json(
+    p: &Period,
+    before: &corporate_tax::Result,
+    d: &GroupDisclosure,
+    h: &filings::Holidays,
+    return_left: bool,
+) -> Value {
     let difference = round2(d.result.payable - before.payable);
     let submitted = v::parse_date(&d.submitted_on);
     let on = submitted.unwrap_or_else(filings::today);
@@ -1085,7 +1125,7 @@ fn disclosure_json(p: &Period, before: &corporate_tax::Result, d: &GroupDisclosu
         "deadline": filings::business_days_after(h, aware, 20).to_string(),
         "payment_due": submitted.map(|x| filings::business_days_after(h, x, 20).to_string()),
         "before": figures_of(before), "after": figures_of(&d.result), "lines": d.lines,
-        "difference": difference, "route": crate::disclosures::route("ct", difference, &[], true),
+        "difference": difference, "route": crate::disclosures::route("ct", difference, &[], return_left),
         "penalty": { "months": penalty.months, "rate": penalty.rate, "rule": penalty.rule, "audit": d.audit_notified,
                      "amount": penalty.amount },
     })
@@ -1101,6 +1141,8 @@ struct DisclosureIn {
     audit_notified: bool,
     submitted_on: String,
     reference: String,
+    /// The preview's: recorded only while the disclosure works out as it was previewed.
+    revision: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1155,6 +1197,7 @@ async fn disclose(
         e.text(&format!("rows.{i}.note"), r.note.trim(), 0, 300);
     }
     e.text("reason", req.reason.trim(), 1, 2000);
+    e.opt_text("revision", &req.revision, 64);
     let on = v::parse_date(&req.submitted_on);
     if !q.preview {
         e.text("reference", req.reference.trim(), 1, 60);
@@ -1175,7 +1218,8 @@ async fn disclose(
             format!("A disclosure of this return was submitted on {x}: date this one on or after it"),
         ));
     }
-    let (carry, _) = replay(&st, &l, idx).await?;
+    let (carry, _) = replay(&st, &l, &l.tg, idx).await?;
+    let previewed = req.revision.clone();
     let rows: Vec<GroupRow> =
         req.rows.into_iter().map(|r| GroupRow { amount: round2(r.amount), note: r.note.trim().into(), ..r }).collect();
     let before = f.latest();
@@ -1196,15 +1240,25 @@ async fn disclose(
         lines,
     };
     let h = filings::holidays(&st.db, l.ms[l.parent].id).await?;
-    let mut view = disclosure_json(&p, before.0, &d, &h);
-    view["rd_overused"] = rd_overused(&l, idx, &d.result);
+    let mut view = disclosure_json(&p, before.0, &d, &h, return_left(&l, &d.aware_on));
+    let upto: Vec<GroupDisclosure> = f.disclosures.iter().cloned().chain([d.clone()]).collect();
+    view["rd_overused"] = rd_overused(&st, &l, idx, &upto).await?;
+    // What the user saw: its rows and everything worked out from them and from the group's returns as they stood.
+    let revision = json!([&d.rows, &d.result, &d.lines, &d.balances]).to_string();
+    let revision = crate::crypto::hex(&crate::crypto::sha256(revision.as_bytes()));
+    view["revision"] = json!(revision);
     if q.preview {
         return Ok(Json(view));
     }
-    // Taxes paid by credits, losses or pre-grouping losses carried into later periods change without a difference.
+    if previewed.is_some_and(|x| x != revision) {
+        return Err(AppError::conflict("changed", "The disclosure no longer works out as previewed: preview it again"));
+    }
+    // Taxes paid by credits, losses, pre-grouping losses or R&D credits carried into later periods change without a
+    // difference.
     let changed = d.result.tax != before.0.tax
         || d.result.loss_created != before.0.loss_created
         || d.result.losses_after != before.0.losses_after
+        || d.result.rd_after != before.0.rd_after
         || d.balances != *before.1;
     if d.result.payable == before.0.payable && !changed {
         return Err(AppError::conflict("no_difference", "This disclosure changes nothing the FTA needs to know"));

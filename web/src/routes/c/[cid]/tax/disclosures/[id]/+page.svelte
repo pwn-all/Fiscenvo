@@ -35,8 +35,10 @@
 	const BOXES: Record<string, string[]> = {
 		vat: ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '2', '3', '4', '5', '6', '7', '9', '10'],
 		excise: ['1', '2', '3', '4', '5', '7'],
-		ct: ['taxable_income']
+		ct: ['taxable_income', 'losses_received']
 	};
+	// A Corporate Tax row corrects taxable income, or the Tax Losses received (less when the transferor corrected its return).
+	const boxLabel = (b: string) => (b === 'taxable_income' ? t('ct.income_before_losses') : b === 'losses_received' ? t('ctx.lt_received') : b);
 	// A Corporate Tax disclosure works the loss relief out again: the losses show next to the taxable income.
 	const CT_ROWS = [
 		['income_before_losses', 'ct.income_before_losses'],
@@ -255,7 +257,7 @@
 				</div>
 				{#each form.rows as r, i (i)}
 					<div class="grid {kind === 'ct' ? 'c2' : 'c3'} row-item">
-						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={r.box} options={BOXES[kind].map((b) => ({ value: b, label: b === 'taxable_income' ? t('ct.income_before_losses') : b }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
+						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={r.box} options={BOXES[kind].map((b) => ({ value: b, label: boxLabel(b) }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
 						<Field id="vd-amount-{i}" label={t('vd.amount')} bind:value={r.amount} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.amount`]} />
 						{#if kind !== 'ct'}<Field id="vd-tax-{i}" label={t('vd.tax')} bind:value={r.vat} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.vat`]} />{/if}
 						<div class="span3"><Field id="vd-note-{i}" label={t('vd.note')} bind:value={r.note} optional maxlength={300} readonly={!editable} error={errors[`rows.${i}.note`]} /></div>

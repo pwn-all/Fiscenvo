@@ -1280,7 +1280,9 @@ not those it carried in when filed. Losses given back keep the period they arose
 continuity failed passes none on. R&D tax credits follow the same path: a later return's disclosure uses the credits
 an earlier disclosure left it, so the credit it used beyond them is paid
 ([CORPORATE-TAX.md](CORPORATE-TAX.md#rd-tax-credit)). A disclosure that leaves less of a loss transferred to another
-company names that company (`transfers_reduced`): its own return needs a disclosure. Under Small Business Relief a
+company names that company (`transfers_reduced`) and is submitted though no tax changes: the other company's own
+disclosure takes the reduction off the losses it received (a row `losses_received`, negative). So is one that changes
+only the R&D credit carried forward or clawed back. Under Small Business Relief a
 period still neither uses nor creates losses (Art.
 21(2)(d)). A Tax Group's return is disclosed on the group's page the same way, member by member, with the members'
 pre-grouping losses ([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)).

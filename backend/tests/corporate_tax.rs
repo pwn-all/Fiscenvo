@@ -1477,3 +1477,118 @@ async fn download(b: &Browser, path: &str) -> Vec<u8> {
     assert_eq!(res.status(), 200, "{path}");
     axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()
 }
+
+/// A company with a pre-approved R&D Project (Cabinet Decision 215/2025 Art. 3(1)(b)); returns its API base path and the
+/// project.
+async fn rd_company(b: &mut Browser, name: &str) -> (String, String) {
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(b, name, calendar).await;
+    let me = b.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+    let project = json!({ "name": "Solid-state cells", "billing": "non_billable", "members": [{ "user_id": me, "cost_rate": "500" }],
+                          "rd": { "council_ref": "ERDC-2026-0042", "approved_on": "2026-02-01" } });
+    let pid = b.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].as_str().unwrap().to_string();
+    (base, pid)
+}
+
+/// A return's answers claiming R&D Tax Credit on `consumables` of project `pid` with 2 R&D Staff, audited.
+fn rd_claim(pid: &str, consumables: &str) -> Value {
+    json!({ "adjustments": {}, "ct": { "audited": true,
+            "rd": { "staff": "2", "projects": [{ "project_id": pid, "consumables": consumables }] } } })
+}
+
+/// Approves the return at `ct` and marks it filed on `on`.
+async fn file(b: &mut Browser, ct: &str, on: &str) {
+    approve(b, ct).await;
+    b.ok("POST", &format!("{ct}/mark-filed"), Some(json!({ "reference": format!("CT-{on}"), "filed_at": on }))).await;
+}
+
+/// An error of a filed return whose R&D credit carried in a disclosure of an earlier return since reduced costs the tax
+/// that credit no longer pays (Executive Regulation of the Tax Procedures Law, Art. 10(1)): 2026 (500,000, tax 11,250)
+/// claims 90,000 and carries 78,750; 2027 (500,000) uses 11,250 of it; 2026 corrected by +750,000 uses 78,750 itself
+/// and leaves 2027 exactly the 11,250 it used. 200,000 more in 2027 is 18,000 more tax no credit pays: above AED 10,000,
+/// a voluntary disclosure, not the 2028 return.
+#[tokio::test]
+async fn an_error_of_a_return_a_disclosure_left_less_credit_costs_its_tax() {
+    let Some(mut ceo) = owner("ct-err-rd").await else { return };
+    let (base, pid) = rd_company(&mut ceo, "Falcon Labs LLC").await;
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    for y in [2026, 2027] {
+        let sales = journal(&format!("{y}-03-15"), "1010", "4000", "500000");
+        ceo.ok("POST", &format!("{base}/ledger/journals"), Some(sales)).await;
+    }
+    ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "600000"))).await;
+    file(&mut ceo, &ct(2026), "2026-12-01").await;
+    let f = ceo.ok("GET", &ct(2027), None).await;
+    assert_eq!((f["ct"]["rd"]["used"].as_str(), f["ct"]["payable"].as_str()), (Some("11250.00"), Some("0.00")));
+    file(&mut ceo, &ct(2027), "2026-12-02").await;
+    let vd = disclose(&mut ceo, &base, &ct(2026), "750000", "2026-12-03").await;
+    assert_eq!(vd["after"]["rd"]["carried_forward"], "11250.00", "{}", vd["after"]["rd"]);
+    assert_eq!(vd["rd_overused"], json!([]));
+    let errors = json!({ "adjustments": {}, "ct": {}, "ct_errors": [{ "period": "2027-01-01", "increase": "200000",
+                                                                      "description": "Sales left out" }] });
+    let f = ceo.ok("PUT", &ct(2028), Some(errors)).await;
+    let periods = &f["ct"]["prior_period_errors"]["periods"];
+    assert_eq!(periods[0]["tax_impact"], "18000.00", "{periods}");
+    assert!(has_check(&f, "ct_correction_needs_voluntary_disclosure"), "{}", f["checks"]);
+}
+
+/// R&D credit a later filed return used beyond what a disclosure leaves it counts what a period between uses that was
+/// never approved, worked out from its books (CD 215/2025 Art. 6): 2026 (nil) claims 75,000; 2027 (875,000, tax 45,000,
+/// not approved) uses 45,000; 2028 (1,375,000), filed, uses the 30,000 left. 2026 corrected by +675,000 uses 27,000 of
+/// its credit itself: 48,000 is left, 3,000 after 2027, so 2028 used 27,000 more than it has.
+#[tokio::test]
+async fn rd_overuse_counts_a_period_never_approved_between() {
+    let Some(mut ceo) = owner("ct-rd-gap").await else { return };
+    let (base, pid) = rd_company(&mut ceo, "Falcon Labs LLC").await;
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    for (date, amount) in [("2027-03-15", "875000"), ("2028-03-15", "1375000")] {
+        ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, "1010", "4000", amount))).await;
+    }
+    ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "500000"))).await;
+    file(&mut ceo, &ct(2026), "2026-12-01").await;
+    let f = ceo.ok("GET", &ct(2028), None).await;
+    let rd = &f["ct"]["rd"];
+    assert_eq!((rd["brought_forward"].as_str(), rd["used"].as_str()), (Some("30000.00"), Some("30000.00")), "{rd}");
+    file(&mut ceo, &ct(2028), "2026-12-02").await;
+    let body = json!({ "rows": [{ "box": "taxable_income", "amount": "675000" }], "reason": "Sales left out",
+                       "aware_on": "2026-12-03" });
+    let vd = ceo.ok("POST", &format!("{}/disclosures", ct(2026)), Some(body)).await;
+    assert_eq!(vd["after"]["rd"]["carried_forward"], "48000.00", "{}", vd["after"]["rd"]);
+    assert_eq!(vd["rd_overused"], json!([{ "period_start": "2028-01-01", "amount": "27000.00" }]));
+}
+
+/// The shareholder register tests the R&D credits from the last claim even when all of them were used (MD 24/2026
+/// Art. 5(1)): 2026 (1,375,000, tax 90,000) uses all of its 90,000; 60% changes hands in June 2027, so 2027, filed with
+/// no credit carried in, records that continuity failed; 2026 corrected by -600,000 then leaves 54,000, which 2027's own
+/// disclosure does not use.
+#[tokio::test]
+async fn a_credit_restored_later_does_not_pass_a_period_whose_register_failed() {
+    let Some(mut ceo) = owner("ct-rd-reg").await else { return };
+    let (base, pid) = rd_company(&mut ceo, "Falcon Labs LLC").await;
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    for y in [2026, 2027] {
+        let sales = journal(&format!("{y}-03-15"), "1010", "4000", "1375000");
+        ceo.ok("POST", &format!("{base}/ledger/journals"), Some(sales)).await;
+    }
+    let holders = format!("{base}/registers/shareholders");
+    let holder = |name: &str, percent: &str| json!({ "name": name, "kind": "natural", "percent": percent });
+    ceo.ok("PUT", &holders, Some(json!({ "effective_on": "2026-01-01", "people": [holder("Aisha", "100")] }))).await;
+    let changed = json!({ "effective_on": "2027-06-01", "people": [holder("Aisha", "40"), holder("Omar", "60")] });
+    ceo.ok("PUT", &holders, Some(changed)).await;
+    ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "600000"))).await;
+    file(&mut ceo, &ct(2026), "2026-12-01").await;
+    let f = ceo.ok("GET", &ct(2027), None).await;
+    assert_eq!(f["ct"]["rd"]["carried_lost"], "continuity", "{}", f["ct"]["rd"]);
+    file(&mut ceo, &ct(2027), "2026-12-02").await;
+    let vd = disclose(&mut ceo, &base, &ct(2026), "-600000", "2026-12-03").await;
+    assert_eq!(vd["after"]["rd"]["carried_forward"], "54000.00", "{}", vd["after"]["rd"]);
+    let body = json!({ "rows": [{ "box": "taxable_income", "amount": "0" }], "reason": "R&D credit restored",
+                       "aware_on": "2026-12-04" });
+    let vd = ceo.ok("POST", &format!("{}/disclosures", ct(2027)), Some(body)).await;
+    assert_eq!(
+        (vd["after"]["payable"].as_str(), vd["difference"].as_str()),
+        (Some("90000.00"), Some("0.00")),
+        "{}",
+        vd["after"]["rd"]
+    );
+}
