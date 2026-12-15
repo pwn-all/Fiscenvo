@@ -445,7 +445,10 @@ async fn expenses_filings_email_and_ai() {
     );
 
     // --- Reminders: one email per stage, never twice ---------------------------------------------------------
-    let first = filings::send_reminders(&state).await.unwrap();
+    // Counted for this company only: the other tests' companies share the database and the run.
+    let mine = "SELECT count(*) FROM reminder_log WHERE company_id = $1::uuid";
+    filings::send_reminders(&state).await.unwrap();
+    let first: i64 = sqlx::query_scalar(mine).bind(&cid).fetch_one(&db).await.unwrap();
     let expected = ["vat", "ct"]
         .iter()
         .flat_map(|kind| {
@@ -463,8 +466,10 @@ async fn expenses_filings_email_and_ai() {
             out
         })
         .count();
-    assert!(first >= expected, "sent {first}, expected at least {expected} for this company");
-    assert_eq!(filings::send_reminders(&state).await.unwrap(), 0, "each stage is sent once");
+    assert!(first as usize >= expected, "sent {first}, expected at least {expected} for this company");
+    filings::send_reminders(&state).await.unwrap();
+    let again: i64 = sqlx::query_scalar(mine).bind(&cid).fetch_one(&db).await.unwrap();
+    assert_eq!(again, first, "each stage is sent once");
 }
 
 /// Idempotency keys the fake integrator received.
