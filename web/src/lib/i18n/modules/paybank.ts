@@ -89,7 +89,10 @@ export const en = {
 	'err.bank_file_busy': 'This pay run is being sent to the bank or checked. Try again in a moment.',
 	'err.bank_file_unconfirmed': 'The bank has no record of this file yet. Try again in a few minutes.',
 	'err.bank_not_configured': 'Choose the bank connection and the account in Payroll → WPS settings → Through the bank.',
-	'err.nothing_to_pay': 'This run pays nobody.'
+	'err.nothing_to_pay': 'This run pays nobody.',
+	'pbk.sif_downloaded': 'This pay run’s WPS file was downloaded ({date}): pay the salaries with that file and mark the run paid. It is not sent through the bank as well, so it is never paid twice.',
+	'err.sif_downloaded': 'This pay run’s WPS file was downloaded, so it may be paid with that file: it is not sent through the bank as well.',
+	'err.bank_file_sent': 'This pay run was sent through the bank: no WPS file for it, so it is never paid twice.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -182,5 +185,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.bank_file_busy': 'يتم إرسال مسير الرواتب هذا إلى البنك أو يتم التحقق منه. يرجى المحاولة مرة أخرى بعد قليل.',
 	'err.bank_file_unconfirmed': 'لا يوجد لدى البنك أي سجل لهذا الملف حتى الآن. يرجى المحاولة مرة أخرى بعد بضع دقائق.',
 	'err.bank_not_configured': 'اختر الارتباط المصرفي والحساب في «الرواتب» → «إعدادات نظام حماية الأجور» → «عبر البنك».',
-	'err.nothing_to_pay': 'هذه العملية لا تدفع رواتب لأي شخص.'
+	'err.nothing_to_pay': 'هذه العملية لا تدفع رواتب لأي شخص.',
+	'pbk.sif_downloaded': 'This pay run’s WPS file was downloaded ({date}): pay the salaries with that file and mark the run paid. It is not sent through the bank as well, so it is never paid twice.',
+	'err.sif_downloaded': 'This pay run’s WPS file was downloaded, so it may be paid with that file: it is not sent through the bank as well.',
+	'err.bank_file_sent': 'This pay run was sent through the bank: no WPS file for it, so it is never paid twice.'
 };

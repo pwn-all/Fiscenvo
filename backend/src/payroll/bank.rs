@@ -10,8 +10,10 @@
 //! automation or the assistant (no tool; automation only asks how a file is doing), a confirmation that names the
 //! bank's test environment or a live bank and must still match when sent, one instruction per run at a time. An
 //! instruction's id is the idempotency key the bridge derives the bank's reference from; after a lost answer the
-//! bank is asked first, and the same instruction goes again only when the bank has nothing under that key. The
-//! audit log holds ids only.
+//! bank is asked first, and the same instruction goes again only when the bank has nothing under that key (a restored
+//! backup keeps it, and a new connection to the same bank account takes the file over). The run's WPS file and its
+//! bank file exclude each other, and recording its payment waits for the bank calls (the run's lease). The audit log
+//! holds ids only.
 use std::collections::{BTreeMap, HashSet};
 
 use axum::extract::{Path, State};
@@ -23,7 +25,9 @@ use sqlx::Row;
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{Employee, Run, digits, load_employees, load_run, load_settings, sif, uae_now, update_settings};
+use super::{
+    Employee, Run, digits, load_employees, load_run, load_settings, sif, uae_now, update_settings, wps_account,
+};
 use crate::access::Area;
 use crate::bankfeeds::{self, Offer};
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
@@ -66,6 +70,12 @@ pub struct Settings {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct FileData {
+    /// The idempotency key the bank knows the file by, when it is not the row's id: a restored backup renews ids and
+    /// keeps the old one here (`backup::apply_rows`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    key: String,
+    /// The bank connection it went through; another of the same provider, kind of bank and account takes over when
+    /// that one is gone (the bank connected again, a restored backup).
     connection: Uuid,
     provider: String,
     account: String,
@@ -99,8 +109,20 @@ struct BankFile {
     data: FileData,
 }
 
-fn busy() -> AppError {
+pub(super) fn busy() -> AppError {
     AppError::conflict("bank_file_busy", "This run is being sent to the bank or checked; try again in a moment")
+}
+
+/// The run's lease: sending its file, asking about it, downloading its WPS file and recording its payment take it, so
+/// none of them acts on a run another is changing (it could be paid twice).
+pub(super) async fn lease(st: &AppState, run: Uuid) -> AppResult<crate::Lease> {
+    crate::try_lock(&st.db, &format!("payroll-bank:{run}")).await?.ok_or_else(busy)
+}
+
+impl BankFile {
+    fn key(&self) -> String {
+        if self.data.key.is_empty() { self.id.to_string() } else { self.data.key.clone() }
+    }
 }
 
 fn not_configured() -> AppError {
@@ -359,7 +381,10 @@ async fn latest(st: &AppState, ctx: &CompanyCtx, run: Uuid) -> AppResult<Option<
     .transpose()
 }
 
+/// Writes the file back under the company key this request holds (`begin`: never across a key rotation, whose data
+/// would be unreadable); refused, the file stays as stored, to ask the bank about again.
 async fn save(st: &AppState, ctx: &CompanyCtx, f: &BankFile) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
         "UPDATE payroll_bank_files SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
     )
@@ -367,9 +392,39 @@ async fn save(st: &AppState, ctx: &CompanyCtx, f: &BankFile) -> AppResult<()> {
     .bind(ctx.id)
     .bind(&f.status)
     .bind(seal_doc(&ctx.dek, AAD, f.id, &f.data))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
+}
+
+/// Audits what the bank's answer changed of a file: ids and the status words only.
+async fn audit_status(st: &AppState, ctx: &CompanyCtx, run: Uuid, f: &BankFile, was: &str) {
+    if f.status != was {
+        let details = json!({ "run_id": run, "file_id": f.id, "status": f.status, "from": was });
+        ctx.audit(&st.db, "payroll.bank_file_status", details).await;
+    }
+}
+
+/// Whether the bank has, or may have, a file of the run (one not rejected).
+pub(super) async fn with_bank(st: &AppState, ctx: &CompanyCtx, run: Uuid) -> AppResult<bool> {
+    Ok(latest(st, ctx, run).await?.is_some_and(|f| f.status != "rejected"))
+}
+
+/// The connection a sent file goes on through: its own while it takes salary files, else one of the same provider and
+/// kind of bank (sandbox or live) that lists its account. The file keeps its key, so the bank knows it as before.
+async fn route(st: &AppState, ctx: &CompanyCtx, f: &mut BankFile) -> AppResult<Offer> {
+    let d = &f.data;
+    let fits = |o: &Offer| o.offers("payroll_files") && o.provider == d.provider && o.sandbox == d.sandbox;
+    let offers = bankfeeds::offers(st, ctx).await?;
+    let offer = match offers.iter().find(|o| o.feed == d.connection && fits(o)) {
+        Some(o) => o,
+        None => offers.iter().find(|o| fits(o) && o.accounts.iter().any(|a| a.0 == d.account)).ok_or_else(|| {
+            AppError::conflict("not_supported", "No bank connection reaches this file's bank account now")
+        })?,
+    };
+    f.data.connection = offer.feed;
+    Ok(offer.clone())
 }
 
 /// A file as the run shows it: rows of the bank's records named by the run's lines (the SIF's order).
@@ -437,7 +492,7 @@ async fn submit(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     st.guard.hit(&format!("payroll-bank:{}", ctx.id), 30, 3600).await?;
-    let lease = crate::try_lock(&st.db, &format!("payroll-bank:{id}")).await?.ok_or_else(busy)?;
+    let lease = lease(&st, id).await?;
     let res = submit_locked(&st, &ctx, id, req).await;
     lease.release().await; // on errors too
     res.map(Json)
@@ -471,13 +526,12 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
     if let Some(mut f) = live {
         // Sent and not answered: the bank may have it all the same, so it is asked first. The same instruction (same
         // key, same kind of bank) goes again only when the bank has nothing under that key a while after it was sent.
-        let offer = confirmed(st, ctx, f.data.connection, &req.mode).await?;
-        if offer.sandbox != f.data.sandbox {
+        let offer = route(st, ctx, &mut f).await?;
+        if req.mode != if offer.sandbox { "sandbox" } else { "live" } {
             return Err(AppError::conflict("bank_mode_changed", "The bank connection changed; confirm again"));
         }
-        let key = json!({ "idempotency_key": f.id });
-        let v = bankfeeds::capability(st, ctx, f.data.connection, "payroll_files", "payroll_files/status", key, false)
-            .await?;
+        let key = json!({ "idempotency_key": f.key() });
+        let v = bankfeeds::capability(st, ctx, offer.feed, "payroll_files", "payroll_files/status", key, false).await?;
         if v["status"] == "not_found" && OffsetDateTime::now_utc() - f.sent_at >= Duration::minutes(FOLLOW_MINUTES) {
             sqlx::query("UPDATE payroll_bank_files SET sent_at = now() WHERE id = $1 AND company_id = $2")
                 .bind(f.id)
@@ -486,8 +540,10 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
                 .await?;
             return send(st, ctx, &run, f, false).await;
         }
+        let was = f.status.clone();
         apply(&mut f, &v);
         save(st, ctx, &f).await?;
+        audit_status(st, ctx, run.id, &f, &was).await;
         if f.status == "unknown" {
             return Err(AppError::conflict(
                 "bank_file_unconfirmed",
@@ -495,6 +551,13 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
             ));
         }
         return Ok(file_json(&run, &f));
+    }
+    if super::sif_downloaded(st, ctx, &run).await? {
+        return Err(AppError::conflict(
+            "sif_downloaded",
+            "This run's WPS file was downloaded, so it may be paid with that file: it is not sent through the bank as \
+             well. Pay it with the file and mark the run paid",
+        ));
     }
     let settings = load_settings(st, ctx).await?;
     if settings.validate().is_err() {
@@ -518,7 +581,7 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
     // What the bank checks too: an IBAN (or an exchange house's salary card) per line, nothing negative.
     let mut e = Errors::default();
     for (i, l) in run.data.lines.iter().enumerate() {
-        if !(v::is_iban(&l.iban) || digits(&l.iban, 14, 16)) {
+        if !wps_account(&l.iban) {
             e.add(format!("lines.{i}.iban"), "invalid_iban");
         }
         let (fixed, variable) = l.sif_amounts();
@@ -574,7 +637,7 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
 /// left removes it, and a refusal means nothing was paid.
 async fn send(st: &AppState, ctx: &CompanyCtx, run: &Run, mut f: BankFile, fresh: bool) -> AppResult<Value> {
     let d = &f.data;
-    let body = json!({ "idempotency_key": f.id, "account": d.account, "value_date": d.value_date, "purpose": d.purpose,
+    let body = json!({ "idempotency_key": f.key(), "account": d.account, "value_date": d.value_date, "purpose": d.purpose,
                        "file_name": d.file_name, "content": d.content });
     match bankfeeds::capability(st, ctx, d.connection, "payroll_files", "payroll_files", body, false).await {
         Ok(v) => apply(&mut f, &v),
@@ -589,7 +652,7 @@ async fn send(st: &AppState, ctx: &CompanyCtx, run: &Run, mut f: BankFile, fresh
             f.data.code = Some(code.into());
             f.data.checked_at = Some(rfc3339(OffsetDateTime::now_utc()));
         }
-        // It never left: nothing to keep.
+        // A first one that never left: nothing to keep. A copy the bank refused stays as it was; its attempt is audited.
         Err(e) => {
             if fresh {
                 sqlx::query("DELETE FROM payroll_bank_files WHERE id = $1 AND company_id = $2 AND status = 'unknown'")
@@ -597,6 +660,11 @@ async fn send(st: &AppState, ctx: &CompanyCtx, run: &Run, mut f: BankFile, fresh
                     .bind(ctx.id)
                     .execute(&st.db)
                     .await?;
+            } else if let AppError::Api { code, .. } = &e
+                && code.starts_with("bank_")
+            {
+                let details = json!({ "run_id": run.id, "file_id": f.id, "status": f.status, "refused": code });
+                ctx.audit(&st.db, "payroll.bank_file_sent", details).await;
             }
             return Err(e);
         }
@@ -613,7 +681,7 @@ async fn status(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     st.guard.hit(&format!("payroll-bank:{}", ctx.id), 30, 3600).await?;
-    let lease = crate::try_lock(&st.db, &format!("payroll-bank:{id}")).await?.ok_or_else(busy)?;
+    let lease = lease(&st, id).await?;
     let res = async {
         let run = load_run(&st, &ctx, id).await?;
         let f = latest(&st, &ctx, id).await?.ok_or_else(AppError::not_found)?;
@@ -629,9 +697,10 @@ async fn follow(st: &AppState, ctx: &CompanyCtx, run: &Run, mut f: BankFile) -> 
     if !matches!(f.status.as_str(), "unknown" | "processing") {
         return Ok(file_json(run, &f));
     }
-    let body = json!({ "idempotency_key": f.id });
-    let answer =
-        bankfeeds::capability(st, ctx, f.data.connection, "payroll_files", "payroll_files/status", body, false).await;
+    let body = json!({ "idempotency_key": f.key() });
+    let feed = route(st, ctx, &mut f).await?.feed;
+    let answer = bankfeeds::capability(st, ctx, feed, "payroll_files", "payroll_files/status", body, false).await;
+    let was = f.status.clone();
     let mut out = match answer {
         Ok(v) => {
             apply(&mut f, &v);
@@ -645,6 +714,7 @@ async fn follow(st: &AppState, ctx: &CompanyCtx, run: &Run, mut f: BankFile) -> 
         Err(e) => return Err(e),
     };
     save(st, ctx, &f).await?;
+    audit_status(st, ctx, run.id, &f, &was).await;
     let mut j = file_json(run, &f);
     if !out.is_null() {
         j["error"] = out.take();

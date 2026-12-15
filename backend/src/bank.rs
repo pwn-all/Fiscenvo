@@ -1708,21 +1708,27 @@ pub(crate) async fn feed_import(
             *partners.entry(r.clone()).or_default() += 1;
         }
     }
+    // Notified lines still waiting, by their own key: a statement line under the same id is that posting too.
+    let waiting: HashSet<Vec<u8>> = rows.iter().filter(|r| r.3 && !notified).map(|r| r.0.clone()).collect();
     // A paired line's other key is taken too (`alt`): a notification repeated after its statement adds nothing.
     let existing: HashSet<Vec<u8>> = rows.into_iter().flat_map(|(d, alt, ..)| std::iter::once(d).chain(alt)).collect();
     let mut seen = HashSet::new();
     let mut fresh: Vec<(&Line, &Vec<u8>)> = Vec::new();
     let mut fresh_refs = Vec::new();
     for ((l, k), r) in same.iter().zip(&keys).zip(&refkeys) {
-        if existing.contains(k) || !seen.insert(k.clone()) {
+        let own = waiting.contains(k);
+        if (existing.contains(k) && !own) || !seen.insert(k.clone()) {
             continue;
         }
-        if let Some(r) = r
-            && let Some(n) = partners.get_mut(r).filter(|n| **n > 0)
-            && pair(st, ctx, id, &l.line, k, r, notified).await?
-        {
-            *n -= 1;
+        let partner = r.as_ref().and_then(|r| partners.get_mut(r)).filter(|n| **n > 0);
+        if (own || partner.is_some()) && pair(st, ctx, id, &l.line, k, r.as_deref(), notified).await? {
+            if let Some(n) = partner {
+                *n -= 1;
+            }
             continue;
+        }
+        if own {
+            continue; // its notified line changed meanwhile: the next sync tries again
         }
         fresh.push((&l.line, k));
         fresh_refs.push(r.clone());
@@ -1746,17 +1752,18 @@ pub(crate) async fn feed_import(
 
 /// Pairs a feed line with the account's line from the other source that has the same bank reference and
 /// amount (`refkey`) and no partner yet; returns whether it did, so the line is not added. A statement line
-/// takes over a notified line: the line keeps its id, date, amount and reconciliation, and takes the
-/// statement's key, and its text and balance while not reconciled (a reconciled line's postings keep what
-/// they showed); it leaves its notification batch. A notified line arriving after its statement line is only recorded on it (`alt`). The
-/// row is locked, so a change meanwhile waits or fails on its version (409).
+/// takes over a notified line, first one under its own key (the bank gave both the same id): the line keeps its id,
+/// date, amount and reconciliation, and takes the statement's key, and its text and balance while not reconciled (a
+/// reconciled line's postings keep what they showed); it leaves its notification batch. A notified line arriving after
+/// its statement line is only recorded on it (`alt`). The row is locked, so a change meanwhile waits or fails on its
+/// version (409).
 async fn pair(
     st: &AppState,
     ctx: &CompanyCtx,
     account: Uuid,
     line: &Line,
     key: &[u8],
-    refkey: &[u8],
+    refkey: Option<&[u8]>,
     notified: bool,
 ) -> AppResult<bool> {
     let mut tx = ctx.begin(&st.db).await?;
@@ -1776,11 +1783,12 @@ async fn pair(
         return Ok(n == 1);
     }
     let row: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, data FROM bank_transactions WHERE account_id = $1 AND refkey = $2 AND provisional \
-         AND voided_at IS NULL ORDER BY date, created_at LIMIT 1 FOR UPDATE",
+        "SELECT id, data FROM bank_transactions WHERE account_id = $1 AND (refkey = $2 OR dedupe = $3) AND provisional \
+         AND voided_at IS NULL ORDER BY dedupe = $3 DESC, date, created_at LIMIT 1 FOR UPDATE",
     )
     .bind(account)
     .bind(refkey)
+    .bind(key)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((id, sealed)) = row else { return Ok(false) };
@@ -1798,8 +1806,8 @@ async fn pair(
     // Out of its notification batch: undoing that batch (to drop a notified line the statement never brought) must
     // not take the statement's line with it, which the next sync would not bring back past its overlap.
     sqlx::query(
-        "UPDATE bank_transactions SET dedupe = $2, alt = dedupe, provisional = false, import_id = NULL, data = $3, \
-         updated_at = clock_timestamp() WHERE id = $1",
+        "UPDATE bank_transactions SET dedupe = $2, alt = NULLIF(dedupe, $2), provisional = false, import_id = NULL, \
+         data = $3, updated_at = clock_timestamp() WHERE id = $1",
     )
     .bind(id)
     .bind(key)

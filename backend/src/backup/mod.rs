@@ -1023,8 +1023,15 @@ async fn apply_rows(
             let bytes = read(reader, &name).await?;
             for row in lines(&bytes) {
                 let mut row = Value::Object(row?);
+                let key = tables::KEYED.contains(&table).then(|| row.get("id").cloned()).flatten();
                 remap(&mut row, &ids);
                 let Value::Object(mut row) = row else { unreachable!() };
+                // The bank knows the instruction by the id it had (or its own key, when it came from a restore too).
+                if let (Some(key), Some(doc)) =
+                    (key, row.get_mut("data").and_then(|d| d.get_mut("json")).and_then(Value::as_object_mut))
+                {
+                    doc.entry("key").or_insert(key);
+                }
                 if table == "plugin_installs"
                     && skip_plugins.iter().any(|h| row.get("package_hash").and_then(Value::as_str) == Some(h))
                 {
@@ -1110,6 +1117,30 @@ async fn apply_rows(
     }
     tx.commit().await?;
     Ok(done)
+}
+
+/// Whether the company's audit log shows `action` for a record (`details.{field}` = `id`) made at `created_at`, or
+/// the record came with a full backup restored after it was made: the audit log stays on the server that wrote it
+/// (`tables::EXCLUDED`), so what it would tell of a restored record is unknown and counts as done.
+pub async fn logged_or_restored(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    action: &str,
+    field: &str,
+    id: Uuid,
+    created_at: OffsetDateTime,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND ((action = $2 AND details->>$3 = $4) \
+         OR (action = 'data.imported' AND details->>'format' = 'full' AND created_at > $5)))",
+    )
+    .bind(ctx.id)
+    .bind(action)
+    .bind(field)
+    .bind(id.to_string())
+    .bind(created_at)
+    .fetch_one(&st.db)
+    .await?)
 }
 
 fn invalid(table: &str) -> AppError {

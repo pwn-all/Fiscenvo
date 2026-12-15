@@ -488,7 +488,10 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the confirmation says whether it is the bank's **test environment** (no real money) or a **live** bank; tick the
    box and send. The run shows what the bank did (**Check status**; employees the bank did not pay are named). If
    the bank did not answer, **Send again** asks the bank first and sends the same file again only when the bank has
-   no record of it some minutes after it was sent. In **WPS**, **Check
+   no record of it some minutes after it was sent; it shows the account and the kind of bank the file first went
+   to. A run is paid either with its WPS file or through the bank, never both: once you download its WPS file it is
+   not sent through the bank (pay it with the file and mark it paid), and a run the bank has offers no WPS file. A
+   run restored from a backup counts as downloaded unless the bank already has it. In **WPS**, **Check
    now** shows the ministry's WPS status per month, and **Compare now** lists the workers the ministry has that are
    not employees here, employees it does not list, and different wages.
 
@@ -1411,10 +1414,11 @@ and admins, instead of the file:
    whether the connection is a **sandbox** (the bank's test environment, no real money) or **live**. If the bank did
    not confirm a supplier's IBAN as theirs, the confirmation lists the supplier: check the IBAN with them, then tick
    **I checked these IBANs with the suppliers**. A batch whose bank file you already downloaded is not sent through
-   the bank as well (it could be paid twice): mark it sent once you upload the file, or cancel it and make a new
-   batch.
+   the bank as well (it could be paid twice), nor is one restored from a backup before it went to the bank: mark it
+   sent once you upload the file, or cancel it and make a new batch.
 2. The batch is sent: each transfer shows the bank's answer. **Check status** asks again (it is also asked when
-   someone opens the company). A **rejected** payment puts its bills back among the bills to pay. If the bank did not
+   someone opens the company). A **rejected** payment puts its bills back among the bills to pay; when the bank
+   rejected every payment, bills a supplier's credit note covers are still settled by it. If the bank did not
    answer, the batch shows **Not confirmed**: check the status, or choose **Send again** (the bank never pays the
    same instruction twice).
 3. When the statement shows the payment, accept the bank line's suggestion as for a file.

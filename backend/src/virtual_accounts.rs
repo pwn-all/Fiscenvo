@@ -7,8 +7,8 @@
 //! - One live virtual account per customer (pending, active or closing: a unique index). Its number, IBAN and the
 //!   references of its statement's lines are sealed with the company key (`virtual_accounts.data`).
 //! - Opening and closing one is a change at the bank: owners and admins only, signed in or with a `full` API token
-//!   (`integrations::http_access`); the assistant has no tool for it. The row's id is the idempotency key, so a
-//!   retry is the same request at the bank. Accountants fetch its statement; whoever sees sales and the bank sees it.
+//!   (`integrations::http_access`); the assistant has no tool for it. The row's id is the idempotency key (a restored
+//!   backup keeps the old one, `VaData::key`), so a retry is the same request at the bank. Accountants fetch its statement; whoever sees sales and the bank sees it.
 //! - Audit rows carry ids only.
 
 use std::collections::HashMap;
@@ -64,6 +64,10 @@ struct VaData {
     reason: Option<String>,
     /// References of the bank's statement lines of it: bank lines naming one were paid through it.
     refs: Vec<String>,
+    /// The idempotency key the bank knows its opening by, when it is not the row's id: a restored backup renews ids
+    /// and keeps the old one here (`backup::apply_rows`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    key: String,
 }
 
 struct Va {
@@ -73,6 +77,12 @@ struct Va {
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
     data: VaData,
+}
+
+impl Va {
+    fn key(&self) -> String {
+        if self.data.key.is_empty() { self.id.to_string() } else { self.data.key.clone() }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +380,7 @@ fn code(e: &AppError) -> String {
 /// answer lost on the way, or one the app cannot read, leaves it pending: refreshing asks the bank with the same key.
 async fn send_create(st: &AppState, ctx: &CompanyCtx, va: &mut Va, feed: Uuid, name: &str) -> AppResult<()> {
     let body = json!({ "action": "create", "account": va.data.account, "reference": va.data.reference,
-                       "name": name.chars().take(105).collect::<String>(), "idempotency_key": va.id });
+                       "name": name.chars().take(105).collect::<String>(), "idempotency_key": va.key() });
     match bankfeeds::capability(st, ctx, feed, FEATURE, FEATURE, body, false).await.and_then(|v| apply(va, &v)) {
         Ok(_) => Ok(()),
         Err(AppError::Api { code: "bank_unavailable", .. }) => {
@@ -478,7 +488,7 @@ async fn refresh(
     let offer = route(&st, &ctx, &va).await?;
     match va.status.as_str() {
         "pending" => {
-            let body = json!({ "action": "status", "account": va.data.account, "idempotency_key": va.id });
+            let body = json!({ "action": "status", "account": va.data.account, "idempotency_key": va.key() });
             let v = bankfeeds::capability(&st, &ctx, offer.feed, FEATURE, FEATURE, body, false).await?;
             // Never received: sent again with the same key; refused now, it is no longer pending (a busy connection or
             // the bank's limit refused nothing: it stays pending for the next refresh).
@@ -503,7 +513,7 @@ async fn refresh(
 async fn send_close(st: &AppState, ctx: &CompanyCtx, va: &mut Va, feed: Uuid) -> AppResult<()> {
     let number = va.data.number.clone().ok_or_else(|| AppError::conflict("virtual_account_pending", "Not open yet"))?;
     let body = json!({ "action": "close", "account": va.data.account, "id": number,
-                       "idempotency_key": format!("{}:close", va.id) });
+                       "idempotency_key": format!("{}:close", va.key()) });
     match bankfeeds::capability(st, ctx, feed, FEATURE, FEATURE, body, false)
         .await
         .map(|v| answer(&v).map(|a| a.status))
