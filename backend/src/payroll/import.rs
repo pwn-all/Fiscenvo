@@ -376,7 +376,12 @@ pub async fn import_register(
     }
 
     let (id, data) = (Uuid::now_v7(), RunData { lines, source: Some("imported".into()), ..Default::default() });
-    let mut tx = ctx.begin(&st.db).await?;
+    // Serialise with attendance applications, including a new register with no draft row to lock.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    let covered = data.lines.iter().map(|l| (l.employee_id, start)).collect();
+    for other in super::load_runs(&st, &ctx).await?.iter().filter(|r| r.month > start) {
+        super::check_attendance(&other.data.lines, &covered)?;
+    }
     for x in new_employees {
         sqlx::query("INSERT INTO employees (id, company_id, data) VALUES ($1, $2, $3)")
             .bind(x.id)

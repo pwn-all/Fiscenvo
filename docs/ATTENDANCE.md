@@ -277,7 +277,9 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
   that pay overtime a month late. Applying locks every run of the company while the timesheets are
   claimed, so two runs applied at once never take one timesheet, and reopening it waits.
 - **Imported runs** keep the pay of the payroll system they came from (already net of its unpaid leave):
-  they get no suggestions, and applying is refused (`409 imported_run`). Add attendance in that system.
+  they get no suggestions, and applying is refused (`409 imported_run`). Each imported employee's month
+  is covered even if the local timesheet is approved later. Other months remain eligible for arrears.
+  If a later run already includes that attendance, the import fails with `409 attendance_in_run`.
 - **WPS stays correct.**
   - Overtime is variable income.
   - Unpaid days reduce the fixed income pro rata and appear in the SIF's unpaid leave field.

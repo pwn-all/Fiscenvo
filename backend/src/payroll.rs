@@ -8,6 +8,8 @@
 //! - Gratuity (Federal Decree-Law No. 33 of 2021, Art. 51): last basic wage; 21 days per year for the
 //!   first five years and 30 days per further year; part-years pro rata; nothing before one year;
 //!   unpaid absence excluded; capped at two years' wage; a day's wage is the monthly basic / 30.
+use std::collections::HashSet;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -923,6 +925,25 @@ fn imported(run: &Run) -> bool {
     run.data.source.as_deref() == Some("imported")
 }
 
+/// The sealed register covers each employee's month, even if a local timesheet is approved later.
+fn imported_months(runs: &[Run]) -> HashSet<(Uuid, Date)> {
+    runs.iter().filter(|r| imported(r)).flat_map(|r| r.data.lines.iter().map(|l| (l.employee_id, r.month))).collect()
+}
+
+fn check_attendance(lines: &[RunLine], covered: &HashSet<(Uuid, Date)>) -> AppResult<()> {
+    for l in lines {
+        if let Some(a) = &l.attendance
+            && a.months.iter().filter_map(|m| parse_month(m)).any(|m| covered.contains(&(l.employee_id, m)))
+        {
+            return Err(AppError::conflict(
+                "attendance_in_run",
+                "A register and another pay run cover the same attendance. Remove the duplicate timesheet first.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Per employee of a draft run, what their approved timesheets up to the run's month suggest, leaving out the
 /// timesheets another of `runs` took. Nothing is added until an admin applies it.
 async fn attendance_suggestions(
@@ -935,7 +956,8 @@ async fn attendance_suggestions(
     if sheets.is_empty() {
         return Ok(Vec::new());
     }
-    let taken: Vec<Uuid> = runs
+    let covered = imported_months(runs);
+    let taken: HashSet<Uuid> = runs
         .iter()
         .filter(|r| r.id != run.id)
         .flat_map(|r| r.data.lines.iter().filter_map(|l| l.attendance.as_ref()).flat_map(|a| a.timesheets.clone()))
@@ -945,8 +967,14 @@ async fn attendance_suggestions(
         .lines
         .iter()
         .filter_map(|l| {
-            let mine: Vec<&crate::attendance::Sheet> =
-                sheets.iter().filter(|s| s.employee_id == l.employee_id && !taken.contains(&s.id)).collect();
+            let mine: Vec<&crate::attendance::Sheet> = sheets
+                .iter()
+                .filter(|s| {
+                    s.employee_id == l.employee_id
+                        && !taken.contains(&s.id)
+                        && !covered.contains(&(s.employee_id, s.month))
+                })
+                .collect();
             (!mine.is_empty()).then(|| (l.employee_id, suggest(l, &mine, &rates)))
         })
         .collect())
@@ -1212,6 +1240,14 @@ async fn approve_run(
         .await?;
     let runs = load_runs(st, ctx).await?;
     let employees = load_employees(st, ctx).await?;
+    if imported(&run) {
+        let covered = imported_months(std::slice::from_ref(&run));
+        for other in &runs {
+            check_attendance(&other.data.lines, &covered)?;
+        }
+    } else {
+        check_attendance(&run.data.lines, &imported_months(&runs))?;
+    }
     for other in runs.iter().filter(|r| r.status != "draft" && r.id != run.id) {
         if overlaps_salary(other, &run.data) {
             return Err(AppError::conflict("salary_paid_by_run", "The regular run already covers these salary days"));

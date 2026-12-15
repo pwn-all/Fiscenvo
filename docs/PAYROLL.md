@@ -467,6 +467,9 @@ state it was read in: if an import replaced the draft meanwhile, the action fail
 need the Owner or Admin role and are recorded in the audit log (`payroll.imported`,
 `payroll.import_presets_saved`).
 
+Each imported row covers that employee's attendance for the register month. Reconcile timesheets in
+the external payroll system before importing. Other employees and months remain eligible for arrears.
+
 The register's deductions and employer costs are aggregate amounts, including any external pension
 contributions. Saving edits to an imported draft keeps those amounts without calculating local pension or
 savings-scheme contributions on top. The aggregate alone cannot identify individual fund contributions.

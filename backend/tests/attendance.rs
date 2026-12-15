@@ -774,4 +774,23 @@ async fn attendance_integrity() {
     let (status, err) =
         ceo.call("POST", &format!("{base}/payroll/runs/{}/attendance", id(&imported)), Some(apply)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("imported_run")));
+
+    // The register covers September even when its sheet is approved later. August is genuine arrears.
+    let row = json!({ "person_id": "2002", "basic": "6000", "housing": "2700", "leave_days": 1 });
+    ceo.ok("POST", &format!("{base}/payroll/import"), Some(json!({ "month": "2026-09", "rows": [row] }))).await;
+    for month in ["2026-08", "2026-09"] {
+        ceo.ok("POST", &approve_path, Some(json!({ "month": month }))).await;
+    }
+    // Use a fresh run whichever concurrent request won October.
+    let run = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({"month":"2027-01"}))).await;
+    let karim = run["attendance"].as_array().unwrap().iter().find(|s| s["employee_id"] == *e_karim).unwrap();
+    let months = karim["suggested"]["months"].as_array().unwrap();
+    assert!(months.contains(&json!("2026-08")) && !months.contains(&json!("2026-09")), "{months:?}");
+    let path = format!("{base}/payroll/runs/{}/attendance", id(&run));
+    let applied = ceo.ok("POST", &path, Some(json!({ "employee_ids": [e_karim] }))).await;
+    let karim = applied["lines"].as_array().unwrap().iter().find(|l| l["employee_id"] == *e_karim).unwrap();
+    assert_eq!(karim["attendance"]["months"].as_array(), Some(months));
+    let august = json!({ "month": "2026-08", "rows": [{ "person_id": "2002", "basic": "6000" }] });
+    let (status, err) = ceo.call("POST", &format!("{base}/payroll/import"), Some(august)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("attendance_in_run")));
 }
