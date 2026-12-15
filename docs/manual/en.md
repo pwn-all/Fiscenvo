@@ -706,7 +706,8 @@ same VAT group as us** on the customer), exempt financial services, and the airl
 e-invoices: Fiscenvo marks them when you issue them (or choose the reason under **More options → E-invoicing**)
 and does not send them. You can still choose **Send voluntarily** on the invoice. If your company is a member of
 a VAT group, tick **We are a member of a VAT group** in the company profile and enter your own Corporate Tax TRN:
-your TIN comes from it, not from the group's TRN.
+your TIN comes from it, not from the group's TRN. Until the group is set up under **Consolidation**, a sale to a
+customer with the group's TRN is then issued out of scope as a sale inside the group.
 
 **When your registered details change** (name, address, licence, TRN, VAT group), report the change to the FTA
 in EmaraTax within 20 business days and tell your provider within 5 business days of the FTA confirming it.
@@ -816,7 +817,9 @@ declarations and verified registration are on its record, as when you issue one 
 warned in the VAT return instead); metal scrap, declared supply by supply, is then recorded by hand with its
 declaration date. Record by hand too a document whose amount due the customer rounded or reduced by a payment it
 already made, and one from another member of your VAT group that charges VAT (a supply inside the group is not
-subject to VAT; one without VAT is booked like the invoices you issue inside the group). The
+subject to VAT; one without VAT is booked like the invoices you issue inside the group). Another member is known by
+the group's TRN or its own on the document, also when its customer record has no TRN, and so is its credit note of
+an invoice dated in the group, even one booked before the group was set up here. The
 dashboard reminds you 30 days before any self-billing agreement ends; on the supplier's side you can also record
 the agreement's last day and whether it covers credit notes (**Self-billing agreement**).
 
@@ -1851,7 +1854,8 @@ Box 1a to 1g adjustments (bad debt relief) go into the template as positive numb
 Fiscenvo refuses a file that is not this template, or a template whose layout EmaraTax has changed, rather than fill
 the wrong cells: download the template again or type the figures in.
 
-If your company uses an FTA-approved tax integrator, an admin sets it in **Settings → Tax & filing**.
+If your company uses an FTA-approved tax integrator, an admin sets it in **Settings → Tax & filing** (an installed
+filing plugin allowed to file is listed there too).
 Then **Submit to tax integrator** sends the approved figures, and the integrator's answer updates the
 status. A **filing plugin**'s answer is only shown: when it reports the return filed, an owner or admin chooses
 **Confirm filed**, which opens **Mark as filed** with the plugin's reference, so the figures are checked as for any
@@ -2032,8 +2036,9 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
    penalty is marked *Estimate*.
 4. An owner or admin approves it (after a confirmation; changes not saved yet are saved first), you file it on
    EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then choose **Record as submitted** with the
-   EmaraTax reference (a disclosure changed after approval is saved and approved again first; one another member
-   changed and approved again meanwhile is shown again to review instead). It is final from then on: its tax is due
+   EmaraTax reference and the day it was submitted, which shows the penalty for that day before you confirm (an
+   earlier day may fall under the earlier rule; a disclosure changed after approval is saved and approved again
+   first; one another member changed and approved again meanwhile is shown again to review instead). It is final from then on: its tax is due
    20 business days later and appears in the FTA account under its reference, the penalty is booked on 7370 Tax
    penalties, and a later return cannot correct the same box again. An estimated penalty can still take the
    assessment's day once it arrives (**Record the assessment**): the rest of the penalty is booked that day.
