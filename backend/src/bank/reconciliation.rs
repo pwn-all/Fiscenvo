@@ -75,20 +75,28 @@ pub(super) async fn ensure_open_in(
     account: Uuid,
     date: Date,
 ) -> AppResult<()> {
-    let until: Option<Date> = sqlx::query_scalar(
-        "SELECT max(statement_date) FROM bank_reconciliations WHERE company_id = $1 AND account_id = $2 AND status = 'locked'",
-    )
-    .bind(ctx.id)
-    .bind(account)
-    .fetch_one(db)
-    .await?;
-    if until.is_some_and(|u| date <= u) {
+    if locked_until(db, ctx, account).await?.is_some_and(|u| date <= u) {
         return Err(AppError::conflict(
             "reconciliation_locked",
             "A signed-off bank reconciliation covers this date: an owner reopens it first",
         ));
     }
     Ok(())
+}
+
+/// The last day a signed-off reconciliation of the account covers, if any.
+pub(super) async fn locked_until(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    account: Uuid,
+) -> AppResult<Option<Date>> {
+    Ok(sqlx::query_scalar(
+        "SELECT max(statement_date) FROM bank_reconciliations WHERE company_id = $1 AND account_id = $2 AND status = 'locked'",
+    )
+    .bind(ctx.id)
+    .bind(account)
+    .fetch_one(db)
+    .await?)
 }
 
 /// The reconciliation of account `id` as at `date` (AED accounts: the ledger is in dirhams).
@@ -143,8 +151,16 @@ async fn compute(
             continue;
         }
         ledger_balance += amount;
-        let linked =
-            p.source_id.and_then(|i| stands.get(&i)).is_some_and(|v| v.iter().any(|(d, exact)| !exact || *d == p.date));
+        // Two cheques against the same invoice can clear on the same day. Only the payment
+        // carrying this statement line is reconciled, even on the cash basis.
+        let clearing = p.lines.iter().filter(|l| l.account == code).find_map(|l| l.bank_line);
+        let linked = match clearing {
+            Some(line) => stands.contains_key(&line),
+            None => p
+                .source_id
+                .and_then(|i| stands.get(&i))
+                .is_some_and(|v| v.iter().any(|(d, exact)| !exact || *d == p.date)),
+        };
         let leg = p.source == "bank"
             && legs.iter().any(|(other, aed, d)| {
                 (p.date - *d).whole_days().abs() <= 5

@@ -33,7 +33,10 @@ session closes), 8000 Corporate Tax. Each bank account of the bank module has it
 …, [BANK.md](BANK.md#ledger)), part of the chart under its name. Admins add custom 4-digit accounts (on a
 code the chart does not show, a bank account's included); the first digit fixes the type (1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
 A purchase (or each of its lines) can book its cost on a custom expense account instead of its category's
-([PURCHASING.md](PURCHASING.md#lines)).
+([PURCHASING.md](PURCHASING.md#lines)), and each invoice line its revenue on an income account of its own (B116: the
+item's sales account by default, else 4000). Income and expense lines carry the tracking dimension values of their
+document line (branch, cost centre, department), and every report can be filtered or split into columns by them
+([DIMENSIONS.md](DIMENSIONS.md)).
 
 ### Accounts reserved for a role
 
@@ -77,10 +80,11 @@ books each change on its day, accrual basis, source `input_vat`: VAT taken back 
 after its due date, or after the supplier's write-off notice, moves from 1300 to 1310 Input VAT suspended (the company's
 code of it), and back as the bill is paid; VAT the cash limit takes from a supply after its tax point, or gives back to
 it, moves between 1300 and the purchase's cost (its first line's account; for a capital purchase its expense account,
-since the fixed asset register keeps the cost of the tax point and 1500 stays equal to it). The entries are derived from
-the bill's payments every time, like all others: recording, changing or removing a payment or a notice moves them, and
-is refused when one dated in a closed period would change (`409 period_locked`). On the cash basis a bill's input VAT
-reaches 1300 only as it is paid, so nothing is booked there and the return lists the changes as entered.
+since the fixed asset register keeps the cost of the tax point and 1500 stays equal to it). The ledger derives these entries
+from the bill's payments and notices. A change that affects a closed date returns `409 period_locked`. Entries count
+separately on each basis, including two identical transfers on the same day. For residual VAT, the adjustment uses
+the amount recovered in the original VAT period. On the cash basis, input VAT reaches 1300 only on payment, so
+the return lists these adjustments as entered and the ledger makes no separate entry.
 
 **Adding a default account** is one row in `ROLE_ACCOUNTS` (reserved code, name, type) and nothing else: its code at
 least ten from every other row's (the unit test `role_codes_stay_apart` checks it), so its ten codes are its own and
@@ -217,18 +221,21 @@ applied credit books nothing. Payments recorded before rates were kept have none
 the document's rate as before.
 
 **Revaluation runs** (`POST /ledger/fx-revaluations`, Accounting → Settings → Exchange revaluation) restate, at the end
-of a day, what the books hold in other currencies (IAS 21.23 monetary items): open invoices and credit notes (1100) and
-open bills and supplier credit notes (2000) at their document's rate, and the balances of foreign-currency bank, card
-and clearing accounts at the account's rate (their opening balance and the lines matched or posted, not lines still to
-reconcile), all at the run's closing rate (typed, else the Central Bank of the UAE's
-for that day). The difference posts to **7310 Unrealised exchange differences** (source `fx_revaluation`, one entry per
-currency) and is **reversed the next day**, so the settlement later books the whole difference as realised. Example:
-an open USD 1,000 invoice at 3.6725 revalued on 31 December at 3.6800 posts 7.50 to 7310 that day and takes it back on
-1 January; paid at 3.6900 on 10 January, 17.50 is realised. Runs are accrual only (the cash basis books money only),
-one per day (`409 conflict`), and refused (and kept) when the day or the next is in a closed period
-(`409 period_locked`). The FX report (`GET /ledger/reports/fx`, Accounting → Reports → Exchange differences) gives the
-realised and unrealised amounts per currency with what makes them up; the general ledger shows each receivable,
-payable and payment line's amount in the document's currency (`fcy`).
+of a day, what the books hold in other currencies (IAS 21.23 monetary items): what invoices and credit notes leave open
+in 1100 that day (less payments and refunds, and what is written off as a bad debt and not recovered) with the
+retention they withhold upfront still held in 1105, and open bills and supplier credit notes (2000), at their
+document's rate; and the balances of foreign-currency bank, card and clearing accounts (their opening balance and the
+lines matched or posted, not lines still to reconcile) at the rates they were posted at: a line categorised or matched
+before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing
+rate (typed, else the Central Bank of the UAE's for that day); the first run, and the period-end checklist, find
+currencies held only in bank accounts too. The difference posts to **7310 Unrealised exchange differences** (source
+`fx_revaluation`, one entry per currency) and is **reversed the next day**, so the settlement later books the whole
+difference as realised. Example: an open USD 1,000 invoice at 3.6725 revalued on 31 December at 3.6800 posts 7.50 to
+7310 that day and takes it back on 1 January; paid at 3.6900 on 10 January, 17.50 is realised. Runs are accrual only
+(the cash basis books money only), one per day (`409 conflict`), and refused (and kept) when the day or the next is in
+a closed period (`409 period_locked`). The FX report (`GET /ledger/reports/fx`, Accounting → Reports → Exchange
+differences) gives the realised and unrealised amounts per currency with what makes them up; the general ledger shows
+each receivable, payable and payment line's amount in the document's currency (`fcy`).
 
 ## Fixed assets
 
@@ -290,7 +297,8 @@ Remeasure on a later payment-period boundary with replacement terms for the rema
 stay intact. Handle scope reductions, variable consideration and irregular payments separately. A lease entered
 by mistake can be deleted with its entries while no purchase is linked to it, none of its entries is in a closed
 period and corrections by adjusting entries only is off (`409 lease_in_use`, `period_locked`,
-`adjusting_entries_only`).
+`adjusting_entries_only`). Saving or restoring a rent purchase locks its lease until the purchase is
+recorded. If removal finishes first, the purchase is refused with `422 lease_id: invalid`.
 
 ### Selling a fixed asset
 
@@ -659,6 +667,87 @@ owners and admins) signs the checklist off and sets the close-the-books date; wh
 open it answers `409 close_checks_failed`, unless an **owner** gives a `reason` (3–500 characters), kept with the
 sign-off; the audit log has `ledger.close_signed` (with `override`) and `ledger.books_closed`.
 
+## Financial statements
+
+**Accounting → Reports** shows, besides the general ledger, exchange differences and the ageing, five statements built
+from the same derived postings (`backend/src/ledger/statements.rs`; B113, B114). They meet what Ministerial Decision
+114/2023 Art. 1 counts as financial statements (with the statement of changes in equity and of cash flows) under IFRS or
+IFRS for SMEs (Art. 4).
+
+| Statement | What it shows |
+|---|---|
+| Profit and loss | revenue, cost of sales, gross profit, other income, operating expenses, **finance costs** on their own line (IFRS for SMEs 5.5(b); IAS 1.82(b)), profit before tax, income tax (8xxx), profit for the period. Labelled IFRS for SMEs, or IAS 1 for a company that ticked *Full IFRS* (Accounting → Settings). For full IFRS and statements whose latest period is in a financial year beginning on or after 1 January 2027, **IFRS 18** (IFRS 18.C1; its comparatives, 2026 included, the same way, C2-C3): operating profit, income from investments (interest and dividends received, IFRS 18.53), **profit before financing and income taxes**, finance costs (IFRS 18.59), profit before income taxes (IFRS 18.69) |
+| Balance sheet | classified current and non-current (IAS 1.60; IFRS for SMEs 4.4): non-current assets, current assets, total assets; equity with the earnings of earlier years and of this year not yet closed to retained earnings; non-current and current liabilities |
+| Cash flows | the indirect method (IAS 7.18(b); IFRS for SMEs 7.8), [below](#cash-flows) |
+| Changes in equity | share capital, retained earnings and other equity: at the start, the profit for the period, each equity account's movement (contributions, drawings, distributions), at the end; the end equals the balance sheet's equity. No other comprehensive income is booked (IAS 1.106; IFRS for SMEs 6.3) |
+| Trial balance | each account's debit or credit balance at a date |
+
+**Columns** (profit and loss, balance sheet, cash flows). One period; or by month, by quarter (counted from the
+financial year's first month) or by financial year inside the range, with a total column (a balance sheet shows the
+balance at each period's end, without a total; the cash flows' total starts from the first period's opening cash and
+ends at the last one's closing cash); or beside 1 to 12 earlier periods (IAS 1.38): the previous period, as
+long as the range (in months when it runs from a month's first to a month's last day, else in days), or the same
+dates a year earlier (a month's last day stays the last: February 2025 beside 1-29 February 2024). Beside earlier
+periods, the change of the first column against the second and its percentage of the second (none of nothing). At
+most 24 columns.
+
+**Drill-down.** An account's amount opens its general ledger for that column's dates (a balance from the year's start
+to the column's date): the movements of the period, or the closing balance, equal the amount.
+
+**Files.** Every statement and the general ledger download as CSV, XLSX or PDF, with English labels; management packs
+carry the profit and loss, balance sheet and cash flows beside the period before ([REPORTS.md](REPORTS.md#management-packs)).
+
+### Account sub-types
+
+Each account has a sub-type: where the statements, the cash flows and the Corporate Tax return's schedule show it
+([CORPORATE-TAX.md](CORPORATE-TAX.md#the-return-as-emaratax-shows-it)). Owners and admins change it in **Accounting →
+Accounts** (*In the statements*); the default is kept by the account's role or code, so a company that never
+changes one keeps them all. An account of your own on a code reserved for a role (the role's account then has another
+code) takes the default of its type and range only, never the role's:
+
+| Type | Sub-types | Defaults |
+|---|---|---|
+| Asset | `current`, `cash` (cash and cash equivalents), `ppe`, `intangible`, `financial`, `non_current` (other) | `cash`: 1000-1099 (cash, bank, cash floats, clearing accounts) and 1170 Undeposited funds (IAS 7.6: cash on hand; post-dated cheques in 1120 are not cash yet); `ppe`: 1500, 1590, 1520, 1592; `non_current`: any other code from 1500 (an account of your own there: set *Intangible* or *Financial* yourself); `current`: the rest |
+| Liability | `current`, `non_current` (provisions), `borrowings` (borrowings and lease liabilities due within twelve months), `borrowings_non_current` | `non_current`: 2300 Gratuity provision; `borrowings`: 2610 Bank borrowings, 2630 Current lease liabilities; `borrowings_non_current`: 2640; `current`: the rest, accounts of your own included |
+| Equity | `share_capital`, `retained_earnings`, `other_equity` | `share_capital`: 3000; `retained_earnings`: 3100 and 3200 Owner drawings (a drawing is a distribution out of earnings); `other_equity`: the rest |
+| Income | `operating`, `interest`, `dividends`, `fx` | 4150 Interest income `interest`; the rest `operating` |
+| Expense | `operating`, `salaries`, `depreciation`, `finance_cost`, `fx` | 6300, 6305, 6310, 6320, 6330, 6340 `salaries`; 7200, 7210 `depreciation`; 7150, 7160 `finance_cost`; 7300, 7310 `fx`; the rest `operating` |
+
+An income account of sub-type `interest` or an expense of `finance_cost` counts as interest for Corporate Tax too
+(`corporate_tax::is_interest`, with the roles and the profile's interest accounts), and an expense of `depreciation`
+in EBITDA (`Books::depreciation_codes`), so the return, its schedule and the statements read interest and
+depreciation alike. A change is kept in the accounting settings' history (`ledger_settings.subtypes`, sealed) and
+audited (`ledger.account_classified`, the code only); an approved return keeps its snapshot.
+
+### Cash flows
+
+Every line of every posting of the period with money (an account of sub-type `cash`) or with income and costs is in
+exactly one place, so operating, investing and financing activities with the effect of exchange rates add up to the
+change in cash to the fils (`ledger::statements::flows`):
+
+- a posting with neither money nor income or costs (an asset or a lease taken on credit, a reclassification, an
+  opening balance in kind) is no cash flow (IAS 7.43);
+- **operating**: profit before tax; what a posting without money moved on non-current assets against income or costs
+  (depreciation, amortisation, impairment, an asset sold on an invoice at its carrying amount) added back; the gains and
+  losses of disposals for money moved to investing; unrealised exchange differences on cash taken out (shown as the
+  effect of exchange rates, IAS 7.28); the change of each working-capital account (current assets, liabilities but
+  borrowings and lease liabilities; provisions included); income tax paid (Corporate Tax 8xxx and 2600 Corporate Tax
+  payable). Interest paid and received stay in operating (IAS 7.33; IFRS for SMEs 7.14) but under full IFRS from 2027;
+- **investing**: money for non-current assets, the bill of a capitalised purchase paid, and the receipts of an invoice
+  selling only fixed assets;
+- **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
+  repaid, lease payments).
+- **full IFRS from 2027** (the profit and loss in IFRS 18; IAS 7.34A-34D as IFRS 18 amends them): interest and dividends
+  received are investing and interest paid (finance costs, with the accrued interest 2620 they settle) financing;
+  operating activities start from **operating profit** (IAS 7.18(b) as IFRS 18 amends it), so interest and dividends
+  are already outside them. They are received when an entry brings in money with them: accrued against a receivable,
+  or a dividend taken in shares, nothing is received and the receivable or the shares are a non-cash investing item
+  (IAS 7.43); collecting such a receivable later stays in operating (there is no interest receivable account to trace
+  it).
+
+The opening and closing cash are the trial balance's cash accounts at the day before the period and at its end; the
+business scenarios check both bases after every phase (`tests/scenarios/support.rs`, `check_statements`).
+
 ## Corporate Tax tags on expenses
 
 Expenses carry tax tags that do not change the books but are summarised for the Corporate Tax
@@ -667,7 +756,10 @@ category —, `staff_entertainment`, `fine_penalty`, `donation_non_qualifying`, 
 `bribe`, `distribution`, `corporate_tax`, `foreign_tax`, `owner_drawings`, `pension`),
 `private_percent` (owner's private use) and `connected_person`. `ProfitAndLoss.tax` sums the P&L
 cost of the period per tag (business share only), the private share and the connected-person total
-(depreciation of a capitalised expense counts against that expense's tags). So a cost that is 50%
+(depreciation of a capitalised expense counts against that expense's tags). A normal purchase and a fine on
+account 7900 retain separate tags. Each tag receives its share of each payment on the cash basis or of each month
+of service on the accrual basis. The largest cost absorbs any rounding difference within the account. Credit notes
+reverse the same allocations (test `lines_sharing_an_account_keep_their_own_tags`). So a cost that is 50%
 private is never added back beyond its amount: the private half, plus the business half by its tag.
 
 ## API
@@ -680,10 +772,10 @@ of the financial year of `to`/`as_of` (which default to today).
 |---|---|---|---|
 | GET | `/settings` | viewer | `{ basis, accounts: Account[], cash_basis_limit, books_closed_until, adjusting_entries_only }` |
 | PUT | `/settings` | admin | `{ basis?, books_closed_until?, reason?, adjusting_entries_only? }`; `adjusting_entries_only`: [corrections by adjusting entries only](#corrections-by-adjusting-entries), audited; cash refused (`cash_basis_over_limit`) when the last 12 months' cash-basis income exceeds AED 3m. `books_closed_until`: close the books up to a date (not in the future); an earlier date or `null` reopens, owner only, with `reason` ([Closing the books](#closing-the-books)) |
-| GET | `/accounts?as_of` | viewer | `Account[]` (`code`, `name`, `type`, `custom`, `role`: the reserved code of an [account reserved for a role](#accounts-reserved-for-a-role), else null) with `balance` in the account's natural direction |
+| GET | `/accounts?as_of` | viewer | `Account[]` (`code`, `name`, `type`, `custom`, `role`: the reserved code of an [account reserved for a role](#accounts-reserved-for-a-role), else null; `subtype`, [Account sub-types](#account-sub-types)) with `balance` in the account's natural direction |
 | POST | `/accounts` | admin | `{ code, name, type }` → chart; `422 code: taken` for any code the chart shows (role accounts and bank accounts included) |
 | GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`, `posted`, `approval`, `auto_reversal`) |
-| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `201 { id }`, or `202 { id, approval: "pending" }` when it waits for approval; `422 lines.N.account: vat_account` on 1300 or 2100 ([Journals](#journals)) |
+| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit, dims? }] }` (`dims`: tracking dimension values, [DIMENSIONS.md](DIMENSIONS.md)) → `201 { id }`, or `202 { id, approval: "pending" }` when it waits for approval; `422 lines.N.account: vat_account` on 1300 or 2100 ([Journals](#journals)) |
 | POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }` (`202` when it waits); `409 period_locked` for a date in a closed period (also on create); `409 not_posted` for a journal not approved |
 | POST | `/journals/:id/approve`, `/journals/:id/reject` | admin | `{ comment?, updated_at? }` (a reason to reject) |
 | GET / POST | `/recurring-journals` | viewer / accountant | `{ name?, frequency, interval, start_date, end_date?, max_runs?, reverse, journal: { memo, reference?, lines } }` |
@@ -699,11 +791,13 @@ of the financial year of `to`/`as_of` (which default to today).
 | DELETE | `/leases/:id` | accountant | `204`; `409 lease_in_use` (rent purchases linked), `period_locked`, `adjusting_entries_only` |
 | PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) the purchase controls class, cost, acquisition date and life. A new or changed disposal with proceeds: `422 proceeds: invoice_required` ([Selling a fixed asset](#selling-a-fixed-asset)); an asset sold on an invoice keeps the invoice's disposal (`sale`: `{ invoice_id, date, proceeds, credited, returned }`, read-only). `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes, the tag, location and custodian, a first disposal (with its capital assets scheme treatment), the scheme's changes of use and new `production`, `impairments` and `partial_disposals` entries after those recorded |
 | POST | `/fixed-assets/:id/reverse` | accountant | `{ replacement?: { name, acquired, cost, … } }` → `201 { id, replaced_by }`: a manual asset leaves the register, its entries stay with their reversal; the replacement is entered in the same transaction. `409 from_purchase` (reverse the purchase), `already_reversed`, `period_locked`, `sold_on_invoice` |
-
+| GET | `/reports/statement?kind&from&to\|as_of&basis&columns\|compare&count&format` | viewer | `Statement` ([Financial statements](#financial-statements)): `kind` `profit_and_loss` (default), `balance_sheet`, `cash_flow`, `changes_in_equity`, `trial_balance`; `columns` `month`, `quarter`, `year`, or `compare` `previous_period`, `previous_year` with `count` 1-12 (default 1; not for the trial balance and changes in equity); `format` `json` (default), `csv`, `xlsx`, `pdf`. `422` `kind`, `columns` (`invalid`, `too_many` above 24), `compare`, `count` (`out_of_range`), `format`, `from` (`out_of_range` after `to`) |
+| PUT | `/accounts/:code` | admin | `{ subtype }` (one of the [sub-types](#account-sub-types) of the account's type; absent or null: the default) → chart; `404` for a code the chart does not show, `422 subtype: invalid`. A ledger setting: API tokens need the `full` scope |
 | GET | `/reports/profit-and-loss?from&to&basis` | viewer | `ProfitAndLoss` |
 | GET | `/reports/balance-sheet?as_of&basis` | viewer | `BalanceSheet` (earnings of earlier and current financial years shown separately) |
 | GET | `/reports/trial-balance?as_of&basis` | viewer | `TrialBalance` |
-| GET | `/reports/general-ledger?account&from&to&basis` | viewer | opening, lines with running balance and `fcy` (`{ currency, amount }` in the document's currency, on receivable, payable and payment lines), closing |
+| GET | `/reports/general-ledger?account&from&to&basis&format` | viewer | opening, lines with running balance and `fcy` (`{ currency, amount }` in the document's currency, on receivable, payable and payment lines), closing; `format=csv\|xlsx\|pdf` for a file |
+| GET | `/reports/by-dimension?dimension&report=pl\|tb\|bs&from&to&basis` | viewer | a column per value of a tracking dimension, the unassigned part and the total ([DIMENSIONS.md](DIMENSIONS.md#reports)); the reports above (and `/postings`) take `dimension` and `value` (a value id or `none`) for one value's figures |
 | GET | `/reports/fx?from&to` | viewer | exchange differences per currency: `{ from, to, total, currencies: [{ currency, realised, unrealised, total, items: [{ date, kind, source_id, reference, amount, gain }] }] }`; gains positive ([Exchange differences](#exchange-differences)) |
 | GET | `/fx-revaluations` | viewer | runs, newest first: `{ id, date, rates, sources, effect }` (`effect`: the gain per currency on its day) |
 | POST | `/fx-revaluations` | accountant | `{ date, rates?: { USD: "3.68" } }` → `201` run; each currency the books hold that day at the rate given, else the Central Bank's (`422 rates.<CUR>: required` when none); `422 date: out_of_range` (future); `409 conflict` (the day has one); `409 period_locked`; `409 no_free_code` (7310) |
@@ -719,6 +813,13 @@ the day it went with a transfer of the business (between acquisition and any dis
 so, the year of the scheme (2 to 10 or 5) its first tax year is, with W and X then always required. `422` codes under
 `capital_scheme.*`: `required`, `invalid`, `invalid_date`, `out_of_range`, `invalid_decimal`. With corrections by
 adjusting entries only on, a first `transferred` is accepted like a first disposal.
+
+`Statement`: `{ kind, layout (ifrs_smes, ias1, ifrs18; classified, indirect, components, trial_balance), basis,
+columns: [{ key, from, to }], rows: [{ kind, key, name?, amounts }], income? }`. A column is a `period` (`from`-`to`; a
+balance at `to` without `from`) or `total`, `change`, `percent`, `debit`, `credit`, an equity component
+(`share_capital`, `retained_earnings`, `other_equity`, `total`). A row is a `heading`, an `account` (its code in
+`key`, its `name`), a `line`, a `subtotal` or a `total`, `amounts` following the columns (`null` for the percentage of
+nothing). `income` (a one-period profit and loss): `{ accrual, cash }`, all income on each basis.
 
 `ProfitAndLoss`: `lines` (`code`, `name`, `group`: revenue / other_income / cost_of_sales /
 operating_expenses / tax, `amount`), totals (`revenue`, `cost_of_sales`, `gross_profit`,
@@ -746,9 +847,7 @@ bank import that have revisions are voided and kept with them ([BANK.md](BANK.md
 - A credit note must use the rate of the invoice it corrects (`409 exchange_rate_mismatch` on issue), so its VAT
   adjustment matches the VAT charged; credit between other documents at different rates is applied with its exchange
   difference ([Exchange differences](#exchange-differences)).
-- A payment batch pays bills at their own rates; a bill in AED is not paid from an account in another currency. A
-  revaluation restates a bank account's balance at the account's rate (lines categorised at an older rate are not
-  restated one by one).
+- A payment batch pays bills at their own rates; a bill in AED is not paid from an account in another currency.
 - Other modules may post to account codes outside the chart; they appear under their code.
 - An expense recorded as paid before a bank line is matched to it keeps the account of its payment method
   (1010 for a bank transfer), whichever bank account the line is on; only payments the reconciliation

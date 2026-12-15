@@ -148,6 +148,10 @@ pub struct PaymentSettings {
     /// one, and when they were last read. Kept by the server (`put_settings` copies only the provider and the key).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance_cursor: Option<i64>,
+    /// Account and opening instant covered by the cursor. A new account or earlier
+    /// start must replay from opening, including when a sync overlapped the edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance_start: Option<(Uuid, i64)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance_read_at: Option<String>,
     /// Latest observation per Dubai day, tied to the account and its own currency.
@@ -161,6 +165,7 @@ impl Default for PaymentSettings {
             provider: "none".into(),
             secret_key: None,
             balance_cursor: None,
+            balance_start: None,
             balance_read_at: None,
             balances: Default::default(),
         }
@@ -1505,6 +1510,7 @@ pub(crate) fn balance_lines(page: &Value) -> Vec<crate::bank::FeedLine> {
                 counterparty: Some("Stripe".into()),
                 balance: None,
             },
+            bank_reference: None,
         };
         let what = match kind.as_str() {
             "charge" | "payment" => "Stripe charge".to_string(),
@@ -1544,11 +1550,14 @@ pub async fn sync_balance(st: &AppState, ctx: &CompanyCtx, force: bool) -> AppRe
     else {
         return Ok(json!({ "skipped": "not_configured" }));
     };
-    let recent = settings
-        .balance_read_at
-        .as_deref()
-        .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
-        .is_some_and(|t| OffsetDateTime::now_utc() - t < BALANCE_EVERY);
+    let start = since.midnight().assume_offset(offset!(+4)).unix_timestamp();
+    let covered = settings.balance_start.is_some_and(|(id, first)| id == account && first <= start);
+    let recent = covered
+        && settings
+            .balance_read_at
+            .as_deref()
+            .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+            .is_some_and(|t| OffsetDateTime::now_utc() - t < BALANCE_EVERY);
     if recent && !force {
         return Ok(json!({ "skipped": "recent" }));
     }
@@ -1557,13 +1566,12 @@ pub async fn sync_balance(st: &AppState, ctx: &CompanyCtx, force: bool) -> AppRe
     };
     let key = key.to_string();
     let done = async {
-        let start = since.midnight().assume_offset(offset!(+4)).unix_timestamp();
         let now = OffsetDateTime::now_utc().unix_timestamp();
         // Stripe lists newest first: the time since the cursor is read a week at a time, oldest week first, each week
         // to its last page, so a read cut short never skips older transactions. At most 26 weeks a read; the rest next
         // time. The last hour is read again each time (a transaction listed late is still found; its key skips it).
         const WEEK: i64 = 7 * 86_400;
-        let (mut from, mut lines) = (settings.balance_cursor.unwrap_or(start).max(start), Vec::new());
+        let (mut from, mut lines) = (settings.balance_cursor.filter(|_| covered).unwrap_or(start).max(start), Vec::new());
         for _ in 0..26 {
             if from > now {
                 break;
@@ -1590,7 +1598,7 @@ pub async fn sync_balance(st: &AppState, ctx: &CompanyCtx, force: bool) -> AppRe
             from += WEEK;
         }
         let last = from.min(now - 3600).max(start);
-        let (imported, duplicates, skipped) = crate::bank::feed_import(st, ctx, account, "stripe", &lines).await?;
+        let (imported, duplicates, skipped) = crate::bank::feed_import(st, ctx, account, "stripe", &lines, false).await?;
         // Stripe Payments Europe, Limited (Ireland) is the Stripe of UAE accounts (stripe.com/ae/legal/ssa, s. 12).
         let fees = crate::bank::book_fees(st, ctx, account, None, ("Stripe", "IE")).await?;
         let disputes = crate::bank::book_disputes(st, ctx, account).await?;
@@ -1614,6 +1622,7 @@ pub async fn sync_balance(st: &AppState, ctx: &CompanyCtx, force: bool) -> AppRe
                 current.balances.pop_first();
             }
         }
+        current.balance_start = Some((account, start));
         (current.balance_cursor, current.balance_read_at) = (Some(last), Some(rfc3339(at)));
         sqlx::query("UPDATE companies SET payments_enc = $2 WHERE id = $1")
             .bind(ctx.id)

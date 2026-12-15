@@ -417,6 +417,9 @@ pub struct RdSchedule {
     /// Credits carried in and lost: ownership changed (MD Art. 5) or a claw-back.
     pub forfeited: Decimal,
     pub used: Decimal,
+    /// Preserve origins even when the entire block was used. A disclosure can restore it later.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub used_from: Vec<RdBlock>,
     pub carried_forward: Decimal,
     /// Credits used in earlier periods, to repay (MD Art. 16(2)).
     pub clawback: Decimal,
@@ -789,9 +792,8 @@ pub fn compute(inp: &Input) -> Result {
 /// (Art. 47; Withholding Tax is levied at 0%, so it has no credit), then the R&D Tax Credit (Art. 44(3)); the rest is
 /// payable. Run again when the tax changes (a Qualifying Free Zone Person's).
 pub fn settle(inp: &Input, out: &mut Result) {
-    (out.foreign_tax_credit, out.foreign_credits) = foreign_tax_credit(&inp.foreign_tax, out.tax, out.taxable_income);
     rd_credit(inp, out);
-    out.payable = out.tax - out.foreign_tax_credit - out.rd_tax_credit;
+    settle_available(out, &inp.foreign_tax);
 }
 
 /// The R&D Tax Credit of one Tax Period (CD 215/2025, MD 24/2026; docs/CORPORATE-TAX.md "R&D tax credit"):
@@ -854,18 +856,89 @@ fn rd_credit(inp: &Input, out: &mut Result) {
         credits.push(RdBlock { origin_end: inp.end, amount: s.credit });
         last_claim = Some(RdLastClaim { end: inp.end, qfzp: inp.qualifying_free_zone });
     }
+    out.rd_after = RdCarry { credits, used, last_claim };
+    out.rd = Some(s);
+}
+
+/// Settle the filed claims again without re-evaluating eligibility against today's records.
+pub(crate) fn resettle(out: &mut Result, mut sources: Vec<ForeignSource>) {
+    if sources.is_empty() {
+        sources.extend(out.foreign_credits.iter().map(|c| ForeignSource {
+            country: c.country.clone(),
+            income: Some(c.income),
+            tax_paid: c.tax_paid,
+            evidence: None,
+        }));
+    }
+    if sources.is_empty() && !out.foreign_tax_credit.is_zero() {
+        sources.push(ForeignSource { tax_paid: out.foreign_tax_credit, ..Default::default() });
+    }
+    if let Some(s) = &mut out.rd {
+        let carry = &mut out.rd_after;
+        carry.used -= s.used;
+        // Older returns recorded only the last claim and surviving blocks. The last claim is
+        // the only known origin when all credit was used.
+        if s.used_from.is_empty()
+            && !s.used.is_zero()
+            && let Some(last) = &carry.last_claim
+        {
+            s.used_from.push(RdBlock { origin_end: last.end, amount: s.used });
+        }
+        for block in s.used_from.drain(..) {
+            if let Some(b) = carry.credits.iter_mut().find(|b| b.origin_end == block.origin_end) {
+                b.amount += block.amount;
+            } else {
+                carry.credits.push(block);
+            }
+        }
+    }
+    settle_available(out, &sources);
+}
+
+/// The R&D credits a filed Tax Period ending `end` carries out when what it carried in (`carried`) changed after it
+/// was filed (a disclosure of an earlier period): it used what its return used, oldest first as `settle_available`
+/// takes them, and adds its own claim (CD 215/2025 Art. 6(1)-(3)); credit it lost (ownership, claw-back) stays lost.
+// shortcut: credit the filed return used that is no longer there is not flagged; that return needs its own disclosure.
+pub(crate) fn rd_through(r: &Result, carried: &RdCarry, end: Date) -> RdCarry {
+    let Some(s) = &r.rd else { return carried.clone() };
+    if !s.forfeited.is_zero() || !s.clawback.is_zero() {
+        return r.rd_after.clone();
+    }
+    let mut credits = carried.credits.clone();
+    if s.credit > Decimal::ZERO {
+        credits.push(RdBlock { origin_end: end, amount: s.credit });
+    }
     credits.sort_by_key(|b| b.origin_end);
-    let mut room = (out.tax - out.foreign_tax_credit).max(Decimal::ZERO);
-    let mut now = Decimal::ZERO;
-    for b in credits.iter_mut() {
-        let take = b.amount.min(room);
-        (b.amount, room, now) = (b.amount - take, room - take, now + take);
+    let mut left = s.used;
+    for b in &mut credits {
+        let take = b.amount.min(left);
+        (b.amount, left) = (b.amount - take, left - take);
     }
     credits.retain(|b| b.amount > Decimal::ZERO);
-    (s.used, s.carried_forward) = (round2(now), total(&credits));
-    out.rd_tax_credit = s.used;
-    out.rd_after = RdCarry { credits, used: used + now, last_claim };
-    out.rd = Some(s);
+    RdCarry { credits, used: carried.used + s.used, last_claim: r.rd_after.last_claim.clone() }
+}
+
+/// CT Law Arts. 44 and 47, CD 215/2025 Art. 6 and MD 24/2026 Art. 2(2).
+fn settle_available(out: &mut Result, sources: &[ForeignSource]) {
+    (out.foreign_tax_credit, out.foreign_credits) = foreign_tax_credit(sources, out.tax, out.taxable_income);
+    out.payable = out.tax - out.foreign_tax_credit;
+    out.rd_tax_credit = Decimal::ZERO;
+    let Some(s) = &mut out.rd else { return };
+    let credits = &mut out.rd_after.credits;
+    credits.sort_by_key(|b| b.origin_end);
+    for b in credits.iter_mut() {
+        let take = b.amount.min(out.payable);
+        if take > Decimal::ZERO {
+            s.used_from.push(RdBlock { origin_end: b.origin_end, amount: take });
+            b.amount -= take;
+            out.payable -= take;
+            out.rd_tax_credit += take;
+        }
+    }
+    credits.retain(|b| b.amount > Decimal::ZERO);
+    s.used = round2(out.rd_tax_credit);
+    s.carried_forward = round2(credits.iter().map(|b| b.amount).sum());
+    out.rd_after.used += out.rd_tax_credit;
 }
 
 /// The Foreign Tax Credit (Art. 47(2)-(3)): per source, the foreign tax paid up to the UAE tax due on that income, taken
@@ -1467,14 +1540,22 @@ pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> A
     }
 }
 
-/// Interest expenditure and income in the P&L, `(expense, income)` (return field 9.2.1; Art. 30(2)): on the accounts
-/// kept for the interest roles (`ledger::ROLE_ACCOUNTS` 4150 and 7150, at the company's codes of them) and on the
-/// accounts the profile names as interest.
-pub fn interest(books: &ledger::Books, pl: &ProfitAndLoss, tagged: &[String]) -> (Decimal, Decimal) {
+/// Whether an account holds interest (Art. 30(2)): kept for an interest role (`ledger::ROLE_ACCOUNTS` 4150, 7150 and
+/// 7160, at the company's codes of them), named in the profile (`tagged`), or of sub-type interest income or finance
+/// cost (B114; docs/LEDGER.md "Account sub-types").
+pub fn is_interest(a: &ledger::Account, tagged: &[String]) -> bool {
     use ledger::acct::{INTEREST_EXPENSE, INTEREST_INCOME};
+    matches!(a.role, Some(INTEREST_INCOME | INTEREST_EXPENSE | "7160"))
+        || tagged.contains(&a.code)
+        || matches!(a.subtype, "interest" | "finance_cost")
+}
+
+/// Interest expenditure and income in the P&L, `(expense, income)` (return field 9.2.1; Art. 30(2)), on the accounts
+/// `is_interest` names.
+pub fn interest(books: &ledger::Books, pl: &ProfitAndLoss, tagged: &[String]) -> (Decimal, Decimal) {
     pl.lines.iter().fold((Decimal::ZERO, Decimal::ZERO), |(expense, income), l| {
         let a = books.account(&l.code);
-        if !(matches!(a.role, Some(INTEREST_INCOME | INTEREST_EXPENSE | "7160")) || tagged.contains(&l.code)) {
+        if !is_interest(&a, tagged) {
             return (expense, income);
         }
         match a.kind {
@@ -2156,6 +2237,28 @@ mod tests {
         assert!(r.rd.is_none() && r.rd_after.is_empty() && r.rd_tax_credit.is_zero());
     }
 
+    #[test]
+    fn corrected_credit_settlement_restores_origins_and_relimits_foreign_tax() {
+        let (start, end) = year(2027);
+        let mut i = input(start, end, "2000000", "5000000");
+        i.foreign_tax = vec![ForeignSource { income: Some(d("200000")), tax_paid: d("10000"), ..Default::default() }];
+        i.rd_carried.credits.push(RdBlock { origin_end: year(2026).1, amount: d("8000") });
+        i.rd = rd_claim("2", vec![rd_project("0", "600000")]);
+        let mut r = compute(&i);
+        assert!(r.rd_after.credits.is_empty());
+        r.taxable_income = d("500000");
+        r.tax = d("11250");
+        resettle(&mut r, vec![]);
+        assert_eq!((r.foreign_tax_credit, r.rd_tax_credit, r.payable), (d("4500"), d("6750"), d("0")));
+        assert_eq!(
+            r.rd_after.credits,
+            [RdBlock { origin_end: year(2026).1, amount: d("1250") }, RdBlock { origin_end: end, amount: d("90000") },]
+        );
+        let previous = r.clone();
+        resettle(&mut r, vec![]);
+        assert_eq!(r, previous);
+    }
+
     /// AED 500,000 per project and period, without the uplift (CD 215/2025 Art. 5(3)(b)).
     #[test]
     fn rd_project_below_the_minimum_earns_nothing() {
@@ -2236,6 +2339,12 @@ mod tests {
         // Tax 90,000: the 78,750 of 2026, then 11,250 of 2027's 75,000.
         assert_eq!((r27.rd_tax_credit, r27.payable), (d("90000.00"), d("0.00")));
         assert_eq!(r27.rd_after.credits, [RdBlock { origin_end: e27, amount: d("63750.00") }]);
+        // Filed as it is, 2027 hands on what it carries; 5,000 of 2026's restored since (a disclosure) goes first in
+        // the 90,000 it used, so 5,000 more of 2027's own is left.
+        assert_eq!(rd_through(&r27, &b.rd_carried, e27), r27.rd_after);
+        let mut restored = b.rd_carried.clone();
+        restored.credits[0].amount += d("5000");
+        assert_eq!(rd_through(&r27, &restored, e27).credits, [RdBlock { origin_end: e27, amount: d("68750.00") }]);
         assert_eq!((r27.rd_after.used, r27.rd.unwrap().brought_forward), (d("101250.00"), d("78750.00")));
         // No claim in 2028: the carried credit alone, and it does not lapse.
         let (s28, e28) = year(2028);

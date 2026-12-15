@@ -149,6 +149,23 @@ async fn ssrf_einvoicing_endpoint() {
         }
     }
     assert_eq!(t.hits(), 0, "the server dialled an internal address");
+    // A public endpoint carrying a user name, a query or a fragment is refused when saved: the path would land in
+    // the query or the fragment, and a secret there would show in the messages every reader of a document sees.
+    for url in [
+        "https://user:secret@asp.example",
+        "https://:secret@asp.example",
+        "https://asp.example/api?code=secret",
+        "https://asp.example/api#x",
+    ] {
+        let body = json!({ "provider": "http", "endpoint_url": url, "api_key": "k" });
+        let saved = fetch(&ceo, "PUT", &format!("{base}/einvoicing"), Some(&body)).await;
+        assert_eq!(
+            (saved.status, saved.json["fields"]["endpoint_url"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_url")),
+            "{url}: {}",
+            saved.text()
+        );
+    }
     ceo.ok("PUT", &format!("{base}/einvoicing"), Some(json!({ "provider": "none" }))).await;
 }
 

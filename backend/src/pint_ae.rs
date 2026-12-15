@@ -2527,7 +2527,7 @@ pub mod tests {
         };
         assert_eq!(gtin(&input), None);
         input.lines[0].gtin = Some("INVALID".into());
-        assert_eq!(gtin(&input).as_deref(), Some("invalid"));
+        assert_eq!(gtin(&input), Some("invalid"));
         input.lines[0].gtin = Some("04012345123456".into());
         assert_eq!(gtin(&input), None);
     }

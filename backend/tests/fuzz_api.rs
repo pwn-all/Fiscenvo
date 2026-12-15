@@ -237,7 +237,23 @@ async fn fuzz_api_imports() {
         "lines": [{ "description": "Paper", "quantity": "1000000", "unit_code": "C62", "unit_price": "1", "tax_category": "S" }] });
     let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(po)).await["id"].as_str().unwrap().to_string();
     ceo.ok("POST", &format!("{base}/purchase-orders/{po}/mark-sent"), None).await;
+    // A tracking dimension (B115) whose values a journal line shares 60/40.
+    let branch = json!({ "name": "Branch", "values": [{ "name": "Deira" }, { "name": "Marina" }] });
+    let branch = ceo.ok("POST", &format!("{base}/dimensions"), Some(branch)).await;
+    let (deira, marina) = (branch["values"][0]["id"].as_str().unwrap(), branch["values"][1]["id"].as_str().unwrap());
     let targets: Vec<(&str, String, Value)> = vec![
+        (
+            "dimension",
+            format!("{base}/dimensions"),
+            json!({ "name": "Cost centre", "values": [{ "name": "Sales" }, { "name": "Admin" }], "required_on": ["purchases"] }),
+        ),
+        (
+            "journal with dimensions",
+            format!("{base}/ledger/journals"),
+            json!({ "date": "2026-12-10", "memo": "Rent split", "lines": [
+                { "account": "6100", "debit": "1000", "credit": "0", "dims": { deira: "60", marina: "40" } },
+                { "account": "2500", "debit": "0", "credit": "1000" }] }),
+        ),
         ("scan pages", format!("{base}/documents"), json!({ "filename": "scan.jpg", "pages": [png, png] })),
         (
             "order bill lines",

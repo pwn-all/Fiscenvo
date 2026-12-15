@@ -22,6 +22,9 @@ pub(super) struct Lease {
     exemption: Option<String>,
     #[serde(default)]
     modifications: Vec<Terms>,
+    /// Tracking dimension values of its depreciation, interest and expense (B115): a branch's rent, say.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    dims: Dims,
 }
 
 impl Terms {
@@ -149,12 +152,35 @@ async fn enabled(st: &AppState, ctx: &CompanyCtx) -> AppResult<LedgerSettings> {
 
 pub(super) async fn check_bill(st: &AppState, ctx: &CompanyCtx, d: &expenses::ExpenseData, id: Uuid) -> AppResult<()> {
     let s = enabled(st, ctx).await?;
-    let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM leases WHERE company_id=$1 AND id=$2")
+    let data = sqlx::query_scalar("SELECT data FROM leases WHERE company_id=$1 AND id=$2")
         .bind(ctx.id)
         .bind(id)
         .fetch_optional(&st.db)
-        .await?
-        .ok_or_else(|| AppError::field("lease_id", "invalid"))?;
+        .await?;
+    validate_bill(ctx, d, id, data)?;
+    role_code_for(&s.accounts, "2630")?;
+    Ok(())
+}
+
+/// Hold the lease against removal until the linked purchase is visible to the remover.
+pub(crate) async fn hold_lease(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    d: &expenses::ExpenseData,
+) -> AppResult<()> {
+    if let Some(id) = d.lease_id {
+        let data = sqlx::query_scalar("SELECT data FROM leases WHERE company_id=$1 AND id=$2 FOR SHARE")
+            .bind(ctx.id)
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+        validate_bill(ctx, d, id, data)?;
+    }
+    Ok(())
+}
+
+fn validate_bill(ctx: &CompanyCtx, d: &expenses::ExpenseData, id: Uuid, data: Option<Vec<u8>>) -> AppResult<()> {
+    let data = data.ok_or_else(|| AppError::field("lease_id", "invalid"))?;
     let l: Lease = open_doc(&ctx.dek, "leases", id, &data)?;
     if l.exemption.is_some()
         || d.capitalize
@@ -165,7 +191,6 @@ pub(super) async fn check_bill(st: &AppState, ctx: &CompanyCtx, d: &expenses::Ex
     {
         return Err(AppError::field("lease_id", "invalid"));
     }
-    role_code_for(&s.accounts, "2630")?;
     Ok(())
 }
 
@@ -194,6 +219,7 @@ pub(super) async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(l)
     let mut e = Errors::default();
     e.text("name", &l.name, 1, 200);
     e.finish()?;
+    crate::dimensions::check_default(&st, &ctx, &l.dims, "dims").await?;
     let start = l.terms.validate()?;
     match l.exemption.as_deref() {
         None | Some("low_value") => {}
@@ -287,8 +313,6 @@ pub(super) async fn remove(
     let start = l.terms.validate()?;
     let dates = l.plan(id, &s.accounts)?.entries.into_iter().map(|p| p.date);
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates.chain([start])).await?;
-    // shortcut: a rent bill linked while the lease is being removed keeps the link (editing it then asks to unlink);
-    // re-check the lease in the purchase's own transaction if that ever matters.
     if expenses::load_range_all(&st, &ctx, None, None).await?.iter().any(|e| e.data.lease_id == Some(id)) {
         return Err(AppError::conflict("lease_in_use", "Unlink the rent purchases from this lease first"));
     }
@@ -301,7 +325,13 @@ pub(super) async fn remove(
 pub(super) async fn postings(st: &AppState, ctx: &CompanyCtx, custom: &[CustomAccount]) -> AppResult<Vec<Posting>> {
     let mut out = Vec::new();
     for (id, l) in load(st, ctx).await? {
-        out.extend(l.plan(id, custom)?.entries);
+        let mut entries = l.plan(id, custom)?.entries;
+        for line in entries.iter_mut().flat_map(|p| &mut p.lines) {
+            if matches!(kind_by_code(&line.account), AccountType::Income | AccountType::Expense) {
+                line.dims.clone_from(&l.dims);
+            }
+        }
+        out.extend(entries);
     }
     Ok(out)
 }

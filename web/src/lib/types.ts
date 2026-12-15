@@ -186,6 +186,8 @@ export type Company = {
 };
 
 export type Customer = {
+	/** Tracking dimension values its invoice lines take by default (B115). */
+	dims?: Record<string, string>;
 	whatsapp_consent?: { phone: string; date: string; language: 'en' | 'ar' };
 	/** On GET: invoices paid beyond their total and not refunded (a credit on the customer). */
 	overpaid?: { invoice_id: string; number: string | null; currency: string; amount: string }[];
@@ -329,6 +331,10 @@ export type Line = {
 	retention?: boolean;
 	/** Bills the retention released of this earlier invoice (no revenue again). */
 	retention_of?: string | null;
+	/** The income account its revenue is booked to (B116); none: sales 4000, or its item's sales account. */
+	account?: string | null;
+	/** Tracking dimension values (B115): value id → percent. */
+	dims?: Record<string, string>;
 };
 
 /** Retention a customer holds back (docs/SALES-ORDERS.md "Retention"): upfront (VAT now, released without VAT) or
@@ -783,6 +789,8 @@ export type PurchaseLine = {
 	project_id?: string | null;
 	deductibility?: string | null;
 	employee_benefit?: EmployeeBenefit | null;
+	/** Tracking dimension values of its cost (B115); none: the document's. */
+	dims?: Record<string, string>;
 };
 /** A payment of a bill, or credit applied to it (docs/PURCHASING.md "Bills and payments"). */
 export type BillPayment = {
@@ -849,6 +857,8 @@ export type ExpenseInput = {
 	account?: string | null;
 	/** The document's lines when it has more than one (each with its own VAT treatment and account). */
 	lines?: PurchaseLine[];
+	/** Tracking dimension values of its cost (B115). */
+	dims?: Record<string, string>;
 	employee_benefit?: EmployeeBenefit | null;
 	/** The day the tax invoice was received, when later than its date: input tax is recovered from then. */
 	received_on?: string | null;
@@ -870,7 +880,7 @@ export type ExpenseInput = {
 };
 /** A change of a bill's input VAT after its tax point, in box 9 or 10's adjustment column of the return of `date`
  * (docs/TAX-FILING.md "Unpaid bills and cash payments"). */
-export type InputVatChange = { date: string; reason: 'unpaid' | 'bad_debt' | 'paid' | 'cash'; box9: string; box10: string };
+export type InputVatChange = { date: string; reason: 'unpaid' | 'bad_debt' | 'paid' | 'cash' | 'deferred' | 'released'; box9: string; box10: string };
 export type Expense = ExpenseInput & {
 	/** The cash limit took its input VAT at its tax point (Executive Regulation Art. 54(3)). */
 	cash_blocked?: boolean;
@@ -1166,6 +1176,7 @@ export type ImportAdjustment = BoxFigure & { reference?: string | null; note: st
 export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; unexplained: string };
 
 export type Filing = {
+	ref_companies?: Record<string, string>;
 	stockpile?: import('./excise.ts').Stockpile[];
 	kind: FilingKind;
 	period_start: string;
@@ -1317,6 +1328,25 @@ export type CtFigures = {
 	tp_documentation?: 'revenue' | 'mne_group';
 	/** The R&D Tax Credit, when the company has pre-approved projects or credits were carried in. */
 	rd?: RdFigures;
+	/** The return as EmaraTax shows it (docs/CORPORATE-TAX.md "The return as EmaraTax shows it"): a taxable person's. */
+	accounting_schedule?: CtSchedule;
+	tax_summary?: CtSummaryLine[];
+};
+/** A line of the EmaraTax return: its amount and the whole dirhams EmaraTax shows (null: the salaries line of an
+ * approved return, a payroll total, for a member without payroll totals). */
+export type CtLine = { key: string; amount: string | null; aed: string | null };
+export type CtSummaryLine = CtLine & { line: number };
+/** The accounting schedule; on the cash basis without other comprehensive income and financial position. `audit`:
+ * why audited statements are required (none: not required), and the return's answers. */
+export type CtSchedule = {
+	basis: CtBasis;
+	profit_or_loss: CtLine[];
+	comprehensive_income: CtLine[] | null;
+	financial_position: CtLine[] | null;
+	employees: string;
+	ebitda: CtLine;
+	intercompany_difference?: string;
+	audit?: { required: string[]; audited?: boolean | null; opinion?: string | null; auditor?: string | null };
 };
 /** CT Law Art. 4(1): the paragraph an Exempt Person falls under; (f) to (i) apply to the FTA. */
 export const EXEMPTION_CATEGORIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] as const;

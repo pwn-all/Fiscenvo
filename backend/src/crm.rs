@@ -777,7 +777,7 @@ async fn deal_document(
             json!({ "kind": "quote", "id": qid })
         }
         "invoice" => {
-            let (inv, _) = invoices::insert_draft(&st, &ctx, input).await?;
+            let (inv, _) = invoices::insert_draft(&st, &ctx, input, false).await?;
             d.invoice_ids.push(inv.id);
             json!({ "kind": "invoice", "id": inv.id })
         }

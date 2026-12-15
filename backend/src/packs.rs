@@ -8,7 +8,6 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post};
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -16,12 +15,11 @@ use time::{Date, Duration};
 use uuid::Uuid;
 
 use crate::budgets::add_months;
-use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::invoices;
 use crate::io::{self, Sheet};
-use crate::ledger::{self, BalanceSheet, Books, Posting, ProfitAndLoss};
+use crate::ledger::{self, Books, statements};
 use crate::mail::{FOOTER, Outgoing};
 use crate::registry::Rotated;
 use crate::reports;
@@ -144,93 +142,6 @@ fn push(s: &mut Sheet, cells: Vec<String>, strong: bool) {
     s.rows.push(cells);
 }
 
-fn pl_sheet(pl: &ProfitAndLoss, note: String) -> Sheet {
-    let mut s = sheet("Profit and loss", note, &["Account", "Amount (AED)"]);
-    let groups = [
-        ("revenue", "Total revenue", pl.revenue, None),
-        ("cost_of_sales", "Total cost of sales", pl.cost_of_sales, Some(("Gross profit", pl.gross_profit))),
-        ("operating_expenses", "Total operating expenses", pl.operating_expenses, None),
-        ("other_income", "Total other income", pl.other_income, Some(("Profit before tax", pl.profit_before_tax))),
-        ("tax", "Corporate Tax", pl.corporate_tax, Some(("Net profit", pl.net_profit))),
-    ];
-    for (group, label, total, after) in groups {
-        for l in pl.lines.iter().filter(|l| l.group == group) {
-            push(&mut s, vec![format!("{} {}", l.code, l.name), l.amount.to_string()], false);
-        }
-        push(&mut s, vec![label.into(), total.to_string()], true);
-        if let Some((label, amount)) = after {
-            push(&mut s, vec![label.into(), amount.to_string()], true);
-        }
-    }
-    s
-}
-
-fn bs_sheet(bs: &BalanceSheet, note: String) -> Sheet {
-    let mut s = sheet("Balance sheet", note, &["Account", "Amount (AED)"]);
-    for (lines, label, total) in
-        [(&bs.assets, "Total assets", bs.total_assets), (&bs.liabilities, "Total liabilities", bs.total_liabilities)]
-    {
-        for l in lines {
-            push(&mut s, vec![format!("{} {}", l.code, l.name), l.amount.to_string()], false);
-        }
-        push(&mut s, vec![label.into(), total.to_string()], true);
-    }
-    for l in &bs.equity {
-        push(&mut s, vec![format!("{} {}", l.code, l.name), l.amount.to_string()], false);
-    }
-    push(&mut s, vec!["Current year earnings".into(), bs.current_year_earnings.to_string()], false);
-    push(&mut s, vec!["Earnings of earlier years".into(), bs.prior_years_earnings.to_string()], false);
-    push(&mut s, vec!["Total equity".into(), bs.total_equity.to_string()], true);
-    let both = bs.total_liabilities + bs.total_equity;
-    push(&mut s, vec!["Total liabilities and equity".into(), both.to_string()], true);
-    s
-}
-
-/// Where money in a cash or bank account (codes 10xx) came from or went, by what posted it.
-fn activity(source: &str) -> (usize, &'static str) {
-    match source {
-        "invoice" | "payment" => (0, "Received from customers"),
-        "refund" | "credit_note" => (1, "Refunded to customers"),
-        "expense" | "expense_payment" | "expense_claim" | "stock" | "upload" => {
-            (2, "Paid to suppliers and for expenses")
-        }
-        "payroll" => (3, "Salaries"),
-        "fixed_asset" | "disposal" => (4, "Fixed assets"),
-        "bank" => (5, "Other bank transactions"),
-        _ => (6, "Journals and other"),
-    }
-}
-
-/// A direct-method cash summary: opening cash, money in and out by activity, closing cash.
-fn cash_sheet(postings: &[Posting], from: Date, to: Date, note: String) -> Sheet {
-    let cash = |p: &Posting| -> Decimal {
-        p.lines.iter().filter(|l| l.account.starts_with("10")).map(|l| l.debit - l.credit).sum()
-    };
-    let opening: Decimal = postings.iter().filter(|p| p.date < from).map(cash).sum();
-    let mut by: BTreeMap<(usize, &str), (Decimal, Decimal)> = BTreeMap::new();
-    for p in postings.iter().filter(|p| p.date >= from && p.date <= to) {
-        let moved = cash(p);
-        let e = by.entry(activity(p.source)).or_default();
-        if moved > Decimal::ZERO {
-            e.0 += moved;
-        } else {
-            e.1 -= moved;
-        }
-    }
-    let mut s = sheet("Cash flow", note, &["Activity", "Money in (AED)", "Money out (AED)", "Net (AED)"]);
-    let money = |d: Decimal| round2(d).to_string();
-    push(&mut s, vec!["Opening cash and bank".into(), String::new(), String::new(), money(opening)], true);
-    let (mut total_in, mut total_out) = (Decimal::ZERO, Decimal::ZERO);
-    for ((_, label), (cash_in, cash_out)) in by.into_iter().filter(|(_, (i, o))| !i.is_zero() || !o.is_zero()) {
-        push(&mut s, vec![label.into(), money(cash_in), money(cash_out), money(cash_in - cash_out)], false);
-        (total_in, total_out) = (total_in + cash_in, total_out + cash_out);
-    }
-    let net = total_in - total_out;
-    push(&mut s, vec!["Net change".into(), money(total_in), money(total_out), money(net)], true);
-    push(&mut s, vec!["Closing cash and bank".into(), String::new(), String::new(), money(opening + net)], true);
-    s
-}
-
 /// The VAT 201 boxes for the period, as the return would prefill them (before adjustments).
 fn vat_sheet(figures: &Value, note: String) -> Sheet {
     let mut s = sheet("VAT summary", note, &["Box", "Description", "Amount (AED)", "VAT (AED)"]);
@@ -266,19 +177,31 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
         return Ok(sheets);
     }
     let books = Books::load(st, ctx).await?;
-    let basis = ledger::settings(st, ctx).await?.basis;
+    let settings = ledger::settings(st, ctx).await?;
+    let (basis, end_month) = (settings.basis, ledger::year_end_month(st, ctx).await?);
     let postings = books.postings(basis);
     let basis_name = if basis == ledger::Basis::Cash { "cash" } else { "accrual" };
-    let note = format!("{from} – {to} · {basis_name} basis");
-    let at = format!("At {to} · {basis_name} basis");
+    // Each statement beside the period before it (B113; IAS 1.38): the month, quarter or year before, the same days a
+    // year earlier for the year to date.
+    let compare = if p.period == "year_to_date" { "previous_year" } else { "previous_period" };
+    let periods = statements::earlier(from, to, compare, 1);
+    let (was_from, was_to) = periods[1];
+    let note = format!("{from} – {to} · {basis_name} basis · beside {was_from} – {was_to}");
+    let statement = |kind: &'static str| {
+        let spec = statements::Spec {
+            kind,
+            basis,
+            periods: periods.clone(),
+            extra: statements::Extra::Change,
+            ifrs18: settings.framework.as_deref() == Some("ifrs") && statements::ifrs18_applies(to, end_month),
+            framework: settings.framework.clone(),
+            end_month,
+        };
+        statements::sheet(&books.statement(&postings, &spec), note.clone())
+    };
     for (key, _) in STANDARD.iter().filter(|(k, _)| p.standard.iter().any(|x| x == k)) {
         sheets.push(match *key {
-            "profit_and_loss" => pl_sheet(&books.pl(&postings, from, to, basis), note.clone()),
-            "balance_sheet" => {
-                let year_start = ledger::year_start(to, ledger::year_end_month(st, ctx).await?);
-                bs_sheet(&books.balance_sheet(&postings, to, year_start, basis), at.clone())
-            }
-            "cash_flow" => cash_sheet(&postings, from, to, note.clone()),
+            "profit_and_loss" | "balance_sheet" | "cash_flow" => statement(key),
             // The next 13 weeks from the day the pack is made (B152): what is expected in and out, never posted.
             "cash_forecast" => {
                 let f = crate::forecast::forecast(st, ctx, &Default::default()).await?;
@@ -764,7 +687,6 @@ pub const ROTATED: &[Rotated] = &[Rotated {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::PostLine;
     use time::macros::date;
 
     fn weekly(weekday: u8) -> Schedule {
@@ -818,70 +740,5 @@ mod tests {
         );
         assert_eq!(period("year_to_date", date!(2026 - 12 - 11), 3), (date!(2026 - 04 - 01), date!(2026 - 12 - 10)));
         assert_eq!(period("last_month", date!(2026 - 03 - 15), 12), (date!(2026 - 02 - 01), date!(2026 - 02 - 28)));
-    }
-
-    #[test]
-    fn cash_summary_by_activity() {
-        let p = |d: Date, source: &'static str, lines: Vec<PostLine>| Posting {
-            date: d,
-            source,
-            source_id: None,
-            reference: String::new(),
-            memo: String::new(),
-            lines,
-        };
-        let amt = |s: &str| s.parse::<Decimal>().unwrap();
-        let postings = vec![
-            p(
-                date!(2026 - 10 - 01),
-                "journal",
-                vec![PostLine::debit("1010", amt("1000")), PostLine::credit("3000", amt("1000"))],
-            ),
-            p(
-                date!(2026 - 11 - 03),
-                "payment",
-                vec![PostLine::debit("1010", amt("525")), PostLine::credit("1100", amt("525"))],
-            ),
-            p(
-                date!(2026 - 11 - 09),
-                "expense",
-                vec![PostLine::debit("6100", amt("200")), PostLine::credit("1000", amt("200"))],
-            ),
-            // Bank to petty cash moves nothing in total.
-            p(
-                date!(2026 - 11 - 10),
-                "journal",
-                vec![PostLine::debit("1000", amt("50")), PostLine::credit("1010", amt("50"))],
-            ),
-            p(
-                date!(2026 - 12 - 02),
-                "payment",
-                vec![PostLine::debit("1010", amt("99")), PostLine::credit("1100", amt("99"))],
-            ),
-            // A bill paid after its date and an expense claim reimbursed are payments for expenses too.
-            p(
-                date!(2026 - 11 - 20),
-                "expense_payment",
-                vec![PostLine::debit("2000", amt("300")), PostLine::credit("1010", amt("300"))],
-            ),
-            p(
-                date!(2026 - 11 - 25),
-                "expense_claim",
-                vec![PostLine::debit("2210", amt("40")), PostLine::credit("1010", amt("40"))],
-            ),
-        ];
-        let s = cash_sheet(&postings, date!(2026 - 11 - 01), date!(2026 - 11 - 30), String::new());
-        let col = |label: &str, i: usize| s.rows.iter().find(|r| r[0] == label).map(|r| r[i].clone()).unwrap();
-        assert_eq!(col("Opening cash and bank", 3), "1000.00");
-        assert_eq!(
-            (col("Received from customers", 1), col("Paid to suppliers and for expenses", 2)),
-            ("525.00".into(), "540.00".into())
-        );
-        assert!(
-            s.rows.iter().all(|r| r[0] != "Journals and other"),
-            "a transfer between cash accounts is no cash flow"
-        );
-        assert_eq!(col("Closing cash and bank", 3), "985.00");
-        assert_eq!(s.strong.len(), 3);
     }
 }

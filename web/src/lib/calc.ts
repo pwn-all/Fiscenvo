@@ -1,6 +1,6 @@
 // Invoice totals, mirroring the server algorithm in docs/API.md.
 // Exact decimal arithmetic on BigInt: a value is `v / 10^s`. No floats touch money.
-import type { Adjustment, Line, Payment, TaxCategory, Totals } from './types';
+import type { BoxFigure, Adjustment, Line, Payment, TaxCategory, Totals } from './types';
 
 type Dec = { v: bigint; s: number };
 
@@ -44,6 +44,24 @@ export function fmtCents(c: bigint): string {
 	const abs = neg ? -c : c;
 	const frac = (abs % 100n).toString().padStart(2, '0');
 	return `${neg ? '-' : ''}${abs / 100n}.${frac}`;
+}
+
+/** Remove the saved manual part from a calculated VAT adjustment. */
+export function automaticAdjustment(total: string, manual?: string): string {
+	return fmtCents(round2(parseDec(total) ?? ZERO) - round2(parseDec(manual) ?? ZERO));
+}
+
+/** Box 7 corrects the customs prefill to the imports in the books. */
+export function importDifference(recorded: BoxFigure, prefill: BoxFigure): BoxFigure | null {
+	if (!prefill.amount.trim() && !prefill.vat.trim()) return null;
+	const diff = (key: keyof BoxFigure) => {
+		const value = parseDec(prefill[key].trim() || '0');
+		const books = parseDec(recorded[key]);
+		return value && value.s <= 2 && books ? fmtCents(round2(books) - round2(value)) : null;
+	};
+	const amount = diff('amount');
+	const vat = diff('vat');
+	return amount && vat ? { amount, vat } : null;
 }
 
 export function rateOf(cat: TaxCategory): string | null {

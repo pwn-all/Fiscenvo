@@ -210,6 +210,31 @@ async fn bills_left_unpaid_and_cash_above_the_limit() {
     let f = check_vat(u, &base, "2027-01-01", "2027-01-31", "January").await;
     assert_eq!(vat_box(&f, "9"), (dec("12000"), dec("600"), Decimal::ZERO));
 
+    // A residual bill recovers 25 of its 50 in February. Its own percentage follows it
+    // through the September reduction and October payment (Art. 54(2), VATP017).
+    u.put(&p("tax-settings/recovery"), json!({ "exempt_supplies": true })).await;
+    for usage in ["taxable", "exempt"] {
+        let mut e = document(
+            "Gulf Supplies LLC",
+            Some(TRN_GULF),
+            "AE",
+            usage,
+            "2027-02-01",
+            json!({ "net_amount": "1000", "vat_amount": "50" }),
+        );
+        e["attribution"] = json!(usage);
+        u.post(&p("expenses"), e).await;
+    }
+    let mut residual = bill("GS-3", "2027-02-02", "1000", "50", "2027-03-01");
+    residual["attribution"] = json!("residual");
+    let c = id(&u.post(&p("expenses"), residual).await);
+    // A residual bill of 120,000 to be paid in cash recovers none of its 6,000 in February (Art. 54(3)).
+    let mut in_cash = bill("GS-4", "2027-02-03", "120000", "6000", "2027-03-31");
+    (in_cash["attribution"], in_cash["intended_payment_method"]) = (json!("residual"), json!("cash"));
+    let cash_bill = id(&u.post(&p("expenses"), in_cash).await);
+    let feb = check_vat(u, &base, "2027-02-01", "2027-02-28", "February").await;
+    assert_eq!(vat_box(&feb, "9").1, dec("75"));
+
     // --- August: the six months of GS-1 ended on 31 July; Gulf writes GS-2 off on 5 August ------------------------
     let notice = json!({ "date": "2027-08-05", "amount": "2100" });
     u.post(&p(&format!("expenses/{b}/bad-debt-notice")), notice).await;
@@ -218,13 +243,32 @@ async fn bills_left_unpaid_and_cash_above_the_limit() {
     let f = check_vat(u, &base, "2027-08-01", "2027-08-31", "August").await;
     assert_eq!(vat_box(&f, "9").2, dec("-600"), "GS-1 on 1 August, GS-2 on 5 August; its own six months add nothing");
 
-    // --- October: both paid by bank, the input tax recovered again -------------------------------------------------
-    for (bill, amount, day) in [(&a, "10500", "2027-10-12"), (&b, "2100", "2027-10-20")] {
+    let sept = check_vat(u, &base, "2027-09-01", "2027-09-30", "September").await;
+    assert_eq!(vat_box(&sept, "9").2, dec("-25"));
+    // October. Bank transfers and a loan disbursed directly to the supplier all restore input VAT.
+    // GS-4 paid by bank: February's 50% of its 6,000 is recovered on the day.
+    for (bill, amount, day) in
+        [(&a, "10500", "2027-10-12"), (&c, "1050", "2027-10-21"), (&cash_bill, "126000", "2027-10-22")]
+    {
         let pay = json!({ "date": day, "amount": amount, "method": "bank_transfer", "reference": "TT" });
         u.post(&p(&format!("expenses/{bill}/payments")), pay).await;
     }
+    let loan = u
+        .post(
+            &p("bank/facilities"),
+            json!({
+                "kind": "loan", "name": "Supplier loan", "bank": "ADCB", "amount": "2100",
+                "start": "2027-10-20", "expiry": "2028-01-20", "loan": { "method": "bullet", "rate": "0" }
+            }),
+        )
+        .await;
+    u.post(
+        &p(&format!("bank/facilities/{}/events", id(&loan))),
+        json!({ "kind": "bill_paid", "date": "2027-10-20", "amount": "2100", "expense_id": b }),
+    )
+    .await;
     let t = check_books(u, &base, "2027-10-31", "October", Expect::default()).await;
-    assert_eq!((t.get("1310"), t.get("2000")), (Decimal::ZERO, Decimal::ZERO));
+    assert_eq!((t.get("1310"), t.get("2000"), t.get("2610")), (Decimal::ZERO, Decimal::ZERO, dec("-2100")));
     let f = check_vat(u, &base, "2027-10-01", "2027-10-31", "October").await;
-    assert_eq!(vat_box(&f, "9").2, dec("600"));
+    assert_eq!(vat_box(&f, "9").2, dec("3625"));
 }

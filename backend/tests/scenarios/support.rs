@@ -13,7 +13,7 @@ use fiscenvo::{AppState, app, config::Config, crypto};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use crate::common::{Browser, test_config};
+use super::common::{Browser, test_config};
 
 pub const PW: &str = "correct horse battery staple";
 
@@ -320,7 +320,41 @@ pub async fn check_books(u: &mut User, base: &str, as_of: &str, phase: &str, x: 
     if x.payroll_clear {
         assert_eq!(t.get("2200"), Decimal::ZERO, "{phase}: salaries payable clear once the run is paid");
     }
+    check_statements(u, base, as_of, phase).await;
     t
+}
+
+/// The financial statements of the financial year to `as_of` on both bases (B114; docs/LEDGER.md "Financial
+/// statements"): the cash flows' sections add up to the change in cash, which the trial balance's cash and bank
+/// accounts show at both ends; the balance sheet balances; the statement of changes in equity ends at its equity.
+pub async fn check_statements(u: &mut User, base: &str, as_of: &str, phase: &str) {
+    let row = |s: &Value, key: &str| -> Decimal {
+        let r = s["rows"].as_array().unwrap().iter().find(|r| r["key"] == key && r["kind"] != "heading");
+        r.map_or(Decimal::ZERO, |r| d(&r["amounts"][0]))
+    };
+    let cash = |t: &Tb| {
+        t.bal.iter().filter(|(c, _)| c.as_str() < "1100" || c.as_str() == "1170").map(|x| *x.1).sum::<Decimal>()
+    };
+    for basis in ["accrual", "cash"] {
+        let st = |kind: &str| format!("{base}/ledger/reports/statement?kind={kind}&to={as_of}&basis={basis}");
+        let cf = u.get(&st("cash_flow")).await;
+        let from = cf["columns"][0]["from"].as_str().unwrap().to_string();
+        let sections: Decimal =
+            ["operating_activities", "investing_activities", "financing_activities"].iter().map(|k| row(&cf, k)).sum();
+        assert_eq!(sections, row(&cf, "net_change"), "{phase} ({basis}): the sections add up: {cf}");
+        let (open, close) = (tb_basis(u, base, &day_before(&from), basis).await, tb_basis(u, base, as_of, basis).await);
+        assert_eq!(
+            (row(&cf, "opening_cash"), row(&cf, "closing_cash")),
+            (cash(&open), cash(&close)),
+            "{phase} ({basis}): cash at both ends: {cf}"
+        );
+        assert_eq!(row(&cf, "net_change") + row(&cf, "fx_effect"), cash(&close) - cash(&open), "{phase} ({basis})");
+        let bs = u.get(&st("balance_sheet")).await;
+        assert_eq!(row(&bs, "total_assets"), row(&bs, "total_equity_and_liabilities"), "{phase} ({basis}): {bs}");
+        let soce = u.get(&format!("{}&from={from}", st("changes_in_equity"))).await;
+        let closing = soce["rows"].as_array().unwrap().iter().find(|r| r["key"] == "closing").unwrap();
+        assert_eq!(d(&closing["amounts"][3]), row(&bs, "equity"), "{phase} ({basis}): {soce}");
+    }
 }
 
 /// A VAT 201 box `(amount, vat, adjustment)`.
@@ -364,6 +398,23 @@ pub async fn file_vat(u: &mut User, base: &str, start: &str, reference: &str, fi
     }
     u.post(&format!("{p}/approve"), json!({})).await;
     u.post(&format!("{p}/mark-filed"), json!({ "reference": reference, "filed_at": filed_at })).await
+}
+
+/// Records the payment of a filed VAT return's tax in the FTA account, on `on` (bad-debt relief needs the return
+/// settled, Decree-Law Art. 64(1)(a)).
+pub async fn settle_vat(u: &mut User, base: &str, start: &str, on: &str) {
+    let account = u.get(&format!("{base}/tax-account")).await;
+    let due = account["obligations"]
+        .as_array()
+        .and_then(|list| {
+            list.iter().find(|o| o["kind"] == "vat" && o["period_start"] == start && o["disclosure_id"].is_null())
+        })
+        .map(|o| d(&o["outstanding"]))
+        .unwrap_or_else(|| panic!("no VAT obligation for {start}: {account}"));
+    if due > Decimal::ZERO {
+        let paid = json!({ "entry": "payment", "kind": "vat", "amount": due.to_string(), "on_date": on, "period_start": start });
+        u.post(&format!("{base}/tax-account/entries"), paid).await;
+    }
 }
 
 /// The ledger balance of the bank account `id` (its own code) equals `statement` (the statement's closing

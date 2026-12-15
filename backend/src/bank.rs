@@ -77,6 +77,10 @@ struct AccountData {
     opening_date: Option<String>,
     /// AED per unit of the account currency (postings are in AED).
     exchange_rate: Option<Decimal>,
+    /// The rate its opening balance is carried at once `exchange_rate` changed: the one it had (the opening journal
+    /// keeps it; a revaluation restates from it, B063).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opening_rate: Option<Decimal>,
     /// Secret salt of the duplicate-detection hashes (kept inside the encrypted record).
     salt: String,
     /// Column mapping of the last CSV import, reused next time.
@@ -126,6 +130,9 @@ pub(crate) struct TxData {
     counterparty: Option<String>,
     balance: Option<Decimal>,
     links: Vec<Link>,
+    /// Created from this receipt. Reset removes its payment but the invoice keeps its number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_invoice: Option<Uuid>,
     /// Ledger account the line is categorised to.
     account: Option<String>,
     ignored: bool,
@@ -162,6 +169,10 @@ pub(crate) struct TxData {
     /// exclusion of `mandate::EXCLUSIONS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     einvoice_reason: Option<String>,
+    /// Tracking dimension values of a line categorised to one income or expense account (B115); a split line's are on
+    /// its `splits`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    dims: crate::dimensions::Dims,
 }
 
 /// One account of a split line, or a match's difference (`TxData::splits`, `TxData::difference`).
@@ -174,6 +185,9 @@ pub struct Split {
     pub vat: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Tracking dimension values of an income or expense account's share (B115).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
 }
 
 /// How income booked straight from a bank line is reported (docs/TAX-FILING.md "Income outside invoices"): exempt
@@ -333,6 +347,8 @@ struct Tx {
     import_id: Option<Uuid>,
     date: Date,
     data: TxData,
+    /// From a bank's notification, before its statement brought the line (`feed_import`).
+    provisional: bool,
     /// The version read: a write succeeds only if nobody wrote the line since.
     updated_at: time::OffsetDateTime,
 }
@@ -488,7 +504,7 @@ impl RuleData {
                     Decimal::ZERO
                 }
             };
-            out.push(Split { account: x.account.clone(), amount: share, vat: x.vat.clone(), note: None });
+            out.push(Split { account: x.account.clone(), amount: share, vat: x.vat.clone(), ..Default::default() });
         }
         let rest = rest.unwrap_or(out.len() - 1);
         let others = out
@@ -548,13 +564,14 @@ fn decode_tx(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Tx> {
         import_id: r.get("import_id"),
         date: r.get("date"),
         data: open_doc(&ctx.dek, "bank_transactions", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        provisional: r.get("provisional"),
         updated_at: r.get("updated_at"),
     })
 }
 
 async fn load_txs(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>, status: Option<&str>) -> AppResult<Vec<Tx>> {
     let rows = sqlx::query(
-        "SELECT id, account_id, import_id, date, data, updated_at FROM bank_transactions WHERE company_id = $1 \
+        "SELECT id, account_id, import_id, date, data, provisional, updated_at FROM bank_transactions WHERE company_id = $1 \
          AND ($2::uuid IS NULL OR account_id = $2) AND ($3::text IS NULL OR status = $3) AND voided_at IS NULL \
          ORDER BY date DESC, created_at DESC",
     )
@@ -568,8 +585,8 @@ async fn load_txs(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>, status
 
 async fn load_tx(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Tx> {
     let r = sqlx::query(
-        "SELECT id, account_id, import_id, date, data, updated_at FROM bank_transactions WHERE id = $1 AND company_id = $2 \
-         AND voided_at IS NULL",
+        "SELECT id, account_id, import_id, date, data, provisional, updated_at FROM bank_transactions WHERE id = $1 \
+         AND company_id = $2 AND voided_at IS NULL",
     )
     .bind(id)
     .bind(ctx.id)
@@ -730,26 +747,35 @@ pub(crate) async fn deposit_codes(st: &AppState, ctx: &CompanyCtx) -> AppResult<
 pub(crate) struct FxAccount {
     pub code: String,
     pub currency: String,
-    /// AED per unit the account is carried at (`AccountData::exchange_rate`).
-    pub rate: Decimal,
-    /// Its balance in its currency at the end of a day: the opening balance from the opening date plus its lines since.
+    /// Its balance at the end of a day: the opening balance from the opening date plus its lines since, each in its
+    /// currency and in AED as posted (the opening balance at `AccountData::opening_rate`, a line at `Tx::rate`).
     since: Option<Date>,
-    opening: Decimal,
-    lines: Vec<(Date, Decimal)>,
+    opening: (Decimal, Decimal),
+    lines: Vec<(Date, Decimal, Decimal)>,
 }
 
 impl FxAccount {
     #[cfg(test)]
-    pub fn of(code: &str, currency: &str, rate: Decimal, lines: Vec<(Date, Decimal)>) -> Self {
-        Self { code: code.into(), currency: currency.into(), rate, since: None, opening: Decimal::ZERO, lines }
+    pub fn of(code: &str, currency: &str, opening: (Decimal, Decimal), lines: Vec<(Date, Decimal, Decimal)>) -> Self {
+        Self { code: code.into(), currency: currency.into(), since: None, opening, lines }
     }
 
-    pub fn balance(&self, day: Date) -> Decimal {
+    fn at(&self, day: Date) -> (Decimal, Decimal) {
         if self.since.is_some_and(|s| s > day) {
-            return Decimal::ZERO;
+            return (Decimal::ZERO, Decimal::ZERO);
         }
-        let moved = self.lines.iter().filter(|(d, _)| *d <= day && self.since.is_none_or(|s| *d >= s)).map(|x| x.1);
-        self.opening + moved.sum::<Decimal>()
+        let moved = self.lines.iter().filter(|(d, ..)| *d <= day && self.since.is_none_or(|s| *d >= s));
+        moved.fold(self.opening, |(fcy, aed), (_, x, y)| (fcy + x, aed + y))
+    }
+
+    /// In its currency.
+    pub fn balance(&self, day: Date) -> Decimal {
+        self.at(day).0
+    }
+
+    /// The AED it is carried at: what its opening balance and lines were posted at, whatever the account's rate now.
+    pub fn carried(&self, day: Date) -> Decimal {
+        self.at(day).1
     }
 }
 
@@ -762,12 +788,12 @@ pub(crate) async fn fx_accounts(st: &AppState, ctx: &CompanyCtx) -> AppResult<Ve
             .await?
             .into_iter()
             .filter(|t| matches!(t.data.status(), "matched" | "categorised"))
-            .map(|t| (t.date, t.data.amount))
+            .map(|t| (t.date, t.data.amount, round2(t.data.amount * t.rate(&a))))
             .collect();
+        let opening = (a.opening_balance, round2(a.opening_balance * a.opening_rate.unwrap_or_else(|| a.rate())));
         out.push(FxAccount {
-            rate: a.rate(),
             since: a.opening_date.as_deref().and_then(v::parse_date),
-            opening: a.opening_balance,
+            opening,
             lines,
             code: a.ledger_code,
             currency: a.currency,
@@ -847,7 +873,9 @@ pub(crate) async fn book_disputes(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> 
     for mut t in load_txs(st, ctx, Some(id), Some("unmatched")).await? {
         if t.data.description == "Stripe dispute"
             && t.data.counterparty.as_deref() == Some("Stripe")
-            && categorise_tx(st, ctx, &mut t, one(acct::OTHER_EXPENSES, None), None, None, None, None).await.is_ok()
+            && categorise_tx(st, ctx, &mut t, one(acct::OTHER_EXPENSES, None), None, None, None, None, false)
+                .await
+                .is_ok()
         {
             n += 1;
         }
@@ -887,7 +915,7 @@ pub(crate) async fn book_fees(
         }
         draft.supplier_country = country.into();
         match expense_for_line(st, ctx, &mut t, draft, Some("rule")).await {
-            Ok(_) => n += 1,
+            Ok((_, created)) => n += usize::from(created),
             Err(e) => tracing::warn!("bank: fee line {} of a clearing account not booked: {e:?}", t.id),
         }
     }
@@ -1272,11 +1300,15 @@ async fn update_account(
 
     let mut tx = ctx.begin(&st.db).await?;
     if a.rate() != rate {
-        // A new rate is for lines categorised from now on: the posted ones keep theirs (those categorised
-        // before lines kept it get the rate they were posted at until now).
-        for t in lines.iter_mut().filter(|t| t.data.status() == "categorised" && t.data.rate.is_none()) {
+        // A new rate is for lines categorised from now on: the posted ones keep theirs (those categorised before
+        // lines kept it get the rate they were posted at until now), and a revaluation carries the lines matched
+        // and the opening balance at the rate they were posted at too (B063).
+        a.opening_rate = if a.currency == currency { a.opening_rate.or(Some(rate)) } else { None };
+        let posted = |t: &&mut Tx| matches!(t.data.status(), "categorised" | "matched") && t.data.rate.is_none();
+        for t in lines.iter_mut().filter(posted) {
+            let from = t.data.status();
             t.data.rate = Some(rate);
-            save_line(&mut tx, &ctx, t, "categorised").await?;
+            save_line(&mut tx, &ctx, t, from).await?;
         }
     }
     sqlx::query("UPDATE bank_accounts SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
@@ -1303,6 +1335,18 @@ async fn delete_account(
         return Err(AppError::conflict("lines_kept", "Payments are recorded into this account; archive it instead"));
     }
     let mut tx = ctx.begin(&st.db).await?;
+    // Sign-off holds the exclusive company lock. Keep the supporting records even after reopening
+    // (Cabinet Decision 74/2023, Arts. 2–3).
+    let history: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM bank_reconciliations WHERE company_id = $1 AND account_id = $2)",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if history {
+        return Err(AppError::conflict("lines_kept", "This account has reconciliation statements; archive it instead"));
+    }
     // Checked on locked lines: a match or categorisation meanwhile waits, then finds its line gone (409).
     sqlx::query("SELECT 1 FROM bank_transactions WHERE account_id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await?;
     let reconciled: i64 = sqlx::query_scalar(
@@ -1521,7 +1565,7 @@ async fn import(
         "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
         "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
     });
-    let import_id = insert_lines(&st, &ctx, id, &fresh, &batch).await?;
+    let import_id = insert_lines(&st, &ctx, id, &fresh, &[], false, &batch).await?;
     if p.parsed.format == "csv" && p.parsed.mapping.is_some() && a.csv != p.parsed.mapping {
         a.csv = p.parsed.mapping.clone();
         save_account(&st, &ctx, id, &a).await?;
@@ -1550,12 +1594,15 @@ async fn import(
 }
 
 /// Stores new statement lines as one import batch (undoable as a whole). Lines whose dedupe key is
-/// already on the account are skipped by the unique index.
+/// already on the account are skipped by the unique index. `refkeys` (per line, may be shorter) and
+/// `provisional` are a bank feed's (`feed_import`).
 async fn insert_lines(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
     fresh: &[(&Line, &Vec<u8>)],
+    refkeys: &[Option<Vec<u8>>],
+    provisional: bool,
     batch: &Value,
 ) -> AppResult<Uuid> {
     let import_id = Uuid::now_v7();
@@ -1570,7 +1617,7 @@ async fn insert_lines(
         .bind(seal_doc(&ctx.dek, "bank_imports", import_id, batch))
         .execute(&mut *tx)
         .await?;
-    for (l, key) in fresh {
+    for (i, (l, key)) in fresh.iter().enumerate() {
         let tid = Uuid::now_v7();
         let data = TxData {
             amount: round2(l.amount),
@@ -1581,8 +1628,8 @@ async fn insert_lines(
             ..Default::default()
         };
         sqlx::query(
-            "INSERT INTO bank_transactions (id, company_id, account_id, import_id, date, dedupe, data) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (account_id, dedupe) DO NOTHING",
+            "INSERT INTO bank_transactions (id, company_id, account_id, import_id, date, dedupe, data, refkey, provisional) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (account_id, dedupe) DO NOTHING",
         )
         .bind(tid)
         .bind(ctx.id)
@@ -1591,6 +1638,8 @@ async fn insert_lines(
         .bind(l.date)
         .bind(key.as_slice())
         .bind(seal_doc(&ctx.dek, "bank_transactions", tid, &data))
+        .bind(refkeys.get(i).cloned().flatten())
+        .bind(provisional)
         .execute(&mut *tx)
         .await?;
     }
@@ -1603,53 +1652,170 @@ pub(crate) struct FeedLine {
     pub id: String,
     pub currency: String,
     pub line: Line,
+    /// The bank's own reference of the posting, the same in its statement and its notification.
+    pub bank_reference: Option<String>,
 }
 
 /// Lines from a bank feed: deduplicated on the feed's own line id (stable across syncs), then stored
 /// exactly like an imported file. Lines in another currency than the account are skipped. Returns
 /// (imported, duplicates, skipped). Rules and matching run afterwards through `automate`.
+///
+/// `notified`: the lines come from the bank's notifications, ahead of its statement; they are kept as
+/// provisional. A notified line and its statement line are one posting, paired one to one by the bank's
+/// reference and the amount (`refkey`), whichever comes first: the second is not added (`pair`).
 pub(crate) async fn feed_import(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
     source: &str,
     lines: &[FeedLine],
+    notified: bool,
 ) -> AppResult<(usize, usize, usize)> {
     let a = load_account(st, ctx, id).await?;
     if a.archived {
         return Err(archived()); // the feed sync skips it first, keeping its checkpoint
     }
-    let same: Vec<&FeedLine> = lines.iter().filter(|l| l.currency.eq_ignore_ascii_case(&a.currency)).collect();
-    let keys: Vec<Vec<u8>> =
-        same.iter().map(|l| crypto::sha256(format!("{}|feed|{source}|{}", a.salt, l.id).as_bytes()).to_vec()).collect();
-    let existing: HashSet<Vec<u8>> =
-        sqlx::query_scalar::<_, Vec<u8>>("SELECT dedupe FROM bank_transactions WHERE account_id = $1")
-            .bind(id)
-            .fetch_all(&st.db)
-            .await?
-            .into_iter()
-            .collect();
+    let mut same: Vec<&FeedLine> = lines.iter().filter(|l| l.currency.eq_ignore_ascii_case(&a.currency)).collect();
+    if notified {
+        // Not taken: a line inside a signed-off reconciliation (its statement's sync meets it), and one on or before
+        // the newest imported line without the bank's reference (a file, a sync from before notifications): that
+        // statement may hold the posting already, and nothing could pair the two.
+        let mut db = st.db.acquire().await?;
+        let until = reconciliation::locked_until(&mut db, ctx, id).await?;
+        let no_ref: Option<Date> = sqlx::query_scalar(
+            "SELECT max(date) FROM bank_transactions WHERE account_id = $1 AND import_id IS NOT NULL \
+             AND refkey IS NULL AND voided_at IS NULL",
+        )
+        .bind(id)
+        .fetch_one(&mut *db)
+        .await?;
+        same.retain(|l| until.max(no_ref).is_none_or(|u| l.line.date > u));
+    }
+    let key = |s: &str| crypto::sha256(format!("{}|feed|{source}|{s}", a.salt).as_bytes()).to_vec();
+    let keys: Vec<Vec<u8>> = same.iter().map(|l| key(&l.id)).collect();
+    let refkeys: Vec<Option<Vec<u8>>> =
+        same.iter().map(|l| l.bank_reference.as_ref().map(|r| key(&format!("ref|{r}|{:.2}", l.line.amount)))).collect();
+    let rows = sqlx::query_as::<_, (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, bool)>(
+        "SELECT dedupe, alt, refkey, provisional AND voided_at IS NULL FROM bank_transactions WHERE account_id = $1",
+    )
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    // Lines from the other source still waiting for their partner, per pairing key: only those are tried.
+    let mut partners: HashMap<Vec<u8>, usize> = HashMap::new();
+    for (_, alt, refkey, waiting) in &rows {
+        if let Some(r) = refkey.as_ref().filter(|_| alt.is_none() && *waiting != notified) {
+            *partners.entry(r.clone()).or_default() += 1;
+        }
+    }
+    // Notified lines still waiting, by their own key: a statement line under the same id is that posting too.
+    let waiting: HashSet<Vec<u8>> = rows.iter().filter(|r| r.3 && !notified).map(|r| r.0.clone()).collect();
+    // A paired line's other key is taken too (`alt`): a notification repeated after its statement adds nothing.
+    let existing: HashSet<Vec<u8>> = rows.into_iter().flat_map(|(d, alt, ..)| std::iter::once(d).chain(alt)).collect();
     let mut seen = HashSet::new();
-    let fresh: Vec<(&Line, &Vec<u8>)> = same
-        .iter()
-        .zip(&keys)
-        .filter(|(_, k)| !existing.contains(*k) && seen.insert((*k).clone()))
-        .map(|(l, k)| (&l.line, k))
-        .collect();
+    let mut fresh: Vec<(&Line, &Vec<u8>)> = Vec::new();
+    let mut fresh_refs = Vec::new();
+    for ((l, k), r) in same.iter().zip(&keys).zip(&refkeys) {
+        let own = waiting.contains(k);
+        if (existing.contains(k) && !own) || !seen.insert(k.clone()) {
+            continue;
+        }
+        let partner = r.as_ref().and_then(|r| partners.get_mut(r)).filter(|n| **n > 0);
+        if (own || partner.is_some()) && pair(st, ctx, id, &l.line, k, r.as_deref(), notified).await? {
+            if let Some(n) = partner {
+                *n -= 1;
+            }
+            continue;
+        }
+        if own {
+            continue; // its notified line changed meanwhile: the next sync tries again
+        }
+        fresh.push((&l.line, k));
+        fresh_refs.push(r.clone());
+    }
     let duplicates = same.len() - fresh.len();
     if !fresh.is_empty() {
+        let format = if notified { "notification" } else { "feed" };
         let batch = json!({
-            "filename": null, "format": "feed", "lines": fresh.len(), "duplicates": duplicates,
+            "filename": null, "format": format, "lines": fresh.len(), "duplicates": duplicates,
             "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
             "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
         });
-        let import_id = insert_lines(st, ctx, id, &fresh, &batch).await?;
-        let details = json!({ "account_id": id, "import_id": import_id, "lines": fresh.len(), "source": "feed" });
+        let import_id = insert_lines(st, ctx, id, &fresh, &fresh_refs, notified, &batch).await?;
+        let details = json!({ "account_id": id, "import_id": import_id, "lines": fresh.len(), "source": format });
         ctx.audit(&st.db, "bank.imported", details).await;
         let data = json!({ "object": "bank_import", "id": import_id, "account_id": id, "count": fresh.len() });
         crate::webhooks::emit(st, ctx.id, "bank.lines_imported", data).await;
     }
     Ok((fresh.len(), duplicates, lines.len() - same.len()))
+}
+
+/// Pairs a feed line with the account's line from the other source that has the same bank reference and
+/// amount (`refkey`) and no partner yet; returns whether it did, so the line is not added. A statement line
+/// takes over a notified line, first one under its own key (the bank gave both the same id): the line keeps its id,
+/// date, amount and reconciliation, and takes the statement's key, and its text and balance while not reconciled (a
+/// reconciled line's postings keep what they showed); it leaves its notification batch. A notified line arriving after
+/// its statement line is only recorded on it (`alt`). The row is locked, so a change meanwhile waits or fails on its
+/// version (409).
+async fn pair(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    account: Uuid,
+    line: &Line,
+    key: &[u8],
+    refkey: Option<&[u8]>,
+    notified: bool,
+) -> AppResult<bool> {
+    let mut tx = ctx.begin(&st.db).await?;
+    if notified {
+        let n = sqlx::query(
+            "UPDATE bank_transactions SET alt = $3 WHERE id = (SELECT id FROM bank_transactions \
+             WHERE account_id = $1 AND refkey = $2 AND NOT provisional AND alt IS NULL AND voided_at IS NULL \
+             ORDER BY date, created_at LIMIT 1 FOR UPDATE)",
+        )
+        .bind(account)
+        .bind(refkey)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        return Ok(n == 1);
+    }
+    let row: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, data FROM bank_transactions WHERE account_id = $1 AND (refkey = $2 OR dedupe = $3) AND provisional \
+         AND voided_at IS NULL ORDER BY dedupe = $3 DESC, date, created_at LIMIT 1 FOR UPDATE",
+    )
+    .bind(account)
+    .bind(refkey)
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, sealed)) = row else { return Ok(false) };
+    let mut data: TxData = open_doc(&ctx.dek, "bank_transactions", id, &sealed)?;
+    if data.status() == "unmatched" {
+        data.description = line.description.chars().take(1000).collect();
+        if let Some(r) = &line.reference {
+            data.reference = Some(r.chars().take(200).collect());
+        }
+        if let Some(c) = &line.counterparty {
+            data.counterparty = Some(c.chars().take(200).collect());
+        }
+        data.balance = line.balance.or(data.balance);
+    }
+    // Out of its notification batch: undoing that batch (to drop a notified line the statement never brought) must
+    // not take the statement's line with it, which the next sync would not bring back past its overlap.
+    sqlx::query(
+        "UPDATE bank_transactions SET dedupe = $2, alt = NULLIF(dedupe, $2), provisional = false, import_id = NULL, \
+         data = $3, updated_at = clock_timestamp() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(key)
+    .bind(seal_doc(&ctx.dek, "bank_transactions", id, &data))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// The app's balance of a bank account (opening balance plus every line since the opening date) and
@@ -1660,10 +1826,12 @@ pub(crate) async fn book_balance(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> A
     Ok((balance(&a, &txs.iter().collect::<Vec<_>>()), a.currency))
 }
 
-/// The date of the newest line on a bank account, if any: where a live feed takes over.
+/// The date of the newest line on a bank account, if any: where a live feed takes over. A notified line does not
+/// count: its statement still has to bring it, and the postings the bank did not notify.
 pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<Date>> {
     Ok(sqlx::query_scalar(
-        "SELECT max(date) FROM bank_transactions WHERE account_id = $1 AND company_id = $2 AND voided_at IS NULL",
+        "SELECT max(date) FROM bank_transactions WHERE account_id = $1 AND company_id = $2 AND voided_at IS NULL \
+         AND NOT provisional",
     )
     .bind(id)
     .bind(ctx.id)
@@ -1721,6 +1889,30 @@ pub(crate) async fn linked_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResul
         .collect())
 }
 
+/// A claimed line blocks cancellation, but only a completed match can settle a batch.
+/// The same bill may already have payments from before the batch was made.
+pub(crate) async fn batch_links(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    batch: Uuid,
+) -> AppResult<HashMap<Uuid, Option<Decimal>>> {
+    let mut links = HashMap::new();
+    for t in load_txs(st, ctx, None, Some("matched")).await? {
+        for l in t.data.links.into_iter().filter(|l| l.kind == "expense" && l.batch == Some(batch)) {
+            links.insert(l.id, (l.amount, l.payment_id, t.id));
+        }
+    }
+    let ids: Vec<_> = links.keys().copied().collect();
+    let mut result = HashMap::from_iter(ids.iter().map(|id| (*id, None)));
+    for e in expenses::load_ids(st, ctx, &ids).await? {
+        let (amount, pid, line) = links[&e.id];
+        if e.data.paid().iter().any(|p| Some(p.id) == pid && p.by == Some(line) && p.amount == amount.abs()) {
+            result.insert(e.id, Some(amount));
+        }
+    }
+    Ok(result)
+}
+
 /// A bank account supplier payments are made from (not a credit card, not archived).
 pub(crate) struct Payer {
     pub name: String,
@@ -1747,6 +1939,25 @@ pub(crate) async fn payer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResul
         code: a.ledger_code,
         bank: a.bank,
     })
+}
+
+/// An account's ledger code: where money paid into it is recorded.
+pub(crate) async fn ledger_code(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
+    Ok(load_account(st, ctx, id).await?.ledger_code)
+}
+
+/// An app bank account's bank and BIC (`virtual_accounts::payee` prints them with a virtual account's IBAN); none once
+/// the account is gone.
+pub(crate) async fn bank_details(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+) -> AppResult<(Option<String>, Option<String>)> {
+    match load_account(st, ctx, id).await {
+        Ok(a) => Ok((a.bank, a.bic)),
+        Err(AppError::Api { code: "not_found", .. }) => Ok((None, None)),
+        Err(e) => Err(e),
+    }
 }
 
 /// The company's bank accounts (id, name, currency), for mapping feed accounts (a cash float has no bank).
@@ -1839,7 +2050,7 @@ async fn undo_import(
     .fetch_optional(&mut *tx)
     .await?;
     if let Some((account, date)) = first {
-        reconciliation::ensure_open(&st, &ctx, account, date).await?;
+        reconciliation::ensure_open_in(&mut tx, &ctx, account, date).await?;
     }
     // Lines with an amendment history were reconciled, categorised or ignored at some point: record
     // retention keeps them, voided (out of lists, balances and matching), with that history. Their
@@ -1847,7 +2058,7 @@ async fn undo_import(
     // lines never changed and go with the import.
     let kept: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE bank_transactions t SET import_id = NULL, voided_at = now(), dedupe = uuid_send(t.id), \
-         updated_at = clock_timestamp() \
+         alt = NULL, refkey = NULL, provisional = false, updated_at = clock_timestamp() \
          WHERE t.import_id = $1 AND t.company_id = $2 AND EXISTS (SELECT 1 FROM revisions r \
          WHERE r.company_id = $2 AND r.kind = 'bank_transactions' AND r.record_id = t.id) RETURNING t.id",
     )
@@ -1876,7 +2087,7 @@ fn tx_json(t: &Tx) -> Value {
         "counterparty": t.data.counterparty, "balance": t.data.balance, "status": t.data.status(),
         "links": t.data.links, "account": t.data.account, "by": t.data.by, "note": t.data.note, "vat": t.data.vat,
         "splits": t.data.splits, "difference": t.data.difference, "manual": t.data.manual, "facility": t.data.facility,
-        "einvoice_reason": t.data.einvoice_reason,
+        "einvoice_reason": t.data.einvoice_reason, "dims": t.data.dims, "provisional": t.provisional,
     })
 }
 
@@ -1917,7 +2128,7 @@ const STOP: [&str; 14] = [
     "TRANSFER",
 ];
 
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_uppercase).collect()
 }
 
@@ -1935,6 +2146,8 @@ struct InvoiceCandidate {
     due: Decimal,
     currency: String,
     issued: Date,
+    /// What names the customer's virtual account in a bank line (`virtual_accounts::identifiers`).
+    virtual_account: Vec<String>,
 }
 
 struct ExpenseCandidate {
@@ -1973,6 +2186,7 @@ struct Book {
 /// A payment recorded on a document that a bank line may be: money in on an invoice, money out on a credit note.
 struct Receipt {
     doc: Uuid,
+    cutover: Option<Date>,
     payment: Uuid,
     number: String,
     customer: String,
@@ -1984,6 +2198,12 @@ struct Receipt {
     account: String,
     in_hand: bool,
     reference: Option<String>,
+}
+
+impl Receipt {
+    fn available(&self, date: Date, currency: &str) -> bool {
+        self.currency == currency && self.cutover.is_none_or(|cut| self.date > cut && date > cut)
+    }
 }
 
 /// The bank line of each matched marketplace payout: payout id → (line id, booking date).
@@ -1998,6 +2218,7 @@ pub async fn payout_lines(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<
 async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
     let customers = invoices::customer_map(st, ctx).await?;
     let all = invoices::load_all(st, ctx).await?;
+    let virtual_accounts = crate::virtual_accounts::identifiers(st, ctx).await?;
     let invoices = all
         .iter()
         .filter(|s| s.issued() && s.kind == "invoice")
@@ -2010,6 +2231,13 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
                 due,
                 currency: s.doc.input.currency.clone(),
                 issued: v::parse_date(&s.doc.input.issue_date).unwrap_or(Date::MIN),
+                virtual_account: s
+                    .doc
+                    .input
+                    .customer_id
+                    .and_then(|c| virtual_accounts.get(&c))
+                    .cloned()
+                    .unwrap_or_default(),
             })
         })
         .collect();
@@ -2077,16 +2305,13 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
             s.doc
                 .payments
                 .iter()
-                // A marketplace's receipts are its payout's (`payout`); credit applied moves no money; a cheque of the
-                // register clears as one (`cheque`).
-                .filter(|p| {
-                    p.applied_with.is_none() && p.deposit.is_none() && p.method != "marketplace" && p.cheque.is_none()
-                })
-                .filter(|p| !reconciled.contains(&p.id))
+                .filter(|p| bank_receipt(p) && p.deposit.is_none())
+                .filter(|p| !reconciled.contains(s.id, p))
                 .filter_map(move |p| {
                     let account = ledger::payment_account(p).to_string();
                     Some(Receipt {
                         doc: s.id,
+                        cutover: s.imported,
                         payment: p.id,
                         number: s.number.clone().unwrap_or_default(),
                         customer: customer.clone(),
@@ -2173,7 +2398,12 @@ struct Candidate {
 
 /// Ranks open documents for one line (`id`, on the account with ledger code `code`): amount, document number and name
 /// in the bank text, dates.
-fn suggest(d: &TxData, (id, date): (Uuid, Date), (currency, code): (&str, &str), book: &Book) -> Vec<Candidate> {
+fn suggest(
+    d: &TxData,
+    (id, date): (Uuid, Date),
+    (account, currency, code): (Uuid, &str, &str),
+    book: &Book,
+) -> Vec<Candidate> {
     let text = d.text();
     let (flat, text_words) = (norm(&text), words(&text));
     let has_name = |name: &str| words(name).iter().any(|w| text_words.contains(w));
@@ -2215,6 +2445,11 @@ fn suggest(d: &TxData, (id, date): (Uuid, Date), (currency, code): (&str, &str),
             if has_name(&inv.customer) {
                 score += 20;
                 reasons.push("name");
+            }
+            // Paid into the customer's own virtual account: the bank line names it (docs/VIRTUAL-ACCOUNTS.md).
+            if inv.virtual_account.iter().any(|v| flat.contains(v.as_str())) {
+                score += 40;
+                reasons.push("virtual_account");
             }
             if date < inv.issued {
                 score -= 10;
@@ -2286,7 +2521,7 @@ fn suggest(d: &TxData, (id, date): (Uuid, Date), (currency, code): (&str, &str),
     // Payments already recorded (B064): a cheque or transfer typed on its invoice, a provider's charge on its clearing
     // account. Alone for the exact amount; together, those of the line's day on its own account (a provider's batch) or
     // all in hand of the 30 days before it (a deposit of the cheques received), when they add up to the line.
-    let receipts: Vec<&Receipt> = book.receipts.iter().filter(|r| r.currency == currency).collect();
+    let receipts: Vec<&Receipt> = book.receipts.iter().filter(|r| r.available(date, currency)).collect();
     for r in receipts.iter().filter(|r| r.amount == d.amount) {
         let (mut score, mut reasons) = (50i32, vec!["amount"]);
         let days = (date - r.date).whole_days().abs();
@@ -2333,7 +2568,7 @@ fn suggest(d: &TxData, (id, date): (Uuid, Date), (currency, code): (&str, &str),
     // A cheque of the register the bank paid (B085): its exact amount, the right way, never before its date (Decree-Law
     // 50/2022 Art. 648); its number in the bank's text decides (a deposit slip or a cheque debit carries it).
     for c in book.cheques.iter().filter(|c| c.currency == currency && c.incoming == (d.amount > Decimal::ZERO)) {
-        if c.amount != d.amount.abs() || date < c.cheque_date {
+        if (!c.incoming && c.account_id != Some(account)) || c.amount != d.amount.abs() || date < c.cheque_date {
             continue;
         }
         let (mut score, mut reasons) = (50i32, vec!["amount"]);
@@ -2471,7 +2706,7 @@ fn browse(d: &TxData, date: Date, currency: &str, book: &Book, q: &str, kind: Op
             add(b.date, candidate("batch", b.id, b.number.clone(), b.date.to_string(), b.total, 0, vec![]));
         }
     }
-    for r in book.receipts.iter().filter(|r| r.currency == currency && (r.amount > Decimal::ZERO) == incoming) {
+    for r in book.receipts.iter().filter(|r| r.available(date, currency) && (r.amount > Decimal::ZERO) == incoming) {
         let mut c = candidate("payment", r.doc, r.number.clone(), r.customer.clone(), r.amount.abs(), 0, vec![]);
         c.payment_id = Some(r.payment);
         add(r.date, c);
@@ -2585,12 +2820,14 @@ fn clear_winner(cands: &[Candidate]) -> Option<&Candidate> {
 /// Stricter, for automation: an invoice paid in full (or a recorded payment of exactly the line) with its number or
 /// reference in the bank text, and no other such number in the text.
 fn auto_pick(cands: &[Candidate]) -> Option<&Candidate> {
-    let top = cands.first().filter(|c| {
-        ["invoice", "payment", "cheque"].contains(&c.kind)
-            && c.reasons.contains(&"amount")
-            && c.reasons.contains(&"number")
-    })?;
-    (cands.iter().filter(|c| c.reasons.contains(&"number")).count() == 1).then_some(top)
+    // Its number in the bank text, or its exact amount paid into its customer's virtual account.
+    let named = |c: &&Candidate| {
+        c.reasons.contains(&"number") || (c.reasons.contains(&"virtual_account") && c.reasons.contains(&"amount"))
+    };
+    let top = cands
+        .first()
+        .filter(|c| ["invoice", "payment", "cheque"].contains(&c.kind) && c.reasons.contains(&"amount") && named(c))?;
+    (cands.iter().filter(named).count() == 1).then_some(top)
 }
 
 async fn suggestions(
@@ -2605,7 +2842,7 @@ async fn suggestions(
     if a.card() {
         (book.invoices, book.payouts) = (Vec::new(), Vec::new()); // `card_money_in`
     }
-    let mut out = suggest(&t.data, (t.id, t.date), (&a.currency, &a.ledger_code), &book);
+    let mut out = suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), &book);
     out.extend(payroll_candidates(&st, &ctx, &t, &a).await?);
     out.sort_by_key(|c| std::cmp::Reverse(c.score));
     out.truncate(5);
@@ -2653,8 +2890,7 @@ fn require_open(t: &Tx) -> AppResult<()> {
 }
 
 /// Match and reset of one line run one at a time: a reset during a match would undo documents the
-/// match is still writing, and the match's rollback could then undo those of the next match. Only
-/// database work runs under it, so it ends well within the lease (Stripe is called after release).
+/// match is still writing, and the match's rollback could then undo those of the next match.
 /// Reconciling (or undoing it) posts on the line's date, so not in a filed VAT period, and not on an archived
 /// account. Ignoring a line posts nothing and is not checked.
 async fn reconcilable(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<()> {
@@ -2689,14 +2925,14 @@ fn need_areas<'a>(ctx: &CompanyCtx, kinds: impl IntoIterator<Item = &'a str>) ->
     Ok(())
 }
 
-async fn lock_line(st: &AppState, t: &Tx) -> AppResult<crate::Lease> {
-    crate::try_lock(&st.db, &format!("bank-line:{}", t.id))
+async fn lock_line(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
+    crate::try_lock(&st.db, &format!("bank-line:{id}"))
         .await?
         .ok_or_else(|| AppError::conflict("already_reconciled", "This line is being reconciled right now; reload it"))
 }
 
 /// Holds document (or recorded payment) `id` for one match: another line matched to it at once gets a 409.
-async fn claim(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
+pub(crate) async fn claim(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
     crate::try_lock(&st.db, &format!("bank-doc:{id}"))
         .await?
         .ok_or_else(|| AppError::conflict("already_reconciled", "This document is being matched right now; reload it"))
@@ -2704,13 +2940,38 @@ async fn claim(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
 
 /// Payments on invoices and credit notes that a bank line already stands for: recorded by a match, or reconciled by a
 /// `payment` link.
-async fn reconciled_payments(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashSet<Uuid>> {
-    Ok(load_txs(st, ctx, None, Some("matched"))
-        .await?
-        .into_iter()
-        .flat_map(|t| t.data.links.into_iter().filter(|l| ["invoice", "payment"].contains(&l.kind.as_str())))
-        .filter_map(|l| l.payment_id)
-        .collect())
+#[derive(Default)]
+pub(crate) struct ReconciledPayments {
+    ids: HashSet<Uuid>,
+    // A match saves its plan before it records a new receipt and fills in its payment id.
+    pending: Vec<(Uuid, Uuid)>,
+}
+
+impl ReconciledPayments {
+    pub(crate) fn contains(&self, invoice: Uuid, p: &invoices::Payment) -> bool {
+        self.ids.contains(&p.id) || self.pending.iter().any(|&(doc, line)| doc == invoice && recorded_by(p, line))
+    }
+}
+
+pub(crate) async fn reconciled_payments(st: &AppState, ctx: &CompanyCtx) -> AppResult<ReconciledPayments> {
+    let mut matched = ReconciledPayments::default();
+    for t in load_txs(st, ctx, None, Some("matched")).await? {
+        for l in t.data.links {
+            match (l.kind.as_str(), l.payment_id) {
+                ("invoice" | "payment", Some(pid)) => {
+                    matched.ids.insert(pid);
+                }
+                ("invoice", None) => matched.pending.push((l.id, t.id)),
+                _ => {}
+            }
+        }
+    }
+    Ok(matched)
+}
+
+// Applied credit and loyalty points move no money. Marketplaces and cheques reconcile through their own links.
+fn bank_receipt(p: &invoices::Payment) -> bool {
+    p.applied_with.is_none() && p.cheque.is_none() && !matches!(p.method.as_str(), "loyalty" | "marketplace")
 }
 
 /// A `payment` link (B064): a receipt already recorded on invoice `l.id` (money in) or a refund on a credit note (money
@@ -2723,7 +2984,7 @@ async fn receipt_link(
     t: &Tx,
     a: &AccountData,
     l: &LinkIn,
-    reconciled: &HashSet<Uuid>,
+    reconciled: &ReconciledPayments,
 ) -> AppResult<Link> {
     let invalid = || AppError::field("links", "invalid");
     let pid = l.payment_id.ok_or_else(invalid)?;
@@ -2735,12 +2996,15 @@ async fn receipt_link(
     if !doc.issued() || doc.kind != kind || doc.doc.input.currency != a.currency {
         return Err(AppError::field("links", "payment_not_matchable"));
     }
-    let p = doc.doc.payments.iter().find(|p| p.id == pid && p.applied_with.is_none()).ok_or_else(invalid)?;
-    // A cheque of the register clears as the cheque (`cheque` links), so its status follows.
-    if p.cheque.is_some() {
+    let p = doc.doc.payments.iter().find(|p| p.id == pid).ok_or_else(invalid)?;
+    // Opening settlements stay in the opening journal. A later receipt must remain in the ledger.
+    if doc.imported.is_some_and(|cut| t.date <= cut || v::parse_date(&p.date).is_none_or(|d| d <= cut)) {
+        return Err(AppError::field("links", "before_cutover"));
+    }
+    if !bank_receipt(p) {
         return Err(AppError::field("links", "payment_not_matchable"));
     }
-    if p.deposit.is_some() || reconciled.contains(&pid) {
+    if p.deposit.is_some() || reconciled.contains(doc.id, p) {
         return Err(AppError::conflict("already_reconciled", "This payment is already reconciled with a bank line"));
     }
     if l.amount.is_some_and(|x| round2(x) != p.amount) {
@@ -2820,9 +3084,21 @@ async fn apply_match(
             _ => Err(AppError::field("links", "cheque_only")),
         };
     }
-    let lease = lock_line(st, t).await?;
+    let lease = lock_line(st, t.id).await?;
+    match_documents(st, ctx, t, a, MatchIn { links, difference }, by, lease).await
+}
+
+async fn match_documents(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    a: &AccountData,
+    plan: MatchIn,
+    by: Option<&str>,
+    lease: crate::Lease,
+) -> AppResult<()> {
     let (mut retired, mut claimed) = (Vec::new(), Vec::new());
-    let done = match_locked(st, ctx, t, a, (links, difference), by, &mut retired, &mut claimed).await;
+    let done = match_locked(st, ctx, t, a, plan, by, &mut retired, &mut claimed).await;
     // Released here on every path: a refused match must not leave the next one waiting for dropped leases.
     for doc in claimed {
         doc.release().await;
@@ -2840,7 +3116,7 @@ async fn match_locked(
     ctx: &CompanyCtx,
     t: &mut Tx,
     a: &AccountData,
-    (links, difference): (Vec<LinkIn>, Option<DifferenceIn>),
+    MatchIn { links, difference }: MatchIn,
     by: Option<&str>,
     retired: &mut Vec<String>,
     claimed: &mut Vec<crate::Lease>,
@@ -2911,10 +3187,15 @@ async fn match_locked(
     if incoming || links.iter().all(|l| l.kind == "payment") {
         // Validate every allocation before recording anything. Money out reconciles refunds recorded on credit notes.
         let mut remaining = t.data.amount.abs();
+        // Claim the whole set before reading it. A match may finish while we wait for an earlier payment.
         let reconciled = if links.iter().any(|l| l.kind == "payment") {
+            for l in links.iter().filter(|l| l.kind == "payment") {
+                let pid = l.payment_id.ok_or_else(|| AppError::field("links", "invalid"))?;
+                claimed.push(claim(st, pid).await?);
+            }
             reconciled_payments(st, ctx).await?
         } else {
-            HashSet::new()
+            ReconciledPayments::default()
         };
         let batched = if links.iter().any(|l| l.kind == "expense") {
             crate::supplier_payments::live_items(st, ctx).await?
@@ -2923,7 +3204,6 @@ async fn match_locked(
         };
         for l in &links {
             if l.kind == "payment" {
-                claimed.push(claim(st, l.payment_id.unwrap_or(l.id)).await?);
                 let link = receipt_link(st, ctx, t, a, l, &reconciled).await?;
                 remaining -= link.amount;
                 stale.push(None);
@@ -3053,7 +3333,7 @@ async fn match_locked(
             // A bill of a supplier payment batch is paid by this line from the batch's account, as the batch
             // pays it; one waiting for its approval is not paid yet, and one its credit notes cover is settled when the
             // batch is sent (no line pays it).
-            let batch = match batched.get(&e.id) {
+            let batch = match batched.get(&e.id).filter(|i| i.status != "paid" || e.open_balance().is_zero()) {
                 Some(i) if i.status == "pending" => return Err(AppError::field("links", "in_payment_batch")),
                 Some(i) if i.covered => return Err(AppError::field("links", "batch_not_payable")),
                 Some(i) if i.account_id != t.account_id => return Err(AppError::field("links", "wrong_account")),
@@ -3236,6 +3516,9 @@ async fn record_links(
         };
         let pid = payment.id;
         let mut tx = ctx.begin(&st.db).await?;
+        if l.batch.is_none() {
+            expenses::lock_unbatched(&mut tx, ctx, &[l.id]).await?;
+        }
         expenses::change_payments(st, &mut tx, ctx, l.id, false, |b, list| {
             if payment.amount > b.open_balance() {
                 return Err(AppError::field("links", "bill_amount_mismatch")); // paid meanwhile
@@ -3339,11 +3622,10 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         payments.push((l.id, pid));
     }
     let paid: Vec<&Link> = links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())).collect();
-    // The payment this line recorded on a bill: by its id; a match from before bills had payments recorded an imported
-    // bill's under the bill's own id (`ExpenseData::upgrade`).
-    let recorded = |l: &Link, e: &expenses::StoredExpense| {
-        let id = l.payment_id.unwrap_or(l.id);
-        e.data.paid().iter().any(|p| p.id == id).then_some(id)
+    // A crash between the payment and the final link leaves only the line id on the payment.
+    // Before bills had payments, imported settlements used the bill id (ExpenseData::upgrade).
+    let recorded = |l: &Link, p: &expenses::BillPayment| {
+        l.payment_id.map_or_else(|| p.by == Some(line) || (p.by.is_none() && p.id == l.id), |id| p.id == id)
     };
     // The expenses' payments go back (date, account): no entry of a closed period may change.
     for l in &paid {
@@ -3353,12 +3635,11 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
             Err(e) => return Err(e),
         };
         let mut back = now.clone();
-        match recorded(l, &now) {
-            Some(pid) => back.data.payments = Some(now.data.paid().iter().filter(|p| p.id != pid).cloned().collect()),
-            None => {
-                let p = l.before.clone().unwrap_or_default();
-                (back.data.paid_at, back.data.payment_method, back.data.paid_account) = (p.at, p.method, p.account);
-            }
+        if l.settled {
+            back.data.payments = Some(now.data.paid().iter().filter(|p| !recorded(l, p)).cloned().collect());
+        } else if let Some(p) = &l.before {
+            (back.data.paid_at, back.data.payment_method, back.data.paid_account) =
+                (p.at.clone(), p.method.clone(), p.account.clone());
         }
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, expenses::changed_dates(&now, &back)).await?;
     }
@@ -3385,27 +3666,20 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         }
     }
     for l in paid {
-        let now = match expenses::load_one(st, ctx, l.id).await {
-            Ok(e) => Some(e),
-            Err(AppError::Api { code: "not_found", .. }) => None, // in the trash: undone below
-            Err(e) => return Err(e),
-        };
-        let pid = l.payment_id.or_else(|| now.as_ref().and_then(|e| recorded(l, e)));
-        let done = match pid {
-            Some(pid) => {
-                async {
-                    let mut tx = ctx.begin(&st.db).await?;
-                    expenses::change_payments(st, &mut tx, ctx, l.id, true, |_, list| {
-                        list.retain(|p| p.id != pid);
-                        Ok(())
-                    })
-                    .await?;
-                    tx.commit().await?;
+        let done = if l.settled {
+            async {
+                let mut tx = ctx.begin(&st.db).await?;
+                expenses::change_payments(st, &mut tx, ctx, l.id, true, |_, list| {
+                    list.retain(|p| !recorded(l, p));
                     Ok(())
-                }
-                .await
+                })
+                .await?;
+                tx.commit().await?;
+                Ok(())
             }
-            None => expenses::set_paid(st, ctx, l.id, l.before.clone().unwrap_or_default(), true).await,
+            .await
+        } else {
+            expenses::set_paid(st, ctx, l.id, l.before.clone().unwrap_or_default(), true).await
         };
         match done {
             Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {} // a bill purged from the trash
@@ -3416,7 +3690,7 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         // The invoice may be written meanwhile (a payment page, automation): each try reloads it.
         let mut tries = 0;
         loop {
-            match invoices::delete_payment(st, ctx, id, pid).await {
+            match invoices::remove_payment_locked(st, ctx, id, pid, true).await {
                 Ok(_) => break,
                 Err(AppError::Api { code: "not_found", .. }) => break, // already gone
                 Err(AppError::Api { code: "invoice_changed", .. }) if tries < 3 => tries += 1,
@@ -3443,7 +3717,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
     ctx.require(Role::Accountant)?;
     need_areas(ctx, t.data.links.iter().map(|l| l.kind.as_str()).chain(t.data.payout.map(|_| "payout")))?;
     reconcilable(st, ctx, t).await?;
-    let lease = lock_line(st, t).await?;
+    let lease = lock_line(st, t.id).await?;
     let mut undone = Vec::new();
     let done: AppResult<()> = async {
         // The undo is of the links as they are now: a match may have completed since the line was read.
@@ -3515,7 +3789,7 @@ async fn match_payout(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountDa
             return Err(AppError::field("links", "already_linked"));
         }
         t.data.payout = Some(id);
-        categorise_tx(st, ctx, t, one(acct::MARKETPLACE, None), Some(payout.label), None, None, None).await
+        categorise_tx(st, ctx, t, one(acct::MARKETPLACE, None), Some(payout.label), None, None, None, false).await
     }
     .await;
     lease.release().await;
@@ -3538,8 +3812,10 @@ async fn match_transfer(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Account
     {
         return Err(AppError::field("links", "invalid"));
     }
-    categorise_tx(st, ctx, t, one(&oa.ledger_code, None), None, None, None, None).await?;
-    if waits && let Err(e) = categorise_tx(st, ctx, &mut o, one(&a.ledger_code, None), None, None, None, None).await {
+    categorise_tx(st, ctx, t, one(&oa.ledger_code, None), None, None, None, None, false).await?;
+    if waits
+        && let Err(e) = categorise_tx(st, ctx, &mut o, one(&a.ledger_code, None), None, None, None, None, false).await
+    {
         // The other leg went elsewhere meanwhile: this one is not a transfer then.
         if let Err(undo) = reset_tx(st, ctx, t).await {
             tracing::warn!("bank: line {} stays categorised to {} (undo it): {undo:?}", t.id, oa.ledger_code);
@@ -3564,7 +3840,7 @@ async fn match_cheque(
     if a.card() || a.clearing() {
         return Err(AppError::field("links", "payment_not_matchable"));
     }
-    let lease = lock_line(st, t).await?;
+    let lease = lock_line(st, t.id).await?;
     let done = async {
         let mut tx = ctx.begin(&st.db).await?;
         let account = (t.account_id, a.ledger_code.as_str(), a.currency.as_str());
@@ -3600,7 +3876,7 @@ async fn match_payroll(
         return Err(AppError::field("links", "invalid"));
     }
     let aed = round2(t.data.amount * a.rate());
-    let lease = lock_line(st, t).await?;
+    let lease = lock_line(st, t.id).await?;
     let doc = match crate::try_lock(&st.db, &format!("bank-doc:{}", l.id)).await {
         Ok(Some(d)) => d,
         other => {
@@ -3703,6 +3979,9 @@ struct CategoriseIn {
     lines: Vec<Split>,
     /// Zero-rated income on or after the e-invoicing go-live without an e-invoice: why (B065, `EINVOICE_REASONS`).
     einvoice_reason: Option<String>,
+    /// Tracking dimension values of `account` (B115).
+    #[serde(default)]
+    dims: crate::dimensions::Dims,
 }
 
 /// Why zero-rated income booked from a bank line on or after the e-invoicing go-live needs no e-invoice (B065): a sale
@@ -3719,7 +3998,9 @@ fn one(code: &str, vat: Option<String>) -> Vec<Split> {
 /// Categorises a line to one account (`splits` of one: the whole line) or several (B077: `splits` adding up to the
 /// line, each with its VAT treatment). Zero-rated income on or after the company's e-invoicing go-live needs an
 /// e-invoice (MD 243/2025 Art. 3, 6(1); a zero-rated supply needs a tax invoice anyway, Decree-Law Art. 65(1)): it is
-/// refused (`422 vat: needs_einvoice`) unless `reason` says why there is none, which is audited (B065).
+/// refused (`422 vat: needs_einvoice`) unless `reason` says why there is none, which is audited (B065). `member`: a
+/// member entered the splits, so those on income or expense accounts name the dimensions required on bank lines (B115);
+/// what the app posts itself (rules, facility instalments, disputes, transfers) is never refused for a missing value.
 #[allow(clippy::too_many_arguments)]
 async fn categorise_tx(
     st: &AppState,
@@ -3730,6 +4011,7 @@ async fn categorise_tx(
     rule: Option<Uuid>,
     reason: Option<String>,
     tax_period: Option<Date>,
+    member: bool,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     let single = splits.len() == 1;
@@ -3752,7 +4034,13 @@ async fn categorise_tx(
         e.add("lines", "out_of_range");
     }
     let field = |i: usize, f: &str| if single { f.to_string() } else { format!("lines.{i}.{f}") };
+    let dimensions = crate::dimensions::load(st, ctx).await?;
     for (i, x) in splits.iter_mut().enumerate() {
+        let pl = matches!(ledger::kind_by_code(&x.account), ledger::AccountType::Income | ledger::AccountType::Expense);
+        let required = (member && pl).then_some("bank");
+        if !x.dims.is_empty() || required.is_some() {
+            crate::dimensions::check(&dimensions, &x.dims, &field(i, "dims"), required, &mut e);
+        }
         x.note = x.note.take().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         if own.is_some_and(|a| a.ledger_code == x.account) || !chart.iter().any(|(c, _)| *c == x.account) {
             e.add(field(i, "account"), "invalid");
@@ -3792,9 +4080,10 @@ async fn categorise_tx(
     let from = t.data.status();
     if single {
         let x = splits.remove(0);
-        (t.data.account, t.data.vat, t.data.splits) = (Some(x.account), x.vat, Vec::new());
+        (t.data.account, t.data.vat, t.data.splits, t.data.dims) = (Some(x.account), x.vat, Vec::new(), x.dims);
     } else {
         (t.data.account, t.data.vat, t.data.splits) = (None, None, splits);
+        t.data.dims.clear();
     }
     t.data.einvoice_reason = reason;
     t.data.rate = own.filter(|a| a.currency != AED).map(AccountData::rate);
@@ -3840,8 +4129,12 @@ async fn categorise(
     };
     let mut t = load_tx(&st, &ctx, id).await?;
     t.data.facility = None; // posted by hand now, no longer a facility's movement
-    let splits = if req.lines.is_empty() { one(&req.account, req.vat) } else { req.lines };
-    categorise_tx(&st, &ctx, &mut t, splits, req.note, None, req.einvoice_reason, tax_period).await?;
+    let splits = if req.lines.is_empty() {
+        vec![Split { dims: req.dims, ..one(&req.account, req.vat).remove(0) }]
+    } else {
+        req.lines
+    };
+    categorise_tx(&st, &ctx, &mut t, splits, req.note, None, req.einvoice_reason, tax_period, true).await?;
     Ok(Json(tx_json(&t)))
 }
 
@@ -3869,14 +4162,52 @@ async fn ignore(
     Ok(Json(tx_json(&t)))
 }
 
-/// Creates an expense for a money-out line and links it.
+/// Reset detaches a rule's purchase, but the sealed line history still identifies it (including
+/// resets before this check). Never infer ownership from a supplier, amount or provider reference.
+async fn prior_purchase(st: &AppState, ctx: &CompanyCtx, line: Uuid) -> AppResult<Option<Uuid>> {
+    let changes: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, data FROM revisions WHERE company_id = $1 AND kind = 'bank_transactions' AND record_id = $2 ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .bind(line)
+    .fetch_all(&st.db)
+    .await?;
+    #[derive(Deserialize)]
+    struct Change {
+        before: Option<TxData>,
+    }
+    for (id, data) in changes {
+        let change: Change = open_doc(&ctx.dek, "revisions", id, &data)?;
+        if let Some(t) = change.before
+            && t.by.as_deref() == Some("rule")
+            && let [l] = t.links.as_slice()
+            && l.kind == "expense"
+        {
+            return Ok(Some(l.id));
+        }
+    }
+    Ok(None)
+}
+
+fn purchase_link(e: &expenses::StoredExpense) -> Link {
+    Link {
+        kind: "expense".into(),
+        id: e.id,
+        payment_id: None,
+        amount: e.data.totals().total_aed,
+        label: format!("{} · {}", e.data.supplier_name, e.data.date),
+        ..Default::default()
+    }
+}
+
+/// Returns the linked purchase and whether it was newly created.
 async fn expense_for_line(
     st: &AppState,
     ctx: &CompanyCtx,
     t: &mut Tx,
     mut data: ExpenseData,
     by: Option<&str>,
-) -> AppResult<expenses::StoredExpense> {
+) -> AppResult<(expenses::StoredExpense, bool)> {
     ctx.require(Role::Accountant)?;
     need_areas(ctx, ["expense"])?;
     require_open(t)?;
@@ -3895,15 +4226,36 @@ async fn expense_for_line(
         // Entered by a person (a bank rule's expense carries no custom fields).
         crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
     }
+    if by == Some("rule")
+        && let Some(id) = prior_purchase(st, ctx, t.id).await?
+    {
+        let lease = claim(st, id).await?;
+        let done = async {
+            let e = expenses::load_one(st, ctx, id).await?;
+            if !books_on_bank(&e)
+                || e.is_bill()
+                || e.data.paid_account != data.paid_account
+                || e.data.currency != data.currency
+                || e.data.date != data.date
+                || e.data.credit_note != data.credit_note
+                || to_supplier(&e.data) != t.data.amount.abs()
+                || linked_expenses(st, ctx).await?.contains(&id)
+            {
+                return Err(AppError::field("links", "payment_not_matchable"));
+            }
+            t.data.links = vec![purchase_link(&e)];
+            t.data.by = Some("rule".into());
+            save_tx(st, ctx, t, "unmatched").await?;
+            Ok(e)
+        }
+        .await;
+        lease.release().await;
+        let e = done?;
+        ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "expense_id": id, "by": by })).await;
+        return Ok((e, false));
+    }
     let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None, true).await?;
-    t.data.links = vec![Link {
-        kind: "expense".into(),
-        id: e.id,
-        payment_id: None,
-        amount: e.data.totals().total_aed,
-        label: format!("{} · {}", e.data.supplier_name, e.data.date),
-        ..Default::default()
-    }];
+    t.data.links = vec![purchase_link(&e)];
     t.data.by = by.map(str::to_string);
     // One commit with the expense: a second request for the line gets a 409 and creates nothing.
     save_line(&mut tx, ctx, t, "unmatched").await?;
@@ -3911,7 +4263,7 @@ async fn expense_for_line(
     expenses::inserted(st, ctx, &e).await;
     ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "expense_id": e.id, "created": true, "by": by }))
         .await;
-    Ok(e)
+    Ok((e, true))
 }
 
 // --- Manual entries and cash counts (B080) ---------------------------------------
@@ -3930,6 +4282,8 @@ struct EntryIn {
     /// movement (`facility`); none of them: a line to reconcile later.
     account: Option<String>,
     vat: Option<String>,
+    /// Tracking dimension values of `account` (B115).
+    dims: crate::dimensions::Dims,
     lines: Vec<Split>,
     note: Option<String>,
     expense: Option<ExpenseData>,
@@ -4017,26 +4371,37 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    let mut t = Tx { id: tid, account_id: id, import_id: None, date, data, updated_at };
+    let mut t = Tx { id: tid, account_id: id, import_id: None, date, data, provisional: false, updated_at };
     let done = match (req.account, req.lines, req.expense, transfer, req.facility) {
         (Some(code), lines, ..) if lines.is_empty() => {
-            categorise_tx(st, ctx, &mut t, one(&code, req.vat), req.note, None, req.einvoice_reason, None).await
+            let split = vec![Split { dims: req.dims, ..one(&code, req.vat).remove(0) }];
+            categorise_tx(st, ctx, &mut t, split, req.note, None, req.einvoice_reason, None, true).await
         }
         (_, lines, ..) if !lines.is_empty() => {
-            categorise_tx(st, ctx, &mut t, lines, req.note, None, req.einvoice_reason, None).await
+            categorise_tx(st, ctx, &mut t, lines, req.note, None, req.einvoice_reason, None, true).await
         }
         (_, _, Some(expense), ..) => expense_for_line(st, ctx, &mut t, expense, None).await.map(|_| ()),
-        (_, _, _, Some(code), _) => categorise_tx(st, ctx, &mut t, one(&code, None), req.note, None, None, None).await,
+        (_, _, _, Some(code), _) => {
+            categorise_tx(st, ctx, &mut t, one(&code, None), req.note, None, None, None, false).await
+        }
         (.., Some(f)) if f.kind == "facility" => apply_match(st, ctx, &mut t, &a, vec![f], None, None).await,
         (.., Some(_)) => Err(AppError::field("facility", "invalid")),
         _ => Ok(()),
     };
     if let Err(err) = done {
-        sqlx::query("DELETE FROM bank_transactions WHERE id = $1 AND company_id = $2 AND status = 'unmatched'")
-            .bind(tid)
-            .bind(ctx.id)
-            .execute(&st.db)
-            .await?;
+        // A sign-off could have included the entry while its categorisation was running.
+        let mut tx = ctx.begin(&st.db).await?;
+        reconciliation::ensure_open_in(&mut tx, ctx, id, date).await?;
+        sqlx::query(
+            "DELETE FROM bank_transactions WHERE id = $1 AND company_id = $2 AND status = 'unmatched' \
+             AND updated_at = $3",
+        )
+        .bind(tid)
+        .bind(ctx.id)
+        .bind(updated_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         return Err(err);
     }
     crate::review::consider(st, ctx, "bank_transaction", tid, None).await?;
@@ -4062,7 +4427,8 @@ async fn delete_entry(
     if !matches!(t.data.status(), "unmatched" | "ignored") {
         return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));
     }
-    reconciliation::ensure_open(&st, &ctx, t.account_id, t.date).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    reconciliation::ensure_open_in(&mut tx, &ctx, t.account_id, t.date).await?;
     let n = sqlx::query(
         "UPDATE bank_transactions t SET voided_at = now(), updated_at = clock_timestamp() \
          WHERE t.id = $1 AND t.company_id = $2 AND t.updated_at = $3 AND t.voided_at IS NULL",
@@ -4070,11 +4436,12 @@ async fn delete_entry(
     .bind(id)
     .bind(ctx.id)
     .bind(t.updated_at)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
     if n.rows_affected() == 0 {
         return Err(AppError::conflict("already_reconciled", "This line was just changed elsewhere; reload it"));
     }
+    tx.commit().await?;
     ctx.audit(&st.db, "bank.entry_removed", json!({ "transaction_id": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -4154,7 +4521,9 @@ async fn match_facility(
                 .await?;
         t.data.facility = Some(crate::facilities::Ref { id: l.id, part: part.clone() });
         match plan {
-            crate::facilities::Plan::Post(splits) => categorise_tx(st, ctx, t, splits, None, None, None, None).await,
+            crate::facilities::Plan::Post(splits) => {
+                categorise_tx(st, ctx, t, splits, None, None, None, None, false).await
+            }
             crate::facilities::Plan::Charge { supplier, treatment } => {
                 let draft = expense_draft(t, a, &supplier, "bank_charges", &treatment);
                 expense_for_line(st, ctx, t, draft, by).await.map(|_| ())
@@ -4212,10 +4581,31 @@ async fn invoice_from_line(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     ctx.need(Area::Sales, true)?;
-    let mut t = load_tx(&st, &ctx, id).await?;
-    let a = load_account(&st, &ctx, t.account_id).await?;
+    let lease = lock_line(&st, id).await?;
+    let (mut t, a, issued) = match Box::pin(issue_for_line(&st, &ctx, id, req)).await {
+        Ok(result) => result,
+        Err(e) => {
+            lease.release().await;
+            return Err(e);
+        }
+    };
+    let link =
+        LinkIn { kind: "invoice".into(), id: issued.id, amount: None, employee_id: None, payment_id: None, part: None };
+    let plan = MatchIn { links: vec![link], difference: None };
+    match_documents(&st, &ctx, &mut t, &a, plan, None, lease).await?;
+    Ok(Json(json!({ "invoice_id": issued.id, "number": issued.number, "transaction": tx_json(&t) })))
+}
+
+async fn issue_for_line(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    req: InvoiceFromLineIn,
+) -> AppResult<(Tx, AccountData, invoices::Stored)> {
+    let mut t = load_tx(st, ctx, id).await?;
+    let a = load_account(st, ctx, t.account_id).await?;
     require_open(&t)?;
-    reconcilable(&st, &ctx, &t).await?;
+    reconcilable(st, ctx, &t).await?;
     if t.data.amount <= Decimal::ZERO || a.card() {
         return Err(AppError::field("amount", "money_in_only"));
     }
@@ -4230,12 +4620,37 @@ async fn invoice_from_line(
                     "unit_code": "C62", "unit_price": t.data.amount.to_string(), "tax_category": "Z" }],
     }))
     .map_err(|_| AppError::field("lines", "invalid"))?;
-    let (draft, _) = invoices::insert_draft(&st, &ctx, input).await?;
-    let issued = invoices::issue_one(&st, &ctx, draft.id).await?;
-    let link =
-        LinkIn { kind: "invoice".into(), id: issued.id, amount: None, employee_id: None, payment_id: None, part: None };
-    apply_match(&st, &ctx, &mut t, &a, vec![link], None, None).await?;
-    Ok(Json(json!({ "invoice_id": issued.id, "number": issued.number, "transaction": tx_json(&t) })))
+    // Only drafts can be deleted, and they carry no number: a deleted one frees the line for a new draft.
+    let saved = match t.data.created_invoice {
+        Some(id) => match invoices::load(st, ctx, id).await {
+            Err(AppError::Api { code: "not_found", .. }) => None,
+            other => Some(other?),
+        },
+        None => None,
+    };
+    let draft = if let Some(saved) = saved {
+        let original = &saved.doc.input;
+        if original.customer_id != input.customer_id
+            || original.currency != input.currency
+            || original.issue_date != input.issue_date
+            || saved.doc.totals().tax_inclusive != t.data.amount
+            || !matches!(original.lines.as_slice(), [l] if l.tax_category == "Z" && l.description == input.lines[0].description)
+        {
+            return Err(AppError::conflict("invoice_changed", "Check the invoice already created from this line"));
+        }
+        saved
+    } else {
+        // Persist the association before numbering. A retry after interruption resumes this draft or its issued sale.
+        let (draft, _, mut tx) = invoices::insert_draft_tx(st, ctx, input, false).await?;
+        t.data.created_invoice = Some(draft.id);
+        save_line(&mut tx, ctx, &mut t, "unmatched").await?;
+        tx.commit().await?;
+        invoices::draft_inserted(st, ctx, &draft).await;
+        draft
+    };
+    let issued =
+        if draft.issued() { draft } else { Box::pin(invoices::issue_loaded(st, ctx, draft, None, None, None)).await? };
+    Ok((t, a, issued))
 }
 
 async fn create_expense(
@@ -4245,7 +4660,7 @@ async fn create_expense(
     Input(data): Input<ExpenseData>,
 ) -> AppResult<Json<Value>> {
     let mut t = load_tx(&st, &ctx, id).await?;
-    let e = expense_for_line(&st, &ctx, &mut t, data, None).await?;
+    let (e, _) = expense_for_line(&st, &ctx, &mut t, data, None).await?;
     Ok(Json(json!({ "transaction": tx_json(&t), "expense": expenses::to_json_for(&st, &ctx, &e).await? })))
 }
 
@@ -4385,7 +4800,7 @@ async fn accept_clear(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>) ->
     let mut n = 0;
     for t in open.iter_mut() {
         let Some(a) = accounts.get(&t.account_id) else { continue };
-        let cands = suggest(&t.data, (t.id, t.date), (&a.currency, &a.ledger_code), &book);
+        let cands = suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), &book);
         let Some(pick) = clear_winner(&cands).cloned() else { continue };
         match apply_match(st, ctx, t, a, pick.links_in(), None, Some("auto")).await {
             Ok(()) => {
@@ -4706,6 +5121,9 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 
 async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let mut open = load_txs(st, ctx, None, Some("unmatched")).await?;
+    // A notified line waits for its statement line (`feed_import`): booked by a rule or a match before the statement
+    // confirms it, a posting that never pairs would be booked twice. A person may still reconcile it at once.
+    open.retain(|t| !t.provisional);
     let (mut by_rule, mut expenses_made, mut invoices_matched) = (0, 0, 0);
     if open.is_empty() {
         return Ok(json!({ "rules": 0, "expenses": 0, "invoices": 0 }));
@@ -4727,7 +5145,7 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         if let Some((rid, rule)) = rules.iter().find(|(_, r)| r.matches(&t.data, t.account_id)) {
             let result = match (rule.parts(t.data.amount), &rule.supplier, &rule.category) {
                 (Some(parts), ..) => {
-                    categorise_tx(st, ctx, t, parts, None, Some(*rid), None, None).await.map(|_| by_rule += 1)
+                    categorise_tx(st, ctx, t, parts, None, Some(*rid), None, None, false).await.map(|_| by_rule += 1)
                 }
                 (None, Some(supplier), Some(category)) if rule.makes_expense() && t.data.amount < Decimal::ZERO => {
                     let mut draft =
@@ -4736,7 +5154,9 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
                         (draft.supplier_trn, draft.supplier_country) = (p.data.trn.clone(), p.data.country.clone());
                     }
                     t.data.rule_id = Some(*rid);
-                    expense_for_line(st, ctx, t, draft, Some("rule")).await.map(|_| expenses_made += 1)
+                    expense_for_line(st, ctx, t, draft, Some("rule"))
+                        .await
+                        .map(|(_, created)| expenses_made += usize::from(created))
                 }
                 _ => Ok(()),
             };
@@ -4753,7 +5173,7 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             book = Some(load_book(st, ctx).await?);
         }
         let b = book.as_mut().expect("loaded above");
-        let cands = suggest(&t.data, (t.id, t.date), (&a.currency, &a.ledger_code), b);
+        let cands = suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), b);
         let Some(pick) = auto_pick(&cands).cloned() else { continue };
         match apply_match(st, ctx, t, a, pick.links_in(), None, Some("auto")).await {
             Ok(()) => {
@@ -4814,9 +5234,9 @@ fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Post
             // A share against the line's direction (a facility's interest adjustment) is on the other side.
             lines.extend(t.data.splits.iter().zip(shares).map(|(x, share)| {
                 if incoming == (share < Decimal::ZERO) {
-                    PostLine::debit(&x.account, share.abs())
+                    PostLine::debit(&x.account, share.abs()).with_dims(&x.dims)
                 } else {
-                    PostLine::credit(&x.account, share.abs())
+                    PostLine::credit(&x.account, share.abs()).with_dims(&x.dims)
                 }
             }));
             out.push(entry(lines));
@@ -4849,11 +5269,15 @@ fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Post
                 }
             }
         }
-        out.push(if t.data.amount > Decimal::ZERO {
+        let mut p = if t.data.amount > Decimal::ZERO {
             posting(&a.ledger_code, target, aed)
         } else {
             posting(target, &a.ledger_code, aed)
-        });
+        };
+        for l in p.lines.iter_mut().filter(|l| l.account == target) {
+            l.dims.clone_from(&t.data.dims);
+        }
+        out.push(p);
     }
     out
 }
@@ -4931,6 +5355,7 @@ pub const TOOLS: &[Tool] = &[
             obj(
                 json!({ "transaction_id": { "type": "string" }, "account": { "type": "string" }, "note": { "type": "string" },
                         "vat": { "type": "string", "enum": INCOME_TREATMENTS },
+                        "dims": crate::dimensions::schema(),
                         "einvoice_reason": { "type": "string", "description": "zero-rated income on or after the e-invoicing go-live without an e-invoice: consumer, or an exclusion (financial_services, sovereign, airline_ticket, airline_ancillary, airway_bill, tax_group); else issue an invoice" } }),
                 &["transaction_id", "account"],
             )
@@ -5002,7 +5427,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let mut book = load_book(st, ctx).await?;
                 book.batches.retain(|b| b.account_id == t.account_id);
                 Ok((
-                    json!({ "transaction": tx_json(&t), "suggestions": suggest(&t.data, (t.id, t.date), (&a.currency, &a.ledger_code), &book) }),
+                    json!({ "transaction": tx_json(&t), "suggestions": suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), &book) }),
                     None,
                 ))
             }
@@ -5033,8 +5458,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 t.data.facility = None;
                 let code = str_arg(input, "account").unwrap_or_default();
                 let reason = str_arg(input, "einvoice_reason");
-                categorise_tx(st, ctx, &mut t, one(&code, str_arg(input, "vat")), str_arg(input, "note"), None, reason, None)
-                    .await?;
+                let mut split = one(&code, str_arg(input, "vat"));
+                split[0].dims = crate::dimensions::from_json(&input["dims"]);
+                categorise_tx(st, ctx, &mut t, split, str_arg(input, "note"), None, reason, None, true).await?;
                 Ok((tx_json(&t), card(format!("Bank line {} {} posted to account {code}", t.date, t.data.amount))))
             }
             "create_bank_rule" => {
@@ -5158,6 +5584,7 @@ mod tests {
                     due: d("1050.00"),
                     currency: "AED".into(),
                     issued: day("2026-11-01"),
+                    virtual_account: vec!["000012345678".into(), "AE300330000000012345678".into()],
                 },
                 InvoiceCandidate {
                     id: Uuid::from_u128(2),
@@ -5166,6 +5593,7 @@ mod tests {
                     due: d("1050.00"),
                     currency: "AED".into(),
                     issued: day("2026-11-02"),
+                    virtual_account: Vec::new(),
                 },
             ],
             expenses: vec![ExpenseCandidate {
@@ -5239,19 +5667,23 @@ mod tests {
     #[test]
     fn credit_notes_and_facilities_are_suggested() {
         let b = book();
-        let c =
-            suggest(&line("210.00", "REFUND GULF OFFICE CN77"), (Uuid::nil(), day("2026-12-05")), ("AED", "1010"), &b);
+        let c = suggest(
+            &line("210.00", "REFUND GULF OFFICE CN77"),
+            (Uuid::nil(), day("2026-12-05")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("expense", Uuid::from_u128(9), "high"));
         assert!(c[0].reasons.contains(&"credit_note"));
         let c = suggest(
             &line("-10327.97", "LOAN REPAYMENT TL-4471"),
             (Uuid::nil(), day("2027-02-01")),
-            ("AED", "1010"),
+            (Uuid::nil(), "AED", "1010"),
             &b,
         );
         assert_eq!((c[0].kind, c[0].part, c[0].confidence), ("facility", Some("instalment"), "high"));
         assert!(
-            suggest(&line("-10327.97", "LOAN"), (Uuid::nil(), day("2027-02-01")), ("AED", "1011"), &b)
+            suggest(&line("-10327.97", "LOAN"), (Uuid::nil(), day("2027-02-01")), (Uuid::nil(), "AED", "1011"), &b)
                 .iter()
                 .all(|c| c.kind != "facility"),
             "another account"
@@ -5269,17 +5701,21 @@ mod tests {
     #[test]
     fn batch_suggestions_need_the_exact_total() {
         let b = book();
-        let c =
-            suggest(&line("-4310.50", "BULK PAYMENT PAY-00003"), (Uuid::nil(), day("2026-12-14")), ("AED", "1010"), &b);
+        let c = suggest(
+            &line("-4310.50", "BULK PAYMENT PAY-00003"),
+            (Uuid::nil(), day("2026-12-14")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("batch", Uuid::from_u128(7), "high"));
         assert_eq!(c[0].reasons, ["amount", "date", "number"]);
         assert!(
-            suggest(&line("-4310.00", "PAY-00003"), (Uuid::nil(), day("2026-12-14")), ("AED", "1010"), &b)
+            suggest(&line("-4310.00", "PAY-00003"), (Uuid::nil(), day("2026-12-14")), (Uuid::nil(), "AED", "1010"), &b)
                 .iter()
                 .all(|c| c.kind != "batch")
         );
         assert!(
-            suggest(&line("4310.50", "PAY-00003"), (Uuid::nil(), day("2026-12-14")), ("AED", "1010"), &b)
+            suggest(&line("4310.50", "PAY-00003"), (Uuid::nil(), day("2026-12-14")), (Uuid::nil(), "AED", "1010"), &b)
                 .iter()
                 .all(|c| c.kind != "batch")
         );
@@ -5310,7 +5746,7 @@ mod tests {
         let c = suggest(
             &line("1260.00", "NOON AD HOLDINGS PAYOUT ST-2026-49"),
             (Uuid::nil(), day("2026-12-11")),
-            ("AED", "1010"),
+            (Uuid::nil(), "AED", "1010"),
             &b,
         );
         assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("payout", Uuid::from_u128(5), "high"));
@@ -5318,15 +5754,20 @@ mod tests {
         assert!(clear_winner(&c).is_some());
         assert!(auto_pick(&c).is_none(), "automation matches invoices only");
         // Money out to the marketplace; never in another currency or for another amount.
-        let c = suggest(&line("-80.00", "AMAZON SELLER DEBIT"), (Uuid::nil(), day("2026-12-12")), ("AED", "1010"), &b);
+        let c = suggest(
+            &line("-80.00", "AMAZON SELLER DEBIT"),
+            (Uuid::nil(), day("2026-12-12")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!((c[0].kind, c[0].id), ("payout", Uuid::from_u128(6)));
         assert!(
-            suggest(&line("1260.00", "NOON"), (Uuid::nil(), day("2026-12-11")), ("USD", "1010"), &b)
+            suggest(&line("1260.00", "NOON"), (Uuid::nil(), day("2026-12-11")), (Uuid::nil(), "USD", "1010"), &b)
                 .iter()
                 .all(|c| c.kind != "payout")
         );
         assert!(
-            suggest(&line("1259.00", "NOON"), (Uuid::nil(), day("2026-12-11")), ("AED", "1010"), &b)
+            suggest(&line("1259.00", "NOON"), (Uuid::nil(), day("2026-12-11")), (Uuid::nil(), "AED", "1010"), &b)
                 .iter()
                 .all(|c| c.kind != "payout")
         );
@@ -5338,7 +5779,7 @@ mod tests {
         let c = suggest(
             &line("1050.00", "IPI TT REF INV00004 OASIS RETAIL"),
             (Uuid::nil(), day("2026-12-05")),
-            ("AED", "1010"),
+            (Uuid::nil(), "AED", "1010"),
             &b,
         );
         assert_eq!((c[0].id, c[0].confidence), (Uuid::from_u128(1), "high"));
@@ -5346,12 +5787,43 @@ mod tests {
         assert_eq!(c[1].confidence, "low", "same amount, nothing else");
         assert!(clear_winner(&c).is_some());
         assert_eq!(auto_pick(&c).map(|x| x.id), Some(Uuid::from_u128(1)), "the number decides between equal amounts");
-        let c = suggest(&line("1050.00", "INV-00004 INV-00005"), (Uuid::nil(), day("2026-12-05")), ("AED", "1010"), &b);
+        let c = suggest(
+            &line("1050.00", "INV-00004 INV-00005"),
+            (Uuid::nil(), day("2026-12-05")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!(auto_pick(&c).map(|x| x.id), None, "two invoice numbers need a person");
-        let c = suggest(&line("1050.00", "transfer"), (Uuid::nil(), day("2026-12-05")), ("AED", "1010"), &b);
+        let c =
+            suggest(&line("1050.00", "transfer"), (Uuid::nil(), day("2026-12-05")), (Uuid::nil(), "AED", "1010"), &b);
         assert!(clear_winner(&c).is_none(), "two equally likely invoices need a person");
+        // Paid into a customer's virtual account (its number or IBAN in the bank's text): that customer's invoice.
+        for text in ["INWARD TT BENE ACCT:000012345678", "CREDIT AE30 0330 0000 0001 2345 678"] {
+            let c = suggest(&line("1050.00", text), (Uuid::nil(), day("2026-12-05")), (Uuid::nil(), "AED", "1010"), &b);
+            assert_eq!(
+                (c[0].id, c[0].reasons.as_slice()),
+                (Uuid::from_u128(1), ["amount", "virtual_account"].as_slice())
+            );
+            assert_eq!(auto_pick(&c).map(|x| x.id), Some(Uuid::from_u128(1)), "{text}");
+        }
+        let c = suggest(
+            &line("500.00", "BENE ACCT:000012345678"),
+            (Uuid::nil(), day("2026-12-05")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
+        assert_eq!(c[0].id, Uuid::from_u128(1), "a part payment is still that customer's");
+        assert!(auto_pick(&c).is_none(), "but not matched by itself");
+        let c = suggest(
+            &line("1050.00", "000012345678 INV-00005"),
+            (Uuid::nil(), day("2026-12-05")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
+        assert!(auto_pick(&c).is_none(), "the account of one customer, the invoice of another: a person decides");
         assert!(
-            suggest(&line("1050.00", "INV-00004"), (Uuid::nil(), day("2026-12-05")), ("USD", "1010"), &b).is_empty(),
+            suggest(&line("1050.00", "INV-00004"), (Uuid::nil(), day("2026-12-05")), (Uuid::nil(), "USD", "1010"), &b)
+                .is_empty(),
             "currency must match"
         );
     }
@@ -5359,17 +5831,24 @@ mod tests {
     #[test]
     fn expense_suggestions_need_amount_and_weigh_dates() {
         let b = book();
-        let c =
-            suggest(&line("-1050.00", "DEWA ELECTRICITY BILL"), (Uuid::nil(), day("2026-12-04")), ("AED", "1010"), &b);
+        let c = suggest(
+            &line("-1050.00", "DEWA ELECTRICITY BILL"),
+            (Uuid::nil(), day("2026-12-04")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
         assert_eq!((c[0].id, c[0].confidence), (Uuid::from_u128(3), "high"));
-        let c = suggest(&line("-1052.00", "card"), (Uuid::nil(), day("2026-12-03")), ("AED", "1010"), &b);
+        let c = suggest(&line("-1052.00", "card"), (Uuid::nil(), day("2026-12-03")), (Uuid::nil(), "AED", "1010"), &b);
         assert_eq!(c[0].reasons, ["amount_close", "date"]);
-        assert!(suggest(&line("-500.00", "DEWA"), (Uuid::nil(), day("2026-12-03")), ("AED", "1010"), &b).is_empty());
+        assert!(
+            suggest(&line("-500.00", "DEWA"), (Uuid::nil(), day("2026-12-03")), (Uuid::nil(), "AED", "1010"), &b)
+                .is_empty()
+        );
         // An approved expense claim is reimbursed to the claimant.
         let c = suggest(
             &line("-315.00", "TRANSFER LINA HADDAD EC00001"),
             (Uuid::nil(), day("2026-12-04")),
-            ("AED", "1010"),
+            (Uuid::nil(), "AED", "1010"),
             &b,
         );
         assert_eq!((c[0].kind, c[0].id, c[0].confidence), ("claim", Uuid::from_u128(4), "high"));
@@ -5392,6 +5871,7 @@ mod tests {
             import_id: None,
             date: day(date),
             data: TxData { account: Some(code.into()), ..line(amount, "x") },
+            provisional: false,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
         };
         let txs = [
@@ -5529,6 +6009,7 @@ mod tests {
             import_id: None,
             date: day("2027-01-31"),
             data,
+            provisional: false,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
         };
         let p = build_postings(&accounts, &[tx(1, loan), tx(2, receipt), tx(3, adjust)]);
@@ -5558,6 +6039,7 @@ mod tests {
                     import_id: None,
                     date: day(date),
                     data: TxData { balance: balance.map(d), ..line(amount, "x") },
+                    provisional: false,
                     updated_at: time::OffsetDateTime::UNIX_EPOCH,
                 })
                 .collect();

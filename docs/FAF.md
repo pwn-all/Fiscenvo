@@ -205,7 +205,7 @@ CRLF, `String[n]`, an end row counting the rows; checked like it, `summary.file`
 | `SuppMasterStart` | `SupplierID` (the supplier profile's id; without a profile, an id made from the TRN, else the name, the same in every export), `SupplierName`, `SupplierTRN`, `Country`, `Emirate`, `Address`, `OfficesTransacting` (the addresses the period's purchases were dealt with, [SUPPLIERS.md](SUPPLIERS.md#address-offices-licence-and-representative)), `ReverseCharge` (`Y`/`N`) |
 | `CustMasterStart` | `CustomerID`, `CustomerName`, `CustomerTRN`, `Country`, `Emirate`, `Address` (as on the invoices), `ZeroRatedOrOutOfScope` (`ZR`, `OS`) |
 | `ProdMasterStart` | `ProductID`, `ProductCode` (SKU), `ProductDescription`, `TaxCode` (the item's tax category) |
-| `XRefStart` | one row per listing row of the FAF, in its order: `Listing` (`PURC`, `SUPP`), `InvoiceNo` and `LineNo` as the listing writes them, `SourceDocumentID` (the purchase, invoice or bank line), `PartyID`, `ProductID`, `GLTransactionIDs` (the general ledger's `TransactionID`s of that document in the period) |
+| `XRefStart` | one row per listing row of the FAF, in its order (a bad debt's recovered VAT too: its invoice): `Listing` (`PURC`, `SUPP`), `InvoiceNo` and `LineNo` as the listing writes them, `SourceDocumentID` (the purchase, invoice or bank line), `PartyID`, `ProductID`, `GLTransactionIDs` (the general ledger's `TransactionID`s of that document in the period) |
 
 Each supplier, customer and product of the period's listings appears once, with the listing's name and TRN. A
 correction of an earlier return has no document, party or product; income booked from a bank line has no party.
@@ -399,7 +399,8 @@ is exported from the representative member, by an owner of every member signed i
 dates across a day a member joined or left answer `409 vat_group_membership_changed`, so split them there (the
 requirement's "data residing in ... multiple sources", RD 3.1.3).
 
-- The company table carries the group TRN, and so does the file name.
+- The company table carries the group TRN, and so does the file name; so do the master files, whose supplier and
+  product rows come from every member's supplier profiles and items.
 - The purchase and supply listings hold every member's documents of the dates without the supplies between members,
   exactly as the group's return selects them.
 - The general ledger holds each member's postings, its accounts prefixed by the member (`M1-1100`, `M2-1100`, …, in

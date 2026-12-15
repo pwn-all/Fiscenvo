@@ -412,7 +412,23 @@ async fn cancel(
     if e.kind == "release" && s.doc.totals().due < e.amount {
         return Err(AppError::conflict("retention_paid", "Payments already settle what this release made due"));
     }
+    let before = s.doc.bad_debts().events;
     s.doc.retention_events.retain(|e| e.id != event);
+    let after = s.doc.bad_debts();
+    // A later write-off took what the release made due: without it, more is written off (and relieved) than was owed.
+    if !after.consistent {
+        return Err(AppError::conflict(
+            "bad_debt_written_off",
+            "A bad debt written off after this release includes what it made due: cancel the write-off first",
+        ));
+    }
+    // A payment it settled may recover a bad debt instead: that recovery's return must be open too (Art. 64).
+    let moved = |a: &[crate::invoices::BadDebt], b: &[crate::invoices::BadDebt]| {
+        a.iter().filter(|e| !b.contains(e)).map(|e| e.date).collect::<Vec<_>>()
+    };
+    for day in moved(&before, &after.events).into_iter().chain(moved(&after.events, &before)) {
+        crate::filings::ensure_unlocked(&st.db, ctx.id, day).await?;
+    }
     invoices::save(&st, &ctx, &mut s).await?;
     ctx.audit(&st.db, "invoice.retention_event_cancelled", json!({ "invoice_id": id, "event_id": event })).await;
     Ok(Json(s.to_json(None)))

@@ -65,7 +65,8 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   expenses matched with them (at what the supplier is paid: self-assessed VAT is left out; supplier credit notes
   count negative) must add up to the line (`422 links: allocations_must_equal_amount`). Suggestions offer a bill for
   what is left of it; a bill its credit notes cover in a payment batch is never matched or suggested alone
-  (`422 links: batch_not_payable`). Undoing the match removes the payment it recorded. Only expenses whose payment the ledger books on the
+  (`422 links: batch_not_payable`). Undoing the match removes the payment it recorded, even if the match was
+  interrupted before it saved the payment ID on the line. Only expenses whose payment the ledger books on the
   bank count: not one paid or refunded in cash, nor one pending approval or rejected. Each document is
   listed once (`422 links: duplicate`). An expense can be created from the line in one step (net and 5% VAT split from the amount paid,
   editable; for reverse charge and imports the amount paid is the net and 5% of it is self-assessed);
@@ -106,7 +107,9 @@ Every line has a **Files** panel (link kind `bank_transaction`): the bank's advi
 ([FILES.md](FILES.md#links-to-records)).
 
 Suggestions are ranked by amount (exact, part payment or within 1%), invoice or document number in
-the bank text, customer or supplier name, and date (expenses within 5 days). Confidence is high,
+the bank text, customer or supplier name, the customer's virtual account named in the bank text
+([VIRTUAL-ACCOUNTS.md](VIRTUAL-ACCOUNTS.md)), and date (expenses within 5 days). Automation matches an invoice by
+itself when the line is its exact amount and names its number, or its customer's virtual account. Confidence is high,
 medium or low. "Accept clear matches" accepts every line whose best suggestion is high and at least 20
 points ahead of the next one. The keyboard works in the reconcile panel: Enter accepts the first
 suggestion, I ignores, J moves to the next line.
@@ -214,7 +217,9 @@ statement_balance }` **signs it off** (accountant), sealed with who and when, af
 not_after_last`). The account's lines dated on or before a signed-off statement are then locked: matching, categorising,
 ignoring, undoing, removing or adding them, and undoing an import that holds them, answer `409 reconciliation_locked`
 until an **owner reopens** it (`POST /reconciliations/:id/reopen`, audited `bank.reconciliation_reopened`; API tokens
-need `full`). Statements are listed at `GET /reconciliations?account_id`, and each comes as PDF, XLSX or CSV for
+need `full`). Sign-off and removal of manual entries run one at a time. An account with a signed or reopened
+statement can be archived but deletion returns `409 lines_kept`. This preserves supporting records under Cabinet
+Decision 74/2023, Arts. 2–3. Statements are listed at `GET /reconciliations?account_id`, and each comes as PDF, XLSX or CSV for
 auditors (`GET /reconciliations/:id?format=`). Example (`tests/bank.rs`): an opening balance of 10,000, a cheque of 500
 not cleared and a 25 fee not categorised: the ledger shows 9,500, the statement 9,975, the difference is 0.
 
@@ -229,7 +234,12 @@ MD 243/2025 Art. 4(1) (`financial_services`, `sovereign`, `airline_ticket`, `air
 interest, Executive Regulation Art. 42) and out-of-scope income need none. **Create invoice from this line** (`POST
 /transactions/:id/invoice/issue { customer_id, description }`, sales area; API tokens: `full`) issues an invoice of one
 zero-rated service line for the line's amount on its date (credit transfer when the profile has an IBAN), queued for
-e-invoicing, and matches the line to it. The VAT return lists such lines that record no reason (booked before this
+e-invoicing, and matches the line to it. Concurrent requests for the same line return `409 already_reconciled`
+while the first runs. The line keeps its invoice ID through reset. Retrying with the same customer and description
+on an unmatched line resumes the draft or matches the existing issued invoice. Check the original invoice if the
+details differ (`409 invoice_changed`). Deleting a draft left that way lets the line create a new one.
+
+The VAT return lists such lines that record no reason (booked before this
 guard) in the check `bank_income_zero_rated` (warning); all bank income stays in the `bank_income` check (info).
 
 ## Recorded receipts
@@ -237,6 +247,9 @@ guard) in the check `bank_income_zero_rated` (warning); all bank income stays in
 A cheque or transfer typed on its invoice ([API.md](API.md#payments)) is reconciled with its statement line without
 recording it again: a link `{ kind: "payment", id: <invoice>, payment_id: <payment> }` (money in; money out: a refund on
 a credit note, for a payment provider's statement). The line must add up to the payments it names, in its currency.
+Loyalty points, applied credit, marketplace settlements and register cheques cannot be matched as receipts
+(`422 links: payment_not_matchable`). On imported documents both the payment and the bank line must fall after the
+cutover (`422 links: before_cutover`).
 
 - **Where it was recorded.** A payment typed on an invoice can name the account the money went to (`account`):
   a bank account, 1000 Cash or **1170 Undeposited funds** (cheques and cash waiting to be deposited;
@@ -248,6 +261,7 @@ a credit note, for a payment provider's statement). The line must add up to the 
   open, `409 period_locked`).
 - **Once.** A payment a line already reconciled (or recorded) cannot be reconciled by another (`409
   already_reconciled`; two lines at once: one of them). Undoing the line puts each payment back where it was.
+  To delete a reconciled transfer, undo its bank match first (`409 payment_linked`).
 - **Suggestions** offer a recorded payment of exactly the line's amount (higher with its reference or the invoice
   number in the bank text, the customer's name, a near date, the same account), and **sets**: the payments in hand of
   the 30 days before a deposit (or those of the line's day on its own account, a provider's day of card payments) when
@@ -283,7 +297,9 @@ guarantee pays.
   bank's text (a deposit slip or a cheque debit carries it), the party's name and the date; on import, a deposit with
   the number and the exact amount is matched by itself. Without bank statements, **Mark as cleared** records the day
   and account by hand; a line that shows it later takes the clearing over (and gives the hand marking back on its
-  undo). Undoing the line takes the clearing back.
+  undo). Undoing the line takes the clearing back. An issued cheque can clear only on its drawing account,
+  including when marked by hand. Reconciliation follows each payment's bank line, so a second cheque on the
+  same document and day stays outstanding until matched.
 - **Bounced, returned, cancelled.** What the cheque settled is owed again from that day, through a negative payment
   of the cheque on each document: the receipt and its return both stay on the invoice and on the customer's statement,
   so earlier periods do not move. A replacement records a new cheque for the same party, amount and documents, linked
@@ -360,6 +376,11 @@ provider (`stripe`, `pos` for card payments at the till, `plugin:<install>`): a 
   fees are an imported service. Another provider's settlement report is imported as a statement of the clearing
   account (CSV). Use **Payouts CSV** for plugins that report settlement details (see [PLUGINS.md](PLUGINS.md)):
   a settlement's fee and payout rows appear from the day after its date, once its batch is complete.
+  Moving the Stripe opening date earlier starts the next sync from the new date, including that day in Dubai.
+  Existing transaction IDs are skipped. Older syncs without a recorded start date replay once from opening.
+  Resetting a fee match keeps the purchase and its VAT treatment. A repeat sync uses the original purchase
+  identified by the line's history. A changed or unavailable purchase needs review. This preserves the record of
+  corrections under VAT Decree-Law Article 78(1)(i).
   For local standard-rated fees on plugin and terminal imports the exact description `Provider fee` books the fee
   against the account name as supplier. Check the supplier and supporting invoice. Use a rule or enter other fees manually.
 - **Disputes.** A Stripe dispute debits other expenses (7900) against clearing. A win reverses that entry.
@@ -403,6 +424,9 @@ so it cannot run on its own):
    matched and the payment recorded; a line whose text has the reference of exactly one recorded payment of its
    amount is reconciled with it (on a clearing account, refunds too). Everything else waits for a person.
 
+A line from the bank's notification (`provisional`) is left to a person until its statement line pairs with it
+([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)).
+
 ## Credit cards
 
 An account can be a **credit card** (Type → Credit card when it is added; the type cannot change later). A
@@ -430,8 +454,9 @@ money out the other way round. A line on an income account also carries its VAT 
 (exempt, the default: deposit interest), box 4 (zero-rated) or no box (out of scope) of the VAT return
 ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)). Accounts in another currency convert at the account's AED rate, the
 rate of the day the line was categorised: changing the account's rate later converts only lines
-categorised after it (posted lines, filed periods included, keep theirs). A transfer between two own
-accounts posts once, from the money-out side, when both legs are categorised; when the legs differ in
+categorised after it (posted lines, filed periods included, keep theirs; a revaluation restates the lines matched or
+categorised and the opening balance from the rates they had, [FX-RATES.md](FX-RATES.md#revaluation)). A transfer
+between two own accounts posts once, from the money-out side, when both legs are categorised; when the legs differ in
 AED (two currencies, the bank's spread) the money-in side posts the difference to 7300 FX differences,
 so each account shows what really left and arrived.
 
@@ -470,12 +495,12 @@ All under `/api/companies/:cid/bank`.
 | ------ | ---- | ---- | ------ |
 | GET | `/accounts` | – | `{ accounts: Account[], ledger_accounts: { code, name }[] }` with balances and counts |
 | POST / PUT | `/accounts[/:id]` | `{ name, kind?: "bank" \| "card" \| "clearing", bank?, iban?, bic?, currency?, exchange_rate?, opening_balance?, opening_date?, provider?, fee_vat?, fee_tax_invoice? }` (`kind` only when adding: `422 kind: locked` later). `clearing` (owner or admin): `provider` (`stripe`, `pos`, `plugin:<install>`; one account each, `422 provider: taken`; fixed, `422 provider: locked`), `fee_vat` (`reverse_charge` default for Stripe, `standard`), `opening_date` required (the switch date) | `Account` (with `kind`, `bic`, `provider`, `fee_vat`, `fee_tax_invoice`) |
-| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while payments are recorded into it; 409 `payment_batches` while a supplier payment batch pays from it) |
+| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while payments or reconciliation statements are recorded against it; 409 `payment_batches` while a supplier payment batch pays from it) |
 | POST | `/accounts/:id/archive` | `{ archived }` | `Account` (admin) |
 | POST | `/accounts/:id/preview` | `{ content, format?, mapping? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
 | POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }` |
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
-| GET | `/transactions?account_id&status&limit` | – | `{ total, items }` |
+| GET | `/transactions?account_id&status&limit` | – | `{ total, items }`; `provisional: true` on a line from the bank's notification that its statement has not brought yet ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)) |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
 | POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id?, part? }], difference?: { account, amount } }`; `kind` also `payment` (a recorded payment, `payment_id`), `transfer` (`id`: the other own account's line), `expense` for money in (a supplier credit note) and `facility` (`part`, [FACILITIES.md](FACILITIES.md#api)) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
 | POST | `/transactions/:id/categorise` | `{ account, note?, vat?, einvoice_reason? }` or `{ lines: [{ account, amount, vat?, note? }] }` | line. `vat` only for an income account: `exempt` (default), `zero` or `out_of_scope`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise, `vat: needs_einvoice` ([after the go-live](#zero-rated-income-after-the-e-invoicing-go-live)). `422 account: vat_account` for 1300 (input VAT comes from purchases) |

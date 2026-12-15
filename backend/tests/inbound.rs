@@ -367,6 +367,7 @@ async fn sale(
             "POST",
             &format!("{seller}/customers"),
             Some(json!({ "kind": "business", "name": format!("Buyer {trn}"), "legal_name": format!("Buyer {trn} LLC"), "trn": trn,
+                         "legal_id_type": "TL", "legal_id": "CN-1", "legal_id_authority": "DED",
                          "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
         )
         .await;
@@ -442,6 +443,25 @@ async fn received_from_the_provider_and_checked_before_booking() {
     assert!(rows.as_array().unwrap().iter().all(|r| r["status"] == "ready" && r["blocking"] == json!([])), "{rows}");
 
     assert_eq!(fake.lock().unwrap().downloads, 3, "the alias is known too");
+    // A received document larger than a fetch takes (2 MB: a supplier's files embedded) is recorded as not brought
+    // in, with the provider's reference, and never holds up the documents after it.
+    let big = format!("<Invoice>{}</Invoice>", " ".repeat(2 * 1024 * 1024));
+    let e = sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Nickel", "400", "S")]).await;
+    fake.lock().unwrap().acube.extend([("ac-big".to_string(), big.clone()), ("ac-in-4".to_string(), e)]);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 2);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
+    let not_taken = async |b: &mut Browser, asp_ref: &str| {
+        let rows = b.ok("GET", &format!("{buyer}/inbound"), None).await;
+        let mut found = Vec::new();
+        for r in rows.as_array().unwrap().iter().filter(|r| r["source"] == "asp" && r["status"] == "invalid") {
+            let d = b.ok("GET", &format!("{buyer}/inbound/{}", r["id"].as_str().unwrap()), None).await;
+            if d["error"].as_str().is_some_and(|e| e.contains(&format!("(reference {asp_ref})"))) {
+                found.push(d);
+            }
+        }
+        found.len()
+    };
+    assert_eq!(not_taken(&mut ceo, "ac-big").await, 1);
     // --- Flick: the incoming feed, acknowledged only once what it gave is stored ----------------------------
     let c = sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Zinc", "300", "S")]).await;
     fake.lock().unwrap().flick = vec![(uuid::Uuid::new_v4().to_string(), c)];
@@ -455,20 +475,30 @@ async fn received_from_the_provider_and_checked_before_booking() {
         ["flick:", "flick:c1"],
         "the second fetch acknowledges the first's position"
     );
+    // Flick's feed moves on past a document too large to bring in.
+    let (big_id, f) = (
+        uuid::Uuid::new_v4().to_string(),
+        sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Iron", "250", "S")]).await,
+    );
+    fake.lock().unwrap().flick.extend([(big_id.clone(), big), (uuid::Uuid::new_v4().to_string(), f)]);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 2);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
+    assert_eq!(fake.lock().unwrap().asked[2..], ["flick:c1", "flick:c3"].map(String::from));
+    assert_eq!(not_taken(&mut ceo, &big_id).await, 1);
 
     // --- The bridge: GET /inbox?after= ------------------------------------------------------------------------
     let d = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Tin", "200", "S")]).await;
     // A reference longer than 1 KB (the stored, indexed one) is skipped.
     let long = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Lead", "150", "S")]).await;
-    fake.lock().unwrap().bridge = vec![("br-1".into(), d), ("x".repeat(1025), long)];
+    fake.lock().unwrap().bridge = vec![("ac-in-3".into(), d), ("x".repeat(1025), long)];
     let bridge =
         json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "bridge-key", "fetch_inbound": true });
     ceo.ok("PUT", &einv, Some(bridge)).await;
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 1);
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
     // Read on to the end of the inbox, then from where it ended.
-    assert_eq!(fake.lock().unwrap().asked[2..], ["bridge:", "bridge:b2", "bridge:b2"].map(String::from));
-    assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 4);
+    assert_eq!(fake.lock().unwrap().asked[4..], ["bridge:", "bridge:b2", "bridge:b2"].map(String::from));
+    assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 8);
     let sandbox = json!({ "provider": "sandbox", "fetch_inbound": true });
     assert_eq!(ceo.ok("PUT", &einv, Some(sandbox)).await["fetch_inbound"], false, "the sandbox receives nothing");
     assert_eq!(ceo.call("POST", &format!("{buyer}/inbound/fetch"), None).await.0, StatusCode::CONFLICT);
@@ -547,6 +577,32 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
             .unwrap();
     };
 
+    let service = sale(&mut ceo, &seller, ours, "2027-04-01", "AED", &[("Services", "10000", "O")]).await;
+    let doc = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":service}))).await;
+    let path = format!("{buyer}/inbound/{}", doc["id"].as_str().unwrap());
+    let shown = ceo.ok("GET", &format!("{path}?treatment=reverse_charge&category=rent"), None).await;
+    assert_eq!(shown["preview"][0]["category"], "rent");
+    let recorded =
+        ceo.ok("POST", &format!("{path}/convert"), Some(json!({"treatment":"reverse_charge","category":"rent"}))).await;
+    assert_eq!(shown["preview"][0]["vat_amount"], "500.00");
+    assert_eq!(shown["preview"][0]["vat_amount"], recorded["expense"]["vat_amount"]);
+    // A documented advance settles only its own share. Applying it does not pay it a second time.
+    let advance = json!({
+        "date":"2026-10-02", "supplier_name":"Falcon Trading LLC", "supplier_trn":"100123456700003",
+        "description":"Advance", "category":"supplier_advance", "currency":"AED", "net_amount":"200",
+        "vat_amount":"0", "treatment":"out_of_scope", "payment_method":"bank_transfer"
+    });
+    let advance = ceo.ok("POST", &format!("{buyer}/expenses"), Some(advance)).await;
+    let partial = sale(&mut ceo, &seller, ours, "2026-11-30", "AED", &[("Goods", "1000", "S")]).await.replace(
+        r#"<cbc:PayableAmount currencyID="AED">1050.00"#,
+        r#"<cbc:PrepaidAmount currencyID="AED">200.00</cbc:PrepaidAmount><cbc:PayableAmount currencyID="AED">850.00"#,
+    );
+    let doc = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":partial}))).await;
+    let path = format!("{buyer}/inbound/{}/convert", doc["id"].as_str().unwrap());
+    assert_eq!(doc["advances"][0]["id"], advance["id"]);
+    let booked = ceo.ok("POST", &path, Some(json!({"advance_id":advance["id"]}))).await;
+    assert_eq!(booked["expense"]["open_balance"], "850.00");
+    assert_eq!(booked["expense"]["payments"][0]["method"], "advance");
     // The seller issues its domestic reverse-charge supply without the buyer's declarations on file (warned only).
     let mut settings = calendar.clone();
     settings["rc_declarations"] = json!("warn");

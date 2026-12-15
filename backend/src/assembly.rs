@@ -622,6 +622,7 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
             reference: a.number.clone(),
             expense_linked: false,
             receipt: None,
+            dims: Default::default(),
             lots: lots.clone(),
         };
         let d = &a.doc;
@@ -652,6 +653,7 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
                 reference: l.number.clone(),
                 expense_linked: false,
                 receipt: Some(x.movement_id),
+                dims: Default::default(),
                 lots: Vec::new(),
             };
             out.push((x.item_id, e));

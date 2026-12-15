@@ -33,6 +33,7 @@
 	import { readReceipt, ReceiptError, type Engine } from '#lib/receipts/reader.ts';
 	import LinkedFiles from './LinkedFiles.svelte';
 	import BenefitFields from './BenefitFields.svelte';
+	import DimsPicker from './DimsPicker.svelte';
 	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 	import AttachmentVersions from './AttachmentVersions.svelte';
 
@@ -94,7 +95,8 @@
 		| 'supplier_office'
 		| 'intended_payment_method'
 		| 'paid_in_cash'
-		| 'paid_account';
+		| 'paid_account'
+		| 'dims';
 	type Form = Required<{ [K in Exclude<keyof ExpenseInput, MoreKey | 'custom_fields'>]: string }>;
 	const initial = (): Form => ({
 		date: expense?.date ?? today(),
@@ -147,11 +149,12 @@
 		connected_person: expense?.connected_person ?? false,
 		doc: expense?.credit_note ? 'credit_note' : expense?.debit_note ? 'debit_note' : 'invoice',
 		project_id: expense?.project_id ?? prefill?.project_id ?? '',
-		customs_release: expense?.customs_release ?? false
+		customs_release: expense?.customs_release ?? false,
+		dims: { ...(expense?.dims ?? prefill?.dims ?? {}) } as Record<string, string>
 	});
 	let more = $state(initialMore());
 	// Lines of one supplier document (B001): each with its own category, VAT treatment, amounts and account.
-	type LineForm = { key: number; description: string; category: string; treatment: string; net_amount: string; vat_amount: string; recoverable_percent: string; account: string };
+	type LineForm = { key: number; description: string; category: string; treatment: string; net_amount: string; vat_amount: string; recoverable_percent: string; account: string; dims: Record<string, string> };
 	let lineKey = 0;
 	const lineForm = (l?: Partial<PurchaseLine>): LineForm => ({
 		key: ++lineKey,
@@ -161,7 +164,8 @@
 		net_amount: l?.net_amount ?? '',
 		vat_amount: l?.vat_amount ?? '',
 		recoverable_percent: l?.recoverable_percent ?? (BLOCKED_CATEGORIES.includes(l?.category as never) ? '0' : '100'),
-		account: l?.account ?? ''
+		account: l?.account ?? '',
+		dims: { ...(l?.dims ?? {}) }
 	});
 	// svelte-ignore state_referenced_locally
 	const startLines = expense?.lines ?? prefill?.lines ?? [];
@@ -169,7 +173,7 @@
 	let split = $state(startLines.length > 1);
 	function splitLines() {
 		lines = [
-			lineForm({ description: x.description, category: x.category as PurchaseLine['category'], treatment: x.treatment as PurchaseLine['treatment'], net_amount: x.net_amount, vat_amount: x.vat_amount, recoverable_percent: x.recoverable_percent, account: more.account || null }),
+			lineForm({ description: x.description, category: x.category as PurchaseLine['category'], treatment: x.treatment as PurchaseLine['treatment'], net_amount: x.net_amount, vat_amount: x.vat_amount, recoverable_percent: x.recoverable_percent, account: more.account || null, dims: more.dims }),
 			lineForm()
 		];
 		split = true;
@@ -463,9 +467,11 @@
 						vat_amount: decimalInput(l.vat_amount).trim() || '0',
 						recoverable_percent: l.recoverable_percent.trim(),
 						account: l.account || null,
-						attribution: x.attribution as PurchaseLine['attribution']
+						attribution: x.attribution as PurchaseLine['attribution'],
+						dims: l.dims
 					}))
 				: undefined,
+			dims: more.dims,
 			account: split ? undefined : more.account || null,
 			employee_benefit: !split && x.category === 'employee_benefits' ? benefit : undefined,
 			received_on: more.received_on || undefined,
@@ -700,6 +706,7 @@
 								<Field id="ex-l{i}-net" disabled={frozen} label={t('exp.net_amount')} bind:value={l.net_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.net_amount`]} />
 								<Field id="ex-l{i}-vat" disabled={frozen} label={t('exp.vat_amount')} bind:value={l.vat_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.vat_amount`]} />
 								<Field id="ex-l{i}-rec" disabled={frozen} label={t('exp.recoverable')} bind:value={l.recoverable_percent} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.recoverable_percent`]} />
+								<DimsPicker {cid} id="ex-l{i}-dims" bind:value={l.dims} required="purchases" disabled={frozen} error={errors[`lines.${i}.dims`]} />
 							</div>
 						</div>
 					{/each}
@@ -739,6 +746,7 @@
 				{#if accounts.length && x.category !== 'supplier_advance'}
 					<div><Field id="ex-account" disabled={frozen} label={t('bill.account')} bind:value={more.account} options={accountOptions} error={errors.account} /></div>
 				{/if}
+				{#if x.category !== 'supplier_advance'}<DimsPicker {cid} id="ex-dims" bind:value={more.dims} required="purchases" disabled={frozen} error={errors.dims} />{/if}
 				{#if x.category !== 'supplier_advance' && !frozen}
 					<div class="span2 stack tight">
 						<button type="button" class="btn sm ghost split" onclick={splitLines}><Icon name="plus" size={16} />{t('bill.split')}</button>

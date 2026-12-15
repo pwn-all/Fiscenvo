@@ -100,7 +100,8 @@ Approvals are off by default; owners and admins set them per kind of document un
 /approvals/settings`). The rule is the expenses' ([Expense approvals](#expense-approvals)): accountants always wait,
 admins above the kind's threshold (AED, VAT included), the owner never; nobody decides on their own document but the
 owner. The decider sends the `updated_at` of the request they reviewed; a document changed after it was submitted is
-refused (`409 changed`) until it is submitted again. Rejecting needs a reason.
+refused (`409 changed`, or `409 invoice_changed` for an edit saved while the approval issues it) until it is submitted
+again: an approved invoice is issued only as it was approved. Rejecting needs a reason.
 
 - **Sales invoices and credit notes:** issuing (`POST /invoices/:id/issue`, also the assistant's tool and a recurring
   schedule that issues on its own) answers `202` with the draft and its `approval` instead; the draft keeps no number
@@ -119,6 +120,10 @@ refused (`409 changed`) until it is submitted again. Rejecting needs a reason.
   posts it (refused when its date is in a closed period, `409 period_locked`); a rejected one never posts and cannot be
   reversed (`409 not_posted`).
 - **Bills held by matching:** see [Several bills and matching](#several-bills-and-matching).
+- **Direct-debit collections** (rule `direct_debits`, kind `dd_collection`): a collection an accountant (or an admin
+  above the amount) asks for waits before an owner or admin can send it to the bank; it is decided on
+  `POST /direct-debits/collections/:id/{approve,reject}` and its queue entry links its invoice
+  ([DIRECT-DEBITS.md](DIRECT-DEBITS.md)).
 
 Approvers get an email when something is submitted, the maker when it is decided. Automation rules hear `submitted`
 (invoices, orders) and `approved` (orders) ([CUSTOMIZATION.md](CUSTOMIZATION.md)). The requests are rows of
@@ -169,7 +174,9 @@ reads up to 20 new messages:
 
 Use a mailbox or folder for bills only: it is read from its oldest message. The sign-in is sealed with the company key
 (`companies.bills_imap_enc`, re-encrypted on key rotation, not in backups); IMAP over TLS only. The mailbox is read
-only while a member's request holds the company key.
+only while a member's request holds the company key. While a fetch is running, saving or deleting the
+settings returns `409 mailbox_busy`. Retry after the check finishes. Changing the server, port, account
+or folder resets the read position. Each message and its read position are saved together.
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
@@ -211,9 +218,10 @@ single line sent is stored as the header: one-line purchases post and report exa
 - **VAT return:** each line in its own box (9, 3 and 10, 6, margin goods), the boxes computed line by line
   (RD Appendix 8; Decree-Law Art. 55); checks such as `expense_vat_mismatch` look at each line.
 - **Ledger:** each line's cost on its account, input VAT (1300) and self-assessed VAT (2100) of every line;
-  lines sharing an account post as one.
+  lines sharing both an account and a Corporate Tax tag post as one.
 - **FAF:** one purchase listing row per line, `LineNo` 1..n under the same `InvoiceNo` (RD Appendix 5).
-- **Corporate Tax:** each line's tag (`deductibility`, default by its category) applies to its account.
+- **Corporate Tax:** each line's tag (`deductibility`, default by its category) applies to its own cost, also when
+  lines of different tags share an account ([LEDGER.md](LEDGER.md#corporate-tax-tags-on-expenses)).
 - **Projects:** a line's project (else the document's) takes its net.
 - **Deductions:** a line may be negative (an advance invoiced earlier and deducted on the final bill), with VAT of
   the same sign; the document never goes below zero.
@@ -298,11 +306,15 @@ A contractor holds back a share of a subcontractor's bill until the work is acce
 payable into **2010 Retention payable** (Dr 2000 / Cr 2010): it is kept among the bill's settlements as a
 `retention` entry (no money moves), so the bill's open balance, payment batches, statements and ageing ask only for
 the rest. **Release** (`POST /expenses/:id/retention/release { amount?, date? }`, default all of it) makes it
-payable again (Dr 2010 / Cr 2000) to pay as usual; removing the entry undoes a hold made by mistake. On the cash
+payable again (Dr 2010 / Cr 2000) to pay as usual; removing the entry undoes a hold made by mistake, but not one a
+release draws on: on no day may the bill have released more than it held, checked under the bill's lock with every
+change of its payments, so two releases at once never release it twice (`409 retention_released`). On the cash
 basis nothing moves until the money does. The input tax of the bill is not taken back for the retention held (its
 agreed payment date is its release, Executive Regulation Art. 54(2)); released, the six months of the rule run from
 the release, so retention still unpaid six months after it is released has its input tax taken back the next day and
-recovered when paid. The supplier's own retention invoice (when it invoices retention when released) is simply a
+recovered when paid. A supplier's bad-debt notice (Decree-Law Art. 64(2)) counts released retention as owed from the
+day it is released: a notice for the whole bill dated within those six months takes back all of its input tax on its
+day. The supplier's own retention invoice (when it invoices retention when released) is simply a
 later bill.
 
 ## Employee benefits

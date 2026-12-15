@@ -380,7 +380,8 @@ e-invoicing system.
   the official sample *Self Billing.xml*. It is submitted to our ASP like any e-invoice.
 - **Books:** it is our purchase. Issuing books it as an expense in the same step, exactly as a received
   supplier e-invoice is converted ([INBOUND.md](INBOUND.md)), with the XML attached: input VAT (box 9),
-  the payable, the expense category suggested from the lines. Pay it and change its category on that
+  the payable and the expense category suggested from the lines. Unpaid amounts become open bills due on the
+  invoice due date. Issuing the document moves no bank funds. Pay it and change its category on that
   expense (*Open the purchase*). Self-billed invoices never appear among sales, receivables, payment
   links, the customer portal or the sales VAT boxes.
 - PDF and print are headed by the supplier, billed to us, titled **Tax Invoice raised by buyer** /
@@ -727,7 +728,10 @@ saved for: changing any of them needs the secret again. **Test connection** (own
 `POST /api/companies/{cid}/einvoicing/test`) signs in with the saved credentials and reads the account;
 nothing is sent. Every adapter goes through the same outgoing-request guard as the bridge: public `https`
 hosts only (unless `ALLOW_INSECURE_ASP`), no redirects, a 30-second timeout, the data-residency allowlist,
-and secrets never in logs or error messages.
+and secrets never in logs or error messages. The endpoint URL is a plain address: one with a user name or
+password, a query or a fragment is refused (`422 endpoint_url: invalid_url`; it would swallow the paths added to
+it), and a failed call says only what kind of failure it was (timed out, no connection), never the URL. A
+provider's document reference goes into a path as one percent-encoded segment; `.` or `..` is refused.
 
 Native adapters send the PINT AE XML Fiscenvo generates as is. A provider's answer becomes our state like
 this: a refusal by its XML schema or PINT AE Schematron check → *rejected* with its reasons ([correct
@@ -759,8 +763,10 @@ free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandb
   it twice. A first hand-over reads the latest page; a retry after a hand-over that went unanswered pages on,
   newest first, until it finds the number, the list ends or a whole page is older than the document (at most 50
   pages; beyond that it sends nothing and asks you to look in A-Cube). A-Cube documents no order for this list,
-  so only retries depend on it. One the buyer's ASP rejected does not count: a corrected document goes again
-  under the same number.
+  so only retries depend on it, and a page counts as newest first only when its first document is dated
+  strictly later than its last (`invoiceDate`, a credit note's `creditNoteDate`): a page of one day, or
+  without dates, never ends the search. One the buyer's ASP rejected does not count: a corrected document goes
+  again under the same number.
 - **Status**: `GET /invoices/{uuid}` (then `/credit-notes/{uuid}`). Per A-Cube's
   [lifecycle](https://docs.acubeapi.com/documentation/gov-ae/documents/lifecycle), `accepted` and `rejected`
   (the buyer's ASP's answer) are final; A-Cube retries `sending_failed` and `delivery_failed` itself, so they
@@ -768,10 +774,13 @@ free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandb
   `accepted`, `rejected` as A-Cube says, anything else pending. Reporting: A-Cube sends no event for tax
   reporting and keeps it apart from the document's status, so Fiscenvo asks for the Tax Data Document
   (`GET /invoices/{uuid}/tdd`) until it is there: then *reported*, and the TDD is kept in the [record](#records).
+  Only an XML document counts as the TDD: a proxy's or firewall's page in its place (HTML, even with `200`)
+  leaves reporting pending, and a `401` there signs in again, as on any other call.
 - **Received documents** (Settings → E-invoicing, *Bring in the e-invoices the provider receives for you*):
   `GET /invoices?direction=incoming&tin=…` and `/credit-notes?…`, then `GET /{invoices|credit-notes}/{uuid}/source`
   for each new one's XML. A-Cube has no cursor or date filter: pages are read newest first until a page holds
-  only documents already here, at most 10 a fetch ([INBOUND.md](INBOUND.md#from-the-provider)).
+  only documents already here (when its dates show it is newest first), at most 10 a fetch
+  ([INBOUND.md](INBOUND.md#from-the-provider)).
 - **Terms**: A-Cube publishes no API terms that restrict client software; its
   [partner programme](https://www.acubeapi.com/en/partners) and [privacy policy](https://www.iubenda.com/privacy-policy/43171605)
   are public. Pricing for production is by agreement with A-Cube.
@@ -859,8 +868,12 @@ The three optional fields tell the delivery to the buyer and the reporting to th
 leaves them out works as before, and its documents show both as not stated.
 
 - `2xx` with a JSON object carrying `id` → state from `status` (`delivered` is shown as accepted).
-- `4xx` → the document is marked *rejected* and `message` is shown to the user, except `401`, `403`, `408` and
-  `429`: a refused key, a timeout or a rate limit says nothing about the document, which is queued as below.
+- `4xx` on a submit → the document is marked *rejected* and `message` is shown to the user, except `401`,
+  `403`, `408` and `429`: a refused key, a timeout or a rate limit says nothing about the document, which is
+  queued as below.
+- On a status check only a `2xx` with one of the statuses above is an answer: a `4xx` there (a wrong route, a
+  reference the bridge no longer keeps) or an answer without a status is an error (`424`) and the stored state
+  stays, so an accepted document is never refused, nor made submitted again, by a status check.
 - Anything else (`5xx`, a redirect, a `2xx` that is not JSON or has no `id`) or network errors → the user sees
   the error (`424 asp_error`) and the document is *queued*: the automation run sends it again
   ([Transmission](#sending-on-issue-the-queue-and-retries)). The `Idempotency-Key` makes retries safe.
@@ -878,7 +891,8 @@ Art. 6(5) and (7)): within the VAT timeline, and in any case within 14 business 
 ### Live, test and sandbox
 
 Every answer records the provider and where it went: `live` (an ASP's production service), `test` (A-Cube's
-sandbox host, or Flick's documented sandbox `https://sb-ae-api.flick.network`) or `sandbox` (the built-in
+sandbox host, or Flick's documented sandbox `https://sb-ae-api.flick.network`, however the URL writes the host:
+in capitals, with its default port or a path) or `sandbox` (the built-in
 simulator; documents recorded before this was kept count as sandbox when their reference starts with
 `SANDBOX-`). Only a live transmission makes a document *sent*: the VAT return's `einvoice_not_sent` check, the
 list filters and the **Services** onboarding step (done only with a live provider) all read it that way. A
@@ -903,7 +917,8 @@ live provider is set up; a live transmission is final (`409 Already submitted`).
   already hold, so a document is never filed twice. A lease keeps a click, a bulk send and the automation run
   from sending one document at the same moment (`409 einvoice_busy`).
 - **Checks.** While the provider has not finished (status *submitted*, delivery or reporting pending), the
-  automation run asks again, more rarely as the document ages (a quarter of its age, from 10 minutes up to 12
+  automation run asks again (under the document's lease, as a hand-over: `409 einvoice_busy` meanwhile), more
+  rarely as the document ages (a quarter of its age, from 10 minutes up to 12
   hours), for 30 days after the provider took it. An answer that says nothing new writes nothing: no new
   version, no amendment. Documents submitted before this release are checked once they are refreshed or changed.
   Providers' webhooks are not taken in: these checks are the source of status. A-Cube's UAE event destinations
@@ -956,8 +971,15 @@ worklist (`GET …/einvoices/worklist`) show documents past it without a live tr
 counts those to send, refused and not confirmed by the FTA, and estimates the penalties at stake under Cabinet
 Decision 173/2026: AED 100 for each document transmitted late or still not transmitted, by the month it became
 late, at most AED 5,000 a calendar month for invoices and as much for credit notes; only documents dated from
-the company's mandatory date count (voluntary e-invoicing is not penalised). An estimate, shown with its
-source: the FTA decides.
+the company's mandatory date count (voluntary e-invoicing is not penalised, nor an excluded transaction sent
+voluntarily, nor the notes that follow it: MD 243/2025 Art. 4(3) as replaced by MD 197/2026). A document issued
+while its date was thought to be before the go-live (the Revenue that puts the company in the first phase
+entered, or booked, only later) has no deadline set: the worklist counts it with its deadline computed now, as
+e-invoicing applied to it all along (the list filter and the bell follow the deadlines set on issue). Not confirmed
+by the FTA means transmitted 48 hours ago or more without the FTA's receipt (MoF E-invoicing Guidelines App. 3
+§15.3); a document sent by a version that did not keep the time of sending counts from its acceptance, else at
+once, and is never counted as transmitted late. An
+estimate, shown with its source: the FTA decides.
 
 Separately, the VAT law's deadline for the tax invoice itself: issuing one more than 14 days after the date of
 supply (a consumer's simplified tax invoice: on the date of supply), or a tax credit note more than 14 days
@@ -969,12 +991,19 @@ Documents issued before these checks existed carry no flag.
 
 A document the provider refused before the buyer or the FTA had it (status *rejected*, or *failed* without ever
 being accepted, delivered or reported) is corrected under its number (**Correct and resubmit**,
-`POST …/einvoice/correct`, accountant+): the seller's, buyer's and principal's details are taken again from their
-records (fix the customer's TIN or address there first), each line's item name, type, HS code and GTIN and the
-references can be changed, and amounts, quantities, prices, tax categories and dates stay as issued (`422
+`POST …/einvoice/correct`, accountant+), once the provider is done with it: a *failed* transmission whose other
+track is still pending may yet reach the buyer or the FTA, and Flick keeps the document and its number until
+both tracks have ended, so it waits for that (`409 not_correctable`), and is not sent again as it is either.
+The seller's (a VAT group member's with the group's TRN, as on issue), buyer's and principal's details are taken
+again from their records (fix the customer's TIN or address there first), and so are a self-billed invoice's
+supplier account (its supplier profile's IBAN, for a credit transfer) and the payment means rules (a deemed
+supply is paid by no means); each line's item name, type, HS code and GTIN and the references can be changed,
+and amounts, quantities, prices, tax categories and dates stay as issued (`422
 as_issued`, the totals are checked equal). It gets a new UUID (BTAE-07) and is sent again at once. The previous
 version stays in the amendment history and its XML in the record. A provider that holds the number already
-(Flick keeps it until both tracks have ended without success) answers with that document: then credit and
+(Flick keeps it until both tracks have ended without success; A-Cube's retry finds a document by its number)
+answers with that document, the version sent before: nothing new was filed, so the corrected document is marked
+*rejected* with that reason and its XML is not kept as sent: then credit and
 re-issue. A document that was never refused (not sent, or validated in a sandbox) is not corrected this way:
 it may already have been printed or emailed as a tax invoice.
 
@@ -985,7 +1014,9 @@ errors). **Credit and re-issue** (`POST …/reissue`) does both steps: a credit 
 once (reason `DL8.61.1.A` by default: the supply as invoiced is cancelled and invoiced anew, so goods come back to
 stock with the credit note and leave again with the new invoice), which settles what is still owed on it; and a
 draft copy dated today, without the old date of supply (the credit note and the new invoice fall in the same
-period), to correct and issue. The two are linked (`replaces`, `reissued_as`); an invoice is re-issued once. Where
+period), to correct and issue. The two are linked (`replaces`, `reissued_as`); an invoice is re-issued once: it is
+marked before its credit note is issued, so when the mark cannot be saved (the invoice kept changing meanwhile,
+`409 invoice_changed`) nothing is issued and a retry never credits it twice. Where
 the member's credit notes wait for approval ([PURCHASING.md](PURCHASING.md#approvals)) it is refused (`409
 approval_required`): the credit note is then made and issued for approval on its own.
 
@@ -1027,8 +1058,11 @@ company had a TRN or TIN on file before (identifiers entered for the first time 
 Executive Regulation Art. 6(4)), and to the ASP within 5 Business Days of the FTA confirming it (MD 243/2025
 Art. 5(3); in EmaraTax, by reverification: Guidelines §13.5). An owner or admin records the day the FTA
 confirmed it and the day (and how) the ASP was told (`PUT …/einvoicing/changes/{id}`, audited
-`einvoicing.data_change_updated`). Until then the dashboard and the bell show the next deadline; a late notice
-to the ASP shows its penalty, AED 250 a day up to AED 5,000 a calendar month (CD 173/2026). A-Cube's
+`einvoicing.data_change_updated`), in that order (the ASP told on or after the FTA's confirmation, whichever of
+the two dates is changed). Until then the dashboard and the bell show the next deadline; a late notice to the ASP
+shows its penalty, AED 250 a day up to AED 5,000 a calendar month (CD 173/2026), for the days from the company's
+mandatory date (voluntary e-invoicing is not penalised). A company with only consumers as customers is not
+subject (MD 244/2025 Art. 5(2)): it reports the change to the FTA only, with no ASP to tell. A-Cube's
 `POST /legal-entities/{uuid}/sync` only republishes the Peppol capabilities, so it is not offered as the notice.
 
 ## Field mapping (selection)
@@ -1093,7 +1127,9 @@ E-invoicing Guidelines §5.4 and App. 4 §16.1–16.2.3). The first time a live 
 keeps the exact XML it sent, with its SHA-256, the specification (CustomizationID) and the app version that wrote
 it; every answer that changes the document's status, delivery or reporting; and the Tax Data Document where the
 provider serves one (A-Cube). The rows are sealed with the company key and never updated or deleted
-(`einvoice_archive`); they are part of key rotation and of the full backup and restore. Download, email and any
+(`einvoice_archive`); they are part of key rotation and of the full backup and restore. Each row is written
+under the company key's lock: a key rotated while the provider was being asked refuses the row (`409
+key_rotated`, sent again safely) rather than keep one sealed with the retired key. Download, email and any
 later hand-over use the kept XML, so a later change of the generator (a new PINT AE version) never changes what
 was sent. Documents sent before this was kept have no copy and are generated as before; documents validated in a
 sandbox or test service are not kept (nothing was transmitted). The invoice page lists the record (**E-invoice

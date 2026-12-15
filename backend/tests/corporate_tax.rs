@@ -3,6 +3,7 @@
 //! Small Business Relief. Rules: docs/CORPORATE-TAX.md.
 mod common;
 
+use base64::Engine;
 use common::{Browser, test_config};
 use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
@@ -830,9 +831,16 @@ async fn qfzp_free_zone_schedule() {
     let salaries = |f: &Value| -> Vec<Value> {
         f["ct"]["qfzp_schedule"]["emirates"].as_array().unwrap().iter().map(|r| r["salaries"].clone()).collect()
     };
-    assert!(salaries(&ceo.ok("GET", &ct, None).await).contains(&json!("48000.00")));
-    let seen = salaries(&acc.ok("GET", &ct, None).await);
+    let (mine, theirs) = (ceo.ok("GET", &ct, None).await, acc.ok("GET", &ct, None).await);
+    assert!(salaries(&mine).contains(&json!("48000.00")));
+    let seen = salaries(&theirs);
     assert!(!seen.is_empty() && seen.iter().all(Value::is_null), "{seen:?}");
+    // So is the salaries line of the return as EmaraTax shows it (B117).
+    let line = |f: &Value| {
+        let lines = f["ct"]["accounting_schedule"]["profit_or_loss"].as_array().unwrap().clone();
+        lines.into_iter().find(|l| l["key"] == "salaries").unwrap()
+    };
+    assert!(line(&mine)["amount"].is_string() && line(&theirs)["amount"].is_null(), "{}", line(&theirs));
 }
 
 /// A loss stays until it is used, however old (Art. 37; B133). The return replays at most eight earlier Tax Periods,
@@ -993,4 +1001,189 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     let f = ceo.ok("PUT", &ct27, Some(json!({ "adjustments": {}, "ct": { "loss_continuity": true } }))).await;
     assert_eq!(used(&f), expected);
     assert_eq!(f["ct"]["loss_continuity"], json!({ "holds": true, "register": false }));
+
+    // 2027 approved as it stands: 96,750 of the credit used.
+    let answers = json!({ "adjustments": {}, "ct": { "loss_continuity": true, "audited": true } });
+    ceo.ok("PUT", &ct27, Some(answers.clone())).await;
+    approve(&mut ceo, &ct27).await;
+
+    // 2026 filed, then corrected down by 125,000 by a voluntary disclosure: no tax, and the credit is not refunded (MD
+    // 24/2026 Art. 2(2)): the 11,250 it paid is carried forward again. The approved 2027 return keeps what it used, so
+    // the 11,250 passes through it to 2028.
+    let filed = json!({ "reference": "CT-26", "filed_at": "2026-12-01" });
+    ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(filed)).await;
+    let body = json!({ "rows": [{ "box": "taxable_income", "amount": "-125000" }], "reason": "Salaries left out",
+                       "aware_on": "2026-12-01" });
+    let vd = ceo.ok("POST", &format!("{ct26}/disclosures"), Some(body)).await;
+    assert_eq!(
+        (vd["after"]["tax_due"].as_str(), vd["after"]["payable"].as_str(), vd["difference"].as_str()),
+        (Some("0.00"), Some("0.00"), Some("0.00")),
+        "{}",
+        vd["after"]
+    );
+    let vid = vd["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
+    let submit = json!({ "reference": "VD-CT-26", "submitted_on": "2026-12-01" });
+    let vd = ceo.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit)).await;
+    assert_eq!(vd["status"], "submitted");
+    assert_eq!(used(&ceo.ok("GET", &ct27, None).await), expected);
+    // 2028's sales (by a journal: e-invoices are issued on their day by then).
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2028-03-15", "1010", "4000", "3500000"))).await;
+    let ct28 = format!("{base}/filings/ct/2028-01-01");
+    let restored = (Some("11250.00".to_string()), Some("11250.00".to_string()), Some("270000.00".to_string()));
+    assert_eq!(used(&ceo.ok("PUT", &ct28, Some(answers)).await), restored);
+}
+
+/// The return as EmaraTax shows it (B117; docs/CORPORATE-TAX.md "The return as EmaraTax shows it"): sales, cost of
+/// sales, salaries, client entertainment, a fine, interest both ways, a van sold at a gain and an exchange loss land on
+/// their schedule lines, which add up to the accounting income; the statement of financial position balances; the tax
+/// summary's lines 1-18 add up to 19 and 24 is the tax, each in whole dirhams; on the cash basis the profit or loss only;
+/// a Qualifying Free Zone Person without audited statements is told; the files carry the schedule and stay sealed.
+#[tokio::test]
+async fn the_return_as_emaratax_shows_it() {
+    let Some(mut ceo) = owner("ct-emaratax").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Wholesale LLC", calendar).await;
+    let c = customer(&mut ceo, &base, "Oasis LLC").await;
+    let l = format!("{base}/ledger");
+    ceo.ok("POST", &format!("{l}/journals"), Some(journal("2025-12-31", "1010", "3000", "500000"))).await;
+    sell(&mut ceo, &base, &c, "2026-03-15", "1000000").await;
+    let cost = |date: &str, net: &str, category: &str, extra: Value| {
+        let mut e = json!({ "date": date, "supplier_name": "Supplier", "supplier_country": "AE", "description": "Cost",
+                            "category": category, "currency": "AED", "net_amount": net, "vat_amount": "0",
+                            "treatment": "zero", "recoverable_percent": "100" });
+        e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        e
+    };
+    for (net, category, extra) in [
+        ("400000", "cost_of_sales", json!({})),
+        ("100000", "salaries", json!({})),
+        ("10000", "entertainment", json!({})),
+        ("2000", "other", json!({ "deductibility": "fine_penalty" })),
+    ] {
+        ceo.ok("POST", &format!("{base}/expenses"), Some(cost("2026-04-01", net, category, extra))).await;
+    }
+    for (date, debit, credit, amount) in [
+        ("2026-06-30", "7150", "1010", "3000"),
+        ("2026-07-31", "1010", "4150", "500"),
+        ("2026-08-31", "7300", "1010", "700"),
+    ] {
+        ceo.ok("POST", &format!("{l}/journals"), Some(journal(date, debit, credit, amount))).await;
+    }
+    let van = ceo
+        .ok(
+            "POST",
+            &format!("{l}/fixed-assets"),
+            Some(json!({ "name": "Van", "acquired": "2026-01-01", "cost": "60000", "residual": "0", "useful_life_months": 60 })),
+        )
+        .await;
+    let sale = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": c, "issue_date": "2026-06-30", "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Van", "item_type": "G", "hs_code": "870421", "quantity": "1",
+                                     "unit_code": "H87", "unit_price": "70000", "tax_category": "S", "asset_id": van["id"] }] })),
+        )
+        .await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", sale["id"].as_str().unwrap()), None).await;
+    for (name, joined) in [("Khalid", "2020-01-05"), ("Lina", "2026-07-01")] {
+        let person = json!({ "name": name, "nationality": "AE", "joining_date": joined, "designation": "Clerk" });
+        ceo.ok("POST", &format!("{base}/people"), Some(person)).await;
+    }
+
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    let f = ceo.ok("GET", &ct, None).await;
+    let s = &f["ct"]["accounting_schedule"];
+    let line = |list: &Value, key: &str| -> (String, String) {
+        let l = list.as_array().unwrap().iter().find(|l| l["key"] == key).unwrap_or_else(|| panic!("{key}: {list}"));
+        (l["amount"].as_str().unwrap().to_string(), l["aed"].as_str().unwrap().to_string())
+    };
+    let pl = &s["profit_or_loss"];
+    let gain =
+        ceo.ok("GET", &format!("{l}/reports/profit-and-loss?from=2026-01-01&to=2026-12-31"), None).await["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["code"] == "4100")
+            .map(|x| x["amount"].as_str().unwrap().parse::<f64>().unwrap())
+            .unwrap();
+    assert!(gain > 0.0, "the van sold above its carrying amount");
+    for (key, want) in [
+        ("operating_revenue", "1000000.00"),
+        ("cost_of_revenue", "400000.00"),
+        ("salaries", "100000.00"),
+        ("client_entertainment", "10000.00"),
+        ("fines", "2000.00"),
+        ("interest_income", "500.00"),
+        ("interest_expense", "3000.00"),
+        ("net_interest", "-2500.00"),
+        ("fx_losses", "700.00"),
+        ("disposal_losses", "0"),
+    ] {
+        assert_eq!(line(pl, key).0.parse::<f64>().unwrap(), want.parse::<f64>().unwrap(), "{key}: {pl}");
+    }
+    assert_eq!(line(pl, "disposal_gains").0.parse::<f64>().unwrap(), gain, "the gain on its own line, not in revenue");
+    assert_eq!(line(pl, "net_profit").0, f["ct"]["accounting_profit"].as_str().unwrap(), "the lines add up: {pl}");
+    let fp = &s["financial_position"];
+    assert_eq!(line(fp, "total_assets"), line(fp, "total_equity_and_liabilities"), "{fp}");
+    assert_eq!(line(fp, "share_capital").0, "500000.00");
+    assert_eq!(s["employees"], "1.5", "(361 + 184) / 365 days employed: Khalid from 5 January");
+    let sum = f["ct"]["tax_summary"].as_array().unwrap().clone();
+    assert_eq!(sum.len(), 26);
+    let amount = |i: usize| sum[i]["amount"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    assert_eq!((0..18).map(amount).sum::<rust_decimal::Decimal>(), amount(18), "lines 1-18 add up to 19");
+    assert_eq!(sum[18]["amount"], f["ct"]["income_before_losses"]);
+    assert_eq!(
+        (sum[23]["amount"].as_str(), sum[25]["amount"].as_str()),
+        (f["ct"]["tax_due"].as_str(), f["ct"]["payable"].as_str())
+    );
+    assert_eq!(sum[23]["aed"].as_str().unwrap(), format!("{}", amount(23).round()), "whole dirhams");
+    assert_eq!(amount(13).to_string(), "7000.00", "half of the entertainment and the fine are non-deductible");
+    assert!(!has_check(&f, "ct_audit_required"), "a mainland company under AED 50m");
+
+    // Files: the schedule in the CSV, the XLSX and the PDF, each sealed.
+    for format in ["csv", "xlsx", "pdf"] {
+        let file = download(&ceo, &format!("{ct}/export?format={format}")).await;
+        if format == "csv" {
+            let text = String::from_utf8_lossy(&file);
+            assert!(
+                text.contains("Tax summary 19: Taxable Income / (Tax Loss) before any Tax Loss adjustments"),
+                "{text}"
+            );
+        }
+        let data =
+            format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(&file));
+        let checked = ceo.ok("POST", &format!("{base}/filings/check-file"), Some(json!({ "file": data }))).await;
+        assert_eq!(
+            (checked["format"].as_str(), checked["status"].as_str()),
+            (Some(format), Some("unchanged")),
+            "{format}"
+        );
+    }
+
+    // On the cash basis the return carries the statement of profit or loss only.
+    let cash = ceo.ok("PUT", &ct, Some(json!({ "ct": { "basis": "cash" }, "adjustments": {} }))).await;
+    let s = &cash["ct"]["accounting_schedule"];
+    assert!(
+        s["financial_position"].is_null() && s["comprehensive_income"].is_null() && s["profit_or_loss"].is_array(),
+        "{s}"
+    );
+
+    // A Qualifying Free Zone Person needs audited statements whatever its revenue (MD 84/2025): until the return says so.
+    ceo.ok("PUT", &format!("{base}/ct-profile"), Some(json!({ "resident": true, "qualifying_free_zone": true }))).await;
+    let f = ceo.ok("PUT", &ct, Some(json!({ "ct": { "basis": "accrual" }, "adjustments": {} }))).await;
+    let check = f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_audit_required").cloned();
+    assert_eq!(check.map(|c| c["refs"].clone()), Some(json!(["qualifying_free_zone_person"])));
+    assert_eq!(f["ct"]["accounting_schedule"]["audit"]["required"], json!(["qualifying_free_zone_person"]));
+    let f = ceo.ok("PUT", &ct, Some(json!({ "ct": { "basis": "accrual", "audited": true, "audit_opinion": "unmodified" }, "adjustments": {} }))).await;
+    assert!(!has_check(&f, "ct_audit_required"));
+}
+
+/// A file as downloaded, its bytes.
+async fn download(b: &Browser, path: &str) -> Vec<u8> {
+    let res = tower::ServiceExt::oneshot(b.app.clone(), b.request("GET", path, "", true)).await.unwrap();
+    assert_eq!(res.status(), 200, "{path}");
+    axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()
 }

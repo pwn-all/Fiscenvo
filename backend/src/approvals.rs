@@ -1,5 +1,6 @@
 //! Approvals of sales invoices, credit notes, purchase orders and manual journals before they are issued, sent or
-//! posted, and of bills that their purchase order's matching held from payment (docs/PURCHASING.md "Approvals").
+//! posted, of bills that their purchase order's matching held from payment (docs/PURCHASING.md "Approvals"), and of
+//! direct-debit collections before they can be sent to the bank (`direct_debits.rs`).
 //! Expenses keep their own (`purchasing.rs`).
 //!
 //! A request is a row of `approval_requests`: `pending` until an admin or the owner other than the maker decides. The
@@ -89,7 +90,7 @@ impl Request {
 /// The area whose members see and decide a kind's requests.
 fn area(kind: &str) -> Area {
     match kind {
-        "invoice" | "credit_note" => Area::Sales,
+        "invoice" | "credit_note" | "dd_collection" => Area::Sales,
         "journal" => Area::Accounting,
         _ => Area::Purchases,
     }
@@ -329,13 +330,14 @@ fn kind_text(kind: &str) -> (&'static str, &'static str) {
         "credit_note" => ("credit note", "إشعار دائن"),
         "purchase_order" => ("purchase order", "أمر شراء"),
         "journal" => ("journal entry", "قيد يومية"),
+        "dd_collection" => ("direct debit collection", "التحصيل بالخصم المباشر"),
         _ => ("bill that differs from its purchase order", "فاتورة مورد تختلف عن أمر الشراء"),
     }
 }
 
 /// Approves or rejects the open request of `record` (one of `kinds`). One decision at a time per record (a lease):
 /// approving an invoice issues it, which takes a while.
-async fn decide(
+pub(crate) async fn decide(
     st: &AppState,
     ctx: &CompanyCtx,
     kinds: &[&str],
@@ -403,7 +405,7 @@ async fn decide_locked(
             if approve {
                 let given = req.credit_override_reason.as_deref().map(str::trim).filter(|x| !x.is_empty());
                 let reason = given.or(r.doc.credit_override_reason.as_deref());
-                Box::pin(invoices::issue_with(st, ctx, record, None, reason)).await?;
+                Box::pin(invoices::issue_with(st, ctx, record, None, reason, Some(&r.doc.version))).await?;
             }
         }
         "purchase_order" => {
@@ -416,6 +418,7 @@ async fn decide_locked(
             let dates = crate::ledger::journal_dates(st, ctx, record).await?;
             crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
         }
+        "dd_collection" => crate::direct_debits::check_decision(st, ctx, record, &r.doc.version).await?,
         _ => {}
     }
     let status = if approve { "approved" } else { "rejected" };
@@ -442,6 +445,9 @@ async fn decide_locked(
     .fetch_optional(&mut *tx)
     .await?;
     r.updated_at = updated.ok_or_else(changed)?;
+    if r.kind == "dd_collection" {
+        crate::direct_debits::decided(&mut tx, ctx, record, approve).await?;
+    }
     let details = json!({ "request_id": r.id, "kind": r.kind, "record_id": record });
     ctx.audit_tx(&mut tx, if approve { "approval.approved" } else { "approval.rejected" }, details).await?;
     tx.commit().await?;
@@ -528,6 +534,8 @@ pub async fn queue(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
            WHEN 'purchase_order' THEN EXISTS (SELECT 1 FROM purchase_orders p WHERE p.id = r.record_id AND p.status = 'draft') \
            WHEN 'journal' THEN EXISTS (SELECT 1 FROM journals j WHERE j.id = r.record_id) \
            WHEN 'bill' THEN EXISTS (SELECT 1 FROM expenses e WHERE e.id = r.record_id AND e.deleted_at IS NULL) \
+           WHEN 'dd_collection' THEN EXISTS (SELECT 1 FROM dd_collections c WHERE c.id = r.record_id \
+             AND c.status = 'pending_approval') \
            ELSE EXISTS (SELECT 1 FROM invoices i WHERE i.id = r.record_id AND i.status = 'draft' AND i.deleted_at IS NULL) \
          END \
          ORDER BY r.status DESC, r.created_at"

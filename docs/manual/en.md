@@ -460,10 +460,14 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    **Approve**. Deductions above the Labour Law's limits (half the wage in all) and UAE nationals paid below
    AED 6,000 stop the approval; for the minimum wage you can approve anyway with a reason, which is kept.
    Download the WPS file and the **Pension contributions** schedule, then mark the run paid, or match the WPS
-   transfer on the bank statement to the run in **Bank**.
+   transfer on the bank statement to the run in **Bank**. With a bank connection that verifies IBANs, check each
+   employee's salary IBAN on their page (**Verify with your bank**); the run, from its draft on, warns about
+   employees whose IBAN the bank did not confirm.
 4. **Final settlement**: for a leaver, choose the last working day and the reason. Gratuity, unused leave,
    notice pay, the ticket home and outstanding loans are worked out; approve and pay it within 14 days. Download
-   the statement for the employee to sign, and issue the **Experience certificate**.
+   the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
+   paid once. If you approve the settlement first, recreate any overlapping draft pay run. It will cover only
+   the days left after the settlement.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
    payment dates, late payments and workers paid below 85% of their wage; the bell and an email remind you
    before payday.
@@ -478,6 +482,18 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    (gratuity and leave follow their share of the full-time week, set in **WPS settings**) or the end-of-service
    scheme (DIFC DEWS or the savings scheme) with its start: runs then book the monthly contribution instead of the
    gratuity provision; download it per run as CSV.
+9. **Through the bank**: when your bank is connected in **Bank → Bank feeds** and offers it, set it up in
+   **Payroll → WPS settings → Through the bank** (the connection, the AED account salaries are paid from, and the
+   employer's WPS registration number and Emirates ID at MOHRE). An approved run then shows **Send to the bank**:
+   the confirmation says whether it is the bank's **test environment** (no real money) or a **live** bank; tick the
+   box and send. The run shows what the bank did (**Check status**; employees the bank did not pay are named). If
+   the bank did not answer, **Send again** asks the bank first and sends the same file again only when the bank has
+   no record of it some minutes after it was sent; it shows the account and the kind of bank the file first went
+   to. A run is paid either with its WPS file or through the bank, never both: once you download its WPS file it is
+   not sent through the bank (pay it with the file and mark it paid), and a run the bank has offers no WPS file. A
+   run restored from a backup counts as downloaded unless the bank already has it. In **WPS**, **Check
+   now** shows the ministry's WPS status per month, and **Compare now** lists the workers the ministry has that are
+   not employees here, employees it does not list, and different wages.
 
 **Recruitment.** Add positions, then publish the **careers page** (**Recruitment → Careers page and
 privacy**) and share its link. Applications arrive encrypted for the company. Move applicants through the
@@ -634,16 +650,20 @@ If the provider does not answer, the invoice is **queued** and sent again automa
 under **Attempts**); the bell shows how many are waiting. If the provider **refuses** an invoice (the bell and an
 email to owners and admins tell you), fix the customer's or your company's details in their record, then choose
 **Correct and resubmit** on the invoice: the same number, dates and amounts go out again with the corrected
-details (you can also fix each line's item name, type, HS code and GTIN, and the references). If the buyer
-already has the e-invoice, choose **Credit and re-issue** instead: a credit note cancels it and a copy opens as a
-new draft to correct and issue.
+details (you can also fix each line's item name, type, HS code and GTIN, and the references). A transmission
+that **failed** while its delivery to the buyer or its report to the FTA is still under way waits until the
+provider has finished with both: until then it can be neither corrected nor sent again. If the provider still
+holds the number with the version sent before, the corrected invoice is marked refused and says so: then use
+**Credit and re-issue**. If the buyer already has the e-invoice, choose **Credit and re-issue** instead: a
+credit note cancels it and a copy opens as a new draft to correct and issue.
 
 **Deadlines.** Each e-invoice must be issued and sent within 14 days of its date of supply (a credit note:
 within 14 days of the event it records, which you enter as **Date of the event**; if you are not VAT
 registered, within 14 business days). The invoice shows its deadline; **Invoices → E-invoices late** and the
 bell list those past it, and the e-invoice filters show what is left to do with the penalties at stake (AED 100
-each, at most AED 5,000 a month for invoices and as much for credit notes, from your mandatory date). The VAT
-return also warns about tax invoices and credit notes issued more than 14 days late (AED 2,500 each).
+each, at most AED 5,000 a month for invoices and as much for credit notes, from your mandatory date; none for an
+excluded transaction you sent voluntarily or its credit notes). The VAT return also warns about tax invoices and
+credit notes issued more than 14 days late (AED 2,500 each).
 
 **Excluded transactions.** Sales to a member of your own VAT group (until 31 December 2028; tick **Member of the
 same VAT group as us** on the customer), exempt financial services, and the airline and government cases are not
@@ -655,7 +675,8 @@ your TIN comes from it, not from the group's TRN.
 **When your registered details change** (name, address, licence, TRN, VAT group), report the change to the FTA
 in EmaraTax within 20 business days and tell your provider within 5 business days of the FTA confirming it.
 **Settings → E-invoicing** lists each change: enter the day the FTA confirmed it and the day you told the
-provider. Until then the bell reminds you.
+provider (not before the FTA confirmed it). Until then the bell reminds you. If you sell only to consumers you
+have no provider to tell: the FTA reminder stays.
 
 The XML sent to your provider is kept exactly as sent, with the provider's answers (**E-invoice record**), and
 **Download XML** gives you that copy. Invoices to consumers are not e-invoices: they have no XML and
@@ -894,10 +915,12 @@ deleted, by anyone: every correction is a new document (section 9.3).
 Tick **A subscription** on a recurring invoice and name its **Plan** to follow its monthly recurring revenue (MRR,
 AED excluding VAT). On the schedule's page:
 
-- **Change plan** sets the new prices from a date. With **Bill or credit the rest of this period**, Fiscenvo drafts
-  the difference for the rest of the current period by days: an invoice for an upgrade, a credit note of the
-  period's invoice for a downgrade (AED 1,000 a month raised to AED 1,500 on 16 January bills 16/31 of AED 500 =
-  AED 258.06). Check the draft and issue it.
+- **Change plan** sets new prices. Select **Bill or credit the rest of this period** to prorate by day and VAT
+  category. An upgrade from AED 1,000 to AED 1,500 on 16 January makes January's scheduled invoice AED 1,258.06
+  before VAT. If that invoice already exists, review the separate AED 258.06 draft instead. A downgrade credits
+  the issued invoice for that period. Check both drafts in the plan history if some categories go up and others
+  go down. Enter changes in date order, up to the next billing period. For a backdated change, review any
+  later invoices separately.
 - **Cancel subscription** stops the invoices from a day, with the reason.
 
 **Recurring → Subscriptions** shows MRR and ARR at each month's end, the active subscriptions and what moved MRR
@@ -1051,6 +1074,22 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   sends appear on the customer's timeline.
 - **WhatsApp.** **WhatsApp** next to **Send by email** (and on the portal card) opens WhatsApp with the customer's mobile
   number and a short English and Arabic message with the document's link and the amount due.
+- **Direct debits.** Where your bank connection offers them, an owner or admin switches them on in **Settings → Payments
+  → Direct debits** and picks the account collections go into ([DIRECT-DEBITS.md](../DIRECT-DEBITS.md)). With a
+  customer's signed mandate, **Register a mandate** on its **Statement of account** tab sends it to the bank in three
+  steps; the customer's bank approves it later (**Check status**). On an issued invoice, **Collect by direct debit**
+  offers one payment or monthly instalments that cover the full balance within the mandate’s limits. If no split
+  fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
+  **Send to the bank** and confirms (the confirmation says **Sandbox**, no real money, or **Live**). A paid debit is
+  recorded on the invoice and its bank line matches it; a debit returned unpaid leaves the invoice open and its
+  reminders go on. Sending again never collects twice.
+- **A virtual account per customer.** When your bank connection offers virtual accounts (Bank page → Bank feeds),
+  an owner or admin opens one on the customer's **Statement of account** tab: choose the bank account the payments
+  arrive in, check whether it says **Sandbox** (test data) or **Live**, and confirm. Once the bank has opened it, its
+  IBAN is printed on that customer's invoices (also in the e-invoice) and statements, and payments into it are
+  matched to the customer's invoices by themselves. **Bank statement** shows what the bank recorded in it and
+  **Save to Files** keeps it as evidence. **Close** stops it taking payments. Details:
+  [VIRTUAL-ACCOUNTS.md](../VIRTUAL-ACCOUNTS.md).
 - **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the
   cut-over**, bring in what was still open at your cut-over date from a spreadsheet, after posting the opening journal
   on that date (section 2 of [MIGRATION.md](../MIGRATION.md#open-items-from-a-spreadsheet)): they stay out of VAT
@@ -1063,7 +1102,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
 Only for a dealer in precious metals and stones or a real-estate broker: an owner or admin turns the
 profile on under **Compliance → AML**. From then on a sale paid in cash (or by cheque) of AED 55,000 or
 more is refused until the customer has its identification under **Due diligence** on the customer, and
-cash payments from one customer that add up to AED 55,000 within 30 days open a case due in 14 days, as
+cash payments from one customer that add up to AED 55,000 within 30 days (in whatever order you record them) open a
+case due in 14 days, as
 does a wire from a business for a dealer, or a property deal's cash or virtual-asset part for a broker.
 Purchases are recorded the same way but never refused. Mark a case filed with an evidence note after you
 filed the report in goAML yourself: the app prepares a data pack and sends nothing.
@@ -1072,7 +1112,8 @@ filed the report in goAML yourself: the app prepares a data pack and sends nothi
 company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `dob` columns). Matching
 runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and payments
 until an admin clears it as a false positive with a reason; a confirmed match also blocks paying that
-supplier in a payment batch.
+supplier in a payment batch. A new name or date of birth on a cleared contact asks the admin again; editing a
+contact never lifts a hold.
 
 ### 4.13 Point of sale: loyalty points and card refunds
 
@@ -1126,6 +1167,12 @@ months, and above AED 375,000 the supplier check also needs a bank's confirmatio
    supplier, the price, its licensed activity, the goods' origin, unusual payments or cash with their reason.
 3. In **Settings → Tax → Supplier verification policy**, an owner or admin names who implements, reviews and
    supervises the checks and describes their responsibilities.
+4. When your bank is connected in **Bank → Bank feeds** and it offers IBAN verification, **Verify with your bank**
+   on the Supplier checks card asks your bank whether the supplier's UAE IBAN has an account and whose it is. The
+   answer is kept as evidence and printed in the register; another holder or no account shows a warning on the
+   supplier and its purchases, which still go ahead. It supports the bank confirmation above AED 375,000 but does not
+   tick it for you. Owners and admins can turn these checks off in **Settings** (Supplier verification policy:
+   **Verify IBANs with the bank**), since a bank may charge for each.
 
 The VAT return warns about input tax from purchases that are not verified yet (**Input VAT from suppliers or
 supplies not verified**) with the amount at risk; it never changes the boxes. **Purchases → Suppliers → Register of
@@ -1293,7 +1340,8 @@ in its place (5.6). Tick **Book each bill as it is made** for bills that need no
 **Bills by email.** Under **Settings → Email server → Mailbox for bills**, connect a mailbox (or folder) where
 suppliers send bills. Each time a member opens the app, PDFs and photos go to the document inbox and e-invoice XML to
 the incoming e-invoices (marked **Email copy**), with the sender. You can accept mail only from listed senders. A PDF
-with active content is refused.
+with active content is refused. If the mailbox is busy, wait for the check to finish before changing
+its settings. A new account or folder starts at its oldest message.
 
 ### 5.6 Incoming e-invoices
 
@@ -1306,7 +1354,14 @@ each part in its own VAT box; on a reverse-charge line the app adds the VAT you 
 supplier's date and the day you received it, which decides the VAT period. An e-invoice whose totals do not add up,
 or that names another buyer, is marked **Needs review**: convert it only with a reason, which is kept with the
 expense. When it matches an open purchase order, Fiscenvo offers to bill that order, line by line. When it is the
-expected bill of a recurring bill, Fiscenvo offers to book it in its place.
+expected bill of a recurring bill, Fiscenvo offers to book it in its place. A received e-invoice larger than 2 MB (a
+supplier's attachments embedded) is listed as **Not brought in**, with your provider's reference: open it in your
+provider's portal; the e-invoices after it still arrive.
+
+Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or
+gross total, check the selection or record the purchase manually. Unpaid self-billed invoices also appear as
+open bills. For a part-paid invoice, select the matching supplier advance when recording the bill.
+Record the remaining payment on the purchase when you pay the supplier.
 
 ### 5.7 Imported goods and customs
 
@@ -1340,12 +1395,39 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
 6. When the statement shows the payment, open **Bank**, and accept the **Payment batch** suggestion on that
    line: each bill becomes paid, and each credit note settled, on that date from that account.
 
+Earlier partial payments reduce what you owe. Match only the balance paid by this batch. Use any remaining
+supplier credit on a later batch or match it to a bank refund.
+
+For cheque payments, select up to 50 bills per supplier in each batch. Clear the cheque on the account you
+drew it on. If it bounces, record the bounce in **Bank → Cheques**, then select the outstanding bills again.
+
 A batch the bank has not paid can be cancelled. If a bill or the supplier's bank details change after the batch
 was made, the file is refused: cancel the batch and make a new one.
 
 **Retention on subcontractors' bills.** On a bill to pay later, **Retention → Hold back** keeps a percent of its net
 back until the work is accepted: it waits in 2010 Retention payable, and payment batches, statements and ageing ask
 only for the rest. **Release** makes it payable again. Details: [PURCHASING.md](../PURCHASING.md#retention).
+
+**Paying through your bank.** If your bank connection (Bank → Bank feeds) can make payments and the owner turned on
+**Pay through the bank connection** in Payment rules, an approved batch shows **Send through your bank** to the owner
+and admins, instead of the file:
+
+1. Open the batch and choose **Send through your bank**. Check the purpose code and read the confirmation: it says
+   whether the connection is a **sandbox** (the bank's test environment, no real money) or **live**. If the bank did
+   not confirm a supplier's IBAN as theirs, the confirmation lists the supplier: check the IBAN with them, then tick
+   **I checked these IBANs with the suppliers**. A batch whose bank file you already downloaded is not sent through
+   the bank as well (it could be paid twice), nor is one restored from a backup before it went to the bank: mark it
+   sent once you upload the file, or cancel it and make a new batch.
+2. The batch is sent: each transfer shows the bank's answer. **Check status** asks again (it is also asked when
+   someone opens the company). A **rejected** payment puts its bills back among the bills to pay; when the bank
+   rejected every payment, bills a supplier's credit note covers are still settled by it. If the bank did not
+   answer, the batch shows **Not confirmed**: check the status, or choose **Send again** (the bank never pays the
+   same instruction twice).
+3. When the statement shows the payment, accept the bank line's suggestion as for a file.
+
+**Utility bills.** In **New payment batch**, choose **Utility bill through your bank**, pick the biller, enter your
+account number there and choose **Check amount due**; then tick the bill(s) entered for it and create the batch.
+It is approved and sent like any batch. Details: [BANK-PAYMENTS.md](../BANK-PAYMENTS.md).
 
 **Payment terms.** On a supplier's page (and in a customer's details) set **Payment terms**: days to pay, counted
 from the document's date or from the end of its month. A bill to pay later is then due on the supplier's terms, an
@@ -1357,7 +1439,10 @@ holding the first day after those six months, and recovers it in the return of t
 Regulation Art. 54(2)). When a supplier tells you it wrote a bill off as a bad debt, open the bill and, under
 **Payments → Input VAT**, choose **Record the supplier's bad-debt notice** with the notice's date and the amount
 written off: its input VAT is taken back in that return and recovered when you pay (Decree-Law Art. 64(2)). The
-bill lists each change with its day. Fiscenvo does all of this from the bill's due date and payments, so keep them
+bill lists these changes by date. For purchases used for both taxable and exempt supplies (residual VAT), they use
+what the original period recovered. A bill to be paid in cash that you then pay by bank recovers its residual VAT at
+that period's percentage in the return of the payment.
+Fiscenvo calculates these changes from the bill's due date and payments, so keep them
 up to date ([TAX-FILING.md](../TAX-FILING.md#unpaid-bills-and-cash-payments)).
 
 **Cash payments.** From 1 January 2027 a supply of more than AED 100,000 (without VAT) paid, or to be paid, in cash
@@ -1383,10 +1468,15 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 
 ### 5.9.1 Bank reconciliation, cash floats and bank facilities
 
+- Moving the Stripe opening date earlier brings in older transactions on the next sync. Resetting a fee
+  match keeps the purchase. Sync again to reconnect it, then check any fee that remains unmatched.
 - Sync Stripe at least an hour after the last sale on month end. Compare its balance in Bank and investigate
   differences before closing. For supported plugins download the payout CSV the day after a settlement, import it
   into clearing and match the payout to the bank.
-- A signed statement blocks later imports through its date. Ask the owner to reopen it first.
+- A signed statement blocks imports and removal of manual entries through its date. Ask the owner to reopen it first.
+  Archive accounts with statement history to keep the statements available for audit.
+- To remove a reconciled payment, undo its bank match first. On imported invoices, both the transfer and the bank line
+  must be dated after the cutover. Loyalty points never appear as bank receipts.
 - When the bank uses LC margin, match the full bill and credit the shortfall to Margin deposits.
 - **Find and match.** In a bank line's panel, **Find and match** searches every open invoice, bill, claim, batch and
   recorded payment; tick several and set what each takes. When they do not add up to the line (a customer's bank kept
@@ -1402,13 +1492,21 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   balance for a date. The ledger balance is reconciled to it through the entries not on the statement yet and the lines
   not in the books. With no difference, **Sign off**: the lines up to that date are locked until the owner reopens it
   (the reopening is in the audit log). Download it as PDF or Excel for your auditor.
+- **Bank notifications.** When your bank connection offers them (Bank → Bank feeds), a credit or debit appears as soon
+  as the bank announces it, marked **Notified**, and you can reconcile it at once (bank rules and automatic matching
+  wait for the statement). When the statement brings the same posting (the bank's reference and the amount), the line
+  takes the statement's text and balance and keeps your reconciliation; nothing is added twice. A line the statement
+  never brings stays marked **Notified**: undo its bank notification under **Imports** to remove it (lines the
+  statement brought stay). The connection shows the time of the last notification; an owner or admin turns them off
+  there.
 - **Zero-rated income after your e-invoicing go-live** needs an e-invoice: post it with the reason there is none (a
-  consumer, an excluded transaction) or use **Create invoice from this line**.
+  consumer, an excluded transaction) or use **Create invoice from this line**. If interrupted, retry with the same customer
+  and description. Undoing the match removes the payment and keeps the invoice for reuse.
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
   split from the bank, the part due within 12 months), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
-  guarantees, undrawn credits and loans for the notes to the accounts.
+  guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.
 
@@ -1456,6 +1554,28 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   for the company (Inventory → Locations → Settings). The date cannot be in a closed period.
 
 Stock movements, landed costs, assembly orders and their cancellation are refused for dates in a closed period.
+
+### 5.11 Branches, cost centres and income accounts
+
+To see the profit of each shop, branch, cost centre or department, an owner or admin opens **Accounting → Settings →
+Tracking dimensions** and adds a dimension (for example **Branch**) with its values (**Deira**, **Dubai Marina**). Up
+to four dimensions can be in use; tick where a value is **required** (sales documents, purchases, journals, bank
+lines). Values are never deleted: archive one you no longer use, and earlier records keep it.
+
+- **On documents.** Invoice, purchase, journal and bank lines show a field per dimension. Choose a value, or
+  **Share by percent…** to split one line between values (rent 60% Deira, 40% Dubai Marina; the shares must add up
+  to 100%). Lines you leave empty take the defaults of the item, then the customer or supplier, then the stock
+  location (so the till's sales take their shop's branch). Employees, fixed assets and leases have defaults too: a pay
+  run keeps each employee's values of the day it is made.
+- **Reports.** In **Accounting → Reports** choose a **Dimension**, then a value, **Unassigned**, or **A column per
+  value**: the profit and loss, trial balance or balance sheet with a column per value, the unassigned part and the
+  total. The columns always add up to the whole company; balances and VAT are never changed by a dimension.
+- **Budgets.** When creating a budget choose **Budget for** a value: its actual figures are that value's.
+- **Custom reports.** Group ledger postings by a dimension.
+- **Income accounts.** Add income accounts in **Accounting → Accounts** (for example 4010 Shop sales). Give an item
+  its **Sales account**, or choose the **Income account** of an invoice line: its revenue posts there instead of 4000
+  Sales. Invoices already issued keep their accounts, and a credit note takes revenue back where its invoice booked
+  it. Details: [DIMENSIONS.md](../DIMENSIONS.md).
 
 ---
 
@@ -1529,17 +1649,19 @@ booked to 2100 against box 12 and the input VAT booked to 1300 against box 13. F
 in another period (a date of supply in an earlier period; on the cash basis, sales and purchases not paid yet).
 **Reconciled** means nothing is left unexplained; otherwise check the period's documents.
 
-**Corrections of earlier returns.** An error in a return already filed that raises its payable tax by AED
-10,000 or less is corrected in the first return not yet due when you find it. Under **Corrections of earlier
-returns** choose **Add a correction** and enter the first day of the return corrected, the box, the day you found
+**Corrections of earlier returns.** An error in a return already filed that changes its payable tax by AED
+10,000 or less, either way, is corrected in the first return not yet due when you find it. Under **Corrections of
+earlier returns** choose **Add a correction** and enter the first day of the return corrected (another day of it is
+refused: the corrections of one return are added up), the box, the day you found
 the error (optional), the net amount and the VAT of the correction (both negative to reduce), and what was wrong.
 The amounts go into the box's Amount and VAT columns, as the FTA's returns guide asks; the FTA Audit File codes them
 `OA` (output figures) or `IA` (boxes 9 and 10). The data checks route each period's corrections as the law does:
 
 - more than AED 10,000 of extra payable tax: a voluntary disclosure within 20 business days, not this return;
+- more than AED 10,000 less payable tax: not this return either; a voluntary disclosure is the way to claim it;
 - supplies moved between emirates, or zero-rated or exempt supplies corrected, with no tax difference: a voluntary
   disclosure too (FTA Decision 8/2024);
-- a lower tax: a voluntary disclosure is optional (information);
+- a lower tax of AED 10,000 or less: this return takes it, a voluntary disclosure is optional (information);
 - found while an earlier return was not due yet: it belongs in that return.
 
 The return cannot be approved while a correction needs a voluntary disclosure: remove it and disclose it on
@@ -1760,7 +1882,8 @@ scheme".
 
 When a customer does not pay, you can write the invoice off as a bad debt and take its VAT back (Federal Decree-Law
 No. 8 of 2017, Art. 64). Open the issued invoice; the **Bad debt** card shows from when this is possible: more than six
-months after the date of supply, and only once the return of that supply's period is filed.
+months after the date of supply, once the return of that supply's period is filed and the FTA account shows
+the liability settled. A pending submission does not qualify.
 
 1. **Tell the customer.** Choose **1. Tell the customer**, check the amount and, if you like, **Email it**. Fiscenvo
    makes a notice in English and Arabic with the invoice number and date and the amount written off, keeps it in
@@ -1831,6 +1954,10 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
    choose **Record as submitted** with the EmaraTax reference. It is final from then on: its tax is due 20 business
    days later and appears in the FTA account, the penalty is booked on 7370 Tax penalties, and a later return cannot
    correct the same box again.
+
+A Corporate Tax disclosure recalculates the foreign tax and R&D credits. If the corrected tax uses less R&D credit,
+the unused amount carries forward. You can submit a change to the tax even when credits keep the payable at zero.
+A second disclosure starts from the last submitted figures.
 
 Tax → **Disclosures** lists them all.
 
@@ -1977,6 +2104,32 @@ senior manager. Each save is a change on a date: the earlier register stays as h
 **as of** a date shows the register then (PDF or Excel, in English or Arabic), and a task reminds you to
 file the change with the registrar within 15 days (not for DIFC, ADGM or other financial free zones, or a
 company wholly owned by government). Register rows cannot be deleted for five years.
+
+### 7.2 Financial statements
+
+**Accounting → Reports** shows the financial statements a Corporate Tax return starts from (Ministerial Decision
+114/2023): **Profit and loss**, the **Balance sheet** classified current and non-current, **Cash flows** (indirect
+method) and **Changes in equity**, with the trial balance and the general ledger. Under **Columns** choose one period,
+by month, by quarter or by financial year, or the period beside the previous period or the previous year (up to twelve
+of them) with the change and its percentage. Click an account's amount to open its general ledger for those dates.
+**PDF**, **XLSX** and **CSV** download what you see.
+
+The profit and loss follows IFRS for SMEs, with finance costs on their own line. If you tick **Full IFRS** under
+**Accounting → Settings**, financial years from 1 January 2027 follow IFRS 18: operating profit, income from
+investments, profit before financing and income taxes, then finance costs. Where an account appears (current or not,
+cash, finance costs, interest income, salaries and the other lines of the Corporate Tax return) is its classification
+under **Accounting → Accounts**, column **In the statements**: the app sets it from the account's code; check the
+accounts you added yourself, and a loan repaid over more than a year (non-current borrowings).
+
+### 7.3 The return as EmaraTax shows it
+
+Each Corporate Tax return shows the card **The return as EmaraTax shows it**: the accounting schedule (statement of
+profit or loss, other comprehensive income and statement of financial position; on the cash basis the profit or loss
+only), the average number of employees from People, EBITDA, your audit answers, and the tax summary, lines 1 to 26.
+Every amount is shown exactly and in **whole dirhams**, as you type it into EmaraTax. **XLSX** and **PDF** download
+the same, sealed like the other return files. If the return needs audited financial statements (revenue above AED 50
+million, a Qualifying Free Zone Person, or a Tax Group) and you have not answered that they were audited, the return
+says so. A Tax Group's page shows the group's aggregated schedule, with the trade between its members taken out.
 
 ---
 
@@ -2329,6 +2482,10 @@ The restored company has every record and file of the backup, with the same docu
 details and XML; the ledger and the VAT figures are the same as in the original. Numbering continues
 after the restored documents. Afterwards enter the passwords of connected services again (Settings) and
 invite the members.
+
+A returned cheque brings back both the receipt and its reversal. When restoring a full backup made
+before the app tracked bill payments separately, check the open bills. Planned bank transfers still
+due after the restore date remain open until you record payment.
 
 A backup is refused, and nothing is restored, when the password is wrong, a part is missing, a file was
 changed or damaged, or the company already has records. Each refusal is recorded in the audit log as

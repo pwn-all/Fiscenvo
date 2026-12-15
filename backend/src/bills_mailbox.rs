@@ -118,9 +118,20 @@ fn allowed(senders: &[String], from: &str) -> bool {
         })
 }
 
+fn busy() -> AppError {
+    AppError::conflict("mailbox_busy", "The bills mailbox is in use. Try again shortly.")
+}
+
 async fn save(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Settings>) -> AppResult<Json<Value>> {
     session_only(&ctx)?;
     ctx.require(Role::Admin)?;
+    let lease = crate::try_lock(&st.db, &format!("bills-mailbox:{}", ctx.id)).await?.ok_or_else(busy)?;
+    let result = save_locked(st, ctx, req, &lease).await;
+    lease.release().await;
+    result
+}
+
+async fn save_locked(st: AppState, ctx: CompanyCtx, req: Settings, lease: &crate::Lease) -> AppResult<Json<Value>> {
     let current = load(&st, &ctx).await?;
     let m = req.imap;
     let host = m.host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -169,10 +180,11 @@ async fn save(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Set
     crate::smtp::check_smtp_host(&st.cfg, &host, port).await.map_err(|code| AppError::field("host", code))?;
     let imap = MailboxSettings { host, port, username, password, folder };
     let same = current.as_ref().is_some_and(|c| {
-        (&c.imap.host, &c.imap.username, &c.imap.folder) == (&imap.host, &imap.username, &imap.folder)
+        (&c.imap.host, c.imap.port, &c.imap.username, &c.imap.folder)
+            == (&imap.host, imap.port, &imap.username, &imap.folder)
     });
     let settings = Settings { imap, senders };
-    let mut tx = ctx.begin(&st.db).await?;
+    let mut tx = checkpoint(&st, &ctx, lease).await?;
     sqlx::query("UPDATE companies SET bills_imap_enc = $2 WHERE id = $1")
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, AAD, ctx.id, &settings))
@@ -190,12 +202,18 @@ async fn save(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Set
 async fn remove(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<StatusCode> {
     session_only(&ctx)?;
     ctx.require(Role::Admin)?;
-    let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE companies SET bills_imap_enc = NULL WHERE id = $1").bind(ctx.id).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM bills_mailbox_state WHERE company_id = $1").bind(ctx.id).execute(&mut *tx).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "bills_mailbox.removed", json!({})).await;
-    Ok(StatusCode::NO_CONTENT)
+    let lease = crate::try_lock(&st.db, &format!("bills-mailbox:{}", ctx.id)).await?.ok_or_else(busy)?;
+    let result = async {
+        let mut tx = checkpoint(&st, &ctx, &lease).await?;
+        sqlx::query("UPDATE companies SET bills_imap_enc = NULL WHERE id = $1").bind(ctx.id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM bills_mailbox_state WHERE company_id = $1").bind(ctx.id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        ctx.audit(&st.db, "bills_mailbox.removed", json!({})).await;
+        Ok(StatusCode::NO_CONTENT)
+    }
+    .await;
+    lease.release().await;
+    result
 }
 
 /// Signs in and opens the folder, nothing more.
@@ -212,11 +230,8 @@ async fn test(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Val
 
 async fn fetch_now(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    if load(&st, &ctx).await?.is_none() {
-        return Err(AppError::conflict("mailbox_missing", "No mailbox for bills is set up (Settings → Email server)"));
-    }
     st.guard.hit(&format!("bills-imap-fetch:{}", ctx.id), 30, 600).await?;
-    Ok(Json(automate(&st, &ctx).await?))
+    Ok(Json(fetch(&st, &ctx, true).await?))
 }
 
 /// What one run did, also kept for the settings page (counts and reason codes only).
@@ -239,25 +254,60 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     if ctx.role < Role::Accountant {
         return Ok(json!({}));
     }
-    let Some(settings) = load(st, ctx).await? else { return Ok(json!({})) };
+    fetch(st, ctx, false).await
+}
+
+async fn fetch(st: &AppState, ctx: &CompanyCtx, manual: bool) -> AppResult<Value> {
     let Some(lease) = crate::try_lock(&st.db, &format!("bills-mailbox:{}", ctx.id)).await? else {
         return Ok(json!({ "busy": true }));
     };
-    let done = read_mailbox(st, ctx, &settings).await;
+    let done = fetch_locked(st, ctx, &lease, manual).await;
     lease.release().await;
-    let outcome = done?;
+    done
+}
+
+// A slow fetch can outlive its lease. Pin this acquisition through each checkpoint so that
+// a subsequent mailbox change cannot inherit a message, UID or result from the old account.
+async fn checkpoint(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    lease: &crate::Lease,
+) -> AppResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("SELECT 1 FROM job_leases WHERE key=$1 AND owner=$2 AND until > clock_timestamp() FOR SHARE")
+        .bind(&lease.key)
+        .bind(lease.owner)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(busy)?;
+    Ok(tx)
+}
+
+async fn fetch_locked(st: &AppState, ctx: &CompanyCtx, lease: &crate::Lease, manual: bool) -> AppResult<Value> {
+    let Some(settings) = load(st, ctx).await? else {
+        if manual {
+            return Err(AppError::conflict(
+                "mailbox_missing",
+                "No mailbox for bills is set up (Settings → Email server)",
+            ));
+        }
+        return Ok(json!({}));
+    };
+    let outcome = read_mailbox(st, ctx, &settings, lease).await?;
+    let mut tx = checkpoint(st, ctx, lease).await?;
     sqlx::query(
         "INSERT INTO bills_mailbox_state (company_id, checked_at, last_result) VALUES ($1, now(), $2) \
          ON CONFLICT (company_id) DO UPDATE SET checked_at = now(), last_result = $2",
     )
     .bind(ctx.id)
     .bind(json!(outcome))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(json!(outcome))
 }
 
-async fn read_mailbox(st: &AppState, ctx: &CompanyCtx, s: &Settings) -> AppResult<Outcome> {
+async fn read_mailbox(st: &AppState, ctx: &CompanyCtx, s: &Settings, lease: &crate::Lease) -> AppResult<Outcome> {
     let last: Option<(i64, i64)> =
         sqlx::query_as("SELECT uid_validity, last_uid FROM bills_mailbox_state WHERE company_id = $1")
             .bind(ctx.id)
@@ -275,7 +325,8 @@ async fn read_mailbox(st: &AppState, ctx: &CompanyCtx, s: &Settings) -> AppResul
     };
     let mut last_uid = last.filter(|(v, _)| *v as u64 == fetched.uid_validity).map_or(0, |(_, u)| u as u64);
     for (uid, raw) in &fetched.messages {
-        take(st, ctx, s, raw, &mut outcome).await?;
+        let mut tx = checkpoint(st, ctx, lease).await?;
+        take(st, ctx, &mut tx, s, raw, &mut outcome).await?;
         last_uid = last_uid.max(*uid);
         sqlx::query(
             "INSERT INTO bills_mailbox_state (company_id, uid_validity, last_uid) VALUES ($1, $2, $3) \
@@ -284,8 +335,9 @@ async fn read_mailbox(st: &AppState, ctx: &CompanyCtx, s: &Settings) -> AppResul
         .bind(ctx.id)
         .bind(fetched.uid_validity as i64)
         .bind(last_uid as i64)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
     }
     if outcome.messages > 0 {
         let details =
@@ -346,7 +398,14 @@ pub(crate) fn parse_mail(raw: &[u8]) -> Option<Mail> {
 }
 
 /// One message: claimed by its Message-ID, then its attachments stored, all in one transaction.
-async fn take(st: &AppState, ctx: &CompanyCtx, s: &Settings, raw: &[u8], out: &mut Outcome) -> AppResult<()> {
+async fn take(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    s: &Settings,
+    raw: &[u8],
+    out: &mut Outcome,
+) -> AppResult<()> {
     out.messages += 1;
     // The first 2 MB of a message are read (`outreach::imap_fetch`): one that long may be cut off.
     if raw.len() >= outreach::FETCH_MAX {
@@ -362,7 +421,6 @@ async fn take(st: &AppState, ctx: &CompanyCtx, s: &Settings, raw: &[u8], out: &m
         return Ok(());
     }
     let hash = crypto::sha256(format!("{}:{}", ctx.id, mail.key).as_bytes());
-    let mut tx = ctx.begin(&st.db).await?;
     let first =
         sqlx::query("INSERT INTO bills_mailbox_seen (company_id, message_hash) VALUES ($1, $2) ON CONFLICT DO NOTHING")
             .bind(ctx.id)
@@ -381,7 +439,7 @@ async fn take(st: &AppState, ctx: &CompanyCtx, s: &Settings, raw: &[u8], out: &m
             Some("application/xml") if bytes.len() > XML_MAX => out.refused.push("too_large"),
             Some("application/xml") => {
                 let xml = String::from_utf8_lossy(&bytes).into_owned();
-                crate::inbound::insert_from_mailbox(&mut tx, ctx, xml, Some(name), mail.from.clone()).await?;
+                crate::inbound::insert_from_mailbox(tx, ctx, xml, Some(name), mail.from.clone()).await?;
                 einvoices += 1;
             }
             Some(_) if bytes.len() > FILE_MAX => out.refused.push("too_large"),
@@ -393,13 +451,12 @@ async fn take(st: &AppState, ctx: &CompanyCtx, s: &Settings, raw: &[u8], out: &m
                     uploaded_by: format!("Email: {}", mail.from),
                     ..Default::default()
                 };
-                crate::documents::insert_in(&mut tx, ctx, &data, &bytes, t).await?;
+                crate::documents::insert_in(tx, ctx, &data, &bytes, t).await?;
                 documents += 1;
             }
             None => out.ignored += 1,
         }
     }
-    tx.commit().await?;
     (out.documents, out.einvoices) = (out.documents + documents, out.einvoices + einvoices);
     Ok(())
 }

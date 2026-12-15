@@ -124,7 +124,12 @@ export const en = {
 	'vf.not_enough': 'Checked, but its supplies also need a bank confirmation',
 	'vf.badge_enhanced_needed': 'Bank confirmation needed',
 	'notice.supplier_check_expiring': 'The supplier check for {title} expires on {date}.',
-	'notice_cta.supplier_check_expiring': 'Review supplier'
+	'notice_cta.supplier_check_expiring': 'Review supplier',
+	'vp.iban_checks': 'Verify IBANs with the bank',
+	'vp.iban_checks_hint': "Suppliers' and employees' IBANs can be checked with your bank connection when someone asks; the bank may charge for each check. Answers already kept stay.",
+	'vp.iban_on': 'IBAN checks with the bank are on',
+	'vp.iban_off': 'IBAN checks with the bank are off',
+	'err.iban_checks_off': 'IBAN checks with the bank are turned off in Settings.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -250,5 +255,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'vf.not_enough': 'تم التحقق منه، لكن توريداته تحتاج أيضًا إلى تأكيد مصرفي',
 	'vf.badge_enhanced_needed': 'يلزم تقديم تأكيد مصرفي',
 	'notice.supplier_check_expiring': 'تنتهي صلاحية التحقق من المورد {title} في {date}.',
-	'notice_cta.supplier_check_expiring': 'مراجعة المورد'
+	'notice_cta.supplier_check_expiring': 'مراجعة المورد',
+	'vp.iban_checks': 'Verify IBANs with the bank',
+	'vp.iban_checks_hint': "Suppliers' and employees' IBANs can be checked with your bank connection when someone asks; the bank may charge for each check. Answers already kept stay.",
+	'vp.iban_on': 'IBAN checks with the bank are on',
+	'vp.iban_off': 'IBAN checks with the bank are off',
+	'err.iban_checks_off': 'IBAN checks with the bank are turned off in Settings.',
 };

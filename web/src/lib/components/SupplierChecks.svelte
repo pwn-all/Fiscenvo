@@ -9,9 +9,10 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { isDate } from '#lib/validators.ts';
-	import { checkLevel, type SupplierCheck, type VerificationState } from '#lib/suppliers.ts';
+	import { checkLevel, ibanOutcome, type IbanCheck as BankCheck, type SupplierCheck, type VerificationState } from '#lib/suppliers.ts';
 	import Field from './Field.svelte';
 	import History from './History.svelte';
+	import IbanCheck from './IbanCheck.svelte';
 	import Icon from './Icon.svelte';
 	import LinkedFiles from './LinkedFiles.svelte';
 	import Modal from './Modal.svelte';
@@ -30,6 +31,7 @@
 	let errs = $state<Record<string, string>>({});
 	let editing = $state<string | null>(null);
 	let shown = $state<string | null>(null);
+	let bankCheck = $state<BankCheck | null>(null);
 	const blank = (): SupplierCheck => ({
 		performed_on: new Date().toISOString().slice(0, 10),
 		person: 'legal',
@@ -127,6 +129,7 @@
 			<p class="small muted">{t('vf.changes', { address: data.changes.address, staff: data.changes.staff })}</p>
 		{/if}
 		{#if write && !hasAddress}<p class="small muted">{t('vf.need_address')}</p>{/if}
+		<IbanCheck {cid} path="suppliers" id={supplierId} {write} bind:last={bankCheck} />
 		{#if data.checks.length}
 			<ul class="list checks">
 				{#each data.checks as c (c.id)}
@@ -212,6 +215,12 @@
 		{:else if step === 4}
 			<p class="small muted">{data ? t(data.state.requirement === 'enhanced' ? 'vf.enhanced_needed' : 'vf.enhanced_optional') : ''}</p>
 			<label class="check"><input type="checkbox" bind:checked={form.bank_confirmation} /><span>{t('vf.bank_confirmation_q')}</span></label>
+			{#if bankCheck}
+				<p class="small {bankCheck.warn ? 'alert warn' : 'muted'}">
+					{t(bankCheck.warn ? 'ibc.step_warn' : 'ibc.step_hint', { date: date(bankCheck.checked_at), result: t(`ibc.result.${ibanOutcome(bankCheck).key}`) })}
+					{#if bankCheck.sandbox}{t('ibc.sandbox_note')}{/if}
+				</p>
+			{/if}
 			<label class="check"><input type="checkbox" bind:checked={form.public_review} /><span>{t('vf.public_review_q')}</span></label>
 			<Field id="vf-notes" label={t('vf.notes')} type="textarea" rows={3} bind:value={form.notes as string} optional />
 		{:else}

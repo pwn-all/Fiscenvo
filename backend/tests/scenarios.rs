@@ -12,6 +12,8 @@ mod agency;
 mod backup;
 #[path = "scenarios/bad_debts.rs"]
 mod bad_debts;
+#[path = "scenarios/branches.rs"]
+mod branches;
 #[path = "scenarios/concurrency.rs"]
 mod concurrency;
 #[path = "scenarios/contracting.rs"]

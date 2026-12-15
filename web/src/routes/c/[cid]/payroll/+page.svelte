@@ -6,7 +6,7 @@
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, monthLabel, today } from '#lib/format.ts';
-	import type { Deduction, DeductionKind, Employee, EmployeeInput, Gratuity, Loan, PayrollSettings, Run, RunSummary, WpsCompliance } from '#lib/payroll.ts';
+	import type { Deduction, DeductionKind, Employee, EmployeeInput, Gratuity, Loan, PayrollBank, PayrollSettings, Run, RunSummary, WpsCompliance } from '#lib/payroll.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -21,6 +21,11 @@
 	import PayrollSettlement from '#lib/components/PayrollSettlement.svelte';
 	import DeductionRows from '#lib/components/DeductionRows.svelte';
 	import History from '#lib/components/History.svelte';
+	import DimsPicker from '#lib/components/DimsPicker.svelte';
+	import IbanCheck from '#lib/components/IbanCheck.svelte';
+	import PayrollBankSetup from '#lib/components/PayrollBankSetup.svelte';
+	import PayrollBankRun from '#lib/components/PayrollBankRun.svelte';
+	import PayrollMinistry from '#lib/components/PayrollMinistry.svelte';
 
 	type Tab = 'runs' | 'employees' | 'loans' | 'gratuity' | 'wps' | 'settings';
 	const cid = $derived(page.params.cid!);
@@ -40,6 +45,9 @@
 	let employees = $state<Employee[] | null>(null);
 	let gratuity = $state<Gratuity | null>(null);
 	let settings = $state<PayrollSettings | null>(null);
+	// Through the bank: what the bank connection offers (hidden otherwise) and the ministry's last answers.
+	let bank = $state<PayrollBank | null>(null);
+	const ministryLatest = $derived(bank?.features.includes('wps_status') ? bank.wps_status?.months.toSorted((a, b) => b.month.localeCompare(a.month))[0] : undefined);
 
 	async function load<T>(path: string, set: (v: T) => void) {
 		try {
@@ -53,6 +61,7 @@
 		cid;
 		if (!isAdmin()) return;
 		untrack(() => {
+			if (!bank) load<PayrollBank>('/payroll/bank', (v) => (bank = v));
 			if (current === 'runs' && !runs) load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
 			if ((current === 'employees' || current === 'loans') && !employees) load<Employee[]>('/employees', (v) => (employees = v));
 			if (current === 'gratuity') loadGratuity();
@@ -65,6 +74,7 @@
 	let newMonth = $state(today().slice(0, 7));
 	let run = $state<Run | null>(null);
 	let runOpen = $state(false);
+	let approvalError = $state('');
 	let busy = $state('');
 	let edits = $state<Record<string, { variable: string; leave_days: number; items: Deduction[]; encash: string; ticket: string }>>({});
 	let openItems = $state<string | null>(null);
@@ -110,6 +120,7 @@
 		belowMinimum = [];
 		overrideReason = '';
 		openItems = null;
+		approvalError = '';
 		runOpen = true;
 		if (r.lines.some((l) => l.deduction_items?.some((d) => d.loan_id))) loadLoanLabels();
 	}
@@ -151,6 +162,8 @@
 	}
 	const previewTotal = $derived(run ? run.lines.reduce((s, l) => s + preview(l), 0) : 0);
 	const hasPension = $derived(!!run?.lines.some((l) => l.pension));
+	// Lines whose salary IBAN the bank did not confirm as the employee's: a warning before the WPS file goes out.
+	const ibanWarned = $derived((run?.iban_warnings ?? []).map((w) => run!.lines.find((l) => l.employee_id === w.employee_id)?.name).filter(Boolean));
 	const DEDUCTION_KINDS: DeductionKind[] = ['other', 'absence', 'advance', 'loan', 'penalty', 'overpayment', 'damage', 'iloe_fine'];
 
 	async function saveRun() {
@@ -178,6 +191,7 @@
 		if (!run) return;
 		if (kind === 'approve' && !override && !(await ask({ title: t('prl.approve_title'), body: t('prl.approve_body'), confirm: t('prl.approve') }))) return;
 		if (kind === 'delete' && !(await ask({ title: t('prl.delete_run_title'), confirm: t('prl.delete_run'), danger: true }))) return;
+		approvalError = '';
 		busy = kind;
 		try {
 			if (kind === 'delete') {
@@ -199,7 +213,8 @@
 			const below = Object.entries(fields).filter(([, code]) => code === 'below_emirati_minimum_wage').map(([k]) => run?.lines[Number(k.split('.')[1])]?.name ?? '');
 			if (kind === 'approve' && below.length) belowMinimum = below;
 			else lineErrors = fields;
-			toastError(e);
+			if (kind === 'approve' && !Object.keys(fields).length) approvalError = errorText(e);
+			else toastError(e);
 		} finally {
 			busy = '';
 		}
@@ -270,6 +285,7 @@
 			a.download = f.name;
 			a.click();
 			setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+			run.sif_at ??= new Date().toISOString(); // recorded by the server: no longer sent through the bank
 		} catch (e) {
 			toastError(e);
 		}
@@ -354,6 +370,7 @@
 	// The WPS calendar: when each month's wages were due and paid (Ministerial Resolution 340/2026).
 	let wpsYear = $state(today().slice(0, 4));
 	let wps = $state<WpsCompliance | null>(null);
+	const showMinistry = $derived(!!wps?.ministry_checked_at || !!bank?.features.includes('wps_status'));
 	function loadWps() {
 		wps = null;
 		load<WpsCompliance>(`/payroll/wps-compliance?year=${wpsYear}`, (v) => (wps = v));
@@ -388,6 +405,13 @@
 		<div class="stack tight">
 			<h1>{t('prl.title')}</h1>
 			<p class="muted small">{t('prl.intro')}</p>
+			{#if ministryLatest}
+				<p class="small">
+					<button type="button" class="badge {ministryLatest.status === 'paid' ? 'ok' : 'warn'} chip" onclick={() => (tab = 'wps')}
+						>{t('pbk.header', { month: `${monthLabel(ministryLatest.month)} ${ministryLatest.month.slice(0, 4)}`, status: tc('pbk.mst', ministryLatest.status) })}</button
+					>
+				</p>
+			{/if}
 		</div>
 	</div>
 
@@ -473,6 +497,14 @@
 		{:else if tab === 'wps'}
 			<div class="stack">
 				<p class="small muted">{t('wps.intro')}</p>
+				{#if bank}<PayrollMinistry
+						{cid}
+						{bank}
+						onchange={(b) => {
+							bank = b;
+							loadWps();
+						}}
+					/>{/if}
 				<form
 					class="card row new-run"
 					onsubmit={(e) => {
@@ -492,7 +524,7 @@
 						<div class="table-wrap">
 							<table class="table">
 								<thead>
-									<tr><th>{t('prl.month')}</th><th>{t('wps.due_on')}</th><th>{t('wps.paid_on')}</th><th>{t('wps.status')}</th><th class="num">{t('wps.under_85')}</th></tr>
+									<tr><th>{t('prl.month')}</th><th>{t('wps.due_on')}</th><th>{t('wps.paid_on')}</th><th>{t('wps.status')}</th>{#if showMinistry}<th>{t('pbk.ministry')}</th>{/if}<th class="num">{t('wps.under_85')}</th></tr>
 								</thead>
 								<tbody>
 									{#each wps.months as m (m.month)}
@@ -510,6 +542,7 @@
 												{:else if m.status}<span class="badge">{tc('prlst', m.status)}</span>
 												{:else}<span class="muted">—</span>{/if}
 											</td>
+											{#if showMinistry}<td>{#if m.ministry}<span class="badge {m.ministry.status === 'paid' ? 'ok' : 'warn'}">{tc('pbk.mst', m.ministry.status)}</span>{#if m.ministry.date}<br /><span class="small muted">{date(m.ministry.date)}</span>{/if}{:else}<span class="muted">—</span>{/if}</td>{/if}
 											<td class="num">{#if m.under_85.length}<span class="badge warn">{m.under_85.length}</span>{:else if m.under_85_lawful.length}<span class="badge">{m.under_85_lawful.length}*</span>{:else}0{/if}</td>
 										</tr>
 									{/each}
@@ -586,6 +619,7 @@
 				</section>
 			</div>
 		{:else}
+			<div class="stack">
 			<form class="card stack" onsubmit={saveSettings} novalidate>
 				{#if !settings}
 					<div class="skeleton" style="height: 160px"></div>
@@ -625,6 +659,8 @@
 					<div class="row end"><button class="btn primary" type="submit" disabled={!!busy}>{t('common.save')}</button></div>
 				{/if}
 			</form>
+			{#if bank}<PayrollBankSetup {cid} {bank} onchange={(b) => (bank = b)} />{/if}
+			</div>
 		{/if}
 	{/if}
 </div>
@@ -797,6 +833,7 @@
 					{#if run.under_85_lawful.length}<p class="small">{t('wps.below_85_lawful', { names: run.under_85_lawful.map(nameOf).join(', ') })}</p>{/if}
 				</div>
 			{/if}
+			{#if approvalError}<div class="alert danger" role="alert">{approvalError}</div>{/if}
 			{#if belowMinimum.length}
 				<div class="alert danger stack tight" role="alert">
 					<p>{t('prl.below_minimum', { names: belowMinimum.join(', ') })}</p>
@@ -807,6 +844,7 @@
 			{#if run.minimum_wage_override}
 				<p class="small muted">{t('prl.overridden', { name: run.minimum_wage_override.by, reason: run.minimum_wage_override.reason })}</p>
 			{/if}
+			{#if ibanWarned.length}<div class="alert warn small" role="status">{t('ibc.wps_warn', { names: ibanWarned.join(', ') })}</div>{/if}
 			{#if run.status === 'draft'}
 				<div class="row between">
 					<button class="btn ghost danger" onclick={() => act('delete')} disabled={!!busy}><Icon name="trash" size={18} />{t('prl.delete_run')}</button>
@@ -818,11 +856,12 @@
 			{:else}
 				<div class="stack tight">
 					<div class="row wrap">
-						<button class="btn primary" onclick={downloadSif}><Icon name="download" size={18} />{t('prl.download_sif')}</button>
+						{#if !run.bank_file || run.bank_file.status === 'rejected'}<button class="btn primary" onclick={downloadSif}><Icon name="download" size={18} />{t('prl.download_sif')}</button>{/if}
 						{#if hasPension}<button class="btn" onclick={() => downloadFile(`/payroll/runs/${run!.id}/pension`, `pension-contributions-${run!.month}.csv`)}><Icon name="download" size={18} />{t('pen.csv')}</button>{/if}
 						{#if hasScheme}<button class="btn" onclick={() => downloadFile(`/payroll/runs/${run!.id}/scheme-contributions`, `eos-scheme-contributions-${run!.month}.csv`)}><Icon name="download" size={18} />{t('hx.scheme_csv')}</button>{/if}
 					</div>
-					<p class="small muted">{t('prl.sif_hint')}</p>
+					{#if !run.bank_file || run.bank_file.status === 'rejected'}<p class="small muted">{t('prl.sif_hint')}</p>{/if}
+					{#if bank}<PayrollBankRun {cid} {run} {bank} onchange={(f) => run && (run.bank_file = f)} />{/if}
 					{#if hasPension}<p class="small muted">{t('pen.csv_hint', { employee: amt(run.totals.pension_employee ?? '0'), employer: amt(run.totals.pension_employer ?? '0'), government: amt(run.totals.pension_government ?? '0') })}</p>{/if}
 				</div>
 				<section class="stack tight" aria-labelledby="prl-slips">
@@ -870,6 +909,7 @@
 			<Field id="emp-dept" label={t('att.department')} bind:value={emp.department} optional error={empErrors.department} />
 			<Field id="emp-join" label={t('prl.f_joining')} type="date" bind:value={emp.joining_date} error={empErrors.joining_date} />
 			<Field id="emp-end" label={t('prl.f_end')} type="date" bind:value={emp.end_date} optional error={empErrors.end_date} />
+			<DimsPicker {cid} id="emp-dims" bind:value={emp.dims} error={empErrors.dims} />
 		</div>
 		<span class="section-title">{t('prl.section_pay')}</span>
 		<div class="grid c2">
@@ -914,6 +954,7 @@
 			</span>
 		</div>
 	</form>
+	{#if emp.id}{#key emp.id}<div class="iban"><IbanCheck {cid} path="employees" id={emp.id} write /></div>{/key}{/if}
 	{#if emp.id}<LinkedFiles {cid} kind="employee" id={emp.id} />{/if}
 	{#if emp.id}<History {cid} kind="employees" id={emp.id} />{/if}
 </Modal>
@@ -921,6 +962,14 @@
 <style>
 	.pad {
 		padding: var(--s2);
+	}
+	.iban {
+		margin-block: var(--s2);
+	}
+	.chip {
+		border: 0;
+		cursor: pointer;
+		font: inherit;
 	}
 	.item {
 		width: 100%;

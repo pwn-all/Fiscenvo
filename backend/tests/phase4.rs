@@ -767,11 +767,11 @@ async fn stripe_on_demand_sessions_and_overpayments() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "nothing left beyond the total");
     // The refund was of what the bank transfer paid beyond the total: neither payment can be taken out
     // now (the invoice would show paid while the ledger has the customer owing what was refunded), and the
-    // card payment never can.
+    // card payment never can. The bank transfer's payment is undone only from its bank line, refused below.
     for p in done["payments"].as_array().unwrap() {
         let (status, err) =
             ceo.call("DELETE", &format!("{base}/invoices/{inv2}/payments/{}", p["id"].as_str().unwrap()), None).await;
-        let why = if p["online"] == true { "online_payment" } else { "overpayment_refunded" };
+        let why = if p["online"] == true { "online_payment" } else { "payment_linked" };
         assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some(why)));
     }
     // Nor can the match be undone, and the refusal comes before the other invoice's payment is removed.

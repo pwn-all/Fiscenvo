@@ -60,11 +60,34 @@
 	let detail = $state<InboundDetail | null>(null);
 	let open = $state(false);
 	// `treatment` empty: line by line, as the document's VAT categories say.
-	let conv = $state({ category: '', treatment: '', exchange_rate: '', allow_duplicate: false, bill_po: true, confirm: '', replace: true });
+	let conv = $state({ advance_id: '', category: '', treatment: '', exchange_rate: '', allow_duplicate: false, bill_po: true, confirm: '', replace: true });
+
+	// Only the latest response can enable conversion. Amounts are shown in
+	// document currency, so changing the AED rate does not change this table.
+	const previewUrl = $derived.by(() => {
+		if (!open || !detail || detail.status !== 'ready' || detail.raised_by_buyer || (!conv.category && !conv.treatment)) return '';
+		const params = new URLSearchParams();
+		if (conv.category) params.set('category', conv.category);
+		if (conv.treatment) params.set('treatment', conv.treatment);
+		return `${base}/inbound/${detail.id}?${params}`;
+	});
+	let refreshed = $state<{ url: string; data?: InboundDetail; error?: string }>();
+	const preview = $derived(!previewUrl ? detail : refreshed?.url === previewUrl ? refreshed.data : undefined);
+	$effect(() => {
+		const url = previewUrl;
+		if (!url) return;
+		let current = true;
+		get<InboundDetail>(url).then(
+			(data) => { if (current) refreshed = { url, data }; },
+			(e) => { if (current) refreshed = { url, error: errorText(e) }; }
+		);
+		return () => { current = false; };
+	});
 
 	function show(d: InboundDetail) {
+		refreshed = undefined;
 		detail = d;
-		conv = { category: '', treatment: '', exchange_rate: d.parsed?.exchange_rate ?? '', allow_duplicate: false, bill_po: true, confirm: '', replace: true };
+		conv = { advance_id: '', category: '', treatment: '', exchange_rate: d.parsed?.exchange_rate ?? '', allow_duplicate: false, bill_po: true, confirm: '', replace: true };
 		open = true;
 	}
 
@@ -77,10 +100,11 @@
 	}
 
 	async function convert() {
-		if (!detail) return;
+		if (!detail || !preview || preview.totals_match === false) return;
 		busy = 'convert';
 		try {
 			const body: Record<string, unknown> = { allow_duplicate: conv.allow_duplicate };
+			if (conv.advance_id) body.advance_id = conv.advance_id;
 			if (conv.category) body.category = conv.category;
 			if (conv.treatment) body.treatment = conv.treatment;
 			if (detail.blocking?.length) body.confirm = conv.confirm.trim();
@@ -323,13 +347,16 @@
 					{#if p.kind === 'credit_note'}<p class="alert">{t('inb.credit_note_hint')}</p>{/if}
 					<section class="stack convert">
 							<span class="section-title">{t('inb.convert_title')}</span>
-							{#if detail.preview?.length}
+							{#if !preview}
+								<p role="status">{refreshed?.url === previewUrl && refreshed.error ? refreshed.error : t('common.loading')}</p>
+							{:else if preview.preview?.length}
+								{#if preview.totals_match === false}<p class="alert" role="alert">{t('err.totals_mismatch')}</p>{/if}
 								<div class="table-wrap">
 									<table class="table">
 										<caption class="small muted">{t('mnd.preview')}</caption>
 										<thead><tr><th>{t('inb.description')}</th><th>{t('exp.treatment')}</th><th class="num">{t('inb.net')}</th><th class="num">{t('inb.vat')}</th></tr></thead>
 										<tbody>
-											{#each detail.preview as l, i (i)}
+											{#each preview.preview as l, i (i)}
 												<tr>
 													<td>{l.description}</td>
 													<td>{tc('treat', l.treatment)}</td>
@@ -351,6 +378,11 @@
 							{/if}
 							{#if detail.blocking?.length}
 								<Field id="inb-confirm" label={t('mnd.confirm')} bind:value={conv.confirm} hint={t('mnd.confirm_hint')} />
+							{/if}
+							{#if detail.advances?.length}
+								<Field id="inb-advance" label={t('inb.advance', { amount: money(p.prepaid, p.currency) })} bind:value={conv.advance_id} options={[{ value: '', label: '—' }, ...detail.advances.map((a) => ({ value: a.id, label: `${date(a.date)} · ${a.description} · ${money(a.balance, p.currency)}` }))]} />
+							{:else if detail.advances}
+								<p class="alert" role="alert">{t('inb.no_advance')}</p>
 							{/if}
 							{#if detail.source === 'email'}
 								<p class="small muted">{t('wf.in.email_copy_hint', { sender: detail.sender ?? '' })}</p>
@@ -384,7 +416,7 @@
 					<button
 						class="btn primary"
 						onclick={convert}
-						disabled={!!busy || (!!detail.duplicate_of && !conv.allow_duplicate) || (!!detail.blocking?.length && !conv.confirm.trim())}
+						disabled={!!busy || (!!detail.advances && !conv.advance_id) || !preview || preview.totals_match === false || (!!detail.duplicate_of && !conv.allow_duplicate) || (!!detail.blocking?.length && !conv.confirm.trim())}
 					>
 						<Icon name="receipt" size={18} />{detail.raised_by_buyer ? t('ei.book_sale') : t('inb.convert')}
 					</button>

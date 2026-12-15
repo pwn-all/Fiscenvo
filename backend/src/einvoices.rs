@@ -17,7 +17,7 @@ use crate::company::{AspSettings, CompanyCtx, Role, load_asp, open_doc, seal_doc
 use crate::error::{AppError, AppResult};
 use crate::invoices::{self, Attempt, EInvoiceState, Line, Stored, Track};
 use crate::registry::Rotated;
-use crate::validate::{Errors, Input};
+use crate::validate::{Errors, Input, Patch};
 use crate::{AppState, asp, pint_ae, rfc3339};
 
 pub const ROTATED: &[Rotated] = &[Rotated {
@@ -80,14 +80,18 @@ impl Entry {
 
 async fn archive(st: &AppState, ctx: &CompanyCtx, invoice: Uuid, kind: &str, entry: &Entry) -> AppResult<()> {
     let id = Uuid::now_v7();
+    // Under the company key's lock (`CompanyCtx::begin`): a key rotated while the provider was asked refuses the row,
+    // which sealed with the retired key nothing could open again (nor rotate the key once more).
+    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO einvoice_archive (id, company_id, invoice_id, kind, data) VALUES ($1, $2, $3, $4, $5)")
         .bind(id)
         .bind(ctx.id)
         .bind(invoice)
         .bind(kind)
         .bind(seal_doc(&ctx.dek, "einvoice_archive", id, entry))
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -338,10 +342,12 @@ async fn record(
             return Err(AppError::conflict("invoice_changed", "The e-invoice status changed meanwhile; reload it"));
         }
         let next = EInvoiceState { updated_at: state.updated_at.clone(), ..before }.next_at();
-        sqlx::query("UPDATE invoices SET einvoice_next_at = $3 WHERE id = $1 AND company_id = $2")
+        // Only on the version read: a write since (an answer recorded, a correction) set its own next step.
+        sqlx::query("UPDATE invoices SET einvoice_next_at = $3 WHERE id = $1 AND company_id = $2 AND updated_at = $4")
             .bind(s.id)
             .bind(ctx.id)
             .bind(next)
+            .bind(current.updated_at)
             .execute(&st.db)
             .await?;
         *s = current;
@@ -395,6 +401,13 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
     if e.handed_over() && e.env() == "live" {
         return Err(AppError::conflict("conflict", "Already submitted"));
     }
+    // A live refusal goes again only once nobody has the document and the provider is done with it (`correctable`).
+    if e.env() == "live" && ["rejected", "failed"].contains(&e.status.as_str()) && !correctable(e) {
+        return Err(AppError::conflict(
+            "conflict",
+            "The buyer or the FTA has this document, or the provider is still working on it: it is not sent again",
+        ));
+    }
     if e.handed_over() && e.env() == asp::environment(settings) {
         return Err(AppError::conflict(
             "conflict",
@@ -406,6 +419,18 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
     let xml = xml(st, ctx, &s).await?;
     match asp::submit(st, settings, &xml, s.doc.uuid.unwrap_or_default(), retry).await {
         Ok(answer) => {
+            let answer = match earlier_version(st, ctx, &s, &answer).await? {
+                // Not filed: recorded as refused, and its XML not kept as sent.
+                Some(r) => EInvoiceState {
+                    status: "rejected".into(),
+                    message: Some(format!(
+                        "The provider still holds this number with the version sent before (reference {r}) and did \
+                         not take the corrected one: credit and re-issue the invoice"
+                    )),
+                    ..Default::default()
+                },
+                None => answer,
+            };
             record(st, ctx, &mut s, answer, settings, Some(&xml), None).await?;
             ctx.audit(&st.db, "einvoice.submitted", json!({ "invoice_id": id, "status": s.doc.einvoice.status })).await;
             Ok(s)
@@ -420,8 +445,35 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
     }
 }
 
-/// Asks the provider about a document it took (Refresh, and the automation run).
+/// The provider's reference when it answered a hand-over with a document it took under an earlier UUID of this one
+/// (a version since corrected): it still holds the number and filed nothing new. Flick answers a number it holds
+/// with that document (`no_error`), and A-Cube's retry finds a document by its number.
+async fn earlier_version(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Stored,
+    answer: &EInvoiceState,
+) -> AppResult<Option<String>> {
+    let Some(r) = answer.asp_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()) else { return Ok(None) };
+    let earlier = entries(st, ctx, s.id, Some("status")).await?.into_iter().any(|(.., e)| {
+        e.uuid != s.doc.uuid && e.state.as_ref().and_then(|x| x.asp_ref.as_deref()).map(str::trim) == Some(r)
+    });
+    Ok(earlier.then(|| r.to_string()))
+}
+
+/// Asks the provider about a document it took (Refresh, and the automation run), under the document's lease as
+/// `send`: a check never lands between a hand-over or a correction and what they record.
 pub async fn refresh(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSettings) -> AppResult<Stored> {
+    let Some(lease) = crate::try_lock(&st.db, &format!("einvoice:{id}")).await? else {
+        return Err(AppError::conflict("einvoice_busy", "This document is being sent or checked right now"));
+    };
+    let out = refresh_held(st, ctx, id, settings).await;
+    lease.release().await;
+    out
+}
+
+/// [`refresh`] under its lease.
+async fn refresh_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSettings) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut s = invoices::load_any(st, ctx, id, true).await?;
     let e = &s.doc.einvoice;
@@ -606,13 +658,16 @@ async fn submit_many(State(st): State<AppState>, ctx: CompanyCtx, Input(req): In
 // Corrections
 // ---------------------------------------------------------------------------
 
-/// A refused document that neither the buyer nor the FTA has: the provider rejected it, or its transmission failed
-/// before the buyer's side accepted it or the FTA took its tax data. It may be corrected under its number; anything
-/// the buyer or the FTA has is corrected by a credit note.
+/// A refused document that neither the buyer nor the FTA has and the provider is done with: the provider rejected
+/// it, or its transmission failed before the buyer's side accepted it or the FTA took its tax data and neither track
+/// is still under way (Flick keeps a document, and its number, until both have ended). It may be corrected under its
+/// number, or sent again as it is; anything the buyer or the FTA has is corrected by a credit note.
 fn correctable(e: &EInvoiceState) -> bool {
     let has = |t: &Option<Track>, states: &[&str]| t.as_ref().is_some_and(|t| states.contains(&t.status.as_str()));
     let refused = e.status == "rejected" || e.status == "failed";
+    let running = e.status == "failed" && (has(&e.exchange, &["pending"]) || has(&e.reporting, &["pending"]));
     refused
+        && !running
         && e.accepted_at.is_none()
         && !has(&e.exchange, &["delivered", "accepted"])
         && !has(&e.reporting, &["reported"])
@@ -648,24 +703,31 @@ async fn correct(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<CorrectIn>,
+    Patch(req, cleared): Patch<CorrectIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let Some(lease) = crate::try_lock(&st.db, &format!("einvoice:{id}")).await? else {
         return Err(AppError::conflict("einvoice_busy", "This document is being sent right now"));
     };
-    let out = correct_held(&st, &ctx, id, req).await;
+    let out = correct_held(&st, &ctx, id, req, &cleared).await;
     lease.release().await;
     Ok(Json(out?.to_json(None)))
 }
 
-async fn correct_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: CorrectIn) -> AppResult<Stored> {
+async fn correct_held(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    req: CorrectIn,
+    cleared: &[String],
+) -> AppResult<Stored> {
     let mut s = invoices::load_any(st, ctx, id, true).await?;
     sendable(&s)?;
     if !correctable(&s.doc.einvoice) {
         return Err(AppError::conflict(
             "not_correctable",
-            "Only an e-invoice the provider refused before the buyer had it is corrected; otherwise issue a credit note",
+            "Only an e-invoice the provider refused before the buyer had it, and is done with, is corrected; otherwise \
+             wait for the provider, or issue a credit note",
         ));
     }
     let before = s.doc.totals();
@@ -684,23 +746,24 @@ async fn correct_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: CorrectIn)
             issued.gtin = given.gtin;
         }
     }
-    for (field, value) in
-        [(&mut input.purchase_order, req.purchase_order), (&mut input.buyer_reference, req.buyer_reference)]
-    {
-        if value.is_some() {
-            *field = value;
-        }
+    if req.purchase_order.is_some() || cleared.iter().any(|k| k == "purchase_order") {
+        input.purchase_order = req.purchase_order;
+    }
+    if req.buyer_reference.is_some() || cleared.iter().any(|k| k == "buyer_reference") {
+        input.buyer_reference = req.buyer_reference;
     }
     if let Some(means) = req.payment_means {
         input.payment_means = means;
     }
+    invoices::payment_fields(input); // as on issue: a deemed supply is paid by no means, and the UAE list's codes
     invoices::validate(input)?;
     let customer = crate::customers::load(&st.db, ctx, input.customer_id.unwrap_or_default())
         .await
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
     s.doc.principal = invoices::load_principal(st, ctx, s.doc.input.principal_id).await?;
-    s.doc.seller = Some(Box::new(ctx.profile(&st.db).await?));
+    s.doc.seller = Some(Box::new(invoices::seller(st, ctx, &s).await?));
     s.doc.customer = Some(customer);
+    s.doc.supplier_bank = invoices::supplier_bank(st, ctx, &s).await?;
     pint_ae::check(&s.doc)?;
     if json!(s.doc.totals()) != json!(before) {
         return Err(AppError::internal(format!("correcting {id} changed its totals")));
@@ -765,13 +828,18 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
             "Credit notes need approval: create the credit note and issue it for approval, or ask an admin",
         ));
     }
-    // The copy first: were it refused after the credit note, a retry would credit the invoice a second time.
+    // The copy first, and the invoice marked as re-issued with it, before the credit note: were either refused after
+    // the credit note, a retry would credit the invoice a second time.
     let mut input = orig.doc.input.clone();
     (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);
     input.issue_date_reason = None; // dated today: no other date to explain
-    let (mut copy, customer) = invoices::insert_draft(st, ctx, input).await?;
+    let (mut copy, customer) = invoices::insert_draft(st, ctx, input, false).await?;
     copy.doc.replaces = Some(id);
     invoices::save(st, ctx, &mut copy).await?;
+    if let Err(e) = reissued_as(st, ctx, id, Some(copy.id)).await {
+        let _ = crate::trash::move_to_trash(st, ctx, "invoice", copy.id).await;
+        return Err(e);
+    }
     let reason_code = req.reason_code.unwrap_or_else(|| "DL8.61.1.A".into());
     let issued = match invoices::credit_note_draft(st, ctx, id, None, Some(reason_code), req.reason).await {
         Ok((draft, _)) => {
@@ -786,23 +854,14 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     let credit_note = match issued {
         Ok(c) => c,
         Err(e) => {
-            // Nothing is half done: the drafts go to the trash, and the reason the credit note was not issued back.
-            let _ = crate::trash::move_to_trash(st, ctx, "invoice", copy.id).await;
+            // Nothing is half done: the mark goes, the drafts go to the trash, and the reason the credit note was not
+            // issued back. (A mark that cannot go keeps its copy: the credit note is then made by hand.)
+            if reissued_as(st, ctx, id, None).await.is_ok() {
+                let _ = crate::trash::move_to_trash(st, ctx, "invoice", copy.id).await;
+            }
             return Err(e);
         }
     };
-    // The invoice was written meanwhile (the credit note settled it): each try reloads it.
-    for _ in 0..3 {
-        let mut o = invoices::load(st, ctx, id).await?;
-        o.doc.reissued_as = Some(copy.id);
-        match invoices::save(st, ctx, &mut o).await {
-            Err(AppError::Api { code: "invoice_changed", .. }) => continue,
-            done => {
-                done?;
-                break;
-            }
-        }
-    }
     ctx.audit(
         &st.db,
         "invoice.reissued",
@@ -810,6 +869,20 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     )
     .await;
     Ok(json!({ "credit_note": credit_note.to_json(None), "draft": copy.to_json(Some(&customer)) }))
+}
+
+/// Records (or clears) the invoice's replacement. The invoice may be written meanwhile (a payment, a status check):
+/// each try reloads it, and the last one's refusal is the error.
+async fn reissued_as(st: &AppState, ctx: &CompanyCtx, id: Uuid, copy: Option<Uuid>) -> AppResult<()> {
+    let mut tries = 1;
+    loop {
+        let mut o = invoices::load(st, ctx, id).await?;
+        o.doc.reissued_as = copy;
+        match invoices::save(st, ctx, &mut o).await {
+            Err(AppError::Api { code: "invoice_changed", .. }) if tries < 3 => tries += 1,
+            done => return done,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -957,5 +1030,20 @@ mod tests {
         let reported = Some(Track { status: "reported".into(), ..Default::default() });
         assert!(!correctable(&EInvoiceState { reporting: reported, ..rejected.clone() }), "the FTA has it");
         assert!(!correctable(&EInvoiceState::default()), "not sent: nothing was refused");
+        // Flick: the FTA refused the tax data while the delivery still runs: the provider keeps the document (and its
+        // number), and the buyer may yet have it. Once both tracks have ended without success it is done with.
+        let track = |status: &str| Some(Track { status: status.into(), ..Default::default() });
+        let failed = EInvoiceState { status: "failed".into(), reporting: track("failed"), ..Default::default() };
+        assert!(!correctable(&EInvoiceState { exchange: track("pending"), ..failed.clone() }));
+        assert!(!correctable(&EInvoiceState {
+            exchange: track("rejected"),
+            reporting: track("pending"),
+            ..failed.clone()
+        }));
+        assert!(correctable(&EInvoiceState { exchange: track("rejected"), ..failed.clone() }));
+        assert!(correctable(&EInvoiceState { exchange: track("not_required"), ..failed.clone() }));
+        assert!(!correctable(&EInvoiceState { exchange: track("accepted"), ..failed }), "the buyer has it");
+        // A rejection is final whatever a track said before it.
+        assert!(correctable(&EInvoiceState { reporting: track("pending"), ..rejected }));
     }
 }

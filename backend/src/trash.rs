@@ -257,19 +257,12 @@ pub async fn restore(
     if kind == "file" || kind == "folder" {
         crate::files::check_restore(&st, &ctx, &kind, id).await?;
     }
-    if kind == "expense" {
-        // An expense comes back only where it could be deleted: its date, payment and spread all open.
-        let row = sqlx::query("SELECT data, imported_cutover FROM expenses WHERE id = $1 AND company_id = $2")
-            .bind(id)
-            .bind(ctx.id)
-            .fetch_optional(&st.db)
-            .await?;
-        if let Some(r) = row {
-            let data: ExpenseData = open_doc(&ctx.dek, "expenses", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-            crate::expenses::ensure_open(&st, &ctx, &data, r.get("imported_cutover")).await?;
-        }
-    }
     let mut tx = ctx.begin(&st.db).await?;
+    if kind == "expense" {
+        let e = crate::expenses::load_locked(&mut tx, &ctx, id, true).await?;
+        crate::expenses::ensure_open(&st, &ctx, &e.data, e.imported).await?;
+        crate::ledger::hold_lease(&mut tx, &ctx, &e.data).await?;
+    }
     let done = sqlx::query(restore).bind(id).bind(ctx.id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
@@ -283,7 +276,9 @@ pub async fn restore(
 pub async fn purge(db: &PgPool) -> AppResult<u64> {
     let mut total = 0;
     for table in [
-        "DELETE FROM customers WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        // One with direct-debit mandates stays in the trash: its mandates and collections are what banks were told.
+        "DELETE FROM customers c WHERE c.deleted_at < now() - interval '30 days' \
+         AND NOT EXISTS (SELECT 1 FROM dd_mandates m WHERE m.customer_id = c.id) RETURNING id",
         // What went to a purged customer (statements, reminder letters, its portal link on WhatsApp) goes with it: a
         // backup's rows may only refer to its own records (`backup::restore` refuses the file otherwise).
         "DELETE FROM sales_emails s WHERE s.doc_kind = 'customer' \

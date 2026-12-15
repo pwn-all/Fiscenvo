@@ -363,7 +363,9 @@ async fn payroll_runs_and_settings_survive_concurrent_changes() {
         .unwrap();
     let (mut tab, url) = (ceo.clone(), format!("{base}/payroll/runs/{dec}/approve"));
     let (approved, _) = tokio::join!(tab.call("POST", &url, None), async move {
-        common::wait_blocked(db, 1, "UPDATE payroll_runs").await;
+        // Approval now locks this month's runs before checking salary coverage.
+        common::wait_blocked(db, 1, "FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE")
+            .await;
         tx.commit().await.unwrap();
     });
     assert_eq!((approved.0, approved.1["error"].as_str()), (StatusCode::CONFLICT, Some("run_changed")));
@@ -1269,4 +1271,674 @@ async fn payslips_certificates_and_provisions() {
         (StatusCode::CONFLICT, Some("employee_left")),
         "a leaver's is an experience certificate"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Through the bank (docs/PAYROLL.md "Through the bank"), against a fake bank bridge (docs/BANK-CONNECTORS.md)
+// ---------------------------------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeBank {
+    calls: Vec<(String, Value)>,
+    /// The next answers to `payroll_files` (status, body); `processing` after them.
+    sends: std::collections::VecDeque<(u16, Value)>,
+    status: Option<Value>,
+    wps_refused: bool,
+    /// The next status answer comes after the company's key version moved on (a rotation meanwhile).
+    rotate: Option<(sqlx::PgPool, String)>,
+}
+
+type Bank = std::sync::Arc<std::sync::Mutex<FakeBank>>;
+
+/// A bridge with one sandbox provider offering statements, payroll files, the WPS status and wage verification.
+async fn fake_bridge(bank: Bank) -> String {
+    use axum::Json;
+    use axum::routing::{get, post};
+    let answer = |bank: &Bank, path: &'static str| {
+        let bank = bank.clone();
+        post(move |Json(body): Json<Value>| {
+            let mut b = bank.lock().unwrap();
+            b.calls.push((path.into(), body));
+            let rotate = if path == "status" { b.rotate.take() } else { None };
+            let (status, out) = match path {
+                "payroll_files" => {
+                    b.sends.pop_front().unwrap_or((200, json!({ "status": "processing", "reference": "REF-1" })))
+                }
+                "status" => (200, b.status.clone().unwrap_or(json!({ "status": "processing", "reference": "REF-1" }))),
+                "wps_status" if b.wps_refused => {
+                    (501, json!({ "error": "not_supported", "message": "no subscription" }))
+                }
+                "wps_status" => {
+                    (200, json!({ "months": [{ "month": "2026-11", "status": "paid", "date": "2026-12-01" }] }))
+                }
+                _ => (
+                    200,
+                    json!({ "employees": [
+                    { "emirates_id": "784199012345671", "active": true, "wage": "9000.00" },
+                    { "emirates_id": "784199912345679", "unified_number": "61234567", "active": true }] }),
+                ),
+            };
+            async move {
+                if let Some((db, cid)) = rotate {
+                    sqlx::query("UPDATE companies SET key_version = key_version + 1 WHERE id = $1::uuid")
+                        .bind(cid)
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                }
+                (StatusCode::from_u16(status).unwrap(), Json(out))
+            }
+        })
+    };
+    let router = axum::Router::new()
+        .route(
+            "/v1/providers",
+            get(|| async {
+                Json(json!({ "providers": [{ "id": "demo", "name": "Demo Bank", "country": "AE", "auth": "credentials",
+                    "fields": [], "features": ["statements", "payroll_files", "wps_status", "wage_verification"], "sandbox": true }] }))
+            }),
+        )
+        .route("/v1/connections", post(|| async { Json(json!({ "status": "connected", "connection": "conn-1" })) }))
+        .route(
+            "/v1/accounts",
+            post(|| async {
+                Json(json!({ "accounts": [{ "id": "acc-aed", "name": "Current", "currency": "AED" },
+                                          { "id": "acc-usd", "name": "Dollar", "currency": "USD" }] }))
+            }),
+        )
+        .route("/v1/connections/revoke", post(|| async { Json(json!({ "ok": true })) }))
+        .route("/v1/payroll_files", answer(&bank, "payroll_files"))
+        .route("/v1/payroll_files/status", answer(&bank, "status"))
+        .route("/v1/wps_status", answer(&bank, "wps_status"))
+        .route("/v1/wage_verification", answer(&bank, "wage_verification"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+fn sent(bank: &Bank) -> Vec<Value> {
+    bank.lock().unwrap().calls.iter().filter(|c| c.0 == "payroll_files").map(|c| c.1.clone()).collect()
+}
+
+/// A company with WPS details, two employees and an approved run for `month`; returns (base, run id).
+async fn approved_run(b: &mut Browser, base: &str, month: &str) -> String {
+    let r = b.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": month }))).await;
+    let id = r["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/payroll/runs/{id}/approve"), None).await;
+    id
+}
+
+#[tokio::test]
+async fn payroll_through_the_bank() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let bank = Bank::default();
+    let mut cfg = test_config(url);
+    cfg.bank_bridge = Some(fiscenvo::bankfeeds::Bridge { url: fake_bridge(bank.clone()).await, token: "t".into() });
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@paybank.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/payroll/settings"),
+        Some(json!({ "employer_id": "1234567", "routing_code": "803320101" })),
+    )
+    .await;
+    for (name, person, eid, basic) in
+        [("Ravi Kumar", "12345678", "784-1990-1234567-1", 6000), ("Lena Haddad", "12345679", "784199012345672", 9000)]
+    {
+        let mut e = employee(name, person, "2024-01-01", basic);
+        e["emirates_id"] = json!(eid);
+        ceo.ok("POST", &format!("{base}/employees"), Some(e)).await;
+    }
+    let nov = approved_run(&mut ceo, &base, "2026-11").await;
+
+    // Nothing shows before a connection offers it.
+    let pb = format!("{base}/payroll/bank");
+    let v = ceo.ok("GET", &pb, None).await;
+    assert_eq!((v["connections"].as_array().map(Vec::len), v["features"].clone()), (Some(0), json!([])));
+    let feed = ceo.ok("POST", &format!("{base}/bank-feeds"), Some(json!({ "provider": "demo" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("POST", &format!("{base}/bank-feeds/{feed}/accounts"), None).await;
+    let v = ceo.ok("GET", &pb, None).await;
+    assert_eq!(v["connections"][0]["features"], json!(["payroll_files", "wps_status", "wage_verification"]), "{v}");
+    assert_eq!(v["features"], json!([]), "not chosen yet");
+
+    // Settings: an AED account of this connection, the employer at MOHRE.
+    let set = |c: Value, account: &str| json!({ "connection": c, "account": account, "registration_number": "c0099900011122233344", "emirates_id": "784-1985-1234567-1" });
+    let (s, e) = ceo.call("PUT", &format!("{pb}/settings"), Some(set(json!(feed), "acc-usd"))).await;
+    assert_eq!((s, e["fields"]["account"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("other_currency")));
+    let (s, e) = ceo.call("PUT", &format!("{pb}/settings"), Some(set(json!(uuid::Uuid::new_v4()), "acc-aed"))).await;
+    assert_eq!((s, e["fields"]["connection"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let v = ceo.ok("PUT", &format!("{pb}/settings"), Some(set(json!(feed), "acc-aed"))).await;
+    assert_eq!(
+        (v["settings"]["registration_number"].as_str(), v["settings"]["emirates_id"].as_str(), v["sandbox"].as_bool()),
+        (Some("C0099900011122233344"), Some("784198512345671"), Some(true))
+    );
+    assert_eq!(v["features"], json!(["payroll_files", "wps_status", "wage_verification"]));
+    // Saving the WPS details keeps the bank.
+    ceo.ok(
+        "PUT",
+        &format!("{base}/payroll/settings"),
+        Some(json!({ "employer_id": "1234567", "routing_code": "803320101" })),
+    )
+    .await;
+    assert_eq!(ceo.ok("GET", &pb, None).await["settings"]["account"], "acc-aed");
+
+    // Who may send: owners and admins in a session, or a token with the full scope.
+    let submit = |id: &str| format!("{base}/payroll/runs/{id}/bank/submit");
+    let body = json!({ "mode": "sandbox" });
+    let (mut acc, _) = join(&app, &mut ceo, &base, &format!("acc-{run}@paybank.ae"), "accountant").await;
+    let (mut viewer, _) = join(&app, &mut ceo, &base, &format!("view-{run}@paybank.ae"), "viewer").await;
+    for b in [&mut acc, &mut viewer] {
+        assert_eq!(b.call("POST", &submit(&nov), Some(body.clone())).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(b.call("GET", &pb, None).await.0, StatusCode::FORBIDDEN);
+    }
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let write = ceo
+        .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "W", "scope": "write", "expires_days": 30 })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut api = Browser::new(&app);
+    for path in [submit(&nov), format!("{pb}/wps-status"), format!("{base}/payroll/runs/{nov}/bank/status")] {
+        let mut req = api.request("POST", &path, &body.to_string(), false);
+        req.headers_mut().insert("authorization", format!("Bearer {write}").parse().unwrap());
+        let (s, e) = api.send(req).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::FORBIDDEN, Some("insufficient_scope")), "{path}");
+    }
+    // Another company never reaches this run or this connection.
+    let mut other = Browser::new(&app);
+    other.register("Omar", &format!("other-{run}@paybank.ae"), "correct horse battery staple").await;
+    let theirs = company(&mut other).await;
+    let (s, _) = other.call("POST", &submit(&nov), Some(body.clone())).await;
+    assert!(matches!(s, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{s}");
+    let (s, _) = other.call("POST", &format!("{theirs}/payroll/runs/{nov}/bank/submit"), Some(body.clone())).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, e) = other.call("PUT", &format!("{theirs}/payroll/bank/settings"), Some(set(json!(feed), "acc-aed"))).await;
+    assert_eq!((s, e["fields"]["connection"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+
+    // The confirmation must name the bank as it is; the date is today or up to 30 days ahead; drafts never go.
+    let (s, e) = ceo.call("POST", &submit(&nov), Some(json!({ "mode": "live" }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_mode_changed")));
+    let (s, e) = ceo.call("POST", &submit(&nov), Some(json!({ "mode": "sandbox", "value_date": "2020-01-01" }))).await;
+    assert_eq!((s, e["fields"]["value_date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
+    let dec = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-12" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, e) = ceo.call("POST", &submit(&dec), Some(body.clone())).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("not_approved")));
+    assert!(sent(&bank).is_empty(), "nothing left yet");
+
+    // Sent once: the file's id is the idempotency key; a second press returns it without a second instruction.
+    let f = ceo.ok("POST", &submit(&nov), Some(body.clone())).await;
+    assert_eq!(
+        (f["status"].as_str(), f["reference"].as_str(), f["sandbox"].as_bool()),
+        (Some("processing"), Some("REF-1"), Some(true))
+    );
+    let again = ceo.ok("POST", &submit(&nov), Some(body.clone())).await;
+    assert_eq!(again["id"], f["id"]);
+    let calls = sent(&bank);
+    assert_eq!(calls.len(), 1, "never a second instruction");
+    let c = &calls[0];
+    assert_eq!(
+        (c["idempotency_key"].clone(), c["account"].as_str(), c["purpose"].as_str()),
+        (f["id"].clone(), Some("acc-aed"), Some("salary"))
+    );
+    assert_eq!(c["connection"], "conn-1");
+    let sif = c["content"].as_str().unwrap();
+    assert_eq!(sif.lines().filter(|l| l.starts_with("EDR,")).count(), 2);
+    assert!(sif.lines().last().unwrap().starts_with("SCR,0000001234567,803320101,"), "{sif}");
+    assert!(c["file_name"].as_str().unwrap().ends_with(".SIF"));
+
+    // Followed: row 2 was refused by the bank, named by the run's line.
+    bank.lock().unwrap().status = Some(json!({ "status": "partial", "reference": "REF-1", "records": [
+        { "row": 1, "status": "completed" }, { "row": 2, "status": "rejected", "code": "INVALID_ACCOUNT" }] }));
+    let f = ceo.ok("POST", &format!("{base}/payroll/runs/{nov}/bank/status"), None).await;
+    assert_eq!(f["status"], "partial");
+    let r = ceo.ok("GET", &format!("{base}/payroll/runs/{nov}"), None).await;
+    assert_eq!(r["bank_file"]["records"][1]["name"], r["lines"][1]["name"]);
+    assert_eq!(r["bank_file"]["records"][1]["code"], "INVALID_ACCOUNT");
+    let n = bank.lock().unwrap().calls.len();
+    ceo.ok("POST", &format!("{base}/payroll/runs/{nov}/bank/status"), None).await;
+    assert_eq!(bank.lock().unwrap().calls.len(), n, "a final answer is not asked again");
+    // The audit log names ids only: no IBAN, amount or name.
+    let logged: Vec<String> = sqlx::query_scalar(
+        "SELECT details::text FROM audit_log WHERE company_id = $1::uuid AND action LIKE 'payroll.bank%'",
+    )
+    .bind(base.trim_start_matches("/api/companies/"))
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(
+        !logged.is_empty() && logged.iter().all(|d| !d.contains("AE07") && !d.contains("8500") && !d.contains("Ravi")),
+        "{logged:?}"
+    );
+
+    // No answer: sent and unknown. Sending again asks the bank first, which has it: nothing goes a second time.
+    let oct = approved_run(&mut ceo, &base, "2026-10").await;
+    bank.lock().unwrap().sends.push_back((502, json!({ "error": "provider_unavailable", "message": "timeout" })));
+    let f = ceo.ok("POST", &submit(&oct), Some(body.clone())).await;
+    assert_eq!(f["status"], "unknown");
+    let n = sent(&bank).len();
+    bank.lock().unwrap().status = Some(json!({ "status": "processing", "reference": "REF-2" }));
+    let f2 = ceo.ok("POST", &submit(&oct), Some(body.clone())).await;
+    assert_eq!((f2["id"].clone(), f2["status"].as_str(), sent(&bank).len()), (f["id"].clone(), Some("processing"), n));
+    let asked = bank.lock().unwrap().calls.iter().rev().find(|c| c.0 == "status").unwrap().1.clone();
+    assert_eq!(asked["idempotency_key"], f["id"]);
+
+    // Refused: nothing paid, and a new file is a new instruction.
+    let sep = approved_run(&mut ceo, &base, "2026-09").await;
+    bank.lock().unwrap().sends.push_back((400, json!({ "error": "invalid_request", "message": "content" })));
+    let f = ceo.ok("POST", &submit(&sep), Some(body.clone())).await;
+    assert_eq!((f["status"].as_str(), f["code"].as_str()), (Some("rejected"), Some("bank_invalid_request")));
+    let f2 = ceo.ok("POST", &submit(&sep), Some(body.clone())).await;
+    assert_ne!(f2["id"], f["id"]);
+    assert_eq!(f2["status"], "processing");
+
+    // The bank has nothing under the key: too soon after it was sent to be sure, then the same file under the same key.
+    let jul = approved_run(&mut ceo, &base, "2026-07").await;
+    bank.lock().unwrap().sends.push_back((502, json!({ "error": "provider_unavailable", "message": "timeout" })));
+    let f = ceo.ok("POST", &submit(&jul), Some(body.clone())).await;
+    assert_eq!(f["status"], "unknown");
+    bank.lock().unwrap().status = Some(json!({ "status": "not_found", "reference": "REF-3" }));
+    let n = sent(&bank).len();
+    let (s, e) = ceo.call("POST", &submit(&jul), Some(body.clone())).await;
+    assert_eq!((s, e["error"].as_str(), sent(&bank).len()), (StatusCode::CONFLICT, Some("bank_file_unconfirmed"), n));
+    let earlier = "UPDATE payroll_bank_files SET sent_at = now() - interval '20 minutes' WHERE run_id = $1::uuid";
+    sqlx::query(earlier).bind(&jul).execute(&db).await.unwrap();
+    // A copy the bank refuses leaves the file as it was: the refusal may answer a duplicate of a first one it paid.
+    bank.lock().unwrap().sends.push_back((400, json!({ "error": "invalid_request", "message": "duplicate" })));
+    let (s, e) = ceo.call("POST", &submit(&jul), Some(body.clone())).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bank_invalid_request")));
+    assert_eq!(ceo.ok("GET", &format!("{base}/payroll/runs/{jul}"), None).await["bank_file"]["status"], "unknown");
+    let refused: Vec<Value> = sqlx::query_scalar(
+        "SELECT details FROM audit_log WHERE action = 'payroll.bank_file_sent' AND details->>'refused' IS NOT NULL \
+         AND details->>'run_id' = $1",
+    )
+    .bind(&jul)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        refused,
+        [json!({ "run_id": jul, "file_id": f["id"], "status": "unknown", "refused": "bank_invalid_request" })],
+        "the refused copy is audited"
+    );
+    let (s, e) = ceo.call("POST", &submit(&jul), Some(body.clone())).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_unconfirmed")), "just sent again");
+    sqlx::query(earlier).bind(&jul).execute(&db).await.unwrap();
+    let f2 = ceo.ok("POST", &submit(&jul), Some(body.clone())).await;
+    assert_eq!((f2["id"].clone(), f2["status"].as_str()), (f["id"].clone(), Some("processing")));
+    let copies: Vec<Value> = sent(&bank).into_iter().filter(|c| c["idempotency_key"] == f["id"]).collect();
+    assert_eq!(copies.len(), 3, "the first, the refused copy and the one taken");
+    assert!(copies.iter().all(|c| c["content"] == copies[0]["content"]), "exactly the same file");
+
+    // Paid by hand while the bank's answer is unknown: never sent again (the bank might pay it twice).
+    let aug = approved_run(&mut ceo, &base, "2026-08").await;
+    bank.lock().unwrap().sends.push_back((502, json!({ "error": "provider_unavailable", "message": "timeout" })));
+    assert_eq!(ceo.ok("POST", &submit(&aug), Some(body.clone())).await["status"], "unknown");
+    ceo.ok("POST", &format!("{base}/payroll/runs/{aug}/paid"), Some(json!({ "date": "2026-09-01" }))).await;
+    let n = sent(&bank).len();
+    let (s, e) = ceo.call("POST", &submit(&aug), Some(body.clone())).await;
+    assert_eq!((s, e["error"].as_str(), sent(&bank).len()), (StatusCode::CONFLICT, Some("not_approved"), n));
+
+    // Automation asks about files the bank has not finished with, never sends one.
+    sqlx::query("UPDATE payroll_bank_files SET updated_at = now() - interval '20 minutes' WHERE run_id = $1::uuid")
+        .bind(&oct)
+        .execute(&db)
+        .await
+        .unwrap();
+    bank.lock().unwrap().status = Some(json!({ "status": "completed", "reference": "REF-1" }));
+    let before = sent(&bank).len();
+    let auto = ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(auto["payroll_bank"]["checked"], 1, "{auto}");
+    assert_eq!(sent(&bank).len(), before);
+    assert_eq!(ceo.ok("GET", &format!("{base}/payroll/runs/{oct}"), None).await["bank_file"]["status"], "completed");
+
+    // The ministry: the WPS status in the WPS monitor, its worker list against the employees.
+    let v = ceo.ok("POST", &format!("{pb}/wps-status"), None).await;
+    assert_eq!(v["wps_status"]["months"][0]["status"], "paid");
+    let c = bank.lock().unwrap().calls.iter().rev().find(|c| c.0 == "wps_status").unwrap().1.clone();
+    assert_eq!(
+        (c["registration_number"].as_str(), c["emirates_id"].as_str()),
+        (Some("C0099900011122233344"), Some("784198512345671"))
+    );
+    let wps = ceo.ok("GET", &format!("{base}/payroll/wps-compliance?year=2026"), None).await;
+    assert_eq!(wps["months"][10]["ministry"]["status"], "paid", "{wps}");
+    let v = ceo.ok("POST", &format!("{pb}/employees"), None).await;
+    let kinds: Vec<(&str, Option<&str>)> = v["wage_check"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["kind"].as_str().unwrap(), i["name"].as_str()))
+        .collect();
+    assert_eq!(kinds, [("wage", Some("Ravi Kumar")), ("missing", None), ("extra", Some("Lena Haddad"))], "{v}");
+
+    // A bank that turns a service off for this client: refused once, then hidden.
+    bank.lock().unwrap().wps_refused = true;
+    let (s, e) = ceo.call("POST", &format!("{pb}/wps-status"), None).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_not_supported")));
+    let v = ceo.ok("GET", &pb, None).await;
+    assert_eq!(v["features"], json!(["payroll_files", "wage_verification"]));
+    let n = bank.lock().unwrap().calls.len();
+    let (s, e) = ceo.call("POST", &format!("{pb}/wps-status"), None).await;
+    assert_eq!(
+        (s, e["error"].as_str(), bank.lock().unwrap().calls.len()),
+        (StatusCode::CONFLICT, Some("not_supported"), n)
+    );
+    // Loading the accounts again asks the bank again.
+    ceo.ok("POST", &format!("{base}/bank-feeds/{feed}/accounts"), None).await;
+    assert!(ceo.ok("GET", &pb, None).await["features"].as_array().unwrap().contains(&json!("wps_status")));
+}
+
+/// A leaver's last month is paid once, whichever is approved first: an AED 6,000 employee leaving on 15 April whose
+/// approved settlement pays 15 salary days (AED 3,000) cannot be paid them again by April's run, which leaves them out
+/// once created again; days April's approved run already paid cannot be paid again by a settlement.
+#[tokio::test]
+async fn a_leavers_last_month_is_paid_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("once-{run}@payroll.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    let rami =
+        ceo.ok("POST", &p("employees"), Some(person("Rami", "301", "IN", "2024-01-01", "4000", "2000", None))).await;
+    let sara =
+        ceo.ok("POST", &p("employees"), Some(person("Sara", "302", "IN", "2024-01-01", "4000", "2000", None))).await;
+    let settle = |e: &Value, days: u32| json!({ "employee_id": e["id"], "last_day": "2026-04-15", "reason": "resignation", "leave_days": "0", "salary_days": days });
+    let april = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-04" }))).await;
+    // A partial settlement for a mid-month joiner leaves only the earlier five days on payroll.
+    let ali =
+        ceo.ok("POST", &p("employees"), Some(person("Ali", "303", "IN", "2026-04-06", "4000", "2000", None))).await;
+    assert_eq!(
+        ceo.call("POST", &p("payroll/settlements"), Some(settle(&ali, 11))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let partial = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&ali, 5))).await;
+    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", partial["id"].as_str().unwrap())), None).await;
+    // Rami's settlement pays his 15 days of April: 6,000 × 15 / 30.
+    let rs = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&rami, 15))).await;
+    assert_eq!(dec(&rs["settlement"]["salary"]), Decimal::from(3000));
+    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", rs["id"].as_str().unwrap())), None).await;
+    let (status, err) =
+        ceo.call("POST", &p(&format!("payroll/runs/{}/approve", april["id"].as_str().unwrap())), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("salary_paid_by_settlement")), "{err}");
+    // Sara's draft settlement would pay her 15 days too; April's run, made again, leaves Rami out and pays her.
+    let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&sara, 15))).await;
+    assert!(
+        ceo.call("DELETE", &p(&format!("payroll/runs/{}", april["id"].as_str().unwrap())), None).await.0.is_success()
+    );
+    let april = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-04" }))).await;
+    let lines = april["lines"].as_array().unwrap();
+    assert!(lines.iter().all(|l| l["employee_id"] != rami["id"]), "{april}");
+    assert_eq!(dec(&line_of(&april, &sara).1["fixed_paid"]), Decimal::from(6000));
+    assert_eq!(dec(&line_of(&april, &ali).1["fixed_paid"]), Decimal::from(1000));
+    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", april["id"].as_str().unwrap())), None).await;
+    let (status, err) =
+        ceo.call("POST", &p(&format!("payroll/runs/{}/approve", ss["id"].as_str().unwrap())), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("salary_paid_by_run")), "{err}");
+    assert!(ceo.call("DELETE", &p(&format!("payroll/runs/{}", ss["id"].as_str().unwrap())), None).await.0.is_success());
+    let (status, err) = ceo.call("POST", &p("payroll/settlements"), Some(settle(&sara, 1))).await;
+    assert_eq!(
+        (status, err["fields"]["salary_days"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("paid_by_run")),
+        "April's run paid her whole month"
+    );
+    let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&sara, 0))).await;
+    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", ss["id"].as_str().unwrap())), None).await;
+    // Rami's April salary was paid once: by his settlement.
+    let runs = ceo.ok("GET", &p("payroll/runs"), None).await;
+    assert_eq!(runs.as_array().unwrap().iter().filter(|r| r["status"] == "approved").count(), 4, "{runs}");
+}
+
+/// Connects the fake bank (provider `demo`) and chooses it, with its AED account, for salary files; returns the
+/// connection's id.
+async fn connect_bank(ceo: &mut Browser, base: &str) -> String {
+    let feed = ceo.ok("POST", &format!("{base}/bank-feeds"), Some(json!({ "provider": "demo" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("POST", &format!("{base}/bank-feeds/{feed}/accounts"), None).await;
+    let set = json!({ "connection": feed, "account": "acc-aed", "registration_number": "c0099900011122233344",
+                      "emirates_id": "784-1985-1234567-1" });
+    ceo.ok("PUT", &format!("{base}/payroll/bank/settings"), Some(set)).await;
+    feed
+}
+
+/// A company paying two employees through the fake bank.
+struct Wps {
+    db: sqlx::PgPool,
+    bank: Bank,
+    ceo: Browser,
+    base: String,
+    cid: String,
+    feed: String,
+}
+
+const PW: &str = "correct horse battery staple";
+
+impl Wps {
+    async fn new() -> Option<Self> {
+        let url = std::env::var("DATABASE_URL_TEST").ok()?;
+        let db = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let bank = Bank::default();
+        let mut cfg = test_config(url);
+        cfg.bank_bridge = Some(fiscenvo::bankfeeds::Bridge { url: fake_bridge(bank.clone()).await, token: "t".into() });
+        let app = app(AppState::new(db.clone(), cfg));
+        let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+        let mut ceo = Browser::new(&app);
+        ceo.register("Aisha", &format!("wps-{run}@paybank.ae"), PW).await;
+        let base = company(&mut ceo).await;
+        let cid = base.rsplit('/').next().unwrap().to_string();
+        let wps = json!({ "employer_id": "1234567", "routing_code": "803320101" });
+        ceo.ok("PUT", &format!("{base}/payroll/settings"), Some(wps)).await;
+        for (name, person, basic) in [("Ravi Kumar", "12345678", 6000), ("Lena Haddad", "12345679", 9000)] {
+            ceo.ok("POST", &format!("{base}/employees"), Some(employee(name, person, "2024-01-01", basic))).await;
+        }
+        let feed = connect_bank(&mut ceo, &base).await;
+        Some(Self { db, bank, ceo, base, cid, feed })
+    }
+
+    fn runs(&self, rest: &str) -> String {
+        format!("{}/payroll/runs/{rest}", self.base)
+    }
+
+    /// The last status question to the bank.
+    fn asked(&self) -> Value {
+        self.bank.lock().unwrap().calls.iter().rev().find(|c| c.0 == "status").unwrap().1.clone()
+    }
+
+    /// Sends the run to the bank, whose answer is lost: the file stays `unknown`.
+    async fn lost(&mut self, run: &str) -> Value {
+        let lost = (502, json!({ "error": "provider_unavailable", "message": "timeout" }));
+        self.bank.lock().unwrap().sends.push_back(lost);
+        let f = self.ceo.ok("POST", &self.runs(&format!("{run}/bank/submit")), Some(sandbox())).await;
+        assert_eq!(f["status"], "unknown");
+        f
+    }
+}
+
+fn sandbox() -> Value {
+    json!({ "mode": "sandbox" })
+}
+
+/// WPS pays a UAE account (or an exchange house's card): a foreign IBAN, valid as it is, is no WPS account.
+#[tokio::test]
+async fn wps_pays_uae_accounts_only() {
+    let Some(mut w) = Wps::new().await else { return };
+    let mut abroad = employee("Hans Weber", "12345680", "2024-01-01", 7000);
+    abroad["iban"] = json!("DE89370400440532013000");
+    let (s, e) = w.ceo.call("POST", &format!("{}/employees", w.base), Some(abroad.clone())).await;
+    assert_eq!((s, e["fields"]["iban"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_iban")));
+    abroad["iban"] = json!("1234567890123456");
+    w.ceo.ok("POST", &format!("{}/employees", w.base), Some(abroad)).await;
+}
+
+/// The WPS file and the bank are two ways of paying a run, never both: a run whose file was downloaded is not sent
+/// through the bank (nor one downloaded before runs kept that record), and a run the bank has gives no file.
+#[tokio::test]
+async fn wps_file_or_bank_never_both() {
+    let Some(mut w) = Wps::new().await else { return };
+    let nov = approved_run(&mut w.ceo, &w.base, "2026-11").await;
+    w.ceo.ok("GET", &w.runs(&format!("{nov}/sif")), None).await;
+    assert!(w.ceo.ok("GET", &w.runs(&nov), None).await["sif_at"].is_string());
+    let (s, e) = w.ceo.call("POST", &w.runs(&format!("{nov}/bank/submit")), Some(sandbox())).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("sif_downloaded")));
+    // Downloaded before runs kept that record: the audit log tells.
+    let jun = approved_run(&mut w.ceo, &w.base, "2026-06").await;
+    sqlx::query(
+        "INSERT INTO audit_log (company_id, action, details) \
+         VALUES ($1::uuid, 'payroll.sif_created', jsonb_build_object('run_id', $2::text))",
+    )
+    .bind(&w.cid)
+    .bind(&jun)
+    .execute(&w.db)
+    .await
+    .unwrap();
+    let (s, e) = w.ceo.call("POST", &w.runs(&format!("{jun}/bank/submit")), Some(sandbox())).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("sif_downloaded")));
+    assert!(sent(&w.bank).is_empty());
+    // The bank first: no WPS file.
+    let oct = approved_run(&mut w.ceo, &w.base, "2026-10").await;
+    assert_eq!(w.ceo.ok("POST", &w.runs(&format!("{oct}/bank/submit")), Some(sandbox())).await["status"], "processing");
+    let (s, e) = w.ceo.call("GET", &w.runs(&format!("{oct}/sif")), None).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_sent")));
+}
+
+/// A payment recorded, by hand or by a bank line, while a bank call holds the run (its lease) waits for it.
+#[tokio::test]
+async fn payment_waits_for_a_bank_call() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = w.base.clone();
+    let sep = approved_run(&mut w.ceo, &base, "2026-09").await;
+    let key = format!("payroll-bank:{sep}");
+    sqlx::query(
+        "INSERT INTO job_leases (key, until, owner) VALUES ($1, now() + interval '1 minute', gen_random_uuid())",
+    )
+    .bind(&key)
+    .execute(&w.db)
+    .await
+    .unwrap();
+    let (s, e) = w.ceo.call("POST", &w.runs(&format!("{sep}/paid")), Some(json!({ "date": "2026-10-01" }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_busy")));
+    let acc = w.ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Salaries" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let net = w.ceo.ok("GET", &w.runs(&sep), None).await["totals"]["net"].as_str().unwrap().to_string();
+    let csv = format!("Date,Description,Amount\n2026-10-01,WPS SALARIES SEP,-{net}\n");
+    let import = json!({ "content": csv, "filename": "s.csv" });
+    w.ceo.ok("POST", &format!("{base}/bank/accounts/{acc}/import"), Some(import)).await;
+    let line = w.ceo.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (matching, pay) =
+        (format!("{base}/bank/transactions/{line}/match"), json!({ "links": [{ "kind": "payroll_run", "id": sep }] }));
+    let (s, e) = w.ceo.call("POST", &matching, Some(pay.clone())).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_busy")), "{e}");
+    sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(&key).execute(&w.db).await.unwrap();
+    w.ceo.ok("POST", &matching, Some(pay)).await;
+    assert_eq!(w.ceo.ok("GET", &w.runs(&sep), None).await["status"], "paid");
+}
+
+/// A key rotation while the bank answers: nothing is written with the old key, the file is asked about again later.
+#[tokio::test]
+async fn bank_answer_never_written_over_a_key_rotation() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = w.base.clone();
+    let aug = approved_run(&mut w.ceo, &base, "2026-08").await;
+    w.lost(&aug).await;
+    let version: i32 = sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1::uuid")
+        .bind(&w.cid)
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+    w.bank.lock().unwrap().rotate = Some((w.db.clone(), w.cid.clone()));
+    let (s, e) = w.ceo.call("POST", &w.runs(&format!("{aug}/bank/status")), None).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("key_rotated")));
+    sqlx::query("UPDATE companies SET key_version = $2 WHERE id = $1::uuid")
+        .bind(&w.cid)
+        .bind(version)
+        .execute(&w.db)
+        .await
+        .unwrap();
+    assert_eq!(w.ceo.ok("GET", &w.runs(&aug), None).await["bank_file"]["status"], "unknown");
+}
+
+/// The bank connected again: a file sent before goes on under its own key through the new connection, and the bank's
+/// answer that changes its status is audited.
+#[tokio::test]
+async fn bank_file_through_a_new_connection() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = w.base.clone();
+    let aug = approved_run(&mut w.ceo, &base, "2026-08").await;
+    let first = w.lost(&aug).await;
+    let gone = w.ceo.call("DELETE", &format!("{base}/bank-feeds/{}", w.feed), None).await.0;
+    assert!(gone.is_success(), "{gone}");
+    connect_bank(&mut w.ceo, &base).await;
+    w.bank.lock().unwrap().status = Some(json!({ "status": "processing", "reference": "REF-8" }));
+    assert_eq!(w.ceo.ok("POST", &w.runs(&format!("{aug}/bank/status")), None).await["status"], "processing");
+    assert_eq!(w.asked()["idempotency_key"], first["id"]);
+    let logged: Vec<Value> = sqlx::query_scalar(
+        "SELECT details FROM audit_log WHERE company_id = $1::uuid AND action = 'payroll.bank_file_status'",
+    )
+    .bind(&w.cid)
+    .fetch_all(&w.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        logged,
+        [json!({ "run_id": aug, "file_id": first["id"], "status": "processing", "from": "unknown" })],
+        "the bank's answer that changed it, ids and status words only"
+    );
+}
+
+/// Restored from a backup: a file is asked about under the key the bank knows (its old id), and a run the bank does
+/// not have counts as downloaded (the record of that stayed on the old server, in its audit log).
+#[tokio::test]
+async fn restored_bank_files_keep_their_keys() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = w.base.clone();
+    let jul = approved_run(&mut w.ceo, &base, "2026-07").await;
+    let sent_jul = w.lost(&jul).await;
+    let may = approved_run(&mut w.ceo, &base, "2026-05").await;
+    let copy = company(&mut w.ceo).await;
+    common::backup_into(&mut w.ceo, &base, &copy, PW).await;
+    connect_bank(&mut w.ceo, &copy).await;
+    let list = w.ceo.ok("GET", &format!("{copy}/payroll/runs"), None).await;
+    let id_of = |month: &str| {
+        list.as_array().unwrap().iter().find(|r| r["month"] == month).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let restored = id_of("2026-07");
+    assert_ne!(restored, jul);
+    w.bank.lock().unwrap().status = Some(json!({ "status": "processing", "reference": "REF-7" }));
+    let again = w.ceo.ok("POST", &format!("{copy}/payroll/runs/{restored}/bank/status"), None).await;
+    assert_eq!(again["status"], "processing", "{again}");
+    assert_eq!(w.asked()["idempotency_key"], sent_jul["id"], "the key the bank knows");
+    let (s, e) =
+        w.ceo.call("POST", &format!("{copy}/payroll/runs/{}/bank/submit", id_of("2026-05")), Some(sandbox())).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("sif_downloaded")));
+    assert_eq!(w.ceo.ok("POST", &w.runs(&format!("{may}/bank/submit")), Some(sandbox())).await["status"], "processing");
 }

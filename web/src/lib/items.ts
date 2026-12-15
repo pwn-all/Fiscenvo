@@ -40,6 +40,11 @@ export type ItemData = {
 	/** Outside the Tax Refunds for Tourists Scheme: a tax-free tag does not count it. */
 	tourist_refund_excluded?: boolean;
 	/** Custom fields (docs/CUSTOMIZATION.md). */
+	/** Income account its sales post to, expense account of its purchase-order bills (B116); none: the defaults. */
+	sales_account?: string | null;
+	purchase_account?: string | null;
+	/** Tracking dimension values its lines take by default (B115). */
+	dims?: Record<string, string>;
 	custom_fields?: Record<string, unknown>;
 };
 export type Tracking = 'none' | 'batch' | 'serial';

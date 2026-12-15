@@ -35,6 +35,9 @@ pub const ROTATED: &[Rotated] = &[Rotated {
 #[serde(default)]
 pub struct SupplierData {
     pub name: String,
+    /// Tracking dimension values its bills take when they name none (B115).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
     pub trn: Option<String>,
     pub email: Option<String>,
     pub country: String,
@@ -512,6 +515,7 @@ async fn create(
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     crate::custom_fields::check(&st, &ctx, "supplier", None, &mut data.custom_fields).await?;
     // One profile per supplier: two creations at once would both pass the lookup below.
     let lease = locked(&st, &ctx).await?;
@@ -555,6 +559,7 @@ async fn update(
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     let lease = locked(&st, &ctx).await?;
     let done = async {
         let old = load(&st, &ctx, id).await?;

@@ -430,6 +430,10 @@ async fn exchange_differences() {
     assert_eq!(effect(&mut owner).await, "7.50", "the open invoice only");
     owner.ok("POST", &format!("{line}/categorise"), Some(json!({ "account": "3000" }))).await;
     assert_eq!(effect(&mut owner).await, "11.25", "and the 500 dollars in the books, at 3.68 instead of 3.6725");
+    // A new rate of the account is for lines categorised from now on: the run restates the line from its 3.6725.
+    let account = format!("{base}/bank/accounts/{}", dollars["id"].as_str().unwrap());
+    owner.ok("PUT", &account, Some(json!({ "name": "Dollars", "currency": "USD", "exchange_rate": "3.70" }))).await;
+    assert_eq!(effect(&mut owner).await, "11.25", "the run's figures stay as they were");
     owner.ok("POST", &format!("{line}/reset"), None).await;
     assert_eq!(effect(&mut owner).await, "7.50");
     let pay = format!("{base}/invoices/{}/payments", inv["id"].as_str().unwrap());
@@ -537,4 +541,53 @@ async fn exchange_differences() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
     let made = owner.ok("POST", &runs, Some(json!({ "date": "2026-12-12", "rates": { "USD": "3.6725" } }))).await;
     owner.ok("DELETE", &format!("{runs}/{}", made["id"].as_str().unwrap()), None).await;
+}
+
+/// B063: the first revaluation of a company whose only foreign-currency balance is a bank account (USD 1,000
+/// categorised at 3.60) restates it at 3.70, AED 100.00 gained; before that run the period-end checklist asks for it.
+#[tokio::test]
+async fn the_first_revaluation_restates_a_bank_only_currency() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = Browser::new(&app);
+    owner.register("Aisha", &format!("fxbank-{run}@falcon.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let dollars = owner
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Dollars", "currency": "USD", "exchange_rate": "3.60" })),
+        )
+        .await;
+    let id = dollars["id"].as_str().unwrap();
+    let statement = json!({ "content": "Date,Description,Amount\n2026-11-20,WIRE IN,1000.00\n" });
+    owner.ok("POST", &format!("{base}/bank/accounts/{id}/import"), Some(statement)).await;
+    let lines = owner.ok("GET", &format!("{base}/bank/transactions?account_id={id}"), None).await;
+    let line = format!("{base}/bank/transactions/{}", lines["items"][0]["id"].as_str().unwrap());
+    owner.ok("POST", &format!("{line}/categorise"), Some(json!({ "account": "3000" }))).await;
+    let close = owner.ok("GET", &format!("{base}/close/2026-11-30"), None).await;
+    let check = close["checks"].as_array().unwrap().iter().find(|c| c["key"] == "fx_not_revalued").cloned();
+    assert_eq!(check.map(|c| c["count"].clone()), Some(json!(1)), "{close}");
+    let runs = format!("{base}/ledger/fx-revaluations");
+    let made = owner.ok("POST", &runs, Some(json!({ "date": "2026-11-30", "rates": { "USD": "3.70" } }))).await;
+    assert_eq!(
+        (made["rates"]["USD"].as_str(), made["effect"]["USD"].as_str()),
+        (Some("3.70"), Some("100.00")),
+        "{made}"
+    );
 }

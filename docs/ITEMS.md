@@ -9,6 +9,11 @@ orders. Items can be tracked by batch (with expiry dates, first expiry first out
 sold as kits, assembled from a bill of materials, and carry landed costs (freight, duty, insurance,
 clearing). Average costs are kept for the whole company or, from a chosen date, per location.
 
+An item can name its **sales account** (the income account its invoice lines post to, else 4000 Sales), its
+**purchase account** (the expense account of purchase-order bills for it when it is not stock-tracked) and default
+**tracking dimension** values; a stock location can name default values too, which the till's sales and the location's
+stock adjustments take, and each line's cost of sales posts in its line's values ([DIMENSIONS.md](DIMENSIONS.md)).
+
 Code: `backend/src/items.rs` (catalogue, movements, valuation), `backend/src/inventory.rs`
 (locations, bins, transfers, counts, reorder, valuation report, options), `backend/src/lots.rs` (batches,
 serials, bins, first expiry first out, expiry alerts, traces, scanning), `backend/src/assembly.rs` (kits,

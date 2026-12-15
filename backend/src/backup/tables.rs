@@ -11,6 +11,10 @@ use super::archive::Excluded;
 use crate::error::AppResult;
 use crate::registry;
 
+/// Tables whose row id is the idempotency key the bank knows an instruction by: a restore gives the row a new id and
+/// keeps the old one as the key (`data.key`), so the bank is asked about, and sent, the same instruction.
+pub const KEYED: &[&str] = &["virtual_accounts", "payroll_bank_files"];
+
 /// Company tables in the backup and the module their rows are counted under. The import order follows the
 /// foreign keys (`import_order`), not this list.
 pub const EXPORTED: &[(&str, &str)] = &[
@@ -27,6 +31,9 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("price_lists", "sales"),
     ("forecast_items", "ledger"),
     ("forecast_settings", "ledger"),
+    ("dd_settings", "sales"),
+    ("dd_mandates", "sales"),
+    ("dd_collections", "sales"),
     ("expenses", "purchases"),
     ("expense_files", "purchases"),
     ("purchase_orders", "purchases"),
@@ -67,6 +74,8 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("bank_facilities", "bank"),
     ("cheque_books", "bank"),
     ("cheques", "bank"),
+    ("iban_checks", "bank"),
+    ("virtual_accounts", "bank"),
     ("items", "items"),
     ("stock_locations", "items"),
     ("stock_movements", "items"),
@@ -77,6 +86,8 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("inventory_settings", "items"),
     ("employees", "payroll"),
     ("payroll_runs", "payroll"),
+    // A restored run keeps the files already with its bank, so it is never sent to the bank a second time.
+    ("payroll_bank_files", "payroll"),
     ("employee_loans", "payroll"),
     ("employee_certificates", "people"),
     ("attendance_settings", "attendance"),

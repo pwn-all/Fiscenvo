@@ -460,6 +460,8 @@ const FIXED: &[(&str, &str)] = &[
     ("screening/hits/", "00000000-0000-0000-0000-000000000000"),
     // A retention release or write-off of an invoice (B151): none on the seeded invoice, so any id is not found.
     ("invoices/{id}/retention/", "00000000-0000-0000-0000-000000000000"),
+    // An account's sub-type (B114): the bank account every chart has.
+    ("ledger/accounts/", "1010"),
 ];
 
 /// Record kinds this sweep cannot create without an outside service (a bank bridge, Twilio, a CRM, a
@@ -488,6 +490,9 @@ pub const UNSEEDED: &[&str] = &[
     "stock/landed-costs/",
     // A voluntary disclosure needs a filed return (tests/fta_gaps.rs checks its cross-company access).
     "disclosures/",
+    // Direct debits need a bank bridge (tests/direct_debits.rs checks another company's ids).
+    "direct-debits/collections/",
+    "direct-debits/mandates/",
 ];
 
 /// Every key the routes need (`route_inventory` checks this list against the source).
@@ -530,6 +535,9 @@ pub const KEYS: &[&str] = &[
     "custom-reports/",
     "customers/",
     "delivery-notes/",
+    "dimensions/",
+    "direct-debits/collections/",
+    "direct-debits/mandates/",
     "disclosures/",
     "do-not-call/",
     "documents/",
@@ -560,6 +568,7 @@ pub const KEYS: &[&str] = &[
     "invoices/{id}/write-offs/",
     "items/",
     "price-lists/",
+    "ledger/accounts/",
     "ledger/leases/",
     "ledger/fixed-assets/",
     "ledger/fx-revaluations/",
@@ -765,6 +774,14 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
         json!({ "customer_ids": [cust], "filter": "all", "from": "2026-11-01", "until": "2026-12-31", "type": "activity",
                 "message": format!("{m} run") })
     );
+    // A virtual account needs a bank bridge, which this world has not: its bodies are swept all the same (refused, never
+    // a server error; docs/VIRTUAL-ACCOUNTS.md).
+    bodies.push(("POST", format!("customers/{cust}/virtual-account"), json!({ "bank_account_id": cust })));
+    bodies.push((
+        "POST",
+        format!("customers/{cust}/virtual-account/statement"),
+        json!({ "from": "2026-12-01", "to": "2026-12-01", "save": true }),
+    ));
     b.ok("POST", &url(&format!("invoices/{inv}/whatsapp")), None).await; // no body
     let pause = json!({ "pause": { "until": "2027-01-31", "reason": format!("{m} disputed") } });
     b.ok("PUT", &url(&format!("invoices/{inv}/reminders")), Some(pause.clone())).await;
@@ -943,6 +960,10 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     let budget =
         post!("budgets", json!({ "name": format!("{m} plan"), "start": "2026-01-01", "from_actuals_percent": "10" }));
     ids.insert("budgets/".into(), id_of(&budget));
+    // A tracking dimension (B115): another company's id answers 404 on its update and its reports.
+    let dimension =
+        post!("dimensions", json!({ "name": format!("{m} branch"), "values": [{ "name": format!("{m} Dubai") }] }));
+    ids.insert("dimensions/".into(), id_of(&dimension));
     let acc = post!(
         "bank/accounts",
         json!({ "name": format!("{m} current"), "iban": "AE950210000000693123456", "bic": "NBADAEAA", "opening_balance": "1000" })
@@ -984,17 +1005,19 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
                 "date": "2026-10-01", "cheque_date": "2026-12-31", "security": true })
     );
     ids.insert("cheques/".into(), id_of(&cheque));
-    // A bill to pay from the supplier profile with an IBAN.
+    // A bill to pay from the supplier profile with an IBAN: due ahead of today (a payment date already passed is a
+    // purchase paid then) and paid in a batch executed from today on.
+    let ahead = |days| (fiscenvo::invoices::today() + time::Duration::days(days)).to_string();
     let bill = post!(
         "expenses",
         json!({ "date": "2026-11-21", "supplier_name": format!("{m} Gulf Paper"), "supplier_trn": "100222333444003",
                 "document_number": "GP-1", "description": format!("{m} paper"), "category": "office", "currency": "AED",
-                "net_amount": "200", "vat_amount": "10", "treatment": "standard", "paid_at": "2026-12-28",
+                "net_amount": "200", "vat_amount": "10", "treatment": "standard", "paid_at": ahead(14),
                 "payment_method": "bank_transfer" })
     );
     let batch = post!(
         "payment-batches",
-        json!({ "account_id": acc, "expense_ids": [id_of(&bill)], "execution_date": "2026-12-20" })
+        json!({ "account_id": acc, "expense_ids": [id_of(&bill)], "execution_date": ahead(6) })
     );
     ids.insert("payment-batches/".into(), id_of(&batch));
 
@@ -1698,6 +1721,7 @@ async fn api_token_scopes() {
         "correct",
         "reissue",
         "peppol-check",
+        "iban-check",
     ];
     let settings_put =
         ["", "logo", "einvoicing", "tax-settings", "ct-profile", "payment-settings", "filing-provider", "ai"];
@@ -1718,8 +1742,14 @@ async fn api_token_scopes() {
                     || t.starts_with("pos/")
                     || t == "pos"
                     || t == "inbox"
-                    || t == "hooks"))
-            || (r.method == "PUT" && (settings_put.contains(&t) || last == "settings"));
+                    || t == "hooks"
+                    // Payroll through the bank calls the bank (docs/PAYROLL.md "Through the bank").
+                    || (t.starts_with("payroll/") && t.split('/').any(|s| s == "bank"))))
+            // Direct debits register mandates with banks and collect money (docs/DIRECT-DEBITS.md).
+            || (t.starts_with("direct-debits") && r.method != "GET")
+            || (r.method == "PUT" && (settings_put.contains(&t) || last == "settings"))
+            // A customer's virtual account is opened and closed at the bank.
+            || (r.method == "POST" && t.starts_with("customers/") && t.contains("/virtual-account"));
         let path = seeded.ids.fill(&r.path, &cid).unwrap();
         if n % 300 == 0 {
             // Each token may make 600 requests a minute; this sweep makes more.
@@ -2155,6 +2185,12 @@ async fn query_parameters() {
         "q=%27%20OR%201%3D1--&search=%22%3B%20DROP%20TABLE%20x%3B--&sort=;drop&order=1;--&status=%00&kind=..%2F..%2Fetc&format=..%2F..%2Fetc%2Fpasswd",
         "q=%00&account=%E2%80%AE&customer=%F0%9F%98%80&number=%c0%ae%c0%ae&notices=maybe&lang=zz&currency=XXXX",
         &format!("q={}&payouts=%27%20OR%201%3D1--", "a".repeat(20_000)),
+        // Financial statements (B113): columns over three centuries, twelve periods of three centuries back.
+        "kind=balance_sheet&columns=month&from=1900-01-01&to=2199-12-31&count=%00",
+        "kind=cash_flow&compare=previous_period&count=12&from=1900-01-02&to=2199-12-31",
+        // Tracking dimension filters (B115): not a dimension, another's value, an unknown report.
+        "dimension=%27%20OR%201%3D1--&value=none&report=%00",
+        "dimension=00000000-0000-0000-0000-000000000000&value=..%2F..%2Fx&report=bs",
     ];
     let mut fails = Failures::default();
     let mut n = 0;

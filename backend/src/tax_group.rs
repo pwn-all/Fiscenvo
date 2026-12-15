@@ -73,6 +73,9 @@ pub struct GroupFiling {
     /// Member → pre-grouping losses still unused after the period.
     pub balances: BTreeMap<Uuid, Decimal>,
     pub lines: Vec<MemberOut>,
+    /// The aggregated accounting schedule as filed (B117; `group_schedule`); none on groups filed before it existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Value>,
 }
 
 /// What the app knows of a member for the Art. 40(1) conditions.
@@ -653,6 +656,16 @@ async fn report(
         return io::table(format, &format!("tax-group-{}-{}", p.start, p.end), &title, notes, header, rows).await;
     }
     let no_trn: Vec<Uuid> = ms.iter().filter(|m| m.trn.as_deref().is_none_or(str::is_empty)).map(|m| m.id).collect();
+    // Audited aggregated statements: every Tax Group from 2025 (MD 84/2025 Art. 2(2); FTA Decision 7/2025 Art. 2(2)),
+    // before that above AED 50m of revenue (MD 82/2023); the answer is the Parent's return's.
+    let audit_required = crate::ct_schedule::group_audit_required(p.start, c.result.revenue);
+    let audited = filings::ct_choices(&st, &ms[l.parent].ctx, p.start).await?.1.audited;
+    // A filed return shows its schedule as filed.
+    let schedule = match c.filed.as_ref().and_then(|f| f.schedule.clone()) {
+        Some(s) => s,
+        None => group_schedule(&st, ms, &p).await?,
+    };
+    let summary = crate::ct_schedule::summary(&c.result, &AddBacks::default());
     Ok(Json(json!({
         "group": consolidation::group_json(gid, g),
         "period": { "start": p.start.to_string(), "end": p.end.to_string(), "due": p.due.to_string() },
@@ -671,8 +684,41 @@ async fn report(
         "conditions": failed,
         "mismatches": c.mismatches,
         "no_trn": no_trn,
+        "schedule": schedule,
+        "tax_summary": summary,
+        "audit": { "required": audit_required, "audited": audited },
     }))
     .into_response())
+}
+
+/// The group's aggregated accounting schedule (B117; FTA Decision 7/2025 Art. 3): the members' statements line by line,
+/// their pre-tax profits (Art. 3(4)(f)), with the income, costs and balances of their documents with each other taken
+/// out as the consolidation eliminates them (Art. 3(4)(a)); investments and the equity they mirror stay (Art. 3(3)(d)).
+async fn group_schedule(st: &AppState, ms: &[Member], p: &Period) -> AppResult<Value> {
+    let mut books = Vec::with_capacity(ms.len());
+    for m in ms {
+        books.push(Books::load(st, &m.ctx).await?);
+    }
+    let trns: Vec<Option<String>> = ms.iter().map(|m| m.trn.clone()).collect();
+    let (mut pnl, mut position) = (BTreeMap::new(), BTreeMap::new());
+    let mut employees = Decimal::ZERO;
+    for (i, (m, b)) in ms.iter().zip(&books).enumerate() {
+        let postings = b.postings(Basis::Accrual);
+        let ic = consolidation::intercompany(b, i, &trns);
+        let skip = |x: &Posting, l: &crate::ledger::PostLine| {
+            x.source_id.is_some_and(|id| ic.contains_key(&id))
+                && consolidation::eliminated(&l.account, b.account(&l.account).kind)
+        };
+        let interest = |a: &crate::ledger::Account| corporate_tax::is_interest(a, &m.profile.interest_accounts);
+        for (k, v) in b.emaratax_pnl(&postings, (p.start, p.end), interest, skip) {
+            *pnl.entry(k).or_insert(Decimal::ZERO) += v;
+        }
+        for (k, v) in b.by_subtype(&postings, p.end, skip) {
+            *position.entry(k).or_insert(Decimal::ZERO) += v;
+        }
+        employees += crate::ct_schedule::employees(st, &m.ctx, p.start, p.end).await?;
+    }
+    Ok(crate::ct_schedule::assemble(&pnl, Some(&position), employees))
 }
 
 #[derive(Deserialize, Default)]
@@ -707,6 +753,7 @@ async fn file_period(
         return Err(AppError::conflict("already_filed", "This group return is already marked filed"));
     }
     let c = compute_period(&st, &l, idx).await?;
+    let schedule = Some(group_schedule(&st, &l.ms, &p).await?);
     let filing = GroupFiling {
         start: p.start.to_string(),
         end: p.end.to_string(),
@@ -715,6 +762,7 @@ async fn file_period(
         result: c.result,
         balances: l.ms.iter().map(|m| m.id).zip(c.balances).collect(),
         lines: c.lines,
+        schedule,
     };
     let mut g = l.g;
     let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;

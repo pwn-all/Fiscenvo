@@ -91,6 +91,8 @@ async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query
         return Err(AppError::field("year", "out_of_range"));
     }
     let (runs, employees) = (load_runs(&st, &ctx).await?, load_employees(&st, &ctx).await?);
+    // The ministry's own reading of each month, when the bank connection was asked (`bank.rs`).
+    let (checked_at, ministry) = super::bank::ministry_months(&st, &ctx).await?.unzip();
     // Months before the first regular run were paid outside the app: not overdue here.
     let first = runs.iter().filter(|r| r.kind == "regular").map(|r| r.month).min();
     let mut months = Vec::new();
@@ -112,6 +114,7 @@ async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query
             "status": run.map(|r| r.status.as_str()), "paid_on": run.and_then(|r| r.data.paid_on.as_deref()),
             "late_days": late, "overdue_days": if overdue { (today - due).whole_days() } else { 0 },
             "under_85": under, "under_85_lawful": lawful,
+            "ministry": ministry.as_ref().and_then(|m| m.get(&month_key(month))),
         }));
     }
     let settlements: Vec<Value> = runs
@@ -124,7 +127,7 @@ async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query
                     "late_days": r.late_days() })
         })
         .collect();
-    Ok(Json(json!({ "year": year, "months": months, "settlements": settlements })))
+    Ok(Json(json!({ "year": year, "months": months, "settlements": settlements, "ministry_checked_at": checked_at })))
 }
 
 pub(super) fn routes() -> Router<AppState> {

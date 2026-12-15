@@ -226,6 +226,166 @@ async fn ledger_end_to_end() {
         "ISO dates"
     );
 
+    // Financial statements (B113, B114; docs/LEDGER.md "Financial statements").
+    let st = |q: &str| format!("{l}/reports/statement?{q}");
+    let row = |s: &Value, key: &str| -> Vec<Decimal> {
+        let r = s["rows"].as_array().unwrap().iter().find(|r| r["key"] == key && r["kind"] != "heading");
+        r.map(|r| r["amounts"].as_array().unwrap().iter().map(num).collect()).unwrap_or_default()
+    };
+    let lines = |s: &Value| -> Vec<(String, Decimal)> {
+        let rows = s["rows"].as_array().unwrap().iter().filter(|r| r["kind"] != "heading");
+        rows.map(|r| (r["key"].as_str().unwrap().to_string(), num(&r["amounts"][0]))).collect()
+    };
+    // (1) The fourth quarter by month: three columns and their total, each line adding up to the quarter to the fils.
+    let q4 = "kind=profit_and_loss&from=2026-10-01&to=2026-12-31";
+    let one = ceo.ok("GET", &st(q4), None).await;
+    let months = ceo.ok("GET", &st(&format!("{q4}&columns=month")), None).await;
+    let keys: Vec<&str> = months["columns"].as_array().unwrap().iter().map(|c| c["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["period", "period", "period", "total"]);
+    assert_eq!(
+        (months["columns"][1]["from"].as_str(), months["columns"][1]["to"].as_str()),
+        (Some("2026-11-01"), Some("2026-11-30"))
+    );
+    for (key, amount) in lines(&one) {
+        let m = row(&months, &key);
+        assert_eq!((m[..3].iter().sum::<Decimal>(), m[3]), (amount, amount), "{key}");
+    }
+    assert_eq!(row(&one, "4100"), [dec("2000.00")], "the van's gain");
+    // (2) Beside the year before: its column is that year's report, with the change and its percentage.
+    let cmp =
+        ceo.ok("GET", &st("kind=profit_and_loss&from=2027-01-01&to=2027-03-31&compare=previous_year"), None).await;
+    assert_eq!(
+        (cmp["columns"][1]["from"].as_str(), cmp["columns"][1]["to"].as_str()),
+        (Some("2026-01-01"), Some("2026-03-31"))
+    );
+    let alone = ceo.ok("GET", &st("kind=profit_and_loss&from=2026-01-01&to=2026-03-31"), None).await;
+    for (key, amount) in lines(&alone) {
+        let c = row(&cmp, &key);
+        assert_eq!((c[1], c[2]), (amount, c[0] - amount), "{key}");
+    }
+    assert_eq!(row(&cmp, "4000")[..2], [dec("2958.91"), dec("0")], "90 of the 365 days of the 2027 support");
+    // (3) The balance sheet at several dates balances in each column.
+    for q in [
+        "to=2026-12-31&compare=previous_period&from=2026-07-01&count=2",
+        "from=2026-01-01&to=2026-12-31&columns=quarter",
+    ] {
+        let bs = ceo.ok("GET", &st(&format!("kind=balance_sheet&{q}")), None).await;
+        let dates = bs["columns"].as_array().unwrap().iter().filter(|c| c["key"] == "period").count();
+        assert_eq!(dates, 3 + usize::from(q.contains("quarter")), "{q}");
+        assert_eq!(row(&bs, "total_assets")[..dates], row(&bs, "total_equity_and_liabilities")[..dates], "{bs}");
+    }
+    // (4) An amount's general ledger: the period's movements, or the balance at the date, equal it.
+    let gl =
+        ceo.ok("GET", &format!("{l}/reports/general-ledger?account=7200&from=2026-11-01&to=2026-11-30"), None).await;
+    let moved: Decimal = gl["lines"].as_array().unwrap().iter().map(|x| num(&x["debit"]) - num(&x["credit"])).sum();
+    assert_eq!(moved, row(&months, "7200")[1]);
+    let bs = ceo.ok("GET", &st("kind=balance_sheet&to=2026-12-31"), None).await;
+    let gl =
+        ceo.ok("GET", &format!("{l}/reports/general-ledger?account=1400&from=2026-01-01&to=2026-12-31"), None).await;
+    assert_eq!(num(&gl["closing"]), row(&bs, "1400")[0]);
+
+    // B114: cash flows add up to the change in cash on both bases; the equity statement ends at the balance sheet's.
+    let cash_at = |tb: &Value| -> Decimal {
+        let rows = tb["rows"].as_array().unwrap().iter().filter(|r| r["code"].as_str().unwrap() < "1100");
+        rows.map(|r| num(&r["debit"]) - num(&r["credit"])).sum()
+    };
+    for basis in ["accrual", "cash"] {
+        let cf = ceo.ok("GET", &st(&format!("kind=cash_flow&from=2026-01-01&to=2026-12-31&basis={basis}")), None).await;
+        let at = |d: &str| format!("{l}/reports/trial-balance?as_of={d}&basis={basis}");
+        let change = cash_at(&ceo.ok("GET", &at("2026-12-31"), None).await)
+            - cash_at(&ceo.ok("GET", &at("2025-12-31"), None).await);
+        let sections: Decimal = ["operating_activities", "investing_activities", "financing_activities"]
+            .iter()
+            .map(|k| row(&cf, k)[0])
+            .sum();
+        assert_eq!((sections, row(&cf, "net_change")[0]), (change, change), "{basis}: {cf}");
+        assert_eq!(row(&cf, "closing_cash")[0] - row(&cf, "opening_cash")[0], change);
+        assert_eq!(row(&cf, "3000"), [dec("200000")], "{basis}: capital introduced is financing");
+    }
+    let cf = ceo.ok("GET", &st("kind=cash_flow&from=2026-01-01&to=2026-12-31"), None).await;
+    assert_eq!(
+        (row(&cf, "purchases")[0], row(&cf, "disposals")[0]),
+        (dec("-67200"), dec("52500")),
+        "the van and the laptop bought for cash; the van sold on an invoice, paid"
+    );
+    let soce = ceo.ok("GET", &st("kind=changes_in_equity&from=2026-01-01&to=2026-12-31"), None).await;
+    let closing = row(&soce, "closing");
+    assert_eq!((closing[3], closing[0]), (row(&bs, "equity")[0], dec("200000")));
+    // An account's sub-type moves it between current and non-current (owners and admins); a wrong one is refused.
+    let before = (row(&bs, "current_assets")[0], row(&bs, "non_current_assets")[0]);
+    let (status, err) = ceo.call("PUT", &format!("{l}/accounts/1400"), Some(json!({ "subtype": "salaries" }))).await;
+    assert_eq!((status, err["fields"]["subtype"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    assert_eq!(
+        ceo.call("PUT", &format!("{l}/accounts/1999"), Some(json!({ "subtype": "current" }))).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let chart = ceo.ok("PUT", &format!("{l}/accounts/1400"), Some(json!({ "subtype": "non_current" }))).await;
+    assert_eq!(chart.as_array().unwrap().iter().find(|a| a["code"] == "1400").unwrap()["subtype"], "non_current");
+    let moved = ceo.ok("GET", &st("kind=balance_sheet&to=2026-12-31"), None).await;
+    assert_eq!(
+        (row(&moved, "current_assets")[0], row(&moved, "non_current_assets")[0]),
+        (before.0 - dec("120000"), before.1 + dec("120000"))
+    );
+    ceo.ok("PUT", &format!("{l}/accounts/1400"), Some(json!({}))).await;
+    let back = ceo.ok("GET", &format!("{l}/accounts"), None).await;
+    assert_eq!(back.as_array().unwrap().iter().find(|a| a["code"] == "1400").unwrap()["subtype"], "current");
+    // Full IFRS from 2027: IFRS 18's operating profit and profit before financing and income taxes, interest paid as
+    // financing; before 2027 IAS 1 with finance costs on their own line.
+    ceo.ok("PUT", &format!("{l}/settings"), Some(json!({ "framework": "ifrs" }))).await;
+    ceo.ok(
+        "POST",
+        &format!("{l}/journals"),
+        Some(json!({ "date": "2027-02-28", "memo": "Loan interest", "lines": [
+            { "account": "7150", "debit": "300" }, { "account": "1010", "credit": "300" } ] })),
+    )
+    .await;
+    let y27 = ceo.ok("GET", &st("kind=profit_and_loss&from=2027-01-01&to=2027-12-31"), None).await;
+    let order: Vec<&str> = y27["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] != "account")
+        .map(|r| r["key"].as_str().unwrap())
+        .collect();
+    let at = |k: &str| order.iter().position(|x| *x == k).unwrap_or_else(|| panic!("{k}: {order:?}"));
+    assert_eq!(y27["layout"], "ifrs18");
+    assert!(
+        at("operating_profit") < at("profit_before_financing_and_tax")
+            && at("profit_before_financing_and_tax") < at("finance_costs")
+    );
+    assert_eq!(row(&y27, "finance_costs"), [dec("300")]);
+    assert_eq!(row(&y27, "profit_before_tax"), [row(&y27, "profit_before_financing_and_tax")[0] - dec("300")]);
+    assert_eq!(ceo.ok("GET", &st("kind=profit_and_loss&from=2026-01-01&to=2026-12-31"), None).await["layout"], "ias1");
+    // 2026 beside 2027 is 2027's comparative, presented the same way (IFRS 18.C2-C3).
+    let both = ceo.ok("GET", &st("kind=profit_and_loss&from=2026-01-01&to=2027-12-31&columns=year"), None).await;
+    assert_eq!(both["layout"], "ifrs18");
+    // The cash flows start from operating profit (IAS 7.18(b) as IFRS 18 amends it); the loan interest is financing.
+    let cf = ceo.ok("GET", &st("kind=cash_flow&from=2027-01-01&to=2027-12-31"), None).await;
+    assert_eq!(cf["rows"][1]["key"], "operating_profit", "{}", cf["rows"]);
+    assert_eq!(row(&cf, "interest_paid"), [dec("-300")]);
+    ceo.ok("PUT", &format!("{l}/settings"), Some(json!({ "framework": "sme" }))).await;
+    // Files: the statements and the general ledger as CSV, XLSX and PDF.
+    let (status, csv) =
+        ceo.call("GET", &st("kind=balance_sheet&to=2026-12-31&compare=previous_year&format=csv"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(csv.as_str().unwrap().contains("Total equity and liabilities"), "{csv}");
+    for (format, magic) in [("xlsx", "PK"), ("pdf", "%PDF")] {
+        let (status, file) =
+            ceo.call("GET", &st(&format!("kind=cash_flow&from=2026-01-01&to=2026-12-31&format={format}")), None).await;
+        assert!(status == StatusCode::OK && file.as_str().unwrap().starts_with(magic), "{format}");
+    }
+    let (_, csv) = ceo.call("GET", &format!("{l}/reports/general-ledger?account=1010&format=csv"), None).await;
+    assert!(csv.as_str().unwrap().contains("Opening balance"));
+    for bad in [
+        "kind=ledger",
+        "columns=week",
+        "compare=previous_year&count=13",
+        "kind=trial_balance&columns=month",
+        "format=docx",
+    ] {
+        assert_eq!(ceo.call("GET", &st(bad), None).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+
     // Settings: custom account and basis.
     let (status, _) = ceo
         .call(
@@ -250,7 +410,8 @@ async fn ledger_end_to_end() {
     ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
     let tb = ceo.ok("GET", &format!("{l}/reports/trial-balance?as_of=2027-12-31"), None).await;
     assert_eq!(tb["total_debit"], tb["total_credit"]);
-    assert_eq!(ceo.ok("GET", &format!("{l}/journals"), None).await.as_array().unwrap().len(), 3);
+    // The opening balance, the mistake and its reversal, and the loan interest of the statements above.
+    assert_eq!(ceo.ok("GET", &format!("{l}/journals"), None).await.as_array().unwrap().len(), 4);
     assert_eq!(ceo.ok("GET", &format!("{l}/settings"), None).await["basis"], "cash");
 
     // Two reversals of one journal at once: only one is posted.
@@ -271,7 +432,7 @@ async fn ledger_end_to_end() {
     let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
     outcomes.sort();
     assert_eq!(outcomes, [201, 409], "{} / {}", a.1, b.1);
-    assert_eq!(ceo.ok("GET", &format!("{l}/journals"), None).await.as_array().unwrap().len(), 5);
+    assert_eq!(ceo.ok("GET", &format!("{l}/journals"), None).await.as_array().unwrap().len(), 6);
 }
 
 /// A custom account and a new bank account allocate their codes one at a time: never the same code twice; a change of

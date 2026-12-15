@@ -1,16 +1,18 @@
 <script lang="ts">
 	// Supplier payments (docs/SUPPLIERS.md "Paying suppliers"): batches of approved bills paid by a bank file, a
 	// step-by-step new batch (account and date, bills, review) and the payment rules (second approval, CSV layout).
+	// A utility bill batch is paid through the bank connection after the biller says what is due (docs/BANK-PAYMENTS.md).
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { get, post, put } from '#lib/api.ts';
 	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, money, today } from '#lib/format.ts';
+	import { uaeToday } from '#lib/dates.ts';
+	import { addDays, date, money } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
 	import type { BankOverview } from '#lib/bank.ts';
-	import { CSV_FIELDS, payeeOf, tone, type Batch, type Bill, type CsvColumn, type PaymentSettings, type Supplier } from '#lib/suppliers.ts';
+	import { CSV_FIELDS, bankTone, payeeOf, tone, type AmountDue, type BankOptions, type Batch, type Bill, type CsvColumn, type PaymentSettings, type Supplier } from '#lib/suppliers.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Picker from '#lib/components/Picker.svelte';
 	import Stepper from '#lib/components/Stepper.svelte';
@@ -48,29 +50,70 @@
 	// --- New batch -----------------------------------------------------------------------------------------
 	let open = $state(false);
 	let step = $state(1);
-	let form = $state({ account_id: '', execution_date: today(), due_by: today(), note: '', method: 'transfer' });
+	let form = $state({ account_id: '', execution_date: uaeToday(), due_by: uaeToday(), note: '', method: 'transfer' });
 	let bills = $state<Bill[] | null>(null);
 	let profiles = $state<Supplier[]>([]);
 	let accountReady = $state(true);
-	// A bill a batch can take: with the supplier's bank details for a transfer file, its profile for a cheque.
-	const usable = (b: Bill) => (form.method === 'cheque' ? !!b.cheque_ready : b.ready);
+	// A bill a batch can take: with the supplier's bank details for a transfer file, its profile for a cheque; a utility
+	// bill only needs to be owed.
+	const usable = (b: Bill) =>
+		form.method === 'biller' ? b.state === 'unpaid' && Number(b.amount) > 0 : form.method === 'cheque' ? !!b.cheque_ready : b.ready;
+	// What the account's bank connection offers (docs/BANK-PAYMENTS.md): utility bills when the owner allows it.
+	let options = $state<BankOptions | null>(null);
+	let biller = $state({ biller: '', consumer_number: '', bill_type: '', auth_code: '' });
+	let due = $state<AmountDue | null>(null);
+	let checking = $state(false);
+	const billers = $derived(options?.enabled ? (options.bill_payments?.billers ?? []) : []);
+	const chosenBiller = $derived(billers.find((b) => b.id === biller.biller));
+
+	async function loadOptions() {
+		options = null;
+		if (!form.account_id) return;
+		try {
+			options = await get<BankOptions>(`${base}/bank?account_id=${form.account_id}`);
+		} catch {
+			options = null; // no bridge, or not reachable: the other methods stay
+		}
+		if (form.method === 'biller' && !billers.length) form.method = 'transfer';
+	}
+
+	async function checkDue() {
+		checking = true;
+		errors = {};
+		due = null;
+		try {
+			due = await post<AmountDue>(`${base}/bill-inquiry`, { account_id: form.account_id, ...billerBody() });
+		} catch (e) {
+			errors = fieldErrors(e);
+			if (!Object.keys(errors).length) toastError(e);
+		} finally {
+			checking = false;
+		}
+	}
+
+	function billerBody() {
+		return {
+			biller: biller.biller,
+			consumer_number: biller.consumer_number.trim(),
+			bill_type: chosenBiller?.needs_type ? biller.bill_type.trim() || undefined : undefined,
+			auth_code: chosenBiller?.needs_auth_code ? biller.auth_code.trim() || undefined : undefined
+		};
+	}
 	let picked = $state<string[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 
 	function start() {
-		form = { account_id: accounts[0]?.id ?? '', execution_date: today(), due_by: plusDays(14), note: '', method: 'transfer' };
+		const today = uaeToday();
+		form = { account_id: accounts[0]?.id ?? '', execution_date: today, due_by: addDays(today, 14), note: '', method: 'transfer' };
 		step = 1;
 		bills = null;
 		picked = [];
 		errors = {};
+		biller = { biller: '', consumer_number: '', bill_type: '', auth_code: '' };
+		due = null;
 		open = true;
-	}
-
-	function plusDays(n: number) {
-		const d = new Date(`${today()}T00:00:00Z`);
-		d.setUTCDate(d.getUTCDate() + n);
-		return d.toISOString().slice(0, 10);
+		loadOptions();
 	}
 
 	async function loadBills() {
@@ -83,7 +126,7 @@
 			profiles = list.filter((s) => s.id);
 			bills = r.bills;
 			accountReady = r.account.ready;
-			picked = picked.filter((id) => r.bills.some((b) => b.id === id && b.ready));
+			picked = picked.filter((id) => r.bills.some((b) => b.id === id && usable(b)));
 		} catch (e) {
 			toastError(e);
 		}
@@ -94,9 +137,10 @@
 	const total = $derived(sumAmounts(selected.map((b) => b.amount)));
 	const threshold = $derived(settings?.approval_threshold_aed ?? null);
 	const needsApproval = $derived(!!threshold && account?.currency === 'AED' && Number(total) > Number(threshold));
+	const billerReady = $derived(form.method !== 'biller' || (!!chosenBiller && !!biller.consumer_number.trim()));
 	const steps = $derived([
 		{ label: t('spay.step_account'), done: step > 1 },
-		{ label: t('spay.step_bills'), done: step > 2, disabled: !form.account_id },
+		{ label: t('spay.step_bills'), done: step > 2, disabled: !form.account_id || !billerReady },
 		{ label: t('spay.step_review'), disabled: !picked.length }
 	]);
 
@@ -113,13 +157,20 @@
 		busy = true;
 		errors = {};
 		try {
-			const b = await post<Batch>(base, { account_id: form.account_id, execution_date: form.execution_date, expense_ids: picked, note: form.note.trim() || undefined, method: form.method });
+			const b = await post<Batch>(base, {
+				account_id: form.account_id,
+				execution_date: form.execution_date,
+				expense_ids: picked,
+				note: form.note.trim() || undefined,
+				method: form.method,
+				biller: form.method === 'biller' ? { ...billerBody(), name: chosenBiller?.name, amount_due: due?.amount_due } : undefined
+			});
 			toast(t('spay.created', { number: b.number }));
 			open = false;
 			await goto(`/c/${cid}/supplier-payments/${b.id}`);
 		} catch (e) {
 			errors = fieldErrors(e);
-			if (errors.execution_date || errors.account_id) step = 1;
+			if (errors.execution_date || errors.account_id || errors.method || Object.keys(errors).some((k) => k.startsWith('biller.'))) step = 1;
 			if (!Object.keys(errors).length) toastError(e);
 		} finally {
 			busy = false;
@@ -128,7 +179,7 @@
 
 	// --- Payment rules -------------------------------------------------------------------------------------
 	let rulesOpen = $state(false);
-	let rules = $state({ threshold: '', delimiter: ',', header: true, columns: [] as CsvColumn[] });
+	let rules = $state({ threshold: '', delimiter: ',', header: true, columns: [] as CsvColumn[], bank_payments: false, bank_purpose: '' });
 	let rulesErrors = $state<Record<string, string>>({});
 	const owner = $derived(app.company?.role === 'owner');
 
@@ -138,7 +189,9 @@
 			threshold: settings.approval_threshold_aed ?? '',
 			delimiter: settings.csv.delimiter,
 			header: settings.csv.header,
-			columns: settings.csv.columns.map((c) => ({ ...c }))
+			columns: settings.csv.columns.map((c) => ({ ...c })),
+			bank_payments: settings.bank_payments,
+			bank_purpose: settings.bank_purpose ?? ''
 		};
 		rulesErrors = {};
 		rulesOpen = true;
@@ -151,7 +204,9 @@
 		try {
 			settings = await put<PaymentSettings>(`${base}/settings`, {
 				approval_threshold_aed: rules.threshold.trim() || null,
-				csv: { delimiter: rules.delimiter, header: rules.header, columns: rules.columns.map((c) => ({ ...c, value: c.field === 'fixed' ? c.value : null })) }
+				csv: { delimiter: rules.delimiter, header: rules.header, columns: rules.columns.map((c) => ({ ...c, value: c.field === 'fixed' ? c.value : null })) },
+				bank_payments: rules.bank_payments,
+				bank_purpose: rules.bank_purpose.trim() || null
 			});
 			toast(t('spay.settings_saved'));
 			rulesOpen = false;
@@ -213,7 +268,10 @@
 					<tbody>
 						{#each batches as b (b.id)}
 							<tr class="link" onclick={() => goto(href(b))}>
-								<td><a href={href(b)} class="strong mono">{b.number}</a> <span class="small muted">{t('spay.bills_n', { n: b.bills })}</span></td>
+								<td>
+									<a href={href(b)} class="strong mono">{b.number}</a> <span class="small muted">{t('spay.bills_n', { n: b.bills })}</span>
+									{#if b.bank}<span class="badge {b.bank.sandbox ? 'info' : ''}">{t('bpay.via_bank')}{b.bank.sandbox ? ` · ${t('bpay.sandbox')}` : ''}</span>{/if}
+								</td>
 								<td>{b.account_name ?? '—'}</td>
 								<td>{date(b.execution_date)}</td>
 								<td class="num">{money(b.total, b.currency)}</td>
@@ -259,7 +317,7 @@
 					bind:value={form.account_id}
 					options={accounts.map((a) => ({ value: a.id, label: a.name, hint: [a.currency, a.iban ? `•••• ${a.iban.slice(-4)}` : t('bank.iban')].join(' · '), tone: a.iban ? undefined : 'warn' }))}
 					error={errors.account_id}
-					onchange={() => ((bills = null), (picked = []))}
+					onchange={() => ((bills = null), (picked = []), loadOptions())}
 				/>
 				<Picker
 					id="pb-method"
@@ -267,21 +325,53 @@
 					bind:value={form.method}
 					options={[
 						{ value: 'transfer', label: t('chq.batch_transfer'), hint: t('chq.batch_transfer_hint') },
-						{ value: 'cheque', label: t('chq.batch_cheque'), hint: t('chq.batch_cheque_hint') }
+						{ value: 'cheque', label: t('chq.batch_cheque'), hint: t('chq.batch_cheque_hint') },
+						...(billers.length ? [{ value: 'biller', label: t('bpay.method_biller'), hint: t('bpay.method_biller_hint') }] : [])
 					]}
-					onchange={() => (picked = [])}
+					error={errors.method}
+					onchange={() => ((picked = []), (bills = null))}
 				/>
+				{#if form.method === 'biller'}
+					<!-- A utility bill: who is paid, and what the biller says is due (docs/BANK-PAYMENTS.md). -->
+					<Picker
+						id="pb-biller"
+						label={t('bpay.biller')}
+						bind:value={biller.biller}
+						options={billers.map((b) => ({ value: b.id, label: b.name }))}
+						error={errors['biller.biller']}
+						onchange={() => (due = null)}
+					/>
+					<div class="grid c2">
+						<Field id="pb-consumer" label={t('bpay.consumer')} bind:value={biller.consumer_number} dir="ltr" maxlength={40} error={errors['biller.consumer_number']} oninput={() => (due = null)} />
+						{#if chosenBiller?.needs_type}<Field id="pb-type" label={t('bpay.bill_type')} bind:value={biller.bill_type} maxlength={40} error={errors['biller.bill_type']} />{/if}
+						{#if chosenBiller?.needs_auth_code}
+							<Field id="pb-pin" label={t('bpay.auth_code')} type="password" autocomplete="off" bind:value={biller.auth_code} maxlength={40} hint={t('bpay.auth_code_hint')} error={errors['biller.auth_code']} />
+						{/if}
+					</div>
+					<div class="row wrap">
+						<button class="btn" onclick={checkDue} disabled={checking || !billerReady}>{checking ? t('common.loading') : t('bpay.check_due')}</button>
+						{#if due}
+							<span class="small" aria-live="polite">
+								{#if Number(due.amount_due) > 0}
+									{t('bpay.due')}: <strong class="num">{money(due.amount_due, due.currency)}</strong>{#if due.bill_reference}{' · '}{t('bpay.due_ref', { ref: due.bill_reference })}{/if}{#if due.customer_name}{' · '}{due.customer_name}{/if}
+								{:else}
+									{t('bpay.nothing_due')}
+								{/if}
+							</span>
+						{/if}
+					</div>
+				{/if}
 				<div class="grid c2">
-					<Field id="pb-date" label={t('spay.execution')} type="date" bind:value={form.execution_date} hint={t('spay.execution_hint')} error={errors.execution_date} />
+					<Field id="pb-date" label={t('spay.execution')} type="date" bind:value={form.execution_date} min={uaeToday()} hint={t('spay.execution_hint')} error={errors.execution_date} />
 					<Field id="pb-due" label={t('spay.due_by')} type="date" bind:value={form.due_by} onblur={() => (bills = null)} />
 				</div>
-				<div class="row end"><button class="btn primary" onclick={() => go(2)} disabled={!form.account_id}>{t('common.next')}</button></div>
+				<div class="row end"><button class="btn primary" onclick={() => go(2)} disabled={!form.account_id || !billerReady}>{t('common.next')}</button></div>
 			{/if}
 		{:else if step === 2}
 			{#if !bills}
 				<div class="skeleton" style="height: 160px"></div>
 			{:else}
-				{#if !accountReady && form.method !== 'cheque'}<div class="alert danger" role="alert">{t('spay.no_iban_account')}</div>{/if}
+				{#if !accountReady && form.method === 'transfer'}<div class="alert danger" role="alert">{t('spay.no_iban_account')}</div>{/if}
 				{#if !bills.length}
 					<p class="muted">{t('spay.no_bills')}</p>
 				{:else}
@@ -302,11 +392,14 @@
 											{b.number ?? '—'} · {date(b.date)}{#if b.due_date}{' · '}{t('sup.due', { date: date(b.due_date) })}{/if}{#if b.overdue}{' '}<span class="badge danger">{t('pay.overdue')}</span>{/if}
 										</span>
 										{#if b.batch}
-											<span class="small"><span class="badge {tone(b.state)}">{t('spay.in_batch', { number: b.batch.number })}</span></span>
+											<span class="small">
+												<span class="badge {tone(b.state)}">{t('spay.in_batch', { number: b.batch.number })}</span>
+												{#if b.batch.bank}<span class="badge {bankTone(b.batch.bank)}">{tc('bpay.st', b.batch.bank)}</span>{/if}
+											</span>
 										{:else if b.state === 'on_hold'}
 											<!-- Held by its purchase order's matching until an admin releases it (docs/PURCHASING.md). -->
 											<span class="small"><span class="badge {tone(b.state)}">{tc('spay.st', b.state)}</span> <a href="/c/{cid}/approvals?tab=documents">{t('wf.review')}</a></span>
-										{:else if !b.iban && form.method !== 'cheque'}
+										{:else if !b.iban && form.method === 'transfer'}
 											<span class="small">
 												<span class="badge warn">{t('spay.bill_no_iban')}</span>
 												{#if payee.linked}<a href="/c/{cid}/suppliers/{b.supplier_id}">{t('spay.add_bank')}</a>{:else if !choose || (isAdmin() && !payee.fits.length)}<a href="/c/{cid}/suppliers">{t('spay.add_bank')}</a>{/if}
@@ -326,7 +419,7 @@
 				{#if errors.expense_ids}<p class="small error-text">{tc('v', errors.expense_ids)}</p>{/if}
 				<div class="row between">
 					<button class="btn" onclick={() => go(1)}>{t('common.back')}</button>
-					<button class="btn primary" onclick={() => go(3)} disabled={!picked.length || (!accountReady && form.method !== 'cheque')}>{t('common.next')}</button>
+					<button class="btn primary" onclick={() => go(3)} disabled={!picked.length || (!accountReady && form.method === 'transfer')}>{t('common.next')}</button>
 				</div>
 			{/if}
 		{:else}
@@ -334,9 +427,16 @@
 				<dt>{t('spay.account')}</dt><dd>{account?.name}</dd>
 				<dt>{t('spay.date')}</dt><dd>{date(form.execution_date)}</dd>
 				<dt>{t('spay.total')}</dt><dd class="num strong">{money(total, account?.currency ?? 'AED')} · {t('spay.bills_n', { n: picked.length })}</dd>
+				{#if form.method === 'biller' && chosenBiller}
+					<dt>{t('bpay.biller')}</dt><dd>{chosenBiller.name} · <span class="mono" dir="ltr">{biller.consumer_number}</span></dd>
+					{#if due}<dt>{t('bpay.due')}</dt><dd class="num">{money(due.amount_due, due.currency)}</dd>{/if}
+				{/if}
 			</dl>
+			{#if form.method === 'biller' && due && Number(due.amount_due) !== Number(total)}
+				<div class="alert" role="status">{t('bpay.due_differs', { total: money(total, account?.currency ?? 'AED'), due: money(due.amount_due, due.currency) })}</div>
+			{/if}
 			<Field id="pb-note" label={t('mail.message')} bind:value={form.note} optional />
-			<p class="small muted">{t('spay.credits_hint')}</p>
+			{#if form.method !== 'biller'}<p class="small muted">{t('spay.credits_hint')}</p>{/if}
 			{#if needsApproval && threshold}<div class="alert" role="status">{t('spay.needs_approval', { amount: money(threshold, 'AED') })}</div>{/if}
 			{#each Object.entries(errors).filter(([k]) => k.startsWith('expense_ids.')) as [k, v] (k)}
 				<p class="small error-text">{selected[Number(k.split('.')[1])]?.supplier_name}: {tc('v', v)}</p>
@@ -362,6 +462,10 @@
 			hint={t('spay.threshold_hint')}
 			error={rulesErrors.approval_threshold_aed}
 		/>
+		<h3>{t('bpay.rules_title')}</h3>
+		<label class="check"><input type="checkbox" bind:checked={rules.bank_payments} disabled={!owner} /><span>{t('bpay.allow')}</span></label>
+		<p class="small muted">{t('bpay.allow_hint')}</p>
+		<Field id="pr-purpose" label={t('bpay.purpose')} bind:value={rules.bank_purpose} optional maxlength={3} dir="ltr" hint={t('bpay.purpose_hint')} error={rulesErrors.bank_purpose} />
 		<h3>{t('spay.csv_layout')}</h3>
 		<p class="small muted">{t('spay.csv_intro')}</p>
 		<div class="grid c2">

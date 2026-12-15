@@ -5,6 +5,7 @@
 //! balance, 1100 and 2000 equal their documents, the VAT return equals the ledger and the FAF, and at the end the bank
 //! equals its statement.
 
+use axum::http::StatusCode;
 use serde_json::json;
 
 use crate::support::*;
@@ -74,6 +75,10 @@ async fn treasury_month_reconciles_to_the_books() {
         json!({ "links": links, "difference": { "account": "7100", "amount": "15" } }),
     )
     .await;
+    // A receipt the line recorded stays in both the receivables ledger and the bank until reset.
+    let paid = u.get(&p(&format!("invoices/{}", id(&a)))).await;
+    let receipt = p(&format!("invoices/{}/payments/{}", id(&a), id(&paid["payments"][0])));
+    assert_eq!(u.fails(StatusCode::CONFLICT, "DELETE", &receipt, None).await["error"], "payment_linked");
     let t = check_books(u, &base, "2026-11-30", "transfer short", Expect::default()).await;
     assert_eq!((t.get("1100"), t.get("7100")), (dec("0"), dec("15.00")));
 
@@ -146,6 +151,24 @@ async fn treasury_month_reconciles_to_the_books() {
     let back = json!({ "links": [{ "kind": "expense", "id": note["id"] }] });
     u.post(&p(&format!("bank/transactions/{}/match", line("R4"))), back).await;
     check_books(u, &base, "2026-11-30", "credit note refunded", Expect::default()).await;
+
+    // --- 4b. A printer bought from petty cash and depreciated, and the owner's drawing: the cash flow statement adds up
+    // on both bases with the loan drawn (B114; `check_books` checks every phase) ------------------------------------
+    let printer = json!({ "name": "Label printer", "acquired": "2026-11-16", "cost": "1200", "residual": "0",
+                          "useful_life_months": 24, "paid_from": "1001" });
+    u.post(&p("ledger/fixed-assets"), printer).await;
+    let drawing = json!({ "date": "2026-11-20", "memo": "Owner drawing", "lines": [{ "account": "3200", "debit": "300" },
+                          { "account": "1001", "credit": "300" }] });
+    u.post(&p("ledger/journals"), drawing).await;
+    let t = check_books(u, &base, "2026-12-31", "printer and drawing", Expect::default()).await;
+    let cf = u.get(&p("ledger/reports/statement?kind=cash_flow&from=2026-11-01&to=2026-12-31")).await;
+    let row = |key: &str| {
+        let r = cf["rows"].as_array().unwrap().iter().find(|r| r["key"] == key && r["kind"] != "heading").cloned();
+        r.map_or(dec("0"), |r| d(&r["amounts"][0]))
+    };
+    assert_eq!(row("purchases"), dec("-1200"), "{cf}");
+    assert_eq!((row("2610"), row("3200")), (-t.get("2610"), dec("-300")), "the loan less what was repaid; the drawing");
+    assert_eq!(row("non_cash"), t.get("7200"), "the printer's depreciation added back");
 
     // --- 5. The month: VAT return = ledger = FAF; the bank reconciled and signed off -----------------------------------
     check_vat(u, &base, "2026-11-01", "2026-11-30", "November").await;

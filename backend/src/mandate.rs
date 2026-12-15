@@ -273,6 +273,10 @@ pub fn decisive_period(end_month: i32, first: Option<(Date, Date)>) -> (Date, Da
         return (DECIDED_ON - Duration::days(364), DECIDED_ON, "books_12_months");
     }
     let current = filings::ct_period(&s, DECIDED_ON);
+    // A (first) period ending that very day had ended by then: it is the most recent one.
+    if current.end <= DECIDED_ON {
+        return (current.start, current.end, "books");
+    }
     let last = filings::ct_period(&s, current.start - Duration::days(1));
     (last.start, last.end, "books")
 }
@@ -466,7 +470,13 @@ pub async fn on_issue(
         (Some(reason), _) => Some(check_exclusion(st, ctx, &p, s, &reason, on).await?),
         // Not checked again: its window counts from the invoice it corrects (a credit note of 2029 for an intra-group
         // sale of 2028 stays out, as the sale did).
-        (None, Some(invoice)) => invoice,
+        (None, Some(Some(reason))) => Some(reason),
+        // The note of an excluded transaction sent voluntarily is sent so too, and risks no penalty either (MD
+        // 243/2025 Art. 4(3) as replaced by MD 197/2026).
+        (None, Some(None)) => {
+            s.doc.einvoice_voluntary = true;
+            None
+        }
         (None, None) => found_exclusion(s, customer, on).map(str::to_string),
     };
     s.doc.issued_late_days = issued_late(s);
@@ -533,12 +543,18 @@ async fn check_exclusion(
 // Worklist
 // ---------------------------------------------------------------------------
 
+/// The last day to transmit an e-invoice: the one set on issue, else its deadline now. A document issued while its
+/// date was thought to be before the company's go-live (its Revenue entered later, or booked since) has none set, yet
+/// e-invoicing applied to it all along.
+fn transmit_by(s: &Stored, h: &Holidays) -> Option<Date> {
+    day(&s.doc.einvoice_due).or_else(|| deadline(s, h))
+}
+
 /// Where an issued e-invoice stands (`None`: nothing to do): `refused` by the provider, `to_send` (not transmitted
-/// through a live provider yet), `late` (either, past its deadline), or `unconfirmed` (transmitted two days ago or
-/// more and its report to the FTA not confirmed: MoF E-invoicing Guidelines App. 3 §15.3).
-fn state(s: &Stored, today: Date, now: OffsetDateTime) -> Option<&'static str> {
+/// through a live provider yet), `late` (either, past its deadline `due`), or `unconfirmed` (transmitted two days ago
+/// or more and its report to the FTA not confirmed: MoF E-invoicing Guidelines App. 3 §15.3).
+fn state(s: &Stored, due: Option<Date>, today: Date, now: OffsetDateTime) -> Option<&'static str> {
     let e = &s.doc.einvoice;
-    let due = day(&s.doc.einvoice_due);
     if !e.sent() {
         return Some(if due.is_some_and(|d| d < today) {
             "late"
@@ -549,26 +565,31 @@ fn state(s: &Stored, today: Date, now: OffsetDateTime) -> Option<&'static str> {
         });
     }
     let reported = e.reporting.as_ref().is_some_and(|r| ["reported", "not_required"].contains(&r.status.as_str()));
-    let sent = e
-        .sent_at
-        .as_deref()
-        .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok());
-    (!reported && sent.is_some_and(|t| now - t >= Duration::hours(48))).then_some("unconfirmed")
+    // Sent with no time kept: by a version before it was, so long before now.
+    (!reported && transmitted_at(s).is_none_or(|t| now - t >= Duration::hours(48))).then_some("unconfirmed")
 }
 
-/// The first late day of a document the mandate penalises, if it was or is late: transmitted after its deadline, or
-/// still not transmitted after it.
-fn late_since(s: &Stored, today: Date) -> Option<Date> {
-    let due = day(&s.doc.einvoice_due)?;
+/// When a document sent through the live provider went: its `sent_at`, else (recorded before that was kept) when it
+/// was accepted, which it went before; `None` when neither was kept, or it is not sent.
+fn transmitted_at(s: &Stored) -> Option<OffsetDateTime> {
     let e = &s.doc.einvoice;
-    let sent = e
-        .sent_at
-        .as_deref()
-        .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok());
-    let transmitted = sent.filter(|_| e.sent()).map(|t| t.to_offset(time::macros::offset!(+4)).date());
-    let late = match transmitted {
-        Some(d) => d > due,
-        None => today > due,
+    instant(&e.sent_at).or_else(|| instant(&e.accepted_at)).filter(|_| e.sent())
+}
+
+fn instant(t: &Option<String>) -> Option<OffsetDateTime> {
+    t.as_deref().and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+}
+
+/// The first late day of a document the mandate penalises, if it was or is late: transmitted after its deadline
+/// `due`, or still not transmitted after it. One sent without the time kept (by an earlier version) is not shown
+/// late: nothing says it was.
+fn late_since(s: &Stored, due: Option<Date>, today: Date) -> Option<Date> {
+    let due = due?;
+    let e = &s.doc.einvoice;
+    let late = if e.sent() {
+        instant(&e.sent_at).is_some_and(|t| t.to_offset(time::macros::offset!(+4)).date() > due)
+    } else {
+        today > due
     };
     late.then(|| due + Duration::days(1))
 }
@@ -598,22 +619,27 @@ pub async fn worklist_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     if ctx.reaches(crate::access::Area::Purchases, false) {
         docs.extend(invoices::load_self_billed(st, ctx).await?);
     }
-    Ok(summarize(&docs, &scope, invoices::today(), OffsetDateTime::now_utc()))
+    let h = filings::holidays(&st.db, ctx.id).await?;
+    Ok(summarize(&docs, &scope, &h, invoices::today(), OffsetDateTime::now_utc()))
 }
 
-fn summarize(docs: &[Stored], scope: &Scope, today: Date, now: OffsetDateTime) -> Value {
+fn summarize(docs: &[Stored], scope: &Scope, h: &Holidays, today: Date, now: OffsetDateTime) -> Value {
     let mut counts = json!({ "to_send": 0, "late": 0, "refused": 0, "unconfirmed": 0 });
     let mut list = Vec::new();
     let mut late = Vec::new();
     for s in einvoices(docs, scope.live_from.unwrap_or(Date::MAX)) {
-        if let Some(state) = state(s, today, now) {
+        let due = transmit_by(s, h);
+        if let Some(state) = state(s, due, today, now) {
             counts[state] = json!(counts[state].as_u64().unwrap_or_default() + 1);
             list.push(json!({ "id": s.id, "kind": s.kind, "number": s.number, "issue_date": s.doc.input.issue_date,
-                              "einvoice_due": s.doc.einvoice_due, "einvoice_status": s.doc.einvoice.status, "state": state }));
+                              "einvoice_due": due.map(|d| d.to_string()), "einvoice_status": s.doc.einvoice.status,
+                              "state": state }));
         }
-        // Penalties apply from the mandatory date only, never to voluntary e-invoicing (MD 243/2025 Art. 4(3)).
-        let mandatory = scope.mandatory_from.is_some_and(|m| filings::tax_date(s).is_some_and(|d| d >= m));
-        if let Some(since) = late_since(s, today).filter(|_| mandatory) {
+        // Penalties apply from the mandatory date only, never to voluntary e-invoicing, nor to an excluded
+        // transaction sent voluntarily (MD 243/2025 Art. 4(3) as replaced by MD 197/2026).
+        let mandatory = !s.doc.einvoice_voluntary
+            && scope.mandatory_from.is_some_and(|m| filings::tax_date(s).is_some_and(|d| d >= m));
+        if let Some(since) = late_since(s, due, today).filter(|_| mandatory) {
             late.push((since, s.doc.input.credit()));
         }
     }
@@ -681,12 +707,16 @@ pub async fn on_profile_saved(
 }
 
 /// A change's deadlines: the FTA's (20 Business Days from the change), and once the FTA confirmed it the provider's (5
-/// Business Days from then), with the penalty the provider's risks when it passed.
-fn change_json(c: &DataChange, h: &Holidays, today: Date) -> Value {
+/// Business Days from then), with the penalty the provider's risks when it passed: for the days from the company's
+/// `mandatory` date on (voluntary e-invoicing is not penalised), none for a company the mandate does not reach.
+fn change_json(c: &DataChange, h: &Holidays, today: Date, mandatory: Option<Date>) -> Value {
     let fta_due = v::parse_date(&c.changed_on).map(|d| filings::business_days_after(h, d, 20));
     let asp_due = day(&c.fta_confirmed_on).map(|d| filings::business_days_after(h, d, 5));
     let until = day(&c.asp_notified_on).unwrap_or(today);
-    let exposure = asp_due.filter(|d| until > *d).map(|d| notice_exposure(d, until));
+    let exposure = asp_due
+        .zip(mandatory)
+        .filter(|(d, _)| until > *d)
+        .map(|(d, m)| notice_exposure(d.max(m - Duration::days(1)), until));
     let text = |d: Option<Date>| d.map(|d| d.to_string());
     json!({ "id": c.id, "changed_on": c.changed_on, "fields": c.fields, "fta_confirmed_on": c.fta_confirmed_on,
             "asp_notified_on": c.asp_notified_on, "evidence": c.evidence, "fta_due": text(fta_due), "asp_due": text(asp_due),
@@ -710,11 +740,8 @@ async fn put_change(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let mut e = Errors::default();
-    let fta = day(&req.fta_confirmed_on);
-    for (field, value, parsed) in [
-        ("fta_confirmed_on", &req.fta_confirmed_on, fta),
-        ("asp_notified_on", &req.asp_notified_on, day(&req.asp_notified_on)),
-    ] {
+    for (field, value) in [("fta_confirmed_on", &req.fta_confirmed_on), ("asp_notified_on", &req.asp_notified_on)] {
+        let parsed = day(value);
         if value.is_some() && parsed.is_none() {
             e.add(field, "invalid_date");
         } else if parsed.is_some_and(|d| d > invoices::today()) {
@@ -725,21 +752,7 @@ async fn put_change(
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
     let p = change(&mut tx, &ctx, |p| {
-        let c = p.changes.iter_mut().find(|c| c.id == id).ok_or_else(AppError::not_found)?;
-        let changed = v::parse_date(&c.changed_on);
-        if fta.zip(changed).is_some_and(|(f, c)| f < c) {
-            return Err(AppError::field("fta_confirmed_on", "out_of_range"));
-        }
-        let fta = fta.or(day(&c.fta_confirmed_on));
-        if day(&req.asp_notified_on).is_some_and(|n| fta.is_none_or(|f| n < f)) {
-            return Err(AppError::field("asp_notified_on", "out_of_range"));
-        }
-        (c.fta_confirmed_on, c.asp_notified_on, c.evidence) = (
-            req.fta_confirmed_on.or(c.fta_confirmed_on.take()),
-            req.asp_notified_on.or(c.asp_notified_on.take()),
-            req.evidence.or(c.evidence.take()),
-        );
-        Ok(())
+        p.changes.iter_mut().find(|c| c.id == id).ok_or_else(AppError::not_found)?.update(req)
     })
     .await?;
     tx.commit().await?;
@@ -747,7 +760,30 @@ async fn put_change(
     let notified = c.asp_notified_on.is_some();
     ctx.audit(&st.db, "einvoicing.data_change_updated", json!({ "change_id": id, "asp_notified": notified })).await;
     let h = filings::holidays(&st.db, ctx.id).await?;
-    Ok(Json(change_json(c, &h, invoices::today())))
+    let revenue = if p.phase == "auto" { Some(recent_revenue(&st, &ctx, &p).await?) } else { None };
+    Ok(Json(change_json(c, &h, invoices::today(), decide(&p, revenue).mandatory_from)))
+}
+
+impl DataChange {
+    /// The dates and evidence given (absent: kept as they are), in their order: the FTA confirms the change on or
+    /// after it, and the provider is told on or after that, whichever of the two a request moves.
+    fn update(&mut self, req: ChangeIn) -> AppResult<()> {
+        let fta = day(&req.fta_confirmed_on).or(day(&self.fta_confirmed_on));
+        let asp = day(&req.asp_notified_on).or(day(&self.asp_notified_on));
+        if fta.zip(v::parse_date(&self.changed_on)).is_some_and(|(f, c)| f < c) {
+            return Err(AppError::field("fta_confirmed_on", "out_of_range"));
+        }
+        if asp.is_some_and(|n| fta.is_none_or(|f| n < f)) {
+            let moved = if req.asp_notified_on.is_some() { "asp_notified_on" } else { "fta_confirmed_on" };
+            return Err(AppError::field(moved, "out_of_range"));
+        }
+        (self.fta_confirmed_on, self.asp_notified_on, self.evidence) = (
+            req.fta_confirmed_on.or(self.fta_confirmed_on.take()),
+            req.asp_notified_on.or(self.asp_notified_on.take()),
+            req.evidence.or(self.evidence.take()),
+        );
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -770,7 +806,8 @@ async fn profile_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     }
     let (h, today) = (filings::holidays(&st.db, ctx.id).await?, invoices::today());
     let mut out = json!(p);
-    out["changes"] = json!(p.changes.iter().rev().map(|c| change_json(c, &h, today)).collect::<Vec<_>>());
+    let changes: Vec<Value> = p.changes.iter().rev().map(|c| change_json(c, &h, today, scope.mandatory_from)).collect();
+    out["changes"] = json!(changes);
     Ok(json!({ "profile": out, "scope": scope, "threshold_aed": THRESHOLD }))
 }
 
@@ -910,9 +947,11 @@ pub async fn notices(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<
     if !open.is_empty() {
         let h = filings::holidays(&st.db, ctx.id).await?;
         for c in open {
-            let v = change_json(c, &h, today);
+            let v = change_json(c, &h, today, None);
             let (code, due) = match c.fta_confirmed_on {
                 None => ("einvoicing_fta_update", &v["fta_due"]),
+                // Only consumers as customers: not subject, so no provider to tell (MD 244/2025 Art. 5(2)).
+                Some(_) if p.phase == "b2c_only" => continue,
                 Some(_) => ("einvoicing_asp_update", &v["asp_due"]),
             };
             out.push(json!({ "code": code, "date": due, "tone": "warn" }));
@@ -964,6 +1003,9 @@ mod tests {
         // A first period of 18 months that ended in 2025 is the period.
         let first = Some((date!(2024 - 07 - 01), date!(2025 - 12 - 31)));
         assert_eq!(decisive_period(12, first), (date!(2024 - 07 - 01), date!(2025 - 12 - 31), "books"));
+        // A first period that ended that very day is the most recent one, not a year before the company existed.
+        let ended = Some((date!(2025 - 06 - 01), date!(2026 - 10 - 30)));
+        assert_eq!(decisive_period(10, ended), (date!(2025 - 06 - 01), date!(2026 - 10 - 30), "books"));
         // A first period still running then: the 12 months to that day.
         let young = Some((date!(2026 - 03 - 01), date!(2027 - 02 - 28)));
         assert_eq!(decisive_period(2, young), (date!(2025 - 10 - 31), date!(2026 - 10 - 30), "books_12_months"));
@@ -1112,7 +1154,8 @@ mod tests {
         docs.extend([on_time, sent_late, credit, excluded]);
         let now =
             OffsetDateTime::parse("2027-04-01T08:00:00Z", &time::format_description::well_known::Rfc3339).unwrap();
-        let w = summarize(&docs, &large, date!(2027 - 04 - 01), now);
+        let h = Holidays::default();
+        let w = summarize(&docs, &large, &h, date!(2027 - 04 - 01), now);
         assert_eq!(w["counts"]["late"], 61, "{w}");
         let march = &w["exposure"]["months"][0];
         assert_eq!((march["month"].as_str(), march["invoices"].as_u64()), (Some("2027-03"), Some(61)));
@@ -1122,17 +1165,58 @@ mod tests {
         );
         assert_eq!(w["exposure"]["total_aed"], "5100.00");
         // On 16 March one document unsent is AED 100; sent the day it was issued, none.
-        let w = summarize(&docs[..1], &large, date!(2027 - 03 - 16), now);
+        let w = summarize(&docs[..1], &large, &h, date!(2027 - 03 - 16), now);
         assert_eq!(w["exposure"]["total_aed"], "100.00");
-        let w = summarize(&docs[60..61], &large, date!(2027 - 03 - 16), now);
+        let w = summarize(&docs[60..61], &large, &h, date!(2027 - 03 - 16), now);
         assert_eq!((w["exposure"]["total_aed"].as_str(), w["counts"]["late"].as_u64()), (Some("0.00"), Some(0)));
         // A voluntary adopter's late document before its mandatory date: on the list, no penalty.
         let voluntary = Profile { voluntary_from: Some("2026-07-01".into()), ..Default::default() };
         let scope = decide(&voluntary, revenue("1000"));
         let mut early = doc("invoice", "2026-10-01", None, true);
         early.doc.einvoice_due = Some("2026-10-15".into());
-        let w = summarize(&[early], &scope, date!(2026 - 12 - 14), now);
+        let w = summarize(&[early], &scope, &h, date!(2026 - 12 - 14), now);
         assert_eq!((w["counts"]["late"].as_u64(), w["exposure"]["total_aed"].as_str()), (Some(1), Some("0.00")));
+        // Issued while the books showed no Revenue for the first phase (no deadline then), the Revenue entered since:
+        // e-invoicing applied all along, so the deadline counts now and so does its penalty.
+        let mut unknown = doc("invoice", "2027-01-10", None, true);
+        unknown.doc.einvoice_due = None;
+        let w = summarize(std::slice::from_ref(&unknown), &large, &h, date!(2027 - 02 - 01), now);
+        assert_eq!((w["counts"]["late"].as_u64(), w["exposure"]["total_aed"].as_str()), (Some(1), Some("100.00")));
+        assert_eq!(w["documents"][0]["einvoice_due"], "2027-01-24", "{w}");
+        // An excluded transaction sent voluntarily, and the notes that follow it: late as any, never penalised (MD
+        // 243/2025 Art. 4(3) as replaced by MD 197/2026).
+        let mut note = due("credit_note");
+        note.doc.input.credit_note = Some(CreditNoteRef { reason_code: "DL8.61.1.C".into(), ..Default::default() });
+        note.doc.einvoice_voluntary = true;
+        let w = summarize(&[note], &large, &h, date!(2027 - 04 - 01), now);
+        assert_eq!((w["counts"]["late"].as_u64(), w["exposure"]["total_aed"].as_str()), (Some(1), Some("0.00")));
+    }
+
+    #[test]
+    fn sent_documents_are_unconfirmed_two_days_on_without_the_ftas_receipt() {
+        let at = |t: &str| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).unwrap();
+        let mut s = doc("invoice", "2027-03-01", None, true);
+        sent(&mut s, "2027-03-01T10:00:00Z");
+        let due = Some(date!(2027 - 03 - 15));
+        assert_eq!(state(&s, due, date!(2027 - 03 - 03), at("2027-03-03T09:59:59Z")), None, "47:59 hours");
+        assert_eq!(state(&s, due, date!(2027 - 03 - 03), at("2027-03-03T10:00:00Z")), Some("unconfirmed"));
+        s.doc.einvoice.reporting = Some(crate::invoices::Track { status: "reported".into(), ..Default::default() });
+        assert_eq!(state(&s, due, date!(2027 - 03 - 20), at("2027-03-20T10:00:00Z")), None);
+        assert_eq!(late_since(&s, due, date!(2027 - 03 - 20)), None, "sent in time");
+        // Accepted, sent before the time of sending was kept: not late (nothing says it was), and unconfirmed while
+        // the FTA's receipt is not, from its acceptance (it went before) or at once without that either.
+        let mut old = doc("invoice", "2027-03-01", None, true);
+        sent(&mut old, "");
+        old.doc.einvoice.sent_at = None;
+        assert_eq!(late_since(&old, due, date!(2027 - 06 - 01)), None);
+        assert_eq!(state(&old, due, date!(2027 - 06 - 01), at("2027-06-01T10:00:00Z")), Some("unconfirmed"));
+        old.doc.einvoice.accepted_at = Some("2027-03-02T10:00:00Z".into());
+        assert_eq!(state(&old, due, date!(2027 - 03 - 03), at("2027-03-03T10:00:00Z")), None, "24 hours");
+        assert_eq!(state(&old, due, date!(2027 - 03 - 04), at("2027-03-04T10:00:00Z")), Some("unconfirmed"));
+        // Sent through the sandbox only: still to send, and late after the deadline.
+        s.doc.einvoice.environment = Some("sandbox".into());
+        assert_eq!(state(&s, due, date!(2027 - 03 - 16), at("2027-03-16T10:00:00Z")), Some("late"));
+        assert_eq!(late_since(&s, due, date!(2027 - 03 - 16)), Some(date!(2027 - 03 - 16)));
     }
 
     #[test]
@@ -1142,15 +1226,48 @@ mod tests {
             fta_confirmed_on: Some("2027-03-18".into()),
             ..Default::default()
         };
-        let v = change_json(&c, &Holidays::default(), date!(2027 - 03 - 20));
+        let live = Some(date!(2027 - 01 - 01));
+        let v = change_json(&c, &Holidays::default(), date!(2027 - 03 - 20), live);
         assert_eq!((v["fta_due"].as_str(), v["asp_due"].as_str()), (Some("2027-03-29"), Some("2027-03-25")));
         assert!(v["exposure_aed"].is_null(), "not due yet");
-        let v = change_json(&c, &Holidays::of([date!(2027 - 03 - 22)]), date!(2027 - 03 - 30));
+        let h = Holidays::of([date!(2027 - 03 - 22)]);
+        let v = change_json(&c, &h, date!(2027 - 03 - 30), live);
         assert_eq!(v["asp_due"], "2027-03-26", "a holiday in between moves it");
         assert_eq!(v["exposure_aed"], "1000.00", "four days late");
+        // The penalty counts from the mandatory date only, and never for a company the mandate does not reach.
+        let v = change_json(&c, &h, date!(2027 - 03 - 30), Some(date!(2027 - 03 - 29)));
+        assert_eq!(v["exposure_aed"], "500.00", "29 and 30 March");
+        let v = change_json(&c, &h, date!(2027 - 03 - 30), Some(date!(2027 - 07 - 01)));
+        assert_eq!(v["exposure_aed"], "0.00", "late, before the mandatory date");
+        assert!(change_json(&c, &h, date!(2027 - 03 - 30), None)["exposure_aed"].is_null(), "only consumers");
         let notified = DataChange { asp_notified_on: Some("2027-03-25".into()), ..c };
-        let v = change_json(&notified, &Holidays::default(), date!(2027 - 04 - 30));
+        let v = change_json(&notified, &Holidays::default(), date!(2027 - 04 - 30), live);
         assert_eq!((v["open"].as_bool(), v["exposure_aed"].is_null()), (Some(false), true));
+    }
+
+    #[test]
+    fn a_change_is_confirmed_by_the_fta_before_the_provider_is_told() {
+        let given = |fta: Option<&str>, asp: Option<&str>| ChangeIn {
+            fta_confirmed_on: fta.map(str::to_string),
+            asp_notified_on: asp.map(str::to_string),
+            evidence: None,
+        };
+        let mut c = DataChange { changed_on: "2027-03-01".into(), ..Default::default() };
+        let refused = |r: AppResult<()>| match r {
+            Err(AppError::Validation(f)) => f[0].0.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(c.clone().update(given(Some("2027-02-28"), None))), "fta_confirmed_on");
+        assert_eq!(refused(c.clone().update(given(None, Some("2027-03-02")))), "asp_notified_on", "not confirmed yet");
+        c.update(given(Some("2027-03-02"), Some("2027-03-03"))).unwrap();
+        // The confirmation moved past the day the provider was told, without saying that day again: refused.
+        assert_eq!(refused(c.clone().update(given(Some("2027-03-05"), None))), "fta_confirmed_on");
+        assert_eq!(refused(c.clone().update(given(None, Some("2027-03-01")))), "asp_notified_on");
+        c.update(given(Some("2027-03-03"), None)).unwrap();
+        assert_eq!(
+            (c.fta_confirmed_on.as_deref(), c.asp_notified_on.as_deref()),
+            (Some("2027-03-03"), Some("2027-03-03"))
+        );
     }
 
     #[test]

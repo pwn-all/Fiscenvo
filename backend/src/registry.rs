@@ -80,6 +80,7 @@ const TOOLSETS: &[&[Tool]] = &[
     crate::people::TOOLS,
     crate::custom_fields::TOOLS,
     crate::cheques::TOOLS,
+    crate::dimensions::TOOLS,
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static Tool> {
@@ -179,6 +180,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
     if let Some(r) = Box::pin(crate::cheques::call(st, ctx, name, input)).await {
         return r;
     }
+    if let Some(r) = crate::dimensions::call(st, ctx, name, input).await {
+        return r;
+    }
     Ok((json!({ "error": "unknown tool" }), None))
 }
 
@@ -262,6 +266,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     bank::ROTATED,
     bankfeeds::ROTATED,
     payroll::ROTATED,
+    payroll::bank::ROTATED,
     attendance::ROTATED,
     crate::people::ROTATED,
     crate::recruit::ROTATED,
@@ -308,6 +313,8 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::aml::ROTATED,
     crate::sanctions::ROTATED,
     crate::uaepass::ROTATED,
+    crate::direct_debits::ROTATED,
+    crate::virtual_accounts::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -364,8 +371,15 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "einvoices_in": crate::inbound::automate(st, ctx).await?,
         // Bills emailed to the company's mailbox for bills: into the document inbox and the incoming e-invoices.
         "bills_mailbox": crate::bills_mailbox::automate(st, ctx).await?,
+        // Direct debits the bank paid are recorded on their invoices before the feed brings their lines (statuses
+        // only: nothing is sent from here).
+        "direct_debits": crate::direct_debits::automate(st, ctx).await?,
         // Feeds first, so rules and matching below also see the lines that just arrived.
         "bank_feeds": bankfeeds::automate(st, ctx).await?,
+        // The bank's statuses of supplier payments sent through it (statuses only: nothing is sent from here).
+        "bank_payments": crate::supplier_payments::automate(st, ctx).await?,
+        // Payroll files the bank has not finished with: asked about, never sent (docs/PAYROLL.md "Through the bank").
+        "payroll_bank": payroll::bank::automate(st, ctx).await?,
         // Stripe's balance transactions: the statement of its clearing account (docs/BANK.md "Payment providers").
         "stripe_balance": crate::payments::sync_balance(st, ctx, false).await.unwrap_or_else(|e| {
             tracing::warn!("stripe balance not read: {e:?}");
@@ -426,6 +440,8 @@ pub fn private_routes() -> Router<AppState> {
         .merge(bank::routes())
         .merge(crate::facilities::routes())
         .merge(bankfeeds::routes())
+        .merge(crate::direct_debits::routes())
+        .merge(crate::virtual_accounts::routes())
         .merge(payroll::routes())
         .merge(attendance::routes())
         .merge(crate::people::routes())
@@ -441,6 +457,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(purchasing::routes())
         .merge(claims::routes())
         .merge(budgets::routes())
+        .merge(crate::dimensions::routes())
         .merge(reports::routes())
         .merge(packs::routes())
         .merge(consolidation::routes())

@@ -4,7 +4,7 @@
 	import { onMount } from 'svelte';
 	import { ApiError, del, get, post } from '#lib/api.ts';
 	import { decimalInput, sumAmounts } from '#lib/calc.ts';
-	import { canWrite, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import type { Expense, ExpenseInput } from '#lib/types.ts';
@@ -12,6 +12,7 @@
 	import ExpenseForm from './ExpenseForm.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+	import DimsPicker from './DimsPicker.svelte';
 	import Amount from './Amount.svelte';
 	import History from './History.svelte';
 	import LinkedFiles from './LinkedFiles.svelte';
@@ -51,8 +52,12 @@
 	let prefill = $state<Partial<ExpenseInput>>({});
 	// Split over several accounts (docs/BANK.md "Split lines"): rows of account, amount and, for income, its VAT.
 	let split = $state(false);
-	let rows = $state<{ account: string; amount: string; vat: string }[]>([]);
+	let rows = $state<{ account: string; amount: string; vat: string; dims?: Record<string, string> }[]>([]);
 	const isIncome = (code: string) => /^4/.test(code);
+	// Income and expense accounts take tracking dimension values (B115).
+	const isPl = (code: string) => /^[4-9]/.test(code);
+	let dims = $state<Record<string, string>>({});
+	let dimErrs = $state<Record<string, string>>({});
 	const splitTotal = $derived(sumAmounts(rows.map((r) => r.amount)));
 	const lineTotal = $derived(Math.abs(Number(tx.amount)).toFixed(2));
 	// Zero-rated income after the e-invoicing go-live needs an e-invoice, or a reason why there is none (B065).
@@ -164,9 +169,10 @@
 		e.preventDefault();
 		if (split ? rows.some((r) => !r.account) : !target) return;
 		const body = split
-			? { lines: rows.map((r) => ({ account: r.account, amount: decimalInput(r.amount), vat: isIncome(r.account) ? r.vat : undefined })), note: note || undefined }
-			: { account: target, note: note || undefined, vat: income ? incomeVat : undefined };
+			? { lines: rows.map((r) => ({ account: r.account, amount: decimalInput(r.amount), vat: isIncome(r.account) ? r.vat : undefined, dims: isPl(r.account) ? r.dims : undefined })), note: note || undefined }
+			: { account: target, note: note || undefined, vat: income ? incomeVat : undefined, dims: isPl(target) ? dims : undefined };
 		busy = true;
+		dimErrs = {};
 		try {
 			const updated = await post<BankTx>(`${base}/categorise`, { ...body, einvoice_reason: reason || undefined });
 			if (!split && alsoRule && ruleText.trim().length >= 2) {
@@ -178,7 +184,10 @@
 		} catch (err) {
 			// Zero-rated income after the go-live: say why there is no e-invoice, or issue one from the line.
 			if (err instanceof ApiError && err.fields?.vat === 'needs_einvoice') needsEinvoice = true;
-			else toastError(err);
+			else {
+				dimErrs = fieldErrors(err);
+				toastError(err);
+			}
 		} finally {
 			busy = false;
 		}
@@ -353,6 +362,7 @@
 								hint={t('bank.income_vat_hint')}
 							/>
 						{/if}
+						{#if isPl(target)}<div class="dims"><DimsPicker {cid} id="br-dims" bind:value={dims} required="bank" error={dimErrs.dims} /></div>{/if}
 					{:else}
 						{#each rows as r, i (i)}
 							<div class="split-row" class:vat={isIncome(r.account)}>
@@ -363,6 +373,7 @@
 								{/if}
 								{#if rows.length > 2}<button type="button" class="btn ghost icon sm" aria-label={t('common.delete')} onclick={() => rows.splice(i, 1)}><Icon name="trash" size={16} /></button>{/if}
 							</div>
+							{#if isPl(r.account)}<div class="dims"><DimsPicker {cid} id="br-split-dims-{i}" bind:value={r.dims} required="bank" error={dimErrs[`lines.${i}.dims`]} /></div>{/if}
 						{/each}
 						<div class="row between">
 							<button type="button" class="btn sm ghost" disabled={rows.length >= 20} onclick={() => rows.push({ account: '', amount: '', vat: 'exempt' })}><Icon name="plus" size={16} />{t('tr.add_split')}</button>
@@ -448,6 +459,14 @@
 	}
 	.split-row.vat {
 		grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) auto;
+	}
+	.dims:empty {
+		display: none;
+	}
+	.dims {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+		gap: 8px;
 	}
 	.err {
 		color: var(--danger);

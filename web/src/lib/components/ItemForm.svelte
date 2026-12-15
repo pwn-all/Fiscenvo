@@ -2,7 +2,7 @@
 	// Create or edit a catalogue item. The server repeats every check.
 	import { onMount } from 'svelte';
 	import { get, post, put } from '#lib/api.ts';
-	import { app, errorText, fieldErrors } from '#lib/state.svelte.ts';
+	import { app, errorText, fieldErrors, level } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isDecimal, length } from '#lib/validators.ts';
 	import { CURRENCIES, EXEMPTION_CODES, ITEM_TYPES, TAX_CATEGORIES, UNIT_CODES } from '#lib/types.ts';
@@ -15,6 +15,7 @@
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import CustomFields from './CustomFields.svelte';
+	import DimsPicker from './DimsPicker.svelte';
 
 	const TRACKING: Tracking[] = ['none', 'batch', 'serial'];
 
@@ -54,7 +55,10 @@
 			components: s.components ?? [],
 			weight: s.weight ?? '',
 			tourist_refund_excluded: !!s.tourist_refund_excluded,
-			custom_fields: { ...s.custom_fields }
+			custom_fields: { ...s.custom_fields },
+			sales_account: s.sales_account ?? null,
+			purchase_account: s.purchase_account ?? null,
+			dims: { ...s.dims }
 		};
 	};
 	let d = $state<ItemData>(initial());
@@ -70,6 +74,8 @@
 	let excise = $state<ExciseProfile | null>(null);
 	let reports = $state<FileItem[]>([]);
 	let catalogue = $state<Item[]>([]);
+	// The chart's income and expense accounts (B116), for members who keep the books.
+	let ledgerAccounts = $state<{ code: string; name: string; type: string }[]>([]);
 	// svelte-ignore state_referenced_locally
 	let isExcise = $state(!!d.excise);
 	// svelte-ignore state_referenced_locally
@@ -84,6 +90,8 @@
 		get<Supplier[]>(`/api/companies/${cid}/purchase-orders/suppliers`).then((x) => (suppliers = x), () => {});
 		get<ExciseProfile>(`/api/companies/${cid}/excise/settings`).then((p) => (excise = p), () => {});
 		get<Item[]>(`/api/companies/${cid}/items`).then((x) => (catalogue = x), () => {});
+		if (level('accounting') !== 'none')
+			get<{ code: string; name: string; type: string }[]>(`/api/companies/${cid}/ledger/accounts`).then((x) => (ledgerAccounts = x), () => {});
 	});
 	const many = $derived((locs?.locations.length ?? 0) > 1);
 
@@ -247,6 +255,11 @@
 		{#if d.item_type !== 'S'}
 			<Field id="it-weight" label={t('lot.weight')} bind:value={d.weight} optional inputmode="decimal" dir="ltr" hint={t('lot.weight_hint')} error={errors.weight} />
 		{/if}
+		{#if ledgerAccounts.length}
+			<Field id="it-sales-account" label={t('dim.sales_account')} bind:value={() => d.sales_account ?? '', (v) => (d.sales_account = v || null)} options={[{ value: '', label: t('dim.account_default') }, ...ledgerAccounts.filter((a) => a.type === 'income' && a.code !== '4000').map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))]} error={errors.sales_account} />
+			<Field id="it-purchase-account" label={t('dim.purchase_account')} bind:value={() => d.purchase_account ?? '', (v) => (d.purchase_account = v || null)} options={[{ value: '', label: t('dim.purchase_default') }, ...ledgerAccounts.filter((a) => a.type === 'expense').map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))]} hint={t('dim.accounts_hint')} error={errors.purchase_account} />
+		{/if}
+		<DimsPicker {cid} id="it-dims" bind:value={d.dims} error={errors.dims} />
 	</div>
 
 	{#if d.item_type !== 'S'}

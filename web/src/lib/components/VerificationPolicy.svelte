@@ -14,7 +14,14 @@
 	let { cid }: { cid: string } = $props();
 
 	type Role = 'implementer' | 'reviewer' | 'supervisor';
-	type Policy = Record<Role, string | null> & { responsibilities: string | null; adopted_on: string | null; names: Record<Role, string | null>; complete: boolean };
+	type Policy = Record<Role, string | null> & {
+		responsibilities: string | null;
+		adopted_on: string | null;
+		names: Record<Role, string | null>;
+		complete: boolean;
+		/** IBAN checks with the bank turned off (docs/BANK-CONNECTORS.md "IBAN verification"). */
+		iban_checks_off?: boolean;
+	};
 	const ROLES: Role[] = ['implementer', 'reviewer', 'supervisor'];
 	let saved = $state<Policy | null>(null);
 	let members = $state<{ user_id: string; name: string }[]>([]);
@@ -62,6 +69,19 @@
 		}
 	}
 
+	// The switch for IBAN checks with the bank: saved at once, apart from the policy's steps.
+	async function ibanChecks(on: boolean) {
+		busy = true;
+		try {
+			saved = await put<Policy>(`/api/companies/${cid}/tax-settings/iban-checks`, { off: !on });
+			toast(t(on ? 'vp.iban_on' : 'vp.iban_off'));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+
 	const status = $derived(
 		!saved
 			? ''
@@ -78,6 +98,10 @@
 			<p class="muted small">{status}</p>
 			{#if saved.responsibilities}<p class="small">{saved.responsibilities}</p>{/if}
 		{:else}
+			<label class="row small iban">
+				<input type="checkbox" checked={!saved.iban_checks_off} disabled={busy} onchange={(e) => ibanChecks(e.currentTarget.checked)} />
+				<span class="stack tight"><span class="strong">{t('vp.iban_checks')}</span><span class="muted">{t('vp.iban_checks_hint')}</span></span>
+			</label>
 			<Stepper steps={[{ label: t('vp.step_people'), done: step > 1 }, { label: t('vp.step_duties') }]} current={step} onpick={(n) => (step = n)} />
 			<form
 				class="stack"
@@ -106,3 +130,14 @@
 		{/if}
 	</SetupCard>
 {/if}
+
+<style>
+	.iban {
+		align-items: flex-start;
+		padding-block-end: var(--s2);
+		border-block-end: 1px solid var(--border);
+	}
+	.iban input {
+		margin-block-start: 3px;
+	}
+</style>

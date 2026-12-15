@@ -7,6 +7,8 @@ import type { Address } from './types.ts';
 export type Supplier = {
 	id: string | null;
 	name: string;
+	/** Tracking dimension values its bills take by default (B115). */
+	dims?: Record<string, string>;
 	trn: string | null;
 	email: string | null;
 	country: string;
@@ -99,6 +101,35 @@ export type SupplyCheck = {
 	by_name?: string | null;
 	at?: string | null;
 };
+/** A check of an IBAN with the company's bank (docs/BANK-CONNECTORS.md "IBAN verification"). */
+export type IbanCheck = {
+	id: string;
+	iban: string;
+	name: string;
+	/** The bank knows an account with this IBAN. */
+	valid: boolean;
+	result: 'matched' | 'not_matched' | 'unknown';
+	account_title?: string | null;
+	bank_name?: string | null;
+	bic?: string | null;
+	reference?: string | null;
+	checked_at: string;
+	provider: string;
+	/** A bank's test environment: test data, no evidence. */
+	sandbox: boolean;
+	by_name?: string | null;
+	created_at: string;
+	/** Another holder or no such account: a warning where the IBAN is used. */
+	warn: boolean;
+};
+export type IbanState = { iban: string | null; available: boolean; sandbox: boolean; provider: string | null; last: IbanCheck | null };
+
+/** The badge of a check: no such account, another holder, the holder, or not compared. */
+export function ibanOutcome(c: IbanCheck): { key: 'invalid' | IbanCheck['result']; tone: string } {
+	if (!c.valid) return { key: 'invalid', tone: 'danger' };
+	return { key: c.result, tone: c.result === 'matched' ? 'ok' : c.result === 'not_matched' ? 'danger' : '' };
+}
+
 export type PurchaseVerification = {
 	need: VerificationLevel;
 	reason: 'before_in_force' | 'not_a_supply' | 'small_supply' | 'checks_needed';
@@ -107,7 +138,7 @@ export type PurchaseVerification = {
 	next: string;
 	expected: string | null;
 	supplier_id: string | null;
-	supplier: { id: string; name: string; state: VerificationState } | null;
+	supplier: { id: string; name: string; state: VerificationState; iban_check?: IbanCheck | null } | null;
 	supplier_ok: boolean;
 	supply_ok: boolean;
 	facts: { cash: boolean; foreign_account: boolean };
@@ -147,7 +178,8 @@ export type Bill = {
 	paid_at: string | null;
 	/** Unpaid past its due date. */
 	overdue?: boolean;
-	batch: { id: string; number: string; status: BatchStatus } | null;
+	/** `bank`: its transfer's status when the batch went through the bank (docs/BANK-PAYMENTS.md). */
+	batch: { id: string; number: string; status: BatchStatus; bank?: BankStatus | null } | null;
 	/** In the bills-to-pay list only. */
 	supplier_id?: string | null;
 	iban?: string | null;
@@ -191,11 +223,48 @@ export type Batch = {
 	remitted_at: string | null;
 	created_at: string;
 	can_approve: boolean;
-	/** `cheque`: a cheque per supplier, issued when marked sent (docs/BANK.md "Cheques"). */
-	method?: 'transfer' | 'cheque';
+	/** `cheque`: a cheque per supplier, issued when marked sent (docs/BANK.md "Cheques"); `biller`: a utility bill paid
+	 * through the bank connection (docs/BANK-PAYMENTS.md). */
+	method?: 'transfer' | 'cheque' | 'biller';
 	cheques?: string[];
 	items?: BatchItem[];
+	bank?: BankSend | null;
+	biller?: { biller: string; name: string; consumer_number: string; bill_type: string | null; has_auth_code: boolean; amount_due: string | null } | null;
+	/** Owners and admins, while the batch can be sent through the bank. */
+	bank_route?: {
+		provider_name: string;
+		sandbox: boolean;
+		enabled: boolean;
+		purpose: string | null;
+		/** Suppliers whose latest bank check of the IBAN paid warns: confirmed before sending. */
+		iban_warnings: { supplier_id: string; name: string | null; result: IbanCheck['result']; valid: boolean }[];
+		/** Its bank file was downloaded: never sent through the bank as well. */
+		file_downloaded: boolean;
+	} | null;
 };
+
+// --- Through the bank (docs/BANK-PAYMENTS.md) --------------------------------------------------------------
+export type BankStatus = 'unknown' | 'pending' | 'completed' | 'rejected' | 'not_sent';
+export type BankSend = {
+	provider_name: string;
+	sandbox: boolean;
+	sent_by_name: string;
+	attempts: string[];
+	checked_at: string | null;
+	purpose: string | null;
+	/** The bank has, or may have, some of it: no file, no "mark sent", no cancel. */
+	live: boolean;
+	payments: { end_to_end: string; amount: string; status: BankStatus; reference: string | null; reason: string | null; released?: BatchItem[] }[];
+};
+export type Biller = { id: string; name: string; needs_type: boolean; needs_auth_code: boolean };
+export type BankOptions = {
+	enabled: boolean;
+	purpose: string | null;
+	payments: { provider_name: string; sandbox: boolean } | null;
+	bill_payments: { provider_name: string; sandbox: boolean; billers?: Biller[] } | null;
+};
+export type AmountDue = { amount_due: string; currency: string; bill_reference: string | null; customer_name: string | null };
+export const bankTone = (s: BankStatus) => ({ completed: 'ok', pending: 'info', rejected: 'danger', unknown: 'warn', not_sent: '' })[s];
 
 export const CSV_FIELDS = [
 	'creditor_name',
@@ -220,6 +289,9 @@ export type CsvColumn = { header: string; field: (typeof CSV_FIELDS)[number]; va
 export type PaymentSettings = {
 	approval_threshold_aed: string | null;
 	csv: { delimiter: string; header: boolean; columns: CsvColumn[] };
+	/** The owner allows payments through the bank connection. */
+	bank_payments: boolean;
+	bank_purpose: string | null;
 };
 
 /** Tone of a batch or bill state badge. */

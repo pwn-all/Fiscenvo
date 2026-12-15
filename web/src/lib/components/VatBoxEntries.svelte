@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Boxes EmaraTax fills in itself (docs/TAX-FILING.md "VAT 201 prefill"): box 2 (tourist refunds, for a retailer in the
 	// scheme) and box 6 (imports, from customs) as the portal shows them, and box 7 completing or correcting box 6.
+	import { importDifference } from '#lib/calc.ts';
 	import { money } from '#lib/format.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { BoxFigure, Filing, ImportAdjustment } from '#lib/types.ts';
@@ -28,7 +29,7 @@
 	} = $props();
 
 	const recorded = $derived(f.vat?.recorded_6);
-	const proposed = $derived(f.vat?.box7_proposed);
+	const proposed = $derived(recorded && importDifference(recorded, pre6));
 	const showBox2 = $derived(tourist || !!f.prefilled?.['2']);
 	const useProposed = () => {
 		if (!proposed) return;

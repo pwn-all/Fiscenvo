@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
+import { automaticAdjustment, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
@@ -11,7 +11,7 @@ import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } fro
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
-import { rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
+import { memberRow, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
@@ -29,6 +29,20 @@ import type { Line } from './types.ts';
 
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
+});
+
+test('Split relief excludes manual adjustments', () => {
+	assert.equal(automaticAdjustment('-50.00', undefined), '-50.00');
+	assert.equal(automaticAdjustment('-52.50', '-2.50'), '-50.00');
+	assert.equal(automaticAdjustment('-2.50', '-2.50'), '0.00');
+});
+
+test('Box 7 follows unsaved Box 6', () => {
+	const recorded = { amount: '10000', vat: '500' };
+	const current = { amount: '8,000', vat: '400' };
+	assert.deepEqual(importDifference(recorded, current), { amount: '2000.00', vat: '100.00' });
+	Object.assign(current, { amount: '9000.01', vat: '450' });
+	assert.deepEqual(importDifference(recorded, current), { amount: '999.99', vat: '50.00' });
 });
 
 test('margin scheme VAT is 5/105 of the margin and nothing on a loss (FTA guide VATGPM1)', () => {
@@ -1953,4 +1967,71 @@ test('R&D claim: a line per pre-approved project, blanks as 0, nothing when all 
 	assert.deepEqual(rdBody(c, decimalInput)!.projects[1], { project_id: 'b', staff_costs: '1000.50', consumables: '0', subcontracting: '0', cost_contribution: '0' });
 	c.projects[0].subcontracting = '12.345';
 	assert.deepEqual(rdErrors(c, (v) => isDecimal(decimalInput(v), 2)), { 'ct.rd.projects.0.subcontracting': 'invalid_decimal' });
+});
+
+import { debitCounts, dueTotal, plan, type DdCollection } from './directdebits.ts';
+import { uaeToday } from './dates.ts';
+
+test('UAE payment day changes at 20:00 UTC, including year end', () => {
+	assert.equal(uaeToday(new Date('2026-12-31T19:59:59Z')), '2026-12-31');
+	assert.equal(uaeToday(new Date('2026-12-31T20:00:00Z')), '2027-01-01');
+});
+
+const variable = { amount_type: 'variable', min_amount: null, max_amount: '2000', start_date: '2026-12-15', expiry_date: null } as const;
+
+test('direct debits: a fixed mandate must cover the exact balance in 1 to 24 payments', () => {
+	const fixed = { ...variable, amount_type: 'fixed', max_amount: '1000' } as const;
+	assert.deepEqual(debitCounts('1000', fixed), [1]);
+	assert.deepEqual(debitCounts('24000', fixed), [24]);
+	assert.deepEqual(debitCounts('25000', fixed), []);
+	assert.deepEqual(debitCounts('2500', fixed), []);
+	assert.deepEqual(plan('2500', 3, fixed.start_date, fixed), []);
+	assert.deepEqual(plan('2000', 1, fixed.start_date, fixed), []);
+	assert.deepEqual(plan('2000', 2, fixed.start_date, fixed).map((i) => i.amount), ['1000.00', '1000.00']);
+});
+
+test('direct debits: respect both limits to the cent, sharing a remainder that would exceed the cap', () => {
+	const m = { ...variable, min_amount: '33.33', max_amount: '33.34' };
+	const amounts = (total: string) => plan(total, 3, m.start_date, m).map((i) => i.amount);
+	assert.deepEqual(amounts('99.98'), []);
+	assert.deepEqual(amounts('99.99'), ['33.33', '33.33', '33.33']);
+	assert.deepEqual(amounts('100.01'), ['33.33', '33.34', '33.34']);
+	assert.deepEqual(amounts('100.02'), ['33.34', '33.34', '33.34']);
+	assert.deepEqual(amounts('100.03'), []);
+	assert.deepEqual(debitCounts('0.02', variable), [1, 2]);
+});
+
+test('direct debits: every monthly date must fit the mandate, including its start and expiry', () => {
+	const m = { ...variable, expiry_date: '2027-01-15' };
+	assert.deepEqual(plan('10', 2, '', m), []);
+	assert.deepEqual(plan('10', 2, '2026-12-14', m), []);
+	assert.deepEqual(plan('10', 2, '2026-12-16', m), []);
+	assert.deepEqual(plan('10', 2, m.start_date, m).map((i) => i.date), [m.start_date, m.expiry_date]);
+});
+
+test('direct debits: monthly instalments in equal parts, the cents left over on the last, end of month kept', () => {
+	assert.deepEqual(plan('1050', 3, '2027-01-31', variable), [
+		{ date: '2027-01-31', amount: '350.00' },
+		{ date: '2027-02-28', amount: '350.00' },
+		{ date: '2027-03-31', amount: '350.00' }
+	]);
+	assert.deepEqual(
+		plan('100.01', 3, '2026-12-15', variable).map((x) => x.amount),
+		['33.33', '33.33', '33.35']
+	);
+	assert.deepEqual(plan('1,000.5', 1, '2026-12-15', variable), [{ date: '2026-12-15', amount: '1000.50' }]);
+	for (const [total, n] of [['0', 1], ['-5', 2], ['1.234', 2], ['abc', 2], ['100', 0], ['100', 25], ['100', 1.5]] as const) {
+		assert.deepEqual(plan(total, n, '2026-12-15', variable), [], `${total} × ${n}`);
+	}
+	const c = { instalments: [{ amount: '350', due: true }, { amount: '350.5', due: true }, { amount: '1', due: false }] } as unknown as DdCollection;
+	assert.equal(dueTotal(c), '700.50');
+});
+
+test('Tax Group: a member row adds up to its contribution, participations and downward transfer pricing included', () => {
+	const row = (accounting_income: string, eliminated_income: string, eliminated_costs: string, contribution: string) =>
+		memberRow({ accounting_income, eliminated_income, eliminated_costs, contribution });
+	// AED 200,000 of exempt participation income the backend subtracts: shown as an adjustment, not lost.
+	assert.deepEqual(row('1000000.00', '0.00', '0.00', '800000.00'), { removed: '0.00', adjustments: '-200000.00' });
+	assert.deepEqual(row('1000.10', '50.00', '20.00', '970.10'), { removed: '-30.00', adjustments: '0.00' });
+	assert.deepEqual(row('-500.00', '0.00', '120.00', '0.01'), { removed: '120.00', adjustments: '380.01' });
 });

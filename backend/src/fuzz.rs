@@ -394,6 +394,24 @@ mod bank {
         fuzz("bank qif", seeds(&[QIF]), DICT, nasty_texts(), 3000, target("qif"));
     }
 
+    /// A bank bridge's answer of notifications (`bankfeeds::read_events`): never a panic, never more ids
+    /// or lines than events, ids printable and short.
+    #[test]
+    fn fuzz_bank_notifications() {
+        let answer = r#"{"events":[{"id":"e1","at":"2026-12-14T09:00:00+04:00","kind":"transaction","account":"A1",
+"line":{"id":"n1","booking_date":"2026-12-14","amount":"-100.00","currency":"AED","description":"Transfer","bank_reference":"R1"}},
+{"id":"e2","at":"2026-12-14T10:00:00Z","kind":"payment_status","status":"completed","reference":"P1"}],"more":true}"#;
+        let now = time::OffsetDateTime::now_utc();
+        fuzz("bank notifications", seeds(&[answer]), DICT, nasty_texts(), 3000, move |b| {
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(b) else { return };
+            let (ack, lines, newest) = crate::bankfeeds::read_events(&v, now);
+            let n = v["events"].as_array().map_or(0, Vec::len);
+            assert!(ack.len() <= n && lines.values().map(Vec::len).sum::<usize>() <= ack.len());
+            assert!(ack.iter().all(|i| !i.is_empty() && i.len() <= 128 && i.bytes().all(|c| c.is_ascii_graphic())));
+            assert!(newest.is_none_or(|t| t <= now));
+        });
+    }
+
     /// Regressions: running balances and amounts at the edge of `Decimal` are refused, not a panic.
     #[test]
     fn fuzz_bank_extreme_amounts() {
@@ -1732,6 +1750,61 @@ mod plugins {
 mod purchases {
     use super::*;
 
+    /// The bank bridge's answer on payments sent through it (supplier_payments.rs `take_answer`): whatever it says, a
+    /// final status never changes, no item is lost or doubled, and statuses and texts stay within their sets.
+    #[test]
+    fn fuzz_bank_payment_answers() {
+        use crate::supplier_payments::{take_answer, tests::bank_batch};
+        let valid = json!([
+            { "idempotency_key": "b:PAY-00001-1", "status": "completed", "reference": "REF-1" },
+            { "idempotency_key": "b:PAY-00001-2", "status": "rejected", "reason": "ACCOUNT_CLOSED" }
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"status\":\"rejected\"",
+            b"\"status\":\"not_found\"",
+            b"\"status\":\"pending\"",
+            b"\"idempotency_key\":\"b:PAY-00001-2\"",
+            b"\"reference\":",
+            b"null",
+            b"[",
+            b"]",
+            b"{",
+            b"}",
+        ];
+        let mut corpus = nasty_texts();
+        corpus.push(
+            format!("[{}]", "{\"idempotency_key\":\"b:PAY-00001-2\",\"status\":\"rejected\"},".repeat(5000) + "{}")
+                .into_bytes(),
+        );
+        corpus.push(
+            format!(
+                "[{{\"idempotency_key\":\"b:PAY-00001-1\",\"status\":\"completed\",\"reference\":\"{}\"}}]",
+                "R".repeat(100_000)
+            )
+            .into_bytes(),
+        );
+        fuzz("bank payment answers", vec![valid.to_string().into_bytes()], D, corpus, 2000, |b| {
+            let Ok(answer) = serde_json::from_slice::<Value>(b) else { return };
+            for (first, waited) in [("unknown", true), ("completed", false)] {
+                let (mut s, mut items) = bank_batch(first, "pending");
+                let before = items.len();
+                let released = take_answer(&mut s, &mut items, &answer, waited);
+                let kept: usize = s.payments.iter().map(|p| p.released.len()).sum();
+                assert_eq!(items.len() + kept, before);
+                assert_eq!(released.len(), kept);
+                for p in &s.payments {
+                    assert!(["unknown", "pending", "completed", "rejected", "not_sent"].contains(&p.status.as_str()));
+                    for t in [&p.reference, &p.reason].into_iter().flatten() {
+                        assert!(t.chars().count() <= 64 && !t.chars().any(char::is_control));
+                    }
+                }
+                if first == "completed" {
+                    assert_eq!(s.payments[0].status, "completed", "a final status stays");
+                }
+            }
+        });
+    }
+
     /// Rows of a purchase file are grouped into documents with lines (`io::group_lines`) and checked like a purchase
     /// entered by hand; AI or on-device suggestions with lines are sanitized. Nothing panics, every row is used once,
     /// and a document that passes validation adds up: its header is the sum of its lines.
@@ -1909,6 +1982,22 @@ mod asp_answers {
                 assert!(a.reporting.as_ref().is_none_or(|t| rep.contains(&t.status.as_str())), "{a:?}");
                 assert!(a.asp_ref.as_deref().is_none_or(|r| !r.trim().is_empty()), "{a:?}");
             }
+        });
+    }
+
+    /// A provider's document reference becomes one segment of the next request's path (asp.rs `segment`): whatever
+    /// the provider names, the request stays on that document's path, with no query or fragment of its own.
+    #[test]
+    fn fuzz_asp_references_in_paths() {
+        let s = seeds(&["01a04248-1a27-7056-8aa2-1349eed4a5d9", "..", ".", "a/../b", "%2e%2e", "x?y#z", "B-1 2"]);
+        const D: &[&[u8]] = &[b"..", b".", b"/", b"%2e", b"%2E", b"?", b"#", b"\\", b"%2f", b" "];
+        fuzz("asp references", s, D, nasty_texts(), 3000, |b| {
+            let r = String::from_utf8_lossy(b);
+            let Ok(seg) = crate::asp::segment(&r) else { return };
+            let url = url::Url::parse(&format!("https://asp.example/api/documents/{seg}/tdd")).unwrap();
+            let path = url.path().strip_prefix("/api/documents/").and_then(|p| p.strip_suffix("/tdd"));
+            assert!(path.is_some_and(|p| !p.is_empty() && !p.contains('/')), "{r:?} -> {url}");
+            assert!(url.query().is_none() && url.fragment().is_none(), "{r:?} -> {url}");
         });
     }
 }
@@ -2258,6 +2347,133 @@ mod feeds {
 }
 
 // ---------------------------------------------------------------------------
+// A bank bridge's answer to an IBAN check (verification.rs, docs/BANK-CONNECTORS.md "IBAN verification")
+// ---------------------------------------------------------------------------
+
+mod iban_answers {
+    use super::*;
+
+    /// Whatever the bridge sends: kept only as an answer about the IBAN asked, with a result of the protocol and
+    /// short one-line texts.
+    #[test]
+    fn fuzz_iban_answers() {
+        let s = seeds(&[
+            r#"{"iban":"AE070331234567890123456","valid":true,"result":"matched","account_title":"FalXXX TraXXX","bank_name":"Demo Bank","bic":"DEMOAEAD","reference":"R-20261214-1","checked_at":"2026-12-14T18:20:40.852997916Z"}"#,
+            r#"{"iban":"AE070331234567890123456","valid":false,"result":"not_matched","checked_at":"2026-12-14T10:00:00Z","connection":"c2"}"#,
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"result\":",
+            b"\"matched\"",
+            b"\"not_matched\"",
+            b"\"unknown\"",
+            b"\"valid\":",
+            b"null",
+            b"\"iban\":",
+            b"9999-12-31T23:59:59Z",
+            b"\\n",
+            b"\\u0000",
+        ];
+        fuzz("iban answers", s, D, nasty_texts(), 3000, |b| {
+            let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+            let Some(c) = crate::verification::IbanCheck::from_bridge(&v, "AE070331234567890123456") else { return };
+            assert!(crate::verification::IBAN_RESULTS.contains(&c.result.as_str()), "{c:?}");
+            assert_eq!(c.iban, "AE070331234567890123456");
+            for t in [&c.account_title, &c.bank_name, &c.bic, &c.reference].into_iter().flatten() {
+                assert!(!t.is_empty() && t.chars().count() <= 200 && !t.chars().any(char::is_control), "{c:?}");
+            }
+            assert!(time::OffsetDateTime::parse(&c.checked_at, &time::format_description::well_known::Rfc3339).is_ok());
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bank bridge answers about payroll files and the ministry's worker list (docs/PAYROLL.md "Through the bank")
+// ---------------------------------------------------------------------------
+
+mod payroll_bank {
+    use super::*;
+
+    /// Whatever a bridge answers (the operator's, or a company's own), a file keeps our own words and bounded fields,
+    /// and the worker list compares without panicking.
+    #[test]
+    fn fuzz_payroll_bank_answers() {
+        let s = seeds(&[
+            r#"{"status":"partial","reference":"ABCDEFGH23456789","records":[{"row":2,"status":"rejected","code":"INVALID_IBAN"}]}"#,
+            r#"{"status":"processing","reference":"REF-1"}"#,
+            r#"{"employees":[{"emirates_id":"784199012345671","unified_number":"61234567","active":true,"wage":"8000.00"},{"emirates_id":"784-1990","active":false}]}"#,
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"status\":",
+            b"\"records\":[",
+            b"\"row\":4294967296",
+            b"\"row\":-1",
+            b"\"wage\":\"1e30\"",
+            b"\"active\":false",
+            b"\"emirates_id\":null",
+            b"\"completed\"",
+            b"null",
+            b"{",
+        ];
+        fuzz("payroll bank answers", s, D, nasty_texts(), 3000, |b| {
+            let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+            crate::payroll::bank::fuzz_answer(&v);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The bank bridge's answers on direct debits (direct_debits.rs)
+// ---------------------------------------------------------------------------
+
+mod direct_debits {
+    use super::*;
+
+    /// Whatever the bridge answers on a collection or a mandate, a final status never changes, statuses stay within
+    /// their sets, and what is kept of references, codes and dates is short and on one line.
+    #[test]
+    fn fuzz_direct_debit_answers() {
+        let valid = json!({ "idempotency_key": "k1", "status": "paid", "reference": "COL-1", "processed_on": "2026-12-16",
+                            "mandate_reference": "MDT-1", "reason": "INSUFFICIENT_FUNDS" });
+        const D: &[&[u8]] = &[
+            b"\"status\":\"bounced\"",
+            b"\"status\":\"not_found\"",
+            b"\"status\":\"active\"",
+            b"\"status\":\"rejected\"",
+            b"\"idempotency_key\":\"k1\"",
+            b"\"reference\":",
+            b"null",
+            b"9999-12-31",
+            b"[",
+            b"]",
+            b"{",
+            b"}",
+        ];
+        let mut corpus = nasty_texts();
+        corpus.push(
+            format!("{{\"idempotency_key\":\"k1\",\"status\":\"paid\",\"reference\":\"{}\"}}", "R".repeat(100_000))
+                .into_bytes(),
+        );
+        fuzz("direct debit answers", vec![valid.to_string().into_bytes()], D, corpus, 2000, |b| {
+            let Ok(answer) = serde_json::from_slice::<Value>(b) else { return };
+            for (first, waited) in [("unknown", true), ("pending", false), ("paid", true), ("bounced", false)] {
+                let [(i, texts), (m, more)] = crate::direct_debits::after_answer(first, &answer, waited);
+                assert!(["unknown", "not_sent", "pending", "paid", "bounced", "rejected"].contains(&i.as_str()), "{i}");
+                assert!(
+                    ["pending", "active", "rejected", "cancelled", "expired", "paid", "bounced", "unknown"]
+                        .contains(&m.as_str())
+                );
+                if matches!(first, "paid" | "bounced") {
+                    assert_eq!(i, first, "a final status stays");
+                }
+                for t in texts.iter().chain(&more).flatten() {
+                    assert!(t.len() <= 64 && !t.chars().any(char::is_control), "{t}");
+                }
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Stripe balance transactions (the statement of the Stripe clearing account, B062)
 // ---------------------------------------------------------------------------
 
@@ -2509,4 +2725,94 @@ mod emaratax_template {
             fuzz(&format!("emaratax template, {name}"), vec![seed], DICT, Vec::new(), 80, target);
         }
     }
+}
+
+mod dimensions {
+    //! Tracking dimension values a client or the assistant sends (B115): any JSON, checked, and shared out whole.
+    use super::*;
+    use crate::dimensions::{self as dims, DimValue, Dimension};
+    use uuid::Uuid;
+
+    const DICT: &[&[u8]] = &[
+        b"{",
+        b"}",
+        b"\"",
+        b":",
+        b",",
+        b"100",
+        b"60",
+        b"40",
+        b"0.01",
+        b"-1",
+        b"1e400",
+        b"79228162514264337593543950335",
+        b"null",
+        b"[]",
+        b"00000000-0000-0000-0000-00000000000a",
+        b"00000000-0000-0000-0000-00000000000b",
+    ];
+
+    /// A branch dimension (values 10 and 11) and a department (20), required on sales.
+    fn all() -> Vec<Dimension> {
+        let value = |n: u128| DimValue { id: Uuid::from_u128(n), name: format!("V{n}"), archived: false };
+        let dimension = |n: u128, values: Vec<DimValue>| Dimension {
+            id: Uuid::from_u128(n),
+            name: format!("D{n}"),
+            values,
+            required_on: vec!["sales".into()],
+            archived: false,
+        };
+        vec![dimension(1, vec![value(10), value(11)]), dimension(2, vec![value(20)])]
+    }
+
+    fn target(b: &[u8]) {
+        let all = all();
+        if let Ok(v) = serde_json::from_slice::<Value>(b) {
+            let d = dims::from_json(&v);
+            let mut e = crate::validate::Errors::default();
+            dims::check(&all, &d, "dims", Some("sales"), &mut e);
+            // Whatever a line names, every amount is shared out whole: its values' parts and the unassigned rest.
+            for amount in
+                [Decimal::new(100_001, 2), Decimal::new(-1, 2), Decimal::ZERO, Decimal::from(1_000_000_000_000i64)]
+            {
+                let parts = dims::split(amount, &d, &all[0].value_ids());
+                assert_eq!(parts.iter().map(|x| x.1).sum::<Decimal>(), amount, "{d:?}");
+            }
+        }
+        // A report's value is one of the dimension's, `none`, or refused.
+        let value = String::from_utf8_lossy(b);
+        if let Ok(Some(f)) = dims::Filter::parse(&all, Some(Uuid::from_u128(1)), Some(&value)) {
+            assert!(f.value.is_none_or(|v| all[0].value_ids().contains(&v)));
+        }
+    }
+
+    #[test]
+    fn fuzz_dimension_values() {
+        let seeds = seeds(&[
+            r#"{"00000000-0000-0000-0000-00000000000a":"60","00000000-0000-0000-0000-00000000000b":"40"}"#,
+            r#"{"00000000-0000-0000-0000-000000000014":100,"00000000-0000-0000-0000-00000000000a":"100"}"#,
+            "none",
+        ]);
+        fuzz("dimension values", seeds, DICT, nasty_texts(), 3000, target);
+    }
+}
+
+/// The bank bridge's answers about virtual accounts (a company may run its own bridge): never a panic, an IBAN only
+/// with valid check digits, at most 5,000 statement lines.
+#[test]
+fn fuzz_virtual_account_answers() {
+    let account = r#"{"virtual_account":{"id":"000012345678","iban":"AE300330000000012345678","currency":"AED","status":"active","reason":"INVALID_REFERENCE"},"connection":"c"}"#;
+    let lines = r#"{"lines":[{"id":"v1","booking_date":"2026-12-01","amount":"315.00","currency":"AED","description":"Transfer","reference":"TT2612010000417"}]}"#;
+    const D: &[&[u8]] =
+        &[b"\"status\"", b"\"active\"", b"\"not_found\"", b"\"iban\"", b"\"lines\"", b"\"amount\"", b"[", b"{"];
+    fuzz("virtual account answers", seeds(&[account, lines]), D, nasty_texts(), 1500, |b| {
+        let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+        if let Some(a) = crate::virtual_accounts::answer(&v) {
+            assert!(a.iban.as_deref().is_none_or(crate::validate::is_iban));
+        }
+        assert!(crate::virtual_accounts::statement_lines(&v).len() <= 5000);
+    });
+    let many = json!({ "lines": (0..6000).map(|i| json!({ "id": format!("l{i}"), "booking_date": "2026-12-01",
+                                                          "amount": "1", "currency": "AED" })).collect::<Vec<_>>() });
+    assert_eq!(crate::virtual_accounts::statement_lines(&many).len(), 5000);
 }

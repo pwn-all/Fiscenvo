@@ -29,6 +29,7 @@ use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, rfc3339};
 
+pub(crate) mod bank;
 mod import;
 mod loans;
 pub(crate) mod payslip;
@@ -56,6 +57,9 @@ pub struct EmployeeData {
     pub designation: Option<String>,
     /// For attendance reports by department.
     pub department: Option<String>,
+    /// Tracking dimension values of their pay and its costs (B115): a run keeps the ones of the day it was made.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
     pub joining_date: String,
     pub end_date: Option<String>,
     /// CBUAE routing code (9 digits) of the bank or exchange house that pays the employee.
@@ -86,6 +90,12 @@ pub struct EmployeeData {
 
 fn digits(s: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Where WPS pays a salary: an account at the UAE bank its routing code names (an AE IBAN), or an exchange house's
+/// salary card (14 to 16 digits, not an IBAN). A foreign IBAN is no WPS account.
+fn wps_account(s: &str) -> bool {
+    (s.starts_with("AE") && v::is_iban(s)) || digits(s, 14, 16)
 }
 
 impl EmployeeData {
@@ -142,8 +152,7 @@ impl EmployeeData {
         if !digits(&self.routing_code, 9, 9) {
             e.add("routing_code", if self.routing_code.is_empty() { "required" } else { "invalid" });
         }
-        // Salary cards of exchange houses are not IBANs: accept 14-16 digit card numbers too.
-        if !(v::is_iban(&self.iban) || digits(&self.iban, 14, 16)) {
+        if !wps_account(&self.iban) {
             e.add("iban", if self.iban.is_empty() { "required" } else { "invalid_iban" });
         }
         let max = Decimal::from(10_000_000);
@@ -198,6 +207,9 @@ pub struct PayrollSettings {
     /// What a day of unused leave is worth in the leave-salary provision: `basic` (default; the basic wage owed for it
     /// at the end of the service, Art. 29(9)) or `gross` (basic and fixed allowances).
     pub leave_salary_basis: Option<String>,
+    /// Paying through the bank and the ministry's answers (`bank.rs`), saved on their own route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<bank::Settings>,
 }
 
 impl PayrollSettings {
@@ -282,6 +294,9 @@ pub struct RunLine {
     /// The leave-salary and air-ticket provisions measured when the run was approved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provision: Option<provisions::Provision>,
+    /// The employee's tracking dimension values when the line was made (B115): its costs are reported in them.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
 }
 
 /// Deduction kinds (Federal Decree-Law No. 33 of 2021, Art. 25(1)): `loan` and `advance` recover an entry of the
@@ -468,6 +483,10 @@ pub struct RunData {
     /// Salaries the bank returned, and their payment again (`payroll_return` matches).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<Returned>,
+    /// When its WPS file was first downloaded: it may be paid with that file, so it is never sent through the bank as
+    /// well (`bank::submit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sif_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -537,6 +556,7 @@ impl Run {
             "due_on": self.due_on().to_string(), "late_days": self.late_days(), "under_85": under, "under_85_lawful": lawful,
             "settlement": self.data.settlement, "minimum_wage_override": self.data.minimum_wage_override,
             "bank_line": self.data.bank.as_ref().map(|b| b.line), "returns": self.data.returns,
+            "sif_at": self.data.sif_at,
         })
     }
 
@@ -849,6 +869,10 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
     let total: Decimal = claims.iter().filter_map(|c| c["amount"].as_str()?.parse::<Decimal>().ok()).sum();
     j["reimbursements"] = json!(claims);
     j["totals"]["reimbursements"] = json!(round2(total));
+    // Before the WPS file: lines whose IBAN the bank did not confirm as the employee's (docs/PAYROLL.md).
+    let lines: Vec<(Uuid, &str)> = run.data.lines.iter().map(|l| (l.employee_id, l.iban.as_str())).collect();
+    j["iban_warnings"] = json!(crate::verification::iban_warnings(st, ctx, "employee", &lines).await?);
+    j["bank_file"] = bank::for_run(st, ctx, run).await?;
     if run.status == "draft" && !imported(run) && run.kind == "regular" {
         let suggested = attendance_suggestions(st, ctx, run, &load_runs(st, ctx).await?).await?;
         j["attendance"] =
@@ -996,6 +1020,19 @@ fn insured(runs: &[Run], employee: Uuid, until: Date) -> bool {
         .any(|l| l.employee_id == employee && covered(l))
 }
 
+/// A settlement line spans the employee's last month through the last working day.
+/// Only salary_days of that span are included in its fixed pay.
+fn overlaps_salary(regular: &Run, settlement: &RunData) -> bool {
+    let Some(s) = &settlement.settlement else { return false };
+    s.salary_days > 0
+        && regular.kind == "regular"
+        && regular.data.lines.iter().any(|l| {
+            l.employee_id == s.employee_id
+                && !l.fixed_paid().is_zero()
+                && l.days().saturating_sub(l.leave_days) + s.salary_days > settlement.lines[0].days()
+        })
+}
+
 /// A line of an employee a pension insures instead of gratuity.
 fn covered(l: &RunLine) -> bool {
     l.pension.as_ref().is_some_and(|p| !p.gratuity)
@@ -1030,7 +1067,15 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     let mut lines: Vec<RunLine> = employees
         .iter()
         .filter_map(|e| {
-            let (from, to) = e.data.active_in(start, end)?;
+            let (from, mut to) = e.data.active_in(start, end)?;
+            // A partial settlement covers the last salary days. Leave the earlier days on payroll.
+            if let Some(r) = settled(&runs, e.id).filter(|r| r.month == start) {
+                let s = r.data.settlement.as_ref()?;
+                to = to.min(s.last_day() - time::Duration::days(s.salary_days.into()));
+                if to < from {
+                    return None;
+                }
+            }
             Some(new_line(e, from, to, &terms))
         })
         .collect();
@@ -1077,6 +1122,7 @@ fn new_line(e: &Employee, from: Date, to: Date, terms: &provisions::Terms) -> Ru
         end: to.to_string(),
         hours_ratio: terms.ratio(&e.data),
         temporary: terms.temporary.contains(&e.id),
+        dims: e.data.dims.clone(),
         ..Default::default()
     };
     set_pension(&mut l, e);
@@ -1172,6 +1218,30 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: O
     run.data.approved_by = Some(ctx.auth.name.clone());
     run.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
     let mut tx = ctx.begin(&st.db).await?;
+    // Lock drafts too, in attendance's lock order. Concurrent approvals must see the
+    // other's committed salary even when neither run recovers a loan.
+    let month = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {RUN_COLUMNS} FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE"
+    )))
+    .bind(ctx.id)
+    .bind(run.month)
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in &month {
+        let other = decode_run(ctx, row)?;
+        if other.status == "draft" {
+            continue;
+        }
+        if overlaps_salary(&other, &run.data) {
+            return Err(AppError::conflict("salary_paid_by_run", "The regular run already covers these salary days"));
+        }
+        if overlaps_salary(&run, &other.data) {
+            return Err(AppError::conflict(
+                "salary_paid_by_settlement",
+                "Recreate the run to exclude settled salary days",
+            ));
+        }
+    }
     // Two approvals recovering the same loan: the second waits here, then sees the first's instalments.
     let lent: Vec<Uuid> = run.data.lines.iter().flat_map(|l| &l.deduction_items).filter_map(|d| d.loan_id).collect();
     if !lent.is_empty() {
@@ -1539,7 +1609,13 @@ fn run_postings(
     // Savings schemes seen so far: the gratuity before them is frozen (`provisions::Contribution`).
     let mut schemes: HashMap<Uuid, (Date, Option<Decimal>)> = HashMap::new();
     let mut held = provisions::Held::default();
-    for r in runs.iter().filter(|r| r.status != "draft") {
+    // A run whose employees are in different tracking dimensions (B115) posts one part per dimension group: each part's
+    // income and expense lines in its dimensions, and the parts' entries are put together again below.
+    let parts: Vec<(Run, crate::dimensions::Dims)> =
+        runs.iter().filter(|r| r.status != "draft").flat_map(by_dimensions).collect();
+    let mut marks: Vec<(usize, &crate::dimensions::Dims)> = Vec::new();
+    for (r, dims) in &parts {
+        marks.push((out.len(), dims));
         let (gross, deductions, net) = totals(&r.data.lines);
         let date = r.booked_on();
         let reference = match r.data.settlement {
@@ -1755,7 +1831,81 @@ fn run_postings(
             }
         }
     }
-    out
+    for (k, (start, dims)) in marks.iter().enumerate().filter(|(_, (_, d))| !d.is_empty()) {
+        let end = marks.get(k + 1).map_or(out.len(), |m| m.0);
+        for l in out[*start..end].iter_mut().flat_map(|(_, p)| &mut p.lines) {
+            use crate::ledger::AccountType::{Expense, Income};
+            if matches!(crate::ledger::kind_by_code(&l.account), Income | Expense) {
+                l.dims.clone_from(dims);
+            }
+        }
+    }
+    let split: HashSet<Uuid> = parts.windows(2).filter(|w| w[0].0.id == w[1].0.id).map(|w| w[0].0.id).collect();
+    merge_parts(out, &split)
+}
+
+/// A run as parts with one set of tracking dimension values each (B115): itself when all its lines share theirs, else
+/// one part per set (in line order) with its lines and their salaries returned by the bank.
+fn by_dimensions(r: &Run) -> Vec<(Run, crate::dimensions::Dims)> {
+    let mut sets: Vec<&crate::dimensions::Dims> = Vec::new();
+    for l in &r.data.lines {
+        if !sets.contains(&&l.dims) {
+            sets.push(&l.dims);
+        }
+    }
+    let several = sets.len() > 1;
+    let part = |dims: &crate::dimensions::Dims| {
+        let mine = |id: &Uuid| r.data.lines.iter().any(|l| l.employee_id == *id && l.dims == *dims);
+        let lines = r.data.lines.iter().filter(|l| l.dims == *dims).cloned().collect();
+        let returns = r.data.returns.iter().filter(|x| !several || mine(&x.employee_id)).cloned().collect();
+        let data = RunData { lines, returns, ..r.data.clone() };
+        let run = Run {
+            id: r.id,
+            month: r.month,
+            status: r.status.clone(),
+            kind: r.kind.clone(),
+            data,
+            updated_at: r.updated_at,
+        };
+        (run, dims.clone())
+    };
+    if sets.len() < 2 {
+        return vec![part(sets.first().copied().unwrap_or(&crate::dimensions::Dims::new()))];
+    }
+    sets.into_iter().map(part).collect()
+}
+
+/// The entries of a run posted in parts (`by_dimensions`) put together: one entry per day, memo and basis, each
+/// account and dimension set on one line.
+fn merge_parts(
+    out: Vec<(Option<Basis>, Posting)>,
+    split: &std::collections::HashSet<Uuid>,
+) -> Vec<(Option<Basis>, Posting)> {
+    if split.is_empty() {
+        return out;
+    }
+    let mut merged: Vec<(Option<Basis>, Posting)> = Vec::with_capacity(out.len());
+    for (basis, p) in out {
+        let same = |(b, q): &&mut (Option<Basis>, Posting)| {
+            *b == basis && q.source_id == p.source_id && q.date == p.date && q.memo == p.memo
+        };
+        let into = p.source_id.filter(|id| split.contains(id)).and_then(|_| merged.iter_mut().find(same));
+        let Some((_, q)) = into else {
+            merged.push((basis, p));
+            continue;
+        };
+        for l in p.lines {
+            match q.lines.iter_mut().find(|x| x.account == l.account && x.dims == l.dims) {
+                Some(x) => {
+                    let net = x.debit - x.credit + l.debit - l.credit;
+                    (x.debit, x.credit) = (net.max(Decimal::ZERO), (-net).max(Decimal::ZERO));
+                }
+                None => q.lines.push(l),
+            }
+        }
+        q.lines.retain(|l| !l.debit.is_zero() || !l.credit.is_zero());
+    }
+    merged
 }
 
 // ---------------------------------------------------------------------------
@@ -1779,6 +1929,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/payroll/import", post(import::import_register))
         .route("/api/companies/{cid}/payroll/import-presets", axum::routing::put(import::put_presets))
         .merge(loans::routes())
+        .merge(bank::routes())
         .merge(settlement::routes())
         .merge(wps::routes())
         .merge(payslip::routes())
@@ -1798,9 +1949,9 @@ async fn put_settings(
     s.employer_id = v::compact_upper(&s.employer_id);
     s.routing_code = v::compact_upper(&s.routing_code);
     s.validate()?;
-    // The presets are saved on their own route.
+    // The presets and the bank are saved on their own routes.
     let s = update_settings(&st, &ctx, |old| {
-        *old = PayrollSettings { import_presets: std::mem::take(&mut old.import_presets), ..s }
+        *old = PayrollSettings { import_presets: std::mem::take(&mut old.import_presets), bank: old.bank.take(), ..s }
     })
     .await?;
     ctx.audit(&st.db, "payroll.settings_updated", json!({})).await;
@@ -1829,6 +1980,7 @@ async fn create_employee(
     ctx.require(Role::Admin)?;
     data.normalize();
     data.validate()?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     crate::custom_fields::check(&st, &ctx, "employee", None, &mut data.custom_fields).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
@@ -1853,6 +2005,7 @@ async fn update_employee(
     ctx.require(Role::Admin)?;
     data.normalize();
     data.validate()?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     load_employee(&st, &ctx, id).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "employee", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
@@ -1913,11 +2066,15 @@ pub(crate) async fn remove_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -
             "Employees with attendance or leave records cannot be deleted; set an end date",
         ));
     }
-    sqlx::query("DELETE FROM employees WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&st.db)
-        .await?;
+    // Their IBAN checks go too: never paid, there is nothing for them to evidence (UAE PDPL Art. 5(7)).
+    sqlx::query(
+        "WITH gone AS (DELETE FROM employees WHERE id = $1 AND company_id = $2 RETURNING id) \
+         DELETE FROM iban_checks WHERE company_id = $2 AND subject = 'employee' AND subject_id IN (SELECT id FROM gone)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .execute(&st.db)
+    .await?;
     Ok(())
 }
 
@@ -2207,7 +2364,15 @@ async fn post_paid(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let date = v::parse_date(&req.date).ok_or_else(|| AppError::field("date", "invalid_date"))?;
-    let mut run = load_run(&st, &ctx, id).await?;
+    // Never while its salary file is being sent to the bank or asked about (`bank::lease`).
+    let lease = bank::lease(&st, id).await?;
+    let res = paid_held(&st, &ctx, id, date).await;
+    lease.release().await; // on errors too
+    res
+}
+
+async fn paid_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Date) -> AppResult<Json<Value>> {
+    let mut run = load_run(st, ctx, id).await?;
     if run.status != "approved" {
         return Err(AppError::conflict("not_approved", "Approve the run before marking it paid"));
     }
@@ -2215,35 +2380,73 @@ async fn post_paid(
     run.status = "paid".into();
     run.data.paid_on = Some(date.to_string());
     run.data.paid_by = Some(ctx.auth.name.clone());
-    let account = load_settings(&st, &ctx).await?.payment_account.unwrap_or_else(|| acct::BANK.into());
+    let account = load_settings(st, ctx).await?.payment_account.unwrap_or_else(|| acct::BANK.into());
     run.data.paid_from = Some(account.clone());
     // The expense claims paid with the run are reimbursed in the same transaction.
     let mut tx = ctx.begin(&st.db).await?;
-    save_run_in(&mut tx, &ctx, &run, "approved").await?;
-    let claims = crate::claims::settle_run(&mut tx, &ctx, id, date, &account).await?;
+    save_run_in(&mut tx, ctx, &run, "approved").await?;
+    let claims = crate::claims::settle_run(&mut tx, ctx, id, date, &account).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "date": date, "claims": claims })).await;
-    Ok(Json(run_json(&st, &ctx, &run).await?))
+    Ok(Json(run_json(st, ctx, &run).await?))
 }
 
+/// The run's WPS file, under the run's lease (`bank::lease`): never once the bank has, or may have, a file of the
+/// run (it could be paid twice); the first download is recorded on the run before the file leaves, so the run is then
+/// never sent through the bank as well.
 async fn get_sif(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
-    let run = load_run(&st, &ctx, id).await?;
-    if run.status == "draft" {
-        return Err(AppError::conflict("not_approved", "Approve the run before creating the salary file"));
+    let lease = bank::lease(&st, id).await?;
+    let res = async {
+        let mut run = load_run(&st, &ctx, id).await?;
+        if run.status == "draft" {
+            return Err(AppError::conflict("not_approved", "Approve the run before creating the salary file"));
+        }
+        let settings = load_settings(&st, &ctx).await?;
+        if settings.validate().is_err() {
+            return Err(AppError::conflict(
+                "payroll_settings_missing",
+                "Add the employer WPS details in payroll settings",
+            ));
+        }
+        if bank::with_bank(&st, &ctx, id).await? {
+            return Err(AppError::conflict(
+                "bank_file_sent",
+                "This run's salaries were sent through the bank: no WPS file for it (it could be paid twice)",
+            ));
+        }
+        if run.data.sif_at.is_none() {
+            run.data.sif_at = Some(rfc3339(OffsetDateTime::now_utc()));
+            let status = run.status.clone();
+            save_run(&st, &ctx, &run, &status).await?;
+        }
+        Ok(sif(&settings, run.month, &run.data.lines, uae_now()))
     }
-    let settings = load_settings(&st, &ctx).await?;
-    if settings.validate().is_err() {
-        return Err(AppError::conflict("payroll_settings_missing", "Add the employer WPS details in payroll settings"));
-    }
-    let (content, name) = sif(&settings, run.month, &run.data.lines, uae_now());
+    .await;
+    lease.release().await; // on errors too
+    let (content, name) = res?;
     ctx.audit(&st.db, "payroll.sif_created", json!({ "run_id": id })).await; // the name holds the employer id
     // JSON, because the file name carries the creation time and must match the SCR record.
     Ok(Json(json!({ "name": name, "content": content })).into_response())
+}
+
+/// Whether the run's WPS file was downloaded: recorded on the run; for one downloaded before that record existed, the
+/// audit log's `payroll.sif_created`; a run restored from a backup without the record counts as downloaded.
+async fn sif_downloaded(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<bool> {
+    if run.data.sif_at.is_some() {
+        return Ok(true);
+    }
+    let created: OffsetDateTime =
+        sqlx::query_scalar("SELECT created_at FROM payroll_runs WHERE id = $1 AND company_id = $2")
+            .bind(run.id)
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    crate::backup::logged_or_restored(st, ctx, "payroll.sif_created", "run_id", run.id, created).await
 }
 
 /// The run's pension contributions per employee, by scheme, for the funds' monthly schedules. `payable` (the
@@ -2330,6 +2533,25 @@ async fn get_scheme(
 /// (with the expense claims paid with it); a run paid on another date or account moves its payment to the line's.
 /// The undo puts back what the match changed. Both dates must be open.
 pub(crate) async fn settle_bank(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    line: Uuid,
+    paid: Option<(Date, &str)>,
+) -> AppResult<()> {
+    // Never paid while its salary file is being sent to the bank or asked about (`bank::lease`).
+    let lease = match paid {
+        Some(_) => Some(bank::lease(st, id).await?),
+        None => None,
+    };
+    let res = settle_bank_held(st, ctx, id, line, paid).await;
+    if let Some(lease) = lease {
+        lease.release().await; // on errors too
+    }
+    res
+}
+
+async fn settle_bank_held(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,

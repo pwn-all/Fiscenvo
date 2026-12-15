@@ -229,6 +229,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["custom-fields", "values", object, ..] => {
             crate::custom_fields::object_of(object).map_or(one(Settings), |o| Some(Scope::In(o.area, o.also)))
         }
+        // Tracking dimensions (B115): every area's forms read them; defining them is the settings area.
+        ["dimensions"] if !write => Some(Scope::Shell),
+        ["dimensions", ..] => one(Settings),
         // Automation rules: each rule is checked against its saver's access when saved and when it runs.
         ["custom-fields", ..] | ["automation-rules", ..] => one(Settings),
         // A plugin's buttons and widgets on any page run with this member's access (`tool_allowed` and the
@@ -252,6 +255,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // The integrity check walks the audit log and the posting chain; it shows identifiers, never records (B159).
         ["members" | "invitations" | "audit" | "rotate-key" | "recovery-key" | "integrity", ..] => one(Team),
         ["customers", _, "timeline"] => Some(Scope::In(Crm, &[Sales])),
+        // A customer's virtual account is opened at the company's bank and its statement shows the bank's lines.
+        ["customers", _, "virtual-account", ..] => Some(Scope::In(Sales, &[Bank])),
         ["items", _, "movements"] => Some(Scope::In(Inventory, &[Sales])),
         // A project shows its invoices, expenses and the profit figures made of them; billing it can add
         // its expenses to the invoice.
@@ -288,6 +293,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // Recurring bills (B090); recurring journals are `ledger/recurring-journals`.
         ["recurring-bills", ..] => one(Purchases),
         ["payment-batches", ..] => Some(Scope::In(Purchases, &[Bank])),
+        // Direct debits collect invoices through a bank connection (docs/DIRECT-DEBITS.md).
+        ["direct-debits", ..] => Some(Scope::In(Sales, &[Bank])),
         // Landed costs list purchases and move their cost into stock (docs/ITEMS.md "Landed costs").
         ["stock", "landed-costs", ..] => Some(Scope::In(Inventory, &[Purchases])),
         ["stock", ..] => one(Inventory),
@@ -330,6 +337,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["close", ..] => Some(Scope::In(Accounting, &[Sales, Purchases, Bank])),
         // What the running configuration shows of the FTA's requirements (docs/fta/checklist.md).
         ["certification"] => one(Settings),
+        // Paying through the bank and the ministry's answers use the company's bank connection (docs/PAYROLL.md).
+        ["payroll", "bank", ..] | ["payroll", "runs", _, "bank", ..] => Some(Scope::In(Payroll, &[Bank])),
         // A run's attendance suggestions show the hours it pays for: payroll's.
         ["payroll" | "employees", ..] => one(Payroll),
         ["attendance", ..] => one(Attendance),
@@ -379,6 +388,7 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "get_exchange_rate" => Some(Scope::Shell),
         // Definitions are read by every area; setting values checks the record's area (custom_fields.rs).
         "get_custom_fields" | "set_custom_fields" => Some(Scope::Shell),
+        "list_dimensions" => Some(Scope::Shell),
         "get_dashboard" => Some(Scope::In(Reports, &[Sales, Purchases])),
         "list_customer_timeline" => Some(Scope::In(Crm, &[Sales])),
         "prepare_payment_justification" => Some(Scope::In(Bank, &[Sales, Crm])),
