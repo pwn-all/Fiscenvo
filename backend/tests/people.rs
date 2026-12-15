@@ -665,7 +665,7 @@ async fn iloe_and_emiratisation() {
 
     // --- ILOE: an expiring policy reminds, a renewal replaces it ---------------------------------------------------
     let hassan = ceo
-        .ok("POST", &p("people"), Some(json!({ "name": "Hassan", "nationality": "EG", "joining_date": day(-200) })))
+        .ok("POST", &p("people"), Some(json!({ "name": "Hassan", "nationality": "EG", "joining_date": "2025-06-01" })))
         .await;
     let docs = p(&format!("people/{}/documents", id(&hassan)));
     let policy =

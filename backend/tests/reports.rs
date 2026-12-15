@@ -52,6 +52,8 @@ async fn owner(app: &Router, inbox: &Inbox, run: &str) -> (Browser, String, Stri
         Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 })),
     )
     .await;
+    // Outside e-invoicing: the reports date invoices in the past, which an e-invoice cannot be after the go-live.
+    b.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "phase": "b2c_only" }))).await;
     (b, base, email)
 }
 

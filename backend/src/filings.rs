@@ -5894,6 +5894,52 @@ mod tests {
         );
     }
 
+    /// `expense_without_einvoice`: a supplier known from its first converted e-invoice is warned of from that day, not
+    /// before (information from 1 January 2027 while its phase is unknown, a warning for everyone from 1 July 2027); one
+    /// whose profile gives a later day is not listed before it; nothing before the company's go-live.
+    #[test]
+    fn typed_purchases_warn_from_the_suppliers_day_on_the_system() {
+        let now = OffsetDateTime::now_utc();
+        let buy = |date: &str, trn: &str| StoredExpense {
+            id: Uuid::now_v7(),
+            data: expenses::ExpenseData {
+                date: date.into(),
+                supplier_country: "AE".into(),
+                supplier_trn: Some(trn.into()),
+                ..Default::default()
+            },
+            attachment_type: None,
+            approval: None,
+            ever_booked: true,
+            submitted_by: None,
+            decision: None,
+            imported: None,
+            created_at: now,
+            updated_at: now,
+            deferral: None,
+        };
+        let s = EinvoiceSources {
+            golive: date!(2027 - 01 - 01),
+            linked: Default::default(),
+            since: [
+                ("100765432100003".into(), (date!(2027 - 04 - 01), false)),
+                ("100222333444003".into(), (date!(2027 - 09 - 01), true)),
+            ]
+            .into(),
+        };
+        let all = [
+            buy("2026-12-31", "100222333400003"),
+            buy("2027-03-31", "100765432100003"),
+            buy("2027-04-01", "100765432100003"),
+            buy("2027-06-30", "100222333400003"),
+            buy("2027-07-01", "100222333400003"),
+            buy("2027-08-31", "100222333444003"),
+            buy("2027-09-01", "100222333444003"),
+        ];
+        let ids = |i: &[usize]| i.iter().map(|&i| all[i].id.to_string()).collect::<Vec<_>>();
+        assert_eq!(einvoice_missing(&s, &all, &|_| true), (ids(&[2, 4, 6]), ids(&[1, 3])));
+    }
+
     /// VATP017: input tax claimed more than one period after the first it could be is late; a purchase used for exempt
     /// supplies claims none, so it is never late.
     #[test]

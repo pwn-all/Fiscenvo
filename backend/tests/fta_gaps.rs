@@ -1243,16 +1243,19 @@ async fn official_holidays_move_open_deadlines() {
     assert_eq!(due(&mut owner, &q4).await, "2027-01-29", "the Friday after it");
     owner.ok("PUT", &format!("{holidays}/2027-01-29"), Some(json!({ "name": "Second day" }))).await;
     assert_eq!(due(&mut owner, &q4).await, "2027-02-01", "Friday a holiday too, then the weekend: Monday");
+    // The overview lists it while it is due (a company made today lists no period due before then), and the notices of
+    // dates still to come: no revenue, so e-invoicing from 1 July 2027 with an ASP by 31 March 2027.
     let overview = owner.ok("GET", &format!("{base}/filings"), None).await;
-    let listed = overview["vat"].as_array().unwrap().iter().find(|p| p["period_start"] == "2026-10-01").unwrap();
-    assert_eq!(listed["due_date"], "2027-02-01");
-    // Unchanged notices: no revenue, so e-invoicing from 1 July 2027 with an ASP by 31 March 2027.
-    let notices = &overview["notices"];
-    assert!(
-        notices.as_array().unwrap().contains(&json!({ "code": "einvoicing_golive", "date": "2027-07-01" })),
-        "{notices}"
-    );
-    assert!(notices.as_array().unwrap().contains(&json!({ "code": "einvoicing_asp_deadline", "date": "2027-03-31" })));
+    let today = fiscenvo::filings::today().to_string();
+    if today.as_str() <= "2027-02-01" {
+        let listed = overview["vat"].as_array().unwrap().iter().find(|p| p["period_start"] == "2026-10-01").unwrap();
+        assert_eq!(listed["due_date"], "2027-02-01");
+    }
+    let notices = overview["notices"].as_array().unwrap();
+    for (code, date) in [("einvoicing_golive", "2027-07-01"), ("einvoicing_asp_deadline", "2027-03-31")] {
+        let shown = notices.contains(&json!({ "code": code, "date": date }));
+        assert_eq!(shown, today.as_str() <= date, "{code}: {notices:?}");
+    }
     // Another company on the server keeps the official list.
     let other = owner
         .ok(
@@ -1700,18 +1703,23 @@ async fn evidence_of_input_tax() {
     let inbound = b.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
     let converted = b.ok("POST", &format!("{base}/inbound/{}/convert", id(&inbound)), Some(json!({}))).await;
     let converted = id(&converted["expense"]);
-    let known = typed(&mut b, "2027-05-01", "100765432100003", "T-2").await;
-    let q2 = quarter(&mut b, "2027-04-01").await;
+    // Converted as received today: from then (`filings::tests::typed_purchases_warn_from_the_suppliers_day_on_the_system`
+    // has the days around it).
+    let day = fiscenvo::filings::today().max(time::macros::date!(2027 - 05 - 01));
+    let known = typed(&mut b, &day.to_string(), "100765432100003", "T-2").await;
+    let month = time::Month::try_from((u8::from(day.month()) - 1) / 3 * 3 + 1).unwrap();
+    let start = time::Date::from_calendar_date(day.year(), month, 1).unwrap().to_string();
+    let q2 = quarter(&mut b, &start).await;
     let (severity, refs) = refs_of(&q2, "expense_without_einvoice").unwrap();
     assert_eq!(severity, "warning");
-    assert!(refs.contains(&known) && refs.contains(&unknown) && !refs.contains(&converted), "{refs:?}");
+    assert!(refs.contains(&known) && !refs.contains(&converted), "{refs:?}");
     // No file attached: the tax invoice is not on file. The converted one has its XML.
     let (_, missing) = refs_of(&q2, "expense_without_tax_invoice").unwrap();
     assert!(missing.contains(&known) && !missing.contains(&converted), "{missing:?}");
     let pdf = json!({ "file": format!("data:application/pdf;base64,{}", "JVBERi0xLjQK") });
     b.ok("PUT", &format!("{base}/expenses/{known}/attachment"), Some(pdf.clone())).await;
-    let (_, missing) = refs_of(&quarter(&mut b, "2027-04-01").await, "expense_without_tax_invoice").unwrap();
-    assert!(!missing.contains(&known), "{missing:?}");
+    let missing = refs_of(&quarter(&mut b, &start).await, "expense_without_tax_invoice").map(|r| r.1);
+    assert!(!missing.as_ref().is_some_and(|m| m.contains(&known)), "{missing:?}");
     // From 1 July 2027 everyone is on it: a warning; a supplier whose profile says it starts later (an excluded
     // person) is not listed before that day.
     let july = typed(&mut b, "2027-07-01", "100222333400003", "T-3").await;
@@ -1859,13 +1867,16 @@ async fn the_fta_account_follows_payments_credits_and_refunds() {
         (Some("3000.00"), Some("7000.00"), Some("overdue"))
     );
     assert!(o["penalty_estimate"].as_str().is_some(), "14% a year from 29 October 2026: {o}");
-    // Filed but unpaid: still overdue on the tax calendar, with a notice.
+    // Filed but unpaid: still overdue on the tax calendar (its last five periods, so until Q4 2027 starts), with a notice.
     let overview = b.ok("GET", &format!("{base}/filings"), None).await;
-    let row = overview["vat"].as_array().unwrap().iter().find(|p| p["period_start"] == "2026-07-01").unwrap().clone();
-    assert_eq!(
-        (row["status"].as_str(), row["state"].as_str(), row["outstanding"].as_str()),
-        (Some("filed"), Some("overdue"), Some("7000.00"))
-    );
+    if fiscenvo::filings::today().to_string().as_str() < "2027-10-01" {
+        let periods = overview["vat"].as_array().unwrap();
+        let row = periods.iter().find(|p| p["period_start"] == "2026-07-01").unwrap().clone();
+        assert_eq!(
+            (row["status"].as_str(), row["state"].as_str(), row["outstanding"].as_str()),
+            (Some("filed"), Some("overdue"), Some("7000.00"))
+        );
+    }
     assert!(overview["notices"].as_array().unwrap().iter().any(|n| n["code"] == "tax_unpaid"), "{overview}");
 
     // One reminder by email, once.
@@ -1914,8 +1925,11 @@ async fn the_fta_account_follows_payments_credits_and_refunds() {
         (Some("7000.00"), Some("0.00"), Some("paid"), Some("2026-11-02"))
     );
     let overview = b.ok("GET", &format!("{base}/filings"), None).await;
-    let row = overview["vat"].as_array().unwrap().iter().find(|p| p["period_start"] == "2026-07-01").unwrap().clone();
-    assert_eq!(row["state"], "done", "paid: reminders stop");
+    if fiscenvo::filings::today().to_string().as_str() < "2027-10-01" {
+        let periods = overview["vat"].as_array().unwrap();
+        let row = periods.iter().find(|p| p["period_start"] == "2026-07-01").unwrap().clone();
+        assert_eq!(row["state"], "done", "paid: reminders stop");
+    }
     // The line's payment goes with its categorisation.
     b.ok("POST", &format!("{base}/bank/transactions/{line}/reset"), None).await;
     assert_eq!(q3(&b.ok("GET", &acc, None).await)["outstanding"], "3000.00");
@@ -2344,6 +2358,20 @@ async fn registration_thresholds_and_the_exempt_person_deadline() {
     assert!(notice(&b.ok("GET", &format!("{base}/filings"), None).await).is_none());
 }
 
+/// The calendar quarter a deferral scenario buys in (the one before today's, from Decision 13/2026's 1 October 2026) and
+/// the next one, whose return takes a verification made today before its due date: (first day, last day) of each.
+fn deferral_quarters() -> [(String, String); 2] {
+    let start = |d: time::Date| {
+        let month = time::Month::try_from((u8::from(d.month()) - 1) / 3 * 3 + 1).unwrap();
+        time::Date::from_calendar_date(d.year(), month, 1).unwrap()
+    };
+    let decision = time::Date::from_calendar_date(2026, time::Month::October, 1).unwrap();
+    let bought = start(start(fiscenvo::filings::today()).previous_day().unwrap()).max(decision);
+    let next = start(bought + time::Duration::days(100));
+    let after = start(next + time::Duration::days(100));
+    [(bought, next), (next, after)].map(|(a, b)| (a.to_string(), b.previous_day().unwrap().to_string()))
+}
+
 /// B177: with "defer input VAT until verified" on, the input tax of a purchase FTA Decision 13/2026 wants checked stays
 /// out of box 9 and in 1310 until the checks are complete; a filed return keeps its figures and the next return takes
 /// the release, once. Off (the default), nothing changes.
@@ -2366,9 +2394,10 @@ async fn input_vat_deferred_until_verified() {
             "document_number": format!("E-{date}-{net}") });
         id(&b.ok("POST", &format!("{base}/expenses"), Some(body)).await)
     };
+    let [(q, q_end), (next, next_end)] = deferral_quarters();
     let before = buy(&mut b, "2026-09-30", "12000").await;
-    let after = buy(&mut b, "2026-10-05", "8000").await;
-    let q4 = format!("{base}/filings/vat/2026-10-01");
+    let after = buy(&mut b, &format!("{}05", &q[..8]), "8000").await;
+    let q4 = format!("{base}/filings/vat/{q}");
     let box9 = |r: &Value| {
         let row = r["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
         (row["vat"].as_str().unwrap().to_string(), row["adjustment"].as_str().unwrap().to_string())
@@ -2377,7 +2406,7 @@ async fn input_vat_deferred_until_verified() {
     let off = b.ok("GET", &q4, None).await;
     assert_eq!(box9(&off), ("400.00".to_string(), "0.00".to_string()));
     assert!(off["vat"].get("input_vat").is_none() && off["deferred_input_tax"].is_null());
-    // On: 400.00 out of box 9 and in 1310; the purchase of 30 September is never deferred.
+    // On: 400.00 out of box 9 and in 1310; the purchase of 30 September 2026 is never deferred.
     let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": true });
     assert_eq!(b.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await["defer_unverified_vat"], true);
     let on = b.ok("GET", &q4, None).await;
@@ -2385,17 +2414,18 @@ async fn input_vat_deferred_until_verified() {
     assert_eq!(on["deferred_input_tax"], "400.00");
     assert_eq!(refs_of(&on, "input_tax_deferred").unwrap().1, vec![after.clone()]);
     assert!(refs_of(&on, "input_tax_supplier_unverified").unwrap().1.contains(&after));
-    assert_eq!(balance(&mut b, &base, "2026-12-31", "1310").await, "400.00");
+    assert_eq!(balance(&mut b, &base, &q_end, "1310").await, "400.00");
     let q3 = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
-    assert_eq!(box9(&q3).1, "0.00", "dated 30 September: {before}");
-    // Q4 filed with it deferred; the checks completed afterwards: Q1 2027 takes it, once, and Q4 stays as filed.
-    file_vat(&mut b, &base, "2026-10-01", "2027-01-15").await;
+    assert_eq!(box9(&q3).1, "0.00", "dated 30 September 2026: {before}");
+    // Its quarter filed with it deferred; the checks completed afterwards: the next return takes it, once, and the filed
+    // one stays as filed.
+    file_vat(&mut b, &base, &q, &next).await;
     let profile = format!("{base}/suppliers/{}", id(&echo));
     let mut lower = echo.clone();
     lower["expected_annual_aed"] = json!("80000");
     b.ok("PUT", &profile, Some(lower)).await;
-    assert_eq!(balance(&mut b, &base, "2026-12-31", "1310").await, "400.00");
-    assert_eq!(box9(&b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await).1, "400.00");
+    assert_eq!(balance(&mut b, &base, &q_end, "1310").await, "400.00");
+    assert_eq!(box9(&b.ok("GET", &format!("{base}/filings/vat/{next}"), None).await).1, "400.00");
     b.ok("PUT", &profile, Some(echo.clone())).await;
     let check = json!({ "performed_on": fiscenvo::filings::today().to_string(), "person": "legal", "incorporation": true,
                         "identity_document": true, "premises": "visit", "premises_fit": true });
@@ -2404,12 +2434,12 @@ async fn input_vat_deferred_until_verified() {
     b.ok("PUT", &format!("{base}/expenses/{after}/verification"), Some(supply)).await;
     let filed = b.ok("GET", &q4, None).await;
     assert_eq!((box9(&filed).1.as_str(), filed["status"].as_str()), ("-400.00", Some("filed")));
-    let q1 = format!("{base}/filings/vat/2027-01-01");
+    let q1 = format!("{base}/filings/vat/{next}");
     for _ in 0..2 {
         let r = b.ok("GET", &q1, None).await;
         assert_eq!((box9(&r).1.as_str(), r["released_input_tax"].as_str()), ("400.00", Some("400.00")), "{}", r["vat"]);
     }
-    assert_eq!(balance(&mut b, &base, "2027-03-31", "1310").await, "0.00");
+    assert_eq!(balance(&mut b, &base, &next_end, "1310").await, "0.00");
     // Owners and admins switch it.
     let mut run = String::new();
     run.push_str(&fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<3>()));
@@ -2431,11 +2461,21 @@ async fn residual_input_vat_deferred_until_verified() {
             Some(json!({ "name": "Echo Trading", "trn": "100000000005003", "address": dubai })),
         )
         .await;
-    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    // 50% whatever the tax year: the standard method moves to supplies from tax years after October 2027.
+    let approved =
+        json!({ "kind": "alternative", "reference": "FTA/ITA/2026/50", "percent": "50", "from": "2026-10-01" });
+    b.ok(
+        "PUT",
+        &format!("{base}/tax-settings/recovery"),
+        Some(json!({ "exempt_supplies": true, "special": approved })),
+    )
+    .await;
     let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": true });
     b.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    let [(q, q_end), (next, next_end)] = deferral_quarters();
+    let bought = format!("{}05", &q[..8]);
     let buy = |supplier: &str, trn: &str, net: &str, vat: &str, attribution: &str| {
-        json!({ "date": "2026-10-05", "supplier_name": supplier, "supplier_trn": trn, "description": "Goods",
+        json!({ "date": bought, "supplier_name": supplier, "supplier_trn": trn, "description": "Goods",
             "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard",
             "attribution": attribution, "document_number": format!("{attribution}-{net}") })
     };
@@ -2454,7 +2494,7 @@ async fn residual_input_vat_deferred_until_verified() {
             Some(buy("Echo Trading", "100000000005003", "20000", "1000", "residual")),
         )
         .await);
-    let q4 = format!("{base}/filings/vat/2026-10-01");
+    let q4 = format!("{base}/filings/vat/{q}");
     let box9 = |r: &Value| {
         let row = r["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
         (row["vat"].as_str().unwrap().to_string(), row["adjustment"].as_str().unwrap().to_string())
@@ -2463,17 +2503,17 @@ async fn residual_input_vat_deferred_until_verified() {
     assert_eq!(on["vat"]["recovery"]["recoverable"], "500.00", "{}", on["vat"]["recovery"]);
     assert_eq!(box9(&on), ("600.00".to_string(), "-500.00".to_string()), "{}", on["vat"]);
     assert_eq!(refs_of(&on, "input_tax_deferred").unwrap().1, vec![mixed.clone()]);
-    assert_eq!(balance(&mut b, &base, "2026-12-31", "1310").await, "500.00");
+    assert_eq!(balance(&mut b, &base, &q_end, "1310").await, "500.00");
     assert_eq!(on["vat_accounts"]["ok"], true, "{}", on["vat_accounts"]);
-    file_vat(&mut b, &base, "2026-10-01", "2027-01-15").await;
+    file_vat(&mut b, &base, &q, &next).await;
     let check = json!({ "performed_on": fiscenvo::filings::today().to_string(), "person": "legal", "incorporation": true,
                         "identity_document": true, "premises": "visit", "premises_fit": true });
     b.ok("POST", &format!("{base}/suppliers/{}/checks", id(&echo)), Some(check)).await;
     let supply = json!({ "commercial_reason": "Our regular wholesaler", "market_price": true, "licensed_activity": true, "goods_origin": true });
     b.ok("PUT", &format!("{base}/expenses/{mixed}/verification"), Some(supply)).await;
-    let q1 = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/{next}"), None).await;
     assert_eq!((box9(&q1).1.as_str(), q1["released_input_tax"].as_str()), ("500.00", Some("500.00")), "{}", q1["vat"]);
-    assert_eq!(balance(&mut b, &base, "2027-03-31", "1310").await, "0.00");
+    assert_eq!(balance(&mut b, &base, &next_end, "1310").await, "0.00");
 }
 
 /// B099 and B101: filing a VAT return keeps its audit file, seal, return files and audit trail in a retained Files

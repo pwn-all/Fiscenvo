@@ -617,3 +617,43 @@ async fn deliveries_rules_claims_and_reissues_carry_dimensions() {
     let out = ceo.ok("POST", &format!("{base}/invoices/{iid}/reissue"), Some(json!({}))).await;
     assert_eq!(out["draft"]["lines"][0]["dims"], json!({ dxb.clone(): "100" }), "{out}");
 }
+
+/// A dimension and a ledger account added at the same moment, both rewriting the sealed ledger settings: the second
+/// waits for the first (the chart's lock) and reads its result, so both are kept.
+#[tokio::test]
+async fn a_dimension_and_an_account_added_at_once_both_stay() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("dims-race-{run}@falcon.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let cid = base.rsplit('/').next().unwrap().to_string();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("bank_accounts:{cid}"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut other = ceo.clone();
+    let account = json!({ "code": "4010", "name": "Goods sales", "type": "income" });
+    let (dims, accounts) = (format!("{base}/dimensions"), format!("{base}/ledger/accounts"));
+    let (dim, acc, ()) = tokio::join!(
+        ceo.call("POST", &dims, Some(json!({ "name": "Branch", "values": [{ "name": "Dubai" }] }))),
+        other.call("POST", &accounts, Some(account)),
+        async {
+            common::wait_blocked(&db, 2, "pg_advisory_xact_lock").await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert!(dim.0.is_success() && acc.0.is_success(), "{dim:?} {acc:?}");
+    let dims = ceo.ok("GET", &format!("{base}/dimensions"), None).await;
+    assert_eq!(dims.as_array().unwrap().len(), 1, "{dims}");
+    let chart = ceo.ok("GET", &format!("{base}/ledger/accounts"), None).await;
+    assert!(chart.to_string().contains("Goods sales"), "{chart}");
+}

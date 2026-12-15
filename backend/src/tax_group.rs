@@ -1210,5 +1210,8 @@ mod tests {
         let (r, _) = compute(s, e, false, &[a, b], vec![], vec![], true, vec![], Default::default());
         // 1,300,000 with 2 staff: 15% throughout (6 are needed for 35%).
         assert_eq!((r.tax, r.rd_tax_credit, r.payable), (d("236250.00"), d("195000.00"), d("41250.00")));
+        // The group's return summary carries it on line 25: line 24 less 25 is 26.
+        let lines = crate::ct_schedule::summary(&r, &Default::default());
+        assert_eq!((lines[24].amount, lines[23].amount - lines[24].amount), (d("195000.00"), lines[25].amount));
     }
 }

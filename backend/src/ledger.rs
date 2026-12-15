@@ -6074,6 +6074,9 @@ mod tests {
         let posted = [penalty, paid];
         assert_eq!(books.tax_summary(&posted, from, to, |_| true).by_deductibility["fine_penalty"], d("20000"));
         assert!(books.tax_summary(&posted, from, to, |_| false).by_deductibility.is_empty());
+        // The return's accounting schedule shows both as fines, the bank line's too (B117).
+        let m = books.emaratax_pnl(&posted, (from, to), |_| false, |_, _| false);
+        assert_eq!(m["fines"], d("20000"), "{m:?}");
     }
 
     #[test]

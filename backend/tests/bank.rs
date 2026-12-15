@@ -1371,13 +1371,17 @@ async fn bank_workspace_differences_splits_rules_and_refunds() {
         )
         .await;
     assert_eq!(credit["open_balance"], "210.00", "{credit}");
+    // The two DEWA bills are recent whenever this runs: a rule's dry run reads the last 90 days.
+    let recent = fiscenvo::invoices::today().format(time::macros::format_description!("[day]/[month]/[year]")).unwrap();
     let lines = statement(
         &mut ceo,
         &base,
         &acc,
-        "10/12/2026;TT OASIS RETAIL;W1;;2,985.00\n11/12/2026;LOAN INSTALMENT;W2;5,000.00;\n\
-         12/12/2026;REFUND GULF OFFICE CN77;W3;;210.00\n13/12/2026;DEWA BILL 1;W4;100.00;\n13/12/2026;DEWA BILL 2;W5;150.00;\n\
-         14/12/2026;CARD SETTLEMENT;W6;;1,000.00\n",
+        &format!(
+            "10/12/2026;TT OASIS RETAIL;W1;;2,985.00\n11/12/2026;LOAN INSTALMENT;W2;5,000.00;\n\
+             12/12/2026;REFUND GULF OFFICE CN77;W3;;210.00\n{recent};DEWA BILL 1;W4;100.00;\n{recent};DEWA BILL 2;W5;150.00;\n\
+             14/12/2026;CARD SETTLEMENT;W6;;1,000.00\n"
+        ),
     )
     .await;
     let id = |r: &str| lines[r]["id"].as_str().unwrap().to_string();

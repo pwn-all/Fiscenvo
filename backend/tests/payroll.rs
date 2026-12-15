@@ -1082,7 +1082,9 @@ async fn payslips_certificates_and_provisions() {
     let annual = |v: &Value| {
         v["balances"].as_array().unwrap().iter().find(|b| b["employee_id"] == rid.as_str()).unwrap()["annual"].clone()
     };
-    assert_eq!((&annual(&leave_before)["taken"], &annual(&leave_before)["ahead"]), (&json!("2"), &json!(2)));
+    // Still ahead of today until it is taken.
+    let ahead = if fiscenvo::filings::today().to_string().as_str() < "2027-01-04" { 2 } else { 0 };
+    assert_eq!((&annual(&leave_before)["taken"], &annual(&leave_before)["ahead"]), (&json!("2"), &json!(ahead)));
     let (before, _) = balance(&leave_before);
     // Leave booked since the edit (here an adjustment) leaves less than the encashment: approval refuses it too.
     let adjust = |days: &str| json!({ "user_id": me_id, "overtime_exempt": false, "annual_adjustment": days });
@@ -1824,6 +1826,127 @@ async fn wps_file_or_bank_never_both() {
     assert_eq!(w.ceo.ok("POST", &w.runs(&format!("{oct}/bank/submit")), Some(sandbox())).await["status"], "processing");
     let (s, e) = w.ceo.call("GET", &w.runs(&format!("{oct}/sif")), None).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_sent")));
+    // Partly paid by the bank: still no file.
+    w.bank.lock().unwrap().status = Some(json!({ "status": "partial", "reference": "REF-1" }));
+    assert_eq!(w.ceo.ok("POST", &w.runs(&format!("{oct}/bank/status")), None).await["status"], "partial");
+    let (s, e) = w.ceo.call("GET", &w.runs(&format!("{oct}/sif")), None).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_sent")));
+    // Asked at the same moment: whichever comes second finds the run held by the first (its lease, here held for it)
+    // and is refused until the first is done, then refused for good by what the first recorded.
+    let sep = approved_run(&mut w.ceo, &w.base, "2026-09").await;
+    sqlx::query(
+        "INSERT INTO job_leases (key, until, owner) VALUES ($1, now() + interval '1 minute', gen_random_uuid())",
+    )
+    .bind(format!("payroll-bank:{sep}"))
+    .execute(&w.db)
+    .await
+    .unwrap();
+    let (mut other, sif, submit) =
+        (w.ceo.clone(), w.runs(&format!("{sep}/sif")), w.runs(&format!("{sep}/bank/submit")));
+    let (file, bank) = tokio::join!(other.call("GET", &sif, None), w.ceo.call("POST", &submit, Some(sandbox())));
+    for (s, e) in [file, bank] {
+        assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_busy")), "{e}");
+    }
+    sqlx::query("DELETE FROM job_leases WHERE key = $1")
+        .bind(format!("payroll-bank:{sep}"))
+        .execute(&w.db)
+        .await
+        .unwrap();
+    w.ceo.ok("GET", &w.runs(&format!("{sep}/sif")), None).await;
+    let (s, e) = w.ceo.call("POST", &w.runs(&format!("{sep}/bank/submit")), Some(sandbox())).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("sif_downloaded")));
+    assert_eq!(sent(&w.bank).len(), 1, "only October's");
+}
+
+/// The bank's answers that change a file are audited (ids and status words only): completed, partly paid, rejected;
+/// a copy sent again that the bank refuses is audited with the bank's code, the file left as it was.
+#[tokio::test]
+async fn bank_answers_are_audited() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = w.base.clone();
+    let mut files = Vec::new();
+    for (month, status) in [("2026-03", "completed"), ("2026-02", "partial"), ("2026-01", "rejected")] {
+        let run = approved_run(&mut w.ceo, &base, month).await;
+        let f = w.lost(&run).await;
+        w.bank.lock().unwrap().status = Some(json!({ "status": status, "reference": "REF-9" }));
+        assert_eq!(w.ceo.ok("POST", &w.runs(&format!("{run}/bank/status")), None).await["status"], status);
+        files.push(json!({ "run_id": run, "file_id": f["id"], "status": status, "from": "unknown" }));
+    }
+    let (pool, company) = (w.db.clone(), w.cid.clone());
+    let logged = move |action: &'static str| {
+        let (db, cid) = (pool.clone(), company.clone());
+        async move {
+            sqlx::query_scalar::<_, Value>(
+                "SELECT details FROM audit_log WHERE company_id = $1::uuid AND action = $2 ORDER BY created_at",
+            )
+            .bind(cid)
+            .bind(action)
+            .fetch_all(&db)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(logged("payroll.bank_file_status").await, files);
+    // Sent again a while after the bank said it had nothing under its key, and refused this time.
+    let apr = approved_run(&mut w.ceo, &base, "2026-04").await;
+    let f = w.lost(&apr).await;
+    sqlx::query("UPDATE payroll_bank_files SET sent_at = now() - interval '1 day' WHERE id = $1::uuid")
+        .bind(f["id"].as_str().unwrap())
+        .execute(&w.db)
+        .await
+        .unwrap();
+    w.bank.lock().unwrap().status = Some(json!({ "status": "not_found" }));
+    w.bank.lock().unwrap().sends.push_back((400, json!({ "error": "invalid_request", "message": "duplicate" })));
+    let (s, e) = w.ceo.call("POST", &w.runs(&format!("{apr}/bank/submit")), Some(sandbox())).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bank_invalid_request")), "{e}");
+    let refused = json!({ "run_id": apr, "file_id": f["id"], "status": "unknown", "refused": "bank_invalid_request" });
+    assert!(logged("payroll.bank_file_sent").await.contains(&refused), "{refused}");
+    assert_eq!(w.ceo.ok("GET", &w.runs(&apr), None).await["bank_file"]["status"], "unknown");
+}
+
+/// A leaver's settlement and the month's regular run approved at the same moment, both having read the other as a
+/// draft: one is approved and the other refused, so the leaver's days are paid once.
+#[tokio::test]
+async fn a_settlement_and_the_months_run_approved_at_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("race-{run}@payroll.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    let rami =
+        ceo.ok("POST", &p("employees"), Some(person("Rami", "301", "IN", "2024-01-01", "4000", "2000", None))).await;
+    let april = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-04" }))).await;
+    let settle = json!({ "employee_id": rami["id"], "last_day": "2026-04-15", "reason": "resignation", "leave_days": "0",
+                         "salary_days": 15 });
+    let leaver = ceo.ok("POST", &p("payroll/settlements"), Some(settle)).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM payroll_runs WHERE company_id = $1::uuid AND month = '2026-04-01' FOR UPDATE")
+        .bind(base.rsplit('/').next().unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut other = ceo.clone();
+    let approve = |r: &Value| p(&format!("payroll/runs/{}/approve", r["id"].as_str().unwrap()));
+    let (one, two) = (approve(&april), approve(&leaver));
+    let (regular, settled, ()) = tokio::join!(ceo.call("POST", &one, None), other.call("POST", &two, None), async {
+        common::wait_blocked(&db, 2, "FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE")
+            .await;
+        tx.commit().await.unwrap();
+    });
+    assert!(regular.0.is_success() != settled.0.is_success(), "{regular:?} {settled:?}");
+    let refused = if regular.0.is_success() { &settled } else { &regular };
+    let code = refused.1["error"].as_str();
+    assert!(matches!(code, Some("salary_paid_by_run" | "salary_paid_by_settlement")), "{refused:?}");
+    let runs = ceo.ok("GET", &p("payroll/runs"), None).await;
+    assert_eq!(runs.as_array().unwrap().iter().filter(|r| r["status"] == "approved").count(), 1, "{runs}");
 }
 
 /// A payment recorded, by hand or by a bank line, while a bank call holds the run (its lease) waits for it.

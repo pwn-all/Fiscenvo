@@ -1430,6 +1430,28 @@ mod tests {
         assert_eq!(amount(&full, "net_change", 0), d("170"));
     }
 
+    /// A lease under IFRS 18 (IAS 7.17(e), 34A-34D as amended): the interest accrued on its liability each month and the
+    /// quarter's payment are financing, as interest paid and the liability's principal; operating profit and operating
+    /// cash leave them out, and the right of use taken on moves nothing.
+    #[test]
+    fn lease_interest_and_payments_are_financing() {
+        let c = fixture();
+        let postings = vec![
+            post("2027-01-01", "lease", &[("1520", "3000"), ("2640", "-3000")]),
+            post("2027-01-31", "lease", &[("7160", "25"), ("2640", "-25")]),
+            post("2027-02-28", "lease", &[("7160", "24"), ("2640", "-24")]),
+            post("2027-03-31", "lease", &[("7160", "23"), ("2640", "-23")]),
+            post("2027-03-31", "bank", &[("2640", "800"), ("1010", "-800")]),
+        ];
+        let q1 = [(day("2027-01-01"), day("2027-03-31"))];
+        let full = cash_flow(&c, &postings, &q1, &Investing::default(), true);
+        assert_eq!(full[1].amounts, [Some(Decimal::ZERO)], "operating profit: {full:?}");
+        assert_eq!(amount(&full, "operating_activities", 0), Decimal::ZERO);
+        assert_eq!((amount(&full, "interest_paid", 0), amount(&full, "2640", 0)), (d("-72"), d("-728")));
+        assert_eq!(amount(&full, "financing_activities", 0), d("-800"));
+        assert_eq!(amount(&full, "net_change", 0), d("-800"));
+    }
+
     /// The Corporate Tax return's profit or loss reads each posting line once, so its lines add up to the statement's
     /// profit before tax: a disposal's gain and a partial retirement's loss are disposals, Corporate Tax stays aside;
     /// its statement of financial position balances.

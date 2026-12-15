@@ -4370,6 +4370,36 @@ mod tests {
         );
     }
 
+    /// B177 with Executive Regulation Art. 54(2): a purchase whose input tax is all residual, held back until its supplier
+    /// is verified (the 25 its period recovers of the 50), still unpaid when its six months end on 31 July. Verified only
+    /// after that, the take-back moves nothing already held and the verification releases nothing (it is unpaid): the
+    /// payment recovers the 25 once. Verified before, it is released, taken back unpaid, and recovered when paid.
+    #[test]
+    fn residual_input_tax_verified_after_its_six_months() {
+        let mut bill = unpaid_bill("1000", "2027-01-31", &[("2027-11-20", "1050", "bank_transfer")]);
+        (bill.data.attribution, bill.data.treatment) = ("residual".into(), "standard".into());
+        let deferred = |until: &str| Some(Deferral { from: day("2027-01-10"), until: Some(day(until)), amount: None });
+        let changes = |e: &StoredExpense| -> Vec<(String, &'static str, Decimal, Decimal)> {
+            let all = e.input_vat_changes_with((d("25"), Decimal::ZERO));
+            all.into_iter().map(|c| (c.date.to_string(), c.reason, c.box9, c.suspended)).collect()
+        };
+        bill.deferral = deferred("2027-10-15");
+        assert_eq!(
+            changes(&bill),
+            [("2027-01-10".into(), "deferred", d("-25"), d("25")), ("2027-11-20".into(), "paid", d("25"), d("-25"))]
+        );
+        bill.deferral = deferred("2027-05-15");
+        assert_eq!(
+            changes(&bill),
+            [
+                ("2027-01-10".into(), "deferred", d("-25"), d("25")),
+                ("2027-05-15".into(), "released", d("25"), d("-25")),
+                ("2027-08-01".into(), "unpaid", d("-25"), d("25")),
+                ("2027-11-20".into(), "paid", d("25"), d("-25"))
+            ]
+        );
+    }
+
     /// Two equal transfers of AED 100 on one day against a VAT-free bill are two entries on each basis: deleting one
     /// changes that day's bank and payables, so its period must be open.
     #[test]

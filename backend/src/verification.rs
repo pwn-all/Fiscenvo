@@ -866,42 +866,60 @@ async fn verify_iban(
         .into_iter()
         .find(|o| o.offers("verify_iban"))
         .ok_or_else(|| AppError::conflict("bank_not_supported", "The bank connection does not verify IBANs"))?;
-    let since = OffsetDateTime::now_utc() - time::Duration::seconds(IBAN_CACHE_SECS);
-    let checks = iban_checks(st, ctx, subject, &[id]).await?;
     // A test environment's answer is never reused once the connection is live (nor the other way round).
-    if let Some(c) = checks
-        .iter()
-        .find(|c| c.data.iban == iban && c.data.name == name && c.data.sandbox == offer.sandbox && c.created_at > since)
-    {
-        let mut out = c.to_json();
-        out["cached"] = json!(true);
+    let cached = async || -> AppResult<Option<Value>> {
+        let since = OffsetDateTime::now_utc() - time::Duration::seconds(IBAN_CACHE_SECS);
+        let checks = iban_checks(st, ctx, subject, &[id]).await?;
+        Ok(checks
+            .iter()
+            .find(|c| {
+                c.data.iban == iban && c.data.name == name && c.data.sandbox == offer.sandbox && c.created_at > since
+            })
+            .map(|c| {
+                let mut out = c.to_json();
+                out["cached"] = json!(true);
+                out
+            }))
+    };
+    if let Some(out) = cached().await? {
         return Ok(out);
     }
     st.guard.hit(&format!("iban-check:{}", ctx.id), 60, 3600).await?;
-    let body = json!({ "iban": iban, "name": name });
-    let answer = crate::bankfeeds::capability(st, ctx, offer.feed, "verify_iban", "verify_iban", body, false).await?;
-    let mut data = IbanCheck::from_bridge(&answer, iban).ok_or_else(|| {
-        AppError::new(StatusCode::BAD_GATEWAY, "bank_unavailable", "The bank bridge sent an answer that is not one")
-    })?;
-    (data.name, data.provider, data.sandbox, data.by_name) =
-        (name.into(), offer.provider_name, offer.sandbox, Some(ctx.auth.name.clone()));
-    let check = Uuid::now_v7();
-    let mut tx = ctx.begin(&st.db).await?;
-    let created_at: OffsetDateTime = sqlx::query_scalar(
-        "INSERT INTO iban_checks (id, company_id, subject, subject_id, created_by, data) \
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING created_at",
-    )
-    .bind(check)
-    .bind(ctx.id)
-    .bind(subject)
-    .bind(id)
-    .bind(ctx.auth.user_id)
-    .bind(seal_doc(&ctx.dek, IBAN_AAD, check, &data))
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "iban.checked", json!({ "subject": subject, "subject_id": id, "check_id": check })).await;
-    Ok(StoredIbanCheck { id: check, subject_id: id, created_at, data }.to_json())
+    // Asked and kept under the connection's lease, the cache read again: the same question asked meanwhile is answered
+    // from the first one's check, never paid for twice.
+    let lease = crate::bankfeeds::lease(st, offer.feed).await?;
+    let res = async {
+        if let Some(out) = cached().await? {
+            return Ok(out);
+        }
+        let body = json!({ "iban": iban, "name": name });
+        let answer = crate::bankfeeds::call_locked(st, ctx, offer.feed, "verify_iban", "verify_iban", body).await?;
+        let mut data = IbanCheck::from_bridge(&answer, iban).ok_or_else(|| {
+            AppError::new(StatusCode::BAD_GATEWAY, "bank_unavailable", "The bank bridge sent an answer that is not one")
+        })?;
+        (data.name, data.provider, data.sandbox, data.by_name) =
+            (name.into(), offer.provider_name.clone(), offer.sandbox, Some(ctx.auth.name.clone()));
+        let check = Uuid::now_v7();
+        let mut tx = ctx.begin(&st.db).await?;
+        let created_at: OffsetDateTime = sqlx::query_scalar(
+            "INSERT INTO iban_checks (id, company_id, subject, subject_id, created_by, data) \
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING created_at",
+        )
+        .bind(check)
+        .bind(ctx.id)
+        .bind(subject)
+        .bind(id)
+        .bind(ctx.auth.user_id)
+        .bind(seal_doc(&ctx.dek, IBAN_AAD, check, &data))
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        ctx.audit(&st.db, "iban.checked", json!({ "subject": subject, "subject_id": id, "check_id": check })).await;
+        Ok(StoredIbanCheck { id: check, subject_id: id, created_at, data }.to_json())
+    }
+    .await;
+    lease.release().await; // on errors too
+    res
 }
 
 /// The records among `lines` (an employee or supplier, the IBAN to be paid) whose latest bank check of that IBAN warns:

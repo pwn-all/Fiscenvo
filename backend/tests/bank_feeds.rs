@@ -27,6 +27,8 @@ struct Fake {
     hold: Option<(Arc<Notify>, Arc<Notify>)>,
     /// The consent "page" is a script, not an https address.
     script_redirect: bool,
+    /// The next `verify_iban` signals the first and waits for the second before answering.
+    hold_verify: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 /// `verify_iban` by the IBAN's last digit: 0 no account, 9 another holder, 1 not offered to this client, 2 refused,
@@ -179,6 +181,11 @@ async fn fake_bridge() -> (String, Shared) {
             "/v1/verify_iban",
             post(move |h: HeaderMap, Json(b): Json<Value>| async move {
                 rec(&f7, "verify_iban", &b);
+                let hold = f7.lock().unwrap().hold_verify.take();
+                if let Some((arrived, go)) = hold {
+                    arrived.notify_one();
+                    go.notified().await;
+                }
                 if !authorised(&h) {
                     return deny();
                 }
@@ -352,7 +359,8 @@ async fn bank_feeds_through_the_bridge() {
             .as_str()
             .unwrap()
             .to_string();
-    assert!(from.as_str() < "2026-11-01", "the first-sync window, not the old account's checkpoint: {from}");
+    let window = (fiscenvo::invoices::today() - time::Duration::days(90)).to_string();
+    assert_eq!(from, window, "the first-sync window, not the old account's checkpoint");
 
     // --- An account with statement lines: the feed takes over after them, never repeating them ---------
     let third = account(&mut ceo, "Third").await;
@@ -892,6 +900,37 @@ async fn iban_checks_with_the_bank() {
     );
     ceo.ok("PUT", &switch, Some(json!({ "off": false }))).await;
     assert_eq!(viewer.ok("GET", &check, None).await["available"], true);
+
+    // --- Asked twice at once: the second missed the stored answer while the first was at the bank and waits (here on the
+    // rate limit) until the first has kept it; it gets that answer, the bank is asked once.
+    let gulf =
+        json!({ "name": "Gulf Supplies LLC", "country": "AE", "iban": "AE070331234567890123456", "address": dubai });
+    let gid = ceo.ok("POST", &format!("{base}/suppliers"), Some(gulf)).await["id"].as_str().unwrap().to_string();
+    let twice = format!("{base}/suppliers/{gid}/iban-check");
+    let (arrived, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let before = asked(&fake);
+    fake.lock().unwrap().hold_verify = Some((arrived.clone(), go.clone()));
+    let ask = |b: &Browser| {
+        let (mut b, path) = (b.clone(), twice.clone());
+        tokio::spawn(async move { b.call("POST", &path, None).await })
+    };
+    let one = ask(&acct);
+    arrived.notified().await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM rate_limits WHERE key = $1 FOR UPDATE")
+        .bind(format!("iban-check:{cid}"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let two = ask(&ceo);
+    common::wait_blocked(&db, 1, "INSERT INTO rate_limits").await;
+    go.notify_one();
+    let one = one.await.unwrap();
+    tx.commit().await.unwrap();
+    let two = two.await.unwrap();
+    assert_eq!((one.0, two.0), (StatusCode::OK, StatusCode::OK), "{one:?} {two:?}");
+    assert_eq!((two.1["id"].clone(), two.1["cached"].as_bool()), (one.1["id"].clone(), Some(true)), "{two:?}");
+    assert_eq!(asked(&fake), before + 1, "the bank is asked once");
 
     // --- The bank turns the service off for this client: hidden for a day -----------------------------------
     ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(supplier("AE450331234567890123451"))).await;

@@ -1723,6 +1723,11 @@ async fn bills_stay_open_until_paid() {
     (usd["currency"], usd["exchange_rate"]) = (json!("USD"), json!("3.6725"));
     let (status, err) = ceo.call("PUT", &format!("{exp}/{ten}"), Some(usd)).await;
     assert_eq!((status, err["fields"]["currency"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("has_payments")));
+    // It stays a bill with a due date (its payments, retention released among them, count from it).
+    let mut undated = ceo.ok("GET", &format!("{exp}/{ten}"), None).await;
+    undated["due_date"] = Value::Null;
+    let (status, err) = ceo.call("PUT", &format!("{exp}/{ten}"), Some(undated)).await;
+    assert_eq!((status, err["fields"]["due_date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("has_payments")));
     let (status, _) =
         ceo.call("POST", &format!("{exp}/{ten}/apply-credit"), Some(json!({ "credit_note_id": credit }))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "nothing left to apply it to");
