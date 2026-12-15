@@ -42,7 +42,7 @@ and asks for the purpose code (prefilled from Payment rules). The request carrie
 - **A file downloaded is the other way.** Once the batch's bank file (pain.001 or CSV) was downloaded, it may be paid
   with that file, so it is never sent through the bank as well: `409 batch_file_downloaded` (the batch's `file_at`
   records the first download, under the batch's version, so a download and a send racing each other cannot both
-  pass; for a batch downloaded before that record existed, the audit log's `payment_batch.exported` counts, and a
+  pass, and only once the file's copy is in the archive: a download that failed records nothing; for a batch downloaded before that record existed, the audit log's `payment_batch.exported` counts, and a
   batch restored from a full backup without the record counts as downloaded, as the audit log that would tell stays
   on the old server). Mark it sent once the file is uploaded, or cancel it and make a new batch to pay through the
   bank.

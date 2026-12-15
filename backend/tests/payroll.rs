@@ -1804,6 +1804,54 @@ async fn wps_pays_uae_accounts_only() {
     w.ceo.ok("POST", &format!("{}/employees", w.base), Some(abroad)).await;
 }
 
+/// What goes to the bank is what the member confirmed: a resend confirmed for a file the bank refused meanwhile, or a new
+/// file confirmed for an account the settings no longer name, sends nothing.
+#[tokio::test]
+async fn a_stale_bank_confirmation_sends_nothing_else() {
+    let Some(mut w) = Wps::new().await else { return };
+    let nov = approved_run(&mut w.ceo, &w.base, "2026-11").await;
+    let f = w.lost(&nov).await;
+    // The resend dialog is open while another member's check finds the file refused.
+    w.bank.lock().unwrap().status = Some(json!({ "status": "rejected", "code": "BAD_FILE" }));
+    assert_eq!(w.ceo.ok("POST", &w.runs(&format!("{nov}/bank/status")), None).await["status"], "rejected");
+    let n = sent(&w.bank).len();
+    let submit = w.runs(&format!("{nov}/bank/submit"));
+    let (s, e) = w.ceo.call("POST", &submit, Some(json!({ "mode": "sandbox", "file_id": f["id"] }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_changed")), "{e}");
+    let (s, e) = w.ceo.call("POST", &submit, Some(json!({ "mode": "sandbox", "account": "acc-usd" }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_changed")), "{e}");
+    assert_eq!(sent(&w.bank).len(), n, "nothing sent");
+    // Confirmed as it stands: a new file.
+    let f2 = w.ceo.ok("POST", &submit, Some(json!({ "mode": "sandbox", "account": "acc-aed" }))).await;
+    assert_eq!((f2["status"].as_str(), f2["id"] != f["id"]), (Some("processing"), true), "{f2}");
+}
+
+/// A WPS file whose archived copy could not be kept never left: nothing records it downloaded, and the run may still go
+/// through the bank.
+#[tokio::test]
+async fn a_failed_wps_download_records_nothing() {
+    let Some(mut w) = Wps::new().await else { return };
+    let nov = approved_run(&mut w.ceo, &w.base, "2026-11").await;
+    let fail = format!("fail_sif_{}", fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>()));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {fail}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.company_id = '{}' THEN RAISE EXCEPTION 'storage down'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER {fail} BEFORE INSERT ON files FOR EACH ROW EXECUTE FUNCTION {fail}();",
+        w.cid
+    )))
+    .execute(&w.db)
+    .await
+    .unwrap();
+    let status = w.ceo.call("GET", &w.runs(&format!("{nov}/sif")), None).await.0;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TRIGGER {fail} ON files; DROP FUNCTION {fail}();")))
+        .execute(&w.db)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(w.ceo.ok("GET", &w.runs(&nov), None).await["sif_at"], Value::Null);
+    assert_eq!(w.ceo.ok("POST", &w.runs(&format!("{nov}/bank/submit")), Some(sandbox())).await["status"], "processing");
+}
+
 /// The WPS file and the bank are two ways of paying a run, never both: a run whose file was downloaded is not sent
 /// through the bank (nor one downloaded before runs kept that record), and a run the bank has gives no file.
 #[tokio::test]

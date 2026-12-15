@@ -2421,7 +2421,7 @@ async fn paid_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Date) -> App
 
 /// The run's WPS file, under the run's lease (`bank::lease`): never once the bank has, or may have, a file of the
 /// run (it could be paid twice); the first download is recorded on the run before the file leaves, so the run is then
-/// never sent through the bank as well.
+/// never sent through the bank as well, and only once its copy is archived: a download that failed records nothing.
 async fn get_sif(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -2447,18 +2447,21 @@ async fn get_sif(
                 "This run's salaries were sent through the bank: no WPS file for it (it could be paid twice)",
             ));
         }
+        let (content, name) = sif(&settings, run.month, &run.data.lines, uae_now());
+        // The exact file the member takes to the bank, kept (Tax archive → Bank files). An archived copy whose record
+        // below fails is one more copy that never left; a record without one would bar the bank for nothing.
+        crate::files::archive_bank_file(&st, &ctx, &name, content.as_bytes(), "text/plain", ("payroll_run", id))
+            .await?;
         if run.data.sif_at.is_none() {
             run.data.sif_at = Some(rfc3339(OffsetDateTime::now_utc()));
             let status = run.status.clone();
             save_run(&st, &ctx, &run, &status).await?;
         }
-        Ok(sif(&settings, run.month, &run.data.lines, uae_now()))
+        Ok((content, name))
     }
     .await;
     lease.release().await; // on errors too
     let (content, name) = res?;
-    // The exact file the member takes to the bank, kept (Tax archive → Bank files).
-    crate::files::archive_bank_file(&st, &ctx, &name, content.as_bytes(), "text/plain", ("payroll_run", id)).await?;
     ctx.audit(&st.db, "payroll.sif_created", json!({ "run_id": id })).await; // the name holds the employer id
     // JSON, because the file name carries the creation time and must match the SCR record.
     Ok(Json(json!({ "name": name, "content": content })).into_response())

@@ -142,7 +142,10 @@ async fn fake_bridge() -> (String, Shared) {
                 Json(json!({ "providers": [
                     { "id": "ddbank", "name": "DD Bank", "country": "AE", "auth": "credentials",
                       "fields": [{ "name": "client_id", "label": "Client id", "secret": false, "required": true }],
-                      "features": ["statements", "direct_debits"], "sandbox": true }] }))
+                      "features": ["statements", "direct_debits"], "sandbox": true },
+                    { "id": "ddlive", "name": "Live Bank", "country": "AE", "auth": "credentials",
+                      "fields": [{ "name": "client_id", "label": "Client id", "secret": false, "required": true }],
+                      "features": ["statements", "direct_debits"], "sandbox": false }] }))
             }),
         )
         .route("/v1/connections", handle(fake.clone(), "/v1/connections"))
@@ -653,6 +656,31 @@ async fn direct_debits_through_the_bank() {
     );
     let doc = acc.ok("GET", &format!("{base}/invoices/{inv4}"), None).await;
     assert_eq!(doc["payments"].as_array().unwrap().len(), 1, "once: {doc}");
+    // The same, its bank line naming the debit ("DD COL-…", the line's id after it, as a match records it): a bank
+    // line all the same, not another instalment's payment, so the first of two is not recorded a second time.
+    let inv12 = invoice(&mut ceo, &base, &customer, "200").await;
+    let own12 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
+    let two = json!({ "invoice_id": inv12, "mandate_id": own12,
+                      "instalments": [{ "date": day(0), "amount": "105" }, { "date": day(31), "amount": "105" }] });
+    let c12 = id(&ceo.ok("POST", &collections, Some(two)).await);
+    ceo.ok("POST", &format!("{collections}/{c12}/send"), Some(json!({ "live": false }))).await;
+    let k12 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
+    let line = format!("DD COL-{} · 0193b4c2-0000-7000-8000-000000000012", &k12[..6]);
+    let by_hand = json!({ "date": day(0), "amount": "105", "method": "30", "reference": line });
+    acc.ok("POST", &format!("{base}/invoices/{inv12}/payments"), Some(by_hand)).await;
+    fake.lock().unwrap().held.insert(k12, "paid");
+    let c = acc.ok("POST", &format!("{collections}/{c12}/status"), None).await;
+    assert_eq!(
+        (c["instalments"][0]["status"].as_str(), c["instalments"][0]["not_recorded"].as_str()),
+        (Some("paid"), Some("already_recorded")),
+        "{c}"
+    );
+    let doc = acc.ok("GET", &format!("{base}/invoices/{inv12}"), None).await;
+    assert_eq!(
+        (doc["payments"].as_array().unwrap().len(), doc["totals"]["due"].as_str()),
+        (1, Some("105.00")),
+        "once: {doc}"
+    );
     // Cancelled before anything left.
     let inv5 = invoice(&mut ceo, &base, &customer, "100").await;
     let c5 = id(&acc
@@ -898,6 +926,25 @@ async fn direct_debits_through_the_bank() {
     assert_eq!(list[0]["instalments"][0]["status"], "pending", "readable, as it was: {list}");
     let c = acc.ok("POST", &format!("{collections}/{c9}/status"), None).await;
     assert_eq!(c["instalments"][0]["status"], "pending", "asked again");
+    // Rotated while the bank answers a send: the answer is not kept, yet the collection knows it paused the invoice's
+    // reminders, and they go on once the debit comes back unpaid.
+    let inv13 = invoice(&mut ceo, &base, &customer, "100").await;
+    let own13 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
+    let one = json!({ "invoice_id": inv13, "mandate_id": own13, "instalments": [{ "date": day(0), "amount": "105" }] });
+    let c13 = id(&ceo.ok("POST", &collections, Some(one)).await);
+    let (mut owner, rotate) = (ceo.clone(), format!("{base}/rotate-key"));
+    meanwhile(&fake, "/v1/direct_debits/collections", async move {
+        assert_eq!(owner.call("POST", &rotate, None).await.0, StatusCode::OK);
+    });
+    ceo.call("POST", &format!("{collections}/{c13}/send"), Some(json!({ "live": false }))).await;
+    let doc = acc.ok("GET", &format!("{base}/invoices/{inv13}"), None).await;
+    assert!(doc["dunning_pause"]["reason"].as_str().unwrap().starts_with("Direct debit in progress"), "{doc}");
+    let k13 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
+    fake.lock().unwrap().held.insert(k13, "bounced");
+    let c = acc.ok("POST", &format!("{collections}/{c13}/status"), None).await;
+    assert_eq!(c["instalments"][0]["status"], "bounced", "{c}");
+    let doc = acc.ok("GET", &format!("{base}/invoices/{inv13}"), None).await;
+    assert_eq!(doc["dunning_pause"], Value::Null, "its reminders go on: {doc}");
     // A mandate's answer written while a rotation re-seals it: refused once the rotation commits, never sealed with
     // the old key over the new one.
     let form = ceo.ok("POST", &format!("{base}/files"), Some(json!({ "filename": "mandate.png", "file": PNG }))).await;
@@ -982,6 +1029,27 @@ async fn direct_debits_through_the_bank() {
     fake.lock().unwrap().off = false;
     ceo.ok("POST", &format!("{feeds}/{feed}/accounts"), None).await;
     assert_eq!(acc.ok("GET", &dd, None).await["accounts"].as_array().unwrap().len(), 1, "offered again");
+
+    // --- The collection account moved to another bank's connection: the mandates registered with this one are not
+    // offered for a collection, nor taken -------------------------------------------------------------------------------
+    let connect = json!({ "provider": "ddlive", "credentials": { "client_id": "c3" } });
+    let feed3 = id(&ceo.ok("POST", &feeds, Some(connect)).await);
+    ceo.ok("POST", &format!("{feeds}/{feed3}/accounts"), None).await;
+    ceo.ok("PUT", &format!("{feeds}/{feed3}/mapping"), Some(json!({ "mapping": { "ext-aed": other } }))).await;
+    let collectable = async |b: &mut Browser| -> Value {
+        let list = b.ok("GET", &format!("{mandates}?customer_id={customer}"), None).await;
+        list.as_array().unwrap().iter().find(|m| m["id"] == mid.as_str()).unwrap()["collectable"].clone()
+    };
+    assert_eq!(collectable(&mut acc).await, json!(true));
+    adm.ok("PUT", &settings, Some(json!({ "enabled": true, "account_id": other }))).await;
+    assert_eq!(collectable(&mut acc).await, json!(false), "registered with another bank");
+    let inv14 = invoice(&mut ceo, &base, &customer, "100").await;
+    let elsewhere =
+        json!({ "invoice_id": inv14, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": "105" }] });
+    let (s, e) = acc.call("POST", &collections, Some(elsewhere)).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("mandate_not_active")), "{e}");
+    adm.ok("PUT", &settings, Some(json!({ "enabled": true, "account_id": main }))).await;
+    assert_eq!(ceo.call("DELETE", &format!("{feeds}/{feed3}"), None).await.0, StatusCode::NO_CONTENT);
 
     // --- Another company sees none of it --------------------------------------------------------------------------------
     let mut eve = Browser::new(&app);

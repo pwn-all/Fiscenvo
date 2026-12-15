@@ -115,6 +115,10 @@ fn mode_changed() -> AppError {
     AppError::conflict("bank_mode_changed", "The connection's mode changed: review and confirm again")
 }
 
+fn not_here() -> AppError {
+    AppError::conflict("mandate_not_active", "The customer's mandate is not active at this bank")
+}
+
 fn busy() -> AppError {
     AppError::conflict("sync_running", "Another collection under this mandate is being sent; try again in a moment")
 }
@@ -476,8 +480,16 @@ async fn list_mandates(
     .bind(customer)
     .fetch_all(&st.db)
     .await?;
-    let list: Vec<Value> =
-        rows.iter().map(|r| decode_mandate(&ctx, r).map(|m| mandate_json(&m))).collect::<AppResult<_>>()?;
+    // Whether each collects through the collection account's connection now (`usable`): the invoice offers those only.
+    let r = route(&st, &ctx, &settings(&st, &ctx).await?).await?;
+    let today = invoices::today();
+    let mut list = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let m = decode_mandate(&ctx, row)?;
+        let mut j = mandate_json(&m);
+        j["collectable"] = json!(r.as_ref().is_some_and(|r| usable(&m, r, today).is_some()));
+        list.push(j);
+    }
     Ok(Json(json!(list)))
 }
 
@@ -798,7 +810,8 @@ struct CollectionData {
     provider: Option<String>,
     sandbox: Option<bool>,
     instalments: Vec<Instalment>,
-    /// It paused the invoice's payment reminders (lifted once a debit came back unpaid, or at the end).
+    /// It paused the invoice's payment reminders (lifted once a debit came back unpaid, or at the end); kept before it
+    /// pauses them, so a save lost later never leaves them paused for good (`resume` lifts only its own pause).
     paused: bool,
     sent_by_name: Option<String>,
     checked_at: Option<String>,
@@ -1027,6 +1040,11 @@ async fn create_collection(
     if m.data.currency != inv.doc.input.currency {
         return Err(AppError::field("mandate_id", "other_currency"));
     }
+    // Collected through the collection account's connection, as `send` does: a mandate of another bank or mode never is.
+    let r = route(&st, &ctx, &s).await?.ok_or_else(no_route)?;
+    if usable(&m, &r, invoices::today()).is_none() {
+        return Err(not_here());
+    }
     let account_currency =
         crate::bank::account_names(&st, &ctx).await?.into_iter().find(|a| a.0 == account).map(|a| a.2);
     if account_currency.as_deref() != Some(inv.doc.input.currency.as_str()) {
@@ -1175,17 +1193,16 @@ fn take(i: &mut Instalment, v: &Value, waited: bool) {
 }
 
 /// Stops the invoice's payment reminders while the bank collects it, unless something else paused them already.
-async fn pause(st: &AppState, ctx: &CompanyCtx, c: &mut Collection) -> AppResult<()> {
+async fn pause(st: &AppState, ctx: &CompanyCtx, c: &Collection) -> AppResult<()> {
     let mut s = invoices::load(st, ctx, c.invoice_id).await?;
     if s.doc.dunning_pause.is_none() {
         s.doc.dunning_pause = Some(DunningPause { until: None, reason: Some(PAUSE_REASON.into()) });
         invoices::save(st, ctx, &mut s).await?;
-        c.data.paused = true;
     }
     Ok(())
 }
 
-/// Lets the invoice's payment reminders go on, unless a member changed the pause since.
+/// Lets the invoice's payment reminders go on, unless a member changed the pause since (or it is not this one's).
 async fn resume(st: &AppState, ctx: &CompanyCtx, c: &mut Collection) -> AppResult<()> {
     if !c.data.paused {
         return Ok(());
@@ -1204,14 +1221,29 @@ async fn resume(st: &AppState, ctx: &CompanyCtx, c: &mut Collection) -> AppResul
 /// The checks hold for the version the payment is written on: a payment recorded meanwhile (its bank line matched by
 /// hand) fails the write, and they run again.
 async fn record(st: &AppState, ctx: &CompanyCtx, c: &Collection, i: &Instalment) -> AppResult<Uuid> {
-    let reference = format!("DD {}", i.reference.as_deref().unwrap_or(&i.key[..16]));
+    let reference = own_reference(i);
+    // The invoice's other instalments, of this collection as it stands and of its earlier ones: their payments are
+    // theirs, whatever a member typed as a reference.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLLECTION_COLUMNS} FROM dd_collections WHERE company_id = $1 AND invoice_id = $2 AND id <> $3"
+    )))
+    .bind(ctx.id)
+    .bind(c.invoice_id)
+    .bind(c.id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut others = c.data.instalments.clone();
+    for r in &rows {
+        others.extend(decode_collection(ctx, r)?.data.instalments);
+    }
+    others.retain(|o| o.key != i.key);
     for _ in 0..3 {
         let s = invoices::load(st, ctx, c.invoice_id).await?;
         if let Some(p) = s.doc.payments.iter().find(|p| p.reference.as_deref() == Some(reference.as_str())) {
             return Ok(p.id);
         }
         // Its bank line matched to the invoice by hand before the bank's answer came: recorded already, not twice.
-        if already_recorded(&s.doc.payments, i) {
+        if already_recorded(&s.doc.payments, i, &others) {
             return Err(AppError::conflict(
                 "already_recorded",
                 "A payment of this amount was recorded since it was sent",
@@ -1248,14 +1280,24 @@ async fn record(st: &AppState, ctx: &CompanyCtx, c: &Collection, i: &Instalment)
     Err(changed())
 }
 
-/// A payment of the instalment's amount recorded on the invoice since it was sent, other than a direct debit's: most
-/// likely its own bank line, matched by hand. Left to a member rather than recorded twice.
-fn already_recorded(payments: &[invoices::Payment], i: &Instalment) -> bool {
-    let sent = i.sent_at.as_deref().and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok()).map(|t| t.date());
+/// The reference of the payment `record` writes for an instalment.
+fn own_reference(i: &Instalment) -> String {
+    format!("DD {}", i.reference.as_deref().unwrap_or(&i.key[..16]))
+}
+
+/// A payment of the instalment's amount recorded on the invoice since it was sent, other than one the invoice's `others`
+/// instalments recorded (by its id, or by their own reference before the id was kept): most likely its own bank line,
+/// matched by hand (its reference is the bank's, which may well start with "DD "). Left to a member rather than recorded
+/// twice.
+fn already_recorded(payments: &[invoices::Payment], i: &Instalment, others: &[Instalment]) -> bool {
+    let sent = i.went_on(); // the UAE day, as payments are dated (not the UTC day of its time)
+    let theirs = |p: &invoices::Payment| {
+        others.iter().any(|o| o.payment_id == Some(p.id) || p.reference.as_deref() == Some(own_reference(o).as_str()))
+    };
     payments.iter().any(|p| {
         p.amount == i.amount
             && p.applied_with.is_none()
-            && !p.reference.as_deref().is_some_and(|r| r.starts_with("DD "))
+            && !theirs(p)
             && sent.is_some_and(|d| v::parse_date(&p.date).is_some_and(|on| on >= d))
     })
 }
@@ -1365,9 +1407,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
     }
     let m = load_mandate(st, ctx, c.mandate_id).await?;
     let today = due_day(st);
-    let Some(mandate) = usable(&m, route, today) else {
-        return Err(AppError::conflict("mandate_not_active", "The customer's mandate is not active at this bank"));
-    };
+    let Some(mandate) = usable(&m, route, today) else { return Err(not_here()) };
     let last = last_debit(st, ctx, c.mandate_id).await?;
     let due: Vec<usize> = next_due(&c.data.instalments, last, &m.data.frequency, today).into_iter().collect();
     if due.is_empty() {
@@ -1400,8 +1440,12 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
         // Each is stored `unknown`, with its own time, just before it leaves: an answer that never comes leaves it
         // `unknown`, never `scheduled`, and one not sent yet is never taken for one the bank did not receive.
         let was = c.data.instalments[n].clone();
+        let pausing = went == 0
+            && !c.data.paused
+            && !c.data.instalments.iter().any(|i| matches!(i.status.as_str(), "bounced" | "rejected"));
         let i = &mut c.data.instalments[n];
         (i.status, i.sent_at, i.sent_on) = ("unknown".into(), Some(now()), Some(today.to_string()));
+        c.data.paused |= pausing;
         if let Err(e) = save_collection(st, ctx, &mut c).await {
             if went == 0 {
                 return Err(e);
@@ -1410,11 +1454,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
             failure = Some(e);
             break;
         }
-        if went == 0
-            && !c.data.paused
-            && !c.data.instalments.iter().any(|i| matches!(i.status.as_str(), "bounced" | "rejected"))
-            && let Err(e) = pause(st, ctx, &mut c).await
-        {
+        if pausing && let Err(e) = pause(st, ctx, &c).await {
             tracing::warn!("direct debit {id}: reminders not paused: {e:?}");
         }
         went += 1;
@@ -1483,11 +1523,7 @@ async fn check_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRout
             continue;
         }
         let waited = older_than(&i.sent_at, NOT_SENT_AFTER);
-        let sent_on = i
-            .sent_at
-            .as_deref()
-            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
-            .map_or_else(invoices::today, |t| t.date());
+        let sent_on = i.went_on().unwrap_or_else(invoices::today);
         let body = json!({ "idempotency_key": i.key, "mandate": mandate, "sent_on": sent_on.to_string(),
                            "reference": i.reference });
         match bankfeeds::call_locked(st, ctx, route.feed, FEATURE, "direct_debits/collections/status", body).await {
@@ -1890,10 +1926,26 @@ mod tests {
             reverse_settlement: false,
             voucher: None,
         };
-        assert!(already_recorded(&[pay("2026-12-16", "250", Some("BANK LINE"))], &i), "its bank line, matched by hand");
-        assert!(!already_recorded(&[pay("2026-12-14", "250", None)], &i), "paid before it was sent");
-        assert!(!already_recorded(&[pay("2026-12-16", "250.01", None)], &i), "another amount");
-        assert!(!already_recorded(&[pay("2026-12-16", "250", Some("DD COL-7"))], &i), "another debit's");
+        let mut other = instalment("paid");
+        (other.key, other.reference) = ("b".repeat(32), Some("COL-7".into()));
+        let others = [other.clone()];
+        let line = Some("BANK LINE");
+        assert!(already_recorded(&[pay("2026-12-16", "250", line)], &i, &others), "its bank line, matched by hand");
+        assert!(!already_recorded(&[pay("2026-12-14", "250", None)], &i, &others), "paid before it was sent");
+        assert!(!already_recorded(&[pay("2026-12-16", "250.01", None)], &i, &others), "another amount");
+        assert!(!already_recorded(&[pay("2026-12-16", "250", Some("DD COL-7"))], &i, &others), "another debit's");
+        // The bank's own reference of its line, matched by hand, starts the way a debit's payment does.
+        let by_hand = Some("DD COL-8 · 0193b4c2-0000-7000-8000-000000000001");
+        assert!(already_recorded(&[pay("2026-12-16", "250", by_hand)], &i, &others), "a bank line, not a debit's");
+        other.payment_id = Some(Uuid::from_u128(7));
+        let mut kept = pay("2026-12-16", "250", Some("typed by hand"));
+        kept.id = Uuid::from_u128(7);
+        assert!(!already_recorded(&[kept], &i, &[other]), "another debit's, by its id");
+        // Sent at 01:00 in the UAE, 21:00 UTC the day before: a payment of that day before is not its bank line.
+        let mut early = instalment("paid");
+        early.sent_at = Some("2026-12-14T21:00:00Z".into());
+        assert!(!already_recorded(&[pay("2026-12-14", "250", None)], &early, &[]), "yesterday's payment");
+        assert!(already_recorded(&[pay("2026-12-15", "250", None)], &early, &[]), "the UAE day it was sent");
     }
 
     #[test]

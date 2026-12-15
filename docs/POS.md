@@ -339,7 +339,8 @@ A customer chosen at the till earns `earn` points per AED it paid otherwise than
 down) and pays with them as a tender (`{ method: "loyalty", amount }`, AED), each point worth `value` AED. The walk-in
 customer neither earns nor pays with points, nor does an offline sale (points are checked online, `422 payments:
 invalid`); spending more than the customer has is `422 payments: loyalty_balance`, checked under a lock of the
-customer so two tills never spend the same points.
+customer so two tills never spend the same points; the points of every sale not issued yet count as spent, also of one
+that waited for its register while later sales were counted.
 
 - **Derived, never stored twice.** Points are frozen on the sale's till record (earned, redeemed, the value of a
   point then) and a customer's balance is worked out from its issued POS documents: sending the same sale again
@@ -350,7 +351,9 @@ customer so two tills never spend the same points.
   per company), moved on by the read that counts them (the sale's own transaction when a till redeems points) and
   re-sealed by a key rotation; nothing decrypted stays in the server's memory between requests. An issued sale or
   refund never changes, so the checkpoint holds; when it is missing, unreadable or out of step with the documents (one
-  gone), every document is counted again. It is left out of backups and counted again after a restore.
+  gone), every document is counted again. It is left out of backups and counted again after a restore. Writing it
+  never waits: not for another writer, nor for a sign-off or a filing holding the company exclusively while it reads
+  the ledger (the checkpoint then moves on at the next read).
 - **Refunds.** A refund takes back the points its share of the sale earned, never more than the sale earned less
   earlier refunds, nor more than the customer has left (points spent already stay spent). A sale to a named customer
   can be refunded **as points** (`method: "loyalty"`): the amount comes back as points at the value of a point.

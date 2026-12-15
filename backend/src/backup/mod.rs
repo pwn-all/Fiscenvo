@@ -1042,6 +1042,16 @@ async fn apply_rows(
                 if has_company {
                     row.insert("company_id".into(), json!(ctx.id));
                 }
+                // A send's customer (its timeline) purged after the send (backups made before `trash::purge` cleared
+                // it): the send stays, its document reference is checked below.
+                if table == "sales_emails" && row.get("customer_id").is_some_and(|v| !v.is_null() && !ours(v)) {
+                    row.insert("customer_id".into(), Value::Null);
+                }
+                // A mandate of a backup made before migration 0316: its signed form's id is read out of the sealed
+                // record at the next visit (`direct_debits::index_forms`), and its trash is kept until then.
+                if table == "dd_mandates" {
+                    row.entry("form_indexed").or_insert(json!(false));
+                }
                 for c in &refs {
                     if row.get(*c).is_some_and(|v| !v.is_null() && !ours(v)) {
                         return Err(Refusal { code: "invalid_record", detail: name.clone() }.into());

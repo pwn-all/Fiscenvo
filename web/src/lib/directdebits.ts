@@ -28,6 +28,8 @@ export type Mandate = {
 	checked_at: string | null;
 	by_name: string;
 	created_at: string;
+	/** Active at the bank of the collection account's connection, in its mode: a collection may use it. */
+	collectable: boolean;
 };
 
 export type Instalment = {

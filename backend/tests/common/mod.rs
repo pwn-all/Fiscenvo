@@ -489,6 +489,27 @@ pub async fn wait_blocked(db: &sqlx::PgPool, n: i64, needle: &str) {
     panic!("{n} sessions never blocked on {needle:?}");
 }
 
+/// Waits until `n` sessions wait for a lock the session `holder` (its backend pid) holds, directly or queued behind
+/// another such waiter: unlike `wait_blocked`, blind to other tests blocked on the same statements.
+pub async fn wait_behind(db: &sqlx::PgPool, holder: i32, n: i64) {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "WITH RECURSIVE behind(pid) AS (SELECT a.pid FROM pg_stat_activity a WHERE $1 = ANY(pg_blocking_pids(a.pid)) \
+             UNION SELECT a.pid FROM pg_stat_activity a, behind b WHERE b.pid = ANY(pg_blocking_pids(a.pid))) \
+             SELECT count(*) FROM behind",
+        )
+        .bind(holder)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{n} sessions never waited behind {holder}");
+}
+
 /// Raw messages of a fake IMAP mailbox; a message's UID is its position + 1.
 pub type Mails = Arc<Mutex<Vec<Vec<u8>>>>;
 

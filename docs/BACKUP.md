@@ -124,7 +124,7 @@ and refuses with a reason:
 | Every entry decrypts (AE-2 authentication code) and has the listed size and SHA-256 | `entry_altered` (with the entry name) |
 | The backup's schema is not newer than this server's | `newer_version` |
 | Sales documents are what the app stores: each row's kind is its document's, only issued documents carry payments, payments are dated and in cents. A negative amount must reverse a previous receipt on the same invoice and match the cheque register and return date, or, a card chargeback, take back no more than a Stripe receipt of the same payment intent holds (a file re-signed by someone holding the password still passes the checks above) | `invalid_record` (with the entry name) |
-| While restoring: every row gets a new id, and a reference to another record (a foreign key, the invoice or quote of a sent-email log, whose reminder stages are unique across companies, and that log's customer) points to a record of this backup, never to one of another company | `invalid_record` (with the entry name) |
+| While restoring: every row gets a new id, and a reference to another record (a foreign key, the invoice or quote of a sent-email log, whose reminder stages are unique across companies) points to a record of this backup, never to one of another company. A sent-email log's customer (its timeline) that is not one of the backup's is left empty rather than refused (one purged from the trash after an invoice's reminder named it, in backups made before the purge cleared it): it never names another company's record | `invalid_record` (with the entry name) |
 
 Whoever picks a backup password can sign a file, so the restore trusts nothing in it beyond the checks: every
 row's `company_id` is set to the restoring company whatever the file says, and the columns a backup leaves
@@ -148,7 +148,9 @@ returns, refuses them).
    virtual account whose key was its row id keeps the old id as its key, so after connecting the bank again it is
    asked about, and sent again, as the same instruction. As the audit log stays behind, a supplier payment batch
    or a pay run restored without a record of its downloaded bank or WPS file counts as downloaded: it is not sent
-   through the bank as well.
+   through the bank as well. A direct-debit mandate from a backup made before mandates kept their signed form's id
+   beside the record (migration 0316) has the form read out of its sealed record at the next visit of a member;
+   until then nothing in that company's trash is purged, so the payer's signed form is never lost.
 
 For full backups made before bills had separate payments, the restore date in Dubai is the cutoff used by
 migration 0100. A planned transfer due after the purchase and still to come becomes the bill’s due date.

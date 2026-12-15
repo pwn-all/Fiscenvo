@@ -1,8 +1,9 @@
 <script lang="ts">
 	// A run's salaries paid through the bank (owners and admins; docs/PAYROLL.md "Through the bank"): sending the
 	// approved run's WPS file after a confirmation that says whether the bank is its test environment or live,
-	// then what the bank did with it. Hidden when the bank connection does not take salary files.
-	import { post } from '#lib/api.ts';
+	// then what the bank did with it. A run's file stays shown with its checks whatever the settings say now; a new one
+	// is offered only while the chosen connection takes salary files.
+	import { ApiError, post } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { uaeToday } from '#lib/dates.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
@@ -28,6 +29,9 @@
 	);
 	const tone = { unknown: 'warn', processing: 'info', completed: 'ok', partial: 'warn', rejected: 'danger' } as const;
 
+	// What the confirmation named: the file sent again, or the account of a new one (the server refuses either once
+	// changed, so a stale dialog never sends something else).
+	let confirmed = $state<{ file_id: string | null; account: string | null }>({ file_id: null, account: null });
 	let confirming = $state(false);
 	let checked = $state(false);
 	let valueDate = $state(uaeToday());
@@ -35,6 +39,7 @@
 	let busy = $state('');
 
 	function ask() {
+		confirmed = resend && file ? { file_id: file.id, account: null } : { file_id: null, account: bank.settings.account ?? null };
 		checked = false;
 		valueDate = uaeToday();
 		errs = {};
@@ -45,7 +50,7 @@
 		busy = 'send';
 		errs = {};
 		try {
-			const f = await post<BankFile>(`${url}/submit`, { value_date: valueDate, mode: sandbox ? 'sandbox' : 'live' });
+			const f = await post<BankFile>(`${url}/submit`, { value_date: valueDate, mode: sandbox ? 'sandbox' : 'live', ...confirmed });
 			onchange(f);
 			confirming = false;
 			if (f.status === 'rejected') toast(tc('pbk.st', f.status), 'err');
@@ -53,6 +58,10 @@
 		} catch (e) {
 			errs = fieldErrors(e);
 			toastError(e);
+			if (e instanceof ApiError && e.error === 'bank_file_changed') {
+				confirming = false;
+				post<BankFile>(`${url}/status`, {}).then(onchange, () => {}); // the run's file as it is now
+			}
 		} finally {
 			busy = '';
 		}
@@ -73,7 +82,7 @@
 	}
 </script>
 
-{#if offered && (run.status === 'approved' || file)}
+{#if file || (offered && run.status === 'approved')}
 	<section class="card soft stack tight" aria-labelledby="pbk-run">
 		<div class="row between wrap">
 			<span id="pbk-run" class="section-title">{t('pbk.run_title')}</span>
@@ -83,7 +92,7 @@
 			<p class="small muted">{t('pbk.not_set_up')}</p>
 		{:else if run.sif_at && (!file || file.status === 'rejected')}
 			<p class="small">{t('pbk.sif_downloaded', { date: dateTime(run.sif_at) })}</p>
-		{:else if !file || (file.status === 'rejected' && run.status === 'approved')}
+		{:else if ready && (!file || (file.status === 'rejected' && run.status === 'approved'))}
 			{#if file}
 				<p class="small">{t('pbk.rejected_hint')}{#if file.code}{' · '}{t('pbk.code', { code: file.code })}{/if}</p>
 			{/if}
@@ -91,7 +100,7 @@
 				<p class="small muted grow">{t('pbk.run_intro', { account })}</p>
 				<button class="btn primary" onclick={ask} disabled={!!busy}><Icon name="send" size={18} />{file ? t('pbk.new_file') : t('pbk.send')}</button>
 			</div>
-		{:else}
+		{:else if file}
 			<p class="small">
 				{t('pbk.sent', { date: dateTime(file.sent_at), name: file.by })}{#if file.reference}{' · '}<span dir="ltr">{t('pbk.reference', { reference: file.reference })}</span>{/if}
 				· {t('pbk.value_date')}: {date(file.value_date)} · <span class="badge {file.sandbox ? 'info' : 'warn'}">{file.sandbox ? t('pbk.sandbox') : t('pbk.live')}</span>
