@@ -138,8 +138,8 @@ struct QuoteDoc {
     converted_at: Option<String>,
 }
 
-struct Quote {
-    id: Uuid,
+pub(crate) struct Quote {
+    pub(crate) id: Uuid,
     number: String,
     status: String,
     invoice_id: Option<Uuid>,
@@ -329,6 +329,18 @@ async fn checked_quote_input(st: &AppState, ctx: &CompanyCtx, mut input: Invoice
 }
 
 pub async fn insert_quote(st: &AppState, ctx: &CompanyCtx, input: InvoiceInput) -> AppResult<Value> {
+    let (q, tx) = insert_quote_tx(st, ctx, input).await?;
+    tx.commit().await?;
+    quote_inserted(st, ctx, &q).await;
+    quote_json(st, ctx, &q).await
+}
+
+/// Keep the number, draft and any source link in one transaction.
+pub(crate) async fn insert_quote_tx(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    input: InvoiceInput,
+) -> AppResult<(Quote, sqlx::Transaction<'static, sqlx::Postgres>)> {
     ctx.require(Role::Accountant)?;
     let mut input = checked_quote_input(st, ctx, input).await?;
     crate::custom_fields::check(st, ctx, "quote", None, &mut input.custom_fields).await?;
@@ -351,10 +363,6 @@ pub async fn insert_quote(st: &AppState, ctx: &CompanyCtx, input: InvoiceInput) 
     .bind(seal_doc(&ctx.dek, "quotes", id, &doc))
     .fetch_one(&mut *tx)
     .await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "quote.created", json!({ "quote_id": id, "number": number })).await;
-    let data = json!({ "object": "quote", "id": id, "number": number, "status": "draft" });
-    crate::webhooks::emit(st, ctx.id, "quote.created", data).await;
     let q = Quote {
         id,
         number,
@@ -364,7 +372,13 @@ pub async fn insert_quote(st: &AppState, ctx: &CompanyCtx, input: InvoiceInput) 
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     };
-    quote_json(st, ctx, &q).await
+    Ok((q, tx))
+}
+
+pub(crate) async fn quote_inserted(st: &AppState, ctx: &CompanyCtx, q: &Quote) {
+    ctx.audit(&st.db, "quote.created", json!({ "quote_id": q.id, "number": q.number })).await;
+    let data = json!({ "object": "quote", "id": q.id, "number": q.number, "status": "draft" });
+    crate::webhooks::emit(st, ctx.id, "quote.created", data).await;
 }
 
 async fn quote_json(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<Value> {

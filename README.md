@@ -543,6 +543,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - A **CRM** with a customer timeline (notes, calls, meetings and every quote, invoice and payment), deals
   on a pipeline with your own stages (Kanban, also right-to-left), and tasks due on a day or at a time
   ("call back in 5 hours") with an email reminder when they come due ([details](docs/CRM.md)).
+  Create a linked quote or draft invoice in the saved deal's currency.
 - A **notification bell** next to your avatar: your tasks due now and later today (done or snooze in one
   tap), licence renewal, low stock and tax deadlines, the most urgent first, with a toast and an optional
   browser alert when a task comes due ([details](docs/CRM.md#notification-bell)).

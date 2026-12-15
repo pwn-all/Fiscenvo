@@ -2178,6 +2178,7 @@ the other app's API ([CRM-IMPORT.md](CRM-IMPORT.md)). API tokens and messenger s
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
+| POST | `/api/companies/:cid/crm/deals/:id/document` | `{kind: "quote" \| "invoice", updated_at, currency, exchange_rate?}` | `{deal, document: {kind, id}}`. Use the saved deal's timestamp and currency. `409 deal_changed` on stale input |
 | GET | `/api/companies/:cid/crm/import` | – | `{apis, redirect_uri, current: {id, source, status} \| null, imported: {app: records}}` |
 | POST | `/api/companies/:cid/crm/import` | `{source, bundle, stages?, owners?, dry_run?}` or `{job, stages?, owners?, dry_run?}` | `{dry_run: true, report}` / `{dry_run: false, result: counts}`; `409 busy`, `409 import_not_ready` |
 | POST | `…/crm/import/connect` | `{source: "hubspot"\|"pipedrive"\|"freshsales"\|"bitrix24"\|"kommo"\|"salesforce", token?, host?, client_id?, client_secret?, sandbox?}` | `201 {id, status, authorize_url}` (Salesforce only); reading continues in the background. `422` per field; 20 per company per hour |

@@ -1,6 +1,8 @@
 //! CRM: pipeline stages and deals, notes and the customer timeline, tasks and their reminders, roles,
 //! private notes, encryption at rest, key rotation and the trash. Rules: docs/CRM.md.
 mod common;
+#[path = "scenarios/support.rs"]
+mod support;
 
 use axum::http::StatusCode;
 use common::{Browser, Inbox, fake_smtp, test_config, verify_email};
@@ -27,6 +29,75 @@ async fn member(app: &axum::Router, owner: &mut Browser, base: &str, inbox: &Inb
 
 fn types(timeline: &Value) -> Vec<String> {
     timeline.as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn quote_keeps_the_stage_won_while_allocating_its_number() {
+    let Some(mut co) = support::Co::start("Aisha", support::profile("Sales LLC", "المبيعات", "100123456700003")).await
+    else {
+        return;
+    };
+    let cust = co.owner.post(&co.p("customers"), json!({"kind":"individual","name":"Omar","address":{"street":"SZR","city":"Dubai","country":"AE","emirate":"DXB"}})).await;
+    let d = co.owner.post(&co.p("crm/deals"), json!({"title":"Design","customer_id":cust["id"],"value":"500"})).await;
+    let path = co.p(&format!("crm/deals/{}", support::id(&d)));
+    let mut lock = co.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM companies WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(co.cid.parse::<uuid::Uuid>().unwrap())
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut tab = co.owner.b.clone();
+    let (quote, won) = tokio::join!(
+        async {
+            tab.ok(
+                "POST",
+                &format!("{path}/document"),
+                Some(json!({"kind":"quote","updated_at":d["updated_at"],"currency":"AED"})),
+            )
+            .await
+        },
+        async {
+            common::wait_blocked(&co.db, 1, "UPDATE companies SET quote_seq").await;
+            let won = co.owner.post(&format!("{path}/stage"), json!({"stage":"won"})).await;
+            lock.commit().await.unwrap();
+            won
+        },
+    );
+    let current = co.owner.get(&path).await;
+    assert_eq!(current["stage"], "won");
+    assert_eq!(current["history"], won["history"]);
+    assert_eq!(current["quote_ids"], json!([quote["document"]["id"]]));
+}
+
+#[tokio::test]
+async fn deal_rate_requires_the_saved_currency_and_revision() {
+    let Some(mut co) = support::Co::start("Aisha", support::profile("Design LLC", "التصميم", "100123456700003")).await
+    else {
+        return;
+    };
+    let cust = co.owner.post(&co.p("customers"), json!({"kind":"individual","name":"Omar","address":{"street":"SZR","city":"Dubai","country":"AE","emirate":"DXB"}})).await;
+    let d = co
+        .owner
+        .post(
+            &co.p("crm/deals"),
+            json!({"stage":"won","title":"Design","customer_id":cust["id"],"value":"1000","currency":"USD"}),
+        )
+        .await;
+    let path = co.p(&format!("crm/deals/{}/document", support::id(&d)));
+    let mut req = json!({"kind":"invoice","exchange_rate":"4","currency":"EUR","updated_at":d["updated_at"]});
+    let err = co.owner.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &path, Some(req.clone())).await;
+    assert_eq!(err["fields"]["currency"], "invalid");
+    req["currency"] = json!("USD");
+    req["updated_at"] = Value::Null;
+    let err = co.owner.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &path, Some(req.clone())).await;
+    assert_eq!(err["fields"]["updated_at"], "required");
+    req["updated_at"] = d["updated_at"].clone();
+    req["exchange_rate"] = json!("3.6725");
+    let made = co.owner.post(&path, req.clone()).await;
+    let inv = co.owner.get(&co.p(&format!("invoices/{}", support::id(&made["document"])))).await;
+    assert_eq!(inv["currency"], "USD");
+    assert_eq!(inv["totals"]["lines"][0]["net_aed"], "3672.50");
+    co.owner.fails(StatusCode::CONFLICT, "POST", &path, Some(req)).await;
 }
 
 #[tokio::test]
@@ -118,14 +189,25 @@ async fn pipeline_notes_tasks_and_roles() {
     let (status, err) = ceo.call("PUT", &format!("{base}/crm/settings"), Some(json!({ "stages": fewer }))).await;
     assert_eq!((status, err["fields"]["stages"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("stage_in_use")));
     // Won: an invoice draft and a quote for the deal, linked to it.
-    let made =
-        ceo.ok("POST", &format!("{base}/crm/deals/{deal_id}/document"), Some(json!({ "kind": "invoice" }))).await;
+    let made = ceo
+        .ok(
+            "POST",
+            &format!("{base}/crm/deals/{deal_id}/document"),
+            Some(json!({ "kind": "invoice", "currency":"AED", "updated_at":won["updated_at"] })),
+        )
+        .await;
     let draft = ceo.ok("GET", &format!("{base}/invoices/{}", made["document"]["id"].as_str().unwrap()), None).await;
     assert_eq!(
         (draft["status"].as_str(), draft["totals"]["tax_inclusive"].as_str()),
         (Some("draft"), Some("50400.00"))
     );
-    let made = ceo.ok("POST", &format!("{base}/crm/deals/{deal_id}/document"), Some(json!({ "kind": "quote" }))).await;
+    let made = ceo
+        .ok(
+            "POST",
+            &format!("{base}/crm/deals/{deal_id}/document"),
+            Some(json!({ "kind": "quote", "currency":"AED", "updated_at":made["deal"]["updated_at"] })),
+        )
+        .await;
     assert_eq!(made["deal"]["quote_ids"].as_array().unwrap().len(), 1);
     assert_eq!(made["deal"]["invoice_ids"].as_array().unwrap().len(), 1);
     let won_list = ceo.ok("GET", &format!("{base}/crm/deals?stage=won"), None).await;

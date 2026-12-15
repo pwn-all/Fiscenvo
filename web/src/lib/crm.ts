@@ -27,6 +27,7 @@ export type Deal = {
 	closed_at: string | null;
 	history: { stage: string; at: string; by: string }[];
 	created_at: string;
+	updated_at: string;
 	/** Custom fields (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
 };

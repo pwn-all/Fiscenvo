@@ -37,6 +37,7 @@
 	const initial = () => {
 		const s = deal ? $state.snapshot(deal) : null;
 		return {
+			updated_at: s?.updated_at,
 			title: s?.title ?? '',
 			customer_id: s?.customer_id ?? customerId,
 			value: s?.value ?? '',
@@ -49,7 +50,10 @@
 			custom_fields: { ...(s?.custom_fields ?? {}) } as Record<string, unknown>
 		};
 	};
-	let d = $state(initial());
+	const saved = initial();
+	const original = JSON.stringify(saved);
+	let d = $state(saved);
+	const edited = $derived(JSON.stringify(d) !== original);
 	let rate = $state('');
 	let busy = $state(false);
 	let error = $state('');
@@ -82,11 +86,13 @@
 	}
 
 	async function createDocument(kind: 'quote' | 'invoice') {
-		if (!deal) return;
+		if (!deal || busy || edited) return;
 		busy = true;
 		try {
 			const res = await post<{ deal: Deal; document: { kind: string; id: string } }>(`/api/companies/${cid}/crm/deals/${deal.id}/document`, {
 				kind,
+				updated_at: d.updated_at,
+				currency: d.currency,
 				exchange_rate: d.currency !== 'AED' && rate.trim() ? rate.trim() : null
 			});
 			toast(t(kind === 'quote' ? 'crm.quote_created' : 'crm.invoice_created'));
@@ -158,14 +164,18 @@
 		{/if}
 		{#if deal.stage_kind === 'won' && canWrite() && deal.customer_id}
 			<section class="won stack tight">
-				<p class="small">{t('crm.won_hint')}</p>
-				{#if d.currency !== 'AED'}
-					<FxRate {cid} id="deal-rate" label={t('crm.exchange_rate')} currency={d.currency} bind:value={rate} error={errors.exchange_rate} />
+				{#if edited}
+					<p class="small" role="status" dir="auto">{t('crm.save_before_document')}</p>
+				{:else}
+					<p class="small">{t('crm.won_hint')}</p>
+					{#if d.currency !== 'AED'}
+						<FxRate {cid} id="deal-rate" label={t('crm.exchange_rate')} currency={d.currency} bind:value={rate} error={errors.exchange_rate} />
+					{/if}
+					<div class="row">
+						<button type="button" class="btn sm" disabled={busy} onclick={() => createDocument('quote')}><Icon name="clipboard" size={16} />{t('crm.create_quote')}</button>
+						<button type="button" class="btn sm" disabled={busy} onclick={() => createDocument('invoice')}><Icon name="file" size={16} />{t('crm.create_invoice')}</button>
+					</div>
 				{/if}
-				<div class="row">
-					<button type="button" class="btn sm" disabled={busy} onclick={() => createDocument('quote')}><Icon name="clipboard" size={16} />{t('crm.create_quote')}</button>
-					<button type="button" class="btn sm" disabled={busy} onclick={() => createDocument('invoice')}><Icon name="file" size={16} />{t('crm.create_invoice')}</button>
-				</div>
 			</section>
 		{/if}
 		{#if deal.quote_ids.length || deal.invoice_ids.length}

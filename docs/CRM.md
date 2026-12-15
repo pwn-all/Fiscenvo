@@ -40,7 +40,12 @@ deals are not converted.
 
 A won deal with a customer can become a **quote** or a **draft invoice** in one step
 (`POST /crm/deals/:id/document`): one line with the deal title and value, linked back to the deal.
-Foreign-currency deals need an `exchange_rate` for the invoice. Nothing is issued or sent.
+Save edits first. Send the deal's `updated_at` and `currency` with the request. An explicit
+`exchange_rate` is AED per unit of that currency and only applies to foreign currencies. Invoice
+drafts can also use the [rate service](FX-RATES.md) (VAT Decree-Law, Article 69). A stale version
+returns `409 deal_changed` and a currency mismatch returns `422`. The draft and its link commit
+together. A stage move during preparation is kept, and a change to the title, customer, amount or
+currency cancels the draft. Nothing is issued or sent.
 
 The board supports drag and drop and the keyboard: focus a card and use the arrow keys to move it to
 the next or previous stage (the arrows follow the reading direction, so in Arabic → moves backwards).
@@ -232,9 +237,9 @@ All paths are under `/api/companies/:cid`.
 | PUT | `/crm/settings` | `{stages, private_notes}` | same (admin) |
 | GET | `/crm/deals` | `?customer_id&stage` | `Deal[]` |
 | POST | `/crm/deals` | `{title, customer_id?, value?, currency?, expected_close?, owner_id?, stage?, probability?, notes?}` | `201 Deal` |
-| GET, PUT, DELETE | `/crm/deals/:id` | as POST | `Deal`, `204` (trash) |
+| GET, PUT, DELETE | `/crm/deals/:id` | as POST, plus `updated_at?` for optimistic concurrency | `Deal`, `204` (trash) |
 | POST | `/crm/deals/:id/stage` | `{stage}` | `Deal` |
-| POST | `/crm/deals/:id/document` | `{kind: "quote" \| "invoice", exchange_rate?}` | `{deal, document: {kind, id}}` |
+| POST | `/crm/deals/:id/document` | `{kind: "quote" \| "invoice", updated_at, currency, exchange_rate?}` | `{deal, document: {kind, id}}` |
 | POST | `/crm/notes` | `{customer_id?, deal_id?, kind?, text}` | `201 Note` |
 | PUT, DELETE | `/crm/notes/:id` | `{text, kind?}` | `Note`, `204` |
 | GET | `/crm/tasks` | `?scope=mine\|all&include_done&customer_id&deal_id` | `Task[]` |
