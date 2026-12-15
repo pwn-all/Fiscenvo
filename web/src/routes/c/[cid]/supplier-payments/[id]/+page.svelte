@@ -245,9 +245,9 @@
 						<h2>{t('bpay.title')}</h2>
 						<span class="badge {route.sandbox ? 'info' : 'danger'}">{route.sandbox ? t('bpay.sandbox') : t('bpay.live')}</span>
 					</div>
-					<p class="small muted">{t(batch.method === 'biller' ? 'bpay.intro_biller' : 'bpay.intro', { bank: route.provider_name })}</p>
 					{#if route.file_downloaded}<p class="alert small" role="status">{t('bpay.file_downloaded')}</p>
-					{:else if !route.enabled}<p class="small">{t('bpay.off_hint')} <a href="/c/{cid}/supplier-payments">{t('spay.settings')}</a></p>{/if}
+					{:else}<p class="small muted">{t(batch.method === 'biller' ? 'bpay.intro_biller' : 'bpay.intro', { bank: route.provider_name })}</p>{/if}
+					{#if !route.file_downloaded && !route.enabled}<p class="small">{t('bpay.off_hint')} <a href="/c/{cid}/supplier-payments">{t('spay.settings')}</a></p>{/if}
 				{/if}
 				{#if batch.method === 'biller' && batch.biller}
 					<h2>{t('bpay.biller_card')}</h2>
