@@ -281,6 +281,11 @@ pub fn corrected(kind: &str, figures: &Value, rows: &[Row]) -> Value {
             // Corporate Tax: taxable income corrected, the tax by `corporate_tax::tax_impact` from the filed result.
             let delta: Decimal = rows.iter().filter(|r| r.box_id == "taxable_income").map(|r| r.amount).sum();
             use crate::corporate_tax as ct;
+            // The filed return's lines 1-26 are not the corrected one's: the disclosure changes Taxable Income as one
+            // figure, not the lines that make it up.
+            if let Some(o) = out.as_object_mut() {
+                o.remove("tax_summary");
+            }
             let income = round2(num(&figures["taxable_income"]) + delta);
             out["taxable_income"] = json!(income);
             if let Ok(mut r) = ct::Result::deserialize(&figures["ct_result"]) {
@@ -721,6 +726,18 @@ async fn submit(
     filings::ensure_unlocked(&st.db, ctx.id, on).await?;
     // Serialize the read of the previous submission with the write of its successor.
     let mut tx = ctx.begin_exclusive(&st.db).await?;
+    // Each disclosure starts from the one submitted before it (`base`, by date): dated earlier, it would come first.
+    let last = load_all(&st, &ctx).await?.into_iter().rfind(|x| {
+        (&x.kind, x.period_start, x.status.as_str()) == (&d.kind, d.period_start, "submitted")
+            && (x.submitted_on, x.created_at) > (Some(on), d.created_at)
+    });
+    if let Some(x) = last {
+        let day = x.submitted_on.map(|x| x.to_string()).unwrap_or_default();
+        return Err(AppError::conflict(
+            "disclosure_order",
+            format!("A disclosure of this return was submitted on {day}: date this one on or after it"),
+        ));
+    }
     let (before, _, end) = base(&st, &ctx, &d).await?;
     let after = corrected(&d.kind, &before, &d.data.rows);
     let difference = round2(num(&after["payable"]) - num(&before["payable"]));
@@ -909,8 +926,11 @@ mod tests {
             payable: d("2250.00"),
             ..Default::default()
         });
+        let mut filed = filed;
+        filed["tax_summary"] = json!([{ "line": 23, "key": "taxable_income", "amount": "400000.00", "aed": "400000" }]);
         let first = corrected("ct", &filed, &ct_rows("-20000"));
         assert_eq!((first["tax_due"].as_str(), first["payable"].as_str()), (Some("450.00"), Some("450.00")));
+        assert!(first["tax_summary"].is_null(), "the filed lines 1-26 are not the corrected return's: {first}");
         let second = corrected("ct", &first, &ct_rows("-20000"));
         assert_eq!(
             (second["taxable_income"].as_str(), second["tax_due"].as_str(), second["payable"].as_str()),

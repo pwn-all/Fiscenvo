@@ -474,3 +474,66 @@ async fn virtual_accounts_through_the_bridge() {
     let (status, err) = again.call("POST", &format!("{gva}/refresh"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bank_not_supported")));
 }
+
+/// A virtual account whose opening's answer was lost, restored from a backup into another company: asked about (and
+/// closed) under the key the bank knows, the row's old id, so the bank never opens a second one.
+#[tokio::test]
+async fn restored_pending_virtual_account_keeps_its_key() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, fake) = fake_bridge(&db, true).await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("va-restore-{run}@falcon.ae"), pw).await;
+    let connect = async |ceo: &mut Browser, base: &str, main: &str| {
+        let feeds = format!("{base}/bank-feeds");
+        let feed =
+            ceo.ok("POST", &feeds, Some(json!({ "provider": "gulf" }))).await["id"].as_str().unwrap().to_string();
+        ceo.ok("POST", &format!("{feeds}/{feed}/accounts"), None).await;
+        ceo.ok("PUT", &format!("{feeds}/{feed}/mapping"), Some(json!({ "mapping": { "ext-aed": main } }))).await;
+    };
+    let base = company(&mut ceo, "Falcon Trading LLC").await;
+    let main = ceo
+        .ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Main", "opening_balance": "0" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    connect(&mut ceo, &base, &main).await;
+    let oasis = customer(&mut ceo, &base, "Oasis Retail").await;
+    fake.lock().unwrap().mode = "unavailable".into();
+    let pending = ceo
+        .ok("POST", &format!("{base}/customers/{oasis}/virtual-account"), Some(json!({ "bank_account_id": main })))
+        .await;
+    assert_eq!(pending["status"], "pending");
+    fake.lock().unwrap().mode = String::new();
+
+    let copy = company(&mut ceo, "Falcon Copy LLC").await;
+    common::backup_into(&mut ceo, &base, &copy, pw).await;
+    let accounts = ceo.ok("GET", &format!("{copy}/bank/accounts"), None).await;
+    let main2 = accounts["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "Main").unwrap()["id"].clone();
+    connect(&mut ceo, &copy, main2.as_str().unwrap()).await;
+    let customers = ceo.ok("GET", &format!("{copy}/customers"), None).await;
+    let oasis2 = customers.as_array().unwrap().iter().find(|c| c["name"] == "Oasis Retail").unwrap()["id"].clone();
+    let va = format!("{copy}/customers/{}/virtual-account", oasis2.as_str().unwrap());
+    let restored = ceo.ok("GET", &va, None).await["virtual_account"].clone();
+    assert_ne!(restored["id"], pending["id"], "a new row");
+    let open = ceo.ok("POST", &format!("{va}/refresh"), None).await;
+    assert_eq!((open["status"].as_str(), open["iban"].as_str()), (Some("active"), Some(IBAN)), "{open}");
+    {
+        let f = fake.lock().unwrap();
+        assert_eq!(f.received, [pending["id"].as_str().unwrap()], "opened once");
+        assert_eq!(f.calls.last().unwrap()["idempotency_key"], pending["id"], "asked under the key the bank knows");
+    }
+    ceo.ok("DELETE", &va, None).await;
+    let close = fake.lock().unwrap().calls.last().unwrap().clone();
+    assert_eq!(close["idempotency_key"], format!("{}:close", pending["id"].as_str().unwrap()));
+}

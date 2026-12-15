@@ -8,7 +8,8 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
-	import { atBank, dueTotal, plan, type DdCollection, type DdOverview, type Mandate, uaeToday } from '#lib/directdebits.ts';
+	import { atBank, debitCounts, dueTotal, plan, type DdCollection, type DdOverview, type Mandate } from '#lib/directdebits.ts';
+	import { uaeToday } from '#lib/dates.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
 
@@ -48,20 +49,36 @@
 
 	// --- Asking to collect -----------------------------------------------------------------------------------------
 	let asking = $state(false);
-	let f = $state({ mandate: '', how: 'once', count: '3', first: uaeToday() });
+	let mandateId = $state('');
+	let today = $state(uaeToday());
+	let first = $state('');
 	let errs = $state<Record<string, string>>({});
-	const instalments = $derived(f.how === 'once' ? plan(invoice.totals.due, 1, f.first) : plan(invoice.totals.due, Number(f.count), f.first));
+	const mandate = $derived(active.find((m) => m.id === mandateId));
+	const earliest = $derived(mandate && mandate.start_date > today ? mandate.start_date : today);
+	const counts = $derived(mandate ? debitCounts(invoice.totals.due, mandate) : []);
+	const monthly = $derived(counts.filter((n) => n > 1));
+	let how = $state('once');
+	let count = $state(1);
+	const instalments = $derived(mandate && first >= earliest ? plan(invoice.totals.due, how === 'once' ? 1 : count, first, mandate) : []);
+
+	function resetPlan() {
+		how = counts.includes(1) ? 'once' : 'plan';
+		count = monthly[0];
+		first = earliest;
+		errs = {};
+	}
 
 	function startAsk() {
-		f = { mandate: active[0]?.id ?? '', how: 'once', count: '3', first: uaeToday() };
-		errs = {};
+		today = uaeToday();
+		mandateId = active[0]?.id ?? '';
+		resetPlan();
 		asking = true;
 	}
 
 	async function request() {
 		busy = 'ask';
 		try {
-			await post(`${base}/collections`, { invoice_id: invoice.id, mandate_id: f.mandate, instalments });
+			await post(`${base}/collections`, { invoice_id: invoice.id, mandate_id: mandateId, instalments });
 			asking = false;
 			toast(t('ddb.requested_toast'));
 			await load();
@@ -181,19 +198,33 @@
 <Modal bind:open={asking} title={t('ddb.collect')}>
 	<div class="stack">
 		{#if active.length > 1}
-			<Field id="dd-mandate" label={t('ddb.mandate')} bind:value={f.mandate} error={errs.mandate_id} options={active.map((m) => ({ value: m.id, label: `${m.payer.name} · ${m.payer.iban}` }))} />
+			<Field id="dd-mandate" label={t('ddb.mandate')} bind:value={mandateId} oninput={resetPlan} error={errs.mandate_id} options={active.map((m) => ({ value: m.id, label: `${m.payer.name} · ${m.payer.iban}` }))} />
 		{/if}
-		<div class="tabs seg" role="radiogroup" aria-label={t('ddb.how')}>
-			{#each ['once', 'plan'] as h (h)}
-				<button type="button" role="radio" aria-checked={f.how === h} onclick={() => (f.how = h)}>{tc('ddb.how', h)}</button>
-			{/each}
-		</div>
-		<div class="grid2">
-			{#if f.how === 'plan'}
-				<Field id="dd-count" label={t('ddb.count')} bind:value={f.count} options={Array.from({ length: 23 }, (_, i) => ({ value: String(i + 2), label: String(i + 2) }))} />
+		{#if !counts.length}
+			<div class="alert warn small" role="status">
+				{#if mandate}
+					<strong>{t(mandate.amount_type === 'fixed' ? 'ddb.fixed_amount' : 'ddb.max_amount')} · {money(mandate.max_amount, mandate.currency)}</strong>
+					{#if mandate.min_amount}<br />{t('ddb.min_amount')} · {money(mandate.min_amount, mandate.currency)}{/if}
+					<br />
+				{/if}
+				{t('ddb.no_split')}
+			</div>
+		{:else}
+			<div class="tabs" role="tablist" aria-label={t('ddb.how')}>
+				{#each ['once', 'plan'] as h (h)}
+					<button type="button" role="tab" aria-selected={how === h} disabled={h === 'once' ? !counts.includes(1) : !monthly.length} onclick={() => (how = h)}>{tc('ddb.how', h)}</button>
+				{/each}
+			</div>
+			<div class="grid2">
+				{#if how === 'plan'}
+					<Field id="dd-count" label={t('ddb.count')} bind:value={count} options={monthly.map((n) => ({ value: n, label: String(n) }))} />
+				{/if}
+				<Field id="dd-first" label={t('ddb.first_date')} type="date" bind:value={first} min={earliest} max={mandate?.expiry_date ?? undefined} error={errs['instalments.0.date']} />
+			</div>
+			{#if !instalments.length}
+				<p class="alert warn small" role="status">{t('ddb.outside_dates')}</p>
 			{/if}
-			<Field id="dd-first" label={t('ddb.first_date')} type="date" bind:value={f.first} min={uaeToday()} error={errs['instalments.0.date']} />
-		</div>
+		{/if}
 		<ul class="list plain">
 			{#each instalments as i, n (n)}
 				<li class="row between inst">
@@ -208,7 +239,7 @@
 		{#if errs.instalments}<p class="small err" role="alert">{tc('v', errs.instalments)}</p>{/if}
 		<div class="row end">
 			<button class="btn ghost" type="button" onclick={() => (asking = false)}>{t('common.cancel')}</button>
-			<button class="btn primary" type="button" onclick={request} disabled={!!busy || !instalments.length || !f.mandate}>{t('ddb.request')}</button>
+			<button class="btn primary" type="button" onclick={request} disabled={!!busy || !instalments.length}>{t('ddb.request')}</button>
 		</div>
 	</div>
 </Modal>
@@ -256,6 +287,10 @@
 	}
 	.warn-text {
 		color: var(--warn);
+	}
+	.tabs button:disabled {
+		opacity: 0.55;
+		cursor: not-allowed;
 	}
 	.grid2 {
 		display: grid;

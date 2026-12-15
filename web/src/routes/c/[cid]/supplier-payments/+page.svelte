@@ -8,7 +8,8 @@
 	import { get, post, put } from '#lib/api.ts';
 	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, money, today } from '#lib/format.ts';
+	import { uaeToday } from '#lib/dates.ts';
+	import { addDays, date, money } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
 	import type { BankOverview } from '#lib/bank.ts';
 	import { CSV_FIELDS, bankTone, payeeOf, tone, type AmountDue, type BankOptions, type Batch, type Bill, type CsvColumn, type PaymentSettings, type Supplier } from '#lib/suppliers.ts';
@@ -49,7 +50,7 @@
 	// --- New batch -----------------------------------------------------------------------------------------
 	let open = $state(false);
 	let step = $state(1);
-	let form = $state({ account_id: '', execution_date: today(), due_by: today(), note: '', method: 'transfer' });
+	let form = $state({ account_id: '', execution_date: uaeToday(), due_by: uaeToday(), note: '', method: 'transfer' });
 	let bills = $state<Bill[] | null>(null);
 	let profiles = $state<Supplier[]>([]);
 	let accountReady = $state(true);
@@ -103,7 +104,8 @@
 	let busy = $state(false);
 
 	function start() {
-		form = { account_id: accounts[0]?.id ?? '', execution_date: today(), due_by: plusDays(14), note: '', method: 'transfer' };
+		const today = uaeToday();
+		form = { account_id: accounts[0]?.id ?? '', execution_date: today, due_by: addDays(today, 14), note: '', method: 'transfer' };
 		step = 1;
 		bills = null;
 		picked = [];
@@ -112,12 +114,6 @@
 		due = null;
 		open = true;
 		loadOptions();
-	}
-
-	function plusDays(n: number) {
-		const d = new Date(`${today()}T00:00:00Z`);
-		d.setUTCDate(d.getUTCDate() + n);
-		return d.toISOString().slice(0, 10);
 	}
 
 	async function loadBills() {
@@ -130,7 +126,7 @@
 			profiles = list.filter((s) => s.id);
 			bills = r.bills;
 			accountReady = r.account.ready;
-			picked = picked.filter((id) => r.bills.some((b) => b.id === id && b.ready));
+			picked = picked.filter((id) => r.bills.some((b) => b.id === id && usable(b)));
 		} catch (e) {
 			toastError(e);
 		}
@@ -366,7 +362,7 @@
 					</div>
 				{/if}
 				<div class="grid c2">
-					<Field id="pb-date" label={t('spay.execution')} type="date" bind:value={form.execution_date} hint={t('spay.execution_hint')} error={errors.execution_date} />
+					<Field id="pb-date" label={t('spay.execution')} type="date" bind:value={form.execution_date} min={uaeToday()} hint={t('spay.execution_hint')} error={errors.execution_date} />
 					<Field id="pb-due" label={t('spay.due_by')} type="date" bind:value={form.due_by} onblur={() => (bills = null)} />
 				</div>
 				<div class="row end"><button class="btn primary" onclick={() => go(2)} disabled={!form.account_id || !billerReady}>{t('common.next')}</button></div>

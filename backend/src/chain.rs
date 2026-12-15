@@ -95,7 +95,7 @@ impl Walk {
 /// Recomputes every entry's hash from its row (the payload function of migration 0210) and its link to the one before:
 /// a missing sequence number is a deleted entry, a hash that does not match the row an edited one, and a link to
 /// another hash an entry put back or inserted.
-async fn walk(db: &PgPool, table: &str, payload: &str, company: Uuid) -> AppResult<Walk> {
+async fn walk(db: &mut PgConnection, table: &str, payload: &str, company: Uuid) -> AppResult<Walk> {
     let sql = format!(
         "SELECT seq, prev_hash, hash, sha256(prev_hash || {payload}(t)) AS expect FROM {table} t \
          WHERE company_id = $1 AND seq IS NOT NULL ORDER BY seq"
@@ -129,13 +129,16 @@ type Latest = (String, i64, Option<Vec<u8>>);
 
 /// Each posted record against the last entry of it: still there, still readable with the company key, and the same
 /// plaintext. `(seq of that entry, kind, record, reason)`, in chain order.
-async fn contents(st: &AppState, ctx: &CompanyCtx) -> AppResult<(usize, Vec<(i64, String, String, &'static str)>)> {
+async fn contents(
+    db: &mut PgConnection,
+    ctx: &CompanyCtx,
+) -> AppResult<(usize, Vec<(i64, String, String, &'static str)>)> {
     let latest = sqlx::query(
         "SELECT DISTINCT ON (kind, record) kind, record, seq, content_sha256 FROM posting_chain \
          WHERE company_id = $1 AND seq IS NOT NULL ORDER BY kind, record, seq DESC",
     )
     .bind(ctx.id)
-    .fetch_all(&st.db)
+    .fetch_all(&mut *db)
     .await?;
     let mut by_kind: HashMap<String, Vec<Latest>> = HashMap::new();
     for r in &latest {
@@ -149,7 +152,7 @@ async fn contents(st: &AppState, ctx: &CompanyCtx) -> AppResult<(usize, Vec<(i64
             let stored: HashMap<String, (String, Vec<u8>)> = if kind == "filings" {
                 sqlx::query("SELECT kind, period_start, data FROM filings WHERE company_id = $1")
                     .bind(ctx.id)
-                    .fetch_all(&st.db)
+                    .fetch_all(&mut *db)
                     .await?
                     .into_iter()
                     .map(|r| {
@@ -164,7 +167,7 @@ async fn contents(st: &AppState, ctx: &CompanyCtx) -> AppResult<(usize, Vec<(i64
                 )))
                 .bind(ctx.id)
                 .bind(&ids)
-                .fetch_all(&st.db)
+                .fetch_all(&mut *db)
                 .await?
                 .into_iter()
                 .map(|r| {
@@ -204,7 +207,7 @@ struct IntegrityQuery {
 }
 
 /// Whether the entry `seq` of `table` still has the hash a file recorded, `None` when `anchor` is not `<seq>:<hex>`.
-async fn anchor(db: &PgPool, table: &str, company: Uuid, anchor: &str) -> AppResult<Option<Value>> {
+async fn anchor(db: &mut PgConnection, table: &str, company: Uuid, anchor: &str) -> AppResult<Option<Value>> {
     let Some((seq, hash)) = anchor.split_once(':').and_then(|(s, h)| {
         Some((s.parse::<i64>().ok().filter(|s| *s > 0)?, data_encoding::HEXLOWER_PERMISSIVE.decode(h.as_bytes()).ok()?))
     }) else {
@@ -228,16 +231,19 @@ async fn integrity(
     Query(q): Query<IntegrityQuery>,
 ) -> AppResult<Json<Value>> {
     ctx.require_audit_reader()?;
+    // A posting and its document commit together. Compare both as of the same instant.
+    let mut tx = ctx.snapshot(&st.db).await?;
     let mut anchors = serde_json::Map::new();
     for (chain, table, given) in [("audit", "audit_log", &q.audit), ("postings", "posting_chain", &q.postings)] {
         if let Some(given) = given.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-            let found = anchor(&st.db, table, ctx.id, given).await?;
+            let found = anchor(&mut tx, table, ctx.id, given).await?;
             anchors.insert(chain.into(), found.ok_or_else(|| AppError::field(chain, "invalid"))?);
         }
     }
-    let audit = walk(&st.db, "audit_log", "audit_chain_payload", ctx.id).await?;
-    let postings = walk(&st.db, "posting_chain", "posting_chain_payload", ctx.id).await?;
-    let (records, changed) = contents(&st, &ctx).await?;
+    let audit = walk(&mut tx, "audit_log", "audit_chain_payload", ctx.id).await?;
+    let postings = walk(&mut tx, "posting_chain", "posting_chain_payload", ctx.id).await?;
+    let (records, changed) = contents(&mut tx, &ctx).await?;
+    tx.commit().await?;
     let anchored = anchors.values().all(|a| a["matches"] == true);
     let ok = audit.broken.is_none() && postings.broken.is_none() && changed.is_empty() && anchored;
     let mut postings_out = postings.json();

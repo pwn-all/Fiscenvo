@@ -1228,6 +1228,9 @@ async fn bank_matches_recorded_receipts_and_other_currencies() {
         (Some("2026-12-04"), Some("1011"))
     );
     assert_eq!(balance(&mut ceo, &base, "2026-12-31", "1011").await, dec("1050.00"));
+    let moved_url = format!("{c_url}/payments/{}", moved["payments"][0]["id"].as_str().unwrap());
+    let (status, err) = ceo.call("DELETE", &moved_url, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("payment_linked")));
     ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("TT-77 OASIS RETAIL")), None).await;
     let back = ceo.ok("GET", &c_url, None).await;
     assert_eq!(
@@ -1237,6 +1240,14 @@ async fn bank_matches_recorded_receipts_and_other_currencies() {
     assert_eq!(balance(&mut ceo, &base, "2026-12-31", "1011").await, dec("0"));
     let tt = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", id("TT-77 OASIS RETAIL")), None).await;
     assert_eq!((tt[0]["kind"].as_str(), tt[0]["confidence"].as_str()), (Some("payment"), Some("high")), "{tt}");
+
+    // Between claim and the first line write, deletion must contend on the same payment.
+    let key = format!("bank-doc:{}", moved["payments"][0]["id"].as_str().unwrap());
+    let lease = fiscenvo::try_lock(&db, &key).await.unwrap().unwrap();
+    let (status, _) = ceo.call("DELETE", &moved_url, None).await;
+    lease.release().await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    ceo.ok("DELETE", &moved_url, None).await;
 
     // B063: a USD invoice paid in dirhams. Matched without its dollar amount: refused.
     let usd = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-01", "currency": "USD",
@@ -1750,13 +1761,19 @@ async fn bank_zero_rated_income_after_golive_needs_an_einvoice() {
         .unwrap_or_default();
     assert_eq!(flagged["refs"], json!([id("Z3")]), "{}", vat["checks"]);
     // Or the line becomes its invoice: issued, zero-rated, paid by the line, waiting for its e-invoice.
-    let r = ceo
-        .ok(
-            "POST",
-            &format!("{bank}/transactions/{}/invoice/issue", id("Z2")),
-            Some(json!({ "customer_id": customer["id"], "description": "Consulting for a client abroad" })),
-        )
-        .await;
+    let path = format!("{bank}/transactions/{}/invoice/issue", id("Z2"));
+    let body = json!({ "customer_id": customer["id"], "description": "Consulting for a client abroad" });
+    let mut tab = ceo.clone();
+    let (a, b) = tokio::join!(ceo.call("POST", &path, Some(body.clone())), tab.call("POST", &path, Some(body.clone())));
+    let (r, other) = if a.0 == StatusCode::OK { (a.1, b) } else { (b.1, a) };
+    assert_eq!(other.0, StatusCode::CONFLICT, "{}", other.1);
+    let invoices: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM invoices WHERE company_id = $1 AND number IS NOT NULL")
+            .bind(uuid::Uuid::parse_str(base.rsplit('/').next().unwrap()).unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(invoices, 1, "one bank receipt issues only one invoice");
     assert_eq!(r["transaction"]["status"], "matched", "{r}");
     let inv = ceo.ok("GET", &format!("{base}/invoices/{}", r["invoice_id"].as_str().unwrap()), None).await;
     assert_eq!(
@@ -1764,4 +1781,241 @@ async fn bank_zero_rated_income_after_golive_needs_an_einvoice() {
         (Some("issued"), Some("0.00"), Some("900.00"))
     );
     assert!(inv["einvoice_due"].is_string(), "queued for transmission: {inv}");
+    // Reset removes the receipt. A retry resumes the issued sale even when its match is missing.
+    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("Z2")), None).await;
+    let changed = json!({ "customer_id": customer["id"], "description": "Different service" });
+    let (status, err) = ceo.call("POST", &path, Some(changed)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")));
+    assert_eq!(ceo.ok("POST", &path, Some(body)).await["invoice_id"], r["invoice_id"]);
+}
+
+async fn bank_fixture(who: &str) -> Option<(sqlx::PgPool, Browser, String, Value, String)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (b, base, customer, acc) = falcon(&app, who).await;
+    Some((db, b, base, customer, acc))
+}
+
+#[tokio::test]
+async fn bank_claims_receipts_before_checking_other_matches() {
+    let Some((db, mut ceo, base, customer, acc)) = bank_fixture("claims").await else { return };
+    let lines =
+        statement(&mut ceo, &base, &acc, "05/12/2026;Transfer;A;;200.00\n06/12/2026;Transfer;B;;100.00\n").await;
+    let inv = issue(&mut ceo, &base, &customer).await;
+    let url = format!("{base}/invoices/{}/payments", inv["id"].as_str().unwrap());
+    let pay = json!({"method":"30","amount":"100","date":"2026-12-03"});
+    ceo.ok("POST", &url, Some(pay.clone())).await;
+    let paid = ceo.ok("POST", &url, Some(pay)).await;
+    let pid = |i: usize| paid["payments"][i]["id"].as_str().unwrap();
+    let link = |i| json!({"kind":"payment","id":inv["id"],"payment_id":pid(i)});
+    let path = |r: &str| format!("{base}/bank/transactions/{}/match", lines[r]["id"].as_str().unwrap());
+
+    // Pause A on its first payment until B finishes matching the second one.
+    let mut gate = db.begin().await.unwrap();
+    sqlx::query("INSERT INTO job_leases (key, until, owner) VALUES ($1, now(), gen_random_uuid())")
+        .bind(format!("bank-doc:{}", pid(0)))
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let mut tab = ceo.clone();
+    let a = path("A");
+    let ((status, err), ()) = tokio::join!(ceo.call("POST", &a, Some(json!({"links":[link(0),link(1)]}))), async {
+        common::wait_blocked(&db, 1, "INSERT INTO job_leases").await;
+        tab.ok("POST", &path("B"), Some(json!({"links":[link(1)]}))).await;
+        gate.rollback().await.unwrap();
+    });
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("already_reconciled")));
+    assert_eq!(balance(&mut ceo, &base, "2026-12-05", "1010").await, dec("100"));
+}
+
+#[tokio::test]
+async fn bank_reset_recovers_interrupted_bill_payment() {
+    let Some((db, mut ceo, base, _, acc)) = bank_fixture("interrupted").await else { return };
+    let lines = statement(&mut ceo, &base, &acc, "05/12/2026;Transfer;P;40.00;\n").await;
+    let line = lines["P"]["id"].as_str().unwrap();
+    let path = format!("{base}/bank/transactions/{line}");
+    let bill = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({
+                "date":"2026-12-01", "due_date":"2026-12-31","supplier_name":"Al Noor", "description":"Printing",
+                "category":"marketing","currency":"AED","net_amount":"100","vat_amount":"0","treatment":"out_of_scope"
+            })),
+        )
+        .await;
+    let id = bill["id"].as_str().unwrap();
+    let bill_path = format!("{base}/expenses/{id}");
+    let mut gate = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM expenses WHERE id=$1::uuid FOR UPDATE").bind(id).execute(&mut *gate).await.unwrap();
+    let body = json!({"links":[{"kind":"expense","id":id,"amount":"40"}]});
+    let matching = format!("{path}/match");
+    // Save the planned link, then simulate interruption just after committing the payment.
+    let (_, planned) = tokio::join!(ceo.ok("POST", &matching, Some(body.clone())), async {
+        common::wait_blocked(&db, 1, "FROM expenses WHERE").await;
+        let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM bank_transactions WHERE id=$1::uuid")
+            .bind(line)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        gate.rollback().await.unwrap();
+        data
+    });
+    sqlx::query("UPDATE bank_transactions SET data=$2 WHERE id=$1::uuid")
+        .bind(line)
+        .bind(planned)
+        .execute(&db)
+        .await
+        .unwrap();
+    ceo.ok("POST", &format!("{path}/reset"), None).await;
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["payments"], json!([]));
+    ceo.ok("POST", &matching, Some(body)).await;
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["open_balance"].as_str().map(dec), Some(dec("60")));
+}
+
+#[tokio::test]
+async fn bank_keeps_accounts_with_statement_history() {
+    let Some((_, mut ceo, base, _, acc)) = bank_fixture("history").await else { return };
+    statement(&mut ceo, &base, &acc, "05/12/2026;Fee;F;25.00;\n").await;
+    let account = format!("{base}/bank/accounts/{acc}");
+    let saved = ceo
+        .ok("POST", &format!("{account}/reconciliations"), Some(json!({"date":"2026-12-05","statement_balance":"-25"})))
+        .await;
+    let statement = format!("{base}/bank/reconciliations/{}", saved["id"].as_str().unwrap());
+    for state in ["locked", "reopened"] {
+        if state == "reopened" {
+            ceo.ok("POST", &format!("{statement}/reopen"), None).await;
+        }
+        let (status, err) = ceo.call("DELETE", &account, None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("lines_kept")));
+        assert_eq!(ceo.ok("GET", &statement, None).await["status"], state);
+    }
+    ceo.ok("POST", &format!("{account}/archive"), Some(json!({"archived":true}))).await;
+}
+
+#[tokio::test]
+async fn bank_transfer_stays_after_cutover() {
+    let Some((db, mut ceo, base, customer, acc)) = bank_fixture("cutover").await else { return };
+    let lines = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "29/11/2026;Transfer;A;;105.00\n30/11/2026;Transfer;B;;105.00\n01/12/2026;Transfer;C;;105.00\n",
+    )
+    .await;
+    let inv = sale(&mut ceo, &base, &customer, "2026-11-20", "100").await;
+    let id = inv["id"].as_str().unwrap();
+    sqlx::query("UPDATE invoices SET imported_cutover='2026-11-30' WHERE id=$1::uuid")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let paid = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices/{id}/payments"),
+            Some(json!({
+                "method":"30","amount":"105","date":"2026-12-02"
+            })),
+        )
+        .await;
+    let body = json!({"links":[{"kind":"payment","id":id,"payment_id":paid["payments"][0]["id"]}]});
+    let path = |r: &str| format!("{base}/bank/transactions/{}", lines[r]["id"].as_str().unwrap());
+    for r in ["A", "B"] {
+        let (status, err) = ceo.call("POST", &format!("{}/match", path(r)), Some(body.clone())).await;
+        assert_eq!(
+            (status, err["fields"]["links"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("before_cutover"))
+        );
+        assert_eq!(ceo.ok("GET", &format!("{}/candidates?kind=payment", path(r)), None).await, json!([]));
+    }
+    assert_eq!(balance(&mut ceo, &base, "2026-12-02", "1010").await, dec("105"));
+    ceo.ok("POST", &format!("{}/match", path("C")), Some(body)).await;
+    assert_eq!(balance(&mut ceo, &base, "2026-12-01", "1010").await, dec("105"));
+}
+
+#[tokio::test]
+async fn bank_void_and_statement_signoff_are_serialized() {
+    let Some((db, mut ceo, base, _, acc)) = bank_fixture("signoff").await else { return };
+    let account = format!("{base}/bank/accounts/{acc}");
+    let line = ceo
+        .ok(
+            "POST",
+            &format!("{account}/entries"),
+            Some(json!({"date":"2026-12-05","amount":"-25","description":"Fee"})),
+        )
+        .await;
+    let id = line["id"].as_str().unwrap();
+    let mut gate = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM bank_transactions WHERE id=$1::uuid FOR UPDATE")
+        .bind(id)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let mut tab = ceo.clone();
+    let path = format!("{base}/bank/transactions/{id}");
+    let ((deleted, _), (signed, err)) = tokio::join!(ceo.call("DELETE", &path, None), async {
+        common::wait_blocked(&db, 1, "UPDATE bank_transactions t SET voided_at").await;
+        let save = format!("{account}/reconciliations");
+        let req = tab.call("POST", &save, Some(json!({"date":"2026-12-05","statement_balance":"-25"})));
+        tokio::pin!(req);
+        // Sign-off must wait for the pending void, then compute without this line.
+        tokio::select! {
+            result = &mut req => { gate.rollback().await.unwrap(); result }
+            () = common::wait_blocked(&db,1,"FROM companies WHERE id = $1 FOR UPDATE") => {
+                gate.rollback().await.unwrap();
+                req.await
+            }
+        }
+    });
+    assert_eq!(deleted, StatusCode::NO_CONTENT);
+    assert_eq!(
+        (signed, err["fields"]["statement_balance"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("difference"))
+    );
+}
+
+#[tokio::test]
+async fn bank_invoice_from_line_starts_again_after_its_draft_is_deleted() {
+    let Some((db, mut ceo, base, customer, acc)) = bank_fixture("redraft").await else { return };
+    let cid = uuid::Uuid::parse_str(base.rsplit('/').next().unwrap()).unwrap();
+    let lines = statement(&mut ceo, &base, &acc, "05/12/2026;Transfer;R;;300.00\n").await;
+    let line = lines["R"]["id"].as_str().unwrap();
+    let path = format!("{base}/bank/transactions/{line}/invoice/issue");
+    let body = json!({ "customer_id": customer["id"], "description": "Consulting" });
+    // The connection dies while numbering: the draft and its link to the line are saved, the number is not.
+    let mut gate = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(cid).execute(&mut *gate).await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
+    let mut tab = ceo.clone();
+    let ((status, _), ()) = tokio::join!(tab.call("POST", &path, Some(body.clone())), async {
+        common::wait_blocked(&db, 1, "SET invoice_seq").await;
+        sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))")
+            .bind(holder)
+            .execute(&db)
+            .await
+            .unwrap();
+    });
+    gate.rollback().await.unwrap();
+    assert!(status.is_server_error(), "{status}");
+    let draft: uuid::Uuid = sqlx::query_scalar("SELECT id FROM invoices WHERE company_id = $1 AND number IS NULL")
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let (status, _) = ceo.call("DELETE", &format!("{base}/invoices/{draft}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // The deleted draft never had a number: the line issues a new invoice instead of pointing at it forever.
+    let r = ceo.ok("POST", &path, Some(body)).await;
+    assert_ne!(r["invoice_id"], json!(draft));
+    assert_eq!(r["transaction"]["status"], "matched", "{r}");
+    let numbered: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM invoices WHERE company_id = $1 AND number IS NOT NULL")
+            .bind(cid)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(numbered, 1);
 }

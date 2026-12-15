@@ -2367,9 +2367,22 @@ async fn vat_rate(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> 
 pub async fn insert_draft(
     st: &AppState,
     ctx: &CompanyCtx,
-    mut input: InvoiceInput,
+    input: InvoiceInput,
     member: bool,
 ) -> AppResult<(Stored, Customer)> {
+    let (draft, customer, tx) = insert_draft_tx(st, ctx, input, member).await?;
+    tx.commit().await?;
+    draft_inserted(st, ctx, &draft).await;
+    Ok((draft, customer))
+}
+
+/// Leave the transaction open so a bank line and its draft can be saved together.
+pub(crate) async fn insert_draft_tx(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut input: InvoiceInput,
+    member: bool,
+) -> AppResult<(Stored, Customer, sqlx::Transaction<'static, sqlx::Postgres>)> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
     need_purchases(ctx, &input.kind, true)?;
@@ -2393,11 +2406,6 @@ pub async fn insert_draft(
     .fetch_one(&mut *tx)
     .await?;
     crate::review::consider_in(&mut tx, ctx, "invoice", id, None).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": id, "kind": doc.input.kind })).await;
-    if doc.input.kind != "self_billed" {
-        crate::rules::emit(st, ctx.id, "invoice", id, "created", &[], &[]).await;
-    }
     let s = Stored {
         id,
         kind: doc.input.kind.clone(),
@@ -2408,7 +2416,14 @@ pub async fn insert_draft(
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     };
-    Ok((s, customer))
+    Ok((s, customer, tx))
+}
+
+pub(crate) async fn draft_inserted(st: &AppState, ctx: &CompanyCtx, draft: &Stored) {
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": draft.id, "kind": draft.kind })).await;
+    if draft.kind != "self_billed" {
+        crate::rules::emit(st, ctx.id, "invoice", draft.id, "created", &[], &[]).await;
+    }
 }
 
 /// A draft's new fields and the `updated_at` the editor read them at (optional).
@@ -2531,7 +2546,20 @@ pub async fn issue_with(
     approved: Option<&str>,
 ) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
-    let mut s = load_any(st, ctx, id, true).await?;
+    let draft = load_any(st, ctx, id, true).await?;
+    Box::pin(issue_loaded(st, ctx, draft, number, credit_override_reason, approved)).await
+}
+
+/// Issue the version the caller checked. The conditional update rejects an intervening edit.
+pub(crate) async fn issue_loaded(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut s: Stored,
+    number: Option<&str>,
+    credit_override_reason: Option<&str>,
+    approved: Option<&str>,
+) -> AppResult<Stored> {
+    let id = s.id;
     if s.issued() {
         return Err(AppError::conflict("conflict", "Already issued"));
     }
@@ -2616,12 +2644,8 @@ pub async fn issue_with(
         inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
         inherited_deemed = Some(o.doc.deemed);
         inherited_intra = Some(o.doc.intra_group);
-        // Its VAT was relieved as a bad debt: a credit note would reduce it a second time.
-        if credit && o.doc.bad_debts().unrecovered > Decimal::ZERO {
-            return Err(AppError::conflict(
-                "written_off",
-                "Part of this invoice is written off as a bad debt: cancel the write-off before crediting it",
-            ));
+        if credit {
+            ensure_creditable(&o)?;
         }
         // A note is excluded from e-invoicing as its invoice was, and an e-invoice when that one was sent voluntarily.
         inherited_exclusion = match o.doc.excluded() {
@@ -2669,12 +2693,15 @@ pub async fn issue_with(
             if self_billed || s.doc.input.agent() || s.doc.input.margin() || s.doc.deemed {
                 return Err(AppError::field("customer_id", "invalid"));
             }
+            // Freeze category percentages before the VAT group collapses their bases into O.
+            let amounts = s.doc.totals().adjustments;
             for l in &mut s.doc.input.lines {
                 l.tax_category = "O".into();
                 l.would_be_taxable = false;
                 l.exemption_code = None;
             }
-            for a in &mut s.doc.input.adjustments {
+            for (a, t) in s.doc.input.adjustments.iter_mut().zip(amounts) {
+                (a.amount, a.percent) = (Some(t.amount), None);
                 a.tax_category = "O".into();
                 a.exemption_code = None;
             }
@@ -2737,19 +2764,7 @@ pub async fn issue_with(
     if s.kind == "invoice" && s.doc.input.contract.is_none() {
         s.doc.input.contract = crate::contracts::for_invoice(st, ctx, s.id, &s.doc.input.currency).await?;
     }
-    // A self-billed invoice paid by credit transfer names the supplier's account (ibr-192-ae): its profile's IBAN.
-    if self_billed && !credit && s.doc.input.payment_means == "30" {
-        let profiles = crate::suppliers::load_all(st, ctx).await?;
-        let supplier = s.doc.customer.as_ref().map(|c| &c.data);
-        s.doc.supplier_bank = supplier
-            .and_then(|c| crate::suppliers::find(&profiles, c.trn.as_deref(), &c.name))
-            .filter(|p| p.data.iban.is_some())
-            .map(|p| crate::company::Bank {
-                iban: p.data.iban.clone(),
-                swift: p.data.bic.clone(),
-                ..Default::default()
-            });
-    }
+    s.doc.supplier_bank = supplier_bank(st, ctx, &s).await?;
     // The purchase price of margin-scheme lines linked to their purchases (Executive Regulation Art. 29(5)).
     crate::vat_records::margin_prices(st, ctx, &mut s).await?;
     pint_ae::check(&s.doc)?;
@@ -2945,6 +2960,37 @@ pub async fn issue_with(
     Ok(s)
 }
 
+/// The account a self-billed invoice paid by credit transfer names (ibr-192-ae): the IBAN of the supplier's profile
+/// (matched by TRN, else name), on issue and again when a refused e-invoice is corrected; `None` for anything else.
+pub(crate) async fn supplier_bank(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Stored,
+) -> AppResult<Option<crate::company::Bank>> {
+    if s.kind != "self_billed" || s.doc.input.credit() || s.doc.input.payment_means != "30" {
+        return Ok(None);
+    }
+    let profiles = crate::suppliers::load_all(st, ctx).await?;
+    let supplier = s.doc.customer.as_ref().map(|c| &c.data);
+    Ok(supplier
+        .and_then(|c| crate::suppliers::find(&profiles, c.trn.as_deref(), &c.name))
+        .filter(|p| p.data.iban.is_some())
+        .map(|p| crate::company::Bank { iban: p.data.iban.clone(), swift: p.data.bic.clone(), ..Default::default() }))
+}
+
+/// The seller's details a document carries, taken from the company profile: a VAT group member's with the group's
+/// TRN on the document's date of supply, as issuing sets them (Decree-Law Art. 14; `issue_with`).
+pub(crate) async fn seller(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<crate::company::CompanyProfile> {
+    let mut seller = ctx.profile(&st.db).await?;
+    if let Some(g) = crate::vat_group::load(st, ctx).await? {
+        let on = crate::filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+        if g.member(ctx.id).is_some_and(|m| m.covers(on)) {
+            seller.trn = Some(g.trn.clone());
+        }
+    }
+    Ok(seller)
+}
+
 /// The other invoices a credit note also credits (`CreditNoteRef::references`), checked as its original is: issued
 /// invoices of the same buyer and currency at the same rate, booked and e-invoiced as the original was (a consumer's,
 /// a deemed supply, an excluded transaction), none an advance or written off, nor a sale the customer raised while it
@@ -3052,6 +3098,17 @@ pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>
     out
 }
 
+// Output VAT already relieved under Art. 64 cannot be relieved again by either issuer.
+fn ensure_creditable(original: &Stored) -> AppResult<()> {
+    if original.doc.bad_debts().unrecovered > Decimal::ZERO {
+        return Err(AppError::conflict(
+            "written_off",
+            "Part of this invoice is written off as a bad debt: cancel the write-off before crediting it",
+        ));
+    }
+    Ok(())
+}
+
 /// The document a received self-billed e-invoice books for us (`received_sale`): the buyer's lines (their quantity and
 /// price when these give the line's amount, else one unit at it), discounts and charges, dates and currency; a credit
 /// note names the sale it corrects (`original`) and the buyer's reason. Checked by the draft rules.
@@ -3061,6 +3118,9 @@ pub fn received_input(
     original: Option<&Stored>,
 ) -> AppResult<InvoiceInput> {
     let credit = p.kind == "credit_note";
+    if let Some(o) = original.filter(|_| credit) {
+        ensure_creditable(o)?;
+    }
     let mut lines = Vec::with_capacity(p.lines.len());
     for (i, l) in p.lines.iter().enumerate() {
         if l.net < Decimal::ZERO {
@@ -3200,6 +3260,9 @@ pub async fn received_sale(
 
 /// Stores a sale from `received_sale` in the caller's transaction; its number refuses the same document twice.
 pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+    if let Some(id) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
+        ensure_creditable(&load_in(tx, ctx, id).await?)?;
+    }
     let sealed = crate::chain::seal(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
     let r = sqlx::query(
         "INSERT INTO invoices (id, company_id, kind, status, number, data, einvoice_status) \
@@ -3271,6 +3334,7 @@ async fn book_self_billed(
     let xml = pint_ae::to_xml(number, doc)?;
     let parsed = crate::inbound::parse_ubl(&xml).map_err(AppError::internal)?;
     let mut data = crate::inbound::expense_from(&parsed, None, None, None, None);
+    crate::inbound::reconcile(&parsed, &data)?;
     data.notes = Some(match &data.original_document {
         Some(o) if data.credit_note => {
             format!("Self-billed credit note {number} for {o}, raised by us for the supplier")
@@ -3297,7 +3361,7 @@ async fn book_self_billed(
         crate::expenses::insert_row(&mut *tx, ctx, data, date, file, approval, Some(ctx.auth.user_id)).await?;
     // A bill a payment batch holds is paid as the batch froze it: the credit note stays open for a later one.
     let batched = match open {
-        Some(b) => crate::expenses::in_open_batch(st, ctx, &[b.id]).await?,
+        Some(b) => crate::expenses::in_open_batch(tx, ctx, &[b.id]).await?,
         None => false,
     };
     if let Some(b) = open.filter(|b| !batched && b.approval.is_none() && credit.approval.is_none()) {
@@ -3323,7 +3387,6 @@ async fn book_self_billed(
             applied_with: Some(b.id),
             ..applied.clone()
         };
-        crate::expenses::lock_rows(&mut *tx, ctx, &[b.id, credit.id]).await?;
         crate::expenses::change_payments(st, &mut *tx, ctx, b.id, false, |_, list| {
             list.push(applied);
             Ok(())
@@ -3776,9 +3839,23 @@ async fn remove_payment(
     Ok(Json(delete_payment(&st, &ctx, id, pid).await?.to_json(None)))
 }
 
-/// Removes one recorded payment (also used when a bank reconciliation is undone).
+/// Remove a payment by hand, holding the same lease a bank match takes before checking its links.
 pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
+    let lease = crate::bank::claim(st, pid).await?;
+    let result = remove_payment_locked(st, ctx, id, pid, false).await;
+    lease.release().await;
+    result
+}
+
+/// A bank reset holds the line lease and removes the payment its own match created.
+pub(crate) async fn remove_payment_locked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    pid: Uuid,
+    undo: bool,
+) -> AppResult<Stored> {
     let mut s = load(st, ctx, id).await?;
     let payment = s.doc.payments.iter().find(|p| p.id == pid).ok_or_else(AppError::not_found)?;
     // Money a payment provider took or gave back really moved: removed here, the next sync would record the
@@ -3793,9 +3870,9 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
     if payment.cheque.is_some() {
         return Err(AppError::conflict("cheque_payment", "A cheque of the register is this payment: change it there"));
     }
-    // Deposited by a bank line: the line's undo takes the deposit back first.
-    if payment.deposit.is_some() {
-        return Err(AppError::conflict("payment_linked", "A bank line deposited this payment: undo it there"));
+    // Moved transfers have no deposit. The sealed bank link owns them, including older matches.
+    if payment.deposit.is_some() || (!undo && crate::bank::reconciled_payments(st, ctx).await?.contains(id, payment)) {
+        return Err(AppError::conflict("payment_linked", "A bank line reconciled this payment: undo it there"));
     }
     let date = v::parse_date(&payment.date);
     // What was settled before a cut-over (on either document of applied credit) is part of the opening

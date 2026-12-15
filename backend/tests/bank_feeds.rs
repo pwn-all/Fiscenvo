@@ -1104,6 +1104,22 @@ async fn bank_notifications_between_statements() {
     let main_acc = account["accounts"].as_array().unwrap().iter().find(|a| a["id"] == main.as_str()).unwrap().clone();
     assert_eq!(main_acc["balance"], "1138.00", "{main_acc}");
 
+    // --- The bank gives a notified line and its statement line the same id: the statement still confirms it ---
+    let mut same = notified("e10", "ext-aed", day, "-6.00", Some("R6"));
+    same["line"]["id"] = json!("s6");
+    fake.lock().unwrap().queue = vec![same];
+    automation(&mut acct).await;
+    fake.lock().unwrap().lines = vec![booked("s6", day, "-6.00", "R6")];
+    acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    let got = lines(&mut ceo).await;
+    let six: Vec<&Value> = got.iter().filter(|l| l["amount"] == "-6.00").collect();
+    assert_eq!(
+        (six.len(), six[0]["provisional"].as_bool(), six[0]["description"].as_str()),
+        (1, Some(false), Some("Statement s6")),
+        "one line, no longer notified: {got:?}"
+    );
+
     // --- The bridge fails: nothing taken, nothing acknowledged; the next run takes them ----------------
     fake.lock().unwrap().queue = vec![notified("e9", "ext-aed", "2026-12-15", "75.00", Some("R5"))];
     fake.lock().unwrap().fail = Some((StatusCode::BAD_GATEWAY, "provider_unavailable"));

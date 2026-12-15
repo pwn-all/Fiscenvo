@@ -1271,8 +1271,7 @@ async fn add_event_held(
         "trust_receipt" | "bill_paid" => {
             ctx.need(Area::Purchases, true)?;
             let bill = req.expense_id.ok_or_else(|| AppError::field("expense_id", "required"))?;
-            crate::expenses::lock_rows(&mut tx, &ctx, &[bill]).await?;
-            crate::expenses::ensure_not_batched(&st, &ctx, &[bill]).await?;
+            crate::expenses::lock_unbatched(&mut tx, &ctx, &[bill]).await?;
             let new_loan;
             let (loan, movements) = if req.kind == "trust_receipt" {
                 // The loan the bank gives for the bill, in dirhams at the credit's rate, repaid at maturity.

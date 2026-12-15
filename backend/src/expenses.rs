@@ -134,6 +134,17 @@ pub fn unpaid_reduced_on(due: Date) -> Date {
     add_months(due, 6).next_day().expect("valid date")
 }
 
+/// Historical suspensions retain the recorded amount, including customs VAT
+/// if it was suspended under the previous calculation.
+#[derive(Clone, Copy, Debug)]
+pub struct Deferral {
+    pub from: Date,
+    pub until: Option<Date>,
+    /// What the filed return of the tax point deferred; `None` before it is filed: the supplier's input tax now, the
+    /// residual share its period recovers included (`StoredExpense::input_vat_changes_with`).
+    pub amount: Option<Decimal>,
+}
+
 /// One line of a purchase document (docs/PURCHASING.md "Lines"): its own amounts, VAT treatment, account and
 /// Corporate Tax tag. Negative amounts deduct (an advance invoiced earlier) while the document stays positive.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -652,6 +663,11 @@ impl ExpenseData {
         }
     }
 
+    /// Standard-rated supplier tax only. Box 9 also includes VAT paid at customs.
+    pub(crate) fn supplier_input_vat(&self) -> Decimal {
+        self.parts().iter().filter(|p| p.treatment == "standard").map(|p| p.totals().recoverable_vat_aed).sum()
+    }
+
     /// The VAT-exclusive value of the document in AED (Decree-Law Art. 34(1): the consideration less the tax).
     fn value_aed(&self) -> Decimal {
         let fx = self.fx();
@@ -790,11 +806,15 @@ impl ExpenseData {
             .sum()
     }
 
+    pub(crate) fn received(&self) -> Option<Date> {
+        let date = v::parse_date(&self.date)?;
+        Some(self.received_on.as_deref().and_then(v::parse_date).map_or(date, |r| r.max(date)))
+    }
+
     /// The day the purchase enters the books and the VAT return (docs/TAX-FILING.md "When input tax is
     /// recovered"): its VAT date, else the later of its date and the day its tax invoice was received.
     pub fn tax_point(&self) -> Option<Date> {
-        let date = v::parse_date(&self.date)?;
-        let received = self.received_on.as_deref().and_then(v::parse_date).map_or(date, |r| r.max(date));
+        let received = self.received()?;
         Some(self.vat_date.as_deref().and_then(v::parse_date).map_or(received, |c| c.max(received)))
     }
 
@@ -1292,7 +1312,7 @@ pub struct StoredExpense {
     pub updated_at: time::OffsetDateTime,
     /// Under "defer input VAT until verified" (B177): its box 9 input tax is out of the returns from its tax point until
     /// the release day (`None`: still deferred). Set by `filings::deferrals` where returns and the books are worked out.
-    pub deferral: Option<(time::Date, Option<time::Date>)>,
+    pub deferral: Option<Deferral>,
 }
 
 impl StoredExpense {
@@ -1403,10 +1423,20 @@ impl StoredExpense {
         };
         let recovers = |t: Date| if d.cash_value_aed(Some(t)) > CASH_LIMIT { Decimal::ZERO } else { Decimal::ONE };
         let at_tax_point = recovers(tp);
-        // Deferred until verified: box 9's input tax is held in full from the tax point to the release (B177), whatever
-        // else holds part of it, so a six-month take-back inside the window moves nothing twice.
-        let deferred = |t: Date| self.deferral.is_some_and(|(from, until)| from <= t && until.is_none_or(|u| t < u));
-        let (deferred_from, released_on) = self.deferral.map_or((None, None), |(f, u)| (Some(f), u));
+        // The supplier's share stays held until release (B177). A six-month take-back
+        // inside that window must not move that share twice.
+        let deferred = |t: Date| self.deferral.is_some_and(|w| w.from <= t && w.until.is_none_or(|u| t < u));
+        let (deferred_from, released_on) = self.deferral.map_or((None, None), |w| (Some(w.from), w.until));
+        // The supplier's residual share: what the period recovered of the purchase in box 9, less any VAT paid at customs.
+        let residual_supplier = || {
+            let standard: Decimal =
+                d.split().iter().filter(|p| p.treatment == "standard").map(|p| p.totals().residual_vat_aed).sum();
+            let box9 = d.residual_by_box()[0];
+            if box9.is_zero() { Decimal::ZERO } else { round2(residual.0 * standard / box9) }
+        };
+        let supplier = self
+            .deferral
+            .map_or(Decimal::ZERO, |w| w.amount.unwrap_or_else(|| d.supplier_input_vat() + residual_supplier()));
         let days: std::collections::BTreeSet<Date> =
             [Some(tp), reduced_on, notice.map(|n| n.0), deferred_from, released_on]
                 .into_iter()
@@ -1420,8 +1450,10 @@ impl StoredExpense {
         let mut out = Vec::new();
         for t in days {
             let (k, f) = (recovers(t), unpaid_share(t));
-            let f9 = if deferred(t) { Decimal::ONE } else { f };
-            let now_held = (round2(v9 * k * f9), round2(v10 * k * f));
+            // Verification concerns only supplier tax. Customs VAT follows the
+            // ordinary rules even while the supplier's share is suspended.
+            let held9 = if deferred(t) { supplier + (v9 - supplier) * f } else { v9 * f };
+            let now_held = (round2(held9 * k), round2(v10 * k * f));
             let now_moved = (v9 * (k - at_tax_point), v10 * (k - at_tax_point));
             let (box9, box10) =
                 (now_moved.0 - moved.0 - (now_held.0 - held.0), now_moved.1 - moved.1 - (now_held.1 - held.1));
@@ -1815,6 +1847,7 @@ pub(crate) async fn insert_row(
     data.plan_as_bill(crate::invoices::today());
     // Recorded afterwards only (`change_payments`, `record_notice`, `vouchers.rs`), never taken from a body.
     (data.payments, data.bad_debt_notice, data.voucher) = (Some(Vec::new()), None, None);
+    crate::ledger::hold_lease(conn, ctx, &data).await?;
     crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
     let id = Uuid::now_v7();
     // Every version of a purchase goes into the posting chain (B159).
@@ -1945,6 +1978,35 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
         .into_response())
 }
 
+// Decision 13/2026 Arts. 4 and 5(2): answers belong to the verified supply.
+// Notes, cost allocations and internal tags do not change what was bought.
+fn same_supply(a: &ExpenseData, b: &ExpenseData) -> bool {
+    a.supplier_id == b.supplier_id
+        && a.supplier_country == b.supplier_country
+        && a.supplier_office == b.supplier_office
+        && a.date == b.date
+        && a.document_number == b.document_number
+        && a.description == b.description
+        && a.currency == b.currency
+        && a.exchange_rate == b.exchange_rate
+        && a.net_amount == b.net_amount
+        && a.vat_amount == b.vat_amount
+        && a.treatment == b.treatment
+        && a.credit_note == b.credit_note
+        && a.debit_note == b.debit_note
+        && a.due_date == b.due_date
+        && a.payment_method == b.payment_method
+        && a.intended_payment_method == b.intended_payment_method
+        && a.paid_account == b.paid_account
+        && a.lines.len() == b.lines.len()
+        && a.lines.iter().zip(&b.lines).all(|(x, y)| {
+            x.description == y.description
+                && x.net_amount == y.net_amount
+                && x.vat_amount == y.vat_amount
+                && x.treatment == y.treatment
+        })
+}
+
 pub async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -2009,7 +2071,6 @@ pub async fn update(
     data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
     // Its checks are recorded on their own (`verification`); its supplier's address is copied again only for another
     // supplier, or another office named (an edit that names none keeps it). Its voucher number stays.
-    data.supply_check = e.data.supply_check.clone();
     data.voucher = e.data.voucher.clone();
     let office = |d: &ExpenseData| d.supplier_office.as_ref().map(|o| v::fold(&o.label)).unwrap_or_default();
     if !same_supplier {
@@ -2021,6 +2082,7 @@ pub async fn update(
     } else {
         data.supplier_office = e.data.supplier_office.clone();
     }
+    data.supply_check = e.data.supply_check.clone().filter(|_| same_supplier && same_supply(&e.data, &data));
     // A posted purchase is then corrected by reversing it (FTA checklist 2.23); the rest of it stays editable.
     let frozen = e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?;
     if frozen && data.posted() != e.data.posted() {
@@ -2037,6 +2099,7 @@ pub async fn update(
     let resubmit = !claimed && !frozen && !expected && purchasing::approval_needed(&st, &ctx, &data).await?;
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
+    crate::ledger::hold_lease(&mut tx, &ctx, &data).await?;
     // Also a kept link: a bill reopened (unpaid again) must not keep, or race the delete of, a profile.
     crate::suppliers::hold(&mut tx, &ctx, std::slice::from_mut(&mut data)).await?;
     if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
@@ -2135,6 +2198,7 @@ async fn confirm(
     crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
     let approval = purchasing::approval_needed(&st, &ctx, &data).await?.then(|| "pending".to_string());
     let mut tx = ctx.begin(&st.db).await?;
+    crate::ledger::hold_lease(&mut tx, &ctx, &data).await?;
     if !req.allow_duplicate {
         ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }
@@ -2469,13 +2533,22 @@ pub(crate) fn ensure_payable_on(e: &StoredExpense, date: Date) -> AppResult<()> 
 
 /// Whether a payment batch not paid yet holds one of these documents: it pays (or sets off) what it froze, so a
 /// payment or credit recorded beside it would pay the bill twice, or stop the batch (`Item::pays`).
-pub(crate) async fn in_open_batch(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<bool> {
-    let items = crate::supplier_payments::live_items(st, ctx).await?;
-    Ok(ids.iter().any(|id| items.get(id).is_some_and(|i| i.status != "paid")))
+pub(crate) async fn in_open_batch(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<bool> {
+    // A competing batch takes the same locks before freezing its amounts. Read its
+    // reservation in a separate statement after any wait for those locks.
+    lock_rows(tx, ctx, ids).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM payment_batch_items i JOIN payment_batches b ON b.id = i.batch_id
+         WHERE i.company_id = $1 AND i.expense_id = ANY($2) AND i.live AND b.status IN ('pending','approved','sent'))",
+    )
+    .bind(ctx.id)
+    .bind(ids)
+    .fetch_one(tx)
+    .await?)
 }
 
-pub(crate) async fn ensure_not_batched(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
-    if in_open_batch(st, ctx, ids).await? {
+pub(crate) async fn lock_unbatched(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+    if in_open_batch(tx, ctx, ids).await? {
         return Err(AppError::conflict(
             "in_payment_batch",
             "A payment batch pays this purchase: wait for it, or cancel the batch first",
@@ -2527,7 +2600,6 @@ async fn add_payment(
     }
     e.finish()?;
     let date = date.expect("validated");
-    ensure_not_batched(&st, &ctx, &[id]).await?;
     // A payment in another currency is worth the day's rate of the company's provider unless given (IAS 21.21-22).
     let bill = load_one(&st, &ctx, id).await?;
     let rate = match (req.rate, bill.data.currency.as_str()) {
@@ -2548,6 +2620,7 @@ async fn add_payment(
         foreign: false,
     };
     let mut tx = ctx.begin(&st.db).await?;
+    lock_unbatched(&mut tx, &ctx, &[id]).await?;
     let (_, mut after) = change_payments(&st, &mut tx, &ctx, id, false, |b, list| {
         ensure_payable_on(b, date)?;
         if req.amount > b.open_balance() {
@@ -2666,11 +2739,11 @@ async fn retention_entry(
     }
     e.finish()?;
     let date = date.expect("validated");
-    ensure_not_batched(st, ctx, &[id]).await?;
     let custom = crate::ledger::settings(st, ctx).await?.accounts;
     let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::RETENTION_PAYABLE)?;
     let pid = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    lock_unbatched(&mut tx, ctx, &[id]).await?;
     let (_, mut after) = change_payments(st, &mut tx, ctx, id, false, |b, list| {
         ensure_payable(b)?;
         if b.data.tax_point().is_some_and(|t| date < t) || b.imported.is_some_and(|c| date <= c) {
@@ -2766,15 +2839,31 @@ async fn apply_credit(
     if credit_id == id {
         return Err(AppError::field("credit_note_id", "invalid"));
     }
-    ensure_not_batched(&st, &ctx, &[id, credit_id]).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let (mut after, pid) = apply_in(&st, &mut tx, &ctx, id, credit_id, req.amount, false).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.credit_applied", json!({ "expense_id": id, "credit_id": credit_id, "payment_id": pid }))
+        .await;
+    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
+}
+
+/// Also applies the recorded advance selected when converting a part-prepaid invoice.
+pub(crate) async fn apply_in(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    credit_id: Uuid,
+    amount: Option<Decimal>,
+    advance_only: bool,
+) -> AppResult<(StoredExpense, Uuid)> {
     let today = crate::invoices::today().to_string();
     let pid = Uuid::now_v7();
-    let mut tx = ctx.begin(&st.db).await?;
-    lock_rows(&mut tx, &ctx, &[id, credit_id]).await?;
+    lock_unbatched(tx, ctx, &[id, credit_id]).await?;
     let credit =
-        load_locked(&mut tx, &ctx, credit_id, false).await.map_err(|_| AppError::field("credit_note_id", "invalid"))?;
+        load_locked(tx, ctx, credit_id, false).await.map_err(|_| AppError::field("credit_note_id", "invalid"))?;
     let advance = credit.data.category == "supplier_advance";
-    let bill = load_locked(&mut tx, &ctx, id, false).await?;
+    let bill = load_locked(tx, ctx, id, false).await?;
     ensure_payable(&bill)?;
     let (b, c) = (&bill.data, &credit.data);
     let same_supplier = match (b.supplier_id, c.supplier_id) {
@@ -2788,6 +2877,7 @@ async fn apply_credit(
     };
     if b.credit_note
         || !credit.booked()
+        || (advance_only && !advance)
         || !(advance || (c.credit_note && credit.is_bill()))
         || !same_supplier
         || b.currency != c.currency
@@ -2795,13 +2885,13 @@ async fn apply_credit(
         return Err(AppError::field("credit_note_id", "not_applicable"));
     }
     let most = bill.open_balance().min(credit.open_balance());
-    let amount = req.amount.map(round2).unwrap_or(most);
+    let amount = amount.map(round2).unwrap_or(most);
     if amount <= Decimal::ZERO || amount > most {
         return Err(AppError::field("amount", "amount_exceeds_due"));
     }
     // The advance leaves the company's supplier advances account, as the advance's own entry booked it.
     let account = if advance {
-        let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
+        let custom = crate::ledger::settings(st, ctx).await?.accounts;
         Some(crate::ledger::role_code_for(&custom, crate::ledger::acct::SUPPLIER_ADVANCES)?)
     } else {
         None
@@ -2831,20 +2921,17 @@ async fn apply_credit(
         rate: None,
         ..on_bill.clone()
     };
-    let (_, mut after) = change_payments(&st, &mut tx, &ctx, id, false, |_, list| {
+    let (_, after) = change_payments(st, tx, ctx, id, false, |_, list| {
         list.push(on_bill);
         Ok(())
     })
     .await?;
-    change_payments(&st, &mut tx, &ctx, credit_id, false, |_, list| {
+    change_payments(st, tx, ctx, credit_id, false, |_, list| {
         list.push(on_credit);
         Ok(())
     })
     .await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "expense.credit_applied", json!({ "expense_id": id, "credit_id": credit_id, "payment_id": pid }))
-        .await;
-    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
+    Ok((after, pid))
 }
 
 #[derive(Deserialize, Default)]
@@ -3238,12 +3325,11 @@ async fn corrected(
     let same_supplier =
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
     data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
-    // The same supply corrected: its checks stay with it.
-    data.supply_check = e.data.supply_check.clone().filter(|_| same_supplier);
     (data.reversal, data.corrects, data.corrects_version) = (None, Some(e.id), Some(rfc3339(e.updated_at)));
     data.payments = Some(Vec::new());
     plan_bill(st, ctx, &mut data, body.pay_later).await?;
     crate::ledger::check_accounts(st, ctx, &mut data).await?;
+    data.supply_check = e.data.supply_check.clone().filter(|_| same_supplier && same_supply(&e.data, &data));
     ensure_open(st, ctx, &data, None).await?;
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     Ok((data, date, approval, body.allow_duplicate))
@@ -4136,6 +4222,31 @@ mod tests {
 
     fn changes(e: &StoredExpense) -> Vec<(String, &'static str, Decimal)> {
         e.input_vat_changes().into_iter().map(|c| (c.date.to_string(), c.reason, c.box9)).collect()
+    }
+
+    #[test]
+    fn customs_vat_is_not_deferred() {
+        let mut e = unpaid_bill("12000", "2027-02-01", &[]);
+        e.data.lines = vec![
+            PurchaseLine {
+                net_amount: d("12000"),
+                vat_amount: d("600"),
+                treatment: "standard".into(),
+                recoverable_percent: d("100"),
+                ..Default::default()
+            },
+            PurchaseLine {
+                net_amount: d("4000"),
+                vat_amount: d("200"),
+                treatment: "import_goods".into(),
+                customs: "paid_at_customs".into(),
+                recoverable_percent: d("100"),
+                ..Default::default()
+            },
+        ];
+        e.deferral = Some(Deferral { from: day("2027-01-10"), until: Some(day("2027-04-01")), amount: None });
+        let c = changes(&e);
+        assert_eq!((c[0].2, c[1].2), (d("-600"), d("600")));
     }
 
     /// B040: "the tax period following the expiry" (VATP017) is the one holding the first day after the six months.

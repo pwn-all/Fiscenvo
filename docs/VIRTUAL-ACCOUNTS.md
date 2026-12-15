@@ -34,7 +34,8 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
 - One live virtual account per customer (being opened, open or being closed).
 - Opening and closing change something at the bank: owners and admins only, in the app or with an API token of the
   `full` scope; the assistant and automation never open or close one. Each request carries an idempotency key (the
-  virtual account's id; closing uses `<id>:close`), so a retry is the same request at the bank. When the bank's
+  virtual account's id; closing uses `<id>:close`; a restored backup gives it a new id and keeps the old one as its
+  key), so a retry is the same request at the bank. When the bank's
   answer is lost, it stays **Being opened**: **Refresh** asks the bank about the same key, and sends the request
   again with that key only when the bank never received it.
 - Opened in a bank's sandbox, it is reached only through a sandbox connection: switched to the live bank, its test

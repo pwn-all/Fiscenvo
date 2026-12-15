@@ -154,7 +154,8 @@ above; never posted, so a purchase of a filed period takes them too, kept in its
 the price against the market, the supplier's licensed activity, the goods' origin and the supplier's right to sell
 them, payments through a third party or to an account outside the supplier's country and payments in cash (each with
 its explanation; the app knows a cash payment and a profile IBAN of another country and asks for it), and an
-intermediary's role.
+intermediary's role. Changing supplier or materially changing the purchase (including price, goods or payment
+method) requires fresh supply checks under Art. 5(2). The previous answers stay in history.
 
 **The policy** (Art. 5(4)): Settings → Tax → **Supplier verification policy** (owners and admins): the members who
 implement, review and supervise the checks, their powers and responsibilities, and the day it was adopted. Kept with
@@ -234,7 +235,9 @@ wait for an update.
 
 A batch can also pay **by cheque** (`method: "cheque"`, [BANK.md](BANK.md#printing-cheques)): no IBANs, one cheque per
 supplier profile for its bills, issued when the batch is marked sent (the batch is then paid; the cheques clear by
-their own bank lines) and printed from Bank → Cheques.
+their own bank lines) and printed from Bank → Cheques. Each supplier can have up to 50 bills on one cheque.
+Split larger groups across batches. If a cheque bounces or is cancelled, the outstanding amount is available
+for a replacement batch. The original issue and its approved allocations stay in the batch history.
 
 Purchases → **Supplier payments**. A **bill** is an approved purchase to pay later that is still owed
 ([PURCHASING.md](PURCHASING.md#bills-and-payments)): entered with a due date (or *pay later*, due on the supplier's
@@ -267,11 +270,12 @@ the system. A date later than that silences a supplier the Minister excludes.
 
 ### A batch, step by step
 
-1. **Account**: the bank account to pay from (not a credit card; it needs its IBAN, and its BIC if the bank
-   wants one in the file), the payment date (today to one year ahead) and "bills due by".
-2. **Bills**: the owed bills in the account's currency due by that date. A bill can be picked when its
-   supplier's profile has an IBAN (otherwise "Add bank details" opens the supplier); bills already in a batch
-   show it and cannot be picked twice (one live batch per bill, enforced by the database).
+1. **Account**. Choose a bank account, payment method, payment date (today in the UAE to 365 days ahead)
+   and "bills due by". A transfer needs the account's IBAN and, if the bank requires it in the file, the BIC.
+2. **Bills**. Pick unpaid bills in the account's currency due by the chosen date. Transfers require a supplier
+   profile with an IBAN. Cheques need only the payee profile. A utility bill can be paid through the bank
+   connection without the supplier's IBAN. Reloading keeps each selection still eligible for that method.
+   Bills already in a batch show it and cannot be picked twice (one live batch per bill, enforced by the database).
 3. **Review** and **Create batch**: the batch gets a number (`PAY-00001`). The open credit notes of the
    suppliers whose bills it pays (in its currency, linked to the same profile, not in another batch) are set
    against those bills at once, oldest first, up to what is left to pay: one supplier's transfer is never
@@ -326,6 +330,13 @@ has it. Utility bills are paid the same way from a batch of method *utility bill
 (also on the supplier's portal) until the bank line is reconciled. **Email remittance advice** sends each
 supplier with an email on its profile what the batch pays it, bill by bill, each credit note set against them
 marked as such (bilingual by default; needs SMTP); its portal lists them with a minus.
+A manual payment and a new batch both check the outstanding amount and reservation while holding the bill
+lock. If another payment got there first, refresh the list before trying again. Any credit left after a set-off
+can go towards another batch or be matched to a refund.
+
+Only payments linked to this batch count towards settlement or prevent cancellation. A partial payment before
+the batch was created reduces the bill's balance and stays separate.
+
 A batch the bank has not paid can be **cancelled**; its bills can be batched again. A cancel while a bank line
 is being matched to its bills gets `409 already_reconciled` (and a match of a batch cancelled meanwhile `422
 links: batch_not_payable`), so a batch the bank paid is never cancelled.
@@ -435,7 +446,7 @@ the rules):
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/payment-batches` | – | `{ batches: Batch[], settings }` |
 | GET | `/api/companies/:cid/payment-batches/bills?account_id=&due_by=` | – | `{ account: { id, currency, iban, ready }, bills }` (with `supplier_id` the bill is linked to, its `iban`, `ready`) |
-| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque" }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
+| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque" }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; `422 expense_ids: too_many` for over 50 bills on one cheque, `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
 | GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
 | POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |
 | GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file; `409 batch_status \| batch_changed \| no_iban \| nothing_to_pay` |

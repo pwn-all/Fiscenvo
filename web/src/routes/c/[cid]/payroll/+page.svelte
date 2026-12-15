@@ -285,6 +285,7 @@
 			a.download = f.name;
 			a.click();
 			setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+			run.sif_at ??= new Date().toISOString(); // recorded by the server: no longer sent through the bank
 		} catch (e) {
 			toastError(e);
 		}
@@ -855,11 +856,11 @@
 			{:else}
 				<div class="stack tight">
 					<div class="row wrap">
-						<button class="btn primary" onclick={downloadSif}><Icon name="download" size={18} />{t('prl.download_sif')}</button>
+						{#if !run.bank_file || run.bank_file.status === 'rejected'}<button class="btn primary" onclick={downloadSif}><Icon name="download" size={18} />{t('prl.download_sif')}</button>{/if}
 						{#if hasPension}<button class="btn" onclick={() => downloadFile(`/payroll/runs/${run!.id}/pension`, `pension-contributions-${run!.month}.csv`)}><Icon name="download" size={18} />{t('pen.csv')}</button>{/if}
 						{#if hasScheme}<button class="btn" onclick={() => downloadFile(`/payroll/runs/${run!.id}/scheme-contributions`, `eos-scheme-contributions-${run!.month}.csv`)}><Icon name="download" size={18} />{t('hx.scheme_csv')}</button>{/if}
 					</div>
-					<p class="small muted">{t('prl.sif_hint')}</p>
+					{#if !run.bank_file || run.bank_file.status === 'rejected'}<p class="small muted">{t('prl.sif_hint')}</p>{/if}
 					{#if bank}<PayrollBankRun {cid} {run} {bank} onchange={(f) => run && (run.bank_file = f)} />{/if}
 					{#if hasPension}<p class="small muted">{t('pen.csv_hint', { employee: amt(run.totals.pension_employee ?? '0'), employer: amt(run.totals.pension_employer ?? '0'), government: amt(run.totals.pension_government ?? '0') })}</p>{/if}
 				</div>

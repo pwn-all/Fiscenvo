@@ -96,7 +96,8 @@ bridge (`POST /v1/events`), after the statement sync when one is due (and so doe
    which may hold the posting already): the statement brings them.
 2. **Pairing.** A notified line and the statement's line are one posting. They are paired one to one by
    the bank's reference of the posting (`bank_reference`, the same in both), the amount and the feed,
-   whichever arrives first. A statement line takes over a notified line: the line keeps its date,
+   whichever arrives first, and a statement line with the notified line's own id is that posting too
+   (a bank may give both the same id). A statement line takes over a notified line: the line keeps its date,
    amount and reconciliation, and takes the statement's id, text and balance. A notification arriving
    after its statement line adds nothing. Two identical charges under one reference pair with two
    lines. The pairing key is a salted hash (`bank_transactions.refkey`), like the duplicate key, and the

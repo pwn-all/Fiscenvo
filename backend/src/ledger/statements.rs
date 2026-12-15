@@ -170,10 +170,11 @@ pub fn earlier(from: Date, to: Date, by: &str, count: u8) -> Vec<(Date, Date)> {
         .collect()
 }
 
-/// Whether a period starting `from` falls in a financial year (ending in month `end_month`) IFRS 18 applies to: one
-/// beginning on or after 1 January 2027 (IFRS 18.C1); comparatives are presented the same way (IFRS 18.C2).
-pub fn ifrs18_applies(from: Date, end_month: u8) -> bool {
-    year_start(from, end_month) >= Date::from_calendar_date(2027, Month::January, 1).expect("valid date")
+/// Whether statements whose latest period ends on `to` are for a financial year (ending in month `end_month`) IFRS 18
+/// applies to: one beginning on or after 1 January 2027 (IFRS 18.C1); their comparatives, 2026 included, are presented
+/// the same way (IFRS 18.C2-C3, applied retrospectively).
+pub fn ifrs18_applies(to: Date, end_month: u8) -> bool {
+    year_start(to, end_month) >= Date::from_calendar_date(2027, Month::January, 1).expect("valid date")
 }
 
 // ---------------------------------------------------------------------------
@@ -432,9 +433,9 @@ pub(crate) struct Investing {
 /// - investing: money for non-current assets, a capitalised purchase's bill paid, and an asset-only invoice's receipts;
 /// - financing: equity, borrowings and lease liabilities, per account.
 ///
-/// Full IFRS from 2027 (`ifrs18`; IAS 7.34A-34D as IFRS 18 amends them): interest received and dividends received are
-/// investing, interest paid (finance costs with the accrued interest they settle, 2620) financing; elsewhere they stay
-/// in operating (IAS 7.33; IFRS for SMEs 7.14).
+/// Full IFRS from 2027 (`ifrs18`; IAS 7.18(b) and 7.34A-34D as IFRS 18 amends them): operating activities start from
+/// operating profit; interest received and dividends received are investing, interest paid (finance costs with the
+/// accrued interest they settle, 2620) financing; elsewhere they stay in operating (IAS 7.33; IFRS for SMEs 7.14).
 #[derive(Default, Debug, PartialEq)]
 struct Flows {
     before_tax: Decimal,
@@ -500,6 +501,10 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
         if !has_cash && !accounts.iter().any(pnl) {
             continue;
         }
+        // Interest or a dividend accrued (a receivable, shares): nothing received, a non-cash investing item (IAS 7.43).
+        // shortcut: collecting such a receivable later stays operating; trace it when the chart gets an interest
+        // receivable account.
+        let accrued = !has_cash && accounts.iter().any(interest_received);
         // Unrealised differences on cash (IAS 7.28): out of operating, shown beside the sections.
         if p.source == "fx_revaluation" {
             (f.fx_effect, f.fx_on_cash) = (f.fx_effect + money, f.fx_on_cash - money);
@@ -520,8 +525,13 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
                 } else if interest_paid(a) {
                     (f.moved, f.paid_interest) = (f.moved - v, f.paid_interest + v);
                 } else if interest_received(a) {
-                    (f.moved, f.received) = (f.moved - v, f.received + v);
+                    f.moved -= v;
+                    if has_cash {
+                        f.received += v;
+                    }
                 }
+            } else if accrued {
+                continue;
             } else if accrued_interest(a) {
                 f.paid_interest += v;
             } else if invested(a) {
@@ -561,11 +571,14 @@ fn cash_flow(
         }
     };
     rows.push(heading("operating_activities"));
-    rows.push(row("line", "profit_before_tax", &col(&|f| f.before_tax)));
+    // IFRS 18 starts from operating profit, interest and dividends already outside it (IAS 7.18(b) as amended).
+    match ifrs18 {
+        true => rows.push(row("line", "operating_profit", &col(&|f| f.before_tax + f.moved))),
+        false => rows.push(row("line", "profit_before_tax", &col(&|f| f.before_tax))),
+    }
     optional(&mut rows, "non_cash", col(&|f| f.non_cash));
     optional(&mut rows, "disposal_gains", col(&|f| f.disposal_gains));
     optional(&mut rows, "fx_on_cash", col(&|f| f.fx_on_cash));
-    optional(&mut rows, "interest_moved", col(&|f| f.moved));
     let working: Vec<BTreeMap<String, Decimal>> = all.iter().map(|f| f.working.clone()).collect();
     let (lines, _) = account_rows(chart, &working, |_| true);
     if !lines.is_empty() {
@@ -791,8 +804,14 @@ impl Books {
                 let Some(group) = pl_group(&a).filter(|g| *g != "tax") else { continue };
                 let income = l.credit - l.debit;
                 let sold = p.source_id.is_some_and(|id| sales.contains(&id)) && l.account == acct::OTHER_INCOME;
-                let tagged = tag.map(|t| {
-                    t.by_account.iter().find(|x| x.0 == l.account).map_or(t.deductibility.as_str(), |x| x.1.as_str())
+                // The line's own tag first, as `tax_summary` reads it: lines of one account may differ.
+                let tagged = l.deductibility.as_deref().or_else(|| {
+                    tag.map(|t| {
+                        t.by_account
+                            .iter()
+                            .find(|x| x.0 == l.account)
+                            .map_or(t.deductibility.as_str(), |x| x.1.as_str())
+                    })
                 });
                 let (key, gain) = if matches!(p.source, "disposal" | "partial_disposal") || sold {
                     ("disposals".to_string(), true)
@@ -1126,7 +1145,7 @@ pub(super) async fn report(
         basis,
         periods,
         extra,
-        ifrs18: s.framework.as_deref() == Some("ifrs") && ifrs18_applies(from, end_month),
+        ifrs18: s.framework.as_deref() == Some("ifrs") && ifrs18_applies(to, end_month),
         framework: s.framework.clone(),
         end_month,
     };
@@ -1357,6 +1376,26 @@ mod tests {
         assert_eq!(rows[0].amounts[2..], [Some(d("250")), Some(d("250.0"))]);
         assert_eq!(rows[1].amounts[3], None, "no percentage of nothing");
         assert!(rows[2].amounts.is_empty());
+    }
+
+    /// IAS 7.18(b) and 7.34A as IFRS 18 amends them: operating activities start from operating profit, and interest and
+    /// dividends are investing as cash comes in. Accrued against a receivable, or a dividend taken in shares, nothing is
+    /// received: no investing inflow, and operating nets to nil.
+    #[test]
+    fn accrued_interest_is_not_received_cash() {
+        let c = fixture();
+        let postings = vec![
+            post("2027-01-31", "journal", &[("1100", "100"), ("4150", "-100")]),
+            post("2027-01-31", "journal", &[("1600", "40"), ("4150", "-40")]),
+            post("2027-02-10", "bank", &[("1010", "30"), ("4150", "-30")]),
+        ];
+        let q1 = [(day("2027-01-01"), day("2027-03-31"))];
+        let full = cash_flow(&c, &postings, &q1, &Investing::default(), true);
+        let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
+        assert_eq!(got, (d("30"), Decimal::ZERO), "{full:?}");
+        assert_eq!(amount(&full, "net_change", 0), d("30"));
+        assert_eq!(full[1].key, "operating_profit", "interest is outside it: {full:?}");
+        assert_eq!(full[1].amounts, [Some(Decimal::ZERO)]);
     }
 
     /// The Corporate Tax return's profit or loss reads each posting line once, so its lines add up to the statement's

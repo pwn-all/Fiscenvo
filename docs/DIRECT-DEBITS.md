@@ -47,7 +47,12 @@ On an issued invoice with something due, whose customer has an active mandate in
 **Direct debits** card offers **Collect by direct debit** (accountants up):
 
 - **In one payment**: what is due, on a day (today or later).
-- **In instalments**: 2 to 24 monthly debits from a first day, in equal parts with the cents left over on the last.
+- **In instalments**: 2 to 24 monthly debits. Any spare cents go on the last debit or, if that would exceed
+  the maximum, are shared across the last debits.
+
+The form offers only counts that cover the full balance within the amount limits. It checks every date before
+you can request collection. For example, a fixed AED 1,000 mandate allows two debits for AED 2,000. For AED 2,500,
+choose another mandate or payment method.
 
 Each debit must stay within the mandate: its dates and limits (a fixed mandate takes its amount only), and together
 they never exceed what the invoice owes (`422 instalments: above_due`). One collection per invoice is in progress at a

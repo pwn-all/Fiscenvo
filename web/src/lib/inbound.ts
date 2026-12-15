@@ -42,13 +42,15 @@ export type InboundParsed = {
 	tax: string;
 	tax_aed?: string;
 	tax_inclusive: string;
+	prepaid: string;
 	payable: string;
 	checks: string[];
 };
 export type InboundDetail = InboundSummary & {
 	parsed?: InboundParsed | null;
 	suggestion?: { treatment: string; category: string };
-	/** The purchase lines a conversion makes without other choices. */
+	advances?: { id: string; date: string; description: string; balance: string }[];
+	totals_match?: boolean;
 	preview?: { description: string; category: string; treatment: string; net_amount: string; vat_amount: string }[];
 	/** An open purchase order this invoice likely bills (same supplier and amount). */
 	purchase_order?: { id: string; number: string; total: string; status: string } | null;

@@ -37,6 +37,7 @@ use crate::{AppState, registry};
 
 mod assets;
 mod leases;
+pub(crate) use leases::hold_lease;
 pub mod statements;
 pub use assets::Class;
 pub use statements::{Statement, default_subtype, subtypes};
@@ -318,6 +319,10 @@ fn ymd_opt<S: serde::Serializer>(d: &Option<Date>, s: S) -> Result<S::Ok, S::Err
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct PostLine {
+    /// Statement line of this deposit or cheque clearing. A manual clearing has a nil id.
+    /// Keep the posting's source document intact for reports and exports.
+    #[serde(skip)]
+    pub(crate) bank_line: Option<Uuid>,
     pub account: String,
     pub debit: Decimal,
     pub credit: Decimal,
@@ -344,6 +349,7 @@ pub struct Fcy {
 impl PostLine {
     pub fn debit(account: &str, amount: Decimal) -> Self {
         Self {
+            bank_line: None,
             account: account.into(),
             debit: amount,
             credit: Decimal::ZERO,
@@ -354,6 +360,7 @@ impl PostLine {
     }
     pub fn credit(account: &str, amount: Decimal) -> Self {
         Self {
+            bank_line: None,
             account: account.into(),
             debit: Decimal::ZERO,
             credit: amount,
@@ -361,6 +368,10 @@ impl PostLine {
             dims: Dims::new(),
             deductibility: None,
         }
+    }
+    fn cleared_by(mut self, line: Uuid) -> Self {
+        self.bank_line = Some(line);
+        self
     }
     /// The same line in these dimension values.
     pub fn with_dims(mut self, dims: &Dims) -> Self {
@@ -966,7 +977,8 @@ fn deposits(s: &Stored, basis: Basis) -> Vec<Posting> {
         .filter(|m| s.kind == "invoice" && !(m.cheque && basis == Basis::Cash && s.imported.is_none()))
         .filter_map(|m| {
             let d = m.deposit?;
-            let lines = vec![PostLine::debit(&d.account, m.money), PostLine::credit(m.account, m.money)];
+            let lines =
+                vec![PostLine::debit(&d.account, m.money).cleared_by(d.line), PostLine::credit(m.account, m.money)];
             let memo = format!("Deposited: {}", who.unwrap_or_default());
             Some(entry(v::parse_date(&d.date)?, "deposit", s.id, &reference, &memo, lines))
         })
@@ -1020,7 +1032,7 @@ fn cash_receipt(m: Money<'_>) -> Option<Money<'_>> {
         return Some(m);
     }
     let d = m.deposit.filter(|_| m.amount > Decimal::ZERO)?;
-    Some(Money { date: v::parse_date(&d.date)?, account: &d.account, deposit: None, ..m })
+    Some(Money { date: v::parse_date(&d.date)?, account: &d.account, ..m })
 }
 
 /// Bad debts (docs/LEDGER.md "Bad debts"): a write-off takes the unpaid part out of receivables, its VAT out of 2100
@@ -1266,7 +1278,13 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                 // What it collected for others, in the same share.
                 let owed = if gross.is_zero() { Decimal::ZERO } else { round2(received * held / gross) - held_booked };
                 held_booked += owed;
-                let mut lines = vec![PostLine::debit(m.account, m.money).fcy(currency, m.amount)];
+                let mut receipt = PostLine::debit(m.account, m.money).fcy(currency, m.amount);
+                if m.cheque
+                    && let Some(d) = m.deposit
+                {
+                    receipt = receipt.cleared_by(d.line);
+                }
+                let mut lines = vec![receipt];
                 if agent {
                     lines.push(PostLine::credit(revenue, sales - other - owed));
                 } else {
@@ -1557,7 +1575,7 @@ struct BillMoney {
     money: Decimal,
     amount: Decimal,
     cheque: bool,
-    cleared: Option<(Date, String)>,
+    cleared: Option<(Date, String, Uuid)>,
     /// Retention held back (B151): no money moves, the cash basis counts none.
     retention: bool,
 }
@@ -1586,7 +1604,7 @@ fn bill_payments_aed(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
                 money,
                 amount: p.amount,
                 cheque: p.cheque.is_some(),
-                cleared: p.cleared.as_ref().and_then(|c| Some((v::parse_date(&c.date)?, c.account.clone()))),
+                cleared: p.cleared.as_ref().and_then(|c| Some((v::parse_date(&c.date)?, c.account.clone(), c.line))),
                 retention: p.method == "retention",
             })
         })
@@ -1603,7 +1621,7 @@ fn bill_cash_money(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
         .filter_map(|m| match (m.cheque, m.cleared.clone()) {
             _ if m.retention => None,
             (false, _) => Some(m),
-            (true, Some((day, account))) if m.amount > Decimal::ZERO => Some(BillMoney { day, account, ..m }),
+            (true, Some((day, account, _))) if m.amount > Decimal::ZERO => Some(BillMoney { day, account, ..m }),
             _ => None,
         })
         .collect();
@@ -1627,9 +1645,9 @@ fn bill_payment_entries(e: &StoredExpense, m: &BillMoney, memo: &str, currency: 
         signed(acct::FX_DIFFERENCES, m.money - m.aed),
     ];
     let mut out = vec![normal(entry(m.day, "expense_payment", e.id, &reference, &format!("{what}: {memo}"), lines))];
-    if let Some((day, bank)) = m.cleared.as_ref().filter(|_| m.cheque && m.amount > Decimal::ZERO) {
+    if let Some((day, bank, line)) = m.cleared.as_ref().filter(|_| m.cheque && m.amount > Decimal::ZERO) {
         // A bill's payment leaving the bank (the FAF's "Cash Disbursement", the cash summary's suppliers).
-        let lines = vec![PostLine::debit(&m.account, m.money), PostLine::credit(bank, m.money)];
+        let lines = vec![PostLine::debit(&m.account, m.money), PostLine::credit(bank, m.money).cleared_by(*line)];
         let memo = format!("Cheque paid by the bank: {memo}");
         out.push(entry(*day, "expense_payment", e.id, &reference, &memo, lines));
     }
@@ -1771,7 +1789,7 @@ fn cash_bill(
     let mut booked = vec![Decimal::ZERO; parts.len()];
     let mut paid = Decimal::ZERO;
     let mut out = Vec::new();
-    for BillMoney { day, aed, account, money, .. } in bill_cash_money(e, to_pay) {
+    for BillMoney { day, aed, account, money, cleared, .. } in bill_cash_money(e, to_pay) {
         paid += aed;
         let mut shares: Vec<Decimal> = parts
             .iter()
@@ -1782,7 +1800,9 @@ fn cash_bill(
         shares[largest] += rest;
         let mut lines: Vec<PostLine> =
             parts.iter().zip(&shares).flat_map(|(c, x)| c.lines(*x, paid - aed, paid, to_pay)).collect();
-        lines.push(PostLine::credit(&account, money));
+        let mut payment = PostLine::credit(&account, money);
+        payment.bank_line = cleared.map(|(_, _, line)| line);
+        lines.push(payment);
         lines.push(signed(acct::FX_DIFFERENCES, money - aed));
         for (b, x) in booked.iter_mut().zip(&shares) {
             *b += x;
@@ -2515,6 +2535,7 @@ fn journal_posting(j: &Journal) -> Option<Posting> {
             .lines
             .iter()
             .map(|l| PostLine {
+                bank_line: None,
                 account: l.account.clone(),
                 debit: l.debit,
                 credit: l.credit,
@@ -2696,7 +2717,7 @@ pub(crate) async fn sources_in_group(
 pub(crate) async fn residual(
     st: &AppState,
     ctx: &CompanyCtx,
-    windows: &HashMap<Uuid, (Date, Option<Date>)>,
+    windows: &HashMap<Uuid, expenses::Deferral>,
 ) -> AppResult<crate::recovery::Residual> {
     let Some(cal) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(Default::default()) };
     let s = crate::recovery::load(st, ctx).await?;
@@ -2948,7 +2969,8 @@ fn open_foreign(src: &Sources, day: Date) -> Vec<Open> {
         let (fcy, carried) = (a.balance(day), a.carried(day));
         out.push(Open { account: a.code.clone(), currency: a.currency.clone(), fcy, carried });
     }
-    out.retain(|o| !o.fcy.is_zero());
+    // A bank account spent to nil at other rates than it was filled at still carries dirhams: restated to nil too.
+    out.retain(|o| !o.fcy.is_zero() || !o.carried.is_zero());
     out
 }
 
@@ -3168,13 +3190,14 @@ fn tax_summary(
         if !p.source_id.as_ref().is_some_and(&keep) {
             continue;
         }
-        // Tax penalties a disclosure or a journal books are fines whatever their source (a purchase keeps its own tag).
-        if matches!(p.source, "disclosure" | "journal") {
+        // Tax penalties booked other than by a purchase (a disclosure, a journal, a bank line) are fines, CT Law Art.
+        // 33(2); a purchase keeps its own tag.
+        let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else {
             for l in p.lines.iter().filter(|l| chart.get(&l.account).role == Some(acct::TAX_PENALTIES)) {
                 *out.by_deductibility.entry("fine_penalty".into()).or_default() += l.debit - l.credit;
             }
-        }
-        let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else { continue };
+            continue;
+        };
         let mut by_tag: Vec<(&str, Decimal)> = Vec::new();
         for l in p.lines.iter().filter(|l| chart.get(&l.account).kind == AccountType::Expense) {
             let t = l.deductibility.as_deref().unwrap_or_else(|| {
@@ -6018,6 +6041,15 @@ mod tests {
         assert_eq!(tags(Basis::Accrual, "2027"), (d("-1000"), d("-2000")), "the credit note");
         assert_eq!(tags(Basis::Cash, "2026"), (d("666.67"), d("1333.33")), "two thirds paid");
         assert_eq!(tags(Basis::Cash, "2027"), (d("-666.67"), d("-1333.33")), "the last third, less the credit note");
+        // The return's accounting schedule reads the same tags (B117).
+        let books = Books { src, chart: chart0() };
+        let m = books.emaratax_pnl(
+            &books.postings(Basis::Accrual),
+            (day("2026-01-01"), day("2026-12-31")),
+            |_| false,
+            |_, _| false,
+        );
+        assert_eq!((m["other_expenses"], m["fines"]), (d("1000"), d("2000")), "{m:?}");
     }
 
     /// A Tax Group takes out only what its intercompany documents add back: a member's own FTA penalty booked by a
@@ -6034,8 +6066,10 @@ mod tests {
             lines: vec![PostLine::debit(acct::TAX_PENALTIES, d("10000")), PostLine::credit(acct::BANK, d("10000"))],
         };
         let (from, to) = (day("2026-01-01"), day("2026-12-31"));
-        let posted = [penalty];
-        assert_eq!(books.tax_summary(&posted, from, to, |_| true).by_deductibility["fine_penalty"], d("10000"));
+        // One paid from a bank line categorised to 7370 is a fine too.
+        let paid = Posting { source: "bank", source_id: Some(Uuid::now_v7()), ..penalty.clone() };
+        let posted = [penalty, paid];
+        assert_eq!(books.tax_summary(&posted, from, to, |_| true).by_deductibility["fine_penalty"], d("20000"));
         assert!(books.tax_summary(&posted, from, to, |_| false).by_deductibility.is_empty());
     }
 
@@ -6361,6 +6395,15 @@ mod tests {
         src.runs = vec![run_at("2026-12-31", "3.70")];
         let ps = derive(&src, Basis::Accrual);
         assert_eq!((revalued(&ps, "1011"), revalued(&ps, acct::FX_UNREALISED)), (d("150.00"), d("-150.00")));
+        // USD 1,000 received at 3.60 and spent at 3.70: no dollars left, AED -100 carried; the run clears it, a gain.
+        src.fx_accounts = vec![crate::bank::FxAccount::of(
+            "1011",
+            "USD",
+            Default::default(),
+            vec![(day("2026-12-02"), d("1000"), d("3600")), (day("2026-12-10"), d("-1000"), d("-3700"))],
+        )];
+        let ps = derive(&src, Basis::Accrual);
+        assert_eq!((revalued(&ps, "1011"), revalued(&ps, acct::FX_UNREALISED)), (d("100.00"), d("-100.00")));
     }
 
     #[test]

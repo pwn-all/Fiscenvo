@@ -831,6 +831,7 @@ async fn insert_expenses(
         .collect::<AppResult<Vec<_>>>()?;
     crate::suppliers::hold(&mut *tx, ctx, &mut linked).await?;
     for ((_, date, approval), d) in rows.iter().zip(&linked) {
+        crate::ledger::hold_lease(tx, ctx, d).await?;
         let mut d = d.clone();
         d.payments.get_or_insert_with(Vec::new);
         let d = &d;
@@ -976,24 +977,60 @@ struct BackupIn {
     dry_run: bool,
 }
 
-/// Payments as `invoices::record_payment` accepts them: only on issued documents, dated, positive with
-/// at most two decimals, and never in a filed VAT period (payments post on their date).
-pub(crate) fn restored_payments(doc: &InvoiceDoc, issued: bool, filed: &[(Date, Date)]) -> AppResult<()> {
-    if doc.payments.is_empty() {
-        return Ok(());
-    }
-    let ok = |p: &invoices::Payment| {
-        p.amount > rust_decimal::Decimal::ZERO && p.amount.scale() <= 2 && !p.method.trim().is_empty()
-    };
-    let dates: Option<Vec<Date>> = doc.payments.iter().map(|p| v::parse_date(&p.date).filter(|_| ok(p))).collect();
-    match dates {
-        Some(_) if !issued => Err(AppError::field("payments", "invalid")),
-        None => Err(AppError::field("payments", "invalid")),
-        Some(d) if d.iter().any(|d| filed.iter().any(|(s, e)| s <= d && d <= e)) => {
-            Err(AppError::field("payments", "period_locked"))
+/// The legacy import has no cheque register. Only full backups can substantiate a return.
+pub(crate) fn restored_payments(
+    doc: &InvoiceDoc,
+    issued: bool,
+    filed: &[(Date, Date)],
+    register: Option<(Uuid, &HashMap<Uuid, crate::cheques::ChequeData>)>,
+) -> AppResult<()> {
+    let invalid = || AppError::field("payments", "invalid");
+    let mut held = HashMap::new();
+    for p in &doc.payments {
+        let date = v::parse_date(&p.date).ok_or_else(invalid)?;
+        if !issued || p.amount.is_zero() || p.amount.scale() > 2 || p.method.trim().is_empty() {
+            return Err(invalid());
         }
-        Some(_) => Ok(()),
+        if filed.iter().any(|(s, e)| *s <= date && date <= *e) {
+            return Err(AppError::field("payments", "period_locked"));
+        }
+        if p.amount.is_sign_positive() {
+            if p.reverse_settlement {
+                return Err(invalid());
+            }
+            if let Some(id) = p.cheque
+                && held.insert(id, p).is_some()
+            {
+                return Err(invalid());
+            }
+            continue;
+        }
+        // The register returns exactly what it last received, then may settle again (partial
+        // payment or re-presentation). Older returns predate the exchange-rounding flag.
+        let (invoice, cheques) = register.ok_or_else(invalid)?;
+        let id = p.cheque.ok_or_else(invalid)?;
+        let cheque = cheques.get(&id).ok_or_else(invalid)?;
+        let receipt = held.remove(&id).ok_or_else(invalid)?;
+        if doc.input.kind != "invoice"
+            || cheque.currency != doc.input.currency
+            || cheque.security
+            || receipt.applied_with.is_some()
+            || p.applied_with.is_some()
+            || receipt.method != "20"
+            || p.method != "20"
+            || receipt.amount != -p.amount
+            || receipt.date > p.date
+            || receipt.deposit.is_some()
+            || p.deposit.is_some()
+            || !cheque.links.iter().any(|l| l.kind == "invoice" && l.id == invoice && l.amount >= receipt.amount)
+            || !cheque.history.iter().any(|e| {
+                e.date == p.date && matches!(e.status.as_str(), "bounced" | "returned" | "partly_paid" | "cancelled")
+            })
+        {
+            return Err(invalid());
+        }
     }
+    Ok(())
 }
 
 /// A restored issued invoice must keep closed books unchanged, including its revenue-recognition dates.
@@ -1128,7 +1165,7 @@ async fn import_backup(
                     _ => None,
                 })
                 .collect();
-            restored_payments(&doc, status == "issued", &filed)?;
+            restored_payments(&doc, status == "issued", &filed, None)?;
             // Bad debts written off (`vat_records`): only on issued invoices, each within what was open and booked to
             // the bad-debts account's ten codes (`ledger::role_code`).
             let fair = |w: &invoices::WriteOff| {
@@ -1362,6 +1399,61 @@ pub(crate) async fn table_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_cheque_receipt_can_be_returned() {
+        let invoice = Uuid::now_v7();
+        let cheque = Uuid::now_v7();
+        let mut doc = InvoiceDoc::default();
+        doc.input.kind = "invoice".into();
+        let receipt = invoices::Payment {
+            id: Uuid::now_v7(),
+            date: "2026-10-01".into(),
+            method: "20".into(),
+            cheque: Some(cheque),
+            amount: 100.into(),
+            ..Default::default()
+        };
+        let returned = invoices::Payment {
+            id: Uuid::now_v7(),
+            date: "2026-10-02".into(),
+            amount: -receipt.amount,
+            reverse_settlement: true,
+            ..receipt.clone()
+        };
+        let register = HashMap::from([(
+            cheque,
+            crate::cheques::ChequeData {
+                currency: doc.input.currency.clone(),
+                links: vec![crate::cheques::Link {
+                    kind: "invoice".into(),
+                    id: invoice,
+                    amount: receipt.amount,
+                    ..Default::default()
+                }],
+                history: vec![crate::cheques::Event {
+                    date: returned.date.clone(),
+                    status: "bounced".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )]);
+        let valid = |d: &InvoiceDoc| restored_payments(d, true, &[], Some((invoice, &register))).is_ok();
+        doc.payments = vec![receipt, returned.clone()];
+        assert!(valid(&doc));
+        assert!(restored_payments(&doc, true, &[], None).is_err());
+        assert!(restored_payments(&doc, true, &[], Some((Uuid::now_v7(), &register))).is_err());
+        doc.payments[1].reverse_settlement = false;
+        assert!(valid(&doc), "older returns keep their original exchange rounding");
+        doc.payments.push(returned);
+        assert!(!valid(&doc), "cannot return a receipt twice");
+        doc.payments.pop();
+        doc.payments[1].amount = (-99).into();
+        assert!(!valid(&doc), "wrong amount");
+        doc.payments.remove(0);
+        assert!(!valid(&doc), "no receipt");
+    }
 
     /// B001: rows of one supplier document (same supplier, number and date) become one purchase with a line per row;
     /// other rows stay as they are, each named by its first row.

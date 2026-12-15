@@ -488,7 +488,10 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the confirmation says whether it is the bank's **test environment** (no real money) or a **live** bank; tick the
    box and send. The run shows what the bank did (**Check status**; employees the bank did not pay are named). If
    the bank did not answer, **Send again** asks the bank first and sends the same file again only when the bank has
-   no record of it some minutes after it was sent. In **WPS**, **Check
+   no record of it some minutes after it was sent; it shows the account and the kind of bank the file first went
+   to. A run is paid either with its WPS file or through the bank, never both: once you download its WPS file it is
+   not sent through the bank (pay it with the file and mark it paid), and a run the bank has offers no WPS file. A
+   run restored from a backup counts as downloaded unless the bank already has it. In **WPS**, **Check
    now** shows the ministry's WPS status per month, and **Compare now** lists the workers the ministry has that are
    not employees here, employees it does not list, and different wages.
 
@@ -647,16 +650,20 @@ If the provider does not answer, the invoice is **queued** and sent again automa
 under **Attempts**); the bell shows how many are waiting. If the provider **refuses** an invoice (the bell and an
 email to owners and admins tell you), fix the customer's or your company's details in their record, then choose
 **Correct and resubmit** on the invoice: the same number, dates and amounts go out again with the corrected
-details (you can also fix each line's item name, type, HS code and GTIN, and the references). If the buyer
-already has the e-invoice, choose **Credit and re-issue** instead: a credit note cancels it and a copy opens as a
-new draft to correct and issue.
+details (you can also fix each line's item name, type, HS code and GTIN, and the references). A transmission
+that **failed** while its delivery to the buyer or its report to the FTA is still under way waits until the
+provider has finished with both: until then it can be neither corrected nor sent again. If the provider still
+holds the number with the version sent before, the corrected invoice is marked refused and says so: then use
+**Credit and re-issue**. If the buyer already has the e-invoice, choose **Credit and re-issue** instead: a
+credit note cancels it and a copy opens as a new draft to correct and issue.
 
 **Deadlines.** Each e-invoice must be issued and sent within 14 days of its date of supply (a credit note:
 within 14 days of the event it records, which you enter as **Date of the event**; if you are not VAT
 registered, within 14 business days). The invoice shows its deadline; **Invoices → E-invoices late** and the
 bell list those past it, and the e-invoice filters show what is left to do with the penalties at stake (AED 100
-each, at most AED 5,000 a month for invoices and as much for credit notes, from your mandatory date). The VAT
-return also warns about tax invoices and credit notes issued more than 14 days late (AED 2,500 each).
+each, at most AED 5,000 a month for invoices and as much for credit notes, from your mandatory date; none for an
+excluded transaction you sent voluntarily or its credit notes). The VAT return also warns about tax invoices and
+credit notes issued more than 14 days late (AED 2,500 each).
 
 **Excluded transactions.** Sales to a member of your own VAT group (until 31 December 2028; tick **Member of the
 same VAT group as us** on the customer), exempt financial services, and the airline and government cases are not
@@ -668,7 +675,8 @@ your TIN comes from it, not from the group's TRN.
 **When your registered details change** (name, address, licence, TRN, VAT group), report the change to the FTA
 in EmaraTax within 20 business days and tell your provider within 5 business days of the FTA confirming it.
 **Settings → E-invoicing** lists each change: enter the day the FTA confirmed it and the day you told the
-provider. Until then the bell reminds you.
+provider (not before the FTA confirmed it). Until then the bell reminds you. If you sell only to consumers you
+have no provider to tell: the FTA reminder stays.
 
 The XML sent to your provider is kept exactly as sent, with the provider's answers (**E-invoice record**), and
 **Download XML** gives you that copy. Invoices to consumers are not e-invoices: they have no XML and
@@ -1070,7 +1078,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   → Direct debits** and picks the account collections go into ([DIRECT-DEBITS.md](../DIRECT-DEBITS.md)). With a
   customer's signed mandate, **Register a mandate** on its **Statement of account** tab sends it to the bank in three
   steps; the customer's bank approves it later (**Check status**). On an issued invoice, **Collect by direct debit**
-  asks for what is due in one payment or in monthly instalments; after your approval rule, an owner or admin presses
+  offers one payment or monthly instalments that cover the full balance within the mandate’s limits. If no split
+  fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
   **Send to the bank** and confirms (the confirmation says **Sandbox**, no real money, or **Live**). A paid debit is
   recorded on the invoice and its bank line matches it; a debit returned unpaid leaves the invoice open and its
   reminders go on. Sending again never collects twice.
@@ -1330,7 +1339,8 @@ in its place (5.6). Tick **Book each bill as it is made** for bills that need no
 **Bills by email.** Under **Settings → Email server → Mailbox for bills**, connect a mailbox (or folder) where
 suppliers send bills. Each time a member opens the app, PDFs and photos go to the document inbox and e-invoice XML to
 the incoming e-invoices (marked **Email copy**), with the sender. You can accept mail only from listed senders. A PDF
-with active content is refused.
+with active content is refused. If the mailbox is busy, wait for the check to finish before changing
+its settings. A new account or folder starts at its oldest message.
 
 ### 5.6 Incoming e-invoices
 
@@ -1343,7 +1353,14 @@ app adds the VAT you account for. The expense keeps the supplier's date and the 
 decides the VAT period. An e-invoice whose totals do not add up, or that names another buyer, is marked
 **Needs review**: convert it only with a reason, which is kept with the expense. When it matches an open
 purchase order, Fiscenvo offers to bill that order, line by line. When it is the expected bill of a recurring bill,
-Fiscenvo offers to book it in its place.
+Fiscenvo offers to book it in its place. A received e-invoice larger than 2 MB (a supplier's attachments embedded)
+is listed as **Not brought in**, with your provider's reference: open it in your provider's portal; the e-invoices
+after it still arrive.
+
+Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or
+gross total, check the selection or record the purchase manually. Unpaid self-billed invoices also appear as
+open bills. For a part-paid invoice, select the matching supplier advance when recording the bill.
+Record the remaining payment on the purchase when you pay the supplier.
 
 ### 5.7 Imported goods and customs
 
@@ -1377,6 +1394,12 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
 6. When the statement shows the payment, open **Bank**, and accept the **Payment batch** suggestion on that
    line: each bill becomes paid, and each credit note settled, on that date from that account.
 
+Earlier partial payments reduce what you owe. Match only the balance paid by this batch. Use any remaining
+supplier credit on a later batch or match it to a bank refund.
+
+For cheque payments, select up to 50 bills per supplier in each batch. Clear the cheque on the account you
+drew it on. If it bounces, record the bounce in **Bank → Cheques**, then select the outstanding bills again.
+
 A batch the bank has not paid can be cancelled. If a bill or the supplier's bank details change after the batch
 was made, the file is refused: cancel the batch and make a new one.
 
@@ -1392,10 +1415,11 @@ and admins, instead of the file:
    whether the connection is a **sandbox** (the bank's test environment, no real money) or **live**. If the bank did
    not confirm a supplier's IBAN as theirs, the confirmation lists the supplier: check the IBAN with them, then tick
    **I checked these IBANs with the suppliers**. A batch whose bank file you already downloaded is not sent through
-   the bank as well (it could be paid twice): mark it sent once you upload the file, or cancel it and make a new
-   batch.
+   the bank as well (it could be paid twice), nor is one restored from a backup before it went to the bank: mark it
+   sent once you upload the file, or cancel it and make a new batch.
 2. The batch is sent: each transfer shows the bank's answer. **Check status** asks again (it is also asked when
-   someone opens the company). A **rejected** payment puts its bills back among the bills to pay. If the bank did not
+   someone opens the company). A **rejected** payment puts its bills back among the bills to pay; when the bank
+   rejected every payment, bills a supplier's credit note covers are still settled by it. If the bank did not
    answer, the batch shows **Not confirmed**: check the status, or choose **Send again** (the bank never pays the
    same instruction twice).
 3. When the statement shows the payment, accept the bank line's suggestion as for a file.
@@ -1443,10 +1467,15 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 
 ### 5.9.1 Bank reconciliation, cash floats and bank facilities
 
+- Moving the Stripe opening date earlier brings in older transactions on the next sync. Resetting a fee
+  match keeps the purchase. Sync again to reconnect it, then check any fee that remains unmatched.
 - Sync Stripe at least an hour after the last sale on month end. Compare its balance in Bank and investigate
   differences before closing. For supported plugins download the payout CSV the day after a settlement, import it
   into clearing and match the payout to the bank.
-- A signed statement blocks later imports through its date. Ask the owner to reopen it first.
+- A signed statement blocks imports and removal of manual entries through its date. Ask the owner to reopen it first.
+  Archive accounts with statement history to keep the statements available for audit.
+- To remove a reconciled payment, undo its bank match first. On imported invoices, both the transfer and the bank line
+  must be dated after the cutover. Loyalty points never appear as bank receipts.
 - When the bank uses LC margin, match the full bill and credit the shortfall to Margin deposits.
 - **Find and match.** In a bank line's panel, **Find and match** searches every open invoice, bill, claim, batch and
   recorded payment; tick several and set what each takes. When they do not add up to the line (a customer's bank kept
@@ -1470,7 +1499,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   statement brought stay). The connection shows the time of the last notification; an owner or admin turns them off
   there.
 - **Zero-rated income after your e-invoicing go-live** needs an e-invoice: post it with the reason there is none (a
-  consumer, an excluded transaction) or use **Create invoice from this line**.
+  consumer, an excluded transaction) or use **Create invoice from this line**. If interrupted, retry with the same customer
+  and description. Undoing the match removes the payment and keeps the invoice for reuse.
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
   split from the bank, the part due within 12 months), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
@@ -1851,7 +1881,8 @@ scheme".
 
 When a customer does not pay, you can write the invoice off as a bad debt and take its VAT back (Federal Decree-Law
 No. 8 of 2017, Art. 64). Open the issued invoice; the **Bad debt** card shows from when this is possible: more than six
-months after the date of supply, and only once the return of that supply's period is filed.
+months after the date of supply, once the return of that supply's period is filed and the FTA account shows
+the liability settled. A pending submission does not qualify.
 
 1. **Tell the customer.** Choose **1. Tell the customer**, check the amount and, if you like, **Email it**. Fiscenvo
    makes a notice in English and Arabic with the invoice number and date and the amount written off, keeps it in
@@ -2450,6 +2481,10 @@ The restored company has every record and file of the backup, with the same docu
 details and XML; the ledger and the VAT figures are the same as in the original. Numbering continues
 after the restored documents. Afterwards enter the passwords of connected services again (Settings) and
 invite the members.
+
+A returned cheque brings back both the receipt and its reversal. When restoring a full backup made
+before the app tracked bill payments separately, check the open bills. Planned bank transfers still
+due after the restore date remain open until you record payment.
 
 A backup is refused, and nothing is restored, when the password is wrong, a part is missing, a file was
 changed or damaged, or the company already has records. Each refusal is recorded in the audit log as

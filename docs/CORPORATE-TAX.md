@@ -127,7 +127,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      entertainment is fully deductible.
    - In full: fines and penalties (except compensation for damages or breach of contract),
      non-qualifying donations, bribes, distributions, Corporate Tax, foreign tax, and a natural-person
-     owner's drawings (Art. 33).
+     owner's drawings (Art. 33): a purchase's by its tag, and whatever else books 7370 Tax penalties
+     (a journal, a voluntary disclosure, a bank line categorised to it).
    - The owner's private share of mixed costs. The rules above apply to the business share only, so a
      cost is never added back beyond its amount.
    - Payments to connected persons above market value (Art. 36; you assess the excess), or the excess the transfer
@@ -330,6 +331,9 @@ foreign tax credit.
   returns if several years of credits were used. A voluntary disclosure recalculates the credit used against
   the corrected tax and carries the balance into subsequent open periods
   ([TAX-FILING.md](TAX-FILING.md#voluntary-disclosures); test `a_corporate_tax_disclosure_never_refunds_a_credit`).
+  A return approved or filed in between keeps the credit it used, oldest first, and its own claim; what the
+  disclosure restored passes through it (`corporate_tax::rd_through`; test `rd_tax_credit_from_projects_to_the_return`:
+  2026 corrected after 2027 was approved, the 11,250 restored reaches 2028).
   Examples:
   - test `rd_credit_after_the_foreign_tax_credit`: taxable income 2,000,000 (tax 146,250), a foreign tax credit of
     10,000 and one project with AED 600,000 of consumables and 2 R&D Staff: 90,000 off, 46,250 payable;
@@ -500,7 +504,7 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    invoices and expenses between members, matched by TRN (Art. 42(1)). The add-backs from the tags of
    a removed expense go with it: the member keeps the add-backs of its remaining costs, rounded once
    (50% of entertainment kept, not two rounded totals subtracted). External fines and penalties booked by
-   journal or voluntary disclosure on 7370 stay in the member's add-backs (Art. 33(2)). When only one member
+   journal, voluntary disclosure or bank line on 7370 stay in the member's add-backs (Art. 33(2)). When only one member
    booked an intercompany document, its side is still removed and the difference is listed for you to reconcile.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
 4. Losses are pooled at group level. A group return **marked filed** (*Mark as filed*, `POST

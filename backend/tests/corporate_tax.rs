@@ -1002,8 +1002,14 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     assert_eq!(used(&f), expected);
     assert_eq!(f["ct"]["loss_continuity"], json!({ "holds": true, "register": false }));
 
+    // 2027 approved as it stands: 96,750 of the credit used.
+    let answers = json!({ "adjustments": {}, "ct": { "loss_continuity": true, "audited": true } });
+    ceo.ok("PUT", &ct27, Some(answers.clone())).await;
+    approve(&mut ceo, &ct27).await;
+
     // 2026 filed, then corrected down by 125,000 by a voluntary disclosure: no tax, and the credit is not refunded (MD
-    // 24/2026 Art. 2(2)): the 11,250 it paid is carried forward again, so 2027 uses all 108,000.
+    // 24/2026 Art. 2(2)): the 11,250 it paid is carried forward again. The approved 2027 return keeps what it used, so
+    // the 11,250 passes through it to 2028.
     let filed = json!({ "reference": "CT-26", "filed_at": "2026-12-01" });
     ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(filed)).await;
     let body = json!({ "rows": [{ "box": "taxable_income", "amount": "-125000" }], "reason": "Salaries left out",
@@ -1020,8 +1026,12 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     let submit = json!({ "reference": "VD-CT-26", "submitted_on": "2026-12-01" });
     let vd = ceo.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit)).await;
     assert_eq!(vd["status"], "submitted");
-    let restored = (Some("108000.00".to_string()), Some("108000.00".to_string()), Some("173250.00".to_string()));
-    assert_eq!(used(&ceo.ok("GET", &ct27, None).await), restored);
+    assert_eq!(used(&ceo.ok("GET", &ct27, None).await), expected);
+    // 2028's sales (by a journal: e-invoices are issued on their day by then).
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2028-03-15", "1010", "4000", "3500000"))).await;
+    let ct28 = format!("{base}/filings/ct/2028-01-01");
+    let restored = (Some("11250.00".to_string()), Some("11250.00".to_string()), Some("270000.00".to_string()));
+    assert_eq!(used(&ceo.ok("PUT", &ct28, Some(answers)).await), restored);
 }
 
 /// The return as EmaraTax shows it (B117; docs/CORPORATE-TAX.md "The return as EmaraTax shows it"): sales, cost of

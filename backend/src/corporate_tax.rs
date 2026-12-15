@@ -895,6 +895,29 @@ pub(crate) fn resettle(out: &mut Result, mut sources: Vec<ForeignSource>) {
     settle_available(out, &sources);
 }
 
+/// The R&D credits a filed Tax Period ending `end` carries out when what it carried in (`carried`) changed after it
+/// was filed (a disclosure of an earlier period): it used what its return used, oldest first as `settle_available`
+/// takes them, and adds its own claim (CD 215/2025 Art. 6(1)-(3)); credit it lost (ownership, claw-back) stays lost.
+// shortcut: credit the filed return used that is no longer there is not flagged; that return needs its own disclosure.
+pub(crate) fn rd_through(r: &Result, carried: &RdCarry, end: Date) -> RdCarry {
+    let Some(s) = &r.rd else { return carried.clone() };
+    if !s.forfeited.is_zero() || !s.clawback.is_zero() {
+        return r.rd_after.clone();
+    }
+    let mut credits = carried.credits.clone();
+    if s.credit > Decimal::ZERO {
+        credits.push(RdBlock { origin_end: end, amount: s.credit });
+    }
+    credits.sort_by_key(|b| b.origin_end);
+    let mut left = s.used;
+    for b in &mut credits {
+        let take = b.amount.min(left);
+        (b.amount, left) = (b.amount - take, left - take);
+    }
+    credits.retain(|b| b.amount > Decimal::ZERO);
+    RdCarry { credits, used: carried.used + s.used, last_claim: r.rd_after.last_claim.clone() }
+}
+
 /// CT Law Arts. 44 and 47, CD 215/2025 Art. 6 and MD 24/2026 Art. 2(2).
 fn settle_available(out: &mut Result, sources: &[ForeignSource]) {
     (out.foreign_tax_credit, out.foreign_credits) = foreign_tax_credit(sources, out.tax, out.taxable_income);
@@ -2316,6 +2339,12 @@ mod tests {
         // Tax 90,000: the 78,750 of 2026, then 11,250 of 2027's 75,000.
         assert_eq!((r27.rd_tax_credit, r27.payable), (d("90000.00"), d("0.00")));
         assert_eq!(r27.rd_after.credits, [RdBlock { origin_end: e27, amount: d("63750.00") }]);
+        // Filed as it is, 2027 hands on what it carries; 5,000 of 2026's restored since (a disclosure) goes first in
+        // the 90,000 it used, so 5,000 more of 2027's own is left.
+        assert_eq!(rd_through(&r27, &b.rd_carried, e27), r27.rd_after);
+        let mut restored = b.rd_carried.clone();
+        restored.credits[0].amount += d("5000");
+        assert_eq!(rd_through(&r27, &restored, e27).credits, [RdBlock { origin_end: e27, amount: d("68750.00") }]);
         assert_eq!((r27.rd_after.used, r27.rd.unwrap().brought_forward), (d("101250.00"), d("78750.00")));
         // No claim in 2028: the carried credit alone, and it does not lapse.
         let (s28, e28) = year(2028);

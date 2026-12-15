@@ -427,7 +427,8 @@ data or keys.
   as sealed, written by the application in the transaction of the write), are linked when their transaction
   commits: `hash = SHA-256(previous hash ‖ the entry's columns)`, under a per-company advisory lock taken by a
   deferred trigger (migration 0210), so the lock is the last one a transaction takes and concurrent writers make
-  one chain in commit order. `GET /integrity` (owners, admins, auditors) recomputes every link and every hash
+  one chain in commit order. Each check reads the chains, file references and records from one database
+  snapshot. A posting committed during the check appears on the next check. `GET /integrity` (owners, admins, auditors) recomputes every link and every hash
   from the rows, opens every posted record with the company key and compares it with its last entry, and names
   the first break: an entry deleted (`missing`), edited (`edited`) or linked elsewhere (`relinked`), a record
   deleted, changed or put back from an older copy (`missing`, `changed`, `unreadable` after a key rotation). Key

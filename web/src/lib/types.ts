@@ -1176,6 +1176,7 @@ export type ImportAdjustment = BoxFigure & { reference?: string | null; note: st
 export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; unexplained: string };
 
 export type Filing = {
+	ref_companies?: Record<string, string>;
 	stockpile?: import('./excise.ts').Stockpile[];
 	kind: FilingKind;
 	period_start: string;

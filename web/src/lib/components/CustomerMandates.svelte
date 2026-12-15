@@ -10,7 +10,8 @@
 	import { date, dateTime, money } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { readDataUrl } from '#lib/files.ts';
-	import { FREQUENCIES, ID_TYPES, type DdOverview, type Mandate, uaeToday } from '#lib/directdebits.ts';
+	import { FREQUENCIES, ID_TYPES, type DdOverview, type Mandate } from '#lib/directdebits.ts';
+	import { uaeToday } from '#lib/dates.ts';
 	import type { Customer } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';

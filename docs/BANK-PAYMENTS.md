@@ -42,8 +42,10 @@ and asks for the purpose code (prefilled from Payment rules). The request carrie
 - **A file downloaded is the other way.** Once the batch's bank file (pain.001 or CSV) was downloaded, it may be paid
   with that file, so it is never sent through the bank as well: `409 batch_file_downloaded` (the batch's `file_at`
   records the first download, under the batch's version, so a download and a send racing each other cannot both
-  pass; for a batch downloaded before that record existed, the audit log's `payment_batch.exported` counts). Mark it
-  sent once the file is uploaded, or cancel it and make a new batch to pay through the bank.
+  pass; for a batch downloaded before that record existed, the audit log's `payment_batch.exported` counts, and a
+  batch restored from a full backup without the record counts as downloaded, as the audit log that would tell stays
+  on the old server). Mark it sent once the file is uploaded, or cancel it and make a new batch to pay through the
+  bank.
 - **IBANs the bank did not confirm.** When the latest IBAN check with the bank of a supplier in the batch warns
   (another holder, or no such account: [BANK-CONNECTORS.md](BANK-CONNECTORS.md#iban-verification-verify_iban)), the
   confirmation step lists those suppliers and the owner or admin ticks that they checked the IBANs with the
@@ -60,9 +62,9 @@ and asks for the purpose code (prefilled from Payment rules). The request carrie
 | --- | --- | --- |
 | `pending` | The bank has it | The batch is **sent**; its bills show *payment in progress* |
 | `completed` | The bank paid it | Shown on the batch and its bills; the bill is paid when the bank line is matched |
-| `rejected` | Refused, final, nothing paid (with the bank's code) | Its bills and credit notes leave the batch and are **open again**; a batch whose payments were all rejected is cancelled |
+| `rejected` | Refused, final, nothing paid (with the bank's code) | Its bills and credit notes leave the batch and are **open again**; a batch whose payments were all rejected is cancelled, unless transfers its credit notes cover are left: those are set off and the batch is **paid** |
 | `unknown` | Sent, no answer (the bridge or bank did not answer) | Nothing else pays it; **Check status**, or **Send again** with the same keys |
-| `not_sent` | The bank has nothing under the key 15 minutes or more after it was sent | It never arrived: send again, or cancel the batch |
+| `not_sent` | The bank has nothing under the key 15 minutes or more after it was sent | It never arrived: send again (it is `unknown` again until the bank answers, so a lost answer keeps it from a cancel), or cancel the batch |
 
 A refusal before the request reaches the bank (a rate limit, refused credentials, an invalid request,
 `not_supported`) undoes the attempt: the batch is as it was. **Check status** (accountants and above) asks the bank

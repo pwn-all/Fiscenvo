@@ -21,7 +21,9 @@ Incoming e-invoices (`POST /api/companies/:cid/inbound/fetch`, accountant+) does
 company key, so nothing is fetched while nobody opens the app (as for sending: [E-INVOICING.md →
 Transmission](E-INVOICING.md#transmission)).
 
-- Each document is stored once, by the provider's reference (`inbound_invoices.asp_ref`, unique per company).
+- Each document is stored once, by the provider's reference (`inbound_invoices.asp_ref`, unique per company and feed).
+  The provider, URL and account scope both the reference and its aliases. Legacy references without a feed
+  are matched to the stored documents again on the next delivery.
   A new reference for the same UUID (BTAE-07) and sender endpoint joins the existing copy, including an
   upload or inbox delivery. If either identifier is missing, the XML must match byte for byte. Later fetches skip
   all known references before downloading XML.
@@ -31,6 +33,9 @@ Transmission](E-INVOICING.md#transmission)).
   provider no longer knows starts over too.
 - The received time is the provider's when it says (Flick), else the time it was stored.
 - At most 100 new documents a fetch (10 pages of a list or feed); the rest come with the next one.
+- A document larger than 2 MB (as an upload may be) or not UTF-8 text is not brought in: it is listed as invalid,
+  "Not brought in", with the provider's reference to open it at the provider, so it is known and never holds up
+  the documents after it (Flick's feed moves on past it). A download that breaks off is read again next time.
 - A provider that does not answer leaves the automation run going; the documents come next time.
 
 ## Parsing and checks
@@ -78,7 +83,9 @@ Transmission](E-INVOICING.md#transmission)).
   own box of the VAT return and its own row of the FTA Audit File. The supplier's VAT of each category and rate
   (its `TaxSubtotal`) is shared out over that category's lines by net, the last line taking the rounding. A
   document of one line is stored as before, as a one-line purchase. Past 200 lines, lines of the same category
-  and rate are summed (the purchase limit). The detail shows the lines the conversion makes (`preview`).
+  and rate are summed (the purchase limit). The preview updates when you change the category or treatment.
+  Ready invoices stored without allowance details recover them from their original XML. Before booking, the lines
+  must match the net and gross totals in document currency, excluding recipient VAT from the gross.
 - **Reverse charge.** On an `AE` line the supplier shows no VAT: the line carries the VAT the company accounts
   for as the recipient, at the line's rate (5% when none or 0% is stated) on its net (Decree-Law Art. 48(1)). An AED 10,000
   reverse-charge invoice showing VAT 0 puts 10,000 and 500.00 in box 3, recovers 500.00 in box 10 (300.00 at 60%
@@ -94,6 +101,10 @@ Transmission](E-INVOICING.md#transmission)).
   purchase's received date when later than the document's own date: input tax is recovered from then (Decree-Law
   Art. 55(1); [TAX-FILING.md](TAX-FILING.md)) and the period lock reads it, so an invoice dated 20 January and
   received 5 March is recovered in March, never in January.
+- **Payment terms.** A positive amount due creates an open bill, payable on the stated due date or, if
+  missing, the invoice date. For a partially prepaid invoice, select an existing advance from the same
+  supplier in the same currency covering the prepayment. Conversion applies it in the same transaction.
+  Where several advances or prior approval are needed, record the bill and apply the advances manually.
 - **Attachment.** The original XML is attached to the expense (`application/xml`).
 - **Duplicates.**
   - A document is a duplicate when an expense, or an earlier non-dismissed incoming document, has
@@ -148,9 +159,9 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 | ------ | ---- | ----- |
 | GET | `/api/companies/:cid/inbound` | All members. Opens pending deliveries, returns summaries with `checks`, `blocking`, `duplicate_of`, `raised_by_buyer` and `invoice_id`; `source` is `upload`, `inbox`, `supplier`, `asp` or `email` (a copy emailed to the mailbox for bills, with its `sender`: [PURCHASING.md](PURCHASING.md#bills-by-email)). The detail suggests the open `purchase_order` it bills and the `expected_bill` of a recurring schedule it is; `POST …/convert` takes `purchase_order_id` (its lines are matched to the order's) and `replaces` (that expected bill goes to the trash as it is booked). |
 | POST | `/api/companies/:cid/inbound` | Accountant+. `{ xml, filename? }` → detail (`status: ready \| invalid`). |
-| GET | `/api/companies/:cid/inbound/:id` | Detail, with `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category) and `preview` (the purchase lines a conversion makes). |
+| GET | `/api/companies/:cid/inbound/:id` | Accepts optional `category`, `treatment`, `exchange_rate` and `recoverable_percent` query parameters for the preview. Returns eligible `advances` for part-prepaid invoices, `totals_match` on purchases and `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category) and `preview` (the purchase lines a conversion makes). |
 | GET | `/api/companies/:cid/inbound/:id/xml` | The original XML. |
-| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). A document a customer raised for the company (`raised_by_buyer`) is booked as a sale instead (sales area, full): `{ allow_duplicate?, confirm? }` → `{ inbound, invoice: { id, number, kind } }`; `409 customer_missing` (no customer with its TRN or TIN), `409 totals_differ`, `409 unsupported` (a negative line), `409 duplicate` (booked already), `422` field errors of the draft rules. |
+| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, advance_id? (required for partial prepayment), allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 totals_mismatch` (check the treatment or record manually), `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). A document a customer raised for the company (`raised_by_buyer`) is booked as a sale instead (sales area, full): `{ allow_duplicate?, confirm? }` → `{ inbound, invoice: { id, number, kind } }`; `409 written_off` (reverse any remaining write-off on the original sale before crediting it), `409 customer_missing` (no customer with its TRN or TIN), `409 totals_differ`, `409 unsupported` (a negative line), `409 duplicate` (booked already), `422` field errors of the draft rules. |
 | POST | `/api/companies/:cid/inbound/fetch` | Accountant+ (an API token needs the `full` scope). Fetches what the provider received → `{ fetched }`. `409 conflict` without a provider that receives, `409 busy` while another fetch runs, `424 asp_error` when the provider does not answer. |
 | POST | `/api/companies/:cid/inbound/:id/dismiss` | Accountant+. |
 | GET, POST, DELETE | `/api/companies/:cid/inbox` | Admin+. Status; create or replace the address (returns `{ url }` once); turn off (`409 conflict` if a delivery arrived meanwhile: retry, it is opened first). |

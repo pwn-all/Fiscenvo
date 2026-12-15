@@ -4,7 +4,8 @@
 	// then what the bank did with it. Hidden when the bank connection does not take salary files.
 	import { post } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, dateTime, money, today } from '#lib/format.ts';
+	import { uaeToday } from '#lib/dates.ts';
+	import { date, dateTime, money } from '#lib/format.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import type { BankFile, PayrollBank, Run } from '#lib/payroll.ts';
 	import Field from './Field.svelte';
@@ -17,18 +18,25 @@
 	const offered = $derived(bank.features.includes('payroll_files'));
 	const ready = $derived(offered && !!bank.settings.connection && !!bank.settings.account);
 	const file = $derived(run.bank_file ?? null);
-	const account = $derived(bank.connections.find((c) => c.id === bank.settings.connection)?.accounts.find((a) => a.id === bank.settings.account)?.name ?? bank.settings.account ?? '');
+	// Sent again, a file goes as it was first sent: its account and kind of bank, not today's settings.
+	const resend = $derived(file?.status === 'unknown');
+	const sandbox = $derived(resend ? !!file?.sandbox : !!bank.sandbox);
+	const account = $derived(
+		resend
+			? (bank.connections.filter((c) => c.provider === file?.provider).flatMap((c) => c.accounts).find((a) => a.id === file?.account)?.name ?? file?.account ?? '')
+			: (bank.connections.find((c) => c.id === bank.settings.connection)?.accounts.find((a) => a.id === bank.settings.account)?.name ?? bank.settings.account ?? '')
+	);
 	const tone = { unknown: 'warn', processing: 'info', completed: 'ok', partial: 'warn', rejected: 'danger' } as const;
 
 	let confirming = $state(false);
 	let checked = $state(false);
-	let valueDate = $state(today());
+	let valueDate = $state(uaeToday());
 	let errs = $state<Record<string, string>>({});
 	let busy = $state('');
 
 	function ask() {
 		checked = false;
-		valueDate = today();
+		valueDate = uaeToday();
 		errs = {};
 		confirming = true;
 	}
@@ -37,7 +45,7 @@
 		busy = 'send';
 		errs = {};
 		try {
-			const f = await post<BankFile>(`${url}/submit`, { value_date: valueDate, mode: bank.sandbox ? 'sandbox' : 'live' });
+			const f = await post<BankFile>(`${url}/submit`, { value_date: valueDate, mode: sandbox ? 'sandbox' : 'live' });
 			onchange(f);
 			confirming = false;
 			if (f.status === 'rejected') toast(tc('pbk.st', f.status), 'err');
@@ -73,6 +81,8 @@
 		</div>
 		{#if !ready && !file}
 			<p class="small muted">{t('pbk.not_set_up')}</p>
+		{:else if run.sif_at && (!file || file.status === 'rejected')}
+			<p class="small">{t('pbk.sif_downloaded', { date: dateTime(run.sif_at) })}</p>
 		{:else if !file || (file.status === 'rejected' && run.status === 'approved')}
 			{#if file}
 				<p class="small">{t('pbk.rejected_hint')}{#if file.code}{' · '}{t('pbk.code', { code: file.code })}{/if}</p>
@@ -119,15 +129,17 @@
 			send();
 		}}
 	>
-		<div class="alert {bank.sandbox ? 'info' : 'danger'} mode" role="alert"><Icon name={bank.sandbox ? 'shield' : 'wallet'} size={18} /><strong>{bank.sandbox ? t('pbk.confirm_sandbox') : t('pbk.confirm_live')}</strong></div>
+		<div class="alert {sandbox ? 'info' : 'danger'} mode" role="alert"><Icon name={sandbox ? 'shield' : 'wallet'} size={18} /><strong>{sandbox ? t('pbk.confirm_sandbox') : t('pbk.confirm_live')}</strong></div>
 		<p>{t('pbk.confirm_summary', { n: run.totals.employees, amount: money(run.totals.net), account })}</p>
-		{#if file?.status !== 'unknown'}
-			<Field id="pbk-date" label={t('pbk.value_date')} type="date" bind:value={valueDate} min={today()} hint={t('pbk.value_date_hint')} error={errs.value_date} />
+		{#if resend && file}
+			<p class="small">{t('pbk.value_date')}: {date(file.value_date)}</p>
+		{:else}
+			<Field id="pbk-date" label={t('pbk.value_date')} type="date" bind:value={valueDate} min={uaeToday()} hint={t('pbk.value_date_hint')} error={errs.value_date} />
 		{/if}
 		<label class="row tight check"><input type="checkbox" bind:checked />{t('pbk.confirm_check')}</label>
 		<div class="row end wrap">
 			<button type="button" class="btn" onclick={() => (confirming = false)}>{t('common.cancel')}</button>
-			<button type="submit" class="btn {bank.sandbox ? 'primary' : 'danger'}" disabled={!checked || !!busy}><Icon name="send" size={18} />{busy === 'send' ? t('common.loading') : t('pbk.send')}</button>
+			<button type="submit" class="btn {sandbox ? 'primary' : 'danger'}" disabled={!checked || !!busy}><Icon name="send" size={18} />{busy === 'send' ? t('common.loading') : t('pbk.send')}</button>
 		</div>
 	</form>
 </Modal>

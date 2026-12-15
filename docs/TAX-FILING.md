@@ -197,7 +197,7 @@ filing reference stay encrypted.
 | 4 | Zero-rated (`Z`) sales, and income booked from a bank line as zero-rated ([Income outside invoices](#income-outside-invoices)). |
 | 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (the default, e.g. deposit interest). |
 | 6 | Imported goods whose VAT you declare in the return (reverse charge). **EmaraTax prefills this from customs.** It shows the imports recorded here, or, once entered (`prefilled["6"]`), customs' figure as the portal shows it, with the recorded one kept beside it (`recorded_6`) and the check `box6_differs_from_customs` listing the imports. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
-| 7 | Adjustments to goods imported: "adjust the net amount field and/or the VAT amount field" where box 6 is incomplete or wrong (FTA VAT Returns User Guide, box 7). A signed net amount and a signed VAT, with the customs declaration and the reason (`box7`). When box 6 shows customs' figure, the recorded imports less it are proposed (`box7_proposed`) for you to accept. Returns saved before 14 December 2026 kept box 7 as a VAT figure only and are shown as they were. |
+| 7 | Adjustments to goods imported: "adjust the net amount field and/or the VAT amount field" where box 6 is incomplete or wrong (FTA VAT Returns User Guide, box 7). A signed net amount and a signed VAT, with the customs declaration and the reason (`box7`). When box 6 shows customs' figure, the recorded imports less it are proposed (`box7_proposed`) for you to accept. The suggestion updates as you edit box 6, even before saving. Returns saved before 14 December 2026 kept box 7 as a VAT figure only and are shown as they were. |
 | 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment, private-use vehicles and employee benefits default to 0% recoverable), each line of a purchase with lines in its own box ([PURCHASING.md](PURCHASING.md#lines)), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column, the only input one: your adjustment plus the yearly partial exemption correction, the actual-use adjustment, the [capital assets scheme](#capital-assets-scheme) and the input tax of bills that changed after their tax point, reverse-charge and import bills included ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments)). A purchase whose value paid in cash is above AED 100,000 is not in it ([Cash payments](#cash-payments)). |
 | 10 | Recovery of the VAT in boxes 3 and 6, the residual part at the period's percentage. **No adjustment column**: EmaraTax's VAT 201, the online form and its offline template alike, has one for the inputs, box 9's (as the FTA VAT Returns User Guide describes it), so every input tax adjustment goes there and a box 10 adjustment is refused (`422 adjustments.10: use_box_9`; a zero is dropped). A box 10 adjustment a return stored before 14 December 2026 shows in box 9's column; approved and filed returns keep their snapshots. |
 | 12–14 | Totals; box 14 = payable (negative = refundable, then box 15 asks whether to request a refund). |
@@ -560,7 +560,13 @@ On an issued invoice (not an advance, a deemed supply or an invoice billed as a 
    left once the invoice's own credit notes are counted, applied or not (`amount: credited`: their VAT already reduced
    the output tax, Art. 61); a document brought over at a cut-over only after it (`date: before_cutover`); refused (409)
    while the return holding the date of supply is not filed (`vat_not_reported`; documents brought over at a cut-over
-   were reported by the previous app), and in a filed period or closed books (`period_locked`).
+   were reported by the previous app), while the FTA account lacks evidence of settlement by the claim date
+   (`vat_unpaid`, Art. 64(1)(a)), and in a filed period or closed books (`period_locked`). A submission awaiting
+   confirmation cannot support relief. A settled representative return covers its VAT group members. A return
+   filed before the FTA account was kept has no assessment to settle and counts once filed.
+
+In the editable e-commerce split, each row shows its automatic relief beside the manual adjustment.
+Enter only additional adjustments.
 
 Each write-off relieves the document's VAT in proportion (VATP024: 52.50 of a 105.00 invoice relieves 2.50; the
 parts are rounded on the running total so they add up to the document's VAT), in the adjustment column of the
@@ -871,6 +877,10 @@ booked in its ledger too, so add the asset with care).
 
 ### VAT groups
 
+An intra-group invoice preserves its price by calculating percentage discounts and charges on their original
+categories before applying the group VAT treatment. The group return uses each member's e-invoicing start
+date (MD 244/2025 Art. 5 as amended). Check links and input VAT changes open the member's own records.
+
 Two or more companies registered with the FTA as one taxable person file one VAT return through their
 **representative member**, and supplies between members are disregarded (Decree-Law Art. 14; Executive Regulation
 Arts. 10-12; FTA Taxable Person Guide, tax groups).
@@ -1127,6 +1137,8 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   Corporate Tax). These entries are left out of the VAT accounts' reconciliation, as payments to the FTA are.
 - **Before submission.** If a later return, even a draft, already corrects this period and box (for Corporate Tax,
   this period), submission stops with `409 already_corrected`. Remove the conflicting draft correction first.
+  Successive disclosures of one return are submitted in order: each starts from the one submitted before it, so none
+  may be dated before it (on the same day, the one recorded first goes first): `409 disclosure_order`.
 - **Afterwards.** A later return cannot correct the same box of the same period again, and the FTA Audit File lists a
   VAT disclosure's rows (`OA`, `IA`) on its submission day, the Excise FAF an excise one's (imports with the purchases,
   releases and deductions with the supplies, as corrections of earlier months).
@@ -1142,9 +1154,16 @@ The corrected tax limits the foreign tax credit per source, then the R&D credits
 carries forward and cannot be refunded (Ministerial Decision 24/2026 Art. 2(2)). If R&D credits covered all
 AED 11,250 of tax on AED 500,000 and the disclosure reduces income by AED 125,000, the payable stays at zero.
 You can submit this change and the next open period receives the restored AED 11,250. Approved and filed returns
-keep their original figures.
+keep their original figures: a later one filed in between keeps the credit it used, and the restored credit passes
+through it to the next open period (one it used that is no longer there is that return's own correction). The
+corrected figures carry no EmaraTax tax summary (lines 1-26): the disclosure changes Taxable Income as one figure, and
+the summary of the filed return is in *previously declared*.
 
 ## Registration thresholds
+
+Qualifying turnover includes document charges and deducts allowances in AED (VAT Decree-Law Arts. 19, 20
+and 39). If only part of a category counts, the adjustment follows that share by net value. Charges collected
+for someone else are excluded.
 
 The Tax page compares the last 12 complete months with the VAT thresholds (Decree-Law 8/2017 Art. 13, 17, 19-22;
 Executive Regulation Art. 7, 8 and 14; penalties: Cabinet Decision 40/2017 Table 1 items 3-4):
@@ -1180,12 +1199,14 @@ Decree-Law Art. 54 (bis) lets the FTA deny what was not verified; the setting ma
   supply check is missing: box 9's adjustment column takes it out, and the books move it from 1300 to 1310 Input VAT
   suspended on its tax point. Residual input tax on those lines ([partial exemption](#partial-exemption)) counts too:
   what the period's percentage recovers of it is kept out the same way, for a bill and a purchase paid when bought.
-- Its own return takes it after all when the checks are complete by that return's due date. Otherwise the first
-  return not yet filed whose due date is on or after the day the checks were complete takes it, on that day (within
-  that return's period): box 9's adjustment column and 1310 back to 1300. A check completed on 29 January 2027 for a
-  purchase of October 2026 is recovered in the first quarter of 2027.
-- A filed return never changes: what its approved figures deferred and released is the record, so a release happens
-  once. Turning the setting off releases what is deferred into the first return not yet filed.
+  VAT paid at customs on the same purchase remains outside this verification check.
+- Complete the checks by the return's due date to recover the input VAT in that return. After a deferral, only
+  the immediately following return can release it automatically, by that return's deadline and before filing
+  (Decree-Law Art. 55(2), VATP017 p. 4). After both periods, the late recovery warning directs you to a voluntary
+  disclosure for one of those returns. The amount stays suspended.
+- Filed deferrals and releases keep their recorded amounts and dates. Turning off deferral or falling below the
+  verification threshold releases an outstanding amount only within that same recovery window.
+- A VAT group member's periods in the group follow the representative's setting and filed returns.
 - Checks `input_tax_deferred` and `input_tax_released` list the purchases; the return shows the totals.
 
 Nothing changes for a company that never switched it on. A check completed for a period whose books are closed but

@@ -257,19 +257,12 @@ pub async fn restore(
     if kind == "file" || kind == "folder" {
         crate::files::check_restore(&st, &ctx, &kind, id).await?;
     }
-    if kind == "expense" {
-        // An expense comes back only where it could be deleted: its date, payment and spread all open.
-        let row = sqlx::query("SELECT data, imported_cutover FROM expenses WHERE id = $1 AND company_id = $2")
-            .bind(id)
-            .bind(ctx.id)
-            .fetch_optional(&st.db)
-            .await?;
-        if let Some(r) = row {
-            let data: ExpenseData = open_doc(&ctx.dek, "expenses", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-            crate::expenses::ensure_open(&st, &ctx, &data, r.get("imported_cutover")).await?;
-        }
-    }
     let mut tx = ctx.begin(&st.db).await?;
+    if kind == "expense" {
+        let e = crate::expenses::load_locked(&mut tx, &ctx, id, true).await?;
+        crate::expenses::ensure_open(&st, &ctx, &e.data, e.imported).await?;
+        crate::ledger::hold_lease(&mut tx, &ctx, &e.data).await?;
+    }
     let done = sqlx::query(restore).bind(id).bind(ctx.id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());

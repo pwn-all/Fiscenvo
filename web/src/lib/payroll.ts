@@ -141,6 +141,8 @@ export type Run = {
 	iban_warnings?: { employee_id: string; result: string; valid: boolean }[];
 	/** The latest salary file sent to the bank for this run (docs/PAYROLL.md "Through the bank"). */
 	bank_file?: BankFile | null;
+	/** When its WPS file was first downloaded: it is then never sent through the bank as well. */
+	sif_at?: string | null;
 };
 
 /** unknown: sent, no answer yet (sending again asks the bank first; the same instruction goes only when it has none). */

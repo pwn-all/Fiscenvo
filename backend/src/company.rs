@@ -285,6 +285,20 @@ impl CompanyCtx {
         if self.reaches(area, write) { Ok(()) } else { Err(crate::access::restricted()) }
     }
 
+    /// One committed version of the books, readable with the key unwrapped by this request.
+    pub(crate) async fn snapshot(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
+        let mut tx = db.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
+        let version: i32 = sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1")
+            .bind(self.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if version != self.key_version {
+            return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
+        }
+        Ok(tx)
+    }
+
     /// Starts a write transaction pinned to the key version this request unwrapped.
     /// Key rotation and closing the books lock the same row `FOR UPDATE`, so writes never interleave with either.
     pub async fn begin(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
@@ -1050,7 +1064,9 @@ async fn put_asp(
             Some(u) if p == "acube" && !asp::ACUBE_HOSTS.contains(&u) && !insecure(u) => {
                 e.add("endpoint_url", "invalid")
             }
-            Some(u) if !(v::is_https_url(u) || insecure(u)) => e.add("endpoint_url", "invalid_url"),
+            Some(u) if !(v::is_https_url(u) || insecure(u)) || !asp::plain_endpoint(u) => {
+                e.add("endpoint_url", "invalid_url")
+            }
             Some(u) if !st.cfg.url_allowed(u) || (p == "acube" && !st.cfg.url_allowed(asp::acube_login(u))) => {
                 e.add("endpoint_url", "residency_blocked")
             }

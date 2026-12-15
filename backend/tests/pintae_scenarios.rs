@@ -387,6 +387,7 @@ fn unbalanced(tb: &Value) -> Decimal {
 /// Issues a self-billed invoice for 12,000 + 600 VAT dated `day`; returns its id and the expense it was booked as.
 async fn self_billed_invoice(ceo: &mut Browser, base: &str, supplier: &str, day: &str) -> (String, String) {
     let draft = json!({ "kind": "self_billed", "customer_id": supplier, "issue_date": day, "payment_means": "42",
+        "due_date": (fiscenvo::validate::parse_date(day).unwrap()+time::Duration::days(30)).to_string(),
         "lines": [{ "description": "Scrap collection services", "item_type": "S", "quantity": "1",
                     "unit_price": "12000", "tax_category": "S" }] });
     let id = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
@@ -430,9 +431,9 @@ async fn self_billed_credit_notes_reverse_the_purchase() {
 
     // 1. Applied: the invoice's purchase is a bill due in 30 days, so the credit note is applied to it at once.
     let (sb, bill) = self_billed_invoice(&mut ceo, &base, &supplier, &day).await;
-    let mut e = ceo.ok("GET", &format!("{base}/expenses/{bill}"), None).await;
-    (e["paid_at"], e["payment_method"]) = (json!(later), json!("bank_transfer"));
-    ceo.ok("PUT", &format!("{base}/expenses/{bill}"), Some(e)).await;
+    let e = ceo.ok("GET", &format!("{base}/expenses/{bill}"), None).await;
+    assert_eq!(e["due_date"], later);
+    assert_eq!(e["open_balance"], "12600.00");
     let (cn, credit) = self_billed_credit(&mut ceo, &base, &sb, &day).await;
     assert_eq!((cn["number"].as_str(), cn["type_code"].as_str()), (Some("SBCN-00001"), Some("261")), "{cn}");
     assert_eq!(cn["payment_status"], "unpaid", "a purchase: paid through its expense, nothing on the document");
@@ -443,7 +444,7 @@ async fn self_billed_credit_notes_reverse_the_purchase() {
     assert_eq!((num(&credit["net_amount"]), num(&credit["vat_amount"])), (dec("3000"), dec("150")));
     assert_eq!(
         (credit["paid_at"].as_str(), credit["open_balance"].as_str(), credit["payment_method"].as_str()),
-        (Some(day.as_str()), Some("0.00"), Some("bank_transfer")),
+        (Some(day.as_str()), Some("0.00"), None),
         "applied to the bill: no money moves"
     );
     let owed = ceo.ok("GET", &format!("{base}/expenses/{bill}"), None).await;
@@ -487,7 +488,13 @@ async fn self_billed_credit_notes_reverse_the_purchase() {
     assert_eq!(status, StatusCode::CONFLICT);
 
     // 2. Refunded: a second invoice paid on its date; its credit note is money the supplier pays back.
-    let (sb2, _) = self_billed_invoice(&mut ceo, &base, &supplier, &day).await;
+    let (sb2, bill2) = self_billed_invoice(&mut ceo, &base, &supplier, &day).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses/{bill2}/payments"),
+        Some(json!({"date":day,"amount":"12600","method":"bank_transfer"})),
+    )
+    .await;
     let (cn2, refund) = self_billed_credit(&mut ceo, &base, &sb2, &day).await;
     assert_eq!(cn2["number"].as_str(), Some("SBCN-00002"));
     // A self-billed draft stays what it was drafted as: a credit note never turns into an invoice.

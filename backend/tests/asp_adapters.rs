@@ -15,6 +15,7 @@ use axum::routing::{get, post};
 use common::{Browser, test_config};
 use fiscenvo::{AppState, app, crypto};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 const TIN: &str = "1001234567";
 const PARTICIPANT: &str = "019fc2bd-5623-7e33-aeca-a95afb39541a";
@@ -22,7 +23,8 @@ const PARTICIPANT: &str = "019fc2bd-5623-7e33-aeca-a95afb39541a";
 /// What the fake providers hold. `lose` makes the next filing succeed while its answer is an error; `garble`
 /// answers the next Flick status with a proxy's HTML page (200). `acube_logins` counts A-Cube sign-ins,
 /// `acube_pages` the pages of its outgoing list read, `acube_body` keeps the last XML A-Cube received, `tdd`
-/// makes A-Cube serve Tax Data Documents, `detail` is what Flick says about its documents from then on.
+/// makes A-Cube serve Tax Data Documents (`tdd_html`: a firewall's page in their place, 200), `deny` refuses every
+/// A-Cube session (401), `detail` is what Flick says about its documents from then on.
 #[derive(Default)]
 struct Fake {
     acube: Vec<Value>,
@@ -31,6 +33,8 @@ struct Fake {
     acube_pages: usize,
     acube_body: String,
     tdd: bool,
+    tdd_html: bool,
+    deny: bool,
     flick: Vec<Value>,
     flick_posts: usize,
     detail: Option<Value>,
@@ -86,10 +90,13 @@ fn acube(fake: Shared) -> axum::Router {
                     let (page, per): (usize, usize) = (q["page"].parse().unwrap(), q["itemsPerPage"].parse().unwrap());
                     let all = {
                         let mut f = fake.lock().unwrap();
+                        if f.deny {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
                         f.acube_pages += 1;
                         f.acube.clone()
                     };
-                    Json(Value::Array(all.into_iter().skip((page - 1) * per).take(per).collect()))
+                    Json(Value::Array(all.into_iter().skip((page - 1) * per).take(per).collect())).into_response()
                 }
             })
             .post(move |h: HeaderMap, body: String| {
@@ -136,6 +143,9 @@ fn acube(fake: Shared) -> axum::Router {
                 let fake = f4.clone();
                 async move {
                     assert!(authed(&h));
+                    if fake.lock().unwrap().tdd_html {
+                        return (StatusCode::OK, "<html><body>Request blocked</body></html>").into_response();
+                    }
                     if !fake.lock().unwrap().tdd {
                         return StatusCode::NOT_FOUND.into_response();
                     }
@@ -299,6 +309,15 @@ async fn acube_and_flick_adapters() {
         "{err}"
     );
     assert_eq!(fields["api_key"], "required", "{err}");
+    // An endpoint with a user name, a query or a fragment: refused (it would swallow the path or show in messages).
+    for url in ["https://user:pw@asp.example", "https://asp.example/api?key=1", "https://asp.example/#x"] {
+        let (status, err) = ceo.call("PUT", &einv, Some(json!({ "provider": "http", "endpoint_url": url }))).await;
+        assert_eq!(
+            (status, err["fields"]["endpoint_url"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_url")),
+            "{url}: {err}"
+        );
+    }
     let acube_settings =
         json!({ "provider": "acube", "endpoint_url": fake_url, "account": "ops@falcon.ae", "api_key": "wrong" });
     let saved = ceo.ok("PUT", &einv, Some(acube_settings)).await;
@@ -390,6 +409,23 @@ async fn acube_and_flick_adapters() {
     let vat = ceo.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
     let unreported = vat["checks"].as_array().unwrap().iter().find(|c| c["code"] == "einvoice_not_reported").cloned();
     assert_eq!(unreported.map(|c| c["refs"].clone()), Some(json!([inv])), "{vat}");
+    // A firewall's page answering in the TDD's place (200, HTML) is no Tax Data Document: still not reported.
+    fake.lock().unwrap().tdd_html = true;
+    let now = ceo.ok("POST", &format!("{base}/invoices/{inv}/refresh"), None).await;
+    assert_eq!(now["einvoice"]["reporting"]["status"], "pending", "{now}");
+    fake.lock().unwrap().tdd_html = false;
+    // While a hand-over or another check holds the document, a check waits its turn.
+    let lease = format!("einvoice:{inv}");
+    sqlx::query(
+        "INSERT INTO job_leases (key, until, owner) VALUES ($1, now() + interval '1 minute', gen_random_uuid())",
+    )
+    .bind(&lease)
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{inv}/refresh"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("einvoice_busy")), "{err}");
+    sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(&lease).execute(&db).await.unwrap();
     fake.lock().unwrap().tdd = true;
     let now = ceo.ok("POST", &format!("{base}/invoices/{inv}/refresh"), None).await;
     assert_eq!(now["einvoice"]["reporting"]["status"], "reported", "{now}");
@@ -412,6 +448,14 @@ async fn acube_and_flick_adapters() {
     let refused = ceo.ok("POST", &format!("{base}/invoices/{cn}/submit"), None).await;
     assert_eq!(refused["einvoice"]["status"], "rejected", "{refused}");
     assert!(refused["einvoice"]["message"].as_str().unwrap().contains("[ibr-cl-03]"), "{refused}");
+    // A-Cube refuses a new session too: it said nothing about the document, which waits in the queue.
+    let denied = issue(&mut ceo).await;
+    fake.lock().unwrap().deny = true;
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{denied}/submit"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")), "{err}");
+    let waiting = ceo.ok("GET", &format!("{base}/invoices/{denied}"), None).await;
+    assert_eq!(waiting["einvoice"]["status"], "queued", "{waiting}");
+    fake.lock().unwrap().deny = false;
 
     // --- Flick: A-Cube's password does not follow; the participant id must be one ---------------------
     let (status, err) =
@@ -452,12 +496,39 @@ async fn acube_and_flick_adapters() {
         (Some("failed"), Some("Flick: The FTA refused the tax data document.")),
         "{now}"
     );
+    // Its delivery still runs: Flick keeps the document, and its number, and the buyer may yet have it. Neither
+    // corrected under its number nor sent again until both tracks have ended.
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{inv}/einvoice/correct"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_correctable")), "{err}");
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{inv}/submit"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(fake.lock().unwrap().flick_posts, 1, "nothing filed again");
     // A 200 without Flick's answer in it (a proxy's page) changes nothing: the invoice stays failed.
     fake.lock().unwrap().garble = true;
     let (status, _) = ceo.call("POST", &format!("{base}/invoices/{inv}/refresh"), None).await;
     assert_eq!(status, StatusCode::FAILED_DEPENDENCY);
     let kept = ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
     assert_eq!(kept["einvoice"]["status"], "failed", "{kept}");
+    // Both tracks have ended without success: it is corrected under its number. Flick answers the number with the
+    // version it still holds: nothing new is filed, the corrected XML is not kept as sent, and it is refused, saying
+    // what to do.
+    fake.lock().unwrap().detail = Some(json!({ "status": "failed",
+        "reporting": { "status": "failed", "settled": true, "ok": false },
+        "exchange": { "status": "failed", "settled": true, "ok": false } }));
+    let ended = ceo.ok("POST", &format!("{base}/invoices/{inv}/refresh"), None).await;
+    assert_eq!(
+        (ended["einvoice"]["status"].as_str(), ended["einvoice"]["exchange"]["status"].as_str()),
+        (Some("failed"), Some("rejected")),
+        "{ended}"
+    );
+    let fixed = ceo.ok("POST", &format!("{base}/invoices/{inv}/einvoice/correct"), Some(json!({}))).await;
+    assert_eq!(fixed["einvoice"]["status"], "rejected", "{fixed}");
+    assert!(fixed["einvoice"]["message"].as_str().unwrap().contains(&format!("(reference {filed})")), "{fixed}");
+    assert_eq!(fake.lock().unwrap().flick_posts, 1, "nothing filed again");
+    let record = ceo.ok("GET", &format!("{base}/invoices/{inv}/einvoice"), None).await;
+    let sent = record.as_array().unwrap().iter().filter(|r| r["kind"] == "sent").count();
+    assert_eq!(sent, 1, "only the version Flick holds: {record}");
+    fake.lock().unwrap().detail = None;
     // The credit note A-Cube rejected goes again, to Flick, whose Schematron refuses it too (warnings left out).
     let refused = ceo.ok("POST", &format!("{base}/invoices/{cn}/submit"), None).await;
     assert_eq!(
@@ -503,6 +574,31 @@ async fn acube_and_flick_adapters() {
     let (status, err) = ceo.call("POST", &format!("{base}/invoices/{delivered}/reissue"), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("einvoice_busy")), "{err}");
     sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(&lease).execute(&db).await.unwrap();
+    // The invoice cannot be marked as re-issued (every write to it refused, as writes racing it three times would):
+    // no credit note is issued, so a retry never credits the invoice twice.
+    let credit_notes = async |b: &mut Browser| {
+        b.ok("GET", &format!("{base}/invoices?kind=credit_note"), None).await.as_array().unwrap().len()
+    };
+    let before = credit_notes(&mut ceo).await;
+    let block = format!("block_reissue_{run}");
+    let ddl = [
+        format!(
+            "CREATE FUNCTION {block}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF OLD.id = '{delivered}' THEN RETURN NULL; END IF; RETURN NEW; END $$"
+        ),
+        format!("CREATE TRIGGER {block} BEFORE UPDATE ON invoices FOR EACH ROW EXECUTE FUNCTION {block}()"),
+    ];
+    for sql in ddl {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&db).await.unwrap();
+    }
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{delivered}/reissue"), Some(json!({}))).await;
+    for sql in [format!("DROP TRIGGER {block} ON invoices"), format!("DROP FUNCTION {block}()")] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&db).await.unwrap();
+    }
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")), "{err}");
+    assert_eq!(credit_notes(&mut ceo).await, before, "nothing credited");
+    let unmarked = ceo.ok("GET", &format!("{base}/invoices/{delivered}"), None).await;
+    assert_eq!(unmarked["reissued_as"], Value::Null, "{unmarked}");
     let out = ceo.ok("POST", &format!("{base}/invoices/{delivered}/reissue"), Some(json!({}))).await;
     let (cn, copy) = (&out["credit_note"], &out["draft"]);
     assert_eq!((cn["status"].as_str(), cn["kind"].as_str()), (Some("issued"), Some("credit_note")), "{out}");
@@ -537,7 +633,7 @@ async fn acube_and_flick_adapters() {
         "address": { "street": "Corniche", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
     let desert_id =
         ceo.ok("POST", &format!("{base}/customers"), Some(desert.clone())).await["id"].as_str().unwrap().to_string();
-    let draft = json!({ "kind": "invoice", "customer_id": desert_id, "issue_date": "2027-01-05", "currency": "AED",
+    let draft = json!({ "kind": "invoice", "customer_id": desert_id,"purchase_order":"PO-123", "issue_date": "2027-01-05", "currency": "AED",
         "payment_means": "30", "lines": [{ "description": "Laptop", "item_type": "G", "hs_code": "847130", "quantity": "2",
         "unit_code": "H87", "unit_price": "1500", "tax_category": "S" }] });
     let refused_id = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
@@ -559,11 +655,14 @@ async fn acube_and_flick_adapters() {
     ceo.ok("PUT", &format!("{base}/customers/{desert_id}"), Some(fixed)).await;
     let mut lines = issued["lines"].clone();
     lines[0]["name"] = json!("Laptop 14 inch");
-    let corrected = ceo.ok("POST", &correct, Some(json!({ "lines": lines, "buyer_reference": "PO-77" }))).await;
+    let corrected = ceo
+        .ok("POST", &correct, Some(json!({ "lines": lines, "purchase_order":"", "buyer_reference": "PO-77" })))
+        .await;
     assert_eq!(
         (corrected["number"].as_str(), corrected["totals"].clone()),
         (issued["number"].as_str(), issued["totals"].clone())
     );
+    assert!(corrected["purchase_order"].is_null());
     assert_ne!(corrected["uuid"], issued["uuid"], "a new UUID");
     assert_eq!(corrected["einvoice"]["status"], "submitted", "{corrected}");
     assert_eq!(fake.lock().unwrap().acube_pages, pages + 2, "no unanswered attempt: the latest page only, twice");
@@ -580,12 +679,17 @@ async fn acube_and_flick_adapters() {
 
 /// The bridge protocol (docs/E-INVOICING.md "Bridge protocol"): each filing's Idempotency-Key and number (a key seen
 /// before files nothing new); `down` answers 503 while the provider is out; `report` adds the delivery and
-/// reporting fields to status answers, which older bridges leave out.
+/// reporting fields to status answers, which older bridges leave out; `hold` keeps the next filing's answer until
+/// the test lets it go (it says when the filing arrived); `refuse` rejects filings (422) and `last` keeps the last
+/// XML filed.
 #[derive(Default)]
 struct Bridge {
     filed: Vec<(String, String)>,
     down: bool,
     report: bool,
+    hold: Option<(Arc<Notify>, Arc<Notify>)>,
+    refuse: bool,
+    last: String,
 }
 
 fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
@@ -596,10 +700,23 @@ fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
             post(move |h: HeaderMap, body: String| {
                 let b = b.clone();
                 async move {
+                    let hold = b.lock().unwrap().hold.take();
+                    if let Some((arrived, go)) = hold {
+                        arrived.notify_one();
+                        go.notified().await;
+                    }
                     let mut f = b.lock().unwrap();
                     if f.down {
                         return (StatusCode::SERVICE_UNAVAILABLE, "<html>maintenance</html>").into_response();
                     }
+                    if f.refuse {
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({ "message": "Refused by the ASP's checks" })),
+                        )
+                            .into_response();
+                    }
+                    f.last = body.clone();
                     let key = h.get("idempotency-key").unwrap().to_str().unwrap().to_string();
                     if !f.filed.iter().any(|(k, _)| *k == key) {
                         f.filed.push((key.clone(), number(&body)));
@@ -838,4 +955,188 @@ async fn sandbox_queue_and_bulk() {
     );
     assert_eq!(now["einvoice"]["next_at"], Value::Null, "nothing left to check");
     assert!(!checks(&mut ceo, "einvoice_not_reported").await.as_array().unwrap().contains(&json!(only)));
+}
+
+/// The company key rotated while the provider was being asked: what the answer would have archived, sealed with the
+/// retired key, is refused rather than kept where nothing could open it again (nor rotate the key once more).
+#[tokio::test]
+async fn a_key_rotated_while_the_provider_answers() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let fake = Arc::new(Mutex::new(Bridge::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = bridge(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("rotate-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/einvoicing"),
+        Some(json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "k" })),
+    )
+    .await;
+    let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC",
+        "trn": "100765432100003", "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer =
+        ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].as_str().unwrap().to_string();
+    let draft = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2027-01-05", "currency": "AED",
+        "payment_means": "30", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
+        "unit_price": "100", "tax_category": "S" }] });
+    let id = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+
+    let (arrived, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    fake.lock().unwrap().hold = Some((arrived.clone(), go.clone()));
+    let mut sender = ceo.clone();
+    let path = format!("{base}/invoices/{id}/submit");
+    let sent = tokio::spawn(async move { sender.call("POST", &path, None).await });
+    tokio::time::timeout(std::time::Duration::from_secs(60), arrived.notified()).await.expect("the filing arrives");
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    go.notify_one();
+    let (status, err) = sent.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("key_rotated")), "{err}");
+    // Nothing sealed with the retired key: the record opens, the XML is served, and the key rotates once more.
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{id}/einvoice"), None).await, json!([]));
+    assert!(ceo.ok("GET", &format!("{base}/invoices/{id}/xml"), None).await.as_str().unwrap().contains("<Invoice"));
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    // Sent again, under the same Idempotency-Key: the bridge files nothing new, and the answer is kept this time.
+    let again = ceo.ok("POST", &format!("{base}/invoices/{id}/submit"), None).await;
+    assert_eq!(again["einvoice"]["status"], "submitted", "{again}");
+    assert_eq!(fake.lock().unwrap().filed.len(), 1, "filed once");
+    let kinds: Vec<String> = ceo
+        .ok("GET", &format!("{base}/invoices/{id}/einvoice"), None)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(kinds, ["sent", "status"]);
+}
+
+/// Correct and resubmit takes the parties' details again from their records as issuing does: a VAT group member's
+/// sale keeps the group's TRN, a self-billed invoice paid by credit transfer names the supplier's IBAN from its
+/// profile, and a deemed supply stays paid by no means.
+#[tokio::test]
+async fn a_corrected_einvoice_takes_the_records_again() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let fake = Arc::new(Mutex::new(Bridge::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = bridge(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("correct-{run}@falcon.ae"), "correct horse battery staple").await;
+    let company = async |b: &mut Browser, name: &str, trn: &str| {
+        let profile = json!({ "legal_name": name, "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+            "legal_id_authority": "DET", "vat_registered": true, "trn": trn,
+            "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+            "bank": { "iban": "AE070331234567890123456" } });
+        let cid = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let calendar =
+            json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+        b.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(calendar)).await;
+        cid
+    };
+    let a = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut ceo, "Falcon East LLC", "100765432100003").await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Trading", "companies": [a, c] }))).await;
+    let registration = json!({ "trn": "100444444400003", "representative": a, "members": [
+        { "company": a, "joined": "2026-04-01" }, { "company": c, "joined": "2026-04-01" }] });
+    ceo.ok("PUT", &format!("/api/groups/{}/vat-group", g["id"].as_str().unwrap()), Some(registration)).await;
+    let base = format!("/api/companies/{a}");
+    let live = json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "k" });
+    ceo.ok("PUT", &format!("{base}/einvoicing"), Some(live)).await;
+    let customer = async |b: &mut Browser, body: Value| {
+        b.ok("POST", &format!("{base}/customers"), Some(body)).await["id"].as_str().unwrap().to_string()
+    };
+    let oasis = customer(
+        &mut ceo,
+        json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC",
+        "trn": "100999888700003", "legal_id_type": "TL", "legal_id": "CN-1234567", "legal_id_authority": "ADDED",
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } }),
+    )
+    .await;
+    let line = json!([{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100",
+                        "tax_category": "S" }]);
+    let refused = async |b: &mut Browser, draft: Value| {
+        let id = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+        b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+        let sent = b.ok("POST", &format!("{base}/invoices/{id}/submit"), None).await;
+        assert_eq!(sent["einvoice"]["status"], "rejected", "{sent}");
+        id
+    };
+    fake.lock().unwrap().refuse = true;
+
+    // A VAT group member's sale carries the group's TRN, the corrected one too (not the member's own of before).
+    let sale = json!({ "kind": "invoice", "customer_id": oasis, "issue_date": "2027-01-05", "currency": "AED",
+        "payment_means": "30", "lines": line });
+    let sale = refused(&mut ceo, sale).await;
+    // A deemed supply (flag 2): nothing is paid for it.
+    let gift = json!({ "kind": "invoice", "customer_id": oasis, "issue_date": "2027-01-05", "currency": "AED",
+        "payment_means": "1", "transaction_flags": "01000000", "lines": line });
+    let gift = refused(&mut ceo, gift).await;
+    // A self-billed invoice paid in cash, refused; the supplier's IBAN is in its profile since.
+    let copper = customer(
+        &mut ceo,
+        json!({ "kind": "business", "name": "Copper Scrap", "legal_name": "Copper Scrap LLC",
+        "trn": "100555666700003", "self_billing_agreed": "2026-01-01", "legal_id_type": "TL", "legal_id": "CN-7654321",
+        "legal_id_authority": "DET",
+        "address": { "street": "Port Rd", "city": "Dubai", "emirate": "DXB", "country": "AE" } }),
+    )
+    .await;
+    let bought = json!({ "kind": "self_billed", "customer_id": copper, "issue_date": "2027-01-05", "payment_means": "10",
+        "lines": line });
+    let bought = refused(&mut ceo, bought).await;
+    let supplier = json!({ "name": "Copper Scrap LLC", "trn": "100555666700003", "country": "AE", "iban": "AE950210000000693123456" });
+    ceo.ok("POST", &format!("{base}/suppliers"), Some(supplier)).await;
+    fake.lock().unwrap().refuse = false;
+
+    let correct = async |b: &mut Browser, id: &str, body: Value| {
+        let done = b.ok("POST", &format!("{base}/invoices/{id}/einvoice/correct"), Some(body)).await;
+        assert_eq!(done["einvoice"]["status"], "submitted", "{done}");
+        done
+    };
+    correct(&mut ceo, &sale, json!({})).await;
+    let xml = fake.lock().unwrap().last.clone();
+    assert!(xml.contains(">100444444400003<") && !xml.contains("100123456700003"), "{xml}");
+    let gift = correct(&mut ceo, &gift, json!({ "payment_means": "30" })).await;
+    assert_eq!(gift["payment_means"], "1", "{gift}");
+    assert!(!fake.lock().unwrap().last.contains("PayeeFinancialAccount"), "no account to pay into");
+    correct(&mut ceo, &bought, json!({ "payment_means": "30" })).await;
+    let xml = fake.lock().unwrap().last.clone();
+    assert!(xml.contains("AE950210000000693123456"), "the supplier's account: {xml}");
 }
