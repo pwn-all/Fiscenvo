@@ -45,7 +45,7 @@
 </script>
 
 <span class="amount"><span class="sr-only">{final}</span><span aria-hidden="true"
-		>{#if shown.cur}<span class="cur">{shown.cur}</span>{/if}<span class="whole">{shown.whole}</span><span class="frac">{shown.frac}</span></span
+		>{#if shown.cur}<span class="cur">{shown.cur}</span>{/if}<span dir="ltr"><span class="whole">{shown.whole}</span><span class="frac">{shown.frac}</span></span></span
 	></span>
 
 <style>

@@ -131,7 +131,7 @@
 		<div class="stack loose">
 			<div class="page-head">
 				<div class="stack tight">
-					<a href={back} class="small">← {t('plg.tab')}</a>
+					<a href={back} class="small"><span class="back-arrow">←</span> {t('plg.tab')}</a>
 					<div class="row">
 						<h1>{p.name}</h1>
 						{#if p.verified}

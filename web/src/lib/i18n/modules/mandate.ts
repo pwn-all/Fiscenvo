@@ -131,6 +131,10 @@ export const en = {
 	'chk.expense_reverse_charge_no_vat': 'Reverse-charge purchases without the VAT you account for',
 	'err.blocking_checks': 'The checks of this e-invoice failed: give a reason for recording it anyway.',
 	'err.excluded': 'This transaction is excluded from e-invoicing; send it voluntarily if you want to.',
+	'mnd.submit_q': 'Send this e-invoice to your provider?',
+	'mnd.submit_body': 'Your provider transmits it to the buyer and reports its tax data to the FTA. Live transmission cannot be undone.',
+	'mnd.voluntary_q': 'Send this excluded transaction as an e-invoice?',
+	'mnd.voluntary_body': 'Once sent, it follows the e-invoicing rules like a required e-invoice, without the penalties (Ministerial Decision 243/2025, Article 4(3)). Sending cannot be undone.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -264,4 +268,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'chk.expense_reverse_charge_no_vat': 'مشتريات بنظام العكس الضريبي بدون ضريبة القيمة المضافة التي تقوم بإدراجها في حساباتك',
 	'err.blocking_checks': 'فشلت عمليات التحقق الخاصة بهذه الفاتورة الإلكترونية: أدخل سببًا لتسجيلها على أي حال.',
 	'err.excluded': 'هذه المعاملة مستثناة من الفواتير الإلكترونية؛ يمكنك إرسالها طواعيةً إذا رغبت في ذلك.',
+	'mnd.submit_q': 'Send this e-invoice to your provider?',
+	'mnd.submit_body': 'Your provider transmits it to the buyer and reports its tax data to the FTA. Live transmission cannot be undone.',
+	'mnd.voluntary_q': 'Send this excluded transaction as an e-invoice?',
+	'mnd.voluntary_body': 'Once sent, it follows the e-invoicing rules like a required e-invoice, without the penalties (Ministerial Decision 243/2025, Article 4(3)). Sending cannot be undone.',
 };

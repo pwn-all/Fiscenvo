@@ -49,7 +49,7 @@
 <div class="page stack">
 	<div class="page-head">
 		<div class="stack tight">
-			<a href="/c/{cid}/recurring" class="small">← {t('rec.title')}</a>
+			<a href="/c/{cid}/recurring" class="small"><span class="back-arrow">←</span> {t('rec.title')}</a>
 			<h1>{t('sub.report_title')}</h1>
 			<p class="muted small">{t('sub.report_intro')}</p>
 		</div>

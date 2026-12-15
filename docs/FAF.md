@@ -377,7 +377,7 @@ summary lists them in `transfers_without_reference`; the file still generates).
 | 16, 17 | Excise amounts in actual currency and AED | ExciseTaxValueAED; ExciseTaxFCY (see open points) |
 | 20, 21, 24 | Product references, descriptions, codes | ProductDescription, ProductCode |
 | 22, 32 | Designated zone identifiers, physical location | WarehouseID, GoodsLocation |
-| 23 | Opening stock balances | `Opening balance` rows |
+| 23 | Opening stock balances | `Opening stock at registration` rows (open point 3) and `Opening balance` rows |
 | 25 | Excise rate per product | ExciseRate |
 | 26, 27, 28, 29, 30, 31 | Transaction types, movement details, dates, tax payment dates, duty status, adjustments | Stock file |
 

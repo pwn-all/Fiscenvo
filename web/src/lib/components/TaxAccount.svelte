@@ -4,7 +4,8 @@
 	import { onMount } from 'svelte';
 	import { del, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import type { TaxAccount, TaxKind } from '#lib/types.ts';
@@ -18,14 +19,16 @@
 	let open = $state(false);
 	let busy = $state(false);
 	let errors = $state<Record<string, string>>({});
+	let failed = $state('');
 	const ENTRIES = ['payment', 'penalty', 'opening', 'offset', 'refund_requested', 'refund_decided', 'refund_paid'];
 	const KINDS: TaxKind[] = ['vat', 'excise', 'ct'];
 	let form = $state({ entry: 'payment', kind: 'vat' as TaxKind, target: '', refund_id: '', on_date: today(), amount: '', reference: '', origin_end: '' });
 
 	onMount(load);
 	async function load() {
+		failed = '';
 		acc = await get<TaxAccount>(url).catch((e) => {
-			toastError(e);
+			failed = errorText(e);
 			return acc;
 		});
 	}
@@ -50,7 +53,7 @@
 		busy = true;
 		errors = {};
 		const f = form;
-		const body: Record<string, unknown> = { entry: f.entry, kind: f.kind, on_date: f.on_date, amount: f.amount.trim() || '0', reference: f.reference.trim() || undefined };
+		const body: Record<string, unknown> = { entry: f.entry, kind: f.kind, on_date: f.on_date, amount: decimalInput(f.amount.trim() || '0').trim(), reference: f.reference.trim() || undefined };
 		if (f.entry === 'payment' || f.entry === 'penalty') {
 			if (f.target.startsWith('d:')) body.disclosure_id = f.target.slice(2);
 			else body.period_start = f.target.slice(2) || undefined;
@@ -81,7 +84,9 @@
 	const tone = { paid: 'ok', unpaid: 'warn', overdue: 'danger', available: 'ok', expiring: 'warn', lapsed: 'danger', used: '' } as const;
 </script>
 
-{#if !acc}
+{#if !acc && failed}
+	<div class="alert danger row between wrap" role="alert">{failed}<button class="btn sm" onclick={load}>{t('common.retry')}</button></div>
+{:else if !acc}
 	<div class="skeleton" style="height: 240px"></div>
 {:else}
 	<section class="card stack">
@@ -232,7 +237,8 @@
 <Modal bind:open title={t('fa.record_title')}>
 	<div class="stack">
 		<Field id="fa-entry" label={t('fa.entry')} bind:value={form.entry} options={ENTRIES.map((e) => ({ value: e, label: tc('fa.e', e) }))} error={errors.entry} />
-		<Field id="fa-kind" label={t('fa.kind')} bind:value={form.kind} options={KINDS.map((k) => ({ value: k, label: kindLabel(k) }))} error={errors.kind} />
+		<!-- What it is for belongs to the tax chosen: a VAT period or refund is never sent with Corporate Tax. -->
+		<Field id="fa-kind" label={t('fa.kind')} bind:value={form.kind} options={KINDS.map((k) => ({ value: k, label: kindLabel(k) }))} error={errors.kind} oninput={() => ((form.target = ''), (form.refund_id = ''))} />
 		{#if form.entry === 'payment' || form.entry === 'penalty'}
 			<Field id="fa-for" label={t('fa.for')} bind:value={form.target} options={[{ value: '', label: '—' }, ...targets]} error={errors.period_start ?? errors.disclosure_id} />
 		{/if}
@@ -246,7 +252,7 @@
 			<Field id="fa-date" label={t('fa.date')} type="date" bind:value={form.on_date} error={errors.on_date} />
 			<Field id="fa-amount" label={t('fa.amount')} bind:value={form.amount} inputmode="decimal" error={errors.amount} />
 		</div>
-		<Field id="fa-ref" label={t('fa.reference')} bind:value={form.reference} optional maxlength={60} error={errors.reference} />
+		<Field id="fa-ref" label={t('fa.reference')} bind:value={form.reference} optional maxlength={60} dir="ltr" error={errors.reference} />
 		{#if form.entry === 'payment'}<p class="small muted">{t('fa.bank_line_hint')}</p>{/if}
 		<div class="row end">
 			<button class="btn" onclick={() => (open = false)}>{t('common.cancel')}</button>

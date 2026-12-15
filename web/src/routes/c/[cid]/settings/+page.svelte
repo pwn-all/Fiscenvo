@@ -125,7 +125,9 @@
 	let fprovKey = $state('');
 	let fprovErrs = $state<Record<string, string>>({});
 
+	let taxFailed = $state('');
 	async function loadTax() {
+		taxFailed = '';
 		try {
 			[tax, fprov] = await Promise.all([
 				get<TaxSettings>(`/api/companies/${cid}/tax-settings`),
@@ -134,7 +136,7 @@
 			if (!tax.vat_first_period_start) tax.vat_first_period_start = `${new Date().getFullYear()}-01-01`;
 			fprovEndpoint = fprov.endpoint_url ?? '';
 		} catch (e) {
-			toastError(e);
+			taxFailed = errorText(e);
 		}
 	}
 
@@ -241,11 +243,13 @@
 		}
 	}
 
+	let sessionsFailed = $state('');
 	async function loadSessions() {
+		sessionsFailed = '';
 		try {
 			sessions = await get<Session[]>('/api/auth/sessions');
 		} catch (e) {
-			toastError(e);
+			sessionsFailed = errorText(e);
 		}
 	}
 
@@ -328,7 +332,9 @@
 			{#if level('sales') !== 'none' && level('bank') !== 'none'}<DirectDebitSettings {cid} />{/if}
 		</div>
 	{:else if tab === 'tax'}
-		{#if !tax || !fprov}
+		{#if taxFailed}
+			<div class="alert danger row between wrap" role="alert">{taxFailed}<button class="btn sm" onclick={loadTax}>{t('common.retry')}</button></div>
+		{:else if !tax || !fprov}
 			<div class="skeleton" style="height: 240px"></div>
 		{:else}
 			<div class="stack loose">
@@ -522,7 +528,9 @@
 					<h2>{t('sec.sessions')}</h2>
 					<p class="small muted">{t('sec.sessions_hint')}</p>
 				</div>
-				{#if !sessions}
+				{#if sessionsFailed}
+					<div class="alert danger row between wrap" role="alert">{sessionsFailed}<button class="btn sm" onclick={loadSessions}>{t('common.retry')}</button></div>
+				{:else if !sessions}
 					<div class="skeleton" style="height: 80px"></div>
 				{:else}
 					<ul class="list">

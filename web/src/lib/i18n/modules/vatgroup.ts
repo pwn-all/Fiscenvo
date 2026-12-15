@@ -74,7 +74,9 @@ export const en = {
 	'err.already_mirrored': 'The buyer already has this document.',
 	'err.company_changed': 'A company of the group changed meanwhile. Reload and try again.',
 	'err.inbox_busy': 'The buyer’s inbox is being updated. Try again in a moment.',
-	'err.file_in_use': 'This laboratory report is linked to an item for excise tax. Remove the link on the item first.'
+	'err.file_in_use': 'This laboratory report is linked to an item for excise tax. Remove the link on the item first.',
+	'vg.confirm_q': 'Save the VAT group as registered?',
+	'vg.confirm_body': 'Group TRN {trn}, represented by {name}. Check it against the FTA’s approval: the TRN, the representative, the days the members joined and any leaving date saved cannot be changed later.',
 };
 export const ar: Record<keyof typeof en, string> = {
 	'vg.annual': 'سنوي',
@@ -150,5 +152,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.already_mirrored': 'المشتري لديه هذا المستند بالفعل.',
 	'err.company_changed': 'في غضون ذلك، تغيرت إحدى شركات المجموعة. أعد التحميل وحاول مرة أخرى.',
 	'err.inbox_busy': 'يتم تحديث صندوق الوارد الخاص بالمشتري. يرجى المحاولة مرة أخرى بعد قليل.',
-	'err.file_in_use': 'يرتبط تقرير المختبر هذا ببند خاص بالضريبة الانتقائية. قم أولاً بإزالة الارتباط من البند.'
+	'err.file_in_use': 'يرتبط تقرير المختبر هذا ببند خاص بالضريبة الانتقائية. قم أولاً بإزالة الارتباط من البند.',
+	'vg.confirm_q': 'Save the VAT group as registered?',
+	'vg.confirm_body': 'Group TRN {trn}, represented by {name}. Check it against the FTA’s approval: the TRN, the representative, the days the members joined and any leaving date saved cannot be changed later.',
 };

@@ -234,6 +234,8 @@ export const en = {
 	'lg.src.disclosure': 'Voluntary disclosure',
 	'lg.tab.close': 'Close',
 	'vd.rd_overused': 'Later returns used R&D tax credit that this disclosure takes away: {periods}. Each of them needs its own voluntary disclosure (Cabinet Decision 215/2025 Art. 6).',
+	'vd.approve_q': 'Approve this disclosure?',
+	'vd.approve_body': 'The figures and the reason as shown are saved and approved. Then submit the disclosure on EmaraTax and record the submission here.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -468,4 +470,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'lg.src.disclosure': 'الإفصاح الطوعي',
 	'lg.tab.close': 'إغلاق',
 	'vd.rd_overused': 'Later returns used R&D tax credit that this disclosure takes away: {periods}. Each of them needs its own voluntary disclosure (Cabinet Decision 215/2025 Art. 6).',
+	'vd.approve_q': 'Approve this disclosure?',
+	'vd.approve_body': 'The figures and the reason as shown are saved and approved. Then submit the disclosure on EmaraTax and record the submission here.',
 };

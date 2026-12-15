@@ -1158,6 +1158,27 @@ export const NON_POSITIVE_ADJUSTMENT_BOXES: VatBoxId[] = ['1a', '1b', '1c', '1d'
 /** Boxes that take an adjustment (the server's list); 8 and 11 only show the computed totals. Box 10 has none: EmaraTax's
  * VAT 201 has one input tax adjustment column, box 9's. */
 export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXES, '7', '9'];
+/** Where a return check's references open: purchases, bank lines, earlier VAT, excise or CT periods, journals, items, else
+ * sales, each in the company holding it (`company`: a VAT group member's own). Up to 10, each once: a bank line split
+ * across income accounts, or a document with several lines, is listed once per part. */
+export function checkLinks(code: string, refs: string[], company: (id: string) => string): string[] {
+	const purchase = ['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'deferred_input_tax_expired'];
+	const to = (id: string, c = company(id)) =>
+		code.startsWith('expense_') || code.startsWith('input_tax_') || code.startsWith('cash_') || purchase.includes(code)
+			? `/c/${c}/expenses${id === '6' ? '' : `?open=${id}`}` // box 6 itself: customs reported imports no purchase has
+			: code.startsWith('bank_income')
+				? `/c/${c}/bank?line=${id}`
+				: code.startsWith('correction_') || code === 'ct_filed_return_losses_changed'
+					? `/c/${c}/tax/${code.startsWith('ct_') ? 'ct' : 'vat'}/${id}`
+					: code === 'excise_correction_needs_voluntary_disclosure'
+						? `/c/${c}/tax/excise/${id}`
+						: code === 'income_outside_documents'
+							? `/c/${c}/accounting?tab=journal`
+							: code === 'excise_content_missing'
+								? `/c/${c}/items?open=${id}`
+								: `/c/${c}/invoices/${id}`;
+	return [...new Set(refs.map((id) => to(id)))].slice(0, 10);
+}
 export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null; adjustment: string | null };
 export const CT_ADJUSTMENTS = [
 	'exempt_income',

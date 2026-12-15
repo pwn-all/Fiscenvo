@@ -37,7 +37,7 @@
 <div class="page">
 	<div class="page-head">
 		<div class="stack tight">
-			<a href="/c/{cid}/quotes/{id}" class="small">← {quote?.number ?? t('sq.title')}</a>
+			<a href="/c/{cid}/quotes/{id}" class="small"><span class="back-arrow">←</span> {quote?.number ?? t('sq.title')}</a>
 			<h1>{t('sq.edit')}</h1>
 		</div>
 	</div>
