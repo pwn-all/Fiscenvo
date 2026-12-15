@@ -1418,6 +1418,12 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
         (StatusCode::CONFLICT, Some("duplicate")),
         "the number is taken: {err}"
     );
+    // Without "allow_duplicate" the copy is refused before anything is booked; the booked one is not booked again.
+    let (status, err) =
+        ceo.call("POST", &format!("{copper}/inbound/{}/convert", again["id"].as_str().unwrap()), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("duplicate")), "{err}");
+    let (status, err) = ceo.call("POST", &convert, Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_ready")), "{err}");
     let tb = ceo.ok("GET", &format!("{falcon}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
     assert_eq!(
         (balance(&tb, "7900"), balance(&tb, "1300"), balance(&tb, "4000")),

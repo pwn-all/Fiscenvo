@@ -2622,4 +2622,37 @@ mod tests {
         };
         assert_eq!(import_summary(&e), "Expense from Cloud LLC invoice USD-1: AED 367.25");
     }
+
+    #[test]
+    fn received_vat_is_shared_out_to_the_fils() {
+        let line = |description: &str, net: &str| ParsedLine {
+            description: description.into(),
+            net: dec(net),
+            tax_category: Some("S".into()),
+            tax_percent: Some(dec("5")),
+            ..Default::default()
+        };
+        let vat = |p: &Parsed| purchase_lines(p, None, None, None).iter().map(|l| l.vat_amount).collect::<Vec<_>>();
+        // Lines netting to nothing with VAT stated: all of it on a line of its sign, else on the last line.
+        let mut p =
+            Parsed { lines: vec![line("Pallets returned", "-100"), line("Pallets", "100")], ..Default::default() };
+        p.tax = dec("0.40");
+        assert_eq!(vat(&p), [dec("0"), dec("0.40")]);
+        p.tax = dec("-0.40");
+        assert_eq!(vat(&p), [dec("-0.40"), dec("0")]);
+        p.lines = vec![line("Sample", "0"), line("Sample", "0")];
+        assert_eq!(vat(&p), [dec("0"), dec("-0.40")]);
+        // Amounts whose product overflows a decimal are shared by ratio instead: the total stays exact.
+        p.lines = vec![line("Tower", "10000000000000000"), line("Tower", "10000000000000000")];
+        p.tax = dec("1000000000000000");
+        assert_eq!(vat(&p), [dec("500000000000000"), dec("500000000000000")]);
+        // A vehicle cost is a blocked category (`expenses::BLOCKED_CATEGORIES`): nothing of its VAT is recoverable.
+        p.lines = vec![line("Fuel for the delivery van", "200")];
+        p.tax = dec("10");
+        let lines = purchase_lines(&p, None, None, None);
+        assert_eq!(
+            (lines[0].category.as_str(), lines[0].vat_amount, lines[0].recoverable_percent),
+            ("vehicles", dec("10"), Decimal::ZERO)
+        );
+    }
 }

@@ -480,3 +480,73 @@ async fn customer_portal() {
     let views = audit.iter().filter(|(a, d)| a == "portal.viewed" && d["portal_id"] == json!(l.id)).count();
     assert_eq!(views, 1, "use is audited at most hourly per link");
 }
+
+/// A customer's page lists that customer's live subscriptions only (its plan, its price with VAT, how often and the
+/// next run): another customer's subscription and one cancelled from today stay off it.
+#[tokio::test]
+async fn the_portal_lists_only_the_customers_live_subscriptions() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("subs-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "email": "billing@falcon.ae",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = |name: &str, trn: &str| {
+        json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": trn,
+                "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })
+    };
+    let oasis = ceo.ok("POST", &format!("{base}/customers"), Some(customer("Oasis", "100765432100003"))).await;
+    let mirage = ceo.ok("POST", &format!("{base}/customers"), Some(customer("Mirage", "100876543200003"))).await;
+    let next = today() + Duration::days(10);
+    async fn subscribe(
+        b: &mut Browser,
+        base: &str,
+        cust: &Value,
+        plan: &str,
+        price: &str,
+        start: time::Date,
+    ) -> String {
+        let template = json!({ "kind": "invoice", "customer_id": cust["id"], "issue_date": start.to_string(), "currency": "AED",
+                               "payment_means": "30", "transaction_flags": "00000000",
+                               "lines": [{ "description": plan, "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                           "unit_price": price, "tax_category": "S" }] });
+        let body = json!({ "template": template, "frequency": "monthly", "start_date": start.to_string(), "subscription": { "plan": plan } });
+        b.ok("POST", &format!("{base}/recurring"), Some(body)).await["id"].as_str().unwrap().to_string()
+    }
+    subscribe(&mut ceo, &base, &oasis, "Analytics", "1000", next).await;
+    let legacy = subscribe(&mut ceo, &base, &oasis, "Legacy", "200", today() - Duration::days(40)).await;
+    subscribe(&mut ceo, &base, &mirage, "Mirage plan", "300", next).await;
+    ceo.ok("POST", &format!("{base}/recurring/{legacy}/cancel"), Some(json!({ "date": today().to_string() }))).await;
+
+    let made = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers/{}/portal", oasis["id"].as_str().unwrap()),
+            Some(json!({ "expires_days": 30 })),
+        )
+        .await;
+    let (status, page, _) = view(&app, &link(made["url"].as_str().unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let page = page.unwrap();
+    assert_eq!(
+        page["subscriptions"],
+        json!([{ "plan": "Analytics", "currency": "AED", "amount": "1050.00", "frequency": "monthly", "interval": 1,
+                 "next_run": next.to_string(), "ends": null }]),
+        "{}",
+        page["subscriptions"]
+    );
+}
