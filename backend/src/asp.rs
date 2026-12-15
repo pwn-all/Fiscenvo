@@ -31,11 +31,13 @@ use crate::{AppState, rfc3339};
 /// or `sandbox` (the built-in simulator, nothing leaves). Only a transmission through an accredited provider
 /// counts (MD 243/2025 Art. 6(5), (7)), so only a live one makes a document sent.
 pub fn environment(s: &AspSettings) -> &'static str {
-    let url = s.endpoint_url.as_deref().unwrap_or_default().trim_end_matches('/');
+    // As a URL parser reads the host: in capitals, with its default port or a path, the test host is the test host.
+    let origin = |u: &str| reqwest::Url::parse(u).ok().map(|u| u.origin());
+    let at = |host: &str| s.endpoint_url.as_deref().and_then(origin).is_some_and(|o| Some(o) == origin(host));
     match s.provider.as_str() {
         "sandbox" => "sandbox",
-        "acube" if url == ACUBE_SANDBOX => "test",
-        "flick" if url == FLICK_SANDBOX => "test",
+        "acube" if at(ACUBE_SANDBOX) => "test",
+        "flick" if at(FLICK_SANDBOX) => "test",
         _ => "live",
     }
 }
@@ -115,7 +117,25 @@ fn endpoint(st: &AppState, s: &AspSettings, path: &str) -> AppResult<reqwest::Ur
 
 /// Builds `{base}{path}` and refuses anything but public https endpoints (unless ALLOW_INSECURE_ASP).
 pub fn checked_url(st: &AppState, base: Option<&str>, path: &str) -> AppResult<reqwest::Url> {
+    let url = endpoint_url(base, path, st.cfg.allow_insecure_asp)?;
+    st.cfg.residency_check(url.host_str().unwrap_or_default())?;
+    Ok(url)
+}
+
+/// An endpoint URL paths are added to: no user name or password, query or fragment, which would swallow the path or
+/// show in messages (Settings → E-invoicing refuses them as well).
+pub fn plain_endpoint(base: &str) -> bool {
+    reqwest::Url::parse(base).is_ok_and(|u| {
+        u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none()
+    })
+}
+
+/// [`checked_url`] but the residency check; `insecure`: any address and scheme (a local test double).
+fn endpoint_url(base: Option<&str>, path: &str, insecure: bool) -> AppResult<reqwest::Url> {
     let base = base.ok_or_else(|| asp_error("Endpoint URL is not configured"))?;
+    if !plain_endpoint(base) {
+        return Err(asp_error("The endpoint URL must be a plain address, without a user name, a query or a fragment"));
+    }
     let url =
         reqwest::Url::parse(&format!("{}{path}", base.trim_end_matches('/'))).map_err(|e| asp_error(e.to_string()))?;
     // IP literals bypass the resolver, so check them here.
@@ -124,43 +144,54 @@ pub fn checked_url(st: &AppState, base: Option<&str>, path: &str) -> AppResult<r
         Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
         _ => None,
     };
-    if !st.cfg.allow_insecure_asp && (url.scheme() != "https" || literal.is_some_and(|ip| !is_public(ip))) {
+    if !insecure && (url.scheme() != "https" || literal.is_some_and(|ip| !is_public(ip))) {
         return Err(asp_error("Endpoint must be a public https URL"));
     }
-    st.cfg.residency_check(url.host_str().unwrap_or_default())?;
     Ok(url)
 }
 
+/// A provider's document reference as one segment of a path: percent-encoded, and never `.` or `..`, which would
+/// take the request to another path of the provider's host.
+pub(crate) fn segment(r: &str) -> AppResult<String> {
+    let r = r.trim();
+    if matches!(r, "" | "." | "..") {
+        return Err(asp_error("The provider's document reference is not usable"));
+    }
+    Ok(url::form_urlencoded::byte_serialize(r.as_bytes()).collect())
+}
+
 /// Reads a bridge protocol response (`bridge_answer`).
-async fn read_state(res: reqwest::Response, fallback_ref: Option<&str>) -> AppResult<EInvoiceState> {
+async fn read_state(res: reqwest::Response, polled: Option<&str>) -> AppResult<EInvoiceState> {
     let code = res.status();
-    bridge_answer(code, &crate::json_capped(res, 1024 * 1024).await, fallback_ref)
+    bridge_answer(code, &crate::json_capped(res, 1024 * 1024).await, polled)
 }
 
 /// Maps the bridge protocol response `{ "id", "status", "message" }` (and the optional `exchange_status`,
-/// `reporting_status`, `reporting_reference`) to our state. Only a 4xx (rejected) or a 2xx JSON object with a
-/// reference is recorded; anything else (5xx, a redirect, an HTML error page, no `id`) is an `asp_error` and
-/// the document waits in the queue, so a retry is safe. A refused key (401, 403), a timeout (408) or a rate
-/// limit (429) says nothing about the document either: refusing it would stop its retries.
-fn bridge_answer(code: StatusCode, body: &Value, fallback_ref: Option<&str>) -> AppResult<EInvoiceState> {
+/// `reporting_status`, `reporting_reference`) to our state: the answer to a hand-over, or (`polled`: the reference
+/// asked about) to a status check. A hand-over refused with a 4xx is rejected; otherwise only a 2xx JSON object with
+/// a reference is recorded, anything else (5xx, a redirect, an HTML error page, no `id`) is an `asp_error` and the
+/// document waits in the queue, so a retry is safe. A refused key (401, 403), a timeout (408) or a rate limit (429)
+/// says nothing about the document either: refusing it would stop its retries. A status check is answered only by
+/// a 2xx naming one of the protocol's statuses: a 4xx there (a wrong route, a reference the bridge no longer keeps)
+/// or a reply without one says nothing about the document, whose stored state stays.
+fn bridge_answer(code: StatusCode, body: &Value, polled: Option<&str>) -> AppResult<EInvoiceState> {
     let message = body["message"].as_str().map(str::to_string);
     let blank = |r: &&str| !r.trim().is_empty();
-    let asp_ref = body["id"].as_str().filter(blank).or(fallback_ref.filter(blank)).map(|r| r.trim().to_string());
-    let refused = code.is_client_error() && ![401, 403, 408, 429].contains(&code.as_u16());
+    let asp_ref = body["id"].as_str().filter(blank).or(polled.filter(blank)).map(|r| r.trim().to_string());
+    let refused = polled.is_none() && code.is_client_error() && ![401, 403, 408, 429].contains(&code.as_u16());
     if !refused && (!code.is_success() || !body.is_object() || asp_ref.is_none()) {
         return Err(asp_error(
             message.unwrap_or_else(|| format!("Provider returned an unusable response (HTTP {code})")),
         ));
     }
-    let status = if refused {
-        "rejected"
-    } else {
-        match body["status"].as_str() {
-            Some("accepted" | "delivered") => "accepted",
-            Some("rejected") => "rejected",
-            Some("failed") => "failed",
-            _ => "submitted",
-        }
+    let status = match body["status"].as_str() {
+        _ if refused => "rejected",
+        Some("accepted" | "delivered") => "accepted",
+        Some("rejected") => "rejected",
+        Some("failed") => "failed",
+        Some("submitted") => "submitted",
+        _ if polled.is_none() => "submitted",
+        _ => return Err(asp_error("Provider gave no status for the document")),
     };
     let mut out = state(status, asp_ref.as_deref(), String::new());
     out.message = message;
@@ -172,8 +203,9 @@ fn bridge_answer(code: StatusCode, body: &Value, fallback_ref: Option<&str>) -> 
 /// Every mapping of a provider's JSON answer to our state, for the fuzzer (fuzz.rs).
 #[cfg(test)]
 pub(crate) fn answers(v: &Value) -> Vec<EInvoiceState> {
-    let bridge = [StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY].map(|c| bridge_answer(c, v, Some("B-1")));
-    bridge.into_iter().chain([acube::parse(v)]).filter_map(Result::ok).chain([flick::parse(v, "01a0")]).collect()
+    let codes = [StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY];
+    let bridge = codes.into_iter().flat_map(|c| [None, Some("B-1")].map(|polled| bridge_answer(c, v, polled)));
+    bridge.chain([acube::parse(v)]).filter_map(Result::ok).chain([flick::parse(v, "01a0")]).collect()
 }
 
 /// Hands the XML to the provider. The answer is the document's state; an error (`424 asp_error`) means the
@@ -198,7 +230,7 @@ pub async fn submit(st: &AppState, s: &AspSettings, xml: &str, uuid: Uuid, retry
             if let Some(key) = &s.api_key {
                 req = req.bearer_auth(key);
             }
-            read_state(req.send().await.map_err(|e| asp_error(format!("Provider unreachable: {e}")))?, None).await
+            read_state(req.send().await.map_err(offline)?, None).await
         }
         _ => Err(AppError::conflict("conflict", "No e-invoicing provider is configured (Settings → E-invoicing)")),
     }
@@ -219,23 +251,23 @@ pub async fn status(
         "acube" => acube::status(st, s, asp_ref, tdd).await,
         "flick" => Ok((flick::status(st, s, asp_ref).await?, None)),
         "http" => {
-            let path =
-                format!("/documents/{}", url::form_urlencoded::byte_serialize(asp_ref.as_bytes()).collect::<String>());
-            let mut req = st.asp_http.get(endpoint(st, s, &path)?);
+            let mut req = st.asp_http.get(endpoint(st, s, &format!("/documents/{}", segment(asp_ref)?))?);
             if let Some(key) = &s.api_key {
                 req = req.bearer_auth(key);
             }
-            let res = req.send().await.map_err(|e| asp_error(format!("Provider unreachable: {e}")))?;
+            let res = req.send().await.map_err(offline)?;
             Ok((read_state(res, Some(asp_ref)).await?, None))
         }
         _ => Err(AppError::conflict("conflict", "No e-invoicing provider is configured")),
     }
 }
 
-/// A received e-invoice the provider holds (corner 3): its reference there, the XML, and when the provider got it.
+/// A received e-invoice the provider holds (corner 3): its reference there, the XML (`None`: larger than
+/// `INBOX_XML_MAX` or not UTF-8, so it is recorded as not brought in rather than hold every later one up), and when
+/// the provider got it.
 pub struct Incoming {
     pub asp_ref: String,
-    pub xml: String,
+    pub xml: Option<String>,
     pub received_at: Option<OffsetDateTime>,
 }
 
@@ -243,7 +275,22 @@ pub struct Incoming {
 const INBOX_PAGES: u32 = 10;
 const INBOX_DOCS: usize = 100;
 /// A received document's XML, at most (as an upload: `inbound::XML_MAX`).
-const INBOX_XML_MAX: usize = 2 * 1024 * 1024;
+// shortcut: 2 MB while our own e-invoices may embed 5 MB of files; raise both caps (a fetch holds up to 100) once
+// suppliers' documents show up as "Not brought in".
+pub const INBOX_XML_MAX: usize = 2 * 1024 * 1024;
+
+/// A received document's XML as the provider serves it: `None` when it is larger than `INBOX_XML_MAX` or not UTF-8;
+/// an error when the reading broke off, so the document is read again next time.
+async fn inbox_xml(mut res: reqwest::Response) -> AppResult<Option<String>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(offline)? {
+        body.extend_from_slice(&chunk);
+        if body.len() > INBOX_XML_MAX {
+            return Ok(None);
+        }
+    }
+    Ok(String::from_utf8(body).ok())
+}
 
 /// The e-invoices the provider received for the company (docs/E-INVOICING.md "Receiving"), from `cursor` on, with
 /// the cursor to read from next time: A-Cube's incoming lists (no cursor: read until a page holds only `known`
@@ -290,8 +337,9 @@ async fn bridge_incoming(
         };
         for d in docs {
             let (Some(id), Some(xml)) = (reference(&d["id"]), d["xml"].as_str()) else { continue };
-            if xml.len() <= INBOX_XML_MAX && !known.contains(id) && !out.iter().any(|x: &Incoming| x.asp_ref == id) {
-                out.push(Incoming { asp_ref: id.into(), xml: xml.into(), received_at: time(&d["received_at"]) });
+            if !known.contains(id) && !out.iter().any(|x: &Incoming| x.asp_ref == id) {
+                let xml = Some(xml.to_string()).filter(|x| x.len() <= INBOX_XML_MAX);
+                out.push(Incoming { asp_ref: id.into(), xml, received_at: time(&d["received_at"]) });
             }
         }
         let next = reference(&body["next"]).map(str::to_string);
@@ -351,7 +399,19 @@ pub async fn lookup(st: &AppState, s: &AspSettings, participant: &str) -> AppRes
 // ---------------------------------------------------------------------------
 
 fn offline(e: reqwest::Error) -> AppError {
-    asp_error(format!("Provider unreachable: {e}"))
+    asp_error(format!("Provider unreachable ({})", failure(&e)))
+}
+
+/// What kept a request from its answer, without the error's own text: that names the whole URL, kept in the
+/// attempts every reader of the document sees.
+pub(crate) fn failure(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "timed out"
+    } else if e.is_connect() {
+        "no connection"
+    } else {
+        "the request failed"
+    }
 }
 
 fn state(status: &str, asp_ref: Option<&str>, message: String) -> EInvoiceState {
@@ -466,10 +526,25 @@ mod acube {
         match call(token(st, s).await?).await {
             Err(AppError::Api { code: "asp_session", .. }) => {
                 SESSIONS.lock().expect("sessions").remove(&session_key(s));
-                call(token(st, s).await?).await
+                // Refused with a new session too: A-Cube said nothing about the document, which waits in the queue.
+                call(token(st, s).await?).await.map_err(|e| match e {
+                    AppError::Api { code: "asp_session", message, .. } => asp_error(message),
+                    e => e,
+                })
             }
             other => other,
         }
+    }
+
+    /// A listed document's day (`invoiceDate`, a credit note's `creditNoteDate`), `""` when it has none.
+    pub(super) fn day(d: &Value) -> &str {
+        nonblank(&d["invoiceDate"]).or(nonblank(&d["creditNoteDate"])).and_then(|t| t.get(..10)).unwrap_or_default()
+    }
+
+    /// A page sorted newest first as far as its dates tell (A-Cube documents no order): the first strictly later
+    /// than the last. A page of one day, or without dates, tells nothing.
+    pub(super) fn newest_first(docs: &[Value]) -> bool {
+        docs.first().zip(docs.last()).is_some_and(|(a, b)| !day(b).is_empty() && day(a) > day(b))
     }
 
     /// A GET on the API host: `None` on 404.
@@ -529,10 +604,9 @@ mod acube {
             {
                 return parse(d);
             }
-            let day = |d: &Value| d["invoiceDate"].as_str().and_then(|t| t.get(..10)).unwrap_or_default().to_string();
-            // Only on a page sorted newest first does an older last document mean ours is not further down.
-            let newest_first = docs.first().zip(docs.last()).is_some_and(|(a, b)| day(a) >= day(b));
-            if docs.len() < 100 || (newest_first && docs.iter().all(|d| day(d).as_str() < issued)) {
+            // Only on a page sorted newest first does a page of older documents mean ours is not further down.
+            let older = |d: &Value| !day(d).is_empty() && day(d) < issued;
+            if docs.len() < 100 || (newest_first(docs) && docs.iter().all(older)) {
                 break;
             }
             if retry && page == PAGES {
@@ -585,7 +659,7 @@ mod acube {
         tdd: bool,
         token: String,
     ) -> AppResult<(EInvoiceState, Option<String>)> {
-        let id = url::form_urlencoded::byte_serialize(asp_ref.trim().as_bytes()).collect::<String>();
+        let id = segment(asp_ref)?;
         // The reference does not say what it is: an invoice first, then a credit note.
         for path in ["/invoices", "/credit-notes"] {
             let Some(d) = read(st, s, &token, &format!("{path}/{id}")).await? else { continue };
@@ -597,8 +671,11 @@ mod acube {
             let res = st.asp_http.get(url).bearer_auth(&token).header(ACCEPT, "application/xml").send().await;
             let res = res.map_err(offline)?;
             let code = res.status();
+            if code == StatusCode::UNAUTHORIZED {
+                return Err(expired()); // the session ended between the two calls: both again with a new one
+            }
             let body = crate::body_capped(res, 4 * 1024 * 1024).await.and_then(|b| String::from_utf8(b).ok());
-            let doc = body.filter(|b| code == StatusCode::OK && b.contains('<'));
+            let doc = body.filter(|b| code == StatusCode::OK && tdd_xml(b));
             out.reporting =
                 Some(Track { status: if doc.is_some() { "reported" } else { "pending" }.into(), ..Default::default() });
             return Ok((out, doc));
@@ -642,7 +719,7 @@ mod acube {
                         return Ok(out);
                     }
                     new += 1;
-                    let id_path = url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>();
+                    let Ok(id_path) = segment(id) else { continue };
                     let url = checked_url(st, s.endpoint_url.as_deref(), &format!("{path}/{id_path}/source"))?;
                     let res = st.asp_http.get(url).bearer_auth(&token).header(ACCEPT, "application/xml").send().await;
                     let res = res.map_err(offline)?;
@@ -654,14 +731,9 @@ mod acube {
                         }
                         _ => {}
                     }
-                    let xml = crate::body_capped(res, INBOX_XML_MAX).await.and_then(|b| String::from_utf8(b).ok());
-                    let xml = xml.ok_or_else(|| asp_error("A-Cube: the source XML is unreadable or too large"))?;
-                    out.push(Incoming { asp_ref: id.into(), xml, received_at: None });
+                    out.push(Incoming { asp_ref: id.into(), xml: inbox_xml(res).await?, received_at: None });
                 }
-                let day =
-                    |d: &Value| d["invoiceDate"].as_str().and_then(|t| t.get(..10)).unwrap_or_default().to_string();
-                let newest_first = docs.first().zip(docs.last()).is_some_and(|(a, b)| day(a) >= day(b));
-                if docs.len() < 100 || (newest_first && new == 0) {
+                if docs.len() < 100 || (newest_first(docs) && new == 0) {
                     break;
                 }
             }
@@ -692,6 +764,13 @@ mod acube {
         let mut out = state(ours, Some(id), format!("A-Cube: {}", status.replace('_', " ")));
         out.exchange = track(Some(exchange), &EXCHANGE, None);
         Ok(out)
+    }
+
+    /// A Tax Data Document as A-Cube serves it, an XML document: a proxy's or firewall's page answering in its place
+    /// (HTML, even with a 200) is none, and would mark the document reported for good.
+    pub(super) fn tdd_xml(b: &str) -> bool {
+        crate::validate::xml(b.trim_start_matches('\u{feff}'))
+            .is_ok_and(|d| !d.root_element().tag_name().name().eq_ignore_ascii_case("html"))
     }
 
     /// An RFC 7807 problem (`detail`, `title`) or its constraint violations (`violations[].message`).
@@ -845,11 +924,14 @@ mod flick {
                     return Ok((out, at)); // no XML yet: read from this event next time
                 }
                 let code = res.status();
-                let xml = crate::body_capped(res, INBOX_XML_MAX).await.and_then(|b| String::from_utf8(b).ok());
-                let xml = xml
-                    .filter(|_| code.is_success())
-                    .ok_or_else(|| asp_error(format!("Flick: no XML (HTTP {code})")))?;
-                out.push(Incoming { asp_ref: id, xml, received_at: super::time(&e["created_at"]) });
+                if !code.is_success() {
+                    return Err(asp_error(format!("Flick: no XML (HTTP {code})")));
+                }
+                out.push(Incoming {
+                    asp_ref: id,
+                    xml: inbox_xml(res).await?,
+                    received_at: super::time(&e["created_at"]),
+                });
                 at = done.or(at);
             }
             let p = &b["data"]["pagination"];
@@ -984,6 +1066,16 @@ mod tests {
         assert_eq!(environment(&s("acube", ACUBE_SANDBOX)), "test");
         assert_eq!(environment(&s("acube", ACUBE_PRODUCTION)), "live");
         assert_eq!(environment(&s("flick", "https://sb-ae-api.flick.network/")), "test");
+        // The same host written otherwise is still the test host: its documents are never counted as sent.
+        for same in [
+            "https://SB-AE-API.Flick.Network",
+            "https://sb-ae-api.flick.network:443/",
+            "https://sb-ae-api.flick.network/v1",
+        ] {
+            assert_eq!(environment(&s("flick", same)), "test", "{same}");
+        }
+        assert_eq!(environment(&s("acube", "https://AE-SANDBOX.api.acubeapi.com:443")), "test");
+        assert_eq!(environment(&s("flick", "https://sb-ae-api.flick.network.evil.example")), "live");
         assert_eq!(environment(&s("flick", "https://ae-api.flick.network")), "live");
         assert_eq!(environment(&s("http", "https://asp.example")), "live", "a bridge cannot say: live");
         // A-Cube: the buyer's ASP's Message Level Status is the delivery track.
@@ -1037,6 +1129,84 @@ mod tests {
         // A refused key, a timeout or a rate limit: the document is queued and sent again, never refused.
         for code in [401, 403, 408, 429, 503] {
             assert!(matches!(answer(code), Err(AppError::Api { code: "asp_error", .. })), "{code}");
+        }
+        // A hand-over taken without a status is submitted.
+        let taken = bridge_answer(StatusCode::OK, &json!({ "id": "B-1" }), None).unwrap();
+        assert_eq!((taken.status.as_str(), taken.asp_ref.as_deref()), ("submitted", Some("B-1")));
+        // A status check: a 404 (a wrong route, a reference pruned) or an answer without a status says nothing, so an
+        // accepted document is neither refused nor made submitted again.
+        let polled = |code: u16, body: Value| bridge_answer(StatusCode::from_u16(code).unwrap(), &body, Some("B-1"));
+        for (code, body) in [
+            (404, json!({ "message": "not found" })),
+            (422, json!({})),
+            (200, json!({})),
+            (200, json!({ "status": "?" })),
+        ] {
+            assert!(
+                matches!(polled(code, body.clone()), Err(AppError::Api { code: "asp_error", .. })),
+                "{code} {body}"
+            );
+        }
+        let now = polled(200, json!({ "status": "delivered" })).unwrap();
+        assert_eq!((now.status.as_str(), now.asp_ref.as_deref()), ("accepted", Some("B-1")));
+        assert_eq!(polled(200, json!({ "status": "rejected" })).unwrap().status, "rejected", "said in so many words");
+    }
+
+    #[test]
+    fn endpoints_are_public_plain_https_addresses() {
+        let url = |base: &str| endpoint_url(Some(base), "/documents", false).map(|u| u.to_string());
+        assert_eq!(url("https://asp.example/api/").unwrap(), "https://asp.example/api/documents");
+        // IP literals skip the resolver's check: refused here, IPv4 mapped into IPv6 included; plain http too.
+        for base in [
+            "https://127.0.0.1",
+            "https://10.0.0.8:8443",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://[fd00::1]",
+            "http://asp.example",
+        ] {
+            assert!(url(base).is_err(), "{base}");
+        }
+        assert!(url("https://1.1.1.1").is_ok(), "a public address");
+        // Credentials, a query or a fragment in the endpoint: refused, even for a local test double.
+        for base in [
+            "https://user:pw@asp.example",
+            "https://:pw@asp.example",
+            "https://asp.example/api?key=1",
+            "https://asp.example/#x",
+        ] {
+            assert!(!plain_endpoint(base), "{base}");
+            assert!(endpoint_url(Some(base), "/documents", true).is_err(), "{base}");
+        }
+        assert!(endpoint_url(Some("http://127.0.0.1:9"), "/documents", true).is_ok(), "a test double");
+        assert!(endpoint_url(None, "/documents", true).is_err());
+        // A provider's reference is one segment: `.` and `..` would leave the document's path.
+        for r in ["", " ", ".", "..", " .. "] {
+            assert!(segment(r).is_err(), "{r:?}");
+        }
+        assert_eq!(segment("a/../b?c#d").unwrap(), "a%2F..%2Fb%3Fc%23d");
+        let doc =
+            endpoint_url(Some("https://asp.example/api"), &format!("/documents/{}", segment("...").unwrap()), false);
+        assert_eq!(doc.unwrap().path(), "/api/documents/...");
+    }
+
+    #[test]
+    fn acube_reads_its_lists_and_tax_data_documents() {
+        let doc = |date: &str| json!({ "uuid": "a", "invoiceDate": format!("{date}T00:00:00+00:00") });
+        let credit = |date: &str| json!({ "uuid": "c", "creditNoteDate": format!("{date}T00:00:00+00:00") });
+        assert_eq!((acube::day(&doc("2027-01-05")), acube::day(&credit("2027-01-04"))), ("2027-01-05", "2027-01-04"));
+        assert!(acube::newest_first(&[doc("2027-01-05"), doc("2027-01-01")]));
+        assert!(acube::newest_first(&[credit("2027-01-05"), credit("2027-01-01")]), "a credit note's own date");
+        // One day only, oldest first, or no dates: the order is unknown, so the reading goes on.
+        assert!(!acube::newest_first(&[doc("2027-01-05"), doc("2027-01-05")]));
+        assert!(!acube::newest_first(&[doc("2027-01-01"), doc("2027-01-05")]));
+        assert!(!acube::newest_first(&[json!({ "uuid": "x" }), json!({ "uuid": "y" })]));
+        assert!(!acube::newest_first(&[doc("2027-01-05")]));
+        // A Tax Data Document is XML; a proxy's HTML page in its place is not.
+        assert!(acube::tdd_xml("\u{feff}<?xml version=\"1.0\"?><TaxDataDocument><ID>1</ID></TaxDataDocument>"));
+        for page in ["<html><body>Gateway</body></html>", "<!DOCTYPE html><html><p>blocked</html>", "Error", ""] {
+            assert!(!acube::tdd_xml(page), "{page}");
         }
     }
 }

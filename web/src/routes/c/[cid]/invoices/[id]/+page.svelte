@@ -430,12 +430,14 @@
 			(inv.einvoice.status === 'submitted' || inv.einvoice.exchange?.status === 'pending' || inv.einvoice.reporting?.status === 'pending')
 	);
 	const has = (tr: EinvoiceTrack | undefined, states: string[]) => !!tr && states.includes(tr.status);
-	/** Refused before the buyer or the FTA had it: corrected under its number (the server checks the same). */
+	/** Refused before the buyer or the FTA had it, and the provider done with it (a failed transmission whose other
+	 * track is still pending is not): corrected under its number, or sent again (the server checks the same). */
 	const correctable = $derived(
 		!!inv &&
 			!inv.b2c &&
 			!inv.imported_cutover &&
 			['rejected', 'failed'].includes(inv.einvoice.status) &&
+			!(inv.einvoice.status === 'failed' && (has(inv.einvoice.exchange, ['pending']) || has(inv.einvoice.reporting, ['pending']))) &&
 			!inv.einvoice.accepted_at &&
 			!has(inv.einvoice.exchange, ['delivered', 'accepted']) &&
 			!has(inv.einvoice.reporting, ['reported'])
@@ -522,7 +524,8 @@
 		tc('fld', path) !== path ? tc('fld', path) : path.replace(/^lines\.(\d+)\./, (_, n) => `${t('ed.line_n', { n: Number(n) + 1 })} · `);
 	const einvClass: Record<string, string> = { not_sent: '', queued: 'warn', submitted: 'info', accepted: 'ok', rejected: 'danger', failed: 'danger' };
 	// A "submitted" without a provider reference never reached the provider (older versions): send it again. A
-	// sandbox or test transmission is none: it goes again once a live provider is set up.
+	// sandbox or test transmission is none: it goes again once a live provider is set up. A refused one goes again
+	// only as it could be corrected (`correctable`).
 	// An excluded transaction (MD 243/2025 Art. 4) is sent only when chosen (`sendVoluntarily`).
 	const excluded = $derived(!!inv?.einvoice_excluded && !inv.einvoice_voluntary);
 	const canSubmit = $derived(
@@ -532,7 +535,8 @@
 			!inv.b2c &&
 			!inv.raised_by_buyer && // our customer raised it and transmits it
 			!excluded &&
-			(['not_sent', 'queued', 'failed', 'rejected'].includes(inv.einvoice.status) ||
+			(['not_sent', 'queued'].includes(inv.einvoice.status) ||
+				correctable ||
 				(inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()) ||
 				(inv.einvoice.env ?? 'live') !== 'live')
 	);

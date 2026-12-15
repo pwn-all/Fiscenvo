@@ -4952,7 +4952,8 @@ async fn submit_http(
         req = req.bearer_auth(key);
     }
     let res = req.send().await.map_err(|e| {
-        AppError::new(StatusCode::FAILED_DEPENDENCY, "integrator_error", format!("Integrator unreachable: {e}"))
+        let why = asp::failure(&e);
+        AppError::new(StatusCode::FAILED_DEPENDENCY, "integrator_error", format!("Integrator unreachable ({why})"))
     })?;
     let code = res.status();
     let v: Value = res.json().await.unwrap_or_default();

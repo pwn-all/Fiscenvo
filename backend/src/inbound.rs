@@ -1024,7 +1024,21 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
     let mut tx = ctx.begin(&st.db).await?;
     let mut stored = 0;
     for d in docs {
-        let doc = InboundDoc::new(d.xml, None);
+        // One too large to bring in (`asp::Incoming`): recorded with the reason, so it is known and the feed moves on.
+        let Some(xml) = d.xml else {
+            let error = format!(
+                "Not brought in: the provider's copy is larger than {} MB or not UTF-8 text. Open it at the provider \
+                 (reference {}).",
+                crate::asp::INBOX_XML_MAX / (1024 * 1024),
+                d.asp_ref
+            );
+            let doc = InboundDoc { error: Some(error), ..Default::default() };
+            if insert_fetched(&mut tx, ctx, &doc, &d.asp_ref, d.received_at).await?.is_some() {
+                stored += 1;
+            }
+            continue;
+        };
+        let doc = InboundDoc::new(xml, None);
         let identity = doc.identity();
         if let Some(same) = seen.get(&identity) {
             sqlx::query(
@@ -1039,21 +1053,7 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
             .await?;
             continue;
         }
-        let id = Uuid::now_v7();
-        let done = sqlx::query(
-            "INSERT INTO inbound_invoices (id, company_id, source, status, data, asp_ref, received_at) \
-             VALUES ($1, $2, 'asp', $3, $4, $5, coalesce($6, now())) \
-             ON CONFLICT (company_id, asp_ref) WHERE asp_ref IS NOT NULL DO NOTHING",
-        )
-        .bind(id)
-        .bind(ctx.id)
-        .bind(doc.status())
-        .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
-        .bind(&d.asp_ref)
-        .bind(d.received_at)
-        .execute(&mut *tx)
-        .await?;
-        if done.rows_affected() > 0 {
+        if let Some(id) = insert_fetched(&mut tx, ctx, &doc, &d.asp_ref, d.received_at).await? {
             stored += 1;
             seen.insert(identity, id);
         }
@@ -1068,6 +1068,31 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
         ctx.audit(&st.db, "inbound.fetched", json!({ "count": stored })).await;
     }
     Ok(json!({ "fetched": stored }))
+}
+
+/// A document fetched from the provider, stored once by its reference there: its id, `None` when it was already.
+async fn insert_fetched(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    doc: &InboundDoc,
+    asp_ref: &str,
+    received_at: Option<time::OffsetDateTime>,
+) -> AppResult<Option<Uuid>> {
+    let id = Uuid::now_v7();
+    let done = sqlx::query(
+        "INSERT INTO inbound_invoices (id, company_id, source, status, data, asp_ref, received_at) \
+         VALUES ($1, $2, 'asp', $3, $4, $5, coalesce($6, now())) \
+         ON CONFLICT (company_id, asp_ref) WHERE asp_ref IS NOT NULL DO NOTHING",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(doc.status())
+    .bind(seal_doc(&ctx.dek, "inbound_invoices", id, doc))
+    .bind(asp_ref)
+    .bind(received_at)
+    .execute(&mut *tx)
+    .await?;
+    Ok((done.rows_affected() > 0).then_some(id))
 }
 
 #[derive(Deserialize, Default)]

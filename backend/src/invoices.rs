@@ -2616,19 +2616,7 @@ pub async fn issue_with(
     if s.kind == "invoice" && s.doc.input.contract.is_none() {
         s.doc.input.contract = crate::contracts::for_invoice(st, ctx, s.id, &s.doc.input.currency).await?;
     }
-    // A self-billed invoice paid by credit transfer names the supplier's account (ibr-192-ae): its profile's IBAN.
-    if self_billed && !credit && s.doc.input.payment_means == "30" {
-        let profiles = crate::suppliers::load_all(st, ctx).await?;
-        let supplier = s.doc.customer.as_ref().map(|c| &c.data);
-        s.doc.supplier_bank = supplier
-            .and_then(|c| crate::suppliers::find(&profiles, c.trn.as_deref(), &c.name))
-            .filter(|p| p.data.iban.is_some())
-            .map(|p| crate::company::Bank {
-                iban: p.data.iban.clone(),
-                swift: p.data.bic.clone(),
-                ..Default::default()
-            });
-    }
+    s.doc.supplier_bank = supplier_bank(st, ctx, &s).await?;
     // The purchase price of margin-scheme lines linked to their purchases (Executive Regulation Art. 29(5)).
     crate::vat_records::margin_prices(st, ctx, &mut s).await?;
     pint_ae::check(&s.doc)?;
@@ -2822,6 +2810,37 @@ pub async fn issue_with(
     // Handed to the e-invoicing provider at once when the company chose so (docs/E-INVOICING.md "Transmission").
     Box::pin(crate::einvoices::on_issue(st, ctx, &mut s)).await;
     Ok(s)
+}
+
+/// The account a self-billed invoice paid by credit transfer names (ibr-192-ae): the IBAN of the supplier's profile
+/// (matched by TRN, else name), on issue and again when a refused e-invoice is corrected; `None` for anything else.
+pub(crate) async fn supplier_bank(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Stored,
+) -> AppResult<Option<crate::company::Bank>> {
+    if s.kind != "self_billed" || s.doc.input.credit() || s.doc.input.payment_means != "30" {
+        return Ok(None);
+    }
+    let profiles = crate::suppliers::load_all(st, ctx).await?;
+    let supplier = s.doc.customer.as_ref().map(|c| &c.data);
+    Ok(supplier
+        .and_then(|c| crate::suppliers::find(&profiles, c.trn.as_deref(), &c.name))
+        .filter(|p| p.data.iban.is_some())
+        .map(|p| crate::company::Bank { iban: p.data.iban.clone(), swift: p.data.bic.clone(), ..Default::default() }))
+}
+
+/// The seller's details a document carries, taken from the company profile: a VAT group member's with the group's
+/// TRN on the document's date of supply, as issuing sets them (Decree-Law Art. 14; `issue_with`).
+pub(crate) async fn seller(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<crate::company::CompanyProfile> {
+    let mut seller = ctx.profile(&st.db).await?;
+    if let Some(g) = crate::vat_group::load(st, ctx).await? {
+        let on = crate::filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+        if g.member(ctx.id).is_some_and(|m| m.covers(on)) {
+            seller.trn = Some(g.trn.clone());
+        }
+    }
+    Ok(seller)
 }
 
 /// The other invoices a credit note also credits (`CreditNoteRef::references`), checked as its original is: issued

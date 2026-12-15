@@ -1911,6 +1911,22 @@ mod asp_answers {
             }
         });
     }
+
+    /// A provider's document reference becomes one segment of the next request's path (asp.rs `segment`): whatever
+    /// the provider names, the request stays on that document's path, with no query or fragment of its own.
+    #[test]
+    fn fuzz_asp_references_in_paths() {
+        let s = seeds(&["01a04248-1a27-7056-8aa2-1349eed4a5d9", "..", ".", "a/../b", "%2e%2e", "x?y#z", "B-1 2"]);
+        const D: &[&[u8]] = &[b"..", b".", b"/", b"%2e", b"%2E", b"?", b"#", b"\\", b"%2f", b" "];
+        fuzz("asp references", s, D, nasty_texts(), 3000, |b| {
+            let r = String::from_utf8_lossy(b);
+            let Ok(seg) = crate::asp::segment(&r) else { return };
+            let url = url::Url::parse(&format!("https://asp.example/api/documents/{seg}/tdd")).unwrap();
+            let path = url.path().strip_prefix("/api/documents/").and_then(|p| p.strip_suffix("/tdd"));
+            assert!(path.is_some_and(|p| !p.is_empty() && !p.contains('/')), "{r:?} -> {url}");
+            assert!(url.query().is_none() && url.fragment().is_none(), "{r:?} -> {url}");
+        });
+    }
 }
 
 mod hooks {
