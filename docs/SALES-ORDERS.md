@@ -215,8 +215,11 @@ so does one whose removal would change a recovery in a filed or closed period (`
 
 **Report and reminders.** *Reports → Retention* (`GET /reports/retention`) lists per invoice what is withheld,
 released, written off and held, its next scheduled release and days overdue, and for on-release retention the day
-its VAT is due at the latest; totals in AED by age (not due, 1-30, 31-90, 91-180, over 180 days). The dashboard
-reminds of releases due and of on-release retention whose VAT falls due within 30 days.
+its VAT is due at the latest; totals in AED by age (not due, 1-30, 31-90, 91-180, over 180 days). As at an earlier
+day (`as_of`) it counts only the releases, write-offs, release invoices and credit notes dated by then. The dashboard
+reminds of releases due and of on-release retention whose VAT falls due within 30 days. The invoice's retention card
+(`GET /invoices/:id`: `retention_totals: { withheld, held, releasable }`, net of credit notes and of what later
+invoices bill) offers a release or write-off only while something is held.
 
 **Subcontractors.** A subcontractor's bill can hold retention back too: see [PURCHASING.md](PURCHASING.md#retention).
 
@@ -238,6 +241,11 @@ A quote or an order prints as a **proforma invoice** (`GET /quotes/:id/pdf?profo
 / فاتورة مبدئية*, with the bank details and the words *Not a tax invoice*, under the quote's or order's own number
 (a series of its own is not needed). It books nothing and makes no e-invoice. An advance paid against it still
 needs its tax invoice (*Request deposit*, Decree-Law Art. 25(7), within 14 days).
+
+Its customer link is its own: `POST /quotes/:id/share?proforma=1` (or `/sales-orders/:id/share?proforma=1`; `422
+proforma: invalid` on other documents) makes or refreshes it, and emailing with `proforma: true` sends that link. The
+page shows the document titled *Proforma Invoice* with *This is not a tax invoice*; the quote's or order's own link
+stays as it is. The card (`GET …/sales`) gives both: `share` and `proforma_share` (revoked like any link).
 
 ## API
 

@@ -254,7 +254,7 @@
 							<Icon name="receipt" size={18} />{t('po.bill')}
 						</button>
 					{/if}
-					{#if is('partially_billed')}
+					{#if is('partially_billed') || (is('billed') && po.can_receive)}
 						<button class="btn ghost" onclick={closeOrder} disabled={!!busy}>{t('wf.close')}</button>
 					{/if}
 					{#if is('draft', 'sent')}
