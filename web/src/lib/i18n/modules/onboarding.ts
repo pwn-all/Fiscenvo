@@ -87,7 +87,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'onb.crm.title': 'استيراد العملاء',
 	'onb.crm.hint': 'انقل جهات الاتصال والصفقات الخاصة بك من ملف أو نظام CRM آخر.',
 	'onb.uaepass.title': 'UAE PASS',
-	'onb.uaepass.hint': 'بيانات اعتماد مزوّد الخدمة الخاصة بك في UAE PASS، للتوقيعات المتقدمة (SOP2) والمؤهلة (SOP3). تُمنح مع اتفاقية مزوّد الخدمة مع UAE PASS.',
+	'onb.uaepass.hint': 'بيانات اعتماد مزود خدمة UAE PASS الخاصة بك، للتوقيعات المتقدمة (SOP2) والمؤهلة (SOP3). وتأتي هذه البيانات مصحوبة باتفاقية مزود الخدمة مع UAE PASS.',
 	'onb.team.title': 'الفريق',
 	'onb.team.hint': 'ادعُ محاسبك وزملاءك.',
 
