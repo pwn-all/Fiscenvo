@@ -71,8 +71,9 @@ requests, and all requests while the rule is off, are approved at once.
 
 **Sending.** An owner or admin presses **Send to the bank** when an instalment is due (its day has come): the
 confirmation names the amount, the bank, the payer and the mandate, and whether the connection is a **sandbox (no
-real money)** or **live**; the request carries what was confirmed (`live`) and is refused if the connection's mode
-changed meanwhile (`409 bank_mode_changed`). Automation and the assistant never send: there is no tool for it, and
+real money)** or **live**. Each send includes the confirmed mode (`live`), the instalment's one-based position
+in the approved plan (`instalment`) and the exact `amount`. A change of mode (`409 bank_mode_changed`) or a
+different instalment or amount (`409 instalment_changed`) requires a fresh confirmation. Automation and the assistant never send: there is no tool for it, and
 automation only asks the bank for statuses. API tokens need the `full` scope for every direct-debit call that writes.
 
 **One debit per cycle.** A send collects one instalment: the earliest one due. The next becomes due only once a full

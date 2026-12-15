@@ -103,9 +103,15 @@
 	async function send() {
 		const route = confirming && routeOf(confirming);
 		if (!confirming || !route) return;
+		const index = confirming.instalments.findIndex((i) => i.due);
+		if (index < 0) return;
 		busy = confirming.id;
 		try {
-			await post(`${base}/collections/${confirming.id}/send`, { live: !route.sandbox });
+			await post(`${base}/collections/${confirming.id}/send`, {
+				live: !route.sandbox,
+				instalment: index + 1,
+				amount: confirming.instalments[index].amount
+			});
 			toast(t('ddb.sent_toast'));
 		} catch (err) {
 			toastError(err);

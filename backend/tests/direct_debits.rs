@@ -229,6 +229,10 @@ async fn invoice(b: &mut Browser, base: &str, customer: &str, net: &str) -> Stri
     inv
 }
 
+fn confirm(instalment: usize, amount: &str) -> Value {
+    json!({ "live":false, "instalment":instalment, "amount":amount })
+}
+
 fn mandate(customer: &str, iban: &str) -> Value {
     json!({ "customer_id": customer, "currency": "AED", "start_date": day(0), "expiry_date": day(400),
             "amount_type": "variable", "max_amount": "2000", "min_amount": "10", "frequency": "monthly",
@@ -433,7 +437,7 @@ async fn direct_debits_through_the_bank() {
     assert!(fake.lock().unwrap().calls.iter().all(|c| c.0 != "/v1/direct_debits/collections"), "nothing sent so far");
 
     // --- Sent: today's instalment only, under its own key ----------------------------------------------------------------
-    let c = adm.ok("POST", &send, Some(json!({ "live": false }))).await;
+    let c = adm.ok("POST", &send, Some(confirm(1, "500"))).await;
     let st: Vec<&str> = c["instalments"].as_array().unwrap().iter().map(|i| i["status"].as_str().unwrap()).collect();
     assert_eq!(st, ["pending", "scheduled"], "{c}");
     let body = last(&fake, "/v1/direct_debits/collections");
@@ -508,15 +512,15 @@ async fn direct_debits_through_the_bank() {
         .await
         .unwrap();
     let (mut a, path) = (adm.clone(), format!("{collections}/{x}/send"));
-    let sending = tokio::spawn(async move { a.call("POST", &path, Some(json!({ "live": false }))).await });
+    let sending = tokio::spawn(async move { a.call("POST", &path, Some(confirm(1, "105"))).await });
     common::wait_blocked(&db, 1, "UPDATE dd_collections SET status").await;
-    let (s, e) = ceo.call("POST", &format!("{collections}/{y}/send"), Some(json!({ "live": false }))).await;
+    let (s, e) = ceo.call("POST", &format!("{collections}/{y}/send"), Some(confirm(1, "105"))).await;
     held.commit().await.unwrap();
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("sync_running")), "{e}");
     let (s, c) = sending.await.unwrap();
     assert_eq!((s, c["instalments"][0]["status"].as_str()), (StatusCode::OK, Some("pending")), "{c}");
     assert_eq!(sent() - before, 1, "exactly one");
-    let (s, e) = ceo.call("POST", &format!("{collections}/{y}/send"), Some(json!({ "live": false }))).await;
+    let (s, e) = ceo.call("POST", &format!("{collections}/{y}/send"), Some(confirm(1, "105"))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("no_instalment_due")), "{e}");
     let c = acc.ok("GET", &format!("{collections}?invoice_id={inv_y}"), None).await[0].clone();
     assert_eq!((dues(&c), &c["can_send"]), (vec![false], &json!(false)), "{c}");
@@ -540,7 +544,7 @@ async fn direct_debits_through_the_bank() {
         .await;
     let c2 = id(&c);
     assert_eq!(c["status"], "approved", "the owner's own request");
-    ceo.ok("POST", &format!("{collections}/{c2}/send"), Some(json!({ "live": false }))).await;
+    ceo.ok("POST", &format!("{collections}/{c2}/send"), Some(confirm(1, "210"))).await;
     let k2 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
     fake.lock().unwrap().held.insert(k2, "bounced");
     let c = acc.ok("POST", &format!("{collections}/{c2}/status"), None).await;
@@ -572,7 +576,7 @@ async fn direct_debits_through_the_bank() {
         .await);
     fake.lock().unwrap().fail_next = Some(("provider_unavailable", false));
     let send3 = format!("{collections}/{c3}/send");
-    let (s, e) = ceo.call("POST", &send3, Some(json!({ "live": false }))).await;
+    let (s, e) = ceo.call("POST", &send3, Some(confirm(1, "105"))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("bank_unavailable")));
     let k3 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
     let list = acc.ok("GET", &format!("{collections}?invoice_id={inv3}"), None).await;
@@ -580,7 +584,7 @@ async fn direct_debits_through_the_bank() {
         (list[0]["instalments"][0]["status"].as_str(), list[0]["can_cancel"].as_bool()),
         (Some("unknown"), Some(false))
     );
-    let (s, e) = ceo.call("POST", &send3, Some(json!({ "live": false }))).await;
+    let (s, e) = ceo.call("POST", &send3, Some(confirm(1, "105"))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("no_instalment_due")), "not again at once");
     // Automation asks the bank (statuses only): nothing there yet, and so soon that stays `unknown`.
     let sends = fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/direct_debits/collections").count();
@@ -611,14 +615,14 @@ async fn direct_debits_through_the_bank() {
         )
         .await);
     fake.lock().unwrap().fail_next = Some(("rate_limited", false));
-    let (s, e) = ceo.call("POST", &format!("{collections}/{c4}/send"), Some(json!({ "live": false }))).await;
+    let (s, e) = ceo.call("POST", &format!("{collections}/{c4}/send"), Some(confirm(1, "105"))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("bank_rate_limited")), "{e}");
     let list = acc.ok("GET", &format!("{collections}?invoice_id={inv4}"), None).await;
     assert_eq!(list[0]["instalments"][0]["status"], "scheduled", "nothing left");
     let doc = acc.ok("GET", &format!("{base}/invoices/{inv4}"), None).await;
     assert_eq!(doc["dunning_pause"], Value::Null, "nothing at the bank: its reminders go on");
     let k4 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
-    let c = ceo.ok("POST", &format!("{collections}/{c4}/send"), Some(json!({ "live": false }))).await;
+    let c = ceo.ok("POST", &format!("{collections}/{c4}/send"), Some(confirm(1, "105"))).await;
     assert_eq!(c["instalments"][0]["status"], "pending");
     assert_eq!(last(&fake, "/v1/direct_debits/collections")["idempotency_key"], k4.as_str(), "the same key");
     // Its bank line matched to the invoice by hand before the bank's answer: not recorded a second time.
@@ -643,7 +647,7 @@ async fn direct_debits_through_the_bank() {
     let two = json!({ "invoice_id": inv12, "mandate_id": own12,
                       "instalments": [{ "date": day(0), "amount": "105" }, { "date": day(31), "amount": "105" }] });
     let c12 = id(&ceo.ok("POST", &collections, Some(two)).await);
-    ceo.ok("POST", &format!("{collections}/{c12}/send"), Some(json!({ "live": false }))).await;
+    ceo.ok("POST", &format!("{collections}/{c12}/send"), Some(confirm(1, "105"))).await;
     let k12 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
     let line = format!("DD COL-{} · 0193b4c2-0000-7000-8000-000000000012", &k12[..6]);
     let by_hand = json!({ "date": day(0), "amount": "105", "method": "30", "reference": line });
@@ -711,20 +715,33 @@ async fn direct_debits_through_the_bank() {
         let now = v.ok("GET", &list, None).await[0]["instalments"].clone();
         *into.lock().unwrap() = now;
     });
-    let c = later.ok("POST", &format!("{collections}/{c7}/send"), Some(json!({ "live": false }))).await;
+    let c = later.ok("POST", &format!("{collections}/{c7}/send"), Some(confirm(1, "100"))).await;
     let statuses = |l: &Value| -> Vec<String> {
         l.as_array().unwrap().iter().map(|i| i["status"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(statuses(&seen.lock().unwrap()), ["unknown", "scheduled"], "the second waits while the first leaves");
     assert_eq!(statuses(&c["instalments"]), ["pending", "scheduled"], "one debit now: {c}");
     assert_eq!((dues(&c), &c["can_send"]), (vec![false, false], &json!(false)), "{c}");
-    let (s, e) = later.call("POST", &format!("{collections}/{c7}/send"), Some(json!({ "live": false }))).await;
+    let (s, e) = later.call("POST", &format!("{collections}/{c7}/send"), Some(confirm(1, "100"))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("no_instalment_due")), "not in the same month");
     // A month after the first went (a server two months on): the second goes, alone.
     let mut next_month = days_later(&ceo, 62, fiscenvo::bankfeeds::SYNC_BUDGET);
     let c = next_month.ok("GET", &format!("{collections}?invoice_id={inv7}"), None).await[0].clone();
     assert_eq!((dues(&c), &c["can_send"]), (vec![false, true], &json!(true)), "{c}");
-    let c = next_month.ok("POST", &format!("{collections}/{c7}/send"), Some(json!({ "live": false }))).await;
+    let path = format!("{collections}/{c7}/send");
+    let before = sent();
+    for field in ["instalment", "amount"] {
+        let mut missing = confirm(2, "110");
+        missing.as_object_mut().unwrap().remove(field);
+        let (s, err) = next_month.call("POST", &path, Some(missing)).await;
+        assert_eq!((s, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    }
+    for stale in [confirm(1, "100"), confirm(1, "110"), confirm(2, "110.01")] {
+        let (s, e) = next_month.call("POST", &path, Some(stale)).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("instalment_changed")));
+    }
+    assert_eq!(sent(), before, "the current instalment needs its own confirmation");
+    let c = next_month.ok("POST", &path, Some(confirm(2, "110"))).await;
     assert_eq!(statuses(&c["instalments"]), ["pending", "pending"]);
 
     // --- Restored from a backup into another company, the bank connected again: the instalments are asked about under
@@ -788,7 +805,7 @@ async fn direct_debits_through_the_bank() {
                        "instalments": [{ "date": day(0), "amount": "100" }, { "date": day(31), "amount": "110" }] });
     let c = id(&ceo.ok("POST", &collections, Some(both)).await);
     let before = sent();
-    let c = late.ok("POST", &format!("{collections}/{c}/send"), Some(json!({ "live": false }))).await;
+    let c = late.ok("POST", &format!("{collections}/{c}/send"), Some(confirm(1, "100"))).await;
     assert_eq!(statuses(&c["instalments"]), ["scheduled", "scheduled"], "{c}");
     assert_eq!((sent() - before, dues(&c), &c["can_send"]), (0, vec![true, false], &json!(true)), "{c}");
 
@@ -798,7 +815,7 @@ async fn direct_debits_through_the_bank() {
     let plan8 = json!({ "invoice_id": inv8, "mandate_id": own8,
                         "instalments": [{ "date": day(0), "amount": "500" }, { "date": day(31), "amount": "550" }] });
     let c8 = id(&ceo.ok("POST", &collections, Some(plan8)).await);
-    ceo.ok("POST", &format!("{collections}/{c8}/send"), Some(json!({ "live": false }))).await;
+    ceo.ok("POST", &format!("{collections}/{c8}/send"), Some(confirm(1, "500"))).await;
     let k8 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
     fake.lock().unwrap().held.insert(k8, "paid");
     // The status check is held between its read of the invoice and its payment (the bank accounts locked).
@@ -836,7 +853,7 @@ async fn direct_debits_through_the_bank() {
     let own10 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
     let one = json!({ "invoice_id": inv10, "mandate_id": own10, "instalments": [{ "date": day(0), "amount": "105" }] });
     let c10 = id(&ceo.ok("POST", &collections, Some(one)).await);
-    ceo.ok("POST", &format!("{collections}/{c10}/send"), Some(json!({ "live": false }))).await;
+    ceo.ok("POST", &format!("{collections}/{c10}/send"), Some(confirm(1, "105"))).await;
     let k10 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
     fake.lock().unwrap().held.insert(k10, "paid");
     // Another write lands on the collection while the bank answers: the status check's save after the payment fails.
@@ -895,7 +912,7 @@ async fn direct_debits_through_the_bank() {
     let own9 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
     let one = json!({ "invoice_id": inv9, "mandate_id": own9, "instalments": [{ "date": day(0), "amount": "105" }] });
     let c9 = id(&ceo.ok("POST", &collections, Some(one)).await);
-    ceo.ok("POST", &format!("{collections}/{c9}/send"), Some(json!({ "live": false }))).await;
+    ceo.ok("POST", &format!("{collections}/{c9}/send"), Some(confirm(1, "105"))).await;
     let (mut owner, rotate) = (ceo.clone(), format!("{base}/rotate-key"));
     meanwhile(&fake, "/v1/direct_debits/collections/status", async move {
         owner.call("POST", &rotate, None).await;
@@ -916,7 +933,7 @@ async fn direct_debits_through_the_bank() {
     meanwhile(&fake, "/v1/direct_debits/collections", async move {
         assert_eq!(owner.call("POST", &rotate, None).await.0, StatusCode::OK);
     });
-    ceo.call("POST", &format!("{collections}/{c13}/send"), Some(json!({ "live": false }))).await;
+    ceo.call("POST", &format!("{collections}/{c13}/send"), Some(confirm(1, "105"))).await;
     let doc = acc.ok("GET", &format!("{base}/invoices/{inv13}"), None).await;
     assert!(doc["dunning_pause"]["reason"].as_str().unwrap().starts_with("Direct debit in progress"), "{doc}");
     let k13 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
@@ -1135,10 +1152,10 @@ impl Dd {
     async fn sent(&mut self, invoice: &str, plan: Value) -> (String, String) {
         let mandates = self.dd("mandates");
         let m = active_mandate(&mut self.adm, &self.fake, &mandates, &self.customer).await;
+        let confirmed = confirm(1, plan[0]["amount"].as_str().unwrap());
         let c = json!({ "invoice_id": invoice, "mandate_id": m, "instalments": plan });
         let c = id(&self.ceo.ok("POST", &self.dd("collections"), Some(c)).await);
-        let sent =
-            self.ceo.ok("POST", &self.dd(&format!("collections/{c}/send")), Some(json!({ "live": false }))).await;
+        let sent = self.ceo.ok("POST", &self.dd(&format!("collections/{c}/send")), Some(confirmed)).await;
         assert_eq!(sent["instalments"][0]["status"], "pending", "{sent}");
         let key = last(&self.fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
         (c, key)

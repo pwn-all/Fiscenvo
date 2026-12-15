@@ -1132,7 +1132,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   offers one payment or instalments as often as the mandate allows (monthly, quarterly and so on) that cover the full
   balance within the mandate’s limits. If no split
   fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
-  **Send to the bank** and confirms (the confirmation says **Sandbox**, no real money, or **Live**). A paid debit is
+  **Send to the bank** and confirms the instalment amount and mode (**Sandbox** or **Live**). If someone else
+  sent that instalment, review and confirm the next one separately. A paid debit is
   recorded on the invoice and its bank line matches it; a debit returned unpaid, or a send the bank refused before
   taking it, leaves the invoice open and its reminders go on. Sending again never collects twice, and each send takes one
   instalment: the next debit under a mandate, of the same invoice or another, goes a full cycle of the mandate (a

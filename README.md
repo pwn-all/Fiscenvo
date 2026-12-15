@@ -389,7 +389,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   ([details](docs/STATEMENTS.md)).
 - **Direct debits** through the company's bank connection: customers' mandates registered with their banks, and
   invoices collected in one payment or in instalments as often as the mandate allows after the approval rule, sent by an owner or admin
-  after a confirmation that says sandbox or live, never twice; a paid debit is recorded on the invoice, a debit
+  after confirming the specific instalment, amount and sandbox or live mode. A paid debit is recorded on the invoice, a debit
   returned unpaid lets the payment reminders go on ([details](docs/DIRECT-DEBITS.md)).
 - **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running
   on the server, a weekly timesheet, expenses tagged to projects, one-click invoicing of unbilled work
