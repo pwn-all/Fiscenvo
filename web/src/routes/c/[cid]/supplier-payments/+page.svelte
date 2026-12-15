@@ -141,7 +141,7 @@
 	const steps = $derived([
 		{ label: t('spay.step_account'), done: step > 1 },
 		{ label: t('spay.step_bills'), done: step > 2, disabled: !form.account_id || !billerReady },
-		{ label: t('spay.step_review'), disabled: !picked.length }
+		{ label: t('spay.step_review'), disabled: !selected.length }
 	]);
 
 	async function go(n: number) {
@@ -160,7 +160,8 @@
 			const b = await post<Batch>(base, {
 				account_id: form.account_id,
 				execution_date: form.execution_date,
-				expense_ids: picked,
+				// What the review totals: a bill picked from a list since reloaded without it is not sent.
+				expense_ids: selected.map((b) => b.id),
 				note: form.note.trim() || undefined,
 				method: form.method,
 				biller: form.method === 'biller' ? { ...billerBody(), name: chosenBiller?.name, amount_due: due?.amount_due } : undefined
@@ -377,7 +378,7 @@
 				{:else}
 					<div class="row between">
 						<button class="btn sm ghost" onclick={() => (picked = bills!.filter(usable).map((b) => b.id))}>{t('spay.select_all')}</button>
-						<span class="small strong num">{t('spay.selected', { n: picked.length, amount: money(total, account?.currency ?? 'AED') })}</span>
+						<span class="small strong num">{t('spay.selected', { n: selected.length, amount: money(total, account?.currency ?? 'AED') })}</span>
 					</div>
 					<ul class="list bills">
 						{#each bills as b (b.id)}
@@ -419,14 +420,14 @@
 				{#if errors.expense_ids}<p class="small error-text">{tc('v', errors.expense_ids)}</p>{/if}
 				<div class="row between">
 					<button class="btn" onclick={() => go(1)}>{t('common.back')}</button>
-					<button class="btn primary" onclick={() => go(3)} disabled={!picked.length || (!accountReady && form.method === 'transfer')}>{t('common.next')}</button>
+					<button class="btn primary" onclick={() => go(3)} disabled={!selected.length || (!accountReady && form.method === 'transfer')}>{t('common.next')}</button>
 				</div>
 			{/if}
 		{:else}
 			<dl class="facts">
 				<dt>{t('spay.account')}</dt><dd>{account?.name}</dd>
 				<dt>{t('spay.date')}</dt><dd>{date(form.execution_date)}</dd>
-				<dt>{t('spay.total')}</dt><dd class="num strong">{money(total, account?.currency ?? 'AED')} · {t('spay.bills_n', { n: picked.length })}</dd>
+				<dt>{t('spay.total')}</dt><dd class="num strong">{money(total, account?.currency ?? 'AED')} · {t('spay.bills_n', { n: selected.length })}</dd>
 				{#if form.method === 'biller' && chosenBiller}
 					<dt>{t('bpay.biller')}</dt><dd>{chosenBiller.name} · <span class="mono" dir="ltr">{biller.consumer_number}</span></dd>
 					{#if due}<dt>{t('bpay.due')}</dt><dd class="num">{money(due.amount_due, due.currency)}</dd>{/if}

@@ -2153,6 +2153,83 @@ async fn bank_invoice_from_line_starts_again_after_its_draft_is_deleted() {
     assert_eq!(numbered, 1);
 }
 
+/// A receipt in hand deposited by a line is the one entry that line stands for on its invoice: a second receipt of
+/// the same invoice typed straight to the bank on the line's day, for the same amount, stays outstanding until a line
+/// of its own comes, so the statement expected is the deposit alone.
+#[tokio::test]
+async fn bank_deposit_line_stands_for_its_own_receipt_only() {
+    let Some((_db, mut ceo, base, customer, acc)) = bank_fixture("deposit-once").await else { return };
+    let inv = issue(&mut ceo, &base, &customer).await;
+    let pay = format!("{base}/invoices/{}/payments", inv["id"].as_str().unwrap());
+    let cash =
+        json!({ "date": "2026-12-05", "amount": "525", "method": "20", "reference": "CHQ 7", "account": "1170" });
+    let held = ceo.ok("POST", &pay, Some(cash)).await["payments"][0]["id"].clone();
+    ceo.ok("POST", &pay, Some(json!({ "date": "2026-12-08", "amount": "525", "method": "30", "reference": "TT-9" })))
+        .await;
+    let lines = statement(&mut ceo, &base, &acc, "08/12/2026;CHEQUE DEPOSIT;D1;;525.00\n").await;
+    let line = lines["D1"]["id"].as_str().unwrap();
+    let link = json!({ "kind": "payment", "id": inv["id"], "payment_id": held });
+    ceo.ok("POST", &format!("{base}/bank/transactions/{line}/match"), Some(json!({ "links": [link] }))).await;
+    let r = ceo
+        .ok("GET", &format!("{base}/bank/accounts/{acc}/reconciliation?date=2026-12-08&statement_balance=525"), None)
+        .await;
+    assert_eq!((r["ledger_balance"].as_str(), r["difference"].as_str()), (Some("1050.00"), Some("0.00")), "{r}");
+    let outstanding = r["outstanding"].as_array().unwrap();
+    assert_eq!((outstanding.len(), outstanding[0]["amount"].as_str()), (1, Some("525.00")), "{r}");
+}
+
+/// A sign-off and a line's undo exclude each other: a line held by its match or undo keeps the statement from being
+/// signed off (409), and an undo that started while a sign-off covering its line was being saved finds it signed off
+/// and changes nothing (the invoice keeps the payment its line recorded).
+#[tokio::test]
+async fn bank_reset_and_statement_signoff_exclude_each_other() {
+    let Some((db, mut ceo, base, customer, acc)) = bank_fixture("signoff-reset").await else { return };
+    let cid = uuid::Uuid::parse_str(base.rsplit('/').next().unwrap()).unwrap();
+    let inv = issue(&mut ceo, &base, &customer).await;
+    let lines = statement(&mut ceo, &base, &acc, "05/12/2026;TRANSFER OASIS;T1;;1050.00\n").await;
+    let line = lines["T1"]["id"].as_str().unwrap();
+    let link = json!({ "kind": "invoice", "id": inv["id"] });
+    ceo.ok("POST", &format!("{base}/bank/transactions/{line}/match"), Some(json!({ "links": [link] }))).await;
+    let invoice = format!("{base}/invoices/{}", inv["id"].as_str().unwrap());
+    assert_eq!(ceo.ok("GET", &invoice, None).await["payments"].as_array().unwrap().len(), 1);
+
+    let save = format!("{base}/bank/accounts/{acc}/reconciliations");
+    let signoff = json!({ "date": "2026-12-05", "statement_balance": "1050" });
+    sqlx::query(
+        "INSERT INTO job_leases (key, until, owner) VALUES ($1, now() + interval '1 minute', gen_random_uuid())",
+    )
+    .bind(format!("bank-line:{line}"))
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, err) = ceo.call("POST", &save, Some(signoff.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("line_in_progress")), "{err}");
+    sqlx::query("DELETE FROM job_leases WHERE key = $1").bind(format!("bank-line:{line}")).execute(&db).await.unwrap();
+
+    // A sign-off being saved (the company row held exclusively, as `reconciliations` holds it) while the line is undone.
+    let mut gate = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(cid).execute(&mut *gate).await.unwrap();
+    sqlx::query(
+        "INSERT INTO bank_reconciliations (id, company_id, account_id, statement_date, status, data) \
+         VALUES (gen_random_uuid(), $1, $2::uuid, '2026-12-05', 'locked', '\\x00')",
+    )
+    .bind(cid)
+    .bind(&acc)
+    .execute(&mut *gate)
+    .await
+    .unwrap();
+    let mut tab = ceo.clone();
+    let reset = format!("{base}/bank/transactions/{line}/reset");
+    let ((status, err), ()) = tokio::join!(tab.call("POST", &reset, None), async {
+        common::wait_blocked(&db, 1, "FROM companies").await;
+        gate.commit().await.unwrap();
+    });
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("reconciliation_locked")), "{err}");
+    assert_eq!(ceo.ok("GET", &invoice, None).await["payments"].as_array().unwrap().len(), 1, "the payment stays");
+    let txs = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await;
+    assert_eq!(txs["items"][0]["status"], "matched");
+}
+
 /// A company of `support` (members, `fails`) with a current account, a customer and an issued invoice of AED 1,050.
 async fn falcon_co(name: &str) -> Option<(support::Co, String, String, String)> {
     let mut co =

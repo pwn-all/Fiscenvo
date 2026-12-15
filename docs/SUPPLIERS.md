@@ -298,7 +298,8 @@ the system. A date later than that silences a supplier the Minister excludes.
    batch: no money moves); a cancel takes that back, in the same transaction, and needs that day open (`409
    period_locked`). A covered bill is never paid by a bank line of its own, nor suggested for one (`422 links:
    batch_not_payable`). A batch they cover entirely has no file (`409 nothing_to_pay`) and is paid when marked
-   sent; no bank line can be matched to it (`422 links: batch_not_payable`). Sending, cancelling and the bank's
+   sent; no bank line can be matched to it (`422 links: batch_not_payable`). Its page offers neither the bank files
+   nor sending through the bank, only **Mark sent**, which sets the credit off. Sending, cancelling and the bank's
    paying it each run in one transaction under the batch's row lock: two tabs sending at once get one 200 and one
    `409 batch_changed`, and a cancel racing a send ends either sent with the set-off or cancelled with nothing
    settled.
@@ -362,7 +363,8 @@ same on the same date (the credit comes back into that account), so the bills an
 nothing in 2000 and the bank shows the net transfer. A bank that lists each transfer separately: match each line
 to the bills and credit notes of that transfer (each for what the batch pays it, a credit note negative). When all
 its bills and credit notes are matched the batch is **paid**; undoing a match removes those payments (the bills
-are owed again) and the batch is sent again. A bill in a batch waiting for its approval cannot be matched (`422 links:
+are owed again) and the batch is sent again, in the same transaction that takes each bill's payment off, so no
+other batch can take the bill meanwhile (another batch that already holds one: `409 in_batch`, cancel it first). A bill in a batch waiting for its approval cannot be matched (`422 links:
 in_payment_batch`), nor from another account (`wrong_account`), nor for another amount
 (`bill_amount_mismatch`), nor once it is no longer what the batch paid (edited to another amount or supplier,
 or sent back for approval: `bill_changed`; restore or approve it first). Moving a bill's payment date needs both dates in open periods (`409 period_locked`).

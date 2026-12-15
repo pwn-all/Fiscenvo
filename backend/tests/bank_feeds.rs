@@ -1205,6 +1205,18 @@ async fn bank_notifications_between_statements() {
         (1, Some(false), Some("Statement s6")),
         "one line, no longer notified: {got:?}"
     );
+    // ...also with another posting of the same reference and amount listed before it: that one is a line of its own.
+    let mut own = notified("e30", "ext-aed", day, "-3.00", Some("R30"));
+    own["line"]["id"] = json!("s30");
+    fake.lock().unwrap().queue = vec![own];
+    automation(&mut acct).await;
+    fake.lock().unwrap().lines = vec![booked("s31", day, "-3.00", "R30"), booked("s30", day, "-3.00", "R30")];
+    acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    let got = lines(&mut ceo).await;
+    let three: Vec<&Value> = got.iter().filter(|l| l["amount"] == "-3.00").collect();
+    assert_eq!(three.len(), 2, "both postings, once each: {got:?}");
+    assert!(three.iter().all(|l| l["provisional"] == false), "{got:?}");
 
     // --- The bridge fails: nothing taken, nothing acknowledged; the next run takes them ----------------
     fake.lock().unwrap().queue = vec![notified("e9", "ext-aed", "2026-12-15", "75.00", Some("R5"))];
