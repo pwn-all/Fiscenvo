@@ -576,4 +576,67 @@ async fn stripe_disputes_follow_their_charges() {
     let err = co.owner.fails(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "POST", &path, Some(links)).await;
     assert_eq!(err["fields"]["links"], "payment_not_matchable");
     check_books(&mut co.owner, &base, &end, "dispute won left for review", Expect::default()).await;
+
+    // A third charge taken back; its chargeback's reset has read the invoice when the dispute is won and booked: the
+    // reset reads the invoice again and stops, never leaving the charge paid twice.
+    let draft = co
+        .owner
+        .post(
+            &co.p("invoices"),
+            json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": ago(15), "currency": "AED",
+                    "payment_means": "54", "transaction_flags": "00000000",
+                    "lines": [{ "description": "Order 2", "item_type": "G", "quantity": "1", "unit_code": "H87",
+                                "unit_price": "100", "tax_category": "S" }] }),
+        )
+        .await;
+    let inv = co.owner.post(&co.p(&format!("invoices/{}/issue", id(&draft))), json!({})).await;
+    co.owner.post(&co.p(&format!("invoices/{}/payment-link", id(&inv))), json!({})).await;
+    let third = co.p(&format!("invoices/{}", id(&inv)));
+    paid.lock().unwrap().push(json!({ "id": "cs_9", "payment_link": "plink_3", "payment_status": "paid",
+        "status": "complete", "amount_total": 10_500, "currency": "aed", "payment_intent": "pi_d",
+        "created": at(&ago(12)) + 9 }));
+    assert_eq!(co.owner.post(&co.p("payments/sync"), json!({})).await["recorded"], 1);
+    let recent = |n: i64, kind: &str, amount: i64| {
+        let mut line = dispute(n, kind, amount, "pi_d", &ago(1));
+        line["created"] = json!(time::OffsetDateTime::now_utc().unix_timestamp() - 40 + n);
+        line
+    };
+    balance.lock().unwrap().push(recent(5, "dispute", -10_500));
+    assert_eq!(co.owner.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 1);
+    assert_eq!(due(&mut co, &third).await, dec("105.00"));
+    let lines = co.owner.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
+    let taken = lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == "pi_d").unwrap();
+    let reset = format!("{bank}/transactions/{}/reset", id(taken));
+    // The reset is held after reading the invoice for its removal (the till's records locked).
+    let mut gate = co.db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
+    sqlx::query("LOCK TABLE pos_sales IN ACCESS EXCLUSIVE MODE").execute(&mut *gate).await.unwrap();
+    let mut tab = co.owner.b.clone();
+    let resetting = tokio::spawn(async move { tab.call("POST", &reset, None).await });
+    let mut held = false;
+    for _ in 0..500 {
+        held = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) \
+             AND strpos(query, 'SELECT EXISTS (SELECT 1 FROM pos_sales WHERE invoice_id') > 0)",
+        )
+        .bind(holder)
+        .fetch_one(&co.db)
+        .await
+        .unwrap();
+        if held {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(held, "the reset never reached the removal");
+    balance.lock().unwrap().push(recent(6, "dispute_reversal", 10_500));
+    let sync = co.p("payments/balance-sync");
+    let won = co.owner.post(&sync, json!({}));
+    let won = tokio::time::timeout(std::time::Duration::from_secs(60), won).await.expect("not held");
+    assert_eq!(won["disputes"], 1, "{won}");
+    gate.commit().await.unwrap();
+    let (status, err) = resetting.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (axum::http::StatusCode::CONFLICT, Some("dispute_order")), "{err}");
+    assert_eq!(due(&mut co, &third).await, Decimal::ZERO, "paid once: the charge, taken back and won back");
+    check_books(&mut co.owner, &base, &end, "chargeback reset refused under a dispute won", Expect::default()).await;
 }

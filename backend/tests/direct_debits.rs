@@ -79,7 +79,8 @@ async fn fake_bridge() -> (String, Shared) {
                 "/v1/connections" => reply(StatusCode::OK, json!({ "status": "connected", "connection": "conn-1" })),
                 "/v1/accounts" => reply(
                     StatusCode::OK,
-                    json!({ "accounts": [{ "id": "ext-aed", "name": "Current", "iban": IBAN, "currency": "AED" }] }),
+                    json!({ "accounts": [{ "id": "ext-aed", "name": "Current", "iban": IBAN, "currency": "AED" },
+                                         { "id": "ext-usd", "name": "Dollar", "currency": "USD" }] }),
                 ),
                 "/v1/direct_debits/mandates" => {
                     let key = b["idempotency_key"].as_str().unwrap().to_string();
@@ -1078,4 +1079,183 @@ async fn direct_debits_through_the_bank() {
         .await
         .unwrap();
     assert_eq!(kept, 5, "the mandate and its collections outlive the purge");
+}
+
+/// A company collecting by direct debit through the fake bank: its owner, an admin and an accountant, the collection
+/// account, a business customer.
+struct Dd {
+    db: sqlx::PgPool,
+    fake: Shared,
+    ceo: Browser,
+    adm: Browser,
+    acc: Browser,
+    base: String,
+    main: String,
+    feed: String,
+    customer: String,
+}
+
+impl Dd {
+    async fn new(tag: &str) -> Option<Self> {
+        let url = std::env::var("DATABASE_URL_TEST").ok()?;
+        let db = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let (bridge_url, fake) = fake_bridge().await;
+        let mut cfg = test_config(url);
+        cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+        let app = app(AppState::new(db.clone(), cfg));
+        let run = crypto::hex(&crypto::random_bytes::<4>());
+        let mut ceo = Browser::new(&app);
+        ceo.register("Aisha", &format!("{tag}-{run}@falcon.ae"), "correct horse battery staple").await;
+        let base = format!("/api/companies/{}", company(&mut ceo, "Falcon").await);
+        let mut adm = member(&app, &mut ceo, &base, "admin", &run).await;
+        let acc = member(&app, &mut ceo, &base, "accountant", &run).await;
+        let main = id(&ceo
+            .ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Current", "iban": IBAN })))
+            .await);
+        let feeds = format!("{base}/bank-feeds");
+        let connect = json!({ "provider": "ddbank", "credentials": { "client_id": "c" } });
+        let feed = id(&ceo.ok("POST", &feeds, Some(connect)).await);
+        ceo.ok("POST", &format!("{feeds}/{feed}/accounts"), None).await;
+        ceo.ok("PUT", &format!("{feeds}/{feed}/mapping"), Some(json!({ "mapping": { "ext-aed": main } }))).await;
+        let on = json!({ "enabled": true, "account_id": main });
+        adm.ok("PUT", &format!("{base}/direct-debits/settings"), Some(on)).await;
+        let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC",
+            "trn": "100765432100003", "legal_id_type": "TL", "legal_id": "CN-1", "legal_id_authority": "Abu Dhabi DED",
+            "address": { "street": "Khalifa Street", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+        let customer = id(&ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await);
+        Some(Self { db, fake, ceo, adm, acc, base, main, feed, customer })
+    }
+
+    fn dd(&self, rest: &str) -> String {
+        format!("{}/direct-debits/{rest}", self.base)
+    }
+
+    /// A collection of `invoice` by a new active mandate, sent: its first instalment pending at the bank, under `key`.
+    async fn sent(&mut self, invoice: &str, plan: Value) -> (String, String) {
+        let mandates = self.dd("mandates");
+        let m = active_mandate(&mut self.adm, &self.fake, &mandates, &self.customer).await;
+        let c = json!({ "invoice_id": invoice, "mandate_id": m, "instalments": plan });
+        let c = id(&self.ceo.ok("POST", &self.dd("collections"), Some(c)).await);
+        let sent =
+            self.ceo.ok("POST", &self.dd(&format!("collections/{c}/send")), Some(json!({ "live": false }))).await;
+        assert_eq!(sent["instalments"][0]["status"], "pending", "{sent}");
+        let key = last(&self.fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
+        (c, key)
+    }
+}
+
+/// The bank's "paid" for an instalment recorded while an accountant matches that instalment's bank line to the invoice:
+/// the match checked the invoice before the payment was recorded, so it stops rather than record the money twice.
+#[tokio::test]
+async fn a_match_checked_before_the_debit_was_recorded_records_nothing() {
+    let Some(mut w) = Dd::new("dd-match").await else { return };
+    let inv = invoice(&mut w.ceo, &w.base, &w.customer, "200").await;
+    let plan = json!([{ "date": day(0), "amount": "105" }, { "date": day(31), "amount": "105" }]);
+    let (c, key) = w.sent(&inv, plan).await;
+    let entry = json!({ "date": day(0), "description": "DD Oasis Retail", "amount": "105" });
+    let line = id(&w.ceo.ok("POST", &format!("{}/bank/accounts/{}/entries", w.base, w.main), Some(entry)).await);
+    // The match has checked the invoice (210 due) and waits to save its plan on the line.
+    let mut gate = w.db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
+    sqlx::query("SELECT 1 FROM bank_transactions WHERE id = $1::uuid FOR UPDATE")
+        .bind(&line)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (mut tab, path) = (w.acc.clone(), format!("{}/bank/transactions/{line}/match", w.base));
+    let to_invoice = json!({ "links": [{ "kind": "invoice", "id": inv }] });
+    let matching = tokio::spawn(async move { tab.call("POST", &path, Some(to_invoice)).await });
+    common::wait_behind(&w.db, holder, 1).await;
+    w.fake.lock().unwrap().held.insert(key, "paid");
+    let checked = w.acc.ok("POST", &w.dd(&format!("collections/{c}/status")), None).await;
+    assert_eq!(checked["instalments"][0]["payment_id"].is_string(), true, "{checked}");
+    gate.commit().await.unwrap();
+    let (status, body) = matching.await.unwrap();
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")), "{body}");
+    let doc = w.acc.ok("GET", &format!("{}/invoices/{inv}", w.base), None).await;
+    assert_eq!(
+        (doc["payments"].as_array().unwrap().len(), doc["totals"]["due"].as_str()),
+        (1, Some("105.00")),
+        "once: {doc}"
+    );
+    let line = w.acc.ok("GET", &format!("{}/bank/transactions?account_id={}", w.base, w.main), None).await;
+    assert_eq!(line["items"][0]["status"], "unmatched", "{line}");
+}
+
+/// The bank refuses the last instalment while the invoice is being written by someone else: the reminders the
+/// collection paused go on all the same (read again), never left paused by a collection that is over.
+#[tokio::test]
+async fn reminders_resume_after_a_concurrent_invoice_edit() {
+    let Some(mut w) = Dd::new("dd-resume").await else { return };
+    let inv = invoice(&mut w.ceo, &w.base, &w.customer, "100").await;
+    let (c, key) = w.sent(&inv, json!([{ "date": day(0), "amount": "105" }])).await;
+    let pause = |doc: &Value| doc["dunning_pause"].clone();
+    let doc = w.acc.ok("GET", &format!("{}/invoices/{inv}", w.base), None).await;
+    assert!(pause(&doc).is_object(), "paused while the bank collects: {doc}");
+    w.fake.lock().unwrap().held.insert(key, "rejected");
+    // While the bank answers, another write of the invoice begins; it ends once the reminders' write waits for it.
+    let hold: Arc<tokio::sync::Mutex<Option<(i32, sqlx::Transaction<'static, sqlx::Postgres>)>>> = Arc::default();
+    let (into, pool, edited) = (hold.clone(), w.db.clone(), inv.clone());
+    meanwhile(&w.fake, "/v1/direct_debits/collections/status", async move {
+        let mut t = pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *t).await.unwrap();
+        sqlx::query("UPDATE invoices SET updated_at = updated_at + interval '1 second' WHERE id = $1::uuid")
+            .bind(&edited)
+            .execute(&mut *t)
+            .await
+            .unwrap();
+        *into.lock().await = Some((pid, t));
+    });
+    let (mut tab, path) = (w.acc.clone(), w.dd(&format!("collections/{c}/status")));
+    let checking = tokio::spawn(async move { tab.call("POST", &path, None).await });
+    let holder = loop {
+        if let Some((pid, _)) = hold.lock().await.as_ref() {
+            break *pid;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    common::wait_behind(&w.db, holder, 1).await;
+    hold.lock().await.take().unwrap().1.commit().await.unwrap();
+    let (status, c) = checking.await.unwrap();
+    assert_eq!(
+        (status, c["status"].as_str(), c["instalments"][0]["status"].as_str()),
+        (StatusCode::OK, Some("done"), Some("rejected")),
+        "{c}"
+    );
+    let doc = w.acc.ok("GET", &format!("{}/invoices/{inv}", w.base), None).await;
+    assert_eq!(pause(&doc), Value::Null, "reminders go on: {doc}");
+}
+
+/// What the invoice offers is what goes: a mandate in another currency than the collection account's is not offered,
+/// and a collection is not offered for sending while direct debits are off.
+#[tokio::test]
+async fn only_what_can_go_is_offered() {
+    let Some(mut w) = Dd::new("dd-offer").await else { return };
+    let inv = invoice(&mut w.ceo, &w.base, &w.customer, "100").await;
+    let mandates = w.dd("mandates");
+    let m = active_mandate(&mut w.adm, &w.fake, &mandates, &w.customer).await;
+    let collectable = async |w: &mut Dd| {
+        let list = w.acc.ok("GET", &w.dd(&format!("mandates?customer_id={}", w.customer)), None).await;
+        list.as_array().unwrap().iter().find(|x| x["id"] == m.as_str()).unwrap()["collectable"].clone()
+    };
+    assert_eq!(collectable(&mut w).await, true);
+    let plan = json!({ "invoice_id": inv, "mandate_id": m, "instalments": [{ "date": day(0), "amount": "105" }] });
+    let c = id(&w.ceo.ok("POST", &w.dd("collections"), Some(plan)).await);
+    let can_send = async |w: &mut Dd| {
+        w.adm.ok("GET", &w.dd(&format!("collections?invoice_id={inv}")), None).await[0]["can_send"].clone()
+    };
+    assert_eq!(can_send(&mut w).await, true);
+    // The collection account becomes a dollar account of the same bank, in the same mode.
+    let usd = json!({ "name": "Dollar", "currency": "USD", "exchange_rate": "3.6725" });
+    let usd = id(&w.ceo.ok("POST", &format!("{}/bank/accounts", w.base), Some(usd)).await);
+    let mapping = json!({ "mapping": { "ext-aed": w.main, "ext-usd": usd } });
+    w.ceo.ok("PUT", &format!("{}/bank-feeds/{}/mapping", w.base, w.feed), Some(mapping)).await;
+    w.adm.ok("PUT", &w.dd("settings"), Some(json!({ "enabled": true, "account_id": usd }))).await;
+    assert_eq!(collectable(&mut w).await, false, "an AED mandate collects nothing into a dollar account");
+    // Direct debits off: the collection waits.
+    w.adm.ok("PUT", &w.dd("settings"), Some(json!({ "enabled": false, "account_id": w.main }))).await;
+    assert_eq!(can_send(&mut w).await, false);
+    let (s, e) = w.adm.call("POST", &w.dd(&format!("collections/{c}/send")), Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("direct_debits_off")));
 }

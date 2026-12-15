@@ -1001,6 +1001,22 @@ async fn match_chargeback(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Accou
     done
 }
 
+/// `payments` without `removed`, a Stripe dispute's line (`match_chargeback`): what its charge holds stays between nothing
+/// and its receipt, so a chargeback is not undone under the dispute won after it (the invoice would be paid twice).
+pub(crate) fn dispute_order(payments: &[invoices::Payment], removed: &invoices::Payment) -> AppResult<()> {
+    let intent = removed.reference.as_deref().and_then(|r| r.split_once(" · ")).map(|(i, _)| i);
+    if let Some(intent) = intent.filter(|i| i.starts_with("pi_")) {
+        let (paid, holds) = charge_holds(payments, intent);
+        if holds < Decimal::ZERO || holds > paid {
+            return Err(AppError::conflict(
+                "dispute_order",
+                "A later line of this card payment's dispute depends on this one: reset that line first",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What a Stripe charge (payment intent `intent`) holds on an invoice's `payments`: `(paid, holds)`, its receipt, and
 /// that less chargebacks plus disputes won (each a payment a line of this intent recorded, `payment_reference`).
 fn charge_holds(payments: &[invoices::Payment], intent: &str) -> (Decimal, Decimal) {
@@ -1838,14 +1854,23 @@ pub(crate) async fn feed_import(
             *partners.entry(r.clone()).or_default() += 1;
         }
     }
-    // Notified lines still waiting, by their own key: a statement line under the same id is that posting too.
-    let waiting: HashSet<Vec<u8>> = rows.iter().filter(|r| r.3 && !notified).map(|r| r.0.clone()).collect();
+    // Lines of the other source still waiting for their partner, by their own key: a line under the same id is that
+    // posting (the bank gave both the same id). A statement line pairs with a notified one, and a notification arriving
+    // after its statement line is recorded on it, so no other notification with its reference and amount takes it.
+    let waiting: HashSet<Vec<u8>> = rows
+        .iter()
+        .filter(|(_, alt, refkey, provisional)| match notified {
+            true => !provisional && alt.is_none() && refkey.is_some(),
+            false => *provisional,
+        })
+        .map(|r| r.0.clone())
+        .collect();
     // A paired line's other key is taken too (`alt`): a notification repeated after its statement adds nothing.
     let existing: HashSet<Vec<u8>> = rows.into_iter().flat_map(|(d, alt, ..)| std::iter::once(d).chain(alt)).collect();
     let mut seen = HashSet::new();
     let mut fresh: Vec<(&Line, &Vec<u8>)> = Vec::new();
     let mut fresh_refs = Vec::new();
-    // Lines under a waiting notified line's own id first: another line with its reference and amount must not take it.
+    // Lines under a waiting line's own id first: another line with its reference and amount must not take it.
     let mut order: Vec<usize> = (0..same.len()).collect();
     order.sort_by_key(|&i| !waiting.contains(&keys[i]));
     for i in order {
@@ -1862,7 +1887,7 @@ pub(crate) async fn feed_import(
             continue;
         }
         if own {
-            continue; // its notified line changed meanwhile: the next sync tries again
+            continue; // its partner changed meanwhile: the next sync tries again
         }
         fresh.push((&l.line, k));
         fresh_refs.push(r.clone());
@@ -1885,12 +1910,14 @@ pub(crate) async fn feed_import(
 }
 
 /// Pairs a feed line with the account's line from the other source that has the same bank reference and
-/// amount (`refkey`) and no partner yet; returns whether it did, so the line is not added. A statement line
-/// takes over a notified line, first one under its own key (the bank gave both the same id): the line keeps its id,
-/// date, amount and reconciliation, and takes the statement's key, and its text and balance while not reconciled (a
-/// reconciled line's postings keep what they showed); it leaves its notification batch. A notified line arriving after
-/// its statement line is only recorded on it (`alt`). The row is locked, so a change meanwhile waits or fails on its
-/// version (409).
+/// amount (`refkey`) and no partner yet, first one under its own key (the bank gave both the same id); returns whether
+/// it did, so the line is not added. A statement line takes over a notified line: the line keeps its id, date, amount
+/// and reconciliation, and takes the statement's key, and its text and balance while not reconciled (a reconciled
+/// line's postings keep what they showed); it leaves its notification batch. A notified line arriving after its
+/// statement line is only recorded on it. Either way the notification's key stays on the line (`alt`, the line's own
+/// key when both had the same id): paired, it pairs with nothing else. The row is locked, and a statement line takes
+/// over a notified one under the line's lease, so a match or reset of it never meets a version it did not write (409,
+/// and the next sync pairs it).
 async fn pair(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1904,8 +1931,8 @@ async fn pair(
     if notified {
         let n = sqlx::query(
             "UPDATE bank_transactions SET alt = $3 WHERE id = (SELECT id FROM bank_transactions \
-             WHERE account_id = $1 AND refkey = $2 AND NOT provisional AND alt IS NULL AND voided_at IS NULL \
-             ORDER BY date, created_at LIMIT 1 FOR UPDATE)",
+             WHERE account_id = $1 AND (refkey = $2 OR dedupe = $3) AND NOT provisional AND alt IS NULL \
+             AND voided_at IS NULL ORDER BY dedupe = $3 DESC, date, created_at LIMIT 1 FOR UPDATE)",
         )
         .bind(account)
         .bind(refkey)
@@ -1926,7 +1953,26 @@ async fn pair(
     .fetch_optional(&mut *tx)
     .await?;
     let Some((id, sealed)) = row else { return Ok(false) };
-    let mut data: TxData = open_doc(&ctx.dek, "bank_transactions", id, &sealed)?;
+    let lease = lock_line(st, id).await?;
+    let done = take_over(&mut tx, ctx, id, &sealed, line, key).await;
+    let done = match done {
+        Ok(()) => tx.commit().await.map_err(AppError::from),
+        Err(e) => Err(e),
+    };
+    lease.release().await;
+    done.map(|()| true)
+}
+
+/// `pair`'s statement line taking over notified line `id` (its sealed data as locked in `tx`).
+async fn take_over(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    sealed: &[u8],
+    line: &Line,
+    key: &[u8],
+) -> AppResult<()> {
+    let mut data: TxData = open_doc(&ctx.dek, "bank_transactions", id, sealed)?;
     if data.status() == "unmatched" {
         data.description = line.description.chars().take(1000).collect();
         if let Some(r) = &line.reference {
@@ -1940,7 +1986,7 @@ async fn pair(
     // Out of its notification batch: undoing that batch (to drop a notified line the statement never brought) must
     // not take the statement's line with it, which the next sync would not bring back past its overlap.
     sqlx::query(
-        "UPDATE bank_transactions SET dedupe = $2, alt = NULLIF(dedupe, $2), provisional = false, import_id = NULL, \
+        "UPDATE bank_transactions SET dedupe = $2, alt = dedupe, provisional = false, import_id = NULL, \
          data = $3, updated_at = clock_timestamp() WHERE id = $1",
     )
     .bind(id)
@@ -1948,8 +1994,7 @@ async fn pair(
     .bind(seal_doc(&ctx.dek, "bank_transactions", id, &data))
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
-    Ok(true)
+    Ok(())
 }
 
 /// The app's balance of a bank account (opening balance plus every line since the opening date) and
@@ -3331,7 +3376,8 @@ async fn match_locked(
     }
     let incoming = t.data.amount > Decimal::ZERO;
     let mut out = Vec::new();
-    // Per invoice link: the payment of an interrupted earlier match of this line, to replace.
+    // Per invoice link: the payment of an interrupted earlier match of this line, to replace, and the invoice's payments
+    // when the match was checked.
     let mut stale = Vec::new();
     // `claimed`: held until this line is saved with its links: another line matched to the same bill or
     // claim at once gets a 409 instead of passing the `already_linked` check too.
@@ -3357,7 +3403,7 @@ async fn match_locked(
             if l.kind == "payment" {
                 let link = receipt_link(st, ctx, t, a, l, &reconciled).await?;
                 remaining -= link.amount;
-                stale.push(None);
+                stale.push((None, Vec::new()));
                 out.push(link);
                 continue;
             }
@@ -3378,7 +3424,7 @@ async fn match_locked(
                     return Err(AppError::field("links", "in_payment_batch")); // the batch sets it off
                 }
                 remaining -= amount;
-                stale.push(None);
+                stale.push((None, Vec::new()));
                 out.push(Link {
                     kind: "expense".into(),
                     id: e.id,
@@ -3412,7 +3458,8 @@ async fn match_locked(
             remaining = if foreign { Decimal::ZERO } else { remaining - amount };
             // That payment is reused, never recorded a second time.
             let reused = earlier.filter(|p| p.amount == amount).map(|p| p.id);
-            stale.push(earlier.map(|p| p.id).filter(|_| reused.is_none()));
+            let checked = inv.doc.payments.iter().map(|p| p.id).collect();
+            stale.push((earlier.map(|p| p.id).filter(|_| reused.is_none()), checked));
             // AED per unit of the invoice's currency: the line's AED (at the account's rate) over the amount; in the
             // account's own foreign currency, the account's rate (B063).
             let rate = if foreign {
@@ -3623,15 +3670,21 @@ async fn record_links(
     ctx: &CompanyCtx,
     t: &mut Tx,
     a: &AccountData,
-    stale: &[Option<Uuid>],
+    stale: &[(Option<Uuid>, Vec<Uuid>)],
     retired: &mut Vec<String>,
 ) -> AppResult<()> {
     let ledger_code = a.ledger_code.as_str();
     let date = t.date.to_string();
     let reference = payment_reference(t);
-    for (l, old) in t.data.links.iter_mut().zip(stale) {
+    for (l, (old, checked)) in t.data.links.iter_mut().zip(stale) {
         if l.payment_id.is_some() || l.kind != "invoice" {
             continue;
+        }
+        // The invoice as the match checked it: a payment recorded since (its direct debit's, the bank answering for this
+        // same money) may be what this line is, so nothing is recorded a second time; any other change is taken.
+        let s = invoices::load(st, ctx, l.id).await?;
+        if s.doc.payments.iter().any(|p| !checked.contains(&p.id)) {
+            return Err(invoices::changed());
         }
         // A leftover payment with another amount is replaced in the same invoice write, never deleted first.
         let payment = PaymentIn {
@@ -3643,7 +3696,7 @@ async fn record_links(
             rate: l.rate,
             reconciled: true,
         };
-        let (saved, link) = invoices::record_payment_replacing(st, ctx, l.id, payment, *old).await?;
+        let (saved, link) = invoices::record_payment_replacing(st, ctx, s, payment, *old).await?;
         retired.extend(link);
         l.payment_id = saved.doc.payments.last().map(|p| p.id);
     }
@@ -3770,18 +3823,7 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         let Some(removed) = inv.doc.payments.iter().find(|p| mine(p)).cloned() else { continue };
         inv.doc.payments.retain(|p| p.id != removed.id);
         crate::payments::ensure_refunds_covered(&inv)?;
-        // A Stripe dispute's line (`match_chargeback`): what its charge holds stays between nothing and its receipt, so
-        // a chargeback is not undone under the dispute won after it (the invoice would be paid twice).
-        let intent = removed.reference.as_deref().and_then(|r| r.split_once(" · ")).map(|(i, _)| i);
-        if let Some(intent) = intent.filter(|i| i.starts_with("pi_")) {
-            let (paid, holds) = charge_holds(&inv.doc.payments, intent);
-            if holds < Decimal::ZERO || holds > paid {
-                return Err(AppError::conflict(
-                    "dispute_order",
-                    "A later line of this card payment's dispute depends on this one: reset that line first",
-                ));
-            }
-        }
+        dispute_order(&inv.doc.payments, &removed)?; // and again on the version the removal saves
         payments.push((l.id, removed.id));
     }
     let paid: Vec<&Link> = links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())).collect();

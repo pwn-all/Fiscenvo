@@ -101,9 +101,13 @@ bridge (`POST /v1/events`), after the statement sync when one is due (and so doe
    amount listed before it in the statement stays a line of its own. A statement line takes over a notified
    line: the line keeps its date, amount and reconciliation, and takes the statement's id, text and balance.
    A notification arriving
-   after its statement line adds nothing. Two identical charges under one reference pair with two
-   lines. The pairing key is a salted hash (`bank_transactions.refkey`), like the duplicate key, and the
-   paired line keeps the other source's duplicate key (`alt`), so neither comes in again. Undoing an
+   after its statement line adds nothing: it is recorded on that line (its own id first, as above). Two identical
+   charges under one reference pair with two lines. The pairing key is a salted hash (`bank_transactions.refkey`),
+   like the duplicate key, and the paired line keeps the notification's duplicate key (`alt`; its own when both had
+   the same id), so neither comes in again and a paired line pairs with nothing else: a later posting of the same
+   reference and amount stays a line of its own. A statement line takes over a notified line under the line's
+   reconciliation lock: while a match or its undo runs on it, the sync stops (`409 already_reconciled`, nothing
+   acknowledged or moved on) and the next one pairs it. Undoing an
    import frees both keys, as it frees the duplicate key. A line its statement took over leaves its
    notification batch: a notified line the statement never brings (a posting the bank reversed, or
    reported under another reference) stays marked **Notified** and out of automatic booking, and undoing

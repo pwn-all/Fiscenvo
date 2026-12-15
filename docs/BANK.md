@@ -400,7 +400,8 @@ from which the provider's receipts go to it, and archive the old one.
   ageing); undoing the line removes it. A dispute won pays it again the same way. Each sync books disputes oldest
   first (a day's chargebacks before its wins), so a chargeback and its win read together both book. A charge never
   holds less than nothing nor more than its receipt: a chargeback whose dispute was won is undone only after the win's
-  line (`409 dispute_order`), and a chargeback of a charge whose overpayment was already refunded is left unmatched for
+  line (`409 dispute_order`, checked again on the version of the invoice the undo writes, so a win booked while the
+  undo runs stops it too), and a chargeback of a charge whose overpayment was already refunded is left unmatched for
   review (booked, the invoice would show paid while the customer owes it). It is not a credit note: the sale and
   its VAT stand (a debt never recovered is written off as a bad debt, [TAX-FILING.md](TAX-FILING.md)). A dispute of a
   charge with no such receipt (before the switch date, another currency) debits other expenses (7900) against
@@ -524,7 +525,7 @@ All under `/api/companies/:cid/bank`.
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
 | GET | `/transactions?account_id&status&limit` | – | `{ total, items }`; `provisional: true` on a line from the bank's notification that its statement has not brought yet ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)) |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
-| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id?, part? }], difference?: { account, amount } }`; `kind` also `payment` (a recorded payment, `payment_id`), `transfer` (`id`: the other own account's line), `expense` for money in (a supplier credit note) and `facility` (`part`, [FACILITIES.md](FACILITIES.md#api)) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
+| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id?, part? }], difference?: { account, amount } }`; `kind` also `payment` (a recorded payment, `payment_id`), `transfer` (`id`: the other own account's line), `expense` for money in (a supplier credit note) and `facility` (`part`, [FACILITIES.md](FACILITIES.md#api)) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked`; `409 invoice_changed` when a payment was recorded on a matched invoice after the match checked it (the line records nothing and stays unmatched) |
 | POST | `/transactions/:id/categorise` | `{ account, note?, vat?, einvoice_reason? }` or `{ lines: [{ account, amount, vat?, note? }] }` | line. `vat` only for an income account: `exempt` (default), `zero` or `out_of_scope`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise, `vat: needs_einvoice` ([after the go-live](#zero-rated-income-after-the-e-invoicing-go-live)). `422 account: vat_account` for 1300 (input VAT comes from purchases) |
 | POST | `/transactions/:id/expense` | expense fields | `{ transaction, expense }` |
 | GET | `/transactions/:id/candidates?q&kind` | – | open documents for [Find and match](#find-and-match) |

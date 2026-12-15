@@ -2592,3 +2592,73 @@ async fn undone_batch_line_keeps_its_bills_from_another_batch() {
     let (status, err) = owner.call("POST", &batches, Some(make)).await;
     assert_eq!((status, err["fields"]["expense_ids.0"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("in_batch")));
 }
+
+/// Two bills of a sent batch, each paid by its own bank line: the second line's match settles the batch while the first
+/// line's match is being undone. The batch is read under its lock, so it is paid only once both bills are: the first
+/// bill stays in the batch, never released for a second payment instruction.
+#[tokio::test]
+async fn a_batch_settled_while_one_of_its_lines_is_undone_stays_sent() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut owner, base, account) = bills_company(&app, "batch-race").await;
+    let profile = owner
+        .ok("POST", &format!("{base}/suppliers"), Some(json!({"name":"Paper Mill","iban":"AE070331234567890123456"})))
+        .await;
+    let mut bill = async |number: &str, net: &str| {
+        let bill = json!({"date":day(-1),"supplier_name":"Paper Mill","supplier_id":profile["id"],"description":"Paper",
+            "document_number":number,"category":"office","currency":"AED","net_amount":net,"vat_amount":"0",
+            "treatment":"standard","due_date":day(1)});
+        owner.ok("POST", &format!("{base}/expenses"), Some(bill)).await["id"].as_str().unwrap().to_string()
+    };
+    let (first, second) = (bill("PM-61", "100").await, bill("PM-62", "200").await);
+    let batches = format!("{base}/payment-batches");
+    let make = json!({"account_id":account,"expense_ids":[first, second]});
+    let batch = owner.ok("POST", &batches, Some(make)).await["id"].as_str().unwrap().to_string();
+    owner.ok("POST", &format!("{batches}/{batch}/mark-sent"), None).await;
+    let bank = format!("{base}/bank");
+    let mut line = async |amount: &str| {
+        let entry = json!({"date":day(0),"description":"Paper Mill","amount":amount});
+        owner.ok("POST", &format!("{bank}/accounts/{account}/entries"), Some(entry)).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (line1, line2) = (line("-100").await, line("-200").await);
+    let pays = |bill: &str| json!({ "links": [{ "kind": "expense", "id": bill }] });
+    owner.ok("POST", &format!("{bank}/transactions/{line1}/match"), Some(pays(&first))).await;
+    assert_eq!(owner.ok("GET", &format!("{batches}/{batch}"), None).await["status"], "sent");
+
+    // The undo of the first line waits on the batch, its bill's payment taken off but not committed; the second line's
+    // match waits on it too. What a batch marked paid releases (its bills) is held a little longer.
+    let mut row = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *row).await.unwrap();
+    sqlx::query("SELECT 1 FROM payment_batches WHERE id = $1::uuid FOR UPDATE")
+        .bind(&batch)
+        .execute(&mut *row)
+        .await
+        .unwrap();
+    let mut items = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE payment_batch_items IN SHARE MODE").execute(&mut *items).await.unwrap();
+    let (mut tab, reset) = (owner.clone(), format!("{bank}/transactions/{line1}/reset"));
+    let resetting = tokio::spawn(async move { tab.call("POST", &reset, None).await });
+    common::wait_behind(&db, holder, 1).await;
+    let (mut tab, matched) = (owner.clone(), format!("{bank}/transactions/{line2}/match"));
+    let matching = tokio::spawn(async move { tab.call("POST", &matched, Some(pays(&second))).await });
+    common::wait_behind(&db, holder, 2).await;
+    row.commit().await.unwrap();
+    let (status, body) = resetting.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    items.commit().await.unwrap();
+    let (status, body) = matching.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        owner.ok("GET", &format!("{batches}/{batch}"), None).await["status"],
+        "sent",
+        "the first bill is unpaid"
+    );
+    let again = json!({"account_id":account,"expense_ids":[first]});
+    let (status, err) = owner.call("POST", &batches, Some(again)).await;
+    assert_eq!((status, err["fields"]["expense_ids.0"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("in_batch")));
+}

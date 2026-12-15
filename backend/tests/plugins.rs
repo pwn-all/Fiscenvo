@@ -2618,6 +2618,49 @@ async fn the_till_records_a_terminal_card_only_once_approved() {
         .ok("POST", &format!("{pos}/terminal/refund"), Some(back("0192f000-0000-7000-8000-0000000000f5", "5.00")))
         .await;
     assert_eq!(tx["transaction_id"], "R-32", "what is left");
+    // Paid back in cash meanwhile at the first register: the card refunds not recorded yet (100 here, 5 there) took the
+    // sale's 105 already.
+    let cash = json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "cash" });
+    let (status, body) = cashier.call("POST", &format!("{pos}/sales/{sold}/refund"), Some(cash.clone())).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_refund_open")), "{body}");
+    let (status, body) = other.call("POST", &format!("{pos}/sales/{sold}/refund"), Some(cash)).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_refund_open")), "{body}");
+
+    // --- A card refund the terminal has not answered keeps its register open; closed anyway by an admin, it still
+    // counts against its sale at the other registers ----------------------------------------------------------------
+    answer(json!({ "status": "approved", "transaction_id": "T-41", "amount": "105.00", "currency": "AED" }));
+    let k = "0192f000-0000-7000-8000-000000000041";
+    cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(k, "105.00"))).await;
+    let one = json!([{ "item_id": item, "quantity": "1" }]);
+    let third = cashier.ok("POST", &format!("{pos}/sales"), Some(sale(one.clone(), json!([card(k, "105.00")])))).await;
+    let third = third["document"]["id"].as_str().unwrap().to_string();
+    let back = |op: &str, amount: &str| json!({ "operation": op, "sale_id": third, "amount": amount });
+    answer(json!({ "status": "pending", "transaction_id": "R-41" }));
+    let tx = other
+        .ok("POST", &format!("{pos}/terminal/refund"), Some(back("0192f000-0000-7000-8000-000000000042", "105.00")))
+        .await;
+    assert_eq!(tx["status"], "pending");
+    let other_sid = other.ok("GET", &pos, None).await["session"]["id"].as_str().unwrap().to_string();
+    let closed = other
+        .ok(
+            "POST",
+            &format!("{pos}/sessions/{other_sid}/close"),
+            Some(json!({ "counted": "0", "override_reason": "Till broken" })),
+        )
+        .await;
+    assert_eq!(closed["status"], "closed");
+    let before = calls(&w).len();
+    let (status, body) = cashier
+        .call("POST", &format!("{pos}/terminal/refund"), Some(back("0192f000-0000-7000-8000-000000000043", "105.00")))
+        .await;
+    assert_eq!(
+        (status, body["fields"]["amount"].as_str(), calls(&w).len()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"), before),
+        "the closed register's card refund may have paid it back"
+    );
+    let cash = json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "cash" });
+    let (status, body) = cashier.call("POST", &format!("{pos}/sales/{third}/refund"), Some(cash)).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_refund_open")), "{body}");
 }
 
 #[tokio::test]
@@ -2652,4 +2695,35 @@ async fn a_grant_under_another_plugin_key_loses_its_webhook_addresses() {
     assert_ne!(new, old);
     assert_eq!(w.app.clone().oneshot(post(&old)).await.unwrap().status(), StatusCode::NOT_FOUND);
     assert_eq!(w.app.clone().oneshot(post(&new)).await.unwrap().status(), StatusCode::ACCEPTED);
+}
+
+/// A register closes once its terminal answered every operation: one not answered may still charge or pay back, and a
+/// closed session keeps no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_register_closes_once_its_terminal_answered() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let perms = ["pos.terminal", "net:pay.probe.test", "secrets.store"];
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&probe("1.0.0", &perms), PROBE, &TRUSTED, &granted).await;
+    let pos = format!("{base}/pos");
+    w.owner.ok("PUT", &format!("{pos}/settings"), Some(json!({ "prefix": "POS-", "cashier_max_discount": "0" }))).await;
+    let answer = |a: Value| *w.fake.answer.lock().unwrap() = a;
+    let charge =
+        |op: &str, amount: &str| json!({ "operation": op, "install": id, "terminal": "V400m-1", "amount": amount });
+    let till3 = w.owner.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "till-3" }))).await;
+    let till3 = till3["id"].as_str().unwrap().to_string();
+    answer(json!({ "status": "pending", "transaction_id": "T-50" }));
+    let p = "0192f000-0000-7000-8000-000000000050";
+    w.owner.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(p, "20.00"))).await;
+    let close = format!("{pos}/sessions/{till3}/close");
+    let (status, body) = w.owner.call("POST", &close, Some(json!({ "counted": "0" }))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("unused_approvals")), "{body}");
+    answer(json!({ "status": "declined", "transaction_id": "T-50" }));
+    assert_eq!(
+        w.owner.ok("POST", &format!("{pos}/terminal/status"), Some(json!({ "operation": p }))).await["status"],
+        "declined"
+    );
+    assert_eq!(w.owner.ok("POST", &close, Some(json!({ "counted": "0" }))).await["status"], "closed");
 }

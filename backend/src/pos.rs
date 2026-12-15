@@ -6,7 +6,7 @@
 //! as for any invoice. Only what documents cannot carry lives here: which session took the money, the change
 //! handed back, the drawer's float, cash in and out, and the count at closing, whose difference posts to cash
 //! over and short.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{Method, StatusCode, header};
@@ -1237,9 +1237,11 @@ async fn close(
     for (draft, seq) in held {
         release(&mut s.data, draft, seq);
     }
-    // A card charged or paid back that no document records is used or paid back first; only an admin closes
-    // anyway, with a reason (audited with the operations; the Z report lists them).
-    let unrecorded: Vec<Uuid> = s.data.terminal_ops.iter().filter(|o| o.unrecorded()).map(|o| o.id).collect();
+    // A card charged or paid back that no document records, or one the terminal has not answered yet (it may still
+    // charge or pay back), is used, paid back or answered first: a closed session keeps no answer. Only an admin closes
+    // anyway, with a reason (audited with the operations; the Z report lists the approved ones); a card refund left so
+    // keeps counting against its sale at the other registers (`open_refunds_elsewhere`).
+    let unrecorded: Vec<Uuid> = s.data.terminal_ops.iter().filter(|o| o.open()).map(|o| o.id).collect();
     let overridden = match (&unrecorded[..], req.override_reason.as_deref().map(str::trim)) {
         ([], _) => None,
         (_, Some(why)) if !why.is_empty() => {
@@ -1250,7 +1252,8 @@ async fn close(
             return Err(AppError::conflict(
                 "unused_approvals",
                 format!(
-                    "{} approved card payments are not recorded: use them in a sale or refund them",
+                    "{} card payments are not recorded or not answered by the terminal yet: check them, then use them \
+                     in a sale or refund them",
                     unrecorded.len()
                 ),
             ));
@@ -2328,6 +2331,7 @@ async fn refund(
     e.finish()?;
     let locations = inventory::load_locations(&st, &ctx).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    lock_refunds(&mut tx, id).await?;
     // Locks the sale, so two refunds of it never both pass the quantity check below.
     let linked: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT data FROM pos_sales WHERE invoice_id = $1 AND company_id = $2 AND refund_of IS NULL FOR UPDATE",
@@ -2459,6 +2463,23 @@ async fn refund(
         tenders.push(Tender { method: req.method.clone(), amount: rest, currency: None, terminal });
     }
     use_ops(&mut data, &mut tenders, "refund", Some(id), &input.currency, cn)?;
+    // Card refunds of the sale a terminal approved (or may still approve) that no refund recorded yet, at this register
+    // or any other, paid the customer back or may have: this refund pays only what they leave of the sale.
+    let others = open_refunds_elsewhere(&mut tx, &ctx, session.id, id).await?;
+    let waiting: Decimal = data
+        .terminal_ops
+        .iter()
+        .filter(|o| o.kind == "refund" && o.sale_id == Some(id) && o.open())
+        .chain(&others)
+        .map(|o| o.amount)
+        .sum();
+    let refunded: Decimal = taken_before.iter().map(|t| t.tax_inclusive).sum();
+    if !waiting.is_zero() && total + refunded + waiting > orig.doc.totals().tax_inclusive {
+        return Err(AppError::conflict(
+            "terminal_refund_open",
+            "A card refund of this sale is waiting to be recorded: record it first",
+        ));
+    }
     store_data(&mut tx, &ctx, session.id, &data).await?;
     let clearing = crate::bank::Clearing::load(&st, &ctx).await?;
     let doc = InvoiceDoc {
@@ -2792,18 +2813,32 @@ async fn pay_back(
     run_op(st, ctx, session.id, op).await
 }
 
-/// The refunds of POS sale `sale` still open (`TerminalOp::open`) at the other open register sessions.
+/// Every refund of POS sale `sale`, whatever pays it back, under one lock (`refund`, `terminal_refund`), taken first.
+async fn lock_refunds(db: &mut PgConnection, sale: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("pos_refund:{sale}"))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The refunds of POS sale `sale` still open (`TerminalOp::open`) at the other register sessions: the open ones, and
+/// those an admin closed over them since the sale (the money may have gone back; their answer can no longer be kept).
 async fn open_refunds_elsewhere(
     db: &mut PgConnection,
     ctx: &CompanyCtx,
     session: Uuid,
     sale: Uuid,
 ) -> AppResult<Vec<TerminalOp>> {
-    let rows = sqlx::query("SELECT id, data FROM pos_sessions WHERE company_id = $1 AND status = 'open' AND id <> $2")
-        .bind(ctx.id)
-        .bind(session)
-        .fetch_all(&mut *db)
-        .await?;
+    let rows = sqlx::query(
+        "SELECT id, data FROM pos_sessions WHERE company_id = $1 AND id <> $2 AND (status = 'open' \
+         OR closed_at >= (SELECT created_at FROM pos_sales WHERE invoice_id = $3 AND company_id = $1))",
+    )
+    .bind(ctx.id)
+    .bind(session)
+    .bind(sale)
+    .fetch_all(&mut *db)
+    .await?;
     let mut out = Vec::new();
     for r in rows {
         let data: SessionData =
@@ -2839,10 +2874,7 @@ async fn terminal_refund(
     // One card refund of a sale at a time at every register: under the sale's lock, the refunds of it still open at the
     // other registers count, read before what was recorded (one recorded meanwhile then counts twice, never not at all).
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("pos_refund:{sale}"))
-        .execute(&mut *tx)
-        .await?;
+    lock_refunds(&mut tx, sale).await?;
     let data = lock_data(&mut tx, &ctx, session.id).await?;
     let others = open_refunds_elsewhere(&mut tx, &ctx, session.id, sale).await?;
     let (cards, refunded) = paid_on_terminal(&st, &ctx, sale).await?;
@@ -3095,8 +3127,11 @@ async fn points_events(
             cp.beyond.remove(id);
         }
     }
-    // Those counted above as issued are taken already.
-    let drafts: Vec<Movement> = pending_ids.iter().filter_map(|id| opened.remove(id).flatten()).collect();
+    // Those counted above as issued are taken already, and so are those issued and counted by another reader between the
+    // two reads (in the checkpoint, behind it).
+    let counted: HashSet<Uuid> = cp.events.iter().map(|m| m.event.id).collect();
+    let drafts: Vec<Movement> =
+        pending_ids.iter().filter(|id| !counted.contains(id)).filter_map(|id| opened.remove(id).flatten()).collect();
     // Never waits: a sale's transaction holds other locks (the session's, a customer's), and another writer moving the
     // checkpoint meanwhile leaves this one to the next read. Nor for the company row the first row's foreign key
     // shares: a sign-off or a filing holds it exclusively while the ledger is read through other connections.
