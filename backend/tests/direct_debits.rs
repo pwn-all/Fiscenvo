@@ -1169,7 +1169,7 @@ async fn a_match_checked_before_the_debit_was_recorded_records_nothing() {
     common::wait_behind(&w.db, holder, 1).await;
     w.fake.lock().unwrap().held.insert(key, "paid");
     let checked = w.acc.ok("POST", &w.dd(&format!("collections/{c}/status")), None).await;
-    assert_eq!(checked["instalments"][0]["payment_id"].is_string(), true, "{checked}");
+    assert!(checked["instalments"][0]["payment_id"].is_string(), "{checked}");
     gate.commit().await.unwrap();
     let (status, body) = matching.await.unwrap();
     assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")), "{body}");
@@ -1183,6 +1183,9 @@ async fn a_match_checked_before_the_debit_was_recorded_records_nothing() {
     assert_eq!(line["items"][0]["status"], "unmatched", "{line}");
 }
 
+/// A transaction a test holds open, with its backend's pid.
+type Held = (i32, sqlx::Transaction<'static, sqlx::Postgres>);
+
 /// The bank refuses the last instalment while the invoice is being written by someone else: the reminders the
 /// collection paused go on all the same (read again), never left paused by a collection that is over.
 #[tokio::test]
@@ -1195,7 +1198,7 @@ async fn reminders_resume_after_a_concurrent_invoice_edit() {
     assert!(pause(&doc).is_object(), "paused while the bank collects: {doc}");
     w.fake.lock().unwrap().held.insert(key, "rejected");
     // While the bank answers, another write of the invoice begins; it ends once the reminders' write waits for it.
-    let hold: Arc<tokio::sync::Mutex<Option<(i32, sqlx::Transaction<'static, sqlx::Postgres>)>>> = Arc::default();
+    let hold: Arc<tokio::sync::Mutex<Option<Held>>> = Arc::default();
     let (into, pool, edited) = (hold.clone(), w.db.clone(), inv.clone());
     meanwhile(&w.fake, "/v1/direct_debits/collections/status", async move {
         let mut t = pool.begin().await.unwrap();
