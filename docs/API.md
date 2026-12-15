@@ -737,7 +737,7 @@ type Invoice = {
   customer_id: string;
   customer: Customer | null;      // snapshot frozen on issue; live record for drafts
   issue_date: string; due_date?: string; supply_date?: string; // supply_date must be on or before issue_date; dropped
-                                  // on credit and debit notes, which count in the period of their own date
+                                  // on credit and debit notes. Use debit_note.event_date for discovery.
   currency: string;               // ISO 4217, default "AED"
   exchange_rate?: string;         // to AED, max 6 decimals; when currency != AED and left out, the Central
                                   // Bank of the UAE's rate for the date of supply (FX-RATES.md), else required
@@ -873,7 +873,9 @@ A **debit note** raises an issued invoice. PINT AE has no debit-note document (i
 only 380 and 480 for invoices), and the VAT Decree-Law asks for an additional tax invoice when the tax
 goes up (Art. 62(1)), so a debit note is an invoice (`kind: "invoice"`, invoice numbering, 380/480)
 with `debit_note` naming the original (`BillingReference`). Its reasons are the Art. 61(1) cases that
-raise the tax: `B`, `C` or `E`. Its VAT falls in the period of its own date, so `supply_date` is ignored.
+raise the tax: `B`, `C` or `E`. Set `debit_note.event_date` to the day the increase was identified
+(defaults to the note's issue date). It must fall between the original and additional invoices' issue dates,
+inclusive. VAT falls in that period (Art. 62(1)). The original `supply_date` is ignored.
 See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 
 | Method | Path | Body | Response |

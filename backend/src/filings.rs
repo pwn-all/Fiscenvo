@@ -449,9 +449,10 @@ fn check(out: &mut Vec<Check>, code: &str, severity: &str, refs: Vec<String>) {
     }
 }
 
-/// Tax point used for the return: the date of supply when given, else the issue date.
+/// Art. 62(1) puts an increase in the period of discovery. Other sales use supply or issue.
 pub(crate) fn tax_date(s: &Stored) -> Option<Date> {
-    v::parse_date(s.doc.input.supply_date.as_deref().unwrap_or(&s.doc.input.issue_date))
+    let i = &s.doc.input;
+    v::parse_date(s.doc.debit_tax_date.as_deref().or(i.supply_date.as_deref()).unwrap_or(&i.issue_date))
 }
 
 /// Whether a document belongs in this company's VAT returns (the return and the VAT summary select alike): not

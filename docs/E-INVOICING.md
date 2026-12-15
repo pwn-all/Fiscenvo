@@ -692,8 +692,8 @@ notes", so Fiscenvo's debit note is exactly that additional tax invoice:
 - it prints as **Tax Invoice · Debit Note** / فاتورة ضريبية · إشعار مدين (the words "Tax Invoice" stay,
   Executive Regulation Art. 59(1)(a)), with the original invoice and the reason, *Simplified Tax
   Invoice · Debit Note* for a consumer and *Debit Note* / إشعار مدين when it carries no VAT;
-- its tax date is its own issue date (`supply_date` is dropped), so it lands in the return of the
-  period it is issued in, in the same boxes as any sale; it is a receivable of its own in the ledger
+- its tax date is when the increase was identified (`debit_note.event_date`, defaulting to issue).
+  It lands in that period's return, in the same boxes as any sale. It is a receivable of its own in the ledger
   (`AR`) and a positive line in the FAF supply listing;
 - it can only reference an issued invoice of the same customer (`422
   debit_note.original_invoice_id: invalid`).

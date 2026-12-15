@@ -247,7 +247,8 @@ increase was identified" (Art. 62(1)). The original supply's period is never reo
 - A sales credit note (and a self-billed one) has no date of supply: one typed in is dropped when the draft
   is saved, and when it is issued. Its tax point is its issue date, so the return, the VAT summary, the FTA
   Audit File (its `InvoiceDate`), the reports and the ledger all put it in the period it is issued. A debit
-  note was already handled the same way.
+  note enters the VAT return, audit file and ledger on the day the increase was identified
+  (`debit_note.event_date`, defaulting to issue). Earlier issued notes keep their booked date.
 - A supplier credit note is a purchase marked *Credit note* with the day it was received (`received_on`): it
   reduces box 9 (or 3, 6 and 10) of the period it was received in (Art. 63(2)), whether its own date's period is
   open, approved or filed.

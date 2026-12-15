@@ -511,6 +511,8 @@
 				inv.credit_note.reason_code !== 'VD' && !inv.credit_note.original_number?.trim() ? 'required' : null;
 		}
 		if (isDebit && inv.debit_note) {
+			const day = inv.debit_note.event_date;
+			e['debit_note.event_date'] = day && (!isDate(day) || day > inv.issue_date || day < (inv.debit_note.original_issue_date ?? '')) ? 'out_of_range' : null;
 			e['debit_note.original_number'] = inv.debit_note.original_number?.trim() ? null : 'required';
 			e['debit_note.original_issue_date'] = isDate(inv.debit_note.original_issue_date ?? '') ? null : 'invalid_date';
 		}
@@ -575,7 +577,7 @@
 					}
 				: undefined,
 			debit_note: isDebit && inv.debit_note
-				? { ...inv.debit_note, original_number: opt(inv.debit_note.original_number), original_issue_date: opt(inv.debit_note.original_issue_date), reason: opt(inv.debit_note.reason) }
+				? { ...inv.debit_note, event_date: opt(inv.debit_note.event_date), original_number: opt(inv.debit_note.original_number), original_issue_date: opt(inv.debit_note.original_issue_date), reason: opt(inv.debit_note.reason) }
 				: undefined,
 			// A credit or debit note counts in the period of its own date (Decree-Law Art. 62(1), 63).
 			supply_date: isDebit || isCredit ? undefined : opt(inv.supply_date),
@@ -857,6 +859,7 @@
 					<Field id="dn-number" label={t('dn.original_number')} bind:value={inv.debit_note.original_number} dir="ltr" error={errors['debit_note.original_number']} />
 					<Field id="dn-date" label={t('dn.original_date')} type="date" bind:value={inv.debit_note.original_issue_date} error={errors['debit_note.original_issue_date']} />
 				</div>
+				<Field id="dn-event" label={t('dn.discovery')} type="date" bind:value={inv.debit_note.event_date} optional hint={t('dn.discovery_hint')} error={errors['debit_note.event_date']} />
 				<Field id="dn-text" label={t('dn.reason')} bind:value={inv.debit_note.reason} optional />
 			</section>
 		{/if}

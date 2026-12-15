@@ -158,7 +158,8 @@ pub struct CreditNoteRef {
     pub reason_code: String,
     pub reason: Option<String>,
     /// A credit note: the day of the event it records (the supply cancelled, the price reduced, the goods returned:
-    /// Decree-Law Art. 61(1)), from which it is due within 14 days (Art. 62(2)); `None`: its own date.
+    /// Decree-Law Art. 61(1)), from which it is due within 14 days (Art. 62(2)). A debit note: the day
+    /// the increase was identified (Art. 62(1)). Defaults to the note's own date.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_date: Option<String>,
     /// A credit note for several invoices (MoF e-invoicing guidelines §12.2(3)): the other invoices it also credits,
@@ -871,6 +872,9 @@ pub struct InvoiceDoc {
     /// issued before keep their entry on the issue date (`ledger::document_postings`), so closed books never move.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub booked_on_supply: bool,
+    /// Set on issue only. Earlier debit notes keep their original tax point, even if they had an unused event date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debit_tax_date: Option<String>,
     /// Set on issue: the tax invoices for the advances its deduction lines take back (`Line::deposit_id`), which its
     /// e-invoice references (MoF e-invoicing guidelines App. 5 §17.1, §12.2(9)).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1627,7 +1631,7 @@ pub fn normalize(input: &mut InvoiceInput) {
     if input.debit_note.is_some() || input.credit() {
         // The additional tax is due in the period the increase is identified (Art. 62(1)), and a credit note's tax
         // reduces output tax in the period of the adjustment it records (Art. 63; FTA guide VATG001 section 12.4):
-        // the note's own date, never the original date of supply.
+        // neither reuses the original date of supply.
         input.supply_date = None;
     }
     input.emirate = input.emirate.take().map(|e| e.trim().to_ascii_uppercase()).filter(|e| !e.is_empty());
@@ -1908,6 +1912,12 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             d => {
                 opt_date(&mut e, "debit_note.original_issue_date", d);
             }
+        }
+        if let Some(day) = opt_date(&mut e, "debit_note.event_date", &dn.event_date)
+            && (issue.is_some_and(|d| d < day)
+                || dn.original_issue_date.as_deref().and_then(v::parse_date).is_some_and(|d| day < d))
+        {
+            e.add("debit_note.event_date", "out_of_range");
         }
         e.opt_text("debit_note.original_number", &dn.original_number, 100);
         e.opt_text("debit_note.reason", &dn.reason, 500);
@@ -2384,7 +2394,12 @@ async fn vat_rate(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> 
     if input.credit() {
         return Ok(None);
     }
-    let date = input.supply_date.clone().unwrap_or_else(|| input.issue_date.clone());
+    let date = input
+        .debit_note
+        .as_ref()
+        .and_then(|n| n.event_date.clone())
+        .or_else(|| input.supply_date.clone())
+        .unwrap_or_else(|| input.issue_date.clone());
     crate::fx::vat_rate(st, ctx, &input.currency, &date, &mut input.exchange_rate).await
 }
 
@@ -2592,8 +2607,8 @@ pub(crate) async fn issue_loaded(
     if approved.is_some_and(|v| v != rfc3339(s.updated_at)) {
         return Err(changed());
     }
-    if s.doc.input.flag(pint_ae::FLAG_SUMMARY) {
-        validate(&s.doc.input)?; // also drafts saved before the supply date became required
+    if s.doc.input.flag(pint_ae::FLAG_SUMMARY) || s.doc.input.debit_note.is_some() {
+        validate(&s.doc.input)?; // also drafts saved before the date checks
     }
     need_assets(ctx, &s.doc.input)?;
     let mut seller = ctx.profile(&st.db).await?;
@@ -2651,6 +2666,11 @@ pub(crate) async fn issue_loaded(
         {
             return Err(invalid());
         }
+        if let Some(day) = s.doc.input.debit_note.as_ref().and_then(|n| n.event_date.as_deref())
+            && day < o.doc.input.issue_date.as_str()
+        {
+            return Err(AppError::field("debit_note.event_date", "out_of_range"));
+        }
         // A sale our customer self-bills: while its agreement covers them, the customer issues the notes correcting it
         // too (Executive Regulation Art. 59(9), 60(4)-(5): one we issued would be no tax invoice or tax credit note).
         if o.doc.raised_by_buyer.is_some()
@@ -2700,6 +2720,7 @@ pub(crate) async fn issue_loaded(
     // invoice it corrects was booked: one issued before this rule keeps its sale and receivable, so does its note.
     s.doc.deemed = inherited_deemed.unwrap_or_else(|| s.doc.input.deemed());
     s.doc.booked_on_supply = true;
+    s.doc.debit_tax_date = s.doc.input.debit_note.as_ref().and_then(|n| n.event_date.clone());
     s.doc.asset_only_net = true;
     s.doc.export_evidence_required = true;
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date

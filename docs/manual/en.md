@@ -873,7 +873,8 @@ changes, or too little VAT was charged), open the invoice and choose **Create de
 copies the invoice into a draft: keep only the increase on its lines, choose the reason (B, C or E
 above) and explain it, then issue it. A debit note is the additional tax invoice of VAT Decree-Law
 Art. 62(1): it is numbered in the invoice series, prints as **Tax Invoice · Debit Note** with the
-original invoice and the reason, and counts in the VAT return of the period of its own date.
+original invoice and the reason. Enter the date you identified the increase if earlier than issue.
+The increase goes in that period's VAT return.
 
 ### 4.6 Payments
 
