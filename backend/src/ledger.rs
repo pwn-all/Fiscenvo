@@ -993,9 +993,7 @@ fn overpayment_refunds(s: &Stored, after: Option<Date>) -> Vec<Posting> {
     let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
     let fx = s.doc.fx();
     s.doc
-        .online_refunds
-        .iter()
-        .filter(|r| r.credit_note_id.is_none() && r.status == "refunded")
+        .overpayment_refunds()
         .filter_map(|r| Some((v::parse_date(r.date.as_deref()?)?, round2(r.amount * fx), r)))
         .filter(|(d, ..)| after.is_none_or(|c| *d > c))
         .map(|(d, aed, r)| {

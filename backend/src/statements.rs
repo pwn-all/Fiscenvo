@@ -122,9 +122,7 @@ pub fn invoice_open(s: &Stored, as_of: Date) -> Decimal {
     let paid: Decimal = s.doc.payments.iter().filter(|p| by(&p.date)).map(|p| p.amount).sum();
     let refunded: Decimal = s
         .doc
-        .online_refunds
-        .iter()
-        .filter(|r| r.credit_note_id.is_none() && r.status == "refunded")
+        .overpayment_refunds()
         .filter(|r| by(r.date.as_deref().unwrap_or(&s.doc.input.issue_date)))
         .map(|r| r.amount)
         .sum();

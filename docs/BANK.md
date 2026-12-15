@@ -307,7 +307,8 @@ guarantee pays.
   same document and day stays outstanding until matched.
 - **Bounced, returned, cancelled.** What the cheque settled is owed again from that day, through a negative payment
   of the cheque on each document: the receipt and its return both stay on the invoice and on the customer's statement,
-  so earlier periods do not move. A replacement records a new cheque for the same party, amount and documents, linked
+  so earlier periods do not move. If an excess card payment has already been refunded, the returned cheque
+  reopens the balance after that refund. A replacement records a new cheque for the same party, amount and documents, linked
   both ways (`replaces`, `replaced_by`). A cheque a bank line cleared is paid: it no longer bounces; one only marked
   cleared by hand still can (the bounce takes the marking back, from the day it was made).
 - **Partly paid.** When the account holds less, the bank may pay what it holds (Art. 648(2)): `partial { amount }`

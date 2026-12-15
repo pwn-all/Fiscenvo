@@ -1052,8 +1052,17 @@ impl InvoiceDoc {
         self.input.retention_withheld(t) - released.sum::<Decimal>()
     }
 
+    /// Money returned from this invoice. Credit note refunds settle the credit note separately.
+    pub fn overpayment_refunds(&self) -> impl Iterator<Item = &crate::payments::OnlineRefund> {
+        self.online_refunds.iter().filter(|r| r.credit_note_id.is_none() && r.status == "refunded")
+    }
+
     pub fn totals(&self) -> Totals {
         let mut t = calc::compute_doc(&self.input.lines, &self.input.adjustments, &self.payments, self.fx());
+        // A cheque return can reopen the debt after an excess receipt was paid back. Recompute
+        // from the net receipts because compute_doc already clamped the original due to zero.
+        t.paid -= self.overpayment_refunds().map(|r| r.amount).sum::<Decimal>();
+        t.due = (t.tax_inclusive - t.paid).max(round2(Decimal::ZERO));
         // Retention withheld upfront is not due until released (B151), and never once written off.
         let unreleased = self.retention_unreleased(&t, Date::MAX);
         if !unreleased.is_zero() {

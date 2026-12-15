@@ -976,29 +976,18 @@ pub fn overpaid(s: &Stored) -> Decimal {
         return Decimal::ZERO;
     }
     let t = s.doc.totals();
-    let refunded: Decimal = s
-        .doc
-        .online_refunds
-        .iter()
-        .filter(|r| r.credit_note_id.is_none() && r.status == "refunded")
-        .map(|r| r.amount)
-        .sum();
-    round2(((t.paid - t.tax_inclusive).max(Decimal::ZERO) - refunded).max(Decimal::ZERO))
+    round2((t.paid - t.tax_inclusive).max(Decimal::ZERO))
 }
 
-/// Before a write that takes a payment off `s`: what is still paid beyond its total must cover its
-/// overpayment refunds (made, or pending at the provider). The ledger books them as money given back, so
-/// the invoice would otherwise show paid while the customer owes what was refunded.
+/// Removing a payment must leave enough receipts for both paid and pending overpayment refunds.
 pub fn ensure_refunds_covered(s: &Stored) -> AppResult<()> {
-    let refunds: Decimal = s
-        .doc
-        .online_refunds
-        .iter()
-        .filter(|r| r.credit_note_id.is_none() && r.status != "failed")
-        .map(|r| r.amount)
-        .sum();
+    let refunds = s.doc.online_refunds.iter().filter(|r| r.credit_note_id.is_none() && r.status != "failed");
+    if refunds.clone().next().is_none() {
+        return Ok(());
+    }
+    let pending: Decimal = refunds.filter(|r| r.status == "pending").map(|r| r.amount).sum();
     let t = s.doc.totals();
-    if refunds > Decimal::ZERO && t.paid - t.tax_inclusive < refunds {
+    if t.paid - t.tax_inclusive < pending {
         return Err(AppError::conflict(
             "overpayment_refunded",
             "This payment cannot be removed: part of what was paid on this invoice was refunded to the customer as an overpayment",

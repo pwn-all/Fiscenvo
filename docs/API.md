@@ -2287,7 +2287,8 @@ type OnlinePayment = {
 // Invoice gains: online_payment?: OnlinePayment
 //                online_refunds?: OnlineRefund[]  (refunds of its online payments, see below; a credit note's
 //                                                  GET and refunds answers list its own)
-//                overpaid: string  (paid beyond the total and not refunded yet: a credit on the customer)
+//                overpaid: string  (credit remaining after completed overpayment refunds)
+// totals.paid is net of completed overpayment refunds. A returned cheque can therefore reopen the invoice.
 // Customer (GET) gains: overpaid: { invoice_id, number, currency, amount }[]
 type OnlineRefund = { id: string /* refund_id */; credit_note_id: string | null /* null: an overpayment */;
   date?: string | null /* an overpayment refunded: booked on the invoice on this date */;
