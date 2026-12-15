@@ -2711,6 +2711,11 @@ mod emaratax_template {
         b" t=\"s\"",
         b" t=\"inlineStr\"",
         b"<f>H13</f>",
+        // The totals' formulas the filler evaluates for their cached values: a chain, a negated sum, a loop.
+        b"<f>H54-H56</f>",
+        b"<f>-(O13+O15)</f>",
+        b"<f>H58+H39</f>",
+        b"<v>-0.5</v>",
         b"<si><t>1b</t></si>",
         b"<protection locked=\"0\"/>",
         b"<calcPr",

@@ -6,6 +6,7 @@ mod common;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use base64::Engine as _;
 use common::{Browser, test_config};
 use fiscenvo::{AppState, app};
 use http_body_util::BodyExt;
@@ -703,6 +704,139 @@ async fn vat_group_registration_is_checked() {
     assert_eq!(f[format!("members.{d}.left")], "not_period_end");
 }
 
+/// A VAT group of Falcon Trading (the representative) and Falcon East from 1 April 2026, registered by one owner, with
+/// Falcon North outside it: the pool, the browser, the companies and the consolidation group's path.
+async fn vat_group_of_two(run: &str) -> (sqlx::PgPool, Browser, [String; 3], String) {
+    let url = std::env::var("DATABASE_URL_TEST").unwrap();
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut b = Browser::new(&app);
+    b.register("Owner", &format!("{run}-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon East LLC", "100765432100003").await;
+    let d = company(&mut b, "Falcon North LLC", "100777888900003").await;
+    let g = b.ok("POST", "/api/groups", Some(json!({"name":"Trading","companies":[a,c]}))).await;
+    let group = format!("/api/groups/{}", g["id"].as_str().unwrap());
+    b.ok(
+        "PUT",
+        &format!("{group}/vat-group"),
+        Some(registration(&a, &[(&a, "2026-04-01", None, false), (&c, "2026-04-01", None, false)])),
+    )
+    .await;
+    (db, b, [a, c, d], group)
+}
+
+/// The registration of `members` (company, first day, last day, the FTA set a day) with `rep` as representative.
+fn registration(rep: &str, members: &[(&str, &str, Option<&str>, bool)]) -> Value {
+    let members: Vec<Value> = members
+        .iter()
+        .map(|(id, joined, left, fta)| json!({"company":id,"joined":joined,"left":left,"fta_set":fta}))
+        .collect();
+    json!({"trn":"100444444400003","representative":rep,"members":members})
+}
+
+fn tax_settings(defer: bool) -> Value {
+    json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12, "defer_unverified_vat": defer })
+}
+
+/// The representative's "defer input VAT until verified" decides a member's days in the group: the member's settings
+/// show it, another value is refused, and once the member left its own setting is its own again.
+#[tokio::test]
+async fn the_representative_decides_deferral_for_members() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_db, mut b, [a, c, _], group) = vat_group_of_two("vgd").await;
+    b.ok("PUT", &format!("/api/companies/{a}/tax-settings"), Some(tax_settings(true))).await;
+    let mine = b.ok("GET", &format!("/api/companies/{c}/tax-settings"), None).await;
+    assert_eq!((&mine["defer_unverified_vat"], &mine["defer_set_by_group"]), (&json!(true), &json!(true)));
+    let (status, err) = b.call("PUT", &format!("/api/companies/{c}/tax-settings"), Some(tax_settings(false))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_group_setting")));
+    // Saved back as shown: nothing changes.
+    b.ok("PUT", &format!("/api/companies/{c}/tax-settings"), Some(tax_settings(true))).await;
+    let left = registration(&a, &[(&a, "2026-04-01", None, false), (&c, "2026-04-01", Some("2026-06-30"), false)]);
+    b.ok("PUT", &format!("{group}/vat-group"), Some(left)).await;
+    let own = b.ok("PUT", &format!("/api/companies/{c}/tax-settings"), Some(tax_settings(false))).await;
+    assert_eq!((&own["defer_unverified_vat"], own.get("defer_set_by_group")), (&json!(false), None));
+}
+
+/// A company joins a registered VAT group later: added to the consolidation group (a member stays), then registered
+/// from its first day; the group's return of that period takes its documents.
+#[tokio::test]
+async fn a_company_joins_a_registered_vat_group_later() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_db, mut b, [a, c, d], group) = vat_group_of_two("vgl").await;
+    let (status, err) = b.call("PUT", &group, Some(json!({"name":"Trading","companies":[a,d]}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_group_history")));
+    b.ok("PUT", &group, Some(json!({"name":"Trading","companies":[a,c,d]}))).await;
+    let three = registration(
+        &a,
+        &[(&a, "2026-04-01", None, false), (&c, "2026-04-01", None, false), (&d, "2026-07-01", None, false)],
+    );
+    b.ok("PUT", &format!("{group}/vat-group"), Some(three)).await;
+    let north = customer(&mut b, &d, "External LLC", "100999888700003").await;
+    sell(&mut b, &d, &north, "2026-06-20", &[("S", "200")]).await;
+    sell(&mut b, &d, &north, "2026-07-20", &[("S", "1000")]).await;
+    let q3 = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-07-01"), None).await;
+    assert_eq!((&q3["vat"]["documents"]["invoices"], &q3["vat"]["boxes"][1]["amount"]), (&json!(1), &json!("1000.00")));
+    let q2 = b.ok("GET", &format!("/api/companies/{d}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(q2["vat"]["boxes"][1]["amount"], "200.00", "its own return before it joined");
+    let (status, err) = b.call("GET", &format!("/api/companies/{d}/filings/vat/2026-07-01"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_representative")));
+}
+
+/// A member leaves on a day the FTA set within a period (Executive Regulation Art. 11(2)(b)): the group's return takes
+/// its documents of its days in the group, its own return the rest, and filing the group's locks only those days.
+#[tokio::test]
+async fn a_member_leaves_on_a_day_the_fta_set() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (db, mut b, [a, c, _], group) = vat_group_of_two("vgf").await;
+    let path = format!("{group}/vat-group");
+    let leaves =
+        |fta: bool| registration(&a, &[(&a, "2026-04-01", None, false), (&c, "2026-04-01", Some("2026-08-15"), fta)]);
+    let at = |id: &str, f: &str| format!("members.{id}.{f}");
+    // Refused unless the FTA set the day, and never for the representative.
+    assert_eq!(refused(&mut b, &path, leaves(false)).await[at(&c, "left")], "not_period_end");
+    let mut rep_fta = leaves(true);
+    rep_fta["members"][0]["fta_set"] = json!(true);
+    assert_eq!(refused(&mut b, &path, rep_fta).await[at(&a, "fta_set")], "invalid");
+    b.ok("PUT", &path, Some(leaves(true))).await;
+    let east = customer(&mut b, &c, "External LLC", "100999888700003").await;
+    let direct = customer(&mut b, &a, "External LLC", "100999888700003").await;
+    sell(&mut b, &c, &east, "2026-08-10", &[("S", "100")]).await;
+    let after = sell(&mut b, &c, &east, "2026-09-10", &[("S", "300")]).await;
+    sell(&mut b, &a, &direct, "2026-07-20", &[("S", "1000")]).await;
+    let q3 = format!("/api/companies/{a}/filings/vat/2026-07-01");
+    let r = b.ok("GET", &q3, None).await;
+    // The group: its own sale and East's to 15 August; East's own return: its days after.
+    assert_eq!((&r["vat"]["documents"]["invoices"], &r["vat"]["boxes"][1]["amount"]), (&json!(2), &json!("1100.00")));
+    let own = b.ok("GET", &format!("/api/companies/{c}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(
+        (&own["vat"]["documents"]["invoices"], &own["vat"]["boxes"][1]["amount"]),
+        (&json!(1), &json!("300.00"))
+    );
+    assert_eq!(own["vat_accounts"]["ok"], true, "{}", own["vat_accounts"]);
+    assert_eq!(r["vat_accounts"]["ok"], true, "{}", r["vat_accounts"]);
+    // The audit file still covers dates no member joined or left within.
+    let (status, err) = b.call("GET", &format!("/api/companies/{a}/faf?from=2026-07-01&to=2026-09-30"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_group_membership_changed")));
+    for item in r["checklist"].as_array().unwrap() {
+        b.ok("POST", &format!("{q3}/confirm"), Some(json!({"item":item["item"],"confirmed":true,"note":"Reviewed"})))
+            .await;
+    }
+    b.ok("POST", &format!("{q3}/approve"), None).await;
+    b.ok("POST", &format!("{q3}/mark-filed"), Some(json!({"reference":"VAT-G","filed_at":"2026-10-20"}))).await;
+    let locked = |id: &str, day| fiscenvo::filings::is_locked(&db, id.parse().unwrap(), Some(day));
+    assert!(locked(&c, time::macros::date!(2026 - 08 - 15)).await.unwrap());
+    assert!(!locked(&c, time::macros::date!(2026 - 08 - 16)).await.unwrap());
+    assert_eq!(b.ok("GET", &format!("/api/companies/{c}/invoices/{after}"), None).await["status"], "issued");
+}
+
 #[tokio::test]
 async fn assigned_calendar_and_emirate_split() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
@@ -768,6 +902,17 @@ async fn assigned_calendar_and_emirate_split() {
     assert_eq!(row("1b_online")["amount"], "100.00");
     let missing = r["checks"].as_array().unwrap().iter().find(|c| c["code"] == "delivery_emirate_missing").unwrap();
     assert_eq!(missing["refs"], json!([id]));
+    // The offline template has no rows for that split: refused rather than filled in the wrong cells.
+    for item in r["checklist"].as_array().unwrap() {
+        b.ok("POST", &format!("{vat}/confirm"), Some(json!({"item":item["item"],"confirmed":true,"note":"Reviewed"})))
+            .await;
+    }
+    b.ok("POST", &format!("{vat}/approve"), None).await;
+    let template = include_bytes!("fixtures/emaratax/vat201-template.xlsx");
+    let file =
+        format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(template));
+    let (status, err) = b.call("POST", &format!("{vat}/emaratax-template"), Some(json!({ "file": file }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("template_ecommerce")));
 }
 
 #[tokio::test]

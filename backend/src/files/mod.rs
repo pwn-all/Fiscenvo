@@ -910,15 +910,25 @@ pub(crate) async fn archive_file(
 ) -> AppResult<Uuid> {
     let by = ctx.auth.name.clone();
     let version = VersionData { filename: name.into(), uploaded_by: by.clone(), signature: None };
-    if let Some(f) = load_all(st, ctx).await?.into_iter().find(|f| f.folder_id == Some(folder) && f.data.name == name) {
-        let mut tx = ctx.begin(&st.db).await?;
-        add_version_in(&mut tx, ctx, f.id, bytes, mime, &version).await?;
-        tx.commit().await?;
-        return Ok(f.id);
-    }
-    let date = Some(crate::invoices::today().to_string());
-    let data = FileData { name: name.into(), date, uploaded_by: by, ..Default::default() };
-    insert(st, ctx, Some(folder), &data, bytes, mime, &version).await
+    // Under the archive's lock (`archive_folder`), held to the commit: two copies at once make one file, two versions.
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tax-archive:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let id = match load_all(st, ctx).await?.into_iter().find(|f| f.folder_id == Some(folder) && f.data.name == name) {
+        Some(f) => {
+            add_version_in(&mut tx, ctx, f.id, bytes, mime, &version).await?;
+            f.id
+        }
+        None => {
+            let date = Some(crate::invoices::today().to_string());
+            let data = FileData { name: name.into(), date, uploaded_by: by, ..Default::default() };
+            insert_in(&mut tx, ctx, Some(folder), &data, bytes, mime, &version).await?
+        }
+    };
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// A bank file exactly as it left for the bank (a payment batch's pain.001 or CSV, a payroll run's WPS salary file in

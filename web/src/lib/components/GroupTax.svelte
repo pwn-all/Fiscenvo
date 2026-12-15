@@ -12,7 +12,7 @@
 	import type { GroupReport } from '#lib/reporting.ts';
 
 	let { data, owner }: { data: GroupReport; owner: boolean } = $props();
-	type Member = { company: string; joined: string; left: string | null };
+	type Member = { company: string; joined: string; left: string | null; fta_set?: boolean };
 	type Registration = { representative: string; trn: string; members: Member[] };
 	type Pair = { seller: number; buyer: number };
 	type Reconciliation = {
@@ -32,6 +32,11 @@
 	let busy = $state(false);
 
 	const copy = (r: Registration): Registration => ({ ...r, members: r.members.map((m) => ({ ...m, left: m.left ?? '' })) });
+	// A company added to the group after the registration joins it later: a new member to date.
+	const withNew = (r: Registration): Registration => ({
+		...r,
+		members: [...r.members, ...options.filter((o) => !r.members.some((m) => m.company === o.value)).map((o) => ({ company: o.value, joined: '', left: '' }))]
+	});
 	const was = (id: string) => stored?.members.find((m) => m.company === id);
 
 	async function loadVat() {
@@ -47,7 +52,7 @@
 	});
 	$effect(() => {
 		if (open && loaded) {
-			form = stored ? copy(stored) : { representative: options[0]?.value ?? '', trn: '', members: options.map((o) => ({ company: o.value, joined: '', left: '' })) };
+			form = stored ? withNew(copy(stored)) : { representative: options[0]?.value ?? '', trn: '', members: options.map((o) => ({ company: o.value, joined: '', left: '' })) };
 			step = 1;
 			errs = {};
 		}
@@ -121,7 +126,13 @@
 						<Field id="vg-join-{i}" label={t('vg.join')} type="date" bind:value={m.joined} disabled={!!was(m.company)} error={memberErr(m.company, 'joined')} />
 						<Field id="vg-leave-{i}" label={t('vg.leave')} type="date" bind:value={m.left} optional disabled={!!was(m.company)?.left} error={memberErr(m.company, 'left')} />
 					</div>
-					{#each ['tin', 'calendar'] as k (k)}
+					{#if m.company !== form.representative}
+						<label class="check">
+							<input type="checkbox" bind:checked={m.fta_set} disabled={!!was(m.company)?.left} aria-describedby="vg-fta-{i}" />
+							<span class="stack tight">{t('vg.fta_set')}<span class="hint" id="vg-fta-{i}">{t('vg.fta_set_hint')}</span></span>
+						</label>
+					{/if}
+					{#each ['tin', 'calendar', 'fta_set'] as k (k)}
 						{#if memberErr(m.company, k)}<p class="err" role="alert">{tc('v', memberErr(m.company, k))}</p>{/if}
 					{/each}
 				</fieldset>

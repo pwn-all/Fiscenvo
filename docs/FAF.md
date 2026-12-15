@@ -205,9 +205,12 @@ CRLF, `String[n]`, an end row counting the rows; checked like it, `summary.file`
 | `SuppMasterStart` | `SupplierID` (the supplier profile's id; without a profile, an id made from the TRN, else the name, the same in every export), `SupplierName`, `SupplierTRN`, `Country`, `Emirate`, `Address`, `OfficesTransacting` (the addresses the period's purchases were dealt with, [SUPPLIERS.md](SUPPLIERS.md#address-offices-licence-and-representative)), `ReverseCharge` (`Y`/`N`) |
 | `CustMasterStart` | `CustomerID`, `CustomerName`, `CustomerTRN`, `Country`, `Emirate`, `Address` (as on the invoices), `ZeroRatedOrOutOfScope` (`ZR`, `OS`) |
 | `ProdMasterStart` | `ProductID`, `ProductCode` (SKU), `ProductDescription`, `TaxCode` (the item's tax category) |
-| `XRefStart` | one row per listing row of the FAF, in its order (a bad debt's recovered VAT too: its invoice): `Listing` (`PURC`, `SUPP`), `InvoiceNo` and `LineNo` as the listing writes them, `SourceDocumentID` (the purchase, invoice or bank line), `PartyID`, `ProductID`, `GLTransactionIDs` (the general ledger's `TransactionID`s of that document in the period) |
+| `XRefStart` | one row per listing row of the FAF, in its order (a bad debt's recovered VAT too: its invoice): `Listing` (`PURC`, `SUPP`), `InvoiceNo` and `LineNo` as the listing writes them, `SourceDocumentID` (the purchase, invoice or bank line), `PartyID`, `ProductID`, `GLTransactionIDs` (the general ledger's `TransactionID`s of that document in the period, separated by spaces; a document with more than the field's 250 characters hold, about 31, continues on further rows of the same listing row, so none is cut off) |
 
-Each supplier, customer and product of the period's listings appears once, with the listing's name and TRN. A
+Each supplier, customer and product of the period's listings appears once, with the listing's name and TRN. Amounts in
+the document's own currency are in the purchase and supply listings (`FCYCode`, `PurchaseFCY`/`SupplyFCY`,
+`VATFCY`), where Appendix 5 has them; its general ledger table has none (amounts in AED, `GLTCurrency`), so neither
+file adds them there. A
 correction of an earlier return has no document, party or product; income booked from a bank line has no party.
 
 ### Seal

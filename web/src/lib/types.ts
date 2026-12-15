@@ -937,6 +937,8 @@ export type TaxSettings = {
 	rc_declarations?: 'refuse' | 'warn';
 	/** Keep input VAT out of box 9 until the supplier and the supply are verified (FTA Decision 13/2026). */
 	defer_unverified_vat?: boolean;
+	/** A VAT group member: its representative decides `defer_unverified_vat` for the group (read only here). */
+	defer_set_by_group?: boolean;
 };
 /** An official holiday of the Federal Government as this company's deadlines see it (`/tax-settings/holidays`). */
 export type PublicHoliday = { day: string; name: string; holiday: boolean; own: boolean; confirmed: boolean; source: string };
@@ -1123,7 +1125,7 @@ export type Disclosure = {
 	after: Record<string, unknown>;
 	difference: string;
 	route: 'required' | 'optional' | 'next_return';
-	penalty: { months: number; audit: boolean; amount: string };
+	penalty: { months: number; rate: string; rule: '2026' | '2021'; audit: boolean; amount: string };
 	outstanding: string | null;
 	paid: boolean;
 	/** Later filed Corporate Tax returns that used R&D credit this disclosure takes away (each needs a disclosure). */
