@@ -1052,6 +1052,7 @@ async fn age_refunds(
         for r in &mut s.doc.online_refunds {
             let at = time::OffsetDateTime::parse(&r.created_at, &time::format_description::well_known::Rfc3339);
             r.created_at = fiscenvo::rfc3339(at.unwrap() - time::Duration::days(2));
+            r.reference = None; // The provider never returned a refund reference.
         }
         fiscenvo::invoices::save(&st, &ctx, &mut s).await?;
     }
@@ -1102,6 +1103,9 @@ async fn a_refund_left_pending_is_closed_by_an_admin() {
         .route_layer(axum::middleware::from_fn_with_state(w.state.clone(), fiscenvo::auth::require_session))
         .with_state(w.state.clone());
     clock.ok("POST", &format!("{base}/refunds-age-test"), None).await;
+    let before = w.fake.refunds.lock().unwrap().len();
+    w.owner.ok("GET", &format!("{base}/invoices/{cn}"), None).await;
+    assert_eq!(w.fake.refunds.lock().unwrap().len(), before, "no reference to poll");
     let today = fiscenvo::invoices::today();
     let day = |n: i64| (today + time::Duration::days(n)).to_string();
     let marked = |reference: &str, date: String, note: &str| json!({ "outcome": "refunded", "reference": reference, "date": date, "note": note });

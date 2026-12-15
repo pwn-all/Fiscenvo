@@ -398,8 +398,7 @@ async fn payments_and_agent() {
         (Some("paid"), Some("pi_3"))
     );
     assert_eq!(stripe.lock().unwrap().links, 3, "no second link was created");
-    // Made at Stripe, its answer lost and not in Stripe's list yet: asked again with the same key, Stripe
-    // answers with that refund instead of making a second one.
+    // A lost answer and an incomplete list must never turn a read into another refund request.
     let receipt3 = inv3["payments"][0]["id"].as_str().unwrap().to_string();
     let cn3 = ceo.ok("POST", &format!("{base}/invoices/{inv3_id}/credit-note"), None).await["id"]
         .as_str()
@@ -414,7 +413,19 @@ async fn payments_and_agent() {
         .ok("POST", &format!("{base}/invoices/{cn3}/refunds"), Some(json!({ "payment_id": receipt3, "amount": "100" })))
         .await;
     assert_eq!(out["online_refunds"][0]["status"], "pending");
+    let posts = || stripe.lock().unwrap().requests.iter().filter(|r| r.0 == "/v1/refunds").count();
+    let before = posts();
     let cn = ceo.ok("GET", &format!("{base}/invoices/{cn3}"), None).await;
+    assert_eq!(posts(), before, "polling cannot initiate a payment");
+    assert_eq!(cn["online_refunds"][0]["status"], "pending");
+    stripe.lock().unwrap().refunds.last_mut().unwrap()["unlisted"] = json!(false);
+    let cn = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices/{cn3}/refunds"),
+            Some(json!({ "refund_id": out["online_refunds"][0]["id"] })),
+        )
+        .await;
     assert_eq!(cn["payments"][0]["amount"], "100.00", "{cn}");
     let made: Vec<Value> =
         stripe.lock().unwrap().refunds.iter().filter(|r| r["payment_intent"] == "pi_3").cloned().collect();

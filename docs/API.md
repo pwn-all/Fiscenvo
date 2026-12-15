@@ -2322,8 +2322,10 @@ amount, gets that session again (Stripe's is expired and replaced on every click
 
 **Refunds to the original payment.** The refund is stored `pending` before the provider is asked (Stripe:
 `POST /v1/refunds` with `metadata[fiscenvo_refund]` = the refund id and the `Idempotency-Key`
-`fiscenvo-refund-<refund id>`, looked up by the tag when Stripe's answer was lost, and asked again with the
-same key when Stripe's list does not show it yet; a plugin: `payment_refund`, [PLUGINS.md](PLUGINS.md#refunds-to-the-original-payment)). Once the
+`fiscenvo-refund-<refund id>`, or a plugin's `payment_refund` as described in [PLUGINS.md](PLUGINS.md#refunds-to-the-original-payment)).
+Only the initial request may create a refund. Polls and repeated requests check a known provider reference.
+If the answer was lost, Stripe is also checked by the metadata tag. A missing result stays pending for the
+owner or admin to verify. Once the
 provider confirms it (`refunded`; Stripe `succeeded`) it is recorded on the credit note as a refund (method
 `54`, `online: true`, the provider's refund id as reference, today's UAE date, or, when a VAT return
 covering today was already filed, the day after the filed periods: the refund happened and is recorded,

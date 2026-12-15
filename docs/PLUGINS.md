@@ -367,9 +367,10 @@ took less its other refunds, nor than the credit left on the credit note less re
 stores the refund as `pending` and only then asks the provider, so no refund exists that the books do not
 know of. `refunded` is recorded on the credit note as a refund (method 54, the provider's
 `refund_reference`, the UAE date of that answer, or the day after the filed VAT periods when a return
-covering that date was already filed); `pending` is asked again (as showing) when someone opens
-the credit note, its invoice or the list, at most once a minute; `failed` records nothing and frees the
-amount. An error that leaves it unknown whether the provider refunded keeps it `pending`; one that proves
+covering that date was already filed). A `pending` refund with a `refund_reference` is checked when someone opens
+the credit note, its invoice or the list, at most once a minute. A plugin receiving this reference must only
+check the existing refund. Without a reference the amount stays held for manual resolution. A `failed`
+refund records nothing and frees the amount. An error that leaves it unknown whether the provider refunded keeps it `pending`; one that proves
 the plugin never ran (no `payment_refund` export, switched off, `payments.refund` revoked) fails it.
 Each refund is written to the audit log with identifiers only (`payments.refund_started`,
 `payments.refund_recorded`, `payments.refund_failed`). One refund of an invoice is made or checked at a

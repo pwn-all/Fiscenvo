@@ -113,7 +113,7 @@ fn retired_recently(r: &RetiredLink, at: OffsetDateTime) -> bool {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct OnlineRefund {
-    /// Ours, the provider's `refund_id`: it is asked again with it until it answers, never refunding twice.
+    /// Our idempotency key and the provider's `refund_id`.
     pub id: Uuid,
     /// The credit note it is booked on; none for money paid beyond the invoice's total (an overpayment),
     /// which is booked on the invoice itself on `date`.
@@ -1270,15 +1270,14 @@ async fn start_refund(
     match ask_refund(st, ctx, &currency, reason.as_deref(), &mut r, false).await {
         Ok(_) => store_refund(st, ctx, inv_id, &r, None).await,
         Err(e) => {
-            // Not known to have happened or not: it stays pending and is asked again with the same id.
+            // The provider may have accepted it. Hold the amount until the outcome is known.
             tracing::warn!("payments: refund {id} of invoice {inv_id} not confirmed yet: {e:?}");
             Ok(())
         }
     }
 }
 
-/// Asks the provider to refund `r` (again: the same `refund_id` never refunds twice) and notes its answer
-/// on `r`. `true` when the answer changed it. `poll`: a check, not the member's request (read-only).
+/// Sends a new refund once, or checks an existing one. Returns whether the answer changed `r`.
 async fn ask_refund(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1288,6 +1287,9 @@ async fn ask_refund(
     poll: bool,
 ) -> AppResult<bool> {
     let answer = match r.provider.strip_prefix("plugin:") {
+        // A missing reference tells payment plugins to create a refund. Keep an ambiguous result
+        // pending for an admin to verify instead of reissuing it when someone views the invoice.
+        Some(_) if poll && r.reference.is_none() => return Ok(false),
         Some(install) => {
             let input = json!({ "reference": r.payment_reference, "amount": r.amount.to_string(), "currency": currency,
                                 "reason": reason, "refund_id": r.id, "refund_reference": r.reference });
@@ -1303,7 +1305,7 @@ async fn ask_refund(
                 other => other?,
             }
         }
-        None => stripe_refund(st, ctx, currency, r).await?,
+        None => stripe_refund(st, ctx, currency, r, poll).await?,
     };
     let before = r.clone();
     let (status, reference, message) = answer;
@@ -1313,15 +1315,14 @@ async fn ask_refund(
     Ok(*r != before)
 }
 
-/// A refund at Stripe, tagged with our refund id (`metadata[fiscenvo_refund]`) and created with an
-/// `Idempotency-Key` derived from it: when its own id is not known yet (an answer lost on the way), it is
-/// looked up by that tag first, and a creation asked again is the same request to Stripe, so asking again
-/// never refunds twice.
+/// Stripe can recover a lost answer by the metadata tag. An empty list cannot prove that the
+/// first request failed, even after Stripe stops remembering its idempotency key.
 async fn stripe_refund(
     st: &AppState,
     ctx: &CompanyCtx,
     currency: &str,
     r: &OnlineRefund,
+    poll: bool,
 ) -> AppResult<(String, Option<String>, Option<String>)> {
     let key = require_stripe(&load_settings(st, ctx).await?)?.to_string();
     let target = if r.payment_reference.starts_with("pi_") { "payment_intent" } else { "charge" };
@@ -1337,14 +1338,13 @@ async fn stripe_refund(
                 .find(|x| x["metadata"]["fiscenvo_refund"] == r.id.to_string());
             match ours {
                 Some(x) => x.clone(),
+                None if poll => return Ok(("pending".into(), None, r.message.clone())),
                 None => {
                     let form = [
                         (target, r.payment_reference.clone()),
                         ("amount", minor_units(r.amount, currency)?.to_string()),
                         ("metadata[fiscenvo_refund]", r.id.to_string()),
                     ];
-                    // The list can lag behind a creation whose answer was lost: Stripe recognises the retry
-                    // by its key and answers with the refund it made instead of making a second one.
                     let once = format!("fiscenvo-refund-{}", r.id);
                     match stripe(st, &key, reqwest::Method::POST, "/v1/refunds", &form, Some(&once)).await {
                         Ok(x) => x,
@@ -1652,38 +1652,30 @@ async fn balance_sync(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
 /// Asks the providers again about the invoice's pending refunds (each at most once a minute) and stores
 /// their answers. Returns the invoice's refunds as stored now, and whether any changed.
 pub async fn sync_refunds(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid) -> AppResult<(Vec<OnlineRefund>, bool)> {
-    let inv = invoices::load(st, ctx, inv_id).await?;
-    let pending: Vec<OnlineRefund> = inv.doc.online_refunds.iter().filter(|r| r.status == "pending").cloned().collect();
-    // A refund being made now is left to it.
-    let lease = match pending.is_empty() {
-        true => None,
-        false => crate::try_lock(&st.db, &format!("refund:{inv_id}")).await?,
-    };
-    let Some(lease) = lease else { return Ok((inv.doc.online_refunds, false)) };
-    let mut changed = false;
-    let mut done = Ok(());
-    for mut r in pending {
-        if st.guard.hit(&format!("refund-check:{}", r.id), 1, 60).await.is_err() {
-            continue;
-        }
-        match ask_refund(st, ctx, &inv.doc.input.currency, None, &mut r, true).await {
-            Ok(true) => {
-                done = store_refund(st, ctx, inv_id, &r, None).await;
-                changed = true;
+    let before = invoices::load(st, ctx, inv_id).await?.doc.online_refunds;
+    if !before.iter().any(|r| r.status == "pending") {
+        return Ok((before, false));
+    }
+    let sync = async {
+        // An admin may have closed a refund between the first read and taking the lease.
+        let inv = invoices::load(st, ctx, inv_id).await?;
+        let mut refunds = inv.doc.online_refunds;
+        for r in refunds.iter_mut().filter(|r| r.status == "pending") {
+            if st.guard.hit(&format!("refund-check:{}", r.id), 1, 60).await.is_err() {
+                continue;
             }
-            Ok(false) => {}
-            Err(e) => tracing::warn!("payments: refund {} of invoice {inv_id} not checked: {e:?}", r.id),
+            match ask_refund(st, ctx, &inv.doc.input.currency, None, r, true).await {
+                Ok(true) => store_refund(st, ctx, inv_id, r, None).await?,
+                Ok(false) => {}
+                Err(e) => tracing::warn!("payments: refund {} of invoice {inv_id} not checked: {e:?}", r.id),
+            }
         }
-        if done.is_err() {
-            break;
+        if refunds != before {
+            return Ok((invoices::load(st, ctx, inv_id).await?.doc.online_refunds, true));
         }
-    }
-    lease.release().await;
-    done?;
-    if !changed {
-        return Ok((inv.doc.online_refunds, false));
-    }
-    Ok((invoices::load(st, ctx, inv_id).await?.doc.online_refunds, true))
+        Ok((refunds, false))
+    };
+    crate::with_lease(&st.db, &format!("refund:{inv_id}"), sync).await?.unwrap_or(Ok((before, false)))
 }
 
 /// The refunds of a credit note through the provider of its invoice's payments, after asking again about
