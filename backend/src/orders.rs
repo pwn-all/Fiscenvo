@@ -476,6 +476,26 @@ impl Book {
         out
     }
 
+    /// Match the same units as delivered_units. One invoice has only one tax point (Art. 25), so
+    /// later delivery days remain available to the next invoice, even for the same order line.
+    fn first_delivery(&self, lines: &[Line], with_drafts: bool) -> (Option<Date>, HashMap<OrderLine, Decimal>) {
+        let notes: HashMap<_, _> = self.notes.iter().map(|n| (n.id, n)).collect();
+        let wanted: std::collections::HashSet<_> = lines.iter().filter_map(|l| l.order_line).collect();
+        let mut day = None;
+        let mut quantities = HashMap::new();
+        for (on, id, index, qty) in self.waiting(with_drafts) {
+            let note = notes[&id];
+            let key = note.key(index, &note.doc.lines[index]);
+            if wanted.contains(&key) {
+                let left = quantities.entry(key).or_default();
+                if *day.get_or_insert(on) == on {
+                    *left += qty;
+                }
+            }
+        }
+        (day, quantities)
+    }
+
     /// A delivered note's invoicing: how much of it, the deadline of what is left and whether it passed.
     fn note_state(&self, n: &Note, waiting: &[(Date, Uuid, usize, Decimal)]) -> (&'static str, Option<Date>) {
         if n.status != "delivered" {
@@ -855,6 +875,10 @@ pub async fn check_invoice(
     let book = Book::load(st, ctx).await?;
     let tally = tallies(&book.notes, &book.invoices, Some(s.id));
     let mut e = Errors::default();
+    let (day, quantities) = book.first_delivery(lines, false);
+    if day.is_some() && day != crate::filings::tax_date(s) {
+        e.add("supply_date", "out_of_range");
+    }
     let mut billed: HashMap<OrderLine, Decimal> = HashMap::new();
     for (i, l) in lines.iter().enumerate() {
         let Some(k) = l.order_line else { continue };
@@ -894,7 +918,7 @@ pub async fn check_invoice(
             e.add(format!("lines.{i}.order_line"), "invalid");
             continue;
         };
-        if billed[&k] > limit - t.invoiced - t.drafted {
+        if billed[&k] > limit - t.invoiced - t.drafted || quantities.get(&k).is_some_and(|q| billed[&k] > *q) {
             e.add(format!("lines.{i}.quantity"), "out_of_range");
         }
     }
@@ -1240,7 +1264,7 @@ fn certificate(o: &Order, docs: &[Stored], lines: &[Line], skip: Option<Uuid>) -
     Certificate { number, order_number: o.number.clone(), contract, previous, to_date: previous + this }
 }
 
-/// A draft invoice of what an order can bill now, dated today with the earliest delivery as the date of supply
+/// A draft for one delivery day, dated today with that day as the date of supply
 /// (Executive Regulation Art. 59(1)(f)), less the order's deposits (all that is left of them, or its advance recovery
 /// share): delivered goods and services not yet invoiced, or with a progress certificate (`req`) each line's
 /// increment to its cumulative progress. The order's retention terms go with it (B151).
@@ -1274,12 +1298,16 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Progr
         return Err(AppError::conflict("nothing_to_invoice", "Nothing is delivered and not yet invoiced"));
     }
     let today = invoices::today();
-    let waiting = book.waiting(true);
-    let delivered = || waiting.iter().filter(|w| book.notes.iter().any(|n| n.id == w.1 && n.order_id == Some(o.id)));
-    let supply = delivered().map(|w| w.0).min().filter(|d| *d < today);
-    // The order's deliver-to, dated by the last delivery billed (IBT-072).
+    let (day, quantities) = book.first_delivery(&lines, true);
+    lines.retain_mut(|l| {
+        if let Some(q) = l.order_line.and_then(|k| quantities.get(&k)) {
+            l.quantity = l.quantity.min(*q);
+        }
+        l.quantity > Decimal::ZERO
+    });
+    let supply = day.filter(|d| *d < today);
     let mut delivery = o.doc.input.delivery.clone().unwrap_or_default();
-    delivery.date = delivered().map(|w| w.0.to_string()).max().or(delivery.date);
+    delivery.date = day.map(|d| d.to_string()).or(delivery.date);
     let delivery = Some(delivery).filter(|d| *d != invoices::Delivery::default());
     let certificate = wanted.is_some().then(|| certificate(o, &book.invoices, &lines, None));
     let lines = with_deductions(&book.invoices, o, lines);

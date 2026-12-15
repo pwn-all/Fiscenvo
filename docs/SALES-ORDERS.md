@@ -23,8 +23,8 @@ plaintext columns hold only ids, numbers (`SO-00001`, `DN-00001`), statuses and 
    cancellation committed meanwhile is seen, as when asking for a deposit). Partial deliveries are fine; no line can be delivered beyond what was ordered (checked again under the order's lock, so two
    notes never deliver the same units). Record the **proof of delivery**: who received the goods, when, and
    optionally a photo or a signature drawn on the screen. A note is never a tax invoice.
-3. **Invoice.** **Invoice delivered** drafts an invoice of the delivered goods and the services not yet
-   invoiced, dated today with the earliest delivery as its *date of supply*, less what is left of the
+3. **Invoice.** **Invoice delivered** drafts an invoice of the earliest unbilled delivery day and the services still to bill,
+   dated today with that delivery day as its *date of supply*, less what is left of the
    order's deposits. Issue it as usual. Goods on an order are invoiced as they are delivered; bill ahead
    with a deposit.
 4. **Close** a confirmed order when the rest will not be delivered (reservations end); **Cancel** or move
@@ -101,8 +101,8 @@ Federal Decree-Law No. 8 of 2017 on VAT (consolidated text published by the Mini
 So every delivered line not yet on an issued invoice carries a **deadline**: the delivery date + 14 days, or
 the delivery date for a consumer. Orders, notes, the deliveries list (`?filter=to_invoice`), the report
 *Deliveries not invoiced* and the notification bell show it, and what is past it is marked overdue. What was
-invoiced is matched to the earliest deliveries first. The invoice drafted from deliveries states the earliest
-delivery as its date of supply (Art. 59(1)(f)), so its VAT falls in that delivery's period; such an invoice
+invoiced is matched to the earliest deliveries first. Each invoice covers a single delivery day, its
+date of supply (Art. 59(1)(f)), so its VAT falls in that delivery's period; such an invoice
 cannot be issued into a filed period (`409 period_locked`): goods delivered in a filed period and never
 invoiced need a voluntary disclosure.
 
@@ -336,8 +336,8 @@ Issuing the drafts stays a separate, confirmed step (`issue_invoice`).
   VAT back on the delivery date when it falls in an earlier month, so the books match on the accrual basis.
 - **Goods are invoiced as delivered** (lines with item type other than `S`); services as ordered. Bill ahead
   with a deposit, not an invoice for undelivered goods, so stock never moves twice.
-- **The earliest delivery is the invoice's date of supply** when one invoice bills several deliveries: VAT is
-  never declared late. Edit the draft if you invoice deliveries of different periods separately.
+- **Each delivery day has its own invoice.** Repeat the action and issue the drafts in delivery order.
+  A progress certificate bills at most the quantities delivered on the first unbilled day.
 - **Deposit lines are services (`S`)**, a payment on account with no customs code, in the order's tax
   categories in proportion to its net.
 - **A delivery note is never a tax invoice**: it carries no prices and says so (Decree-Law Art. 65,

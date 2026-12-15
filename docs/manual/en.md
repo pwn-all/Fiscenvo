@@ -1024,8 +1024,8 @@ read-only REST API key and the customer to bill in the plugin's settings
    stock at that location on that date, a kit as its components. The note shows and prints which batches and
    serial numbers left. Record the **proof of delivery**: who received the goods, when, and a photo or a
    signature drawn on the screen. A delivery note is not a tax invoice.
-4. **Invoice delivered** drafts the invoice of the delivered goods and the services, with the delivery as
-   its date of supply, less the advance still to deduct. Check it and issue it. Its goods do not leave stock
+4. **Invoice delivered** drafts the invoice of the earliest delivery still to bill and the services, less
+   the remaining advance. Check it and issue it, then repeat for each later delivery day. Its goods do not leave stock
    again; it names the batches and serial numbers that left, and a credit note for returned goods takes the
    same ones back.
 
