@@ -1384,3 +1384,148 @@ async fn backup_before_mandate_forms_were_indexed() {
     fiscenvo::trash::purge(&db).await.unwrap();
     assert!(left().await);
 }
+
+/// A VAT-registered company `name` with its own TRN, quarterly from 2025 (the representative deferring unverified input
+/// VAT when `defer`): its path.
+async fn vat_company(b: &mut Browser, name: &str, trn: &str, defer: bool) -> String {
+    let mut p = profile(name);
+    p["trn"] = json!(trn);
+    let c = b.ok("POST", "/api/companies", Some(json!({ "profile": p }))).await;
+    let base = format!("/api/companies/{}", c["company"]["id"].as_str().unwrap());
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12,
+                           "defer_unverified_vat": defer });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    base
+}
+
+/// Registers the VAT group of `rep` and `members` (path, first day, last day, a day the FTA set); its path.
+async fn vat_group(b: &mut Browser, rep: &str, members: &[(&str, &str, Option<&str>, bool)]) -> String {
+    let id = |base: &str| base.rsplit('/').next().unwrap().to_string();
+    let ids: Vec<String> = members.iter().map(|m| id(m.0)).collect();
+    let g = b.ok("POST", "/api/groups", Some(json!({ "name": "Trading", "companies": ids }))).await;
+    let path = format!("/api/groups/{}/vat-group", g["id"].as_str().unwrap());
+    vat_members(b, &path, rep, members).await;
+    path
+}
+
+async fn vat_members(b: &mut Browser, group: &str, rep: &str, members: &[(&str, &str, Option<&str>, bool)]) {
+    let id = |base: &str| base.rsplit('/').next().unwrap().to_string();
+    let members: Vec<Value> = members
+        .iter()
+        .map(|(c, joined, left, fta)| json!({ "company": id(c), "joined": joined, "left": left, "fta_set": fta }))
+        .collect();
+    let registration = json!({ "trn": "100444444400003", "representative": id(rep), "members": members });
+    b.ok("PUT", group, Some(registration)).await;
+}
+
+/// Confirms the checklist of the VAT return at `path` and approves it.
+async fn approve(b: &mut Browser, path: &str) {
+    let r = b.ok("GET", path, None).await;
+    for item in r["checklist"].as_array().unwrap() {
+        let confirm = json!({ "item": item["item"], "confirmed": true, "note": "Reviewed" });
+        b.ok("POST", &format!("{path}/confirm"), Some(confirm)).await;
+    }
+    b.ok("POST", &format!("{path}/approve"), None).await;
+}
+
+fn purchase(date: &str, net: &str, vat: &str, attribution: &str, supplier: (&str, &str)) -> Value {
+    json!({ "date": date, "supplier_name": supplier.0, "supplier_trn": supplier.1, "supplier_country": "AE",
+            "description": "Purchase", "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat,
+            "treatment": "standard", "recoverable_percent": "100", "attribution": attribution,
+            "document_number": format!("P-{date}"), "due_date": "2026-12-31" })
+}
+
+/// A VAT group member restored from its backup into a new company, without the group's registration (docs/BACKUP.md),
+/// has the books it had. The share of a group return reopened since stays without effect (Falcon East's residual bill
+/// takes its own recovery, not the group's 50% approved then); the input tax the group's filed return deferred until its
+/// supplier is verified (FTA Decision 13/2026) stays in 1310 to the end of the period and is released when East's own
+/// return of the next would release it (its own setting is off).
+#[tokio::test]
+async fn a_restored_vat_group_member_keeps_its_books() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
+    b.register("Aisha", &format!("vg-restore-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let rep = vat_company(&mut b, "Falcon Trading LLC", "100123456700003", true).await;
+    let east = vat_company(&mut b, "Falcon East LLC", "100765432100003", false).await;
+    b.ok("PUT", &format!("{rep}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let group = vat_group(&mut b, &rep, &[(&rep, "2026-07-01", None, false), (&east, "2026-07-01", None, false)]).await;
+    let gulf = ("Gulf Supplies LLC", "100999888700003");
+    b.ok("POST", &format!("{rep}/expenses"), Some(purchase("2026-07-10", "2000", "100", "taxable", gulf))).await;
+    b.ok("POST", &format!("{east}/expenses"), Some(purchase("2026-07-11", "2000", "100", "exempt", gulf))).await;
+    b.ok("POST", &format!("{east}/expenses"), Some(purchase("2026-08-02", "4000", "200", "residual", gulf))).await;
+    let tb = async |b: &mut Browser, base: &str, as_of: &str| {
+        b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}&basis=accrual"), None).await["rows"]
+            .clone()
+    };
+    let own = tb(&mut b, &east, "2026-09-30").await;
+    let q3 = format!("{rep}/filings/vat/2026-07-01");
+    approve(&mut b, &q3).await;
+    assert_ne!(tb(&mut b, &east, "2026-09-30").await, own, "the group's 50% of the residual bill");
+    b.ok("POST", &format!("{q3}/reopen"), None).await;
+    assert_eq!(tb(&mut b, &east, "2026-09-30").await, own);
+    // Bought from a supplier not verified: the group's filed Q4 return defers its 600.
+    let echo = purchase("2026-10-05", "12000", "600", "taxable", ("Echo Trading", "100000000005003"));
+    b.ok("POST", &format!("{east}/expenses"), Some(echo)).await;
+    let q4 = format!("{rep}/filings/vat/2026-10-01");
+    approve(&mut b, &q4).await;
+    b.ok("POST", &format!("{q4}/mark-filed"), Some(json!({ "reference": "VAT-G", "filed_at": "2027-01-20" }))).await;
+    vat_members(
+        &mut b,
+        &group,
+        &rep,
+        &[(&rep, "2026-07-01", None, false), (&east, "2026-07-01", Some("2026-12-31"), false)],
+    )
+    .await;
+    let days = ["2026-09-30", "2026-12-31", "2027-03-31"];
+    let mut before = Vec::new();
+    for day in days {
+        before.push(tb(&mut b, &east, day).await);
+    }
+    let suspended = |rows: &Value| {
+        let row = rows.as_array().unwrap().iter().find(|r| r["code"] == "1310").cloned().unwrap_or_default();
+        let n = |v: &Value| v.as_str().unwrap_or("0").parse::<rust_decimal::Decimal>().unwrap();
+        format!("{:.2}", n(&row["debit"]) - n(&row["credit"]))
+    };
+    assert_eq!((suspended(&before[1]).as_str(), suspended(&before[2]).as_str()), ("600.00", "0.00"));
+    let target = b.ok("POST", "/api/companies", Some(json!({ "profile": profile("Falcon East Restored LLC") }))).await;
+    let target = format!("/api/companies/{}", target["company"]["id"].as_str().unwrap());
+    let parts: Vec<_> = export(&mut b, &east, 1).await.into_iter().map(|(_, b)| b).collect();
+    assert_eq!(restore(&mut b, &target, &parts, ZIP_PW, true).await["status"], "restored");
+    let mut differ = Vec::new();
+    for (day, rows) in days.iter().zip(&before) {
+        let restored = tb(&mut b, &target, day).await;
+        if &restored != rows {
+            differ.push((day, suspended(&restored), restored));
+        }
+    }
+    assert!(differ.is_empty(), "trial balances differ: {differ:#?}");
+}
+
+/// A member that joined its VAT group on 15 November, a day the FTA set, filed its own return of the days before
+/// (Executive Regulation Art. 11(2)(b)): restored without the registration, that return closes those days only.
+#[tokio::test]
+async fn a_restored_members_own_return_closes_its_days_only() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
+    b.register("Aisha", &format!("vg-days-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let rep = vat_company(&mut b, "Falcon Trading LLC", "100123456700003", false).await;
+    let east = vat_company(&mut b, "Falcon East LLC", "100765432100003", false).await;
+    vat_group(&mut b, &rep, &[(&rep, "2026-04-01", None, false), (&east, "2026-11-15", None, true)]).await;
+    let own = format!("{east}/filings/vat/2026-10-01");
+    approve(&mut b, &own).await;
+    b.ok("POST", &format!("{own}/mark-filed"), Some(json!({ "reference": "VAT-E", "filed_at": "2027-01-20" }))).await;
+    let target = b.ok("POST", "/api/companies", Some(json!({ "profile": profile("Falcon East Restored LLC") }))).await;
+    let target = format!("/api/companies/{}", target["company"]["id"].as_str().unwrap());
+    let parts: Vec<_> = export(&mut b, &east, 1).await.into_iter().map(|(_, b)| b).collect();
+    assert_eq!(restore(&mut b, &target, &parts, ZIP_PW, true).await["status"], "restored");
+    for base in [&east, &target] {
+        let id: Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+        let locked = |day| fiscenvo::filings::is_locked(&db, id, Some(day));
+        assert!(locked(time::macros::date!(2026 - 11 - 14)).await.unwrap(), "{base}");
+        assert!(!locked(time::macros::date!(2026 - 11 - 15)).await.unwrap(), "{base}: the group's days");
+    }
+}

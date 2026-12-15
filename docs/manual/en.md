@@ -2084,6 +2084,10 @@ and uses its own percentage after. The tax year that ends when it leaves belongs
 return does not wash it up again, and when the group's return washes that year up, the member that left keeps its
 share of it (read with its owner's key or permission, like the other members) and its books post it.
 
+A member's backup restored into a new company keeps its books as they were: what the group's approved returns gave it,
+what the group's filed returns deferred until the supplier is verified, and the periods they closed. The restored company is not
+in the group; register it again from the first period not filed yet.
+
 The group is one taxable person for supplier checks too (FTA Decision 13/2026): what the members bought from a
 supplier together decides whether a purchase from it needs checks, in the group's return and, once that return is
 approved, on each member's own screens.
