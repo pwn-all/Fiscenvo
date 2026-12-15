@@ -1485,7 +1485,7 @@ pub async fn save(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<
 }
 
 /// The row changed after it was loaded: a write based on it would undo that change.
-fn changed() -> AppError {
+pub(crate) fn changed() -> AppError {
     AppError::conflict("invoice_changed", "The invoice changed meanwhile; reload and try again")
 }
 
@@ -3678,18 +3678,19 @@ pub async fn record_payment_on(st: &AppState, ctx: &CompanyCtx, s: Stored, req: 
     Ok(s)
 }
 
-/// Records a payment, in the same write taking out `replacing` (a payment it supersedes, such as one an
-/// interrupted bank match left with another amount): both happen or neither does. Returns the Stripe
-/// link it retired, for the caller to switch off ([`crate::payments::switch_off`]) outside any lock.
+/// Records a payment on the version `s` the caller loaded and checked (409 `invoice_changed` if it changed since), in
+/// the same write taking out `replacing` (a payment it supersedes, such as one an interrupted bank match left with
+/// another amount): both happen or neither does. Returns the Stripe link it retired, for the caller to switch off
+/// ([`crate::payments::switch_off`]) outside any lock.
 pub async fn record_payment_replacing(
     st: &AppState,
     ctx: &CompanyCtx,
-    id: Uuid,
+    s: Stored,
     req: PaymentIn,
     replacing: Option<Uuid>,
 ) -> AppResult<(Stored, Option<String>)> {
     ctx.require(Role::Accountant)?;
-    record_payment_to(st, ctx, load(st, ctx, id).await?, req, replacing).await
+    record_payment_to(st, ctx, s, req, replacing).await
 }
 
 async fn record_payment_to(
@@ -4004,8 +4005,11 @@ pub(crate) async fn remove_payment_locked(
         return Err(AppError::conflict("pos_payment", "A payment taken at the till is corrected with a POS refund"));
     }
     let removed = payment.applied_with;
+    let gone = payment.clone();
     s.doc.payments.retain(|p| p.id != pid);
     crate::payments::ensure_refunds_covered(&s)?;
+    // On the version saved: a dispute won recorded since the bank reset checked it would leave the charge paid twice.
+    crate::bank::dispute_order(&s.doc.payments, &gone)?;
     // Applied credit is one entry on two documents: remove it from both.
     match removed {
         Some(other) => {

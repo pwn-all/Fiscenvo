@@ -493,6 +493,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the bank did not answer, **Send again** asks the bank first and sends the same file again only when the bank has
    no record of it some minutes after it was sent; it shows the account and the kind of bank the file first went
    to, and sends nothing if the bank refused that file while you were confirming (look again, then send a new file).
+   Likewise **Send to the bank** sends nothing when another member's file for the run went unanswered while you were
+   confirming: look again and choose **Send again** for that file.
    A run's file and its checks stay on the run after you change these settings. A run is paid either with its WPS file or through the bank, never both: once you download its WPS file it is
    not sent through the bank (pay it with the file and mark it paid), and a run the bank has offers no WPS file. A
    run restored from a backup counts as downloaded unless the bank already has it. In **WPS**, **Check
@@ -1121,7 +1123,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   → Direct debits** and picks the account collections go into ([DIRECT-DEBITS.md](../DIRECT-DEBITS.md)). With a
   customer's signed mandate, **Register a mandate** on its **Statement of account** tab sends it to the bank in three
   steps; the customer's bank approves it later (**Check status**). Only mandates registered with the bank of the
-  collection account's connection (and in its mode, sandbox or live) can collect. On an issued invoice, **Collect by direct debit**
+  collection account's connection (and in its mode, sandbox or live) and in that account's currency can collect;
+  **Send to the bank** shows only while direct debits are switched on. On an issued invoice, **Collect by direct debit**
   offers one payment or instalments as often as the mandate allows (monthly, quarterly and so on) that cover the full
   balance within the mandate’s limits. If no split
   fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
@@ -1171,6 +1174,10 @@ contact never lifts a hold.
   customer do not earn or spend points.
 - **Two cards on one sale.** A refund to card of a sale paid on two terminal cards asks each card's terminal in
   turn for its own share, never more than that card paid less its earlier refunds.
+- **A card refund not recorded yet** (approved on a terminal, or still waiting for its answer, at any register) holds
+  its amount: the same sale cannot be refunded again in cash or by hand until that refund is recorded. A register
+  closes only once its terminal answered every payment and refund (**Check status**); an admin can close anyway with
+  a reason, and a card refund left that way keeps holding its sale.
 - **Price lists** at the till: see 4.1.1.
 
 Details: [POS.md](../POS.md#loyalty-points).

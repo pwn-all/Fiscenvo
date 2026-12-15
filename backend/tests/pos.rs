@@ -1593,3 +1593,60 @@ async fn a_redemption_waiting_for_its_register_holds_its_points() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(points(&mut ceo).await, "99", "what it earned on the cash it paid");
 }
+
+/// A sale read among those not issued yet, then issued and counted by another reader before this one reads the
+/// checkpoint: its points count once, not once in the checkpoint and again as a sale being issued.
+#[tokio::test]
+async fn a_sale_issued_between_the_two_reads_counts_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("loy3-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Coffee LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, pos) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/pos"));
+    let item = json!({ "name": "Beans 1 kg", "item_type": "S", "unit_code": "C62", "price": "100", "currency": "AED",
+                       "tax_category": "S" });
+    let beans = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let person = json!({ "kind": "individual", "name": "Maryam",
+                         "address": { "street": "Al Wasl", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let maryam = ceo.ok("POST", &format!("{base}/customers"), Some(person)).await["id"].as_str().unwrap().to_string();
+    let settings = json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": true,
+                           "loyalty": { "earn": "1", "value": "0.05", "expiry_months": 12 } });
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings)).await;
+    ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "d1" }))).await;
+    let sale = json!({ "lines": [{ "item_id": beans, "quantity": "1" }], "customer_id": maryam,
+                       "payments": [{ "method": "cash", "amount": "105" }], "device": "d1" });
+    let sold =
+        ceo.ok("POST", &format!("{pos}/sales"), Some(sale)).await["document"]["id"].as_str().unwrap().to_string();
+    let loyalty = format!("{pos}/loyalty?customer={maryam}");
+    assert_eq!(ceo.ok("GET", &loyalty, None).await["points"], "105", "counted: the checkpoint is past the sale");
+    // As the sale stood before it was issued, for a reader that looks for sales being issued first.
+    sqlx::query("UPDATE invoices SET status = 'draft' WHERE id = $1::uuid").bind(&sold).execute(&db).await.unwrap();
+    let mut gate = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
+    sqlx::query("LOCK TABLE pos_loyalty IN ACCESS EXCLUSIVE MODE").execute(&mut *gate).await.unwrap();
+    let mut tab = ceo.clone();
+    let reading = tokio::spawn(async move { tab.call("GET", &loyalty, None).await });
+    common::wait_behind(&db, holder, 1).await;
+    // Issued (and counted, as the checkpoint already says) before the reader gets to the checkpoint.
+    sqlx::query("UPDATE invoices SET status = 'issued' WHERE id = $1::uuid")
+        .bind(&sold)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    gate.commit().await.unwrap();
+    let (status, body) = reading.await.unwrap();
+    assert_eq!((status, body["points"].as_str()), (StatusCode::OK, Some("105")), "once: {body}");
+}

@@ -309,7 +309,11 @@ With one installed, the payment window offers its terminals, and **Card recorded
   card refunds recorded, polled the same way); the credit note is then issued naming the operation
   (`terminal` in `RefundIn`). Until it is recorded, asking again for a refund of that sale and amount answers
   that refund (it is paid back once); another amount is `409 terminal_refund_open`. Otherwise the cashier
-  refunds on the terminal by hand and the refund is recorded as a card refund.
+  refunds on the terminal by hand and the refund is recorded as a card refund. Every refund of a sale, whatever
+  pays it back and at whichever register, runs under one lock of that sale, and a refund in cash, by hand or in
+  points pays only what the sale has left after the card refunds a terminal approved (or has not answered yet) that
+  no credit note records, at this register or any other, its own named operations apart (`409
+  terminal_refund_open`: record that card refund first).
 - **Approvals no sale recorded.** A card the terminal approved but no receipt recorded (the till page was
   reloaded, the sale failed, the customer left) is never silent: the session lists it
   (`report.unused_approvals`: amount, time, terminal, reference), and the till shows it on load and at
@@ -317,9 +321,11 @@ With one installed, the payment window offers its terminals, and **Card recorded
   (when it fits; the usual single-use rule applies). **Refund to card** pays it back in full through the
   terminal (`POST /pos/terminal/refund` with `approval` and the till's operation id, asked again it answers
   the same refund); no document follows, as nothing was sold, and any member who sells may do it. While such a
-  refund runs, the approval pays nothing else. Closing is refused while an approval is unrecorded (`409
+  refund runs, the approval pays nothing else. Closing is refused while an approval is unrecorded, or while the
+  terminal has not answered an operation (a closed session keeps no answer: **Check status** first) (`409
   unused_approvals`); an admin may close anyway with a reason (`override_reason`), which the audit log keeps
-  with the operation ids (`pos.closed_with_unused_approvals`), and the Z report lists them.
+  with the operation ids (`pos.closed_with_unused_approvals`), and the Z report lists the approved ones. A card
+  refund left so still counts against its sale at every register: the money may have gone back.
 - **A sale paid on several cards** refunds each card its own share (B156). The sale's receipt lists its terminal
   cards (`cards`: transaction, card, amount and what is `left` to pay back after the card refunds recorded against
   it). A terminal refund names the card (`card`: the sale card's `transaction_id`; without it, the card a refund of
@@ -468,7 +474,7 @@ needs the `full` scope (it issues documents or moves the cash drawer), as does `
 | POST | `/pos/sessions` | cashier | `{ float, register?, device? }` | `201 Session`; `409 session_open`; `422 register: required \| invalid` once registers are set up |
 | GET | `/pos/sessions/:id` | any (a cashier: its own) | – | `Session` |
 | POST | `/pos/sessions/:id/cash` | its cashier, accountant+ | `{ kind: "in" \| "out", amount, reason }` | `Session`; `409 session_closed` |
-| POST | `/pos/sessions/:id/close` | its cashier, accountant+ | `{ counted, counted_foreign?: { currency, amount }[], note?, override_reason? }` | `Session` with the frozen `report`; `422 counted_foreign.<CUR>: required`; `409 unused_approvals` while a terminal approval is unrecorded (an admin closes anyway with `override_reason`) |
+| POST | `/pos/sessions/:id/close` | its cashier, accountant+ | `{ counted, counted_foreign?: { currency, amount }[], note?, override_reason? }` | `Session` with the frozen `report`; `422 counted_foreign.<CUR>: required`; `409 unused_approvals` while a terminal approval is unrecorded or an operation unanswered (an admin closes anyway with `override_reason`) |
 | GET | `/pos/sessions/:id/report` | any (a cashier: its own) | – | `application/pdf`: X report while open, Z report once closed |
 | POST | `/pos/sales` | cashier | `SaleIn` | `201 Receipt`; `409 no_open_session` |
 | GET | `/pos/sales/:id` | any (a cashier: its sessions' receipts, any sale when it may refund) | – | `Receipt` (`:id` is the invoice or credit note id) |
@@ -479,7 +485,7 @@ needs the `full` scope (it issues documents or moves the cash drawer), as does `
 | POST | `/pos/terminal/refund` | who may refund (open session) | `{ operation, sale_id, amount }` | `TerminalTx` of the refund to the sale's (first) terminal card; `422 amount: out_of_range` (above what is left of that card's payment, or of the sale once every refund, cash and keyed-in card too, is taken off), `409 terminal_refund_open`, `409 not_refundable` (not an issued POS sale) |
 | POST | `/pos/terminal/refund` | cashier, accountant+ (open session) | `{ operation, approval }` | `TerminalTx`: an approval of this session no sale recorded, paid back in full; `409 not_refundable` |
 | POST | `/pos/sessions/:id/void` | accountant+ | `{ seq, reason }` | `{ number, next_receipt }`: the register's next number given up (a dropped offline sale); `409 number_taken \| out_of_order` |
-| POST | `/pos/sales/:id/refund` | cashier if allowed, accountant+ | `RefundIn` | `201 Receipt` of the credit note; `409 not_refundable` for anything but an issued POS sale |
+| POST | `/pos/sales/:id/refund` | cashier if allowed, accountant+ | `RefundIn` | `201 Receipt` of the credit note; `409 not_refundable` for anything but an issued POS sale; `409 terminal_refund_open` when card refunds of the sale a terminal approved and no credit note records already took what this one pays |
 
 ```ts
 type Tender = { method: 'cash' | 'card'; amount: string; currency?: string;   // currency: foreign cash on an AED sale

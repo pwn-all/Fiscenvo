@@ -1217,6 +1217,83 @@ async fn bank_notifications_between_statements() {
     let three: Vec<&Value> = got.iter().filter(|l| l["amount"] == "-3.00").collect();
     assert_eq!(three.len(), 2, "both postings, once each: {got:?}");
     assert!(three.iter().all(|l| l["provisional"] == false), "{got:?}");
+    // Paired under one id, a line pairs with nothing else: a later posting of the same reference and amount (notified,
+    // then its statement, both under its own id) is a line of its own.
+    let same_id = |event: &str, line: &str, amount: &str, reference: &str| {
+        let mut n = notified(event, "ext-aed", day, amount, Some(reference));
+        n["line"]["id"] = json!(line);
+        n
+    };
+    fake.lock().unwrap().queue = vec![same_id("e40", "s40", "-2.00", "R40")];
+    automation(&mut acct).await;
+    fake.lock().unwrap().lines = vec![booked("s40", day, "-2.00", "R40")];
+    acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    fake.lock().unwrap().queue = vec![same_id("e41", "s41", "-2.00", "R40")];
+    automation(&mut acct).await;
+    fake.lock().unwrap().lines = vec![booked("s40", day, "-2.00", "R40"), booked("s41", day, "-2.00", "R40")];
+    acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    let got = lines(&mut ceo).await;
+    let two: Vec<&Value> = got.iter().filter(|l| l["amount"] == "-2.00").collect();
+    assert_eq!(two.len(), 2, "both postings: {got:?}");
+    assert!(two.iter().all(|l| l["provisional"] == false), "{got:?}");
+    // The statement first, its notification (same id) after it, listed behind another posting's of the same reference
+    // and amount: the late one is recorded on its line, the other is a line of its own until its statement.
+    fake.lock().unwrap().lines = vec![booked("s50", day, "-1.50", "R50")];
+    acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    fake.lock().unwrap().queue = vec![same_id("e51", "s51", "-1.50", "R50"), same_id("e50", "s50", "-1.50", "R50")];
+    automation(&mut acct).await;
+    let got = lines(&mut ceo).await;
+    let two: Vec<&Value> = got.iter().filter(|l| l["amount"] == "-1.50").collect();
+    assert_eq!(two.len(), 2, "{got:?}");
+    fake.lock().unwrap().lines = vec![booked("s50", day, "-1.50", "R50"), booked("s51", day, "-1.50", "R50")];
+    acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    let got = lines(&mut ceo).await;
+    let two: Vec<&Value> = got.iter().filter(|l| l["amount"] == "-1.50").collect();
+    assert_eq!(two.len(), 2, "both postings: {got:?}");
+    assert!(two.iter().all(|l| l["provisional"] == false), "{got:?}");
+
+    // --- A notified receipt matched to an invoice; its statement arrives while the match is being undone: the undo
+    // finishes (payment and match go together), and the statement pairs with the line at the next sync -------------
+    let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC",
+        "trn": "100765432100003", "legal_id_type": "TL", "legal_id": "CN-1", "legal_id_authority": "Abu Dhabi DED",
+        "address": { "street": "Khalifa Street", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
+    let draft = json!({ "kind": "invoice", "customer_id": customer, "issue_date": day, "currency": "AED",
+        "payment_means": "10", "transaction_flags": "00000000",
+        "lines": [{ "description": "Shelving", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                    "unit_price": "100", "tax_category": "S" }] });
+    let inv = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    fake.lock().unwrap().queue = vec![notified("e70", "ext-aed", day, "105.00", Some("R70"))];
+    automation(&mut acct).await;
+    let receipt = lines(&mut ceo).await.into_iter().find(|l| l["amount"] == "105.00").unwrap();
+    let receipt = receipt["id"].as_str().unwrap().to_string();
+    let to_invoice = json!({ "links": [{ "kind": "invoice", "id": inv }] });
+    acct.ok("POST", &format!("{base}/bank/transactions/{receipt}/match"), Some(to_invoice)).await;
+    let due =
+        async |b: &mut Browser| b.ok("GET", &format!("{base}/invoices/{inv}"), None).await["totals"]["due"].clone();
+    assert_eq!(due(&mut ceo).await, "0.00");
+    // The undo is held as it takes the payment off (the invoice locked); the statement is read meanwhile.
+    let mut gate = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
+    sqlx::query("SELECT 1 FROM invoices WHERE id = $1::uuid FOR UPDATE").bind(&inv).execute(&mut *gate).await.unwrap();
+    let (mut tab, reset) = (acct.clone(), format!("{base}/bank/transactions/{receipt}/reset"));
+    let resetting = tokio::spawn(async move { tab.call("POST", &reset, None).await });
+    common::wait_behind(&db, holder, 1).await;
+    fake.lock().unwrap().lines = vec![booked("s70", day, "105.00", "R70")];
+    let (status, body) = acct.call("POST", &format!("{feeds}/{id}/sync"), None).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("already_reconciled")), "{body}");
+    gate.commit().await.unwrap();
+    let (status, body) = resetting.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let line = lines(&mut ceo).await.into_iter().find(|l| l["id"] == receipt.as_str()).unwrap();
+    assert_eq!((line["status"].as_str(), due(&mut ceo).await), (Some("unmatched"), json!("105.00")), "{line}");
+    acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    let got = lines(&mut ceo).await;
+    let receipts: Vec<&Value> = got.iter().filter(|l| l["amount"] == "105.00").collect();
+    assert_eq!((receipts.len(), receipts[0]["provisional"].as_bool()), (1, Some(false)), "{got:?}");
+    let matched = receipts[0]["status"] == "matched";
+    assert_eq!(due(&mut ceo).await, if matched { "0.00" } else { "105.00" }, "the line and the invoice agree");
 
     // --- The bridge fails: nothing taken, nothing acknowledged; the next run takes them ----------------
     fake.lock().unwrap().queue = vec![notified("e9", "ext-aed", "2026-12-15", "75.00", Some("R5"))];

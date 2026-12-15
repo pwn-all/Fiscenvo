@@ -480,7 +480,7 @@ struct SubmitIn {
     value_date: Option<String>,
     /// What the member confirmed: `sandbox` (the bank's test environment) or `live`.
     mode: String,
-    /// The unanswered file the member confirmed sending again; unsaid, a new instruction (or the waiting one again).
+    /// The unanswered file the member confirmed sending again (required for it); unsaid, a new instruction.
     file_id: Option<Uuid>,
     /// The bank account (its id at the bank) the confirmation of a new instruction named.
     account: Option<String>,
@@ -532,9 +532,10 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
     if run.status != "approved" {
         return Err(AppError::conflict("not_approved", "Only an approved run that is not paid yet goes to the bank"));
     }
-    // A resend confirmed for a file the bank has since refused (or another one) never becomes a new instruction of
-    // another day or account: that is confirmed on its own.
-    if req.file_id.is_some_and(|id| live.as_ref().map(|f| f.id) != Some(id)) {
+    // What was confirmed is what stands: a resend names the waiting file, a new file names none. A resend confirmed for
+    // a file the bank has since refused (or another one) never becomes a new instruction of another day or account, and
+    // a new file confirmed before another member's file went unanswered never sends that one (its day, its account).
+    if req.file_id != live.as_ref().map(|f| f.id) {
         return Err(file_changed());
     }
     if let Some(mut f) = live {

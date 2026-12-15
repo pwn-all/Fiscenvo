@@ -480,14 +480,21 @@ async fn list_mandates(
     .bind(customer)
     .fetch_all(&st.db)
     .await?;
-    // Whether each collects through the collection account's connection now (`usable`): the invoice offers those only.
-    let r = route(&st, &ctx, &settings(&st, &ctx).await?).await?;
+    // Whether each collects through the collection account's connection now (`usable`), in that account's currency: the
+    // invoice offers those only.
+    let s = settings(&st, &ctx).await?;
+    let r = route(&st, &ctx, &s).await?;
+    let currency = match s.account_id {
+        Some(a) => crate::bank::account_names(&st, &ctx).await?.into_iter().find(|x| x.0 == a).map(|x| x.2),
+        None => None,
+    };
     let today = invoices::today();
     let mut list = Vec::with_capacity(rows.len());
     for row in &rows {
         let m = decode_mandate(&ctx, row)?;
         let mut j = mandate_json(&m);
-        j["collectable"] = json!(r.as_ref().is_some_and(|r| usable(&m, r, today).is_some()));
+        let here = currency.as_deref() == Some(m.data.currency.as_str());
+        j["collectable"] = json!(here && r.as_ref().is_some_and(|r| usable(&m, r, today).is_some()));
         list.push(j);
     }
     Ok(Json(json!(list)))
@@ -902,7 +909,8 @@ async fn collection_json(st: &AppState, ctx: &CompanyCtx, c: &Collection) -> App
         })
         .collect();
     let total: Decimal = c.data.instalments.iter().map(|i| i.amount).sum();
-    let sendable = c.status == "approved" && next.is_some();
+    // Sent only while direct debits are on (`send`).
+    let sendable = c.status == "approved" && next.is_some() && settings(st, ctx).await?.enabled;
     Ok(json!({
         "id": c.id, "invoice_id": c.invoice_id, "mandate_id": c.mandate_id, "status": c.status, "label": c.data.label,
         "currency": c.data.currency, "account_id": c.data.account_id, "total": total, "sandbox": c.data.sandbox,
@@ -1203,14 +1211,25 @@ async fn pause(st: &AppState, ctx: &CompanyCtx, c: &Collection) -> AppResult<()>
 }
 
 /// Lets the invoice's payment reminders go on, unless a member changed the pause since (or it is not this one's).
+/// Another write of the invoice meanwhile is read again: a collection that ends never leaves its reminders paused.
 async fn resume(st: &AppState, ctx: &CompanyCtx, c: &mut Collection) -> AppResult<()> {
     if !c.data.paused {
         return Ok(());
     }
-    let mut s = invoices::load(st, ctx, c.invoice_id).await?;
-    if s.doc.dunning_pause.as_ref().is_some_and(|p| p.until.is_none() && p.reason.as_deref() == Some(PAUSE_REASON)) {
+    for tries in 0.. {
+        let mut s = invoices::load(st, ctx, c.invoice_id).await?;
+        let ours = |p: &DunningPause| p.until.is_none() && p.reason.as_deref() == Some(PAUSE_REASON);
+        if !s.doc.dunning_pause.as_ref().is_some_and(ours) {
+            break;
+        }
         s.doc.dunning_pause = None;
-        invoices::save(st, ctx, &mut s).await?;
+        match invoices::save(st, ctx, &mut s).await {
+            Err(AppError::Api { code: "invoice_changed", .. }) if tries < 3 => continue,
+            done => {
+                done?;
+                break;
+            }
+        }
     }
     c.data.paused = false;
     Ok(())
