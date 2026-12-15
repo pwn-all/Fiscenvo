@@ -33,6 +33,8 @@ struct Fake {
     bills_off: bool,
     /// Everything answers 503.
     down: bool,
+    /// What the next `POST /v1/events` gives (a bank's pushes, as the bridge queued them).
+    events: Vec<Value>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -127,6 +129,9 @@ async fn fake_bridge() -> (String, Shared) {
                     }
                     reply(StatusCode::OK, states(&f, &keys))
                 }
+                "/v1/events" => {
+                    reply(StatusCode::OK, json!({ "events": std::mem::take(&mut f.events), "more": false }))
+                }
                 // Every IBAN belongs to another holder.
                 "/v1/verify_iban" => reply(
                     StatusCode::OK,
@@ -144,7 +149,7 @@ async fn fake_bridge() -> (String, Shared) {
                 Json(json!({ "providers": [
                     { "id": "paybank", "name": "Pay Bank", "country": "AE", "auth": "credentials",
                       "fields": [{ "name": "client_id", "label": "Client id", "secret": false, "required": true }],
-                      "features": ["statements", "payments", "bill_payments", "verify_iban"], "sandbox": true },
+                      "features": ["statements", "payments", "bill_payments", "verify_iban", "events"], "sandbox": true },
                     { "id": "plainbank", "name": "Plain Bank", "country": "AE", "auth": "credentials", "fields": [],
                       "features": ["statements"] }] }))
             }),
@@ -157,7 +162,8 @@ async fn fake_bridge() -> (String, Shared) {
         .route("/v1/bill_payments/status", handle(fake.clone(), "/v1/bill_payments/status"))
         .route("/v1/bill_payments/billers", handle(fake.clone(), "/v1/bill_payments/billers"))
         .route("/v1/bill_payments/inquiry", handle(fake.clone(), "/v1/bill_payments/inquiry"))
-        .route("/v1/verify_iban", handle(fake.clone(), "/v1/verify_iban"));
+        .route("/v1/verify_iban", handle(fake.clone(), "/v1/verify_iban"))
+        .route("/v1/events", handle(fake.clone(), "/v1/events"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -816,4 +822,48 @@ async fn restored_batch_without_its_file_record() {
     let fresh = ceo.ok("POST", &batches, Some(json!({ "account_id": main2, "expense_ids": [bill2] }))).await;
     let sent = ceo.ok("POST", &format!("{batches}/{}/bank-send", id(&fresh)), Some(json!({ "live": false }))).await;
     assert_eq!(sent["status"], "sent", "{sent}");
+}
+
+/// A payment status the bank pushed reaches the app only as an event of its pull, and is counted, never applied: the
+/// batch follows the app's own status query, which the bridge answers from the bank's enquiry. Here the events say
+/// rejected and completed while the bank holds the payment pending: no bill is released to be paid again, nothing is
+/// settled.
+#[tokio::test]
+async fn pushed_payment_statuses_change_nothing() {
+    let Some((db, fake, mut ceo, base, main, _)) = bank_company().await else { return };
+    let (batches, exp) = (format!("{base}/payment-batches"), format!("{base}/expenses"));
+    let g = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper", "GP-9", "300", "15"))).await);
+    let b = id(&ceo.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [g] }))).await);
+    let sent = ceo.ok("POST", &format!("{batches}/{b}/bank-send"), Some(json!({ "live": false }))).await;
+    assert_eq!(sent["bank"]["payments"][0]["status"], "pending", "{sent}");
+    let key = fake.lock().unwrap().held.keys().next().unwrap().clone();
+    let at = "2026-12-15T06:25:30Z";
+    fake.lock().unwrap().events = vec![
+        json!({ "id": "p1", "at": at, "kind": "payment_status", "status": "rejected", "reference": key }),
+        json!({ "id": "p2", "at": at, "kind": "payment_status", "status": "completed", "reference": key }),
+    ];
+    // Not due for a statement: the run only takes the connection's events.
+    sqlx::query("UPDATE bank_feeds SET last_sync_at = now() WHERE company_id = $1::uuid")
+        .bind(base.rsplit('/').next().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert!(fake.lock().unwrap().events.is_empty(), "the events were pulled");
+    let held = ceo.ok("GET", &format!("{batches}/{b}"), None).await;
+    assert_eq!(
+        (
+            held["status"].as_str(),
+            held["bank"]["payments"][0]["status"].as_str(),
+            held["items"].as_array().map(Vec::len)
+        ),
+        (Some("sent"), Some("pending"), Some(1)),
+        "{held}"
+    );
+    let bills = ceo.ok("GET", &format!("{batches}/bills?account_id={main}"), None).await;
+    let row = bills["bills"].as_array().unwrap().iter().find(|r| r["id"] == g.as_str()).cloned();
+    assert!(row.as_ref().is_none_or(|r| r["state"] != "unpaid"), "not released to pay again: {row:?}");
+    // The app's own query: what the bank says.
+    let asked = ceo.ok("POST", &format!("{batches}/{b}/bank-status"), None).await;
+    assert_eq!(asked["bank"]["payments"][0]["status"], "pending", "{asked}");
 }

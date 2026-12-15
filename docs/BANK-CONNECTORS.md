@@ -122,8 +122,10 @@ bridge (`POST /v1/events`), after the statement sync when one is due (and so doe
    push could reach. How the bridge authenticates the bank's calls depends on what the bank offers (a signature,
    mutual TLS, an IP allow-list); until a bank documents one, the bridge's push URL carries a long secret path
    (compared in constant time; any other path is a 404) and what arrives is treated as a hint: a notified line is
-   never booked on its own (above), and a payment status changes no books (they change when the statement line is
-   matched).
+   never booked on its own (above), and a `payment_status` event is only counted. No payment state (a batch's
+   transfers, a WPS file, a direct debit, a virtual account) changes on anything pushed: only on the answer to the
+   app's own status query, which the bridge must answer from the bank's enquiry API, never from a push it kept
+   ([Payments](#payments)).
 
 ## Protocol v1
 
@@ -282,6 +284,11 @@ that does not say is treated as live. Fiscenvo sends these only after its approv
 - **Statuses.** `pending` (the bank has it), `completed`, `rejected` (final; nothing paid; `reason` is the bank's
   code), `not_found` (the bank has nothing under the key: it never arrived, so sending it again is safe). Only a final
   answer may say `rejected`.
+- **From the bank, never from a push.** Every status answer (`…/status` here, and the payroll file, direct debit and
+  virtual account status calls) comes from the bank's own enquiry. A status the bank pushed to the bridge may be
+  forged (a push is authenticated by its URL alone), and the app acts on these answers: a `rejected` opens bills
+  to be paid again, a `completed` ends the checks. A bridge may queue pushes as events (`payment_status`), which the
+  app only counts.
 - **No answer** (a timeout, a 5xx, `provider_unavailable`) means the instruction may have arrived: Fiscenvo keeps it
   from every other way of paying and asks for its status, or sends it again with the same keys. Any other error means
   nothing was sent.
