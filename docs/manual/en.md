@@ -1081,8 +1081,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   offers one payment or monthly instalments that cover the full balance within the mandate’s limits. If no split
   fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
   **Send to the bank** and confirms (the confirmation says **Sandbox**, no real money, or **Live**). A paid debit is
-  recorded on the invoice and its bank line matches it; a debit returned unpaid leaves the invoice open and its
-  reminders go on. Sending again never collects twice.
+  recorded on the invoice and its bank line matches it; a debit returned unpaid, or a send the bank refused before
+  taking it, leaves the invoice open and its reminders go on. Sending again never collects twice.
 - **A virtual account per customer.** When your bank connection offers virtual accounts (Bank page → Bank feeds),
   an owner or admin opens one on the customer's **Statement of account** tab: choose the bank account the payments
   arrive in, check whether it says **Sandbox** (test data) or **Live**, and confirm. Once the bank has opened it, its

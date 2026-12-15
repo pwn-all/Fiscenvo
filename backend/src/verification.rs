@@ -1003,9 +1003,6 @@ async fn put_policy(
     Input(mut p): Input<Policy>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    if p.iban_checks_off.is_none() {
-        p.iban_checks_off = load_policy(&st, &ctx).await?.and_then(|o| o.iban_checks_off);
-    }
     let mut e = Errors::default();
     e.opt_text("responsibilities", &p.responsibilities, 8000);
     e.opt("adopted_on", &p.adopted_on, |d| v::parse_date(d).is_some(), "invalid_date");
@@ -1018,24 +1015,40 @@ async fn put_policy(
         }
     }
     e.finish()?;
-    save_policy(&st, &ctx, &p).await?;
+    let p = save_policy(&st, &ctx, |old| {
+        p.iban_checks_off = p.iban_checks_off.or(old.iban_checks_off);
+        p
+    })
+    .await?;
     ctx.audit(&st.db, "verification.policy_updated", json!({})).await;
     Ok(Json(policy_json(&st, &ctx, Some(p)).await?))
 }
 
-async fn save_policy(st: &AppState, ctx: &CompanyCtx, p: &Policy) -> AppResult<()> {
+/// Writes `change` of the stored policy, read under the same lock: an edit of the IBAN-check switch and one of the
+/// rest, saved at once, never undo each other.
+async fn save_policy(st: &AppState, ctx: &CompanyCtx, change: impl FnOnce(Policy) -> Policy) -> AppResult<Policy> {
     let mut tx = ctx.begin(&st.db).await?;
-    crate::revisions::track(&mut tx, ctx, "supplier_check_settings", ctx.id, p).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("supplier_check_settings:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM supplier_check_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let old = data.map(|d| open_doc(&ctx.dek, "supplier_check_settings", ctx.id, &d)).transpose()?;
+    let p = change(old.unwrap_or_default());
+    crate::revisions::track(&mut tx, ctx, "supplier_check_settings", ctx.id, &p).await?;
     sqlx::query(
         "INSERT INTO supplier_check_settings (company_id, data) VALUES ($1, $2) \
          ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
     )
     .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "supplier_check_settings", ctx.id, p))
+    .bind(seal_doc(&ctx.dek, "supplier_check_settings", ctx.id, &p))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(p)
 }
 
 #[derive(Deserialize)]
@@ -1052,9 +1065,7 @@ async fn put_iban_checks(
     Input(req): Input<IbanChecksIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let mut p = load_policy(&st, &ctx).await?.unwrap_or_default();
-    p.iban_checks_off = Some(req.off);
-    save_policy(&st, &ctx, &p).await?;
+    let p = save_policy(&st, &ctx, |p| Policy { iban_checks_off: Some(req.off), ..p }).await?;
     ctx.audit(&st.db, "verification.iban_checks_updated", json!({ "off": req.off })).await;
     Ok(Json(policy_json(&st, &ctx, Some(p)).await?))
 }

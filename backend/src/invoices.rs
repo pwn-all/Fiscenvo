@@ -3587,7 +3587,14 @@ async fn add_payment(
 
 /// Records a manual payment (used by the API and the AI agent).
 pub async fn record_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: PaymentIn) -> AppResult<Stored> {
-    let (s, stale) = record_payment_replacing(st, ctx, id, req, None).await?;
+    ctx.require(Role::Accountant)?;
+    record_payment_on(st, ctx, load(st, ctx, id).await?, req).await
+}
+
+/// `record_payment` on the version `s` the caller loaded and checked: 409 `invoice_changed` if the invoice changed
+/// since, so a check of its payments still holds when the payment is written.
+pub async fn record_payment_on(st: &AppState, ctx: &CompanyCtx, s: Stored, req: PaymentIn) -> AppResult<Stored> {
+    let (s, stale) = record_payment_to(st, ctx, s, req, None).await?;
     crate::payments::switch_off(st, ctx, stale).await;
     Ok(s)
 }
@@ -3603,7 +3610,18 @@ pub async fn record_payment_replacing(
     replacing: Option<Uuid>,
 ) -> AppResult<(Stored, Option<String>)> {
     ctx.require(Role::Accountant)?;
-    let mut s = load(st, ctx, id).await?;
+    record_payment_to(st, ctx, load(st, ctx, id).await?, req, replacing).await
+}
+
+async fn record_payment_to(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut s: Stored,
+    req: PaymentIn,
+    replacing: Option<Uuid>,
+) -> AppResult<(Stored, Option<String>)> {
+    ctx.require(Role::Accountant)?;
+    let id = s.id;
     if let Some(cid) = s.doc.input.customer_id {
         crate::sanctions::hold_customer(st, ctx, cid).await?;
     }
