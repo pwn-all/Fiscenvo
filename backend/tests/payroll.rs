@@ -1706,6 +1706,7 @@ async fn a_leavers_last_month_is_paid_once() {
         ceo.ok("POST", &p("employees"), Some(person("Sara", "302", "IN", "2024-01-01", "4000", "2000", None))).await;
     let settle = |e: &Value, days: u32| json!({ "employee_id": e["id"], "last_day": "2026-04-15", "reason": "resignation", "leave_days": "0", "salary_days": days });
     let april = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-04" }))).await;
+    let may = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-05" }))).await;
     // A partial settlement for a mid-month joiner leaves only the earlier five days on payroll.
     let ali =
         ceo.ok("POST", &p("employees"), Some(person("Ali", "303", "IN", "2026-04-06", "4000", "2000", None))).await;
@@ -1722,6 +1723,10 @@ async fn a_leavers_last_month_is_paid_once() {
     let (status, err) =
         ceo.call("POST", &p(&format!("payroll/runs/{}/approve", april["id"].as_str().unwrap())), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("salary_paid_by_settlement")), "{err}");
+    // A later month's draft is stale too, even though its salary dates never intersect April's.
+    let (status, err) =
+        ceo.call("POST", &p(&format!("payroll/runs/{}/approve", may["id"].as_str().unwrap())), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("salary_paid_by_settlement")));
     // Sara's draft settlement would pay her 15 days too; April's run, made again, leaves Rami out and pays her.
     let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&sara, 15))).await;
     assert!(

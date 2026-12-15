@@ -195,7 +195,9 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   covered them first, recreate the overlapping regular draft (`409 salary_paid_by_settlement`).
   The new run excludes the final days already covered. For a leaver earning AED 6,000 through 15 April,
   a settlement covering 15 days pays AED 3,000 and leaves the employee off April payroll. A settlement
-  covering only five days leaves the earlier ten on payroll.
+  covering only five days leaves the earlier ten on payroll. Approval also checks service dates across
+  months. Recreate a draft if an employee left earlier or their joining date moved past the start of the line.
+  A settlement cannot precede a later month of approved salary.
 - In the SIF the entitlements are variable pay, the salary days fixed pay; the file has one EDR line.
 - **Postings** on the last working day: Dr 2300 what the provision held for the employee, Dr (or Cr) 6310 the
   difference with the gratuity owed, Dr 6300 leave, notice and salary pay, Dr 6400 the ticket, Cr 1460 the loans

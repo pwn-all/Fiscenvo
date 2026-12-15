@@ -183,7 +183,7 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
         return Err(AppError::field("deductions", "exceeds_pay"));
     }
     let data = RunData { lines: vec![line], settlement: Some(s), ..Default::default() };
-    if runs.iter().any(|r| r.month == first && r.status != "draft" && super::overlaps_salary(r, &data)) {
+    if runs.iter().any(|r| r.status != "draft" && super::overlaps_salary(r, &data)) {
         return Err(AppError::field("salary_days", "paid_by_run"));
     }
     let run_id = Uuid::now_v7();
