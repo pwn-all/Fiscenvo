@@ -2055,34 +2055,42 @@ fn oldest_loss(input: &corporate_tax::Input) -> Option<Date> {
     input.losses.iter().filter(|l| l.amount > Decimal::ZERO).map(|l| l.origin_end).min()
 }
 
+/// The end of the period the oldest R&D credit carried in arose in; with all of them used, the last claim's: a credit
+/// a disclosure restores later must not pass a period whose ownership changed (MD 24/2026 Art. 5(1)).
 fn oldest_credit(input: &corporate_tax::Input) -> Option<Date> {
-    input.rd_carried.credits.iter().map(|b| b.origin_end).min()
+    let carried = &input.rd_carried;
+    carried.credits.iter().map(|b| b.origin_end).min().or_else(|| carried.last_claim.as_ref().map(|c| c.end))
 }
 
 /// The extra Payable Tax (Executive Regulation of the Tax Procedures Law, Art. 10(1)) of an error raising the Taxable
-/// Income of the filed Corporate Tax return starting `start` (its `figures`) by `increase`: its tax on the increase
+/// Income of the filed Corporate Tax return of period `p` (its `figures`) by `increase`: its tax on the increase
 /// (losses carried forward are not applied again: the larger impact), less the credits it had left (foreign tax, R&D
-/// carried), plus the R&D credit later filed returns then used beyond what is left (their tax rises by as much).
+/// carried: those that reach it now, `ct_carried_in`, when a disclosure of an earlier return changed them), plus the R&D
+/// credit later filed returns then used beyond what is left (their tax rises by as much).
 async fn ct_error_impact(
     st: &AppState,
     ctx: &CompanyCtx,
-    start: Date,
+    p: Period,
     figures: &Value,
     increase: Decimal,
 ) -> AppResult<Decimal> {
     let Ok(mut r) = corporate_tax::Result::deserialize(&figures["ct_result"]) else {
         return Ok(round2(increase * corporate_tax::RATE));
     };
+    let sources: Vec<corporate_tax::ForeignSource> =
+        serde_json::from_value(figures["inputs"]["foreign_tax"].clone()).unwrap_or_default();
+    // What the earlier disclosure left the return short of is that disclosure's matter (`rd_overused`), not this error's.
+    if let Some((_, rd)) = ct_carried_in(st, ctx, p.start).await? {
+        corporate_tax::rd_rebase(&mut r, &rd, p.end);
+        corporate_tax::resettle(&mut r, sources.clone());
+    }
     let filed = r.payable;
     r.tax = round2((r.tax + corporate_tax::tax_impact(&r, increase)).max(Decimal::ZERO));
     r.taxable_income += increase;
-    corporate_tax::resettle(
-        &mut r,
-        serde_json::from_value(figures["inputs"]["foreign_tax"].clone()).unwrap_or_default(),
-    );
+    corporate_tax::resettle(&mut r, sources);
     let after = json!({ "ct_result": r });
     let later: Decimal =
-        crate::disclosures::rd_overused(st, ctx, start, &after, None).await?.iter().map(|(_, a)| *a).sum();
+        crate::disclosures::rd_overused(st, ctx, p.start, &after, None).await?.iter().map(|(_, a)| *a).sum();
     Ok(round2(r.payable - filed + later))
 }
 
@@ -2094,6 +2102,14 @@ fn rd_claim(input: &mut corporate_tax::Input, carried: &corporate_tax::RdCarry, 
     let (kept, dropped) = std::mem::take(&mut c.projects).into_iter().partition(|p| approved.contains(&p.project_id));
     c.projects = kept;
     dropped.iter().map(|p: &corporate_tax::RdSpend| p.project_id.to_string()).collect()
+}
+
+/// The approved figures later periods carry a Corporate Tax return's pools from: none for one approved with an R&D claim
+/// but neither sent nor filed by its due date, which the FTA no longer considers (CD 215/2025 Art. 9(3)): worked out
+/// again as an open return is, its claim is late unless the FTA accepted it.
+fn carried_from(past: &Ctx) -> Option<&Value> {
+    let late = past.status == "approved" && rd_claim_in_time(past, today()).is_err();
+    past.data.approved.as_ref().filter(|_| !late).map(|a| &a.figures)
 }
 
 /// A Corporate Tax result from a return's approved figures (or a disclosure's). One kept before `continuity_failed` was
@@ -2116,14 +2132,32 @@ pub(crate) async fn ct_carried_in(
     ctx: &CompanyCtx,
     start: Date,
 ) -> AppResult<Option<(Vec<corporate_tax::LossBlock>, corporate_tax::RdCarry)>> {
+    ct_carried_with(st, ctx, &ct_disclosed(st, ctx, None).await?, start).await
+}
+
+/// The figures of the submitted Corporate Tax disclosures by period, the last one of each (but `except`).
+pub(crate) async fn ct_disclosed(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    except: Option<Uuid>,
+) -> AppResult<BTreeMap<Date, Value>> {
     // In submission order: the last one of a period wins.
-    let corrected: BTreeMap<Date, Value> = crate::disclosures::load_all(st, ctx)
+    Ok(crate::disclosures::load_all(st, ctx)
         .await?
         .into_iter()
-        .filter(|d| d.kind == "ct" && d.status == "submitted" && d.period_start < start)
+        .filter(|d| d.kind == "ct" && d.status == "submitted" && Some(d.id) != except)
         .filter_map(|d| Some((d.period_start, d.data.figures?)))
-        .collect();
-    let Some((first, r)) = corrected.iter().next().and_then(|(p, f)| Some((*p, ct_result(f)?))) else {
+        .collect())
+}
+
+/// `ct_carried_in` from the disclosures' figures `corrected` (`ct_disclosed`, with one not submitted yet among them).
+pub(crate) async fn ct_carried_with(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    corrected: &BTreeMap<Date, Value>,
+    start: Date,
+) -> AppResult<Option<(Vec<corporate_tax::LossBlock>, corporate_tax::RdCarry)>> {
+    let Some((first, r)) = corrected.range(..start).next().and_then(|(p, f)| Some((*p, ct_result(f)?))) else {
         return Ok(None);
     };
     let s = require_settings(st, ctx).await?;
@@ -2131,7 +2165,7 @@ pub(crate) async fn ct_carried_in(
     while let Some(next) = q.end.next_day().filter(|d| *d < start) {
         q = ct_period(&s, next);
         let past = load(st, ctx, "ct", q).await?;
-        let figures = corrected.get(&q.start).or(past.data.approved.as_ref().map(|a| &a.figures));
+        let figures = corrected.get(&q.start).or(carried_from(&past));
         let Some(r) = figures.and_then(ct_result) else {
             let profile = corporate_tax::load_profile(st, ctx).await?;
             let books = ledger::Books::load(st, ctx).await?;
@@ -2143,7 +2177,7 @@ pub(crate) async fn ct_carried_in(
                 .collect();
             let derived = qfzp_postings(&profile, &books);
             let all = (&s, &profile, &books, &derived);
-            let r = Box::pin(ct_replay(st, ctx, all, &corrected, &rd_projects, start)).await?;
+            let r = Box::pin(ct_replay(st, ctx, all, corrected, &rd_projects, start)).await?;
             return Ok(Some((r.losses, r.rd)));
         };
         carry = corporate_tax::losses_through(&r, &carry, q.end).0;
@@ -2237,7 +2271,8 @@ struct Replay {
 
 /// Every Tax Period before `before`, oldest first, back to the first one (none before CT started): a loss is kept
 /// however old (Art. 37), and the revenue of each counts for Small Business Relief. An approved or filed one (or one a
-/// submitted disclosure corrected, `corrected`) carries its snapshot's pools forward; the others are worked out again
+/// submitted disclosure corrected, `corrected`) carries its snapshot's pools forward (`carried_from`: not one whose R&D
+/// claim was not sent by its due date); the others are worked out again
 /// as their own return works them out (`ct_figures`): from the books (`derived`: a Qualifying Free Zone Person's
 /// postings by basis), with their errors of earlier periods, their transfer pricing adjustments from their documents and
 /// a Qualifying Free Zone Person's 0%/9% tax.
@@ -2272,7 +2307,7 @@ async fn ct_replay(
     for (i, q) in earlier.iter().enumerate() {
         let q = *q;
         let past = load(st, ctx, "ct", q).await?;
-        let approved = past.data.approved.as_ref().map(|a| &a.figures);
+        let approved = carried_from(&past);
         let snapshot = corrected.get(&q.start).or(approved).and_then(ct_result);
         let filed = snapshot.is_some();
         let mut failure = None;
@@ -2374,12 +2409,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let postings = |b: corporate_tax::Basis| &derived[usize::from(b == corporate_tax::Basis::Cash)];
     // Submitted disclosures supersede the computation for carry-forward only. Approved and
     // filed returns continue to display exactly what was approved.
-    let corrected: BTreeMap<_, _> = crate::disclosures::load_all(st, ctx)
-        .await?
-        .into_iter()
-        .filter(|d| d.kind == "ct" && d.status == "submitted")
-        .filter_map(|d| Some((d.period_start, d.data.figures?)))
-        .collect();
+    let corrected = ct_disclosed(st, ctx, None).await?;
     let Replay { earlier, losses, prior, interest, rd, mut failed, losses_changed } =
         Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
             .await?;
@@ -2405,7 +2435,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         };
         let result = earlier.as_ref().and_then(|a| corporate_tax::Result::deserialize(&a["ct_result"]).ok());
         let impact = match (start, &earlier, &result) {
-            (Some(d), Some(figures), Some(_)) => ct_error_impact(st, ctx, d, figures, *increase).await?,
+            (Some(d), Some(figures), Some(_)) => ct_error_impact(st, ctx, ct_period(&s, d), figures, *increase).await?,
             _ => round2(*increase * corporate_tax::RATE), // not filed here: the full rate, the safe side
         };
         if impact > CORRECTION_LIMIT {
@@ -2443,12 +2473,14 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // stands (the same business may have carried on, Art. 39(1)(b)), and a data check points at the register.
     let mut register_disagrees = false;
     let rd_dropped = rd_claim(&mut input, &rd, &rd_projects);
-    if f.status != "filed" && f.status != "approved" {
+    // Approved, sent to the integrator or filed, the return keeps what it was approved with (`render`'s frozen ones).
+    let open = !["approved", "submitted", "filed"].contains(&f.status.as_str());
+    if open {
         // The claim goes with the return, submitted today at the earliest (CD 215/2025 Art. 9(3)).
         input.rd_late = today() > f.period.due;
     }
     // A listed company's losses and credits are not tested (Art. 39(3)): the register is not read.
-    if f.status != "filed" && f.status != "approved" && !profile.listed {
+    if open && !profile.listed {
         if let Some(keep) = register_continuity(st, ctx, &s, &f.data.ct, oldest_credit(&input), input.end).await? {
             input.rd_continuity = keep;
             from_register = true;
