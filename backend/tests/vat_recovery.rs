@@ -1612,11 +1612,50 @@ async fn an_unpaid_bills_residual_input_tax_is_taken_back_as_recovered() {
     let (status, _) = b.call("POST", &format!("{base}/expenses/{bill}/payments"), Some(early)).await;
     assert_eq!(status, StatusCode::CONFLICT, "a September payment would change the filed October reduction");
     let body = json!({ "date": "2028-01-15", "amount": "1050", "method": "bank_transfer" });
-    b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(body)).await;
+    let paid = b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(body)).await;
+    // The bill shows the changes the returns report.
+    let listed = b.ok("GET", &format!("{base}/expenses"), None).await;
+    let listed = listed.as_array().unwrap().iter().find(|e| e["id"] == bill.as_str()).unwrap().clone();
+    let read = b.ok("GET", &format!("{base}/expenses/{bill}"), None).await;
+    for e in [&paid, &listed, &read] {
+        let changes: Vec<_> = e["input_vat_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["date"].as_str().unwrap().to_string(), n(&c["box9"])))
+            .collect();
+        assert_eq!(changes, [("2027-10-01".into(), "-25".into()), ("2028-01-15".into(), "25".into())]);
+    }
     let q1 = b.ok("GET", &format!("{base}/filings/vat/2028-01-01"), None).await;
     assert_eq!(vat_box(&q1, "9").2, "25", "{}", q1["vat"]["input_vat"]);
     assert_eq!(balance(&mut b, &base, "1310", "2028-01-15").await, Decimal::ZERO);
     assert_eq!(q1["vat_accounts"]["ok"], true, "{}", q1["vat_accounts"]);
+}
+
+/// B041 for residual input tax: a bill of AED 120,000 to be paid in cash recovers none of its 6,000 residual VAT in Q1;
+/// paid by bank in April, Q2 recovers what Q1's 50% gives it (3,000), as a bill's direct input tax is recovered then.
+#[tokio::test]
+async fn a_cash_blocked_residual_bill_paid_by_bank_recovers_its_share() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    post(&mut b, &base, purchase("2027-01-05", "1000", "50", "taxable", json!({}))).await;
+    post(&mut b, &base, purchase("2027-01-06", "1000", "50", "exempt", json!({}))).await;
+    let extra = json!({ "document_number": "R-C", "due_date": "2027-03-31", "intended_payment_method": "cash" });
+    let bill = post(&mut b, &base, purchase("2027-01-10", "120000", "6000", "residual", extra)).await;
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert_eq!(vat_box(&q1, "9").1, "50", "{}", q1["vat"]["recovery"]);
+    approve_and_file(&mut b, &base, "2027-01-01").await;
+    let body = json!({ "date": "2027-04-05", "amount": "126000", "method": "bank_transfer" });
+    let paid = b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(body)).await;
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2027-04-01"), None).await;
+    assert_eq!(vat_box(&q2, "9").2, "3000", "{}", q2["vat"]["input_vat"]);
+    assert_eq!(q2["vat_accounts"]["ok"], true, "{}", q2["vat_accounts"]);
+    assert_eq!(balance(&mut b, &base, "1300", "2027-04-05").await, dec("3050"));
+    let change = &paid["input_vat_changes"][0];
+    assert_eq!(
+        (change["date"].as_str(), change["reason"].as_str(), n(&change["box9"])),
+        (Some("2027-04-05"), Some("cash"), "3000".into())
+    );
 }
 
 /// B041: a supply dated from 1 January 2027 whose VAT-exclusive value paid, or to be paid, in cash is above AED

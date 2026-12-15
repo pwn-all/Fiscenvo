@@ -303,7 +303,7 @@
 		code.startsWith('input_tax_') ||
 		code.startsWith('cash_') ||
 		['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'input_tax_recovered_late'].includes(code)
-			? `/c/${source(id)}/expenses?open=${id}`
+			? `/c/${source(id)}/expenses${id === '6' ? '' : `?open=${id}`}` // box 6 itself: customs reported imports none of the purchases has
 			: code.startsWith('bank_income')
 				? `/c/${source(id)}/bank`
 				: code.startsWith('correction_')

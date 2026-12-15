@@ -228,6 +228,10 @@ async fn bills_left_unpaid_and_cash_above_the_limit() {
     let mut residual = bill("GS-3", "2027-02-02", "1000", "50", "2027-03-01");
     residual["attribution"] = json!("residual");
     let c = id(&u.post(&p("expenses"), residual).await);
+    // A residual bill of 120,000 to be paid in cash recovers none of its 6,000 in February (Art. 54(3)).
+    let mut in_cash = bill("GS-4", "2027-02-03", "120000", "6000", "2027-03-31");
+    (in_cash["attribution"], in_cash["intended_payment_method"]) = (json!("residual"), json!("cash"));
+    let cash_bill = id(&u.post(&p("expenses"), in_cash).await);
     let feb = check_vat(u, &base, "2027-02-01", "2027-02-28", "February").await;
     assert_eq!(vat_box(&feb, "9").1, dec("75"));
 
@@ -242,7 +246,10 @@ async fn bills_left_unpaid_and_cash_above_the_limit() {
     let sept = check_vat(u, &base, "2027-09-01", "2027-09-30", "September").await;
     assert_eq!(vat_box(&sept, "9").2, dec("-25"));
     // October. Bank transfers and a loan disbursed directly to the supplier all restore input VAT.
-    for (bill, amount, day) in [(&a, "10500", "2027-10-12"), (&c, "1050", "2027-10-21")] {
+    // GS-4 paid by bank: February's 50% of its 6,000 is recovered on the day.
+    for (bill, amount, day) in
+        [(&a, "10500", "2027-10-12"), (&c, "1050", "2027-10-21"), (&cash_bill, "126000", "2027-10-22")]
+    {
         let pay = json!({ "date": day, "amount": amount, "method": "bank_transfer", "reference": "TT" });
         u.post(&p(&format!("expenses/{bill}/payments")), pay).await;
     }
@@ -263,5 +270,5 @@ async fn bills_left_unpaid_and_cash_above_the_limit() {
     let t = check_books(u, &base, "2027-10-31", "October", Expect::default()).await;
     assert_eq!((t.get("1310"), t.get("2000"), t.get("2610")), (Decimal::ZERO, Decimal::ZERO, dec("-2100")));
     let f = check_vat(u, &base, "2027-10-01", "2027-10-31", "October").await;
-    assert_eq!(vat_box(&f, "9").2, dec("625"));
+    assert_eq!(vat_box(&f, "9").2, dec("3625"));
 }

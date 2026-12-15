@@ -1438,8 +1438,9 @@ holding the first day after those six months, and recovers it in the return of t
 Regulation Art. 54(2)). When a supplier tells you it wrote a bill off as a bad debt, open the bill and, under
 **Payments → Input VAT**, choose **Record the supplier's bad-debt notice** with the notice's date and the amount
 written off: its input VAT is taken back in that return and recovered when you pay (Decree-Law Art. 64(2)). The
-bill lists changes to directly recoverable VAT by date. For purchases used for both taxable and exempt supplies,
-check the VAT return for the adjustment to residual VAT. It uses the percentage recovered in the original period.
+bill lists these changes by date. For purchases used for both taxable and exempt supplies (residual VAT), they use
+what the original period recovered. A bill to be paid in cash that you then pay by bank recovers its residual VAT at
+that period's percentage in the return of the payment.
 Fiscenvo calculates these changes from the bill's due date and payments, so keep them
 up to date ([TAX-FILING.md](../TAX-FILING.md#unpaid-bills-and-cash-payments)).
 
@@ -1647,17 +1648,19 @@ booked to 2100 against box 12 and the input VAT booked to 1300 against box 13. F
 in another period (a date of supply in an earlier period; on the cash basis, sales and purchases not paid yet).
 **Reconciled** means nothing is left unexplained; otherwise check the period's documents.
 
-**Corrections of earlier returns.** An error in a return already filed that raises its payable tax by AED
-10,000 or less is corrected in the first return not yet due when you find it. Under **Corrections of earlier
-returns** choose **Add a correction** and enter the first day of the return corrected, the box, the day you found
+**Corrections of earlier returns.** An error in a return already filed that changes its payable tax by AED
+10,000 or less, either way, is corrected in the first return not yet due when you find it. Under **Corrections of
+earlier returns** choose **Add a correction** and enter the first day of the return corrected (another day of it is
+refused: the corrections of one return are added up), the box, the day you found
 the error (optional), the net amount and the VAT of the correction (both negative to reduce), and what was wrong.
 The amounts go into the box's Amount and VAT columns, as the FTA's returns guide asks; the FTA Audit File codes them
 `OA` (output figures) or `IA` (boxes 9 and 10). The data checks route each period's corrections as the law does:
 
 - more than AED 10,000 of extra payable tax: a voluntary disclosure within 20 business days, not this return;
+- more than AED 10,000 less payable tax: not this return either; a voluntary disclosure is the way to claim it;
 - supplies moved between emirates, or zero-rated or exempt supplies corrected, with no tax difference: a voluntary
   disclosure too (FTA Decision 8/2024);
-- a lower tax: a voluntary disclosure is optional (information);
+- a lower tax of AED 10,000 or less: this return takes it, a voluntary disclosure is optional (information);
 - found while an earlier return was not due yet: it belongs in that return.
 
 The return cannot be approved while a correction needs a voluntary disclosure: remove it and disclose it on
