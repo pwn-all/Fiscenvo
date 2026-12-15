@@ -143,6 +143,9 @@ pub(crate) struct TxData {
     /// The marketplace payout this line is (categorised to 1160 Marketplace clearing, docs/MARKETPLACES.md).
     #[serde(skip_serializing_if = "Option::is_none")]
     payout: Option<Uuid>,
+    /// Other statement line of a matched transfer. Older categorisations have no explicit pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_peer: Option<Uuid>,
     /// AED per unit of a foreign-currency account when the line was categorised: its posting keeps it
     /// when the account's rate is changed later.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2276,6 +2279,7 @@ fn tx_json(t: &Tx) -> Value {
         "id": t.id, "account_id": t.account_id, "import_id": t.import_id, "date": t.date.to_string(),
         "amount": t.data.amount, "description": t.data.description, "reference": t.data.reference,
         "counterparty": t.data.counterparty, "balance": t.data.balance, "status": t.data.status(),
+        "transfer_peer": t.data.transfer_peer,
         "links": t.data.links, "account": t.data.account, "by": t.data.by, "note": t.data.note, "vat": t.data.vat,
         "splits": t.data.splits, "difference": t.data.difference, "manual": t.data.manual, "facility": t.data.facility,
         "einvoice_reason": t.data.einvoice_reason, "dims": t.data.dims, "provisional": t.provisional,
@@ -3938,6 +3942,16 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
             return Err(AppError::conflict("already_reconciled", "This line was just reconciled elsewhere; reload it"));
         }
         let from = t.data.status();
+        let mut peer = if let Some(id) = t.data.transfer_peer.take() {
+            let mut other = load_tx(st, ctx, id).await?;
+            reconcilable(st, ctx, &other).await?;
+            if other.data.transfer_peer.take() != Some(t.id) {
+                return Err(AppError::conflict("already_reconciled", "The counterpart changed. Reload the statement"));
+            }
+            Some(other)
+        } else {
+            None
+        };
         undo_links(st, ctx, t.id, &t.data.links).await?;
         undone = std::mem::take(&mut t.data.links);
         t.data = TxData {
@@ -3958,7 +3972,11 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
         };
         // A payment to the FTA this line recorded goes with its categorisation.
         let mut tx = ctx.begin(&st.db).await?;
-        save_line(&mut tx, ctx, t, from).await?;
+        if let Some(o) = peer.as_mut() {
+            save_pair(&mut tx, ctx, t, from, o, "categorised").await?;
+        } else {
+            save_line(&mut tx, ctx, t, from).await?;
+        }
         crate::tax_account::link_bank_line(&mut tx, ctx, t.id, None).await?;
         tx.commit().await?;
         Ok(())
@@ -4009,31 +4027,63 @@ async fn match_payout(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountDa
     done
 }
 
-/// A transfer between two of the company's own accounts (`transfer`, B062: a payment provider's payout leaving its
-/// clearing account and arriving in the bank): each line is categorised to the other's account, so it posts once
-/// (`build_postings` pairs the legs). The other line is categorised too while it waits; undoing either line frees it.
+/// Both versions are checked in one transaction. Take the rows in a stable order even if
+/// another member matches or undoes the same transfer from the other statement.
+async fn save_pair(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    from: &str,
+    o: &mut Tx,
+    other_from: &str,
+) -> AppResult<()> {
+    if t.id < o.id {
+        save_line(db, ctx, t, from).await?;
+        save_line(db, ctx, o, other_from).await
+    } else {
+        save_line(db, ctx, o, other_from).await?;
+        save_line(db, ctx, t, from).await
+    }
+}
+
+/// A transfer between two of the company's accounts. Preserve the rate already booked on a
+/// categorised counterpart. The difference on arrival is a realised exchange gain or loss.
 async fn match_transfer(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountData, other: Uuid) -> AppResult<()> {
     require_open(t)?;
     let mut o = load_tx(st, ctx, other).await.map_err(|_| AppError::field("links", "invalid"))?;
     let oa = load_account(st, ctx, o.account_id).await?;
-    let mirrors = round2(o.data.amount * oa.rate()) == -round2(t.data.amount * a.rate());
-    let waits = o.data.status() == "unmatched";
+    let from = o.data.status();
+    let waits = from == "unmatched";
+    let incoming = -round2(t.data.amount * a.rate());
     if o.account_id == t.account_id
-        || !mirrors
+        || (round2(o.data.amount * oa.rate()) != incoming && round2(o.data.amount * o.rate(&oa)) != incoming)
         || (t.date - o.date).whole_days().abs() > 5
         || !(waits || o.data.account.as_deref() == Some(a.ledger_code.as_str()))
     {
         return Err(AppError::field("links", "invalid"));
     }
-    categorise_tx(st, ctx, t, one(&oa.ledger_code, None), None, None, None, None, false).await?;
-    if waits
-        && let Err(e) = categorise_tx(st, ctx, &mut o, one(&a.ledger_code, None), None, None, None, None, false).await
-    {
-        // The other leg went elsewhere meanwhile: this one is not a transfer then.
-        if let Err(undo) = reset_tx(st, ctx, t).await {
-            tracing::warn!("bank: line {} stays categorised to {} (undo it): {undo:?}", t.id, oa.ledger_code);
+    reconcilable(st, ctx, &o).await?;
+    if !waits {
+        let accounts = load_accounts(st, ctx).await?.into_iter().collect();
+        let lines = load_txs(st, ctx, None, Some("categorised")).await?;
+        if o.data.transfer_peer.is_some() || transfer_pairs(&accounts, &lines).contains_key(&o.id) {
+            return Err(AppError::conflict("already_reconciled", "This transfer already has a counterpart"));
         }
-        return Err(e);
+    }
+    t.data.account = Some(oa.ledger_code.clone());
+    t.data.rate = (a.currency != AED).then(|| a.rate());
+    if waits {
+        o.data.account = Some(a.ledger_code.clone());
+        o.data.rate = (oa.currency != AED).then(|| oa.rate());
+    }
+    (t.data.transfer_peer, o.data.transfer_peer) = (Some(o.id), Some(t.id));
+    let mut tx = ctx.begin(&st.db).await?;
+    save_pair(&mut tx, ctx, t, "unmatched", &mut o, from).await?;
+    tx.commit().await?;
+    for line in [&*t, &o] {
+        let details =
+            json!({"transaction_id":line.id,"account":line.data.account,"transfer_peer":line.data.transfer_peer});
+        ctx.audit(&st.db, "bank.categorised", details).await;
     }
     Ok(())
 }
@@ -4232,7 +4282,7 @@ async fn categorise_tx(
     // Moving a payout's line elsewhere unmatches the payout.
     need_areas(ctx, t.data.payout.filter(|_| !single || code != acct::MARKETPLACE).map(|_| "payout"))?;
     reconcilable(st, ctx, t).await?;
-    if !matches!(t.data.status(), "unmatched" | "categorised") {
+    if t.data.transfer_peer.is_some() || !matches!(t.data.status(), "unmatched" | "categorised") {
         return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));
     }
     if note.as_ref().is_some_and(|n| n.chars().count() > 500) {
@@ -5418,9 +5468,43 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>
     Ok(build_postings(&accounts, &txs))
 }
 
-fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Posting> {
+/// Match each bank credit to at most one debit. An explicit match survives later changes to
+/// exchange rates and takes precedence over the historical estimate for separately categorised lines.
+fn transfer_pairs<'a>(accounts: &HashMap<Uuid, AccountData>, txs: &'a [Tx]) -> HashMap<Uuid, &'a Tx> {
     let own: HashMap<&str, Uuid> = accounts.iter().map(|(id, a)| (a.ledger_code.as_str(), *id)).collect();
-    let mut paired: HashSet<Uuid> = HashSet::new();
+    let mut pairs = HashMap::new();
+    for received in txs.iter().filter(|t| t.data.amount > Decimal::ZERO) {
+        let Some(target) = received.data.account.as_deref() else { continue };
+        let Some(source) = own.get(target) else { continue };
+        let Some(to) = accounts.get(&received.account_id) else { continue };
+        let aed = round2(received.data.amount * received.rate(to));
+        let sent = txs.iter().find(|t| {
+            if t.account_id != *source
+                || t.data.amount >= Decimal::ZERO
+                || t.data.account.as_deref() != Some(&to.ledger_code)
+                || pairs.contains_key(&t.id)
+            {
+                return false;
+            }
+            match (t.data.transfer_peer, received.data.transfer_peer) {
+                (Some(credit), Some(debit)) => credit == received.id && debit == t.id,
+                (None, None) => {
+                    let sent = round2(-t.data.amount * t.rate(&accounts[source]));
+                    (sent - aed).abs() * Decimal::ONE_HUNDRED <= aed && (t.date - received.date).whole_days().abs() <= 5
+                }
+                _ => false,
+            }
+        });
+        if let Some(sent) = sent {
+            pairs.insert(received.id, sent);
+            pairs.insert(sent.id, received);
+        }
+    }
+    pairs
+}
+
+fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Posting> {
+    let pairs = transfer_pairs(accounts, txs);
     let mut out = Vec::new();
     for t in txs {
         let Some(a) = accounts.get(&t.account_id) else { continue };
@@ -5466,31 +5550,17 @@ fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Post
             continue;
         }
         let Some(target) = t.data.account.as_deref() else { continue };
-        // A transfer between own accounts appears on both statements: the money-out side posts it.
-        // Legs are compared in AED with 1% slack, as the two accounts may be in different currencies.
-        if t.data.amount > Decimal::ZERO {
-            if let Some(other) = own.get(target).and_then(|id| accounts.get(id).map(|o| (id, o))) {
-                let sent = |y: &Tx| round2(-y.data.amount * y.rate(other.1));
-                let mirror = txs.iter().find(|y| {
-                    y.account_id == *other.0
-                        && y.data.amount < Decimal::ZERO
-                        && (sent(y) - aed).abs() * Decimal::ONE_HUNDRED <= aed
-                        && y.data.account.as_deref() == Some(a.ledger_code.as_str())
-                        && (y.date - t.date).whole_days().abs() <= 5
-                        && !paired.contains(&y.id)
-                });
-                if let Some(m) = mirror {
-                    paired.insert(m.id);
-                    // What arrived differs from what left by the exchange spread: an FX gain or loss.
-                    let diff = aed - sent(m);
-                    if diff > Decimal::ZERO {
-                        out.push(posting(&a.ledger_code, acct::FX_DIFFERENCES, diff));
-                    } else if diff < Decimal::ZERO {
-                        out.push(posting(acct::FX_DIFFERENCES, &a.ledger_code, -diff));
-                    }
-                    continue;
-                }
+        // The debit posts the transfer once. The credit posts only the spread on arrival (IAS 21.28).
+        if t.data.amount > Decimal::ZERO
+            && let Some(sent) = pairs.get(&t.id)
+        {
+            let diff = aed - round2(-sent.data.amount * sent.rate(&accounts[&sent.account_id]));
+            if diff > Decimal::ZERO {
+                out.push(posting(&a.ledger_code, acct::FX_DIFFERENCES, diff));
+            } else if diff < Decimal::ZERO {
+                out.push(posting(acct::FX_DIFFERENCES, &a.ledger_code, -diff));
             }
+            continue;
         }
         let mut p = if t.data.amount > Decimal::ZERO {
             posting(&a.ledger_code, target, aed)

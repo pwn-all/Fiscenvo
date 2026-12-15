@@ -897,7 +897,8 @@ balance** account in **Bank → Add account**, chooses the provider, how its fee
 which charges no VAT once it has your TRN) and the date from which its payments are booked there. Payments received
 earlier stay where they were. For Stripe, Fiscenvo reads Stripe's balance as that account's statement: each card
 payment is matched with its invoice, each fee is booked as a purchase from Stripe, and the payout is offered as a
-transfer when it arrives in your bank. A chargeback reopens the invoice it took back (the customer owes it again; a
+transfer when it arrives in your bank. Each side can be matched only once. Undo the match on either side
+before changing the transfer. A chargeback reopens the invoice it took back (the customer owes it again; a
 dispute you win pays it again); if the money never comes back, write the invoice off as a bad debt. To undo a
 chargeback whose dispute you won, undo the line of the win first. A chargeback of a payment whose overpayment you
 already refunded stays unmatched in the Stripe balance account for you to review.

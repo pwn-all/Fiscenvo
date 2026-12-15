@@ -419,7 +419,9 @@ from which the provider's receipts go to it, and archive the old one.
   `standard` for one charging 5%, recovered only with its tax invoice (`fee_tax_invoice`, Art. 55(1)(a)).
 - **The payout** leaves the clearing account and arrives in the bank: the bank line's suggestions offer the clearing
   account's payout line of the same amount within five days (`transfer`); accepting it categorises each line to the
-  other's account, so the transfer posts once. The clearing account then holds what the provider has not paid out yet,
+  other's account in a single transaction. Both lines keep the selected counterpart. Undoing either frees
+  the pair and leaves the other line categorised. Reset a pair before changing its category. For a transfer between currencies, the outgoing amount posts at its frozen rate and any difference
+  on arrival goes to 7300 on the incoming date (IAS 21.28). The clearing account then holds what the provider has not paid out yet,
   as its balance at the provider.
 
 Example (tested in `tests/scenarios/online_payments.rs`): three card payments of 3,675 with 112 of fees and a 3,563

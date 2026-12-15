@@ -303,6 +303,9 @@ async fn web_shop_paid_through_stripe() {
     kamal.post(&format!("{bank}/transactions/{}/match", line("PO-1")), json!({ "links": [link] })).await;
     let payout = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}&status=categorised")).await;
     assert_eq!(payout["items"][0]["account"], "1010", "both legs of the payout: {payout}");
+    assert_eq!(payout["items"][0]["transfer_peer"], by_ref("PO-1")["id"]);
+    let books = check_books(&mut kamal, &base, end, "payout matched to the bank", Expect::default()).await;
+    assert_eq!((books.get("1010"), books.get("1011")), (dec("4088.00"), Decimal::ZERO));
 
     let close = kamal.get(&co.p(&format!("close/{today}"))).await;
     let check = close["checks"].as_array().unwrap().iter().find(|c| c["key"] == "stripe_balance").unwrap();

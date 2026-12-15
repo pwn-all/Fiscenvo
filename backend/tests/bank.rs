@@ -2029,6 +2029,34 @@ async fn clearing_account_on_1010_is_named_by_the_close_checklist() {
 }
 
 #[tokio::test]
+async fn matched_transfer_keeps_its_pair_and_books_the_frozen_spread() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("transfer-rate").await else { return };
+    let bank = format!("{base}/bank");
+    let eur = |rate: &str| json!({"name":"Euros","currency":"EUR","exchange_rate":rate});
+    let other = b.ok("POST", &format!("{bank}/accounts"), Some(eur("4"))).await;
+    let id = other["id"].as_str().unwrap();
+    let code = other["ledger_code"].as_str().unwrap();
+    let sent = statement(&mut b, &base, id, "01/12/2026;Transfer;S;1000;\n").await;
+    let received = statement(&mut b, &base, &acc, "06/12/2026;Transfer;R;;4100\n06/12/2026;Transfer;X;;4100\n").await;
+    let line = |v: &Value| format!("{bank}/transactions/{}", v["id"].as_str().unwrap());
+    b.ok("POST", &format!("{}/categorise", line(&sent["S"])), Some(json!({"account":"1010"}))).await;
+    b.ok("PUT", &format!("{bank}/accounts/{id}"), Some(eur("4.1"))).await;
+    let pair = json!({"links":[{"kind":"transfer","id":sent["S"]["id"]}]});
+    b.ok("POST", &format!("{}/match", line(&received["R"])), Some(pair.clone())).await;
+    let as_of = "2026-12-06";
+    assert_eq!(balance(&mut b, &base, as_of, "1010").await, dec("4100"));
+    assert_eq!(balance(&mut b, &base, as_of, code).await, dec("-4000"));
+    assert_eq!(balance(&mut b, &base, as_of, "7300").await, dec("-100"));
+    let other_line = format!("{}/match", line(&received["X"]));
+    let (status, _) = b.call("POST", &other_line, Some(pair.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "one counterpart per transfer");
+    b.ok("POST", &format!("{}/reset", line(&received["R"])), None).await;
+    assert_eq!(balance(&mut b, &base, as_of, "1010").await, dec("4000"));
+    b.ok("POST", &other_line, Some(pair)).await;
+    assert_eq!(balance(&mut b, &base, as_of, "1010").await, dec("4100"));
+}
+
+#[tokio::test]
 async fn bank_transfer_stays_after_cutover() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("cutover").await else { return };
     let lines = statement(
