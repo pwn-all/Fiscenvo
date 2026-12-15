@@ -184,7 +184,7 @@
 			return true;
 		} catch (e) {
 			onerror?.(e);
-			toastError(e);
+			refused(e);
 			return false;
 		} finally {
 			busy = false;
@@ -261,6 +261,13 @@
 	let loaded = $state('');
 	const unsaved = $derived(editable && (box7Dirty || JSON.stringify(body()) !== loaded));
 
+	/** Shows why `e` refused an action; a return changed meanwhile (`409 filing_changed`: saved, approved or filed by
+	 * another member, its figures moved by the books) is shown as it is now, to be reviewed before trying again. */
+	function refused(e: unknown) {
+		toastError(e);
+		if (e instanceof ApiError && e.error === 'filing_changed') get<Filing>(base).then(apply, () => {});
+	}
+
 	/** Saves the form: `true` when saved. */
 	async function save() {
 		if (kind === 'ct') {
@@ -287,14 +294,14 @@
 		corrErrors = {};
 		try {
 			// With the version shown: a return another member saved since is not overwritten (`409 filing_changed`).
-			apply(await put<Filing>(base, { ...body(), updated_at: f?.updated_at }));
+			apply(await put<Filing>(base, { ...body(), revision: f?.revision }));
 			toast(t('common.saved'));
 			return true;
 		} catch (e) {
 			const fields = fieldErrors(e);
 			corrErrors = Object.fromEntries(Object.entries(fields).filter(([k]) => /^(corrections|prefilled|box7|ct_errors)/.test(k)));
 			adjErrors = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k.replace(/^adjustments\./, ''), v]));
-			toastError(e);
+			refused(e);
 			return false;
 		} finally {
 			busy = false;
@@ -313,7 +320,7 @@
 	async function setConfirmed(item: string, confirmed: boolean, note?: string) {
 		const done = await act(
 			'confirm',
-			() => post<Filing>(`${base}/confirm`, { item, confirmed, note: note?.trim() || undefined }),
+			() => post<Filing>(`${base}/confirm`, { item, confirmed, note: note?.trim() || undefined, revision: f?.revision }),
 			undefined,
 			(err) => {
 				noteError = fieldErrors(err).note ?? '';
@@ -323,21 +330,24 @@
 	}
 
 	async function approve() {
+		// What is approved is what the screen shows: edits are saved, and their figures shown, before the question.
+		if (unsaved && !(await save())) return;
 		if (!(await ask({ title: t('fw.approve_title'), body: t('fw.approve_body'), confirm: t('fw.approve') }))) return;
-		// The version reviewed (saved just before when edited): one changed since by another member is not approved.
-		await act('approve', () => post<Filing>(`${base}/approve`, { updated_at: f?.updated_at }), t('fw.approved_toast'));
+		// The version and figures shown: changed since by another member or the books, it is shown again, not approved.
+		await act('approve', () => post<Filing>(`${base}/approve`, { revision: f?.revision }), t('fw.approved_toast'));
 	}
 
 	// Sent to an integrator, a return may still be filed by it (docs/TAX-FILING.md "Reopening"): both asked first.
 	async function submit() {
 		if (!(await ask({ title: t('fw.submit_q'), body: t('fw.submit_body'), confirm: t('fw.submit') }))) return;
-		await act('submit', () => post<Filing>(`${base}/submit`), t('fw.submitted_toast'));
+		// The approval shown is the one sent (`409 filing_changed` once reopened or approved again).
+		await act('submit', () => post<Filing>(`${base}/submit`, { revision: f?.revision }), t('fw.submitted_toast'));
 	}
 	async function reopen() {
 		const body = f?.status === 'submitted' ? t('fw.reopen_submitted_body') : t('fw.reopen_body');
 		// A return in review has no approval to withdraw.
 		if (f?.status !== 'in_review' && !(await ask({ title: t('fw.reopen_q'), body, confirm: t('fw.reopen') }))) return;
-		await act('reopen', () => post<Filing>(`${base}/reopen`), t('fw.reopened'));
+		await act('reopen', () => post<Filing>(`${base}/reopen`, { revision: f?.revision }), t('fw.reopened'));
 	}
 
 	async function markFiled(e: SubmitEvent) {
@@ -354,13 +364,16 @@
 					reference: filed.reference.trim(),
 					filed_at: filed.filed_at,
 					paid_at: filed.paid_at || undefined,
-					accept_changes: f?.changed_since_approval && filed.accept_changes ? true : undefined
+					accept_changes: f?.changed_since_approval && filed.accept_changes ? true : undefined,
+					revision: f?.revision
 				}),
 			t('fw.filed_toast'),
 			(err) => {
 				filedErrors = fieldErrors(err);
 				// The books changed since this page was opened: show it, with the box to confirm what was filed.
 				if (err instanceof ApiError && err.error === 'changed_since_approval') get<Filing>(base).then(apply, () => {});
+				// Reopened or approved again meanwhile: shown as it is now (`refused`), this approval is not filed.
+				if (err instanceof ApiError && err.error === 'filing_changed') filedOpen = false;
 			}
 		);
 		if (done) filedOpen = false;
@@ -701,7 +714,7 @@
 				</ul>
 				{#if canWrite() && (f.status === 'open' || f.status === 'in_review')}
 					<div>
-						<button class="btn" onclick={() => act('review', () => post<Filing>(`${base}/request-review`), t('fw.review_requested'))} disabled={!!busy}>
+						<button class="btn" onclick={() => act('review', () => post<Filing>(`${base}/request-review`, { revision: f?.revision }), t('fw.review_requested'))} disabled={!!busy}>
 							<Icon name="send" size={18} />{t('fw.request_review')}
 						</button>
 					</div>

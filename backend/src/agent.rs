@@ -1036,7 +1036,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let v = if name == "approve_tax_return" {
                     Box::pin(filings::approve(State(st.clone()), ctx.clone(), path, InputOr(Default::default()))).await?.0
                 } else {
-                    Box::pin(filings::request_review(State(st.clone()), ctx.clone(), path)).await?.0
+                    Box::pin(filings::request_review(State(st.clone()), ctx.clone(), path, InputOr(Default::default()))).await?.0
                 };
                 Ok((
                     json!({ "status": v["status"], "period_start": start }),

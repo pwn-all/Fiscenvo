@@ -2,7 +2,7 @@
 	// Group consolidation across the user's companies (docs/CONSOLIDATION.md). The groups and the
 	// reports are the user's own: every company is opened with this user's membership key.
 	import { untrack } from 'svelte';
-	import { get, post, put, del, downloadBlob } from '#lib/api.ts';
+	import { ApiError, get, post, put, del, downloadBlob } from '#lib/api.ts';
 	import { app, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -63,12 +63,12 @@
 
 	// --- Create and edit ----------------------------------------------------------------------
 	let editing = $state(false);
-	let draft = $state({ id: '', name: '', companies: [] as string[], year_end_month: '12' });
+	let draft = $state({ id: '', name: '', companies: [] as string[], year_end_month: '12', revision: '' });
 	let errs = $state<Record<string, string>>({});
 	function openEditor(g: Group | null) {
 		draft = g
-			? { id: g.id, name: g.name, companies: [...g.companies], year_end_month: String(g.year_end_month) }
-			: { id: '', name: '', companies: eligible.map((c) => c.id), year_end_month: '12' };
+			? { id: g.id, name: g.name, companies: [...g.companies], year_end_month: String(g.year_end_month), revision: g.revision }
+			: { id: '', name: '', companies: eligible.map((c) => c.id), year_end_month: '12', revision: '' };
 		errs = {};
 		editing = true;
 	}
@@ -78,7 +78,8 @@
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
 		errs = {};
-		const body = { name: draft.name, companies: draft.companies, year_end_month: Number(draft.year_end_month) };
+		// The version edited: a group changed meanwhile (a Tax Group return marked filed) is not overwritten (`409 group_changed`).
+		const body = { name: draft.name, companies: draft.companies, year_end_month: Number(draft.year_end_month), revision: draft.revision || undefined };
 		try {
 			const g = draft.id ? await put<Group>(`/api/groups/${draft.id}`, body) : await post<Group>('/api/groups', body);
 			editing = false;
@@ -90,6 +91,10 @@
 		} catch (err) {
 			errs = fieldErrors(err);
 			toastError(err);
+			if (err instanceof ApiError && err.error === 'group_changed') {
+				editing = false;
+				await loadGroups();
+			}
 		}
 	}
 	async function remove() {

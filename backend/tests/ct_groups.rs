@@ -2466,6 +2466,7 @@ async fn a_return_marked_filed_during_the_removal_keeps_the_group() {
     }
     // The row held here: both requests wait for it, the marking first.
     let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
     let id: uuid::Uuid = gid.parse().unwrap();
     sqlx::query("SELECT 1 FROM consolidation_groups WHERE id = $1 FOR UPDATE")
         .bind(id)
@@ -2477,11 +2478,12 @@ async fn a_return_marked_filed_during_the_removal_keeps_the_group() {
     let mark = tokio::spawn(async move {
         marker.call("POST", &filed, Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await
     });
-    common::wait_blocked(&db, 1, "consolidation_groups").await;
+    // Behind this row's holder only: another test's requests blocked on another group do not count.
+    common::wait_behind(&db, holder, 1).await;
     let mut remover = ceo.clone();
     let path = format!("/api/groups/{gid}");
     let remove = tokio::spawn(async move { remover.call("DELETE", &path, None).await });
-    common::wait_blocked(&db, 2, "consolidation_groups").await;
+    common::wait_behind(&db, holder, 2).await;
     hold.commit().await.unwrap();
     assert_eq!(mark.await.unwrap().0, StatusCode::OK);
     let (status, err) = remove.await.unwrap();
@@ -2710,25 +2712,122 @@ async fn a_tax_groups_dates_keep_its_filed_returns() {
 
 /// An error of a group return found once the group has ended and its last return is filed has no later group return to
 /// be corrected in: a voluntary disclosure is required whatever its amount (Executive Regulation of the Tax Procedures
-/// Law, Art. 10(1)(b)(2)); while the group goes on, AED 900 goes in the next return.
+/// Law, Art. 10(1)(b)(2)); while the group goes on, AED 900 goes in the next return. A preview showing the route before
+/// the group ended is not recorded: its revision covers the whole preview, the route too (`409 group_changed`).
 #[tokio::test]
 async fn an_ended_tax_groups_error_needs_a_disclosure() {
     let Some((mut ceo, _)) = owner("ctg-ended").await else { return };
     let (p, s, gid, report) = filed_group(&mut ceo, &[]).await;
-    let preview = json!({ "start": "2025-01-01", "rows": [{ "company": s, "amount": "10000" }], "reason": "Sales left out",
-                          "aware_on": "2026-12-01" });
+    let mut preview = json!({ "start": "2025-01-01", "rows": [{ "company": s, "amount": "10000" }],
+                              "reason": "Sales left out", "aware_on": "2026-12-01", "submitted_on": "2026-12-02",
+                              "reference": "VD-G-25" });
     let path = format!("{report}/disclosures?preview=true");
     let vd = ceo.ok("POST", &path, Some(preview.clone())).await;
     assert_eq!((vd["difference"].as_str(), vd["route"].as_str()), (Some("900.00"), Some("next_return")));
     let ended = json!({ "parent": p, "effective_from": "2024-01-01", "effective_to": "2025-12-31",
                         "ownership": { s.clone(): "100" }, "pre_grouping_losses": { s.clone(): "300000" } });
     ceo.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(ended)).await;
-    let vd = ceo.ok("POST", &path, Some(preview)).await;
+    let mut record = preview.clone();
+    record["revision"] = vd["revision"].clone();
+    let (status, err) = ceo.call("POST", &format!("{report}/disclosures"), Some(record.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("group_changed")), "{err}");
+    let vd = ceo.ok("POST", &path, Some(preview.clone())).await;
     assert_eq!((vd["difference"].as_str(), vd["route"].as_str()), (Some("900.00"), Some("required")));
+    preview["revision"] = vd["revision"].clone();
+    assert_eq!(ceo.ok("POST", &format!("{report}/disclosures"), Some(preview)).await["route"], "required");
+}
+
+/// The group's `revision`, as its list shows it.
+async fn group_revision(ceo: &mut Browser, gid: &str) -> String {
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    let g = groups.as_array().unwrap().iter().find(|g| g["id"] == gid).unwrap();
+    g["revision"].as_str().unwrap().to_string()
+}
+
+/// Every change of a Tax Group names the version its screen showed (`revision`) and is refused once the group moved on
+/// (`409 group_changed`): its definition or members saved, a filed mark taken back, from a screen shown before another
+/// change; a return marked filed from a report whose figures the books changed since. The screen showing the group as
+/// it is now changes it.
+#[tokio::test]
+async fn a_tax_group_changes_only_from_the_version_shown() {
+    let Some((mut ceo, _)) = owner("ctg-stale").await else { return };
+    let (p, s, gid, report) = filed_group(&mut ceo, &[]).await;
+    let tg = format!("/api/groups/{gid}/tax-group");
+    let seen = group_revision(&mut ceo, &gid).await;
+    let unfile = |start: &str, revision: &str| format!("{report}/filed?start={start}&revision={revision}");
+    assert_eq!(ceo.call("DELETE", &unfile("2025-01-01", &seen), None).await.0, StatusCode::NO_CONTENT);
+    let def = |revision: &str| {
+        json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100" },
+                "pre_grouping_losses": { s.clone(): "100000" }, "revision": revision })
+    };
+    let members = json!({ "name": "Falcon", "companies": [s, p], "revision": seen });
+    for (method, path, body) in [
+        ("PUT", tg.clone(), Some(def(&seen))),
+        ("PUT", format!("/api/groups/{gid}"), Some(members)),
+        ("DELETE", unfile("2024-01-01", &seen), None),
+    ] {
+        let (status, err) = ceo.call(method, &path, body).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("group_changed")), "{path}: {err}");
+    }
+    let now = group_revision(&mut ceo, &gid).await;
+    assert_eq!(ceo.ok("PUT", &tg, Some(def(&now))).await["tax_group"]["pre_grouping_losses"][&s], "100000");
+    // A's report of 2025; a sale of the Subsidiary booked in 2025 since: the figures A shows are not those marked filed.
+    let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    let sale = journal("2025-06-30", "1010", "4000", "1000");
+    ceo.ok("POST", &format!("/api/companies/{s}/ledger/journals"), Some(sale)).await;
+    let mark = |revision: &Value| json!({ "start": "2025-01-01", "filed_on": "2026-06-30", "revision": revision });
+    let (status, err) = ceo.call("POST", &format!("{report}/filed"), Some(mark(&r25["revision"]))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("group_changed")), "{err}");
+    let shown = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_ne!(shown["result"], r25["result"]);
+    let g = ceo.ok("POST", &format!("{report}/filed"), Some(mark(&shown["revision"]))).await;
+    assert_eq!(g["tax_group"]["filed"].as_array().map(Vec::len), Some(2));
+}
+
+/// A return marked filed while the group's dates change (no revision: an API script, another tab) is written only over
+/// the group it was worked out from: the date change, first under the group's lock, stands and the filing is refused,
+/// so no filed return lies outside the group's dates, where replay would leave its losses out.
+#[tokio::test]
+async fn a_return_marked_filed_while_the_dates_change_is_refused() {
+    let Some((mut ceo, db)) = owner("ctg-race").await else { return };
+    let (p, s, gid, report) = filed_group(&mut ceo, &[]).await;
+    for start in ["2025-01-01", "2024-01-01"] {
+        assert_eq!(ceo.call("DELETE", &format!("{report}/filed?start={start}"), None).await.0, StatusCode::NO_CONTENT);
+    }
+    let later = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100" },
+                        "pre_grouping_losses": { s.clone(): "300000" } });
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    sqlx::query("SELECT 1 FROM consolidation_groups WHERE id = $1::uuid FOR UPDATE")
+        .bind(&gid)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (tg, filed) = (format!("/api/groups/{gid}/tax-group"), format!("{report}/filed"));
+    let (mut x, mut y, db_ref) = (ceo.clone(), ceo.clone(), &db);
+    let (dates, filing, _) = tokio::join!(
+        x.call("PUT", &tg, Some(later)),
+        async {
+            common::wait_behind(db_ref, holder, 1).await;
+            y.call("POST", &filed, Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await
+        },
+        async move {
+            common::wait_behind(db_ref, holder, 2).await;
+            hold.rollback().await.unwrap();
+        }
+    );
+    assert_eq!(dates.0, StatusCode::OK, "{}", dates.1);
+    assert_eq!((filing.0, filing.1["error"].as_str()), (StatusCode::CONFLICT, Some("group_changed")), "{}", filing.1);
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    let g = groups.as_array().unwrap().iter().find(|g| g["id"] == gid.as_str()).unwrap();
+    assert_eq!(
+        (g["tax_group"]["effective_from"].as_str(), g["tax_group"]["filed"].as_array().map(Vec::len)),
+        (Some("2025-01-01"), None)
+    );
 }
 
 /// A group disclosure is recorded as it was previewed: the preview's `revision` sent with the record refuses figures that
-/// changed since (`409 changed`), here another correction; the same request records.
+/// changed since (`409 group_changed`), here another correction; the same request records.
 #[tokio::test]
 async fn a_group_disclosure_is_recorded_as_previewed() {
     let Some((mut ceo, _)) = owner("ctg-rev").await else { return };
@@ -2743,7 +2842,7 @@ async fn a_group_disclosure_is_recorded_as_previewed() {
     let mut stale = body("-100000");
     stale["revision"] = revision.clone();
     let (status, err) = ceo.call("POST", &format!("{report}/disclosures"), Some(stale)).await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("changed")), "{err}");
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("group_changed")), "{err}");
     let mut same = body("-50000");
     same["revision"] = revision;
     let vd = ceo.ok("POST", &format!("{report}/disclosures"), Some(same)).await;

@@ -441,14 +441,25 @@ pub fn routes() -> Router<AppState> {
         .route("/api/groups/{id}/loss-transfers", get(list_loss_transfers).put(put_loss_transfer))
 }
 
+#[derive(Deserialize)]
+struct TaxGroupIn {
+    #[serde(flatten)]
+    tg: TaxGroup,
+    /// The `revision` of the group the form was read at; left out: whatever is stored now.
+    #[serde(default)]
+    revision: Option<String>,
+}
+
 async fn put_tax_group(
     State(st): State<AppState>,
     auth: Auth,
     Path(id): Path<Uuid>,
-    Input(mut tg): Input<TaxGroup>,
+    Input(TaxGroupIn { mut tg, revision }): Input<TaxGroupIn>,
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
     let g = load_group(&st, &auth, id).await?;
+    let read = consolidation::version(&g);
+    consolidation::unchanged(&auth, &revision, &read, None)?;
     // The companies this user owns: `validate` reports the others as `owner_required`.
     let mut loaded = Vec::new();
     for c in &g.companies {
@@ -471,7 +482,7 @@ async fn put_tax_group(
     // The filed returns are the group's own record, not part of its definition: kept as stored now, and within its dates
     // (later periods replay from them).
     let (from, to) = (v::parse_date(&tg.effective_from), tg.effective_to.as_deref().and_then(v::parse_date));
-    let (g, ()) = consolidation::update_locked(&st, &auth, id, |g| {
+    let (g, ()) = consolidation::update_locked(&st, &auth, id, &read, |g| {
         tg.filed = g.tax_group.take().map(|old| old.filed).unwrap_or_default();
         let outside = |f: &GroupFiling| {
             v::parse_date(&f.start) < from || to.is_some_and(|to| v::parse_date(&f.end).is_some_and(|end| end > to))
@@ -496,7 +507,7 @@ async fn delete_tax_group(State(st): State<AppState>, auth: Auth, Path(id): Path
     session_only(&auth)?;
     let g = load_group(&st, &auth, id).await?;
     let all = members(&st, &auth, &g.companies).await?;
-    consolidation::update_locked(&st, &auth, id, |g| {
+    consolidation::update_locked(&st, &auth, id, &consolidation::version(&g), |g| {
         filed_kept(g)?;
         g.tax_group = None;
         Ok(())
@@ -527,6 +538,8 @@ struct ReportQuery {
     start: Option<String>,
     /// "csv", "xlsx" or "pdf" for a download; JSON otherwise.
     format: Option<String>,
+    /// Taking a filed mark back: the group's `revision` the screen showed; left out: whatever is stored now.
+    revision: Option<String>,
 }
 
 /// The Tax Periods of the group up to today, oldest first (at most 50).
@@ -847,6 +860,8 @@ async fn report(
         None => group_schedule(&st, ms, &p).await?,
     };
     let summary = crate::ct_schedule::summary(&c.result, &AddBacks::default());
+    // The version shown with the figures marking it filed keeps (`file_period`).
+    let revision = consolidation::revision(&auth, &consolidation::version(g), &kept(&c, &schedule));
     let h = filings::holidays(&st.db, ms[l.parent].id).await?;
     let mut disclosures = Vec::new();
     if let Some(f) = &c.filed {
@@ -881,8 +896,14 @@ async fn report(
         "disclosures": disclosures,
         "losses_changed": c.changed,
         "pre_grouping_changed": pre_grouping_changed(&st, &l).await?,
+        "revision": revision,
     }))
     .into_response())
+}
+
+/// What marking a period filed keeps of its computation `c` and aggregated `schedule`: the figures its `revision` names.
+fn kept(c: &Computed, schedule: &Value) -> Value {
+    json!([c.result, c.lines, c.balances, schedule])
 }
 
 /// The group's aggregated accounting schedule (B117; FTA Decision 7/2025 Art. 3): the members' statements line by line,
@@ -921,6 +942,8 @@ struct FileIn {
     start: String,
     filed_on: String,
     reference: Option<String>,
+    /// The report's `revision`: the figures it showed are those marked filed; left out: as they work out now.
+    revision: Option<String>,
 }
 
 /// Marks a group return filed: its computation, what it carries forward and the members' lines are kept, and later
@@ -961,7 +984,10 @@ async fn file_period(
             ));
         }
     }
-    let schedule = Some(group_schedule(&st, &l.ms, &p).await?);
+    let schedule = group_schedule(&st, &l.ms, &p).await?;
+    let read = consolidation::version(&l.g);
+    consolidation::unchanged(&auth, &req.revision, &read, Some(&kept(&c, &schedule)))?;
+    let schedule = Some(schedule);
     let filing = GroupFiling {
         start: p.start.to_string(),
         end: p.end.to_string(),
@@ -973,8 +999,9 @@ async fn file_period(
         schedule,
         disclosures: Vec::new(),
     };
-    // Checked again under the row lock: of two requests marking the same return filed, the second gets 409.
-    let (g, ()) = consolidation::update_locked(&st, &auth, gid, |g| {
+    // Written only over the group it was worked out from (`update_locked`): of two requests marking the same return
+    // filed, or one changing the group's dates meanwhile, the second gets 409.
+    let (g, ()) = consolidation::update_locked(&st, &auth, gid, &read, |g| {
         let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
         if tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(p.start)) {
             return Err(AppError::conflict("already_filed", "This group return is already marked filed"));
@@ -1243,16 +1270,16 @@ async fn disclose(
     let mut view = disclosure_json(&p, before.0, &d, &h, return_left(&l, &d.aware_on));
     let upto: Vec<GroupDisclosure> = f.disclosures.iter().cloned().chain([d.clone()]).collect();
     view["rd_overused"] = rd_overused(&st, &l, idx, &upto).await?;
-    // What the user saw: its rows and everything worked out from them and from the group's returns as they stood.
-    let revision = json!([&d.rows, &d.result, &d.lines, &d.balances]).to_string();
-    let revision = crate::crypto::hex(&crate::crypto::sha256(revision.as_bytes()));
-    view["revision"] = json!(revision);
+    // What the user saw: the whole preview but the reference (typed when recording), with its lines and balances, from
+    // the group as stored.
+    let mut shown = json!([view, &d.balances]);
+    shown[0].as_object_mut().expect("an object").remove("reference");
+    let read = consolidation::version(&l.g);
+    view["revision"] = json!(consolidation::revision(&auth, &read, &shown));
     if q.preview {
         return Ok(Json(view));
     }
-    if previewed.is_some_and(|x| x != revision) {
-        return Err(AppError::conflict("changed", "The disclosure no longer works out as previewed: preview it again"));
-    }
+    consolidation::unchanged(&auth, &previewed, &read, Some(&shown))?;
     // Taxes paid by credits, losses, pre-grouping losses or R&D credits carried into later periods change without a
     // difference.
     let changed = d.result.tax != before.0.tax
@@ -1263,13 +1290,9 @@ async fn disclose(
     if d.result.payable == before.0.payable && !changed {
         return Err(AppError::conflict("no_difference", "This disclosure changes nothing the FTA needs to know"));
     }
-    // Recorded only if the group's filed returns are still those it was worked out from.
-    let expected = l.tg.filed.clone();
-    consolidation::update_locked(&st, &auth, gid, |g| {
+    // Recorded only over the group it was worked out from (`update_locked`).
+    consolidation::update_locked(&st, &auth, gid, &read, |g| {
         let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
-        if tg.filed != expected {
-            return Err(AppError::conflict("changed", "The group's returns changed meanwhile; reload them"));
-        }
         let f =
             tg.filed.iter_mut().find(|f| v::parse_date(&f.start) == Some(p.start)).ok_or_else(AppError::not_found)?;
         f.disclosures.push(d);
@@ -1294,7 +1317,9 @@ async fn unfile_period(
     session_only(&auth)?;
     let l = load_all(&st, &auth, gid).await?;
     let day = q.start.as_deref().and_then(v::parse_date).ok_or_else(|| AppError::field("start", "invalid"))?;
-    consolidation::update_locked(&st, &auth, gid, |g| {
+    let read = consolidation::version(&l.g);
+    consolidation::unchanged(&auth, &q.revision, &read, None)?;
+    consolidation::update_locked(&st, &auth, gid, &read, |g| {
         let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
         if tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(day) && !f.disclosures.is_empty()) {
             return Err(AppError::conflict("disclosed", "A group return with a voluntary disclosure stays filed"));

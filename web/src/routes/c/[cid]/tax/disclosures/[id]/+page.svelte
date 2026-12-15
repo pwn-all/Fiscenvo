@@ -102,6 +102,15 @@
 		book_to: form.book_to || undefined
 	});
 
+	/** Shows why `e` refused a change; a disclosure changed meanwhile (`409 disclosure_changed`: edited, approved or
+	 * assessed by another member, or its figures moved by another disclosure) is shown as it is now, to review first. */
+	function refused(e: unknown) {
+		toastError(e);
+		if (!(e instanceof ApiError && e.error === 'disclosure_changed')) return;
+		submitOpen = false;
+		get<Disclosure>(`/api/companies/${cid}/disclosures/${id}`).then((x) => ((d = x), (form = formOf(x))), () => {});
+	}
+
 	/** Saves the form: `true` when saved. */
 	async function save(quiet = false) {
 		busy = 'save';
@@ -112,14 +121,14 @@
 				toast(t('vd.saved'));
 				await goto(`/c/${cid}/tax/disclosures/${made.id}`, { replaceState: true });
 			} else {
-				d = await put<Disclosure>(`/api/companies/${cid}/disclosures/${id}`, body());
+				d = await put<Disclosure>(`/api/companies/${cid}/disclosures/${id}`, { ...body(), revision: d?.revision });
 				form = formOf(d);
 				if (!quiet) toast(t('vd.saved'));
 			}
 			return true;
 		} catch (e) {
 			errors = fieldErrors(e);
-			if (!Object.keys(errors).length) toastError(e);
+			if (!Object.keys(errors).length) refused(e);
 			return false;
 		} finally {
 			busy = '';
@@ -128,23 +137,22 @@
 
 	async function act(what: 'approve' | 'submit') {
 		if (what === 'approve') {
+			// What is approved is what the screen shows: edits are saved, and their figures shown, before the question.
+			if (editable && unsaved && !(await save(true))) return;
 			if (!(await ask({ title: t('vd.approve_q'), body: t('vd.approve_body'), confirm: t('vd.approve') }))) return;
-			// What is approved is what the form shows: edits not saved yet are saved first.
-			if (editable && !(await save(true))) return;
 		}
 		busy = what;
 		errors = {};
 		try {
-			// What is submitted is the version this screen shows as approved (`409 disclosure_changed` otherwise).
-			d = await post<Disclosure>(`/api/companies/${cid}/disclosures/${id}/${what}`, what === 'submit' ? { ...sub, approved_at: d?.approved?.at } : undefined);
+			// The version and figures this screen shows (`409 disclosure_changed` otherwise): approved as shown, submitted as
+			// approved.
+			const body = what === 'submit' ? { ...sub, revision: d?.revision } : { revision: d?.revision };
+			d = await post<Disclosure>(`/api/companies/${cid}/disclosures/${id}/${what}`, body);
 			form = formOf(d);
 			submitOpen = false;
 		} catch (e) {
 			if (e instanceof ApiError && e.error === 'disclosure_changed') {
-				// Changed and approved again by someone else: shown as it is now, to be reviewed first.
-				submitOpen = false;
-				toastError(e);
-				get<Disclosure>(`/api/companies/${cid}/disclosures/${id}`).then((x) => ((d = x), (form = formOf(x))), () => {});
+				refused(e);
 				return;
 			}
 			errors = fieldErrors(e);
@@ -164,12 +172,13 @@
 		busy = 'assess';
 		errors = {};
 		try {
-			d = await post<Disclosure>(`/api/companies/${cid}/disclosures/${id}/assessment`, { assessment_on: assessedOn });
+			// Recorded once: another member's recorded meanwhile is shown instead (`409 disclosure_changed`).
+			d = await post<Disclosure>(`/api/companies/${cid}/disclosures/${id}/assessment`, { assessment_on: assessedOn, revision: d?.revision });
 			form = formOf(d);
 			toast(t('vd.saved'));
 		} catch (err) {
 			errors = fieldErrors(err);
-			if (!Object.keys(errors).length) toastError(err);
+			if (!Object.keys(errors).length) refused(err);
 		} finally {
 			busy = '';
 		}
@@ -221,6 +230,7 @@
 			{#if d}
 				<section class="card stack">
 					<div class="alert {d.route === 'required' ? 'warn' : 'info'}" role="status">{t(`vd.route.${d.route}`)}</div>
+					{#if d.changed_since_approval}<div class="alert warn" role="status">{t('vd.changed_since_approval')}</div>{/if}
 					{#if d.rd_overused?.length}
 						<div class="alert warn" role="status">{t('vd.rd_overused', { periods: d.rd_overused.map((x) => `${date(x.period_start)} (${money(x.amount)})`).join(', ') })}</div>
 					{/if}
@@ -347,8 +357,9 @@
 					{#if d && d.status !== 'submitted'}<button class="btn ghost" onclick={remove}>{t('vd.delete')}</button>{/if}
 					<button class="btn {d?.status === 'draft' && isAdmin() ? '' : 'primary'}" onclick={() => save()} disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('vd.save')}</button>
 				{/if}
-				{#if isAdmin() && d?.status === 'draft'}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
-				{#if isAdmin() && d?.status === 'approved'}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }} disabled={unsaved} aria-describedby={unsaved ? 'vd-unsaved' : undefined}>{t('vd.submit')}</button>{/if}
+				<!-- Approved, then its figures changed (another disclosure of the return submitted first): approved again. -->
+				{#if isAdmin() && (d?.status === 'draft' || d?.changed_since_approval)}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
+				{#if isAdmin() && d?.status === 'approved' && !d.changed_since_approval}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }} disabled={unsaved} aria-describedby={unsaved ? 'vd-unsaved' : undefined}>{t('vd.submit')}</button>{/if}
 			</div>
 			{#if isAdmin() && d?.status === 'approved' && unsaved}<p id="vd-unsaved" class="small muted unsaved">{t('vd.submit_unsaved')}</p>{/if}
 		</div>

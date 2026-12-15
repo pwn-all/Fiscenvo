@@ -264,6 +264,7 @@ export const en = {
 	'ctp.regulated': 'Under the regulatory oversight of a competent authority in the UAE (e.g. licensed by the Central Bank or the SCA): payments to connected persons are not limited to market value (Art. 36(6))',
 	'chk.ct_connected_excess_exempt': 'The add-back for payments to connected persons above market value is not applied: Art. 36(1) does not apply to a listed or regulated company (Art. 36(6))',
 	'tg.remove_filed': 'A Tax Group with returns marked filed is kept: take the marks back first (a return with a voluntary disclosure stays filed).',
+	'err.group_changed': 'The group changed meanwhile: it is shown as it is now. Review it and try again.',
 	'tg.filed_cover': 'Returns marked filed: {periods}. The group\'s dates keep covering them.',
 };
 
@@ -531,5 +532,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'ctp.regulated': 'تحت الإشراف التنظيمي لسلطة مختصة في الإمارات العربية المتحدة (مثل ترخيص من البنك المركزي أو هيئة الرقابة المالية): لا تقتصر المدفوعات إلى الأشخاص المرتبطين على القيمة السوقية (المادة 36(6))',
 	'chk.ct_connected_excess_exempt': 'لا يُطبق إعادة إضافة المدفوعات إلى الأشخاص المرتبطين التي تتجاوز قيمتها السوقية: لا تنطبق المادة 36(1) على الشركات المدرجة في البورصة أو الخاضعة للرقابة (المادة 36(6))',
 	'tg.remove_filed': 'A Tax Group with returns marked filed is kept: take the marks back first (a return with a voluntary disclosure stays filed).',
+	'err.group_changed': 'The group changed meanwhile: it is shown as it is now. Review it and try again.',
 	'tg.filed_cover': 'Returns marked filed: {periods}. The group\'s dates keep covering them.',
 };

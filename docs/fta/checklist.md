@@ -266,7 +266,16 @@ simultaneous data editing)?"**
   are edited the same way: the form sends back the version it opened (`updated_at`), and a save after
   someone else changed the record is refused (`409 expense_changed`, `customer_changed`, `item_changed`)
   with a message to reopen it and see their change. An API script that sends no version gets the last
-  write; both versions are then kept in the record's history.
+  write; both versions are then kept in the record's history. Tax returns, voluntary disclosures and Tax Groups
+  carry a `revision` (the version stored and a digest of the figures shown, a return never saved included): every
+  save, checklist item, approval, submission, filing, assessment and Tax Group change sends it back and is refused
+  once the document, or for an approval, submission or filing the figures, changed since (`409 filing_changed`,
+  `disclosure_changed`, `group_changed`); without it the write still goes only over the version the request read
+  ([API.md](../API.md#revisions)).
+- **Where (tax documents):** tests `fta_gaps.rs` (`stale_screens_are_refused`,
+  `an_assessment_received_after_the_submission`), `corporate_tax.rs` (`an_approved_disclosure_is_submitted_as_approved`),
+  `ct_groups.rs` (`a_tax_group_changes_only_from_the_version_shown`,
+  `a_return_marked_filed_while_the_dates_change_is_refused`).
 - **Where:** tests `backend/tests/fta_gaps.rs` (`stale_edits_are_refused`), `api_flow.rs`
   (`concurrent_writes_fx_credit_and_provider_errors`), `phase2.rs`
   (`stale_filing_writes_never_unlock_a_filed_period`), `portal.rs`.

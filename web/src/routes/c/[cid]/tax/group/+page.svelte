@@ -56,11 +56,25 @@
 			loading = false;
 		}
 	}
+	// Another group, or a Tax Group set up or removed, starts from its latest period; a group reloaded after a change
+	// (`changed`) keeps the period shown.
+	const gid = $derived(group?.id ?? '');
+	const hasTg = $derived(!!group?.tax_group);
 	$effect(() => {
-		const g = group;
+		const [id, tg] = [gid, hasTg];
 		report = null;
-		if (g?.tax_group) untrack(() => loadReport(g.id, ''));
+		if (tg) untrack(() => loadReport(id, ''));
 	});
+	/** After the group changed (a return marked filed or taken back, its dates): its definition and the period again. */
+	async function changed(s = start) {
+		await loadGroups();
+		if (group?.tax_group) await loadReport(selected, s);
+	}
+	/** Shows why `e` refused a change; a group changed meanwhile (`409 group_changed`) is shown as it is now. */
+	function refused(e: unknown) {
+		toastError(e);
+		if (e instanceof ApiError && e.error === 'group_changed') changed();
+	}
 
 	// --- Setup ------------------------------------------------------------------------------------
 	const steps = ['parent', 'ownership', 'period'] as const;
@@ -97,18 +111,23 @@
 			effective_from: draft.effective_from,
 			effective_to: draft.effective_to || null,
 			ownership: clean(draft.ownership),
-			pre_grouping_losses: clean(draft.pre_grouping_losses)
+			pre_grouping_losses: clean(draft.pre_grouping_losses),
+			revision: group.revision
 		};
+		const had = hasTg;
 		try {
 			await put(`/api/groups/${group.id}/tax-group`, body);
 			toast(t('tg.saved'));
 			setup = false;
-			await loadGroups();
+			// New dates may leave the period shown out: the latest one.
+			if (had) await changed('');
+			else await loadGroups();
 		} catch (e) {
 			errs = fieldErrors(e);
 			const keys = Object.keys(errs);
 			step = keys.some((k) => k.includes('ownership') || k.includes('pre_grouping')) ? 1 : keys.some((k) => k.includes('effective')) ? 2 : 0;
-			toastError(e);
+			if (e instanceof ApiError && e.error === 'group_changed') setup = false;
+			refused(e);
 		}
 	}
 	async function remove() {
@@ -137,22 +156,25 @@
 		e.preventDefault();
 		fileErrs = {};
 		try {
-			await post(`/api/groups/${selected}/corporate-tax/filed`, { start, filed_on: filing!.filed_on, reference: filing!.reference.trim() || null });
+			// The figures shown are those filed (`409 group_changed` once the group or its books moved them).
+			const body = { start, filed_on: filing!.filed_on, reference: filing!.reference.trim() || null, revision: report?.revision };
+			await post(`/api/groups/${selected}/corporate-tax/filed`, body);
 			filing = null;
 			toast(t('ctx.tg_filed_toast'));
-			await loadReport(selected, start);
+			await changed();
 		} catch (err) {
 			fileErrs = fieldErrors(err);
-			toastError(err);
+			if (err instanceof ApiError && err.error === 'group_changed') filing = null;
+			refused(err);
 		}
 	}
 	async function unfile() {
 		if (!(await ask({ title: t('ctx.tg_unfile_title'), body: t('ctx.tg_unfile_body'), confirm: t('ctx.tg_unfile') }))) return;
 		try {
-			await del(`/api/groups/${selected}/corporate-tax/filed?start=${start}`);
-			await loadReport(selected, start);
+			await del(`/api/groups/${selected}/corporate-tax/filed?start=${start}&revision=${encodeURIComponent(group?.revision ?? '')}`);
+			await changed();
 		} catch (e) {
-			toastError(e);
+			refused(e);
 		}
 	}
 
@@ -190,14 +212,15 @@
 			} else {
 				vd = null;
 				toast(t('tg.vd_recorded'));
-				await loadReport(selected, start);
+				await changed();
 			}
 		} catch (err) {
-			if (record && err instanceof ApiError && err.error === 'changed') {
-				// The group's returns or this disclosure's figures changed since the preview: worked out again, to review.
+			if (record && err instanceof ApiError && err.error === 'group_changed') {
+				// The group or this disclosure's figures changed since the preview: both shown again, to review.
 				toastError(err);
 				vdChecked = '';
 				vdBusy = false;
+				await loadGroups();
 				await disclose(e, false);
 				return;
 			}
