@@ -2057,6 +2057,28 @@ async fn matched_transfer_keeps_its_pair_and_books_the_frozen_spread() {
 }
 
 #[tokio::test]
+async fn one_bank_credit_clears_only_one_of_two_equal_transfers() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("transfer-leg").await else { return };
+    let bank = format!("{base}/bank");
+    let other =
+        b.ok("POST", &format!("{bank}/accounts"), Some(json!({"name":"Savings","opening_date":"2026-01-01"}))).await;
+    let target = other["id"].as_str().unwrap();
+    let sent = statement(&mut b, &base, &acc, "30/01/2026;Sent;A;10000;\n31/01/2026;Sent;B;10000;\n").await;
+    let received = statement(&mut b, &base, target, "31/01/2026;Received;C;;10000\n").await;
+    for (line, account) in
+        [(&sent["A"], &other["ledger_code"]), (&sent["B"], &other["ledger_code"]), (&received["C"], &json!("1010"))]
+    {
+        let path = format!("{bank}/transactions/{}/categorise", line["id"].as_str().unwrap());
+        b.ok("POST", &path, Some(json!({"account":account}))).await;
+    }
+    let path = format!("{bank}/accounts/{target}/reconciliation?date=2026-01-31&statement_balance=10000");
+    let r = b.ok("GET", &path, None).await;
+    assert_eq!(r["outstanding"].as_array().unwrap().len(), 1);
+    assert_eq!(r["outstanding"][0]["amount"], "10000.00");
+    assert_eq!(r["difference"], "0.00");
+}
+
+#[tokio::test]
 async fn bank_transfer_stays_after_cutover() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("cutover").await else { return };
     let lines = statement(

@@ -151,17 +151,6 @@ async fn compute(
             stands.entry(l.id).or_default().push(Stand { date: t.date, exact, aed, used: false, line: t.id });
         }
     }
-    // This account's leg of a transfer whose other leg posts it (`build_postings`): the other account's code, the AED.
-    let legs: Vec<(&str, Decimal, Date)> = booked
-        .iter()
-        .filter_map(|t| {
-            Some((
-                t.data.account.as_deref().filter(|c| super::bank_code_ok(c))?,
-                round2(t.data.amount.abs() * t.rate(&a)),
-                t.date,
-            ))
-        })
-        .collect();
     let basis = ledger::settings(st, ctx).await?.basis;
     let code = a.ledger_code.as_str();
     let postings = ledger::postings(st, ctx, basis).await?;
@@ -205,14 +194,7 @@ async fn compute(
     }
     let mut outstanding = Vec::new();
     for ((p, amount), linked) in entries.into_iter().zip(linked) {
-        let leg = p.source == "bank"
-            && legs.iter().any(|(other, aed, d)| {
-                (p.date - *d).whole_days().abs() <= 5
-                    && p.lines.iter().any(|l| {
-                        l.account == *other && ((l.debit + l.credit) - aed).abs() * Decimal::ONE_HUNDRED <= *aed
-                    })
-            });
-        if start.is_some_and(|s| p.date < s) || linked || leg {
+        if start.is_some_and(|s| p.date < s) || linked {
             continue;
         }
         outstanding.push(Item {

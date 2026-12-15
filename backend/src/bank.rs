@@ -5568,6 +5568,9 @@ fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Post
             posting(target, &a.ledger_code, aed)
         };
         for l in p.lines.iter_mut().filter(|l| l.account == target) {
+            // The outgoing entry also moves the destination bank balance. Only the exact
+            // incoming statement line can clear it there, and only from its arrival date.
+            l.bank_line = pairs.get(&t.id).map(|p| p.id);
             l.dims.clone_from(&t.data.dims);
         }
         out.push(p);
@@ -6180,7 +6183,9 @@ mod tests {
         assert!(p.iter().all(Posting::is_balanced));
         assert_eq!(p.len(), 3, "the transfer posts from the money-out side only");
         assert_eq!(p[0].lines, [PostLine::debit("7100", d("25.00")), PostLine::credit("1010", d("25.00"))]);
-        assert_eq!(p[1].lines, [PostLine::debit("1011", d("3672.50")), PostLine::credit("1010", d("3672.50"))]);
+        let mut incoming = PostLine::debit("1011", d("3672.50"));
+        incoming.bank_line = Some(txs[2].id);
+        assert_eq!(p[1].lines, [incoming, PostLine::credit("1010", d("3672.50"))]);
         assert_eq!(p[2].lines[1], PostLine::credit("1011", d("36.73")), "USD converted at the account rate");
     }
 
