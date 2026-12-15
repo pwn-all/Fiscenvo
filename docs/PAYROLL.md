@@ -326,7 +326,60 @@ wage due counts as unpaid.
   status and due date and names no one and no amount; each stage is sent once (`payroll_reminders`).
 - **WPS calendar** (`GET /payroll/wps-compliance?year=`): per month the due date, the run's status, payment date,
   days late or overdue and the workers below 85%; the year's settlements likewise. Months before the first
-  regular run are not counted as overdue.
+  regular run are not counted as overdue. When the bank was asked for the ministry's WPS status ([Through the
+  bank](#through-the-bank)), each month also shows the ministry's own reading (`ministry: { status, date }`).
+
+## Through the bank
+
+When the company's bank is connected through the bank bridge ([BANK-CONNECTORS.md](BANK-CONNECTORS.md)) and the
+bank offers it, payroll can go through the bank instead of downloading the SIF and uploading it by hand. What the
+connection does not offer stays hidden, and so does what the bank refuses for this client (`not_supported`) until
+its accounts are loaded again in **Bank → Bank feeds**.
+
+**Setup** (**Payroll → WPS settings → Through the bank**, owners and admins, step by step): the bank connection; the
+AED account the salaries are paid from (when the bank takes salary files); the employer's WPS registration number
+and the employer's Emirates ID as registered with the Ministry of Human Resources and Emiratisation (MOHRE), for the
+ministry's answers. Saved with the payroll settings (sealed, rotated, backed up); audited as
+`payroll.bank_settings_updated`. The onboarding's bank step points here.
+
+**Sending a run.** An approved run that is not paid yet shows **Send to the bank**. The confirmation says in capitals
+whether the connection is the bank's **test environment** (no real money moves) or a **live** bank, shows the
+number of employees, the net total and the account, takes the payment date (today, or up to 30 days ahead) and
+needs a tick before it sends. The request repeats what was confirmed (`mode: "sandbox" | "live"`): if the bank
+connection changed meanwhile, nothing is sent (`409 bank_mode_changed`).
+
+- What goes: the run's SIF exactly as **Download WPS file** builds it, with the account, the payment date and the
+  purpose (`salary`, or `end_of_service` for a final settlement). Each line's IBAN (or a 14 to 16 digit salary card)
+  and amounts are checked first; the bridge checks the file again (count and total of the `SCR` record, AED).
+- **Once only.** The file is stored (sealed, `payroll_bank_files`) before it leaves; its id is the idempotency key
+  from which the bridge derives the bank's reference. One file per run is with the bank at a time: pressing again
+  returns it. When the bank did not answer (`unknown`), **Send again** asks the bank first and takes its answer when
+  it has the file; only when the bank has nothing under the file's key (`not_found`), at least 15 minutes after the
+  file last left (`409 bank_file_unconfirmed` before that), does the same file go again under the same key. A
+  refusal of that copy leaves the file `unknown`, as it may be the bank refusing a duplicate of a first one it paid.
+  Only while the run is approved: a run marked paid meanwhile (paid another way) is never sent again
+  (`409 not_approved`), as the bank might then pay it twice. After a rejection of a first send nothing was paid, and
+  **Send a new file** makes a new instruction. The files are in the full backup, so a restored run shows what went
+  to the bank and is never sent a second time (the restored company's bank connection is a new one).
+- **Who.** Owners and admins in a session, and API tokens with the `full` scope; never automation or the assistant
+  (there is no tool for it). One send or check per run at a time (`409 bank_file_busy`).
+- **Following it.** `unknown` (sent, no answer), `processing`, `completed`, `partial` (the bank names the records it
+  did not pay: the run shows those employees, to be paid another way) or `rejected` (with the bridge's or the bank's
+  code). **Check status** asks the bank; automation asks again every 15 minutes for 30 days about files that are not
+  final, and never sends. Marking the run paid stays a person's step (or the bank line's match): the transfer is
+  booked on the day it shows on the statement.
+- **Audit**: `payroll.bank_file_sent` with the run, the file and the status only, never an amount, a name or an IBAN.
+
+**The ministry's answers** (Payroll → WPS):
+- **WPS status**: the employer's WPS status by salary month, as MOHRE reports it (**Check now**). The months show in
+  the WPS table's **Ministry** column, and the latest one next to the payroll page's title.
+- **Workers at the ministry**: the workers MOHRE lists for the employer compared with the employees here by Emirates
+  ID (**Compare now**), as a review list: `missing` (on the ministry's list, not employed here: unknown, or left
+  here, with the date), `extra` (employed here, not listed as active there: no Emirates ID here, inactive there, or
+  not listed) and `wage` (the wage registered there differs from the fixed monthly pay here, when the bank passes
+  the wage on). Recomputed from the last answer whenever the page opens, so a fix here shows at once.
+- The last answer of each is kept sealed with the bank connection and goes when the connection goes. Each check is
+  audited as `payroll.ministry_checked` (which check, the connection). Twenty checks an hour per company.
 
 ## Importing a register from another payroll system
 
@@ -519,7 +572,12 @@ All routes require Owner or Admin.
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/loans/:id` | `409 loan_recovered`, `409 loan_in_run` |
 | POST | `/api/companies/:cid/payroll/settlements` | `{ employee_id, last_day, reason, notice_days?, notice_by_worker?, leave_days?, ticket?, salary_days?, deductions?: [{ kind, amount, note? }] }` → `201` draft run with `settlement`; `409 settlement_exists` |
 | GET | `/api/companies/:cid/payroll/runs/:id/statement` | the settlement statement PDF (`409 not_settlement`) |
-| GET | `/api/companies/:cid/payroll/wps-compliance?year=YYYY` | `{ months: [{ month, due_on, employees, run_id, status, paid_on, late_days, overdue_days, under_85, under_85_lawful }], settlements: [...] }` |
+| GET | `/api/companies/:cid/payroll/wps-compliance?year=YYYY` | `{ months: [{ month, due_on, employees, run_id, status, paid_on, late_days, overdue_days, under_85, under_85_lawful, ministry? }], settlements: [...], ministry_checked_at? }` |
+| GET | `/api/companies/:cid/payroll/bank` | `{ settings: { connection?, account?, registration_number?, emirates_id? }, connections: [{ id, provider, name, sandbox, features, accounts: [{ id, name, currency }] }], features, sandbox?, error?, wps_status?: { checked_at, months: [{ month, status, date? }] }, wage_check?: { checked_at, items: [{ kind: missing \| extra \| wage, … }] } }`; `features` lists what the chosen connection offers of `payroll_files`, `wps_status`, `wage_verification` |
+| PUT | `/api/companies/:cid/payroll/bank/settings` | `{ connection: id \| null, account?, registration_number?, emirates_id? }` → as `GET`; `422 connection: invalid \| not_supported`, `account: invalid \| other_currency`, `registration_number`, `emirates_id: invalid`; tokens need `full` |
+| POST | `/api/companies/:cid/payroll/bank/wps-status`, `/api/companies/:cid/payroll/bank/employees` | asks the bank for the ministry's WPS status or worker list → as `GET`; `409 bank_not_configured`, `409 not_supported`, `bank_*` errors ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#protocol-v1)); `429` after 20 an hour; tokens need `full` |
+| POST | `/api/companies/:cid/payroll/runs/:id/bank/submit` | `{ mode: sandbox \| live, value_date? }` → the file `{ id, status, reference?, code?, sandbox, provider, account, value_date, by, sent_at, checked_at?, records: [{ row, status, code?, employee_id?, name? }] }`; a run with a file not rejected gets it back (an `unknown` one: the bank is asked, and it goes again under its key only after `not_found`, else `409 bank_file_unconfirmed`); `409 not_approved`, `409 bank_not_configured`, `409 not_supported`, `409 bank_mode_changed`, `409 bank_file_busy`, `409 nothing_to_pay`, `409 payroll_settings_missing`, `422 value_date: out_of_range`, `422 lines.N.iban: invalid_iban`; tokens need `full` |
+| POST | `/api/companies/:cid/payroll/runs/:id/bank/status` | asks the bank about the run's file when it is not final → the file (with `error` when the bank did not answer); tokens need `full` |
 | GET, POST | `/api/companies/:cid/people/:id/certificates` | POST `{ kind: experience \| salary, addressee?, request_id? }` → PDF; GET → `[{ id, kind, status: requested \| issued \| rejected, number, addressee, note, requested_at, issued_at, issued_by, downloadable }]`; Payroll and People access; `409 no_settlement`, `409 employee_left`, `409 not_requested` |
 | POST | `/api/companies/:cid/people/:id/certificates/:cert/reject` | `{ note? }`: refuses an employee's request (`409 not_requested`) |
 | GET | `/api/companies/:cid/payroll/runs/:id/payslips/:employee_id` | the salary slip PDF (approved or paid runs; `404` for a draft) |
@@ -527,7 +585,8 @@ All routes require Owner or Admin.
 | GET | `/api/companies/:cid/payroll/runs/:id/scheme-contributions` | CSV of the run's savings-scheme contributions |
 
 Runs carry `kind` (`regular` or `settlement`), `due_on`, `late_days`, `under_85`, `under_85_lawful`, the
-`pension_*` totals, `settlement`, `minimum_wage_override`, `bank_line` and `returns`; their lines `leave_encashment {
+`pension_*` totals, `settlement`, `minimum_wage_override`, `bank_line`, `returns` and `bank_file` (the latest file sent
+to the bank, as above); their lines `leave_encashment {
 days, amount }`, `air_ticket`, `provision { leave_days, leave, ticket }` (measured at approval), `scheme { scheme,
 from, rate, salary, amount }`, `hours_ratio` and `temporary`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`
 and `lines[].air_ticket`. Employees carry `hours_per_week`, `eos { scheme: dews | savings, from, basic? }`, `air_ticket
@@ -547,6 +606,11 @@ Assistant and MCP tools (Owner or Admin only):
 - `create_final_settlement` (critical, needs confirmation).
 
 ## Not verified
+
+- Through the bank: the meaning of each status word the ministry reports (only `paid` is shown as good, anything else
+  as a warning); whether a bank passes the registered wage on with the worker list (without it there is no `wage`
+  item); which employer Emirates ID the ministry expects for a company (the owner's or the authorised signatory's):
+  ask the bank.
 
 - The AED 3,000 GPSSA floor (reported by the national press quoting GPSSA; the law's text could not be
   retrieved), the ADPF rates and caps, and the GCC cap at the UAE employer's 15%: all are overridable per

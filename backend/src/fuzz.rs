@@ -2353,6 +2353,41 @@ mod iban_answers {
 }
 
 // ---------------------------------------------------------------------------
+// Bank bridge answers about payroll files and the ministry's worker list (docs/PAYROLL.md "Through the bank")
+// ---------------------------------------------------------------------------
+
+mod payroll_bank {
+    use super::*;
+
+    /// Whatever a bridge answers (the operator's, or a company's own), a file keeps our own words and bounded fields,
+    /// and the worker list compares without panicking.
+    #[test]
+    fn fuzz_payroll_bank_answers() {
+        let s = seeds(&[
+            r#"{"status":"partial","reference":"ABCDEFGH23456789","records":[{"row":2,"status":"rejected","code":"INVALID_IBAN"}]}"#,
+            r#"{"status":"processing","reference":"REF-1"}"#,
+            r#"{"employees":[{"emirates_id":"784199012345671","unified_number":"61234567","active":true,"wage":"8000.00"},{"emirates_id":"784-1990","active":false}]}"#,
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"status\":",
+            b"\"records\":[",
+            b"\"row\":4294967296",
+            b"\"row\":-1",
+            b"\"wage\":\"1e30\"",
+            b"\"active\":false",
+            b"\"emirates_id\":null",
+            b"\"completed\"",
+            b"null",
+            b"{",
+        ];
+        fuzz("payroll bank answers", s, D, nasty_texts(), 3000, |b| {
+            let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+            crate::payroll::bank::fuzz_answer(&v);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Stripe balance transactions (the statement of the Stripe clearing account, B062)
 // ---------------------------------------------------------------------------
 

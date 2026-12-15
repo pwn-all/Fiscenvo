@@ -50,6 +50,10 @@ Both or neither. With `DATA_RESIDENCY=ae` the bridge host must be listed in `RES
   sees the status. Only signed-in sessions reach these routes, never API tokens or messenger links.
 - **Audit.** `bankfeed.connected`, `bankfeed.disconnected` (both also emailed to owners and admins),
   `bankfeed.synced` (counts only) and `bankfeed.failed` (error code only).
+- **Capabilities beyond statements** ([Capabilities](#capabilities)) keep their last read answers (the ministry's
+  WPS status and worker list) sealed with the connection, so they go when it goes; a refused capability is
+  remembered there too. A refused consent or credentials while calling one marks the connection **Reconnect
+  needed**, as a sync does.
 
 ## How a sync works
 
@@ -81,7 +85,7 @@ replaces the stored one.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances", "verify_iban", "payments", "bill_payments"], sandbox }] }` (`sandbox`: a bank's test environment, whose answers are test data) |
+| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances", …], sandbox }] }` (`sandbox`: a bank's test environment, whose answers are test data and where no real money moves) |
 | `POST /v1/connections` | `{ provider, credentials?, redirect_uri?, state? }` | `{ status: "connected", connection }` or `{ status: "redirect", redirect_url, pending }` (`redirect_url` must be `https://`, else `502 bank_unavailable`) |
 | `POST /v1/connections/complete` | `{ provider, pending, callback: { …query parameters } }` | `{ status: "connected", connection }` |
 | `POST /v1/accounts` | `{ provider, connection }` | `{ accounts: [{ id, name, iban?, currency, type? }], connection? }` |
@@ -89,6 +93,10 @@ replaces the stored one.
 | `POST /v1/balances` | `{ provider, connection, account }` | `{ current, available?, currency, as_of, connection? }` |
 | `POST /v1/verify_iban` | `{ provider, connection, iban, name? }` | `{ iban, valid, result: "matched" \| "not_matched" \| "unknown", account_title?, bank_name?, bic?, reference?, checked_at, connection? }` |
 | `POST /v1/connections/revoke` | `{ provider, connection }` | `{ ok: true }` |
+| `POST /v1/payroll_files` | `{ provider, connection, idempotency_key, account, value_date, purpose: "salary" \| "end_of_service", file_name, content }` | `{ status, reference, code?, records?: [{ row, status, code? }], connection? }` ([Capabilities](#capabilities)) |
+| `POST /v1/payroll_files/status` | `{ provider, connection, idempotency_key }` | As `payroll_files`, or `status: "not_found"` |
+| `POST /v1/wps_status` | `{ provider, connection, registration_number, emirates_id }` | `{ months: [{ month: "YYYY-MM", status, date? }], connection? }` |
+| `POST /v1/wage_verification` | `{ provider, connection, registration_number, emirates_id }` | `{ employees: [{ emirates_id?, unified_number?, active, wage? }], connection? }` |
 
 `type` is free text shown when mapping; a bridge that reports a credit card account sends `type: "card"` and its
 lines signed like any account's (a purchase negative, a payment to the card positive), and the user maps it to
@@ -107,13 +115,45 @@ else counts as `provider_unavailable`). The app answers with `bank_invalid_crede
 ## Capabilities
 
 Statements are what every provider does; anything more is a **capability** the provider lists in `features` (one
-route `POST /v1/<capability>` each). Fiscenvo offers a capability through the company's first connected connection
-whose provider lists it. A bank may also turn a service off for one client: the call answers `not_supported`, and the
-app then hides that capability for this connection for a day, or until its accounts are loaded again, before asking
-again (sealed with the connection, so a new connection starts afresh). While the bridge cannot be reached nothing is offered; a call already started answers
-`bank_unavailable`. A capability call takes the connection's sync lock (`409 sync_running` during a sync), saves a
-renewed `connection`, and only `consent_expired` or `invalid_credentials` mark the connection **Reconnect needed**;
-any other failure belongs to that call alone.
+route `POST /v1/<capability>` each; a money-moving one also answers `POST /v1/<capability>/status`). Other modules
+call them through one client in `bankfeeds.rs`: `offers`/`offer` pick the connection (a connected connection whose
+provider lists the capability, and for some the one mapping the app's bank account), `capability`/`call_locked` make
+the call. A call to a capability the provider does not list is never made. A bank may also turn a service off for one
+client (or the client has no subscription to it): the call answers `not_supported`, and the app hides that capability
+for this connection for a day, or until its accounts are loaded again (sealed with the connection, so a new
+connection starts afresh). While the bridge cannot be reached nothing is offered. A capability call takes the
+connection's sync lock (`409 sync_running` during a sync), saves a renewed `connection`, and only `consent_expired`
+or `invalid_credentials` mark the connection **Reconnect needed**; any other failure belongs to that call alone.
+Errors that happen before the request leaves are the app's own (`not_supported`, `bridge_unavailable`,
+`sync_running`), never `bank_*`, so a caller moving money can tell "not sent" from "sent, answer unknown"
+(`bank_unavailable`).
+
+| Capability | What it does | Used by |
+| --- | --- | --- |
+| `statements`, `balances` | Statement lines and the balance (above) | Bank feeds |
+| `verify_iban` | Whether an IBAN has an account and whose it is | [IBAN verification](#iban-verification-verify_iban) |
+| `payments`, `bill_payments` | Transfers and utility bills from a connected account | [Payments](#payments) |
+| `payroll_files` | The bank pays a WPS salary information file (SIF) from `account` on `value_date` | [PAYROLL.md → Through the bank](PAYROLL.md#through-the-bank) |
+| `wps_status` | The employer's WPS status by salary month, as MOHRE reports it | Payroll → WPS |
+| `wage_verification` | The workers MOHRE lists for the employer, with the registered wage when the bank gives it | Payroll → WPS |
+
+### Payroll files (`payroll_files`)
+
+A money-moving capability:
+- `idempotency_key` is the app's id of the instruction (8 to 64 letters, digits, `-`, `_`). The bridge derives
+  the bank's reference from it, so a request repeated is the same instruction at the bank; a refused duplicate is
+  answered with the first one's status. The bridge never repeats such a call itself.
+- A money-moving capability answers where an instruction is at `POST /v1/<name>/status`: as below, or `not_found`
+  when the bank has nothing under the key (it never arrived).
+- `status`: `processing` until the bank's answer is final, then `completed`, `partial` (some records were not paid:
+  `records` by row of the file, `row` 1 being the first `EDR` record) or `rejected` (nothing paid, so never while a
+  record is paid or unclear). `code` and the records' `code` are codes, never free text.
+- The bridge checks the file before any bank sees it (each `EDR` record's IBAN check digits or salary card,
+  amounts of at most two decimals and never negative, the `SCR` record last with their count and total, AED) and
+  answers `invalid_request` otherwise.
+- A timeout or a 5xx after sending is `provider_unavailable`: the app keeps the instruction as `unknown` and asks
+  (`/status`). It sends the same one again (never a new one) only after `not_found`, at least 15 minutes after it
+  last left, and a refusal of that copy leaves it `unknown`.
 
 ### IBAN verification (`verify_iban`)
 
@@ -142,7 +182,8 @@ Fiscenvo uses it for UAE IBANs (`AE…`, the central bank's records behind the b
   (`cached: true`) without asking the bank, and a company asks the bank at most 60 times an hour.
 - **Access.** API tokens read the state with any scope and need `full` to ask the bank (`iban-check`, like every
   call out); the audit log records `iban.checked` with the record and check ids only.
-## Payments
+
+### Payments
 
 Providers that list `payments` or `bill_payments` in `features` move money from a connected account
 ([BANK-PAYMENTS.md](BANK-PAYMENTS.md)). `sandbox: true` marks a bank's test environment (no real money); a provider
@@ -170,7 +211,7 @@ that does not say is treated as live. Fiscenvo sends these only after its approv
   from every other way of paying and asks for its status, or sends it again with the same keys. Any other error means
   nothing was sent.
 - A provider whose bank has the service off for this client answers `not_supported`: Fiscenvo hides the feature for
-  that connection as any capability ([Capabilities](#capabilities)).
+  that connection as any capability (above).
 
 ## API
 

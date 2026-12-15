@@ -455,6 +455,8 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "marketplaces/import"
                 // Payslips go out to every employee by email.
                 || (first == "payroll" && last == "send")
+                // Payroll through the bank calls the bank: a file pays salaries.
+                || (first == "payroll" && tail.split('/').any(|s| s == "bank"))
                 // A public link to a company file, a signature or an upload request reaches people outside.
                 || (first == "files" && ["share", "signature", "requests"].contains(&last))))
         // `stock/options`: per-location costing changes every cost of sales from its date.

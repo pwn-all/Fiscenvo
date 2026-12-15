@@ -78,6 +78,8 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("inventory_settings", "items"),
     ("employees", "payroll"),
     ("payroll_runs", "payroll"),
+    // A restored run keeps the files already with its bank, so it is never sent to the bank a second time.
+    ("payroll_bank_files", "payroll"),
     ("employee_loans", "payroll"),
     ("employee_certificates", "people"),
     ("attendance_settings", "attendance"),

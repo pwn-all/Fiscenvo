@@ -333,6 +333,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["close", ..] => Some(Scope::In(Accounting, &[Sales, Purchases, Bank])),
         // What the running configuration shows of the FTA's requirements (docs/fta/checklist.md).
         ["certification"] => one(Settings),
+        // Paying through the bank and the ministry's answers use the company's bank connection (docs/PAYROLL.md).
+        ["payroll", "bank", ..] | ["payroll", "runs", _, "bank", ..] => Some(Scope::In(Payroll, &[Bank])),
         // A run's attendance suggestions show the hours it pays for: payroll's.
         ["payroll" | "employees", ..] => one(Payroll),
         ["attendance", ..] => one(Attendance),

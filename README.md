@@ -462,6 +462,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     settlement statement for the employee's signature, and the experience certificate;
   - a WPS payday calendar with the 85% rule and reminders, and WPS transfers and returned salaries matched on the
     bank statement;
+  - with the bank connected through the bank bridge: the WPS file of an approved monthly payroll goes to the bank
+    once, after a confirmation that says whether it is the bank's test environment or a live bank, and its processing
+    is followed; the WPS calendar shows the employer's WPS status at MOHRE; the workers the ministry lists are
+    compared with the employees;
   - bilingual salary slips (downloaded, emailed as encrypted links, in employee self-service) and salary
     certificates that employees ask for;
   - provisions for leave salary and air tickets, and unused leave paid in cash during the service;

@@ -10,6 +10,9 @@
 //!   rules and match suggestions are the same as for statement files.
 //! - Owners and admins connect, map and disconnect; accountants sync; everyone else reads the status.
 //!   Sessions only: API tokens and messenger links never reach these routes.
+//! - Other modules use a connection's further capabilities (IBAN checks, payments, payroll files…) through one
+//!   client: `offers`/`offer` pick the connection, `capability`/`call_locked` call it; what the bank refuses for a
+//!   connection stays hidden.
 
 use std::collections::BTreeMap;
 use std::fmt;
