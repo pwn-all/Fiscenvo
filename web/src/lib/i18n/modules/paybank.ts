@@ -185,7 +185,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.bridge_unavailable': 'لم يرد جسر البنك. لم يتم إرسال أي شيء.',
 	'err.bank_file_busy': 'يتم إرسال عملية دفع الرواتب هذه إلى البنك أو يتم التحقق منها. يرجى المحاولة مرة أخرى بعد قليل.',
 	'err.bank_file_unconfirmed': 'لا يوجد لدى البنك أي سجل لهذا الملف حتى الآن. يرجى المحاولة مرة أخرى بعد بضع دقائق.',
-	'err.bank_file_changed': 'The run\'s bank file or the payroll bank account changed since this was opened: review it and confirm again.',
+	'err.bank_file_changed': 'لقد تغير ملف البنك الخاص بالدورة أو الحساب المصرفي الخاص بكشوف المرتبات منذ فتح هذا الملف: يرجى مراجعته والتأكيد عليه مرة أخرى.',
 	'err.bank_not_configured': 'اختر اتصال البنك والحساب في «كشوف المرتبات» → «إعدادات WPS» → «عبر البنك».',
 	'err.nothing_to_pay': 'هذه العملية لا تدفع أجرًا لأي شخص.',
 	'pbk.sif_downloaded': 'تم تنزيل ملف WPS الخاص بدورة الرواتب هذه ({date}): قم بدفع الرواتب باستخدام هذا الملف وقم بوضع علامة "مدفوع" على الدورة. كما أنه لا يتم إرساله عبر البنك أيضًا، لذا لن يتم دفعه مرتين أبدًا.',
