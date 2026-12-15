@@ -1763,6 +1763,22 @@ async fn insert_lines(
         .bind(seal_doc(&ctx.dek, "bank_imports", import_id, batch))
         .execute(&mut *tx)
         .await?;
+    // A statement line under the id of a notification another line took by reference (`feed_import`): that guess is
+    // undone with the line added, and the notification is recorded on its own line.
+    let moved: HashSet<Vec<u8>> = match provisional {
+        true => HashSet::new(),
+        false => sqlx::query_scalar(
+            "WITH taken AS (SELECT id, alt FROM bank_transactions WHERE account_id = $1 AND alt = ANY($2) \
+             AND alt <> dedupe FOR UPDATE) \
+             UPDATE bank_transactions t SET alt = NULL FROM taken WHERE t.id = taken.id RETURNING taken.alt",
+        )
+        .bind(id)
+        .bind(fresh.iter().map(|(_, k)| k.to_vec()).collect::<Vec<_>>())
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect(),
+    };
     for (i, (l, key)) in fresh.iter().enumerate() {
         let tid = Uuid::now_v7();
         let data = TxData {
@@ -1774,8 +1790,8 @@ async fn insert_lines(
             ..Default::default()
         };
         sqlx::query(
-            "INSERT INTO bank_transactions (id, company_id, account_id, import_id, date, dedupe, data, refkey, provisional) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (account_id, dedupe) DO NOTHING",
+            "INSERT INTO bank_transactions (id, company_id, account_id, import_id, date, dedupe, data, refkey, provisional, \
+             alt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (account_id, dedupe) DO NOTHING",
         )
         .bind(tid)
         .bind(ctx.id)
@@ -1786,6 +1802,7 @@ async fn insert_lines(
         .bind(seal_doc(&ctx.dek, "bank_transactions", tid, &data))
         .bind(refkeys.get(i).cloned().flatten())
         .bind(provisional)
+        .bind(moved.contains(key.as_slice()).then_some(key.as_slice()))
         .execute(&mut *tx)
         .await?;
     }
@@ -1808,7 +1825,9 @@ pub(crate) struct FeedLine {
 ///
 /// `notified`: the lines come from the bank's notifications, ahead of its statement; they are kept as
 /// provisional. A notified line and its statement line are one posting, paired one to one by the bank's
-/// reference and the amount (`refkey`), whichever comes first: the second is not added (`pair`).
+/// reference and the amount (`refkey`), whichever comes first: the second is not added (`pair`). Paired by reference
+/// only, it is a guess the statement settles: its ids are the bank's postings, so a statement line under the id of a
+/// notification another line took is a posting of its own, and takes that notification (`insert_lines`).
 pub(crate) async fn feed_import(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1865,8 +1884,17 @@ pub(crate) async fn feed_import(
         })
         .map(|r| r.0.clone())
         .collect();
-    // A paired line's other key is taken too (`alt`): a notification repeated after its statement adds nothing.
-    let existing: HashSet<Vec<u8>> = rows.into_iter().flat_map(|(d, alt, ..)| std::iter::once(d).chain(alt)).collect();
+    // Notifications other lines took by reference under another id (their `alt`): a statement line under that id is
+    // another posting, whose notification it was.
+    let aliases: HashSet<Vec<u8>> = match notified {
+        true => HashSet::new(),
+        false => rows.iter().filter_map(|(d, alt, ..)| alt.clone().filter(|a| a != d)).collect(),
+    };
+    // A paired line's other key is taken too (`alt`): a notification repeated after its statement adds nothing. A
+    // statement's ids are the bank's postings: a statement line is a duplicate only of a line under its own id, never of a
+    // notification another line took by reference (`insert_lines` moves that one to it).
+    let existing: HashSet<Vec<u8>> =
+        rows.into_iter().flat_map(|(d, alt, ..)| std::iter::once(d).chain(alt.filter(|_| notified))).collect();
     let mut seen = HashSet::new();
     let mut fresh: Vec<(&Line, &Vec<u8>)> = Vec::new();
     let mut fresh_refs = Vec::new();
@@ -1879,7 +1907,8 @@ pub(crate) async fn feed_import(
         if (existing.contains(k) && !own) || !seen.insert(k.clone()) {
             continue;
         }
-        let partner = r.as_ref().and_then(|r| partners.get_mut(r)).filter(|n| **n > 0);
+        // A statement line whose notification (same id) another line took by reference was notified: it takes no other.
+        let partner = r.as_ref().and_then(|r| partners.get_mut(r)).filter(|n| **n > 0 && !aliases.contains(k));
         if (own || partner.is_some()) && pair(st, ctx, id, &l.line, k, r.as_deref(), notified).await? {
             if let Some(n) = partner {
                 *n -= 1;
@@ -3229,7 +3258,26 @@ async fn receipt_link(
 /// Matches a line to invoices (recording the payments) or expenses. All or nothing: the line is claimed
 /// with the planned links before any document changes, so a second match of it (another tab,
 /// automation, the assistant) gets a 409; a failure undoes what was recorded and releases the line.
+/// A match, pinned: it holds the company row (`CompanyCtx::begin`'s shared lock) from before its first document write
+/// until the line is saved, as an undo does (`reset_tx`). Documents and the line are written in transactions of their
+/// own, so a key rotation, a filed return or closed books (each takes the row `FOR UPDATE`) waits for both or comes
+/// before either: never between, leaving documents written for a line that is not, or the other way round.
 async fn apply_match(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    a: &AccountData,
+    links: Vec<LinkIn>,
+    difference: Option<DifferenceIn>,
+    by: Option<&str>,
+) -> AppResult<()> {
+    let pin = ctx.begin(&st.db).await?;
+    let done = match_line(st, ctx, t, a, links, difference, by).await;
+    let _ = pin.rollback().await; // it wrote nothing
+    done
+}
+
+async fn match_line(
     st: &AppState,
     ctx: &CompanyCtx,
     t: &mut Tx,
@@ -3935,6 +3983,9 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
             return Err(AppError::conflict("already_reconciled", "This line was just reconciled elsewhere; reload it"));
         }
         let from = t.data.status();
+        // Pinned (`apply_match`): the line is saved in the transaction that held the company row while its documents
+        // were undone.
+        let mut tx = ctx.begin(&st.db).await?;
         undo_links(st, ctx, t.id, &t.data.links).await?;
         undone = std::mem::take(&mut t.data.links);
         t.data = TxData {
@@ -3954,7 +4005,6 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
             ..t.data.clone()
         };
         // A payment to the FTA this line recorded goes with its categorisation.
-        let mut tx = ctx.begin(&st.db).await?;
         save_line(&mut tx, ctx, t, from).await?;
         crate::tax_account::link_bank_line(&mut tx, ctx, t.id, None).await?;
         tx.commit().await?;

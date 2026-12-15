@@ -482,7 +482,9 @@ struct SubmitIn {
     mode: String,
     /// The unanswered file the member confirmed sending again (required for it); unsaid, a new instruction.
     file_id: Option<Uuid>,
-    /// The bank account (its id at the bank) the confirmation of a new instruction named.
+    /// The bank connection and its account (the account's id at that bank) the confirmation of a new instruction named:
+    /// an account id is the bank's own, so two connections may both have `acc-aed`.
+    connection: Option<Uuid>,
     account: Option<String>,
 }
 
@@ -580,7 +582,7 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
     }
     let bank = settings.bank.clone().unwrap_or_default();
     let (Some(connection), Some(account)) = (bank.connection, bank.account) else { return Err(not_configured()) };
-    if req.account.as_ref().is_some_and(|a| *a != account) {
+    if req.connection.is_some_and(|c| c != connection) || req.account.as_ref().is_some_and(|a| *a != account) {
         return Err(file_changed());
     }
     // The member confirmed a test or a live bank: it must still be the one the file goes to.

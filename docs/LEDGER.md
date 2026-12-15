@@ -754,7 +754,10 @@ change in cash to the fils (`ledger::statements::flows`):
   receivable) stays a working-capital change; cash that later clears such a receivable (a current asset) by a journal or a bank line is the interest
   received, up to what was accrued on it and not collected yet, in investing; a customer's payment of a document on
   the same account stays operating. An accrual reversed (interest debited against the receivable, in full or in part)
-  is the same non-cash item with the other sign: no cash moves, and less is left to collect as interest (test
+  is the same non-cash item with the other sign: no cash moves, and less is left to collect as interest. A collection
+  reversed (cash put back on the receivable by journal or bank line, such as the collecting journal reversed) is the
+  same with the other sign: what was received as interest goes back out of investing first, operating is untouched,
+  and it is left to collect again, so the next collection is interest received (test
   `accrued_interest_is_not_received_cash`).
 
 The opening and closing cash are the trial balance's cash accounts at the day before the period and at its end; the

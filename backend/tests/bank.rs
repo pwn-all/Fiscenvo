@@ -2639,3 +2639,76 @@ async fn bank_rules_with_a_supplier_and_the_assistants_bank_tools() {
     let tb = support::tb(u, &base, "2026-12-31").await;
     assert_eq!((tb.get("1100"), tb.get("7100")), (dec("0"), dec("40")));
 }
+
+/// A match and its undo write the documents and then the line: a return filed (the company row taken `FOR UPDATE`,
+/// `filed_seq` moved) while the invoice's payment is being written waits for the line, never lands between them. Before,
+/// the line's own write was refused (`period_locked`): the payment recorded with the line left as it was, or the payment
+/// taken off with the line left matched.
+#[tokio::test]
+async fn a_return_filed_during_a_match_or_its_undo_waits_for_the_line() {
+    let Some((db, mut ceo, base, customer, acc)) = bank_fixture("pinned").await else { return };
+    let lines = statement(&mut ceo, &base, &acc, "05/12/2026;Transfer;T;;1,050.00\n").await;
+    let line = lines["T"]["id"].as_str().unwrap().to_string();
+    let inv = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
+    let cid = base.rsplit('/').next().unwrap().to_string();
+    let path = format!("{base}/bank/transactions/{line}");
+    let to_invoice = json!({ "links": [{ "kind": "invoice", "id": inv }] });
+    for (step, url, body, status, due) in [
+        ("match", format!("{path}/match"), Some(to_invoice), "matched", "0.00"),
+        ("undo", format!("{path}/reset"), None, "unmatched", "1050.00"),
+    ] {
+        // The invoice's write is held; a filing asks for the company row meanwhile, and is let go once it waits.
+        let mut gate = db.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
+        sqlx::query("SELECT 1 FROM invoices WHERE id = $1::uuid FOR UPDATE")
+            .bind(&inv)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let mut tab = ceo.clone();
+        let writing = tokio::spawn(async move { tab.call("POST", &url, body).await });
+        common::wait_behind(&db, holder, 1).await;
+        let mut filing = db.begin().await.unwrap();
+        let filer: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *filing).await.unwrap();
+        let company = cid.clone();
+        let filed = tokio::spawn(async move {
+            sqlx::query("SELECT 1 FROM companies WHERE id = $1::uuid FOR UPDATE")
+                .bind(&company)
+                .execute(&mut *filing)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = $1::uuid")
+                .bind(&company)
+                .execute(&mut *filing)
+                .await
+                .unwrap();
+            filing.commit().await.unwrap();
+        });
+        for tries in 0.. {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT coalesce(bool_or(wait_event_type = 'Lock'), false) FROM pg_stat_activity WHERE pid = $1",
+            )
+            .bind(filer)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert!(tries < 500, "{step}: the filing never waited");
+            if waits {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        gate.commit().await.unwrap();
+        let (s, b) = writing.await.unwrap();
+        filed.await.unwrap();
+        assert_eq!(s, StatusCode::OK, "{step}: {b}");
+        let list = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await;
+        let l = list["items"].as_array().unwrap().iter().find(|l| l["id"] == line.as_str()).unwrap().clone();
+        let left = ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await["totals"]["due"].clone();
+        assert_eq!(
+            (l["status"].as_str(), left.as_str()),
+            (Some(status), Some(due)),
+            "{step}: the line and the invoice agree"
+        );
+    }
+}

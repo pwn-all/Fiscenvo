@@ -488,8 +488,8 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
     let interest_received =
         |a: &Account| ifrs18 && a.kind == AccountType::Income && ["interest", "dividends"].contains(&a.subtype);
     let accrued_interest = |a: &Account| ifrs18 && a.role == Some(acct::ACCRUED_INTEREST);
-    // Interest or dividends accrued and not yet received, by the current asset that holds them.
-    let mut accrued_on: HashMap<String, Decimal> = HashMap::new();
+    // Interest or dividends accrued and not yet received, and those received, by the current asset that holds them.
+    let mut accrued_on: HashMap<String, (Decimal, Decimal)> = HashMap::new();
     let mut ordered: Vec<&Posting> = postings.iter().filter(|p| p.date <= to).collect();
     ordered.sort_by_key(|p| p.date);
     for p in ordered {
@@ -521,7 +521,8 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
             }
         }
         // Cash that later clears such a receivable by journal or bank line is the interest received (investing), up to
-        // what was accrued on it; a customer's payment of a document is not.
+        // what was accrued on it; a customer's payment of a document is not. Like an accrual, a collection is signed:
+        // cash put back on the receivable (the collection reversed) gives back what was received first, to collect again.
         let mut collected = vec![Decimal::ZERO; p.lines.len()];
         for (i, (l, a)) in p.lines.iter().zip(&accounts).enumerate() {
             if cash(a) || pnl(a) || invested(a) || a.kind != AccountType::Asset {
@@ -529,14 +530,14 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
             }
             if accrued {
                 // A reversal leaves less to collect as interest (never below nothing).
-                let open = accrued_on.entry(a.code.clone()).or_default();
+                let (open, _) = accrued_on.entry(a.code.clone()).or_default();
                 *open = (*open + accrual[i]).max(Decimal::ZERO);
             } else if has_cash
                 && ["journal", "bank"].contains(&p.source)
-                && let Some(open) = accrued_on.get_mut(&a.code).filter(|o| **o > Decimal::ZERO)
+                && let Some((open, got)) = accrued_on.get_mut(&a.code)
             {
-                collected[i] = (l.credit - l.debit).min(*open).max(Decimal::ZERO);
-                *open -= collected[i];
+                collected[i] = (l.credit - l.debit).min(*open).max(-*got);
+                (*open, *got) = (*open - collected[i], *got + collected[i]);
             }
         }
         if p.date < from {
@@ -1468,6 +1469,26 @@ mod tests {
         let full = cash_flow(&c, &partly, &q2, &Investing::default(), true);
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!(got, (d("60"), d("60")), "{full:?}");
+
+        // Collected by journal, then that journal reversed: the receipt goes back (investing nets to nil), operating
+        // stays nil, and the accrual is open again, so the next collection is interest received; reversed in the next
+        // quarter, that quarter gives the receipt back.
+        let mut back = postings.clone();
+        back.push(post("2027-02-20", "journal", &[("1010", "100"), ("1100", "-100")]));
+        back.push(post("2027-02-25", "journal", &[("1100", "100"), ("1010", "-100")]));
+        let full = cash_flow(&c, &back, &q1, &Investing::default(), true);
+        let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
+        assert_eq!(got, (d("30"), Decimal::ZERO), "{full:?}");
+        back.push(post("2027-04-10", "bank", &[("1010", "100"), ("1100", "-100")]));
+        let full = cash_flow(&c, &back, &q2, &Investing::default(), true);
+        let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
+        assert_eq!(got, (d("100"), Decimal::ZERO), "{full:?}");
+        let mut late = postings.clone();
+        late.push(post("2027-03-20", "journal", &[("1010", "100"), ("1100", "-100")]));
+        late.push(post("2027-04-05", "journal", &[("1100", "40"), ("1010", "-40")]));
+        let full = cash_flow(&c, &late, &q2, &Investing::default(), true);
+        let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
+        assert_eq!((got, amount(&full, "net_change", 0)), ((d("-40"), Decimal::ZERO), d("-40")), "{full:?}");
 
         // One journal books a sale and the interest on the same receivable: only the interest's 100 is the non-cash
         // investing item; the sale's 1,000 stays a working-capital change, so operating nets to nil with no cash.

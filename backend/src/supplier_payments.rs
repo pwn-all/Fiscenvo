@@ -1181,6 +1181,9 @@ pub struct CreateIn {
     /// Worked out and checked, nothing saved (`?preview=true`): what the review step shows.
     #[serde(skip)]
     pub preview: bool,
+    /// The total the review showed: the batch is made only while it still works out to it (`409 batch_changed`, a bill
+    /// paid in part or a credit note added since).
+    pub total: Option<Decimal>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1408,6 +1411,12 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     };
     let aed = data.total_aed().max(booked_aed);
     let status = if threshold.is_some_and(|t| aed > t) { "pending" } else { "approved" };
+    if req.total.is_some_and(|t| t != data.total()) {
+        return Err(AppError::conflict(
+            "batch_changed",
+            "The bills or credit notes changed since the review: review again",
+        ));
+    }
     if req.preview {
         let now = OffsetDateTime::now_utc();
         let (id, number, created_by, approved_by) = (Uuid::nil(), String::new(), None, None);
@@ -2554,7 +2563,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     note: s("note"),
                     method: s("method"),
                     biller: None,
-                    preview: false,
+                    ..Default::default()
                 };
                 let b = create_batch(st, ctx, req).await?;
                 let summary_text = format!(

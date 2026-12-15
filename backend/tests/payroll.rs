@@ -1848,11 +1848,23 @@ async fn a_stale_bank_confirmation_sends_nothing_else() {
     let submit = w.runs(&format!("{nov}/bank/submit"));
     let (s, e) = w.ceo.call("POST", &submit, Some(json!({ "mode": "sandbox", "file_id": f["id"] }))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_changed")), "{e}");
-    let (s, e) = w.ceo.call("POST", &submit, Some(json!({ "mode": "sandbox", "account": "acc-usd" }))).await;
-    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("bank_file_changed")), "{e}");
+    // A new file's dialog named the connection, its account and the kind of bank; another member then moved payroll to
+    // a second connection whose bank also calls its AED account `acc-aed`. Each part named must still stand.
+    let first = w.feed.clone();
+    let second = connect_bank(&mut w.ceo, &w.base).await;
+    for (confirmed, refused) in [
+        (json!({ "mode": "sandbox", "connection": first, "account": "acc-aed" }), "bank_file_changed"),
+        (json!({ "mode": "sandbox", "connection": second, "account": "acc-usd" }), "bank_file_changed"),
+        (json!({ "mode": "sandbox", "account": "acc-usd" }), "bank_file_changed"),
+        (json!({ "mode": "live", "connection": second, "account": "acc-aed" }), "bank_mode_changed"),
+    ] {
+        let (s, e) = w.ceo.call("POST", &submit, Some(confirmed.clone())).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some(refused)), "{confirmed}: {e}");
+    }
     assert_eq!(sent(&w.bank).len(), n, "nothing sent");
-    // Confirmed as it stands: a new file.
-    let f2 = w.ceo.ok("POST", &submit, Some(json!({ "mode": "sandbox", "account": "acc-aed" }))).await;
+    // Confirmed as it stands: a new file, through the second connection.
+    let now = json!({ "mode": "sandbox", "connection": second, "account": "acc-aed" });
+    let f2 = w.ceo.ok("POST", &submit, Some(now)).await;
     assert_eq!((f2["status"].as_str(), f2["id"] != f["id"]), (Some("processing"), true), "{f2}");
 
     // A new file's dialog is open while another member's file goes unanswered. Confirmed a day later, the bank having

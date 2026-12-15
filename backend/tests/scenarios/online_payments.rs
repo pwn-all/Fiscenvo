@@ -630,11 +630,22 @@ async fn stripe_disputes_follow_their_charges() {
     }
     assert!(held, "the reset never reached the removal");
     balance.lock().unwrap().push(recent(6, "dispute_reversal", 10_500));
-    let sync = co.p("payments/balance-sync");
-    let won = co.owner.post(&sync, json!({}));
-    let won = tokio::time::timeout(std::time::Duration::from_secs(60), won).await.expect("not held");
-    assert_eq!(won["disputes"], 1, "{won}");
+    // The dispute won is recorded meanwhile; the sync's own last write (its cursor, under the company row) waits for the
+    // reset, which holds that row shared until its line is saved.
+    let (mut tab, sync) = (co.owner.b.clone(), co.p("payments/balance-sync"));
+    let syncing = tokio::spawn(async move { tab.call("POST", &sync, Some(json!({}))).await });
+    let mut won = false;
+    for _ in 0..1500 {
+        won = due(&mut co, &third).await.is_zero();
+        if won {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(won, "the dispute won was not recorded while the reset was held");
     gate.commit().await.unwrap();
+    let (status, synced) = syncing.await.unwrap();
+    assert_eq!((status, synced["disputes"].as_u64()), (axum::http::StatusCode::OK, Some(1)), "{synced}");
     let (status, err) = resetting.await.unwrap();
     assert_eq!((status, err["error"].as_str()), (axum::http::StatusCode::CONFLICT, Some("dispute_order")), "{err}");
     assert_eq!(due(&mut co, &third).await, Decimal::ZERO, "paid once: the charge, taken back and won back");

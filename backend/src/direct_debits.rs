@@ -755,6 +755,11 @@ impl Instalment {
         matches!(self.status.as_str(), "paid" | "bounced" | "rejected" | "cancelled")
     }
 
+    /// Back unpaid or refused: the invoice's reminders go on (`settle`), and no later send pauses them.
+    fn unpaid(&self) -> bool {
+        matches!(self.status.as_str(), "bounced" | "rejected")
+    }
+
     /// The bank has (or may have) it.
     fn at_bank(&self) -> bool {
         matches!(self.status.as_str(), "unknown" | "pending")
@@ -891,12 +896,19 @@ fn due_day(st: &AppState) -> time::Date {
 
 async fn collection_json(st: &AppState, ctx: &CompanyCtx, c: &Collection) -> AppResult<Value> {
     let today = due_day(st);
-    let next = if c.data.instalments.iter().any(|i| i.due(today)) {
+    // Offered for sending only when it would go: an instalment due, and why not otherwise (`sendable`'s refusal).
+    let (mut next, mut blocked) = (None, None);
+    if c.data.instalments.iter().any(|i| i.due(today)) {
         let (m, last) = (load_mandate(st, ctx, c.mandate_id).await?, last_debit(st, ctx, c.mandate_id).await?);
-        next_due(&c.data.instalments, last, &m.data.frequency, today)
-    } else {
-        None
-    };
+        next = next_due(&c.data.instalments, last, &m.data.frequency, today);
+        if c.status == "approved" && next.is_some() {
+            let route = bankfeeds::pay_route(st, ctx, c.data.account_id.unwrap_or_default(), FEATURE).await?;
+            blocked = match sendable(c, &m, route.as_ref(), settings(st, ctx).await?.enabled, today) {
+                Err(AppError::Api { code, .. }) => Some(code),
+                _ => None,
+            };
+        }
+    }
     let list: Vec<Value> = c
         .data
         .instalments
@@ -909,13 +921,12 @@ async fn collection_json(st: &AppState, ctx: &CompanyCtx, c: &Collection) -> App
         })
         .collect();
     let total: Decimal = c.data.instalments.iter().map(|i| i.amount).sum();
-    // Sent only while direct debits are on (`send`).
-    let sendable = c.status == "approved" && next.is_some() && settings(st, ctx).await?.enabled;
+    let can_send = c.status == "approved" && next.is_some() && blocked.is_none();
     Ok(json!({
         "id": c.id, "invoice_id": c.invoice_id, "mandate_id": c.mandate_id, "status": c.status, "label": c.data.label,
         "currency": c.data.currency, "account_id": c.data.account_id, "total": total, "sandbox": c.data.sandbox,
         "instalments": list, "sent_by_name": c.data.sent_by_name, "checked_at": c.data.checked_at,
-        "can_send": sendable && ctx.role >= Role::Admin,
+        "can_send": can_send && ctx.role >= Role::Admin, "send_blocked": blocked,
         "can_cancel": matches!(c.status.as_str(), "pending_approval" | "approved")
             && !c.data.instalments.iter().any(Instalment::at_bank),
         "approval": approvals::state_of(st, ctx, "dd_collection", c.id).await?,
@@ -1321,10 +1332,11 @@ fn already_recorded(payments: &[invoices::Payment], i: &Instalment, others: &[In
     })
 }
 
-/// What new final statuses do (`before`: the statuses as loaded): a paid instalment is recorded on the invoice; a debit
-/// back unpaid or refused, or the end of the collection, lets the invoice's reminders go on.
+/// What new final statuses do (`before`: the statuses as loaded): a paid instalment is recorded on the invoice. A debit
+/// back unpaid or refused, or the end of the collection, lets the invoice's reminders go on once nothing is at the bank:
+/// decided from the statuses as they are, so a bounce answered while another debit was at the bank counts when that one
+/// is answered.
 async fn settle(st: &AppState, ctx: &CompanyCtx, c: &mut Collection, before: &[String]) {
-    let mut unpaid = false;
     for n in 0..c.data.instalments.len() {
         let i = c.data.instalments[n].clone();
         if before.get(n) == Some(&i.status)
@@ -1345,12 +1357,13 @@ async fn settle(st: &AppState, ctx: &CompanyCtx, c: &mut Collection, before: &[S
                     c.data.instalments[n].not_recorded = Some(why.into());
                 }
             },
-            "bounced" | "rejected" => unpaid = true,
+            "bounced" | "rejected" => {}
             _ => continue,
         }
         let event = if i.status == "paid" { "direct_debit.paid" } else { "direct_debit.unpaid" };
         ctx.audit(&st.db, event, json!({ "collection_id": c.id, "instalment": n + 1, "status": i.status })).await;
     }
+    let unpaid = c.data.instalments.iter().any(Instalment::unpaid);
     let ended = c.data.instalments.iter().all(Instalment::is_final);
     if (unpaid || ended)
         && !c.data.instalments.iter().any(Instalment::at_bank)
@@ -1411,22 +1424,38 @@ fn usable(m: &Mandate, route: &PayRoute, today: time::Date) -> Option<String> {
     m.data.mandate_reference.clone().filter(|_| ok)
 }
 
-async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute) -> AppResult<Collection> {
-    let started = std::time::Instant::now(); // the lease was taken just before
-    let mut c = load_collection(st, ctx, id).await?;
-    if c.status != "approved" {
-        return Err(AppError::conflict("collection_status", "This collection is not approved to be sent"));
+/// What an approved collection with an instalment due needs to go (`send_locked`), and so what the screen offers
+/// (`collection_json`): direct debits on, a connection offering them for its account (`route`), the way it went first
+/// (the same provider, sandbox or live), and its mandate usable there today. The mandate's scheme reference, or why not.
+fn sendable(
+    c: &Collection,
+    m: &Mandate,
+    route: Option<&PayRoute>,
+    enabled: bool,
+    today: time::Date,
+) -> AppResult<String> {
+    if !enabled {
+        return Err(off());
     }
-    // Sent again only the way it went first: the same provider, sandbox or live.
+    let route = route.ok_or_else(no_route)?;
     if c.data.provider.as_ref().is_some_and(|p| *p != route.provider) {
         return Err(no_route());
     }
     if c.data.sandbox.is_some_and(|s| s != route.sandbox) {
         return Err(mode_changed());
     }
+    usable(m, route, today).ok_or_else(not_here)
+}
+
+async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute) -> AppResult<Collection> {
+    let started = std::time::Instant::now(); // the lease was taken just before
+    let mut c = load_collection(st, ctx, id).await?;
+    if c.status != "approved" {
+        return Err(AppError::conflict("collection_status", "This collection is not approved to be sent"));
+    }
     let m = load_mandate(st, ctx, c.mandate_id).await?;
     let today = due_day(st);
-    let Some(mandate) = usable(&m, route, today) else { return Err(not_here()) };
+    let mandate = sendable(&c, &m, Some(route), settings(st, ctx).await?.enabled, today)?;
     let last = last_debit(st, ctx, c.mandate_id).await?;
     let due: Vec<usize> = next_due(&c.data.instalments, last, &m.data.frequency, today).into_iter().collect();
     if due.is_empty() {
@@ -1459,9 +1488,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
         // Each is stored `unknown`, with its own time, just before it leaves: an answer that never comes leaves it
         // `unknown`, never `scheduled`, and one not sent yet is never taken for one the bank did not receive.
         let was = c.data.instalments[n].clone();
-        let pausing = went == 0
-            && !c.data.paused
-            && !c.data.instalments.iter().any(|i| matches!(i.status.as_str(), "bounced" | "rejected"));
+        let pausing = went == 0 && !c.data.paused && !c.data.instalments.iter().any(Instalment::unpaid);
         let i = &mut c.data.instalments[n];
         (i.status, i.sent_at, i.sent_on) = ("unknown".into(), Some(now()), Some(today.to_string()));
         c.data.paused |= pausing;
@@ -2044,6 +2071,46 @@ mod tests {
             (mandate("active", "bank", false, Some("2026-12-14")), "expired"),
         ] {
             assert_eq!(usable(&m, &route, today), None, "{why}");
+        }
+        // What the screen offers is what sending checks (`sendable`): each refusal with its code.
+        let collection = |provider: Option<&str>, sandbox: Option<bool>| Collection {
+            id: Uuid::nil(),
+            invoice_id: Uuid::nil(),
+            mandate_id: Uuid::nil(),
+            status: "approved".into(),
+            data: CollectionData { provider: provider.map(str::to_string), sandbox, ..Default::default() },
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let active = mandate("active", "bank", false, Some("2026-12-15"));
+        let code = |r: AppResult<String>| match r {
+            Ok(m) => m,
+            Err(AppError::Api { code, .. }) => code.to_string(),
+            Err(e) => panic!("{e:?}"),
+        };
+        for (c, m, route, enabled, want) in [
+            (collection(None, None), &active, Some(&route), true, "MDT-0001"),
+            (collection(Some("bank"), Some(false)), &active, Some(&route), true, "MDT-0001"),
+            (collection(None, None), &active, Some(&route), false, "direct_debits_off"),
+            (collection(None, None), &active, None, true, "direct_debits_unavailable"),
+            (collection(Some("other"), Some(false)), &active, Some(&route), true, "direct_debits_unavailable"),
+            (collection(Some("bank"), Some(true)), &active, Some(&route), true, "bank_mode_changed"),
+            (
+                collection(None, None),
+                &mandate("active", "bank", false, Some("2026-12-14")),
+                Some(&route),
+                true,
+                "mandate_not_active",
+            ),
+            (
+                collection(None, None),
+                &mandate("cancelled", "bank", false, None),
+                Some(&route),
+                true,
+                "mandate_not_active",
+            ),
+        ] {
+            assert_eq!(code(sendable(&c, m, route, enabled, today)), want);
         }
     }
 
