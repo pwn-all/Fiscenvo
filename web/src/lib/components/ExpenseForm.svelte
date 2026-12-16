@@ -5,7 +5,7 @@
 	import { canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
-	import { percentOf, purchaseVatDp, suggestVat, sumPurchaseVat } from '#lib/calc.ts';
+	import { recoverableVatAed, purchaseVatDp, suggestVat, sumPurchaseVat } from '#lib/calc.ts';
 	import { clean, isDate, isDecimal, length, optTrn, recoveryPercent } from '#lib/validators.ts';
 	import {
 		BLOCKED_CATEGORIES,
@@ -564,7 +564,7 @@
 		}))
 	);
 	const blocked = $derived(BLOCKED_CATEGORIES.includes(x.category as never));
-	const recoverable = $derived(percentOf(x.vat_amount, x.recoverable_percent || '0'));
+	const recoverable = $derived(recoverableVatAed(split ? lines : [x], x.currency === 'AED' ? '1' : x.exchange_rate));
 	const imported = $derived(x.treatment === 'import_goods');
 	const release = $derived(imported && x.customs !== 'suspended' && more.customs_release);
 	const claimsVat = $derived(['standard', 'reverse_charge'].includes(x.treatment) || (imported && x.customs !== 'suspended'));
@@ -784,7 +784,7 @@
 		{#if x.category === 'supplier_advance'}<p class="small muted">{t('bill.advance_hint')}</p>{/if}
 		{#if showAttribution && x.attribution === 'residual'}<p class="small muted">{t('vr.preview_residual')}</p>
 		{:else if showAttribution && x.attribution === 'exempt'}<p class="small muted">{t('vr.preview_exempt')}</p>
-		{:else if recoverable && !cashOver && !expense?.cash_blocked}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable, x.currency) })}</p>{/if}
+		{:else if recoverable && !cashOver && !expense?.cash_blocked}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable) })}</p>{/if}
 
 		<div class="stack tight">
 			<div class="grid c2">

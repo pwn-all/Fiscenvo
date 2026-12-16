@@ -222,6 +222,20 @@ export function sumPurchaseVat(values: string[]): string {
 	return vatAmount(values.reduce((sum, v) => sum + units4(v), 0n));
 }
 
+/** Mirror ExpenseData::claimable_vat_aed. Round each line in AED before applying its recovery share. */
+export function recoverableVatAed(lines: { vat_amount: string; recoverable_percent: string }[], exchangeRate: string): string {
+	const fx = parseDec(exchangeRate);
+	if (!fx || fx.v <= 0n) return '';
+	let total = 0n;
+	for (const line of lines) {
+		const vat = parseDec(line.vat_amount || '0');
+		const pct = parseDec(line.recoverable_percent);
+		if (!vat || !pct) return '';
+		total += round2({ v: round2(mul(vat, fx)) * pct.v, s: pct.s + 4 });
+	}
+	return fmtCents(total);
+}
+
 export function selfAssessedVatAed(net: string, exchangeRate: string): string {
 	const n = parseDec(net);
 	const fx = parseDec(exchangeRate);

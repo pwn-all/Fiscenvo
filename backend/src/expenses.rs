@@ -3899,12 +3899,24 @@ pub fn sanitize(raw: &Value) -> Value {
     put("document_number", s("document_number").map(|x| json!(x.chars().take(100).collect::<String>())));
     put("date", s("date").filter(|x| v::parse_date(x).is_some()).map(|x| json!(x)));
     put("description", s("description").map(|x| json!(x.chars().take(500).collect::<String>())));
-    put("currency", s("currency").map(|x| x.to_ascii_uppercase()).filter(|x| v::is_currency(x)).map(|x| json!(x)));
-    let (net, vat, total) = (dec("net_amount"), dec("vat_amount"), dec("total_amount"));
-    let net = net.or_else(|| total.zip(vat).map(|(t, v)| t - v));
+    let currency = s("currency").map(|x| x.to_ascii_uppercase()).filter(|x| v::is_currency(x));
+    put("currency", currency.as_ref().map(|x| json!(x)));
+    let treatment = s("treatment").filter(|x| TREATMENTS.contains(&x.as_str()));
+    put("treatment", treatment.as_ref().map(|x| json!(x)));
+    // A foreign seller does not charge the buyer's reverse charge. Use the price paid and
+    // suggest the buyer's tax separately, including on each line of a mixed purchase.
+    let amounts = |kind: &str, net: Option<Decimal>, vat: Option<Decimal>, total: Option<Decimal>| {
+        if matches!(kind, "reverse_charge" | "import_goods") {
+            let paid = net.or(total);
+            (paid, paid.map(|n| self_assessed_vat(n, currency.as_deref().unwrap_or("AED"))))
+        } else {
+            (net.or_else(|| total.zip(vat).map(|(t, v)| t - v)), vat)
+        }
+    };
+    let (net, vat) =
+        amounts(treatment.as_deref().unwrap_or_default(), dec("net_amount"), dec("vat_amount"), dec("total_amount"));
     put("net_amount", net.map(|x| json!(x)));
     put("vat_amount", vat.map(|x| json!(x)));
-    put("treatment", s("treatment").filter(|x| TREATMENTS.contains(&x.as_str())).map(|x| json!(x)));
     let category = s("category").filter(|x| CATEGORIES.contains(&x.as_str()));
     if category.as_deref().is_some_and(|c| BLOCKED_CATEGORIES.contains(&c)) {
         put("recoverable_percent", Some(json!("0"))); // blocked input tax by default; the accountant can change it
@@ -3927,11 +3939,15 @@ pub fn sanitize(raw: &Value) -> Value {
                         t("category").filter(|x| CATEGORIES.contains(&x.as_str()) && x != "supplier_advance");
                     let category = category.unwrap_or_else(|| "other".into());
                     let blocked = BLOCKED_CATEGORIES.contains(&category.as_str());
+                    let treatment = t("treatment")
+                        .filter(|x| TREATMENTS.contains(&x.as_str()))
+                        .unwrap_or_else(|| "standard".into());
+                    let (net, vat) = amounts(&treatment, amount("net_amount"), amount("vat_amount"), None);
                     Some(json!({
                         "description": t("description").unwrap_or_default().chars().take(500).collect::<String>(),
-                        "net_amount": amount("net_amount")?,
-                        "vat_amount": amount("vat_amount").unwrap_or_default(),
-                        "treatment": t("treatment").filter(|x| TREATMENTS.contains(&x.as_str())).unwrap_or_else(|| "standard".into()),
+                        "net_amount": net?,
+                        "vat_amount": vat.unwrap_or_default(),
+                        "treatment": treatment,
                         "category": category,
                         "recoverable_percent": if blocked { "0" } else { "100" },
                     }))

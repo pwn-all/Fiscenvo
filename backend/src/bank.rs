@@ -4976,9 +4976,8 @@ async fn ai_suggest(st: &AppState, ctx: &CompanyCtx, t: &Tx, a: &AccountData) ->
         fields["date"] = json!(t.date.to_string());
         fields["currency"] = json!(a.currency);
         fields["net_amount"] = json!(net.to_string());
+        fields["vat_amount"] = json!(vat.to_string());
         out["expense"] = expenses::sanitize(&fields)["suggestion"].clone();
-        // Keep the tax calculated from the bank amount at its original precision.
-        out["expense"]["vat_amount"] = json!(vat);
     }
     Ok(out)
 }

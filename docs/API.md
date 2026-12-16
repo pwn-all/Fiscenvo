@@ -1478,6 +1478,10 @@ type Expense = ExpenseInput & {
 saved). PDFs are supported with Anthropic, OpenAI and Google; xAI, Qwen and DeepSeek accept images only (DeepSeek reads them with `deepseek-flash`, whatever model is set) (`422 fields.file = unsupported_for_provider`).
 `409 ai_not_configured` when AI is off.
 
+For `reverse_charge` and `import_goods`, scan suggestions use the net price (or the amount paid
+when the net price is missing) and calculate 5% separately. Check customs status before conversion.
+The suggested tax on a foreign document can have four decimal places.
+
 **Duplicates.** A new expense (also one saved from a scanned document, `POST /documents/:id/convert` with
 `{ expense: { …, allow_duplicate? } }`, and one created by the AI assistant) whose supplier document is
 already recorded by an expense not in the trash is refused with `409 duplicate`: the same

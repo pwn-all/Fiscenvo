@@ -167,6 +167,15 @@ test('purchase order remainders keep four decimal places without float errors', 
 	assert.equal(calculate.quantityLeft('3.0000'), '3');
 });
 
+test('recoverable input VAT starts with each tax amount rounded to fils', () => {
+	const part = (vat_amount: string, recoverable_percent = '100') => ({ vat_amount, recoverable_percent });
+	assert.equal(calculate.recoverableVatAed([part('5.005')], '3.6725'), '18.38');
+	assert.equal(calculate.recoverableVatAed([part('5.005', '50')], '3.6725'), '9.19');
+	assert.equal(calculate.recoverableVatAed([part('0.005', '50'), part('0.005', '50')], '3'), '0.02');
+	assert.equal(calculate.recoverableVatAed([part('5.005'), part('-0.005')], '3.6725'), '18.36');
+	assert.equal(calculate.recoverableVatAed([part('5.005')], ''), '');
+});
+
 test('foreign reverse charge keeps sub-cent VAT until conversion to dirhams', () => {
 	for (const treatment of ['reverse_charge', 'import_goods']) {
 		assert.equal(suggestVat('100.10', treatment, 'reverse_charge', 'USD'), '5.005');
@@ -299,6 +308,14 @@ Total AED 88.00`,
 	assert.equal(toSuggestion({ category: 'employee_benefits' }).suggestion.recoverable_percent, '0');
 });
 
+test('a reverse-charge notice never reduces what the employee paid', () => {
+	const document = parseReceiptText('London Consulting\nTotal Amount Due USD 100.10\nVAT reverse charge applies', TODAY);
+	const suggested = toSuggestion(document).suggestion;
+	assert.equal(suggested.treatment, 'reverse_charge');
+	assert.equal(fromScan(suggested).amount, '100.10');
+	assert.equal(suggested.vat_amount, '5.005');
+});
+
 test('receipt: foreign SaaS invoice becomes a reverse-charge suggestion', () => {
 	const r = parseReceiptText(
 		`Amazon Web Services EMEA SARL
@@ -309,7 +326,12 @@ Total Amount Due USD 120.50`,
 	);
 	assert.equal(r.currency, 'USD');
 	assert.equal(r.treatment, 'reverse_charge');
-	assert.equal(r.vat_amount, '6.03', 'self-assessed 5%');
+	assert.equal(r.vat_amount, '6.025', 'retain self-assessed 5% until conversion');
+	assert.equal(toSuggestion(r).suggestion.vat_amount, '6.025');
+	const scanned = toSuggestion({ currency: 'USD', treatment: 'reverse_charge', total_amount: '100.10', vat_amount: '0' });
+	assert.equal(scanned.suggestion.net_amount, '100.10');
+	assert.equal(scanned.suggestion.vat_amount, '5.005');
+	assert.equal(toSuggestion({ currency: 'USD', treatment: 'standard', net_amount: '100.10', vat_amount: '1' }).suggestion.vat_amount, '1.00');
 	assert.equal(r.date, '2026-11-02');
 	assert.equal(r.category, 'software');
 	assert.ok(r.issues.includes('reverse_charge_guess'));

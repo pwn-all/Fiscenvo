@@ -80,6 +80,10 @@ stay abroad, for example, is an ordinary foreign receipt. For imported goods, us
 under reverse charge** only if VAT is deferred and the customs taxable amount equals what the
 employee paid. Use Purchases for separate customs adjustments or VAT paid at customs.
 
+A reverse-charge notice on a foreign receipt does not mean that VAT is included in the price.
+A scanned USD 100.10 service with that notice suggests a reimbursement of USD 100.10. Check the
+supplier, treatment and total before you submit the receipt.
+
 For a foreign-currency service, use the UAE Central Bank rate for the supply date
 ([VATP004](https://tax.gov.ae/DataFolder/Files/Pdf/2022/AR/04-use-of-exchange-rates.pdf#page=4)).
 The company rounds the self-assessed tax to the nearest fil after conversion. For example, USD 100.10

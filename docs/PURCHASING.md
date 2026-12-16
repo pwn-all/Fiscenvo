@@ -235,6 +235,9 @@ and employee-benefit record. The document's net and VAT are their totals; its tr
 the first line. A purchase without lines (every one recorded before lines existed) is one line, its header, and a
 single line sent is stored as the header: one-line purchases post and report exactly as before.
 
+- **Receipt scans.** For reverse charge, the suggested purchase keeps the full price paid to the
+  supplier and calculates 5% separately. Confirm the treatment and, for goods, the customs status.
+  The recoverable VAT preview rounds the tax on each line in AED before applying the recovery share.
 - **VAT return:** each line in its own box (9, 3 and 10, 6, margin goods), the boxes computed line by line
   (RD Appendix 8; Decree-Law Art. 55); checks such as `expense_vat_mismatch` look at each line.
 - **Ledger:** each line's cost on its account, input VAT (1300) and self-assessed VAT (2100) of every line;
