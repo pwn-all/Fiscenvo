@@ -2727,3 +2727,56 @@ async fn a_register_closes_once_its_terminal_answered() {
     );
     assert_eq!(w.owner.ok("POST", &close, Some(json!({ "counted": "0" }))).await["status"], "closed");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filing_plugin_receives_an_approval_only_once_concurrently() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let install =
+        w.install(&probe("1.0.0", &["tax.read", "tax.file"]), PROBE, &TRUSTED, &["ui.extend", "tax.file"]).await;
+    w.owner
+        .ok(
+            "PUT",
+            &format!("{base}/tax-settings"),
+            Some(json!({"vat_period_months":1,"vat_first_period_start":"2026-01-01","ct_year_end_month":12})),
+        )
+        .await;
+    w.owner.ok("PUT", &format!("{base}/filing-provider"), Some(json!({"provider":format!("plugin:{install}")}))).await;
+    let path = format!("{base}/filings/vat/2026-01-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        w.owner.ok("POST", &format!("{path}/confirm"), Some(json!({"item":item}))).await;
+    }
+    w.owner.ok("POST", &format!("{path}/approve"), None).await;
+    // The test provider writes to its storage on entry. Keep the first call there
+    // while another administrator submits the very same approval.
+    let mut second = w.member("admin").await;
+    let mut hold = w.db.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM plugin_installs WHERE id=$1::uuid FOR UPDATE")
+        .bind(&install)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let submit = |mut b: Browser| {
+        let path = format!("{path}/submit");
+        tokio::spawn(async move { b.call("POST", &path, None).await })
+    };
+    let first = submit(w.owner.clone());
+    common::wait_behind(&w.db, pid, 1).await;
+    let mut other = submit(second.clone());
+    let refused = tokio::select! {
+        result = &mut other => Some(result.unwrap()),
+        _ = common::wait_behind(&w.db,pid,2) => None,
+    };
+    hold.commit().await.unwrap();
+    let sent = first.await.unwrap();
+    if refused.is_none() {
+        let _ = other.await;
+        panic!("both submissions entered the provider");
+    }
+    let (status, err) = refused.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("submission_in_progress")));
+    assert_eq!((sent.0, sent.1["status"].as_str()), (StatusCode::OK, Some("submitted")));
+    second.ok("POST", &format!("{path}/reopen"), None).await;
+    second.ok("POST", &format!("{path}/approve"), None).await;
+    assert_eq!(second.ok("POST", &format!("{path}/submit"), None).await["status"], "submitted");
+}

@@ -35,6 +35,9 @@ What the app does today:
 3. **Filing plugin.** An owner or admin can select an enabled integrator with the `tax.file` permission
    in *Settings → Tax & filing*. Submit the approved return, then confirm the plugin's filing reference
    against EmaraTax. Disabling the plugin or withdrawing permission removes the submission option.
+   One submission at a time is allowed per return. A concurrent submission receives
+   `409 submission_in_progress`. Plugins receive the same per-approval `idempotency_key`
+   as the HTTP connector and must use it to recognise retries.
 
 ## Return files
 

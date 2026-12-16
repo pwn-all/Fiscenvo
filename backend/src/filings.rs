@@ -6261,10 +6261,39 @@ async fn submit(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let p = resolve(&st, &ctx, &kind, &start).await?;
-    let mut f = load(&st, &ctx, &kind, p).await?;
+    let f = load(&st, &ctx, &kind, p).await?;
     if f.status != "approved" {
         return Err(AppError::conflict("conflict", "Approve the filing first"));
     }
+    // Reserve before rechecking the revision in submission_payload. A second request
+    // must not reach the provider between the first dispatch and its audited save.
+    let key = format!("filing-submit:{}:{kind}:{}", ctx.id, p.start);
+    let lease = crate::try_lock(&st.db, &key)
+        .await?
+        .ok_or_else(|| AppError::conflict("submission_in_progress", "This return is already being submitted"))?;
+    // A disconnected tab must not release the reservation while its plugin is
+    // still running in a blocking task. Keep the whole operation inside the lease.
+    tokio::spawn(async move {
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(8 * 60), submit_approved(st, ctx, kind, start, p, f))
+                .await;
+        lease.release().await;
+        result.unwrap_or_else(|_| {
+            Err(AppError::conflict("submission_timeout", "Submission timed out. Check the integrator before retrying."))
+        })
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("filing submission: {e}")))?
+}
+
+async fn submit_approved(
+    st: AppState,
+    ctx: CompanyCtx,
+    kind: String,
+    start: String,
+    p: Period,
+    mut f: Ctx,
+) -> AppResult<Json<Value>> {
     let provider = load_provider(&st, &ctx).await?;
     let plugin = provider.provider.strip_prefix("plugin:");
     if provider.provider != "http" && plugin.is_none() {
@@ -6284,7 +6313,8 @@ async fn submit(
     };
     let (outcome, v, via) = match plugin {
         Some(install) => {
-            let v = crate::plugins::filing_submit(&st, &ctx, install, &body).await?;
+            let input = plugin_submission(body, &idempotency);
+            let v = crate::plugins::filing_submit(&st, &ctx, install, &input).await?;
             (v["status"].as_str().unwrap_or("submitted").to_string(), v, provider.provider.clone())
         }
         None => {
@@ -6349,6 +6379,13 @@ async fn submit(
         out["integrator_answer"] = answer;
     }
     Ok(Json(out))
+}
+
+/// The same stable per-approval identity as the HTTP header, inside the plugin input.
+/// Neither the user's export nor the approved figures are changed.
+fn plugin_submission(mut export: Value, idempotency: &str) -> Value {
+    export["idempotency_key"] = json!(idempotency);
+    export
 }
 
 /// Sends the return to the HTTP integrator bridge: its outcome (`submitted`, `filed`, `rejected`) and reply.
@@ -6659,6 +6696,16 @@ mod tests {
     }
 
     /// A part of the figures a later version adds is no change to an approved return; a change in what it held is.
+    #[test]
+    fn plugin_retries_keep_the_approval_identity_and_export_fields() {
+        let export = json!({"kind":"vat","figures":{"payable":"1000.00"}});
+        let first = plugin_submission(export.clone(), "a:vat:2026-01-01:1");
+        assert_eq!(first, plugin_submission(export.clone(), "a:vat:2026-01-01:1"));
+        assert_ne!(first, plugin_submission(export.clone(), "a:vat:2026-01-01:2"));
+        assert_eq!(first["figures"], export["figures"]);
+        assert_eq!(first["idempotency_key"], "a:vat:2026-01-01:1");
+    }
+
     #[test]
     fn approved_figures_compare_by_their_own_parts() {
         let approved = json!({ "tax_due": "10.00" });

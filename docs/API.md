@@ -1611,7 +1611,9 @@ Filing integrator (encrypted; api_key write-only), `GET/PUT /api/companies/:cid/
 `{ provider: "manual" | "http" | "plugin:<install id>", endpoint_url?, api_key?, has_api_key }`.
 `manual` = export and file on EmaraTax yourself. `http` = bridge to an FTA-approved tax integrator (see
 `docs/TAX-FILING.md`). `plugin:<install id>` = a filing plugin granted `tax.file` ([PLUGINS.md](PLUGINS.md)):
-select the installed provider in Settings → Tax filing. *Submit* calls its `filing_submit`; opening a `submitted` return asks its `filing_status`. A plugin's answer is
+select the installed provider in Settings → Tax filing. A second submission in progress for
+the same taxpayer, return type and period returns `409 submission_in_progress`. *Submit* calls
+`filing_submit` with the return export and the approval's stable `idempotency_key`; opening a `submitted` return asks its `filing_status`. A plugin's answer is
 shown (`integrator_answer`) and applied only when an owner or admin confirms it (`mark-filed`).
 A plugin submission keeps its lookup ID in `filing.reference` and its immediate confirmation in
 `filing.plugin_answer`. A failed lookup falls back to this answer. The lookup ID cannot substitute for an FTA reference.
