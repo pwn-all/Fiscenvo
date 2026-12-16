@@ -95,6 +95,10 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
             d.balances.retain(|c, _| *c == company);
             d.lines.retain(|l| l.company == company);
             d.rows.retain(|r| r.company == company);
+            // One correcting nothing of its own: why, when and how it was made are the others' (its line stays).
+            if d.rows.is_empty() {
+                (d.reason, d.aware_on, d.audit_notified, d.submitted_on, d.reference) = Default::default();
+            }
         }
     }
     g

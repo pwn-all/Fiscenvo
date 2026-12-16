@@ -2905,7 +2905,8 @@ async fn a_tax_group_outlives_its_creators_key() {
 
 /// The Parent keeps the whole Tax Group and every other member only its own part (CT Law Art. 40(5), 56): the
 /// Subsidiary's record, which its admins read in its backups, holds its own lines, pre-grouping balances and disclosure
-/// rows, but nothing of the Parent's or the group's figures, which the group's returns keep as filed.
+/// rows, but nothing of the Parent's or the group's figures, which the group's returns keep as filed, nor what a
+/// disclosure correcting only the Parent says of it (its reason, the tax audit, when and under which reference).
 #[tokio::test]
 async fn a_subsidiary_keeps_only_its_own_part_of_the_tax_group() {
     let Some((mut ceo, db)) = owner("ctg-own-part").await else { return };
@@ -2913,6 +2914,10 @@ async fn a_subsidiary_keeps_only_its_own_part_of_the_tax_group() {
     let vd = json!({ "start": "2024-01-01", "rows": [{ "company": p, "amount": "50000" }, { "company": s, "amount": "-20000" }],
                      "reason": "Sales booked twice", "aware_on": "2026-11-20", "submitted_on": "2026-12-01",
                      "reference": "VD-G-24" });
+    ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
+    let vd = json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "10000" }],
+                     "reason": "Holding fee from Client X left out", "aware_on": "2026-11-25", "audit_notified": true,
+                     "submitted_on": "2026-12-02", "reference": "VD-G-25" });
     ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
     let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
     let recovery = ceo.ok("POST", &format!("/api/companies/{s}/recovery-key"), Some(json!({ "password": PW }))).await;
@@ -2946,6 +2951,14 @@ async fn a_subsidiary_keeps_only_its_own_part_of_the_tax_group() {
         (&json!([{ "company": s, "amount": "-20000.00", "note": "" }]), &json!("VD-G-24"))
     );
     assert!(d["lines"].as_array().unwrap().iter().all(|l| l["company"] == s.as_str()));
+    assert_eq!(d["reason"], "Sales booked twice");
+    let d = &filed[1]["disclosures"][0];
+    assert_eq!(
+        [&d["rows"], &d["reason"], &d["aware_on"], &d["audit_notified"], &d["submitted_on"], &d["reference"]],
+        [&json!([]), &json!(""), &json!(""), &json!(false), &json!(""), &json!("")],
+        "{d}"
+    );
+    assert!(d["lines"].as_array().unwrap().iter().all(|l| l["company"] == s.as_str()), "its own line as corrected");
     // The group's own screen reads the Parent's.
     let again = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
     assert_eq!(

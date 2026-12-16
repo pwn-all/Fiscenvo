@@ -38,7 +38,7 @@ lives with its companies instead of the user's copy:
 
 | Table | Plaintext | Encrypted (`data`, company key) |
 | ----- | --------- | ------------------------------- |
-| `tax_group_records` | id, company, group id, timestamp | the Parent's: the whole group (name, members, year-end month, Tax Group with its filed returns and disclosures); another company's: its own part (the group's dates, whether it is still a member, its own ownership, joining day (kept as `left` once taken out) and pre-grouping losses, and of each return filed with it its own line, pre-grouping balance and disclosure rows) |
+| `tax_group_records` | id, company, group id, timestamp | the Parent's: the whole group (name, members, year-end month, Tax Group with its filed returns and disclosures); another company's: its own part (the group's dates, whether it is still a member, its own ownership, joining day (kept as `left` once taken out) and pre-grouping losses, and of each return filed with it its own line, pre-grouping balance and disclosure rows; of a disclosure correcting only others, its own line alone) |
 
 The Parent files the group's returns (CT Law Art. 40(5)), so it keeps them whole; every other company keeps only what
 its own returns read, so a Subsidiary's admin, who reads its backups, never sees the Parent's or another member's
