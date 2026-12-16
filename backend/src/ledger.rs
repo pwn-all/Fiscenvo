@@ -4620,6 +4620,9 @@ pub(crate) async fn sell_assets(
             _ if sold_by.is_none() || sold_by != original => return Err(invalid()),
             _ => {
                 let sale = data.sale.as_mut().expect("open sale");
+                if v::parse_date(&sale.date).is_none_or(|disposed| date < disposed) {
+                    return Err(AppError::field("issue_date", "out_of_range"));
+                }
                 if sale.debited.is_none() && earlier_debits.is_none() {
                     let mut amounts = HashMap::<Uuid, Decimal>::new();
                     for d in invoices::load_kinds(&mut **tx, ctx, false).await?.iter().filter(|d| {

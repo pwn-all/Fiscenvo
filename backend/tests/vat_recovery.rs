@@ -744,6 +744,14 @@ async fn asset_sale_income_on_the_date_of_supply() {
     assert_eq!(balance(&mut b, &base, "1100", "2026-12-31").await, dec("52500"));
     assert_eq!(balance(&mut b, &base, "1150", "2026-12-31").await, Decimal::ZERO);
     assert_eq!(balance(&mut b, &base, "1150", "2027-01-31").await, Decimal::ZERO);
+    // A return cannot predate the handover, even with both periods open.
+    let path = format!("{base}/invoices/{}", inv["id"].as_str().unwrap());
+    let (status, err) = credit(&mut b, &path, "2026-12-27", "50000").await;
+    assert_eq!(
+        (status, err["fields"]["issue_date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    assert_eq!(balance(&mut b, &base, "1500", "2026-12-27").await, dec("60000"));
 }
 
 /// Credit against a fixed asset sale, for a return under Art. 61(1)(d).
