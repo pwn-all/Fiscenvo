@@ -32,7 +32,10 @@
 					<tr>
 						<td class="side">{t(`vacc.${side}`)}</td>
 						{#each cols as c (c)}
-							<td class="num" class:danger={c === 'unexplained' && Number(row[c]) !== 0}>{money(row[c])}</td>
+							<td class="num" class:danger={c === 'unexplained' && Number(row[c]) !== 0}>
+								<span class="label small muted">{t(`vacc.${c}`)}</span>
+								<bdi>{money(row[c])}</bdi>
+							</td>
 						{/each}
 					</tr>
 				{/each}
@@ -49,5 +52,35 @@
 	.side {
 		font-weight: 550;
 		white-space: nowrap;
+	}
+	.table-wrap {
+		container-type: inline-size;
+	}
+	.label {
+		display: none;
+	}
+	@container (max-width: 640px) {
+		thead {
+			display: none;
+		}
+		table, tbody, tr, .label {
+			display: block;
+		}
+		.table td {
+			display: flex;
+			flex-wrap: wrap;
+			justify-content: space-between;
+			gap: var(--s1);
+			padding: var(--s1) 0;
+			border: 0;
+		}
+		.table tr + tr {
+			margin-block-start: var(--s2);
+			padding-block-start: var(--s2);
+			border-block-start: 1px solid var(--border);
+		}
+		.label {
+			font-weight: 400;
+		}
 	}
 </style>

@@ -6,12 +6,23 @@
 	import { money, today } from '#lib/format.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+	import VatAccountsCard from './VatAccountsCard.svelte';
+	import type { Filing } from '#lib/types.ts';
 
 	type Part = { lines: number; ok: boolean } & Record<string, string | number | boolean>;
 	type Problem = { line: number; field: string; error: string };
 	type FileCheck = { ok: boolean; problems: number; errors: Problem[] };
 	// `file`: the VAT FAF read back against Appendix 5; `stock`: the Excise FAF's Stock File.
-	type Summary = { supplies: Part; purchases: Part; ledger: Part; file?: FileCheck; stock?: Part; ok: boolean; warnings: string[] };
+	type Summary = {
+		supplies: Part;
+		purchases: Part;
+		ledger: Part;
+		file?: FileCheck;
+		stock?: Part;
+		vat_accounts?: Filing['vat_accounts'];
+		ok: boolean;
+		warnings: string[];
+	};
 
 	// `excise`: the company is registered for excise and can also export the Excise Tax FAF (Appendix 6).
 	let { cid, excise = false }: { cid: string; excise?: boolean } = $props();
@@ -81,6 +92,7 @@
 		});
 	}
 
+	const reconciles = $derived(summary?.ok && summary.vat_accounts?.ok !== false);
 	const rows = $derived(
 		summary?.stock && tax === 'excise'
 			? [
@@ -136,7 +148,7 @@
 			{#if summary.file && !summary.file.ok}
 				<div class="alert danger" role="alert">{t('faf.invalid')}</div>
 			{:else}
-				<div class="alert {summary.ok ? 'ok' : 'warn'}">{summary.ok ? (tax === 'excise' ? t('faf.reconciles_excise') : t('faf.reconciles')) : t('faf.mismatch')}</div>
+				<div class="alert {reconciles ? 'ok' : 'warn'}">{reconciles ? (tax === 'excise' ? t('faf.reconciles_excise') : t('faf.reconciles')) : t('faf.mismatch')}</div>
 			{/if}
 			<ul class="parts">
 				{#each rows as r (r.key)}
@@ -173,6 +185,10 @@
 		</div>
 	{/if}
 </section>
+
+{#if tax === 'vat' && summary?.vat_accounts}
+	<VatAccountsCard accounts={summary.vat_accounts} />
+{/if}
 
 <style>
 	.end-items {

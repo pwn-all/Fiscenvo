@@ -857,7 +857,7 @@ async fn build_for(
     let basis = ledger::settings(st, ctx).await?.basis;
     let entered =
         filings::entered(&snap.figures, &corrections, basis, snap.members_adjustment, accrual_expenses.as_ref());
-    let vat_accounts = filings::vat_accounts((&accrual, &postings), (from, to), &ids, &snap.figures, entered);
+    let vat_accounts = filings::vat_accounts((&accrual, &postings, basis), (from, to), &ids, &snap.figures, entered);
     let file_errors = verify(&out);
     let file_ok = file_errors.is_empty();
     let supplies_ok = round2(reported_net) == round2(return_net) && round2(reported_vat) == round2(return_vat);

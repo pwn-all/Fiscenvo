@@ -2556,6 +2556,7 @@ async fn a_partial_faf_uses_the_whole_periods_percentage_at_both_ends() {
     // The January and June bills set the rates (50% and 100%), but are outside the file.
     assert_eq!([&p["recoverable_vat"], &p["return_recoverable_vat"]].map(n), ["1500", "1500"]);
     assert_eq!(p["ok"], true);
+    assert_eq!(faf["vat_accounts"]["basis"], "accrual");
     assert_eq!(faf["vat_accounts"]["ok"], true);
 }
 

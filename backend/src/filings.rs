@@ -2130,7 +2130,7 @@ pub(crate) fn entered(
 /// it) not in the books of the period (a date of supply in another period; on the cash basis, not paid yet), less
 /// other returns' documents in them. `unexplained` is what is left.
 pub(crate) fn vat_accounts(
-    (accrual, books): (&[ledger::Posting], &[ledger::Posting]),
+    (accrual, books, basis): (&[ledger::Posting], &[ledger::Posting], ledger::Basis),
     (start, end): (Date, Date),
     in_return: &std::collections::HashSet<Uuid>,
     figures: &Value,
@@ -2173,7 +2173,7 @@ pub(crate) fn vat_accounts(
     };
     let (output, out_ok) = side(box_value(figures, "12", "vat"), held.0, entered.0, timing.0);
     let (input, in_ok) = side(box_value(figures, "13", "vat"), held.1, entered.1, timing.1);
-    json!({ "output": output, "input": input, "ok": out_ok && in_ok })
+    json!({ "basis": basis, "output": output, "input": input, "ok": out_ok && in_ok })
 }
 
 /// [`vat_accounts`] of a VAT return: its figures as shown against the books on the company's basis.
@@ -2212,9 +2212,7 @@ async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value
     }
     let ids = inp.invoices.iter().map(|s| s.id).chain(inp.expenses.iter().map(|e| e.id)).collect();
     let entered = entered(shown, &f.data.corrections, basis, inp.members_adjustment, mixed.then_some(&accrual_ids));
-    let mut out = vat_accounts((&accrual, &held), period, &ids, shown, entered);
-    out["basis"] = json!(basis);
-    Ok(out)
+    Ok(vat_accounts((&accrual, &held, basis), period, &ids, shown, entered))
 }
 
 /// Corporate Tax for the period from the ledger (both bases), the company CT profile and this
@@ -7026,17 +7024,23 @@ mod tests {
         let (period, none) = ((date!(2026 - 04 - 01), date!(2026 - 06 - 30)), (Decimal::ZERO, Decimal::ZERO));
         let figures =
             |output: &str| json!({ "boxes": [{ "box": "12", "vat": output }, { "box": "13", "vat": "5.00" }] });
-        let ok = vat_accounts((&books, &books), period, &ids, &figures("60.00"), none);
+        let ok = vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.00"), none);
         assert_eq!(
             (&ok["ok"], &ok["output"]["books"], &ok["output"]["timing"], &ok["input"]["books"]),
             (&json!(true), &json!("50.00"), &json!("10.00"), &json!("5.00")),
             "{ok}"
         );
         // A return that says 0.01 more than its documents book.
-        let off = vat_accounts((&books, &books), period, &ids, &figures("60.01"), none);
+        let off = vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.01"), none);
         assert_eq!((&off["ok"], &off["output"]["unexplained"]), (&json!(false), &json!("0.01")), "{off}");
         // The same figure entered in the return (a correction of an earlier one) explains it.
-        let entered = vat_accounts((&books, &books), period, &ids, &figures("60.01"), (d("0.01"), Decimal::ZERO));
+        let entered = vat_accounts(
+            (&books, &books, ledger::Basis::Accrual),
+            period,
+            &ids,
+            &figures("60.01"),
+            (d("0.01"), Decimal::ZERO),
+        );
         assert_eq!(entered["ok"], true, "{entered}");
     }
 

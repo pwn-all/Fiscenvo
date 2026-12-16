@@ -168,6 +168,9 @@ The check and the download return the same summary:
 | VAT accounts | What the books credit to 2100 and debit to 1300 in the period against boxes 12 and 13, split into figures entered in the returns, timing and the unexplained rest (`vat_accounts`; [TAX-FILING.md → Reconciliation with the books](TAX-FILING.md#reconciliation-with-the-books)). Shown; the file's `ok` does not depend on it. |
 | File | The generated file, read back, follows Appendix 5: the start and end markers in order, the number of fields of every row, each value's data type (String[n] lengths, `DD-MM-YYYY` dates, Decimal[14,2] amounts, Long counts) and footer totals and counts that add up to the rows. |
 
+The page shows the VAT accounts on the company's accounting basis. It flags an unexplained difference
+even when all the file totals agree. The API reports this comparison separately in `vat_accounts.ok`.
+
 The return figures are computed live for the period, from the same documents as the VAT return
 page and the corrections of earlier returns reported in the returns whose last day is in the dates, before any
 manual adjustments.
