@@ -160,8 +160,8 @@ the buyer's lines, discounts and charges, dates, rate and number (with the custo
 against the buyer's totals, and marks the received document converted (`invoice_id`) in one commit. Details,
 refusals and what it books: [E-INVOICING.md](E-INVOICING.md#self-billed-by-your-customers). A document in another
 currency that states no rate (no `TaxExchangeRate` and no VAT in AED to derive it from) takes the `exchange_rate`
-given (*Book as a sale* then asks for it); the
-reason given for a blocking check is kept on the received document (`confirmed` in its summary), not in the sale's
+given (*Book as a sale* then asks for it). A linked credit in the same currency must use the sale's original
+rate so it reverses the same AED VAT (`409 exchange_rate_mismatch`). The reason given for a blocking check is kept on the received document (`confirmed` in its summary), not in the sale's
 notes, which are printed. The assistant's
 `import_inbound_invoice` tool refuses such a document (`409 self_billed_by_buyer`): it is booked from Incoming
 e-invoices.

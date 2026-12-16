@@ -1521,6 +1521,22 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
     let done = ceo.ok("POST", &convert, Some(json!({ "allow_duplicate": true, "exchange_rate": "3.6725" }))).await;
     let s = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
     assert_eq!(s["exchange_rate"], "3.6725", "{s}");
+    let usd_credit = cn_xml
+        .replace("SBCN-00001", "SBCN-00002")
+        .replace("SB-00001", "SB-00002")
+        .replace("currencyID=\"AED\"", "currencyID=\"USD\"")
+        .replace(">AED</cbc:DocumentCurrencyCode>", ">USD</cbc:DocumentCurrencyCode>");
+    let got = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": usd_credit }))).await;
+    let convert = format!("{copper}/inbound/{}/convert", got["id"].as_str().unwrap());
+    let mut body =
+        json!({ "confirm": "Agreed with the buyer by email", "allow_duplicate": true, "exchange_rate": "3.7" });
+    let (status, err) = ceo.call("POST", &convert, Some(body.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("exchange_rate_mismatch")));
+    body["exchange_rate"] = json!("3.6725");
+    let corrected = ceo.ok("POST", &convert, Some(body)).await;
+    let credit =
+        ceo.ok("GET", &format!("{copper}/invoices/{}", corrected["invoice"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(credit["credit_note"]["original_invoice_id"], s["id"]);
 }
 
 /// A VAT group member books the sales its customer raised for it under the group's TRN (Decree-Law Art. 14), and a

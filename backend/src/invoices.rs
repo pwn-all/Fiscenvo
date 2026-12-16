@@ -2794,17 +2794,11 @@ pub(crate) async fn issue_loaded(
         if let Some(e) = o.doc.expense_id.filter(|_| self_billed) {
             bill = crate::expenses::load_one(st, ctx, e).await.ok(); // gone to the trash: nothing to apply to
         }
-        if credit && o.doc.input.currency == s.doc.input.currency && o.doc.fx() != s.doc.fx() {
-            return Err(AppError::conflict(
-                "exchange_rate_mismatch",
-                format!("Use the exchange rate of the invoice it corrects ({})", o.doc.fx()),
-            ));
-        }
         inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
         inherited_deemed = Some(o.doc.deemed);
         inherited_intra = Some(o.doc.intra_group);
         if credit {
-            ensure_creditable(&o)?;
+            ensure_creditable(&o, &s.doc.input)?;
         }
         // A note is excluded from e-invoicing as its invoice was, and an e-invoice when that one was sent voluntarily.
         inherited_exclusion = match o.doc.excluded() {
@@ -3282,11 +3276,21 @@ pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>
 }
 
 // Output VAT already relieved under Art. 64 cannot be relieved again by either issuer.
-fn ensure_creditable(original: &Stored) -> AppResult<()> {
+fn ensure_creditable(original: &Stored, credit: &InvoiceInput) -> AppResult<()> {
     if original.doc.bad_debts().unrecovered > Decimal::ZERO {
         return Err(AppError::conflict(
             "written_off",
             "Part of this invoice is written off as a bad debt: cancel the write-off before crediting it",
+        ));
+    }
+    // A credit adjusts the original AED consideration and VAT (Decree-Law Art. 69,
+    // Executive Regulation Art. 60(1)(e)), including when issued by the buyer.
+    if original.doc.input.currency == credit.currency
+        && original.doc.fx() != credit.exchange_rate.unwrap_or(Decimal::ONE)
+    {
+        return Err(AppError::conflict(
+            "exchange_rate_mismatch",
+            format!("Use the exchange rate of the invoice it corrects ({})", original.doc.fx()),
         ));
     }
     Ok(())
@@ -3302,9 +3306,6 @@ pub fn received_input(
     exchange_rate: Option<Decimal>,
 ) -> AppResult<InvoiceInput> {
     let credit = p.kind == "credit_note";
-    if let Some(o) = original.filter(|_| credit) {
-        ensure_creditable(o)?;
-    }
     // Our sale's amount due is its total: a payable the buyer rounded (IBT-114) or reduced by what it says it paid
     // already (IBT-113) would leave the difference open on the customer's account.
     if !round2(p.rounding).is_zero() || !round2(p.prepaid).is_zero() {
@@ -3386,6 +3387,9 @@ pub fn received_input(
         ..Default::default()
     };
     normalize(&mut input);
+    if let Some(o) = original.filter(|_| credit) {
+        ensure_creditable(o, &input)?;
+    }
     validate(&input)?;
     Ok(input)
 }
@@ -3485,7 +3489,7 @@ pub async fn received_sale(
 /// Stores a sale from `received_sale` in the caller's transaction; its number refuses the same document twice.
 pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
     if let Some(id) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
-        ensure_creditable(&load_in(tx, ctx, id).await?)?;
+        ensure_creditable(&load_in(tx, ctx, id).await?, &s.doc.input)?;
     }
     let sealed = crate::chain::seal(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
     let r = sqlx::query(
