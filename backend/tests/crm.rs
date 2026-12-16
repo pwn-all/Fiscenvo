@@ -363,3 +363,31 @@ async fn deal_documents_and_concurrent_edits() {
         "the edit keeps the links made meanwhile"
     );
 }
+
+/// A foreign-currency deal's document is priced at a rate for the deal's saved currency, never one the form showed
+/// for an unsaved change.
+#[tokio::test]
+async fn deal_documents_price_the_saved_currency() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let (_, mut ceo, cid, customer) = company_with_customer(url).await;
+    let base = format!("/api/companies/{cid}");
+    // A rate is for the currency the form showed: one for another currency than the saved deal's prices nothing.
+    let usd = json!({ "title": "Store fit-out, phase 2", "customer_id": customer, "value": "1000", "currency": "USD", "stage": "won" });
+    let usd = ceo.ok("POST", &format!("{base}/crm/deals"), Some(usd)).await["id"].as_str().unwrap().to_string();
+    let document = format!("{base}/crm/deals/{usd}/document");
+    let (status, err) =
+        ceo.call("POST", &document, Some(json!({ "kind": "invoice", "currency": "EUR", "exchange_rate": "4" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("deal_changed")));
+    let (status, err) = ceo.call("POST", &document, Some(json!({ "kind": "invoice", "exchange_rate": "4" }))).await;
+    assert_eq!((status, err["fields"]["currency"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let deal = ceo.ok("GET", &format!("{base}/crm/deals/{usd}"), None).await;
+    assert!(deal["invoice_ids"].as_array().unwrap().is_empty(), "nothing was created");
+    let made = ceo
+        .ok("POST", &document, Some(json!({ "kind": "invoice", "currency": "USD", "exchange_rate": "3.6725" })))
+        .await;
+    let inv = ceo.ok("GET", &format!("{base}/invoices/{}", made["document"]["id"].as_str().unwrap()), None).await;
+    assert_eq!((inv["currency"].as_str(), inv["exchange_rate"].as_str()), (Some("USD"), Some("3.6725")));
+}

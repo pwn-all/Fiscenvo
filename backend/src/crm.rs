@@ -759,6 +759,8 @@ struct DocumentIn {
     /// "quote" or "invoice".
     kind: String,
     exchange_rate: Option<Decimal>,
+    /// The currency the rate is for, as the form showed the deal.
+    currency: Option<String>,
 }
 
 /// A quote or invoice draft for the deal's customer, one line for the deal value, linked to the deal.
@@ -771,6 +773,13 @@ async fn deal_document(
     ctx.require(Role::Accountant)?;
     let d = load_deal(&st, &ctx, id).await?.data;
     let customer = d.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
+    // The document is priced from the saved deal: a rate for an unsaved (or since changed) currency misvalues it.
+    if req.exchange_rate.is_some() && req.currency.is_none() {
+        return Err(AppError::field("currency", "required"));
+    }
+    if req.currency.as_deref().is_some_and(|c| !c.trim().eq_ignore_ascii_case(&d.currency)) {
+        return Err(AppError::conflict("deal_changed", "Save the deal first: its saved currency is different"));
+    }
     let today = invoices::today();
     let input = InvoiceInput {
         customer_id: Some(customer),
