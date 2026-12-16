@@ -904,6 +904,10 @@ pub struct InvoiceDoc {
     /// issued before keep their entry on the issue date (`ledger::document_postings`), so closed books never move.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub booked_on_supply: bool,
+    /// The original summary period on a note identifies the supplies only.
+    /// Keep the schedules of notes issued before this distinction was stored.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub period_is_reference: bool,
     /// Set on issue only. Earlier debit notes keep their original tax point, even if they had an unused event date.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debit_tax_date: Option<String>,
@@ -1068,6 +1072,13 @@ pub fn goods_move(kind: &str, input: &InvoiceInput) -> bool {
 }
 
 impl InvoiceDoc {
+    fn freeze_posting_dates(&mut self) {
+        self.booked_on_supply = true;
+        self.debit_tax_date = self.input.debit_note.as_ref().and_then(|n| n.event_date.clone());
+        self.period_is_reference =
+            self.input.flag(pint_ae::FLAG_SUMMARY) && (self.input.credit() || self.input.debit_note.is_some());
+    }
+
     pub fn fx(&self) -> Decimal {
         if self.input.currency == "AED" { Decimal::ONE } else { self.input.exchange_rate.unwrap_or(Decimal::ONE) }
     }
@@ -2769,8 +2780,7 @@ pub(crate) async fn issue_loaded(
     // Booked as its VAT only (a deemed supply), set before the dates it posts on are checked. A note books as the
     // invoice it corrects was booked: one issued before this rule keeps its sale and receivable, so does its note.
     s.doc.deemed = inherited_deemed.unwrap_or_else(|| s.doc.input.deemed());
-    s.doc.booked_on_supply = true;
-    s.doc.debit_tax_date = s.doc.input.debit_note.as_ref().and_then(|n| n.event_date.clone());
+    s.doc.freeze_posting_dates();
     s.doc.asset_only_net = true;
     s.doc.export_evidence_required = true;
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
@@ -3382,7 +3392,7 @@ pub async fn received_sale(
     // The establishment that made the supply, frozen as on issue (Executive Regulation Art. 72(2): its box 1 row).
     input.emirate = seller.address.emirate.clone();
     let (type_code, trn) = (p.type_code.clone(), customer.data.trn.clone().or(customer.data.tin.clone()));
-    let doc = InvoiceDoc {
+    let mut doc = InvoiceDoc {
         input,
         uuid: p.uuid.as_deref().and_then(|u| u.parse().ok()),
         type_code,
@@ -3390,13 +3400,13 @@ pub async fn received_sale(
         seller: Some(Box::new(seller)),
         created_by: Some(ctx.auth.user_id),
         issued_at: Some(rfc3339(OffsetDateTime::now_utc())),
-        booked_on_supply: true,
         export_evidence_required: true,
         moves_goods: Some(false),
         raised_by_buyer: Some(RaisedByBuyer { number: p.number.clone(), inbound_id }),
         intra_group,
         ..Default::default()
     };
+    doc.freeze_posting_dates();
     let t = doc.totals();
     if (round2(t.tax_inclusive), round2(t.tax_total)) != (round2(p.tax_inclusive), round2(p.tax)) {
         return Err(AppError::conflict(

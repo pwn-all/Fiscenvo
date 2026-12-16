@@ -784,6 +784,10 @@ pub(crate) fn payment_account(p: &crate::invoices::Payment) -> &str {
 /// When the net revenue of an invoice is earned, if not simply on the day its entry is booked (`booked_on`): over its
 /// service period, or on an earlier date of supply, unless that falls in the entry's month anyway.
 fn revenue_schedule(s: &Stored, booked: Date, net: Decimal) -> Option<Vec<(Date, Decimal)>> {
+    // IFRS 15.88: the change in price belongs to the adjustment period.
+    if s.doc.period_is_reference {
+        return None;
+    }
     let i = &s.doc.input;
     let date = |x: &Option<String>| x.as_deref().and_then(v::parse_date);
     if let (Some(start), Some(end)) = (date(&i.period_start), date(&i.period_end)) {

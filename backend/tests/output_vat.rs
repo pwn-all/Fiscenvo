@@ -1268,3 +1268,32 @@ async fn margin_book_follows_partial_returns_and_resale_through_the_cutoff() {
     assert_eq!(resold.len(), 1);
     assert_eq!(resold[0][4], "2026-04-10");
 }
+
+#[tokio::test]
+async fn summary_notes_keep_the_reference_period_without_reopening_its_revenue() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut body = invoice(&buyer, "2026-04-05", json!([line("Services", "S", "1000", "S")]));
+    body["transaction_flags"] = json!("00010000");
+    body["period_start"] = json!("2026-03-01");
+    body["period_end"] = json!("2026-03-31");
+    body["supply_date"] = json!("2026-03-31");
+    let sold = issued(&mut b, &base, body).await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let march = format!("{base}/ledger/reports/trial-balance?as_of=2026-03-31");
+    let before = b.ok("GET", &march, None).await;
+    for (kind, price) in [("credit-note", "100"), ("debit-note", "20")] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/{kind}", id(&sold)), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["issue_date"] = json!("2026-05-01");
+        note["lines"][0]["unit_price"] = json!(price);
+        b.ok("PUT", &path, Some(note)).await;
+        let issued = b.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!(issued["period_start"], "2026-03-01");
+        assert_eq!(issued["period_end"], "2026-03-31");
+    }
+    assert_eq!(b.ok("GET", &march, None).await["rows"], before["rows"]);
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat_box(&q2, "1b").1, "-4.00");
+    assert_eq!(q2["vat_accounts"]["ok"], true);
+}

@@ -366,6 +366,9 @@ fn base_date(s: &Stored) -> Option<Date> {
     if input.credit() {
         return Some(input.credit_note.as_ref().and_then(|c| day(&c.event_date)).unwrap_or(issue));
     }
+    if s.doc.period_is_reference {
+        return Some(day(&s.doc.debit_tax_date).unwrap_or(issue));
+    }
     let summary = input.flag(pint_ae::FLAG_SUMMARY);
     Some(day(&input.supply_date).or_else(|| day(&input.period_end).filter(|_| summary)).unwrap_or(issue))
 }
@@ -382,7 +385,7 @@ pub fn deadline(s: &Stored, h: &Holidays) -> Option<Date> {
     let tax_document = !matches!(s.doc.type_code.as_deref(), Some("480" | "81"));
     let registrant = s.kind == "self_billed" || s.doc.seller.as_ref().is_some_and(|p| p.vat_registered);
     if registrant && tax_document {
-        let summary = !s.doc.input.credit() && s.doc.input.flag(pint_ae::FLAG_SUMMARY);
+        let summary = !s.doc.input.credit() && !s.doc.period_is_reference && s.doc.input.flag(pint_ae::FLAG_SUMMARY);
         return Some(if summary { month_end(base) } else { base } + Duration::days(14));
     }
     let paid = s.doc.payments.iter().filter(|p| p.applied_with.is_none()).filter_map(|p| v::parse_date(&p.date)).min();
