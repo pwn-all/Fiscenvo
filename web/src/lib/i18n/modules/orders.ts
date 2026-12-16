@@ -204,7 +204,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'p.lots': 'الدفعة / الرقم التسلسلي',
 	'p.bin': 'الرف',
 	'p.kit': 'طقم من',
-	'p.deposit_out_of_scope': 'Invoice · Advance Payment',
+	'p.deposit_out_of_scope': 'الفاتورة · الدفعة المسبقة',
 	'p.deposit': 'الفاتورة الضريبية · الدفعة المسبقة',
 	'p.deposit_simplified': 'الفاتورة الضريبية المبسطة · الدفعة المسبقة',
 

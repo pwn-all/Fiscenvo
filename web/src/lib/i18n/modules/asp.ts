@@ -179,7 +179,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'einv.record': 'سجل الفواتير الإلكترونية',
 	'einv.record_intro': 'يتم الاحتفاظ بملف XML الذي يتم تسليمه إلى المزود تمامًا كما تم إرساله، مع إجابات المزود.',
 	'einv.record.sent': 'تم إرسال ملف XML',
-	'einv.record.attempt': 'Submission attempt',
+	'einv.record.attempt': 'محاولة الإرسال',
 	'einv.record.status': 'إجابة المزود',
 	'einv.record.tdd': 'وثيقة البيانات الضريبية',
 	'einv.f_to_send': 'الفواتير الإلكترونية المراد إرسالها',

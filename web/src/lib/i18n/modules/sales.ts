@@ -377,6 +377,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.currency_mismatch': 'إشعار دائن والفاتورة بعملتين مختلفتين.',
 	'err.refund_exceeds': 'لا يزال من الممكن استرداد مبلغ أكبر من هذا المبلغ المدفوع.',
 	'err.overpayment_refunded': 'لا يمكن حذف هذا الدفع: فقد تم رد جزء مما تم دفعه في هذه الفاتورة إلى العميل باعتباره دفعة زائدة.',
-	'err.recurring_changed': 'The schedule changed. Reload it before saving.',
+	'err.recurring_changed': 'تم تغيير الجدول. أعد تحميله قبل الحفظ.',
 	'err.customer_changed': 'قام شخص آخر بتعديل بيانات هذا العميل بعد أن فتحتها. أغلقها وافتحها مرة أخرى لترى التغييرات التي أجراها، ثم قم بإجراء تغييراتك.'
 };

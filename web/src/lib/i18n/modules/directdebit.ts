@@ -268,7 +268,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.direct_debits_unavailable': 'عدم وجود اتصال مصرفي لحساب التحصيل يتيح إجراء عمليات الخصم المباشر.',
 	'err.mandate_not_active': 'التفويض الممنوح من العميل غير نشط في هذا البنك.',
 	'err.mandate_status': 'لا داعي لاستفسار البنك عن هذا التفويض.',
-	'err.instalment_changed': 'The instalment due has changed. Check the amount and confirm again.',
+	'err.instalment_changed': 'لقد تغيرت قيمة القسط المستحق. يرجى التحقق من المبلغ وتأكيده مرة أخرى.',
 	'err.no_instalment_due': 'لا توجد أقساط مستحقة الدفع.',
 	'err.collection_open': 'هذه الفاتورة لديها عملية تحصيل جارية بالفعل.',
 	'err.collection_status': 'هذه المجموعة لا تستطيع القيام بذلك في الوقت الحالي.',
@@ -276,6 +276,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.invoice_owes_less': 'لم يعد هذا المبلغ مستحقًا على الفاتورة: قم بإلغاء التحصيل.',
 	'v.above_due': 'هذا المبلغ يزيد عن المبلغ المستحق في الفاتورة',
 	'v.too_frequent': 'في وقت أبكر مما يسمح به القانون بعد الخصم قبل',
-	'ddb.off_send': 'Direct debits are turned off in Settings: turn them on to send this collection to the bank.',
-	'ddb.account_currency': 'The collection account {account} collects in {currency} only: choose an account in the invoice\'s currency in Settings to collect it by direct debit.',
+	'ddb.off_send': 'يتم تعطيل الخصم المباشر في «الإعدادات»: قم بتفعيله لإرسال هذا التحصيل إلى البنك.',
+	'ddb.account_currency': 'يتم التحصيل في الحساب {account} من {currency} فقط: اختر حسابًا بعملة الفاتورة في «الإعدادات» لتحصيل المبلغ عن طريق الخصم المباشر.',
 };

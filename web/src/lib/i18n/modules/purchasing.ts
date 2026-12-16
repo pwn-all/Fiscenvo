@@ -218,7 +218,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'apr.enabled_hint': 'تحتاج مصروفات المحاسبين دائمًا إلى موافقة مسؤول أو المالك، ولا تحتاجها مصروفات المالك.',
 	'apr.threshold': 'المسؤولون أيضًا فوق (درهم شامل الضريبة)',
 	'apr.threshold_hint': 'اتركه فارغًا ليسجّل المسؤولون أي مبلغ.',
-	'err.approvals_changed': 'Approval rules changed. Reload the page before saving.',
+	'err.approvals_changed': 'تم تغيير قواعد الموافقة. أعد تحميل الصفحة قبل الحفظ.',
 	'apr.saved': 'تم حفظ قواعد الموافقة',
 	'apr.off': 'الموافقات متوقفة: تُسجَّل المصروفات فور حفظها.',
 	'apr.pending': 'بانتظار الموافقة',
