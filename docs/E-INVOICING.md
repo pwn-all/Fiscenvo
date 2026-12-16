@@ -80,7 +80,8 @@ key). It decides when the checks, deadlines and notices of this page start:
   The figure from the books is shown only to members with the accounting area; the phase and dates to everyone
   who opens the page. VAT checks need Revenue only for periods overlapping January through June 2027
   (MD 244/2025 Art. 5 as amended by MD 66/2026). Entered Revenue takes precedence. Otherwise checks
-  reuse the books figure for up to ten minutes. Opening the phase profile refreshes it.
+  reuse the books figure for up to ten minutes while the posting and audit chains remain unchanged.
+  A new journal, approval or other recorded change invalidates it. Opening the phase profile refreshes it.
 - **Voluntary adoption or the Pilot Programme** from a date (1 July 2026 or later): checks and deadlines
   start then, penalties only from the mandatory date.
 - **Getting ready**: the day the ASP was appointed (the reminder to appoint one stops), the day of

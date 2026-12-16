@@ -300,41 +300,42 @@ async fn revenue(st: &AppState, ctx: &CompanyCtx, p: &Profile) -> AppResult<Reve
     Ok(Revenue { amount_aed: pl.revenue + pl.other_income, from: Some(from), to, source })
 }
 
-type Cache = std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Instant, Revenue)>>;
-/// The Revenue in the books, kept ten minutes for what runs often (issuing every document of a batch: recurring
-/// invoices, a till's sales; the dashboard notices and VAT returns). The profile and the worklist read it afresh,
-/// and refresh it here.
+type Cache = std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Instant, Value, Revenue)>>;
+/// Profile and worklist always refresh. Other reads may reuse the figure only while both the postings
+/// and audit chains are unchanged, including edits and approvals from another server.
 static BOOKS_REVENUE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(Default::default);
 const KEEP: std::time::Duration = std::time::Duration::from_secs(600);
 
-fn remember(company: Uuid, r: &Revenue) {
-    if r.source != "entered" {
-        let mut all = BOOKS_REVENUE.lock().expect("revenue cache");
-        all.retain(|_, (at, _)| at.elapsed() < KEEP);
-        all.insert(company, (std::time::Instant::now(), r.clone()));
+async fn books_revenue(st: &AppState, ctx: &CompanyCtx, p: &Profile, refresh: bool) -> AppResult<Revenue> {
+    if p.revenue_aed.is_some() {
+        return revenue(st, ctx, p).await;
     }
+    // Read before calculating. A posting during the calculation invalidates it on the next read.
+    let heads = crate::chain::heads(&st.db, ctx.id).await?;
+    if !refresh
+        && let Some((_, _, r)) = BOOKS_REVENUE
+            .lock()
+            .expect("revenue cache")
+            .get(&ctx.id)
+            .filter(|(at, key, _)| at.elapsed() < KEEP && *key == heads)
+    {
+        return Ok(r.clone());
+    }
+    let r = revenue(st, ctx, p).await?;
+    let mut all = BOOKS_REVENUE.lock().expect("revenue cache");
+    all.retain(|_, (at, _, _)| at.elapsed() < KEEP);
+    all.insert(ctx.id, (std::time::Instant::now(), heads, r.clone()));
+    Ok(r)
 }
 
 async fn recent_revenue(st: &AppState, ctx: &CompanyCtx, p: &Profile) -> AppResult<Revenue> {
-    if p.revenue_aed.is_none() {
-        let hit =
-            BOOKS_REVENUE.lock().expect("revenue cache").get(&ctx.id).filter(|(at, _)| at.elapsed() < KEEP).cloned();
-        if let Some((_, r)) = hit {
-            return Ok(r);
-        }
-    }
-    let r = revenue(st, ctx, p).await?;
-    remember(ctx.id, &r);
-    Ok(r)
+    books_revenue(st, ctx, p, false).await
 }
 
 /// The profile and the mandate as it applies to the company.
 pub async fn scope(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Profile, Scope)> {
     let p = load(st, ctx).await?;
-    let revenue = if p.phase == "auto" { Some(revenue(st, ctx, &p).await?) } else { None };
-    if let Some(r) = &revenue {
-        remember(ctx.id, r);
-    }
+    let revenue = if p.phase == "auto" { Some(books_revenue(st, ctx, &p, true).await?) } else { None };
     let s = decide(&p, revenue);
     Ok((p, s))
 }

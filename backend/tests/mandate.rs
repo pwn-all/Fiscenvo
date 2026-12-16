@@ -219,6 +219,30 @@ async fn july_return_does_not_prime_the_revenue_cache() {
 }
 
 #[tokio::test]
+async fn mandate_rechecks_the_phase_after_a_journal() {
+    let Some((_db, mut b)) = setup("journalphase").await else { return };
+    let base = company(&mut b, "Falcon", 6).await;
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    issue(&mut b, &base, draft(&buyer, "2026-06-29", None, service("49000000"))).await;
+    let profile = b.ok("GET", &format!("{base}/einvoicing/profile"), None).await;
+    assert_eq!(profile["scope"]["phase"], "standard");
+    let journal = json!({"date":"2026-06-30","memo":"June accrual","lines":[
+        {"account":"1010","debit":"1000000"},{"account":"4000","credit":"1000000"}
+    ]});
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let invoices = format!("{base}/invoices");
+    let mut body = draft(&buyer, "2027-01-02", None, service("100"));
+    let inv = b.ok("POST", &invoices, Some(body.clone())).await;
+    let (status, err) = b.call("POST", &format!("{invoices}/{}/issue", inv["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (status, err["fields"]["issue_date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("must_be_today"))
+    );
+    body["issue_date_reason"] = json!("Paper invoice issued during an outage");
+    assert!(issue(&mut b, &base, body).await["einvoice_due"].is_string());
+}
+
+#[tokio::test]
 async fn vat_phase_uses_only_the_revenue_it_needs() {
     let Some((db, mut b)) = setup("vatphase").await else { return };
     let base = company(&mut b, "Falcon", 12).await;
@@ -237,6 +261,8 @@ async fn vat_phase_uses_only_the_revenue_it_needs() {
     let mut july = draft(&buyer, "2027-07-01", None, service("100"));
     july["issue_date_reason"] = json!("Paper invoice issued during an outage");
     let july = issue(&mut b, &base, july).await;
+    // The July posting invalidated the earlier lookup. Prime the cache with the current books.
+    b.ok("GET", &format!("{base}/einvoicing/profile"), None).await;
     sqlx::query("UPDATE expenses SET data = decode('00','hex') WHERE id = $1::uuid")
         .bind(old["id"].as_str().unwrap())
         .execute(&db)
