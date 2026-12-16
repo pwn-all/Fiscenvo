@@ -1246,7 +1246,8 @@ them without the company key; they carry identifiers and FTA references only.
 
 - **Filing a return** writes what it assessed: the approved payable (VAT box 14, Excise box 8, Corporate Tax payable),
   due on the return's due date. A payment date typed when marking it filed records its payment. A VAT return asking
-  for its refund (box 15) records the refund application. Returns filed before the account existed are not in it:
+  for its refund (box 15) records the amount available after settling earlier tax and penalties.
+  No application is created if the full credit was used. Returns filed before the account existed are not in it:
   record a credit from one as a *credit from before the app*.
 - **Credits.** A return with a negative payable, an overpayment, a disclosure in the company's favour and a credit from
   before the app are credits, usable until five years after the end of the period they arose in (Art. 74(3) as
@@ -1261,7 +1262,8 @@ them without the company key; they carry identifiers and FTA references only.
 - **The FTA's offsets.** The FTA uses credits against payable tax and penalties of the same tax (Art. 74(2)): the account
   offsets the oldest usable credit against the oldest liability as soon as both exist. An offset the FTA made against
   something outside the app is recorded as *credit used elsewhere*.
-- **Refunds.** A refund application (VAT311) takes the amount from the oldest credits on the day it is made, so it no
+- **Refunds.** A VAT201 Box 15 request reserves the remaining excess of that return. A separate
+  application (VAT311) takes the amount from the oldest credits on the day it is made, so it no
   longer lapses; the FTA's decision gives back what it refused, on its credit's own clock; the refund received closes
   it (with its bank line, categorised to 2100); one paid in parts, once its last part is in. Money received before
   the decision is recorded caps it: a decision for less than was already paid out is refused (`422 amount:

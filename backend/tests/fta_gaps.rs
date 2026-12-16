@@ -2783,7 +2783,7 @@ async fn expected_registration_and_deregistration_are_noticed() {
     );
     assert_eq!(notice(&o, "vat_registration_expected").unwrap()["date"].as_str(), Some(by.as_str()));
     b.ok("POST", &format!("{unreg}/automation/run"), None).await;
-    let mail = common::wait_mail(&inbox, "the next 30 days pass AED 375,000").await;
+    let mail = common::wait_mail(&inbox, "the next 30 days passing AED 375,000").await;
     assert!(mail.contains(&by), "{mail}");
 
     // Registered, one sale of 1,000 fourteen months ago and nothing since: deregistration due.
@@ -3690,4 +3690,36 @@ async fn transitional_and_late_credit_claims_keep_their_own_deadlines() {
         assert_eq!(lot["expires_on"], "2026-12-31");
         assert_eq!(lot["refund_by"], deadline);
     }
+}
+
+#[tokio::test]
+async fn filing_reserves_only_the_credit_left_after_older_liabilities() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    sell(&mut b, &base, "2026-01-10", None, "12000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let mut input = expense("2026-05-10", "Steel Works", Some("100234567800003"), Some("SW-1"));
+    (input["net_amount"], input["vat_amount"]) = (json!("20000"), json!("1000"));
+    b.ok("POST", &format!("{base}/expenses"), Some(input)).await;
+    b.ok("PUT", &format!("{base}/filings/vat/2026-04-01"), Some(json!({ "refund_requested": true }))).await;
+    file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
+    let a = b.ok("GET", &format!("{base}/tax-account"), None).await;
+    assert_eq!(a["refunds"][0]["amount"], "400.00");
+    assert_eq!(a["lots"][0]["offset"], "600.00");
+    assert_eq!(a["obligations"][0]["outstanding"], "0.00");
+}
+
+#[tokio::test]
+async fn a_box_fifteen_application_reserves_its_returns_credit() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let mut opening = vat_entry("opening", "1000", "2026-01-01");
+    opening["origin_end"] = json!("2021-12-31");
+    b.ok("POST", &format!("{base}/tax-account/entries"), Some(opening)).await;
+    let mut input = expense("2026-05-10", "Steel Works", Some("100234567800003"), Some("SW-1"));
+    (input["net_amount"], input["vat_amount"]) = (json!("20000"), json!("1000"));
+    b.ok("POST", &format!("{base}/expenses"), Some(input)).await;
+    b.ok("PUT", &format!("{base}/filings/vat/2026-04-01"), Some(json!({"refund_requested":true}))).await;
+    file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
+    let account = b.ok("GET", &format!("{base}/tax-account"), None).await;
+    assert_eq!(account["lots"][0]["remaining"], "1000.00");
+    assert_eq!(account["lots"][1]["refunded"], "1000.00");
 }

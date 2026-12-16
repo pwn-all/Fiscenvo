@@ -337,7 +337,14 @@ impl Account {
 }
 
 /// Takes up to `want` from the credits of `kind` usable on `on`, oldest first: what each gave.
-fn take(lots: &mut [Lot], kind: &str, on: Date, mut want: Decimal, refund: bool) -> Vec<(usize, Decimal)> {
+fn take(
+    lots: &mut [Lot],
+    kind: &str,
+    on: Date,
+    mut want: Decimal,
+    refund: bool,
+    period: Option<Date>,
+) -> Vec<(usize, Decimal)> {
     let mut order: Vec<usize> = (0..lots.len()).collect();
     order.sort_by_key(|i| (lots[*i].origin_end, lots[*i].created, *i));
     let mut out = Vec::new();
@@ -347,6 +354,11 @@ fn take(lots: &mut [Lot], kind: &str, on: Date, mut want: Decimal, refund: bool)
             break;
         }
         if l.kind != kind || !l.eligible(on, refund) || l.remaining <= Decimal::ZERO {
+            continue;
+        }
+        // VAT201 Box 15 asks about this period's excess. A separate VAT311
+        // application without a period continues to draw the oldest credit.
+        if refund && period.is_some() && (l.source != "return" || l.period_start != period) {
             continue;
         }
         let x = l.remaining.min(want);
@@ -392,6 +404,11 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
         })
     };
     for (n, &(on, e)) in sorted.iter().enumerate() {
+        // VAT Art. 74(2)-(3): the FTA applies available credit to existing
+        // liabilities before an external offset or refund can reserve it.
+        if matches!(e.entry.as_str(), "offset" | "refund_requested") {
+            settle(&mut acc, on);
+        }
         let origin = e.origin_end.unwrap_or(e.on_date);
         match e.entry.as_str() {
             "assessed" if e.amount > Decimal::ZERO => acc.obligations.push(Obligation {
@@ -459,12 +476,12 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
                 }
             }
             "offset" => {
-                for (i, x) in take(&mut acc.lots, &e.kind, e.on_date, e.amount, false) {
+                for (i, x) in take(&mut acc.lots, &e.kind, e.on_date, e.amount, false, None) {
                     acc.lots[i].offset += x;
                 }
             }
             "refund_requested" => {
-                let taken = take(&mut acc.lots, &e.kind, e.on_date, e.amount, true);
+                let taken = take(&mut acc.lots, &e.kind, e.on_date, e.amount, true, e.period_start);
                 for (i, x) in &taken {
                     acc.lots[*i].refunded += *x;
                 }
@@ -503,7 +520,7 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
             }
             _ => {}
         }
-        // The FTA offsets what is usable against what is owed, oldest liability first, once the day's entries are in.
+        // Also settle days without draws and credits restored by a refusal.
         if sorted.get(n + 1).is_none_or(|next| next.0 != on) {
             settle(&mut acc, on);
         }
@@ -555,7 +572,7 @@ fn settle(acc: &mut Account, on: Date) {
     owed.sort_by_key(|i| (acc.obligations[*i].due, *i));
     for i in owed {
         let (kind, want) = (acc.obligations[i].kind.clone(), acc.obligations[i].outstanding);
-        let taken = take(&mut acc.lots, &kind, on, want, false);
+        let taken = take(&mut acc.lots, &kind, on, want, false, None);
         for (lot, x) in taken {
             acc.lots[lot].offset += x;
             let o = &mut acc.obligations[i];
@@ -612,11 +629,18 @@ pub async fn assess_return(
             insert(tx, ctx, &NewEntry::payment(kind, Some(p.start), None, o.outstanding, on)).await?;
         }
     }
-    // Box 15 "request a refund": the return asks for the credit it shows.
+    // Box 15 can reserve at most this return's excess left after offsets
+    // on filing day. Later liabilities must not reduce an earlier application.
     if refund && payable < Decimal::ZERO {
-        let mut e = NewEntry::payment(kind, Some(p.start), None, -round2(payable), filed_on);
-        e.entry = "refund_requested";
-        insert(tx, ctx, &e).await?;
+        let end = entries.partition_point(|e| e.on_date <= filed_on);
+        let at_filing = compute(&entries[..end], filed_on);
+        if let Some(lot) =
+            at_filing.lots.iter().find(|l| l.id == id && l.eligible(filed_on, true) && l.remaining > Decimal::ZERO)
+        {
+            let mut e = NewEntry::payment(kind, Some(p.start), None, lot.remaining, filed_on);
+            e.entry = "refund_requested";
+            insert(tx, ctx, &e).await?;
+        }
     }
     Ok(())
 }

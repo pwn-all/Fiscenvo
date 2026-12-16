@@ -1901,7 +1901,8 @@ filing before the period locks. When it reports the return rejected, reopen the 
 
 **Tax → FTA account** lists every filed return and disclosure with what it owes, your **credits** (a return
 with a negative payable, an overpayment, a credit from before Fiscenvo) and your **refund applications**. The FTA
-uses a credit against tax and penalties, oldest first. The usual limit is five years from the end of the period.
+uses a credit against tax and penalties, oldest first. If you request a refund in VAT201 Box 15,
+the account reserves only the balance after these offsets. The usual limit is five years from the end of the period.
 For a balance still held by the FTA that expired before or during 2026, apply for a refund or use the credit
 by 31 December 2026. A credit arising in the last 90 days or later can have a longer refund deadline. For
 a balance brought forward, enter the date the credit actually arose and indicate any FTA decision.
