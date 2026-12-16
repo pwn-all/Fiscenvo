@@ -335,7 +335,7 @@ Five tables, in this order:
    | MovementDetails | Quantity, the location's balance after it, the document reference |
    | TransferID | The FTA's reference recorded on the transfer (`fta_reference`), else our transfer number (`TR-…`, also in MovementDetails) |
    | TransactionDate | The movement date |
-   | TaxPaymentDate | For a movement that made excise due: the payment date recorded when its excise return was marked filed; else `31-12-9999` |
+   | TaxPaymentDate | The current FTA account settlement date of the return that taxed the movement, or `31-12-9999` when unpaid. Both transfer lines use the release period on dispatch. Only returns predating the account use their recorded filing payment date. |
    | StockDutyStatus | `Duty suspended` in a designated zone, `Duty paid` elsewhere |
    | StockAdjustment | The reason of an adjustment (write-off, loss, destruction) |
    | GoodsLocation | The location's name and address |

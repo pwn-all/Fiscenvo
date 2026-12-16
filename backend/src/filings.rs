@@ -3186,9 +3186,10 @@ pub fn aad_for(company: Uuid, kind: &str, start: Date) -> String {
 }
 
 /// `(start, end, paid on)` of the filed returns of `kind` with a payment date (the Excise FAF's TaxPaymentDate): the day
-/// the FTA account shows the tax settled (payments recorded or from bank lines), else the date typed when filing.
+/// the FTA account shows the tax settled. Only filings predating the account rely on the date typed when filing.
 pub(crate) async fn paid_periods(st: &AppState, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<(Date, Date, Date)>> {
-    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, today());
+    let entries = crate::tax_account::load(&st.db, ctx.id).await?;
+    let account = crate::tax_account::compute(&entries, (st.filing_day)());
     let rows = sqlx::query(
         "SELECT period_start, period_end, data FROM filings WHERE company_id = $1 AND kind = $2 AND status = 'filed'",
     )
@@ -3199,16 +3200,23 @@ pub(crate) async fn paid_periods(st: &AppState, ctx: &CompanyCtx, kind: &str) ->
     let mut out = Vec::new();
     for r in rows {
         let start: Date = r.get("period_start");
+        if let Some(o) = account.obligation(kind, start) {
+            if o.assessed > Decimal::ZERO
+                && o.outstanding.is_zero()
+                && let Some(paid) = o.settled_on
+            {
+                out.push((start, r.get("period_end"), paid));
+            }
+            continue;
+        }
         let aad = filing_aad(ctx.id, kind, start);
         let plain = crate::crypto::decrypt(&ctx.dek, aad.as_bytes(), &r.get::<Vec<u8>, _>("data"))
             .map_err(|_| AppError::internal(format!("cannot decrypt {aad} (wrong key or tampered data)")))?;
         let data: FilingData =
             serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?;
-        let settled = account
-            .obligation(kind, start)
-            .filter(|o| o.assessed > Decimal::ZERO && o.outstanding.is_zero())
-            .and_then(|o| o.settled_on);
-        if let Some(paid) = settled.or_else(|| data.filing.and_then(|f| f.paid_at).as_deref().and_then(v::parse_date)) {
+        if let Some(paid) =
+            data.filing.and_then(|f| f.paid_at).as_deref().and_then(v::parse_date).filter(|d| *d <= (st.filing_day)())
+        {
             out.push((start, r.get("period_end"), paid));
         }
     }

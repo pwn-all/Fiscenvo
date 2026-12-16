@@ -1345,3 +1345,70 @@ async fn check_released_batch(with_later_stamps: bool) {
         assert!(status.is_success());
     }
 }
+
+#[tokio::test]
+async fn excise_faf_follows_the_release_and_its_active_payment() {
+    let Some((mut ceo, base, main, zone)) = stamp_company().await else { return };
+    let drink = item(&mut ceo, &base, "Volt Energy", "VOLT", json!({"category":"energy","retail_price":"10"})).await;
+    for (date, at) in [("2026-01-15", &zone), ("2026-02-02", &main)] {
+        movement(
+            &mut ceo,
+            &base,
+            &drink,
+            json!({"kind":"receipt","date":date,"quantity":"10","unit_cost":"4",
+            "excise":"import","location_id":at}),
+        )
+        .await;
+    }
+    let transfers = format!("{base}/stock/transfers");
+    let tr = ceo
+        .ok(
+            "POST",
+            &transfers,
+            Some(json!({"from_location_id":zone,"to_location_id":main,
+        "fta_reference":"DZ-JAN","lines":[{"item_id":drink,"quantity":"10"}]})),
+        )
+        .await;
+    let path = format!("{transfers}/{}", tr["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{path}/send"), Some(json!({"date":"2026-01-31"}))).await;
+    ceo.ok("POST", &format!("{path}/receive"), Some(json!({"date":"2026-02-01"}))).await;
+    for (start, paid) in [("2026-01-01", "2026-02-12"), ("2026-02-01", "2026-03-10")] {
+        let path = format!("{base}/filings/excise/{start}");
+        for key in [
+            "movements_complete",
+            "zones_reconciled",
+            "deductions_evidenced",
+            "stockpiling_reviewed",
+            "figures_reconciled",
+        ] {
+            ceo.ok("POST", &format!("{path}/confirm"), Some(json!({"item":key}))).await;
+        }
+        ceo.ok("POST", &format!("{path}/approve"), None).await;
+        ceo.ok(
+            "POST",
+            &format!("{path}/mark-filed"),
+            Some(json!({"reference":format!("EX200-{start}"),
+            "filed_at":paid,"paid_at":paid})),
+        )
+        .await;
+    }
+    let faf = format!("{base}/faf/excise?from=2026-01-01&to=2026-02-28");
+    let file = ceo.ok("GET", &faf, None).await;
+    let content = file["content"].as_str().unwrap();
+    assert!(content.contains(",DZ-JAN,31-01-2026,12-02-2026,"));
+    let receipt_paid = content.contains(",DZ-JAN,01-02-2026,12-02-2026,");
+    assert!(content.contains(",02-02-2026,10-03-2026,"));
+    let account = ceo.ok("GET", &format!("{base}/tax-account"), None).await;
+    let payment = account["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "payment" && e["period_start"] == "2026-01-01")
+        .unwrap();
+    ceo.ok("DELETE", &format!("{base}/tax-account/entries/{}", payment["id"].as_str().unwrap()), None).await;
+    let current = ceo.ok("GET", &faf, None).await;
+    let content = current["content"].as_str().unwrap();
+    let removed =
+        content.contains(",DZ-JAN,31-01-2026,31-12-9999,") && content.contains(",DZ-JAN,01-02-2026,31-12-9999,");
+    assert_eq!((receipt_paid, removed), (true, true), "both legs must use the release period's current payment");
+}

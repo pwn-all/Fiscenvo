@@ -1298,7 +1298,8 @@ them without the company key; they carry identifiers and FTA references only.
   what is owed become a credit. A payment dated before the return was marked filed here counts from that filing (its
   own date still decides the late-payment estimate); a payment date typed when filing that is still to come records
   nothing. Penalties the FTA charged are recorded on the return they concern. The day a filed Excise return is fully
-  paid is its TaxPaymentDate in the Excise FAF (else the date typed when filing).
+  paid is its TaxPaymentDate in the Excise FAF. A deleted payment stops counting immediately.
+  Only legacy returns without an assessment use the date typed when filing.
 - **Outstanding** is what was assessed and charged, less payments and offsets. A filed return still owing after its
   due date stays *overdue* on the tax calendar, with a notice, until paid.
 - **Late payment (estimate).** 14% a year, charged monthly on what is unpaid: on the day after the due date and on the

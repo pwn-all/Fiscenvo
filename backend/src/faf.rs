@@ -1460,7 +1460,16 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     // (Appendix 2 "Open stock balances when Excise law implemented"), in the periods holding those days.
     let registered = b.profile.registered_from.as_deref().and_then(v::parse_date);
     let paid = filings::paid_periods(st, ctx, "excise").await?;
-    let paid_on = |d: Date| paid.iter().find(|(s, e, _)| *s <= d && d <= *e).map(|(_, _, p)| *p);
+    // A transfer is one release on dispatch (Excise DL Art. 10, ER Art. 12).
+    // Both stock lines report its settlement, even if arrival was in a later period.
+    let payments: HashMap<_, _> = events
+        .iter()
+        .filter(|e| e.tax > Decimal::ZERO)
+        .filter_map(|e| {
+            let (_, _, day) = paid.iter().find(|(start, end, _)| *start <= e.date && e.date <= *end)?;
+            Some(((e.source_id, e.item_id), *day))
+        })
+        .collect();
     let mut sorted: Vec<&items::Item> = catalogue.iter().collect();
     sorted.sort_by(|a, b| a.data.name.cmp(&b.data.name));
     let (mut sf_count, mut stock_ok) = (0usize, true);
@@ -1535,8 +1544,6 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
                     out += &line(kind, details, "", day, None, "");
                 }
                 let tag = tags.get(&a.source_id).and_then(|m| m.excise.as_deref());
-                let taxed =
-                    events.iter().any(|e| e.source_id == a.source_id && e.item_id == item.id && e.tax > Decimal::ZERO);
                 let adjustment = if a.kind == items::EventKind::Adjustment {
                     tags.get(&a.source_id).and_then(|m| m.reason.clone()).unwrap_or_default()
                 } else {
@@ -1554,7 +1561,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
                     details,
                     numbers.get(&a.source_id).copied().unwrap_or(""),
                     a.date,
-                    if taxed { paid_on(a.date) } else { None },
+                    payments.get(&(a.source_id, item.id)).copied(),
                     &adjustment,
                 );
             }
