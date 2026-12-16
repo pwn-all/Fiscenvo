@@ -1391,7 +1391,16 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     retained(&mut owner).await;
     let yesterday = anniversary.previous_day().unwrap().to_string();
     owner.ok("PUT", &path, Some(json!({"last_action_on":yesterday}))).await;
+    let held = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM aml_events WHERE case_id=$1::uuid")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert!(held().await > 0);
     assert_eq!(owner.call("DELETE", &path, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(held().await, 0, "the case's movements go with it");
 
     // One reminder a week before the due date, a count only, never twice.
     sqlx::query("UPDATE aml_cases SET due_on = $2 WHERE company_id = $1 AND status = 'open'")

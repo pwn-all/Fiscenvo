@@ -1830,6 +1830,36 @@ async fn a_loss_given_back_later_is_tested_from_its_own_period() {
     }
 }
 
+/// Adding a passport number to an unchanged shareholder is no change of ownership (Art. 39(1)(a)): Ahmed Ali holds 100%
+/// throughout, entered in 2025 without an ID and saved again in March 2026 with one, so the 2025 loss of 300,000 is used
+/// in 2026 (1,000,000): payable (1,000,000 - 300,000 - 375,000) × 9% = 29,250.
+#[tokio::test]
+async fn an_id_number_added_to_a_holder_keeps_the_loss() {
+    let Some(mut ceo) = owner("ct-loss-id").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Trading LLC", calendar).await;
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    for (date, debit, credit, amount) in
+        [("2025-03-15", "6300", "1010", "300000"), ("2026-03-15", "1010", "4000", "1000000")]
+    {
+        ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, debit, credit, amount))).await;
+    }
+    let holders = format!("{base}/registers/shareholders");
+    let ahmed = json!({ "name": "Ahmed Ali", "kind": "natural", "percent": "100" });
+    ceo.ok("PUT", &holders, Some(json!({ "effective_on": "2025-01-01", "people": [ahmed] }))).await;
+    let numbered = json!({ "name": "Ahmed  ALI", "kind": "natural", "percent": "100", "id_number": "N1234567" });
+    ceo.ok("PUT", &holders, Some(json!({ "effective_on": "2026-03-01", "people": [numbered] }))).await;
+    file(&mut ceo, &ct(2025), "2026-01-01").await;
+    let f = ceo.ok("GET", &ct(2026), None).await;
+    assert_eq!(f["ct"]["ct_result"]["continuity_cut"], Value::Null, "{}", f["ct"]["ct_result"]);
+    assert_eq!(
+        (f["ct"]["losses"]["used"].as_str(), f["ct"]["payable"].as_str()),
+        (Some("300000.00"), Some("29250.00")),
+        "{}",
+        f["ct"]["losses"]
+    );
+}
+
 /// A prior-period error is charged only the R&D shortfall it adds to later filed returns (Executive Regulation of the
 /// Tax Procedures Law, Art. 10(1)): 2026 (nil) claims 75,000; 2027 (nil) is filed; 2028 (875,000, tax 45,000) uses 45,000
 /// and is filed. 2026 corrected by +875,000 uses 45,000 itself: 2028 is already 15,000 short, that disclosure's matter.

@@ -1131,12 +1131,12 @@ fn overlaps_salary(regular: &Run, settlement: &RunData) -> bool {
         && regular.data.lines.iter().any(|l| {
             l.employee_id == s.employee_id
                 && (regular.month > last
-                    || (s.salary_days > 0
-                        && ((!l.fixed_paid().is_zero()
-                            && l.days().saturating_sub(l.leave_days) + s.salary_days > settlement.lines[0].days())
-                            || (l.pension.is_some()
-                                && settlement.lines[0].pension.is_some()
-                                && l.period().1 > last - time::Duration::days(s.salary_days.into())))))
+                    || (!l.fixed_paid().is_zero()
+                        && l.days().saturating_sub(l.leave_days) + s.salary_days
+                            > settlement.lines[0].days() + s.overpaid_days)
+                    || (l.pension.is_some()
+                        && settlement.lines[0].pension.is_some()
+                        && l.period().1 > last - time::Duration::days(s.salary_days.into())))
         })
 }
 

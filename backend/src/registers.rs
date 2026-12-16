@@ -247,6 +247,38 @@ fn continuity(snapshots: &[Vec<(Identity, Decimal)>]) -> Decimal {
     least.map_or(Decimal::ZERO, |m| m.values().copied().sum())
 }
 
+/// Entries saved without an ID number (before particulars were kept) take the number of the one numbered entry of the
+/// same name and kind, as `tenure` follows an owner: adding a passport number to an unchanged holder is no change of
+/// persons (CT Law Art. 39(1)(a)). A name under two numbers stays apart.
+fn fill_ids(people: &mut [&mut Person]) {
+    fn each(p: &mut Person, f: &mut dyn FnMut(&mut Person)) {
+        f(p);
+        p.owners.iter_mut().for_each(|o| each(o, f));
+        if let Some(r) = p.represented.as_deref_mut() {
+            each(r, f);
+        }
+    }
+    let key = |p: &Person| (p.kind == "legal", v::fold(&p.name));
+    let mut ids: BTreeMap<(bool, String), BTreeMap<String, Option<String>>> = BTreeMap::new();
+    for p in people.iter_mut() {
+        each(p, &mut |q| {
+            let k = q.identity();
+            if k.numbered {
+                ids.entry(key(q)).or_default().insert(k.value, q.particulars.id_number.clone());
+            }
+        });
+    }
+    for p in people.iter_mut() {
+        each(p, &mut |q| {
+            if !q.identity().numbered
+                && let Some(one) = ids.get(&key(q)).filter(|m| m.len() == 1)
+            {
+                q.particulars.id_number = one.values().next().cloned().flatten();
+            }
+        });
+    }
+}
+
 pub fn keeps_losses(held: Decimal) -> bool {
     held >= dec(CONTINUITY_MIN)
 }
@@ -826,7 +858,8 @@ pub async fn continuity_keeps(
     froms: &[Date],
     to: Date,
 ) -> AppResult<Vec<Option<bool>>> {
-    let all = all_rows(st, ctx, "shareholder").await?;
+    let mut all = all_rows(st, ctx, "shareholder").await?;
+    fill_ids(&mut all.iter_mut().map(|r| &mut r.person).collect::<Vec<_>>());
     let keeps = |from: Date| {
         if !all.iter().any(|r| in_force(r, from)) {
             return None;
@@ -951,6 +984,31 @@ mod tests {
         // Five holders of 20% each, unchanged: nobody is a beneficial owner, and the losses still continue.
         let five = v(&[("P", "20"), ("Q", "20"), ("R", "20"), ("S", "20"), ("T", "20")]);
         assert!(keeps_losses(continuity(&[five.clone(), five])));
+    }
+
+    #[test]
+    fn an_id_number_added_later_is_the_same_holder() {
+        let numbered = |name: &str, id: &str| {
+            let mut p = n(name, 100);
+            p.particulars.id_number = Some(id.into());
+            p
+        };
+        let held = |a: &mut Person, b: &mut Person| {
+            fill_ids(&mut [&mut *a, &mut *b]);
+            continuity(&[holdings(std::slice::from_ref(a)), holdings(std::slice::from_ref(b))])
+        };
+        assert_eq!(held(&mut n("Ahmed  ALI", 100), &mut numbered("Ahmed Ali", "P1")), Decimal::from(100));
+        // Through a holding company too.
+        let (mut h1, mut h2) = (pct("H Ltd", "legal", "100"), pct("H Ltd", "legal", "100"));
+        h1.owners = vec![n("Ahmed Ali", 100)];
+        h2.owners = vec![numbered("Ahmed Ali", "P1")];
+        assert_eq!(held(&mut h1, &mut h2), Decimal::from(100));
+        // Another person, or a name two numbered holders share, is not matched.
+        assert_eq!(held(&mut n("Omar", 100), &mut numbered("Ahmed Ali", "P1")), Decimal::ZERO);
+        let mut twins = [n("Ahmed Ali", 50), numbered("Ahmed Ali", "P1"), numbered("Ahmed Ali", "P2")];
+        let [a, b, c] = &mut twins;
+        fill_ids(&mut [a, b, c]);
+        assert!(twins[0].particulars.id_number.is_none());
     }
 
     #[test]

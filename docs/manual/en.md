@@ -474,7 +474,9 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    notice pay, the ticket home and outstanding loans are worked out; approve and pay it within 14 days. Download
    the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
    paid once. If you approve the settlement first, recreate any overlapping draft pay run. It will cover only
-   the days left after the settlement. If unused leave changed since you drafted the settlement, recreate it.
+   the days left after the settlement. If the month's run already paid days after the last working day, the
+   settlement takes their pay back as an overpayment deduction. If unused leave changed since you drafted the
+   settlement, recreate it.
    Salary in the settlement carries its share of pension contributions.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
    payment dates, late payments and workers paid below 85% of their wage; the bell and an email remind you

@@ -56,6 +56,8 @@ pub struct Settlement {
     /// Days of the last month worked and not paid by a regular run, and their pay.
     pub salary_days: u32,
     pub salary: Decimal,
+    /// Days after the last day the month's approved run paid: their pay is recovered as an `overpayment` deduction.
+    pub overpaid_days: u32,
 }
 
 impl Settlement {
@@ -188,6 +190,26 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
         });
     }
     line.deduction_items.extend(req.deductions.into_iter().map(|d| Deduction { amount: round2(d.amount), ..d }));
+    // Wages the month's approved run paid past the last day are overpaid (Art. 25(1)(b)) and come off the final
+    // settlement (Art. 51(7)), as far as it pays: what is left is a debt to claim otherwise.
+    let paid = runs
+        .iter()
+        .filter(|r| r.status != "draft" && r.kind == "regular" && r.month == first)
+        .flat_map(|r| &r.data.lines)
+        .find(|l| l.employee_id == id && !l.fixed_paid().is_zero());
+    if let Some(l) = paid.filter(|_| req.salary_days == 0) {
+        let days = l.days().saturating_sub(l.leave_days);
+        if days > line.days() {
+            s.overpaid_days = days - line.days();
+            line.recompute();
+            let owed = round2(l.fixed_paid() * Decimal::from(s.overpaid_days) / Decimal::from(days));
+            let amount = owed.min(line.net()).max(Decimal::ZERO);
+            if !amount.is_zero() {
+                let note = Some(format!("Salary paid for {} days after the last working day", s.overpaid_days));
+                line.deduction_items.push(Deduction { kind: "overpayment".into(), amount, loan_id: None, note });
+            }
+        }
+    }
     line.recompute();
     if line.net() < Decimal::ZERO {
         return Err(AppError::field("deductions", "exceeds_pay"));
@@ -225,13 +247,13 @@ fn compute(
     terms: &super::provisions::Terms,
 ) -> Settlement {
     // UAE nationals have a pension instead of gratuity (Art. 51); service ends where a pension or a savings scheme
-    // covers the worker; part-time workers have their hours' share, a temporary contract under a year none (Executive
-    // Regulation Art. 30).
+    // covers the worker; part-time workers have their hours' share (Executive Regulation Art. 30(1)). A temporary
+    // contract under a year (Art. 30(2)) is service under a year to the last day, which the one-year minimum pays
+    // nothing; one the worker was kept on past is judged by the service actually given.
     let (end, basic) = super::gratuity_terms(&e.data, last);
     let ratio = terms.ratio(&e.data).unwrap_or(Decimal::ONE);
     let (years, gratuity) = gratuity(basic, joining, end, unpaid_days(runs, e.id, end), true, ratio);
-    let none = e.data.nationality == "AE" || terms.temporary.contains(&e.id);
-    let gratuity = if none { round2(Decimal::ZERO) } else { gratuity };
+    let gratuity = if e.data.nationality == "AE" { round2(Decimal::ZERO) } else { gratuity };
     let notice = days_of(e.data.fixed(), req.notice_days.into());
     let month_days = Decimal::from(month_bounds(last).1.day());
     Settlement {
@@ -250,6 +272,7 @@ fn compute(
         ticket: round2(req.ticket),
         salary_days: req.salary_days,
         salary: round2(e.data.fixed() * Decimal::from(req.salary_days) / month_days),
+        overpaid_days: 0,
     }
 }
 
