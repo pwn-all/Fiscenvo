@@ -230,7 +230,7 @@
 	{/if}
 
 	{#if admin}<MigrateWizard {cid} />{/if}
-	{#if admin}<OpeningItems {cid} />{/if}
+	{#if admin}{#key cid}<OpeningItems {cid} />{/key}{/if}
 
 	{#if admin}
 		<details class="card stack">

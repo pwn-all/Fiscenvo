@@ -88,6 +88,8 @@ Map a credit flag such as `IsCredit` or a document type. `TRUE`, `Yes`, `1`, `Cr
 `Credit Memo` and `Return` all reduce the balance. `FALSE`, `No`, `0`, `Invoice`, `Bill` and a blank
 cell leave a positive amount as debt. A negative open amount also denotes a credit. The preview
 flags unrecognised values by line so you can correct the file or choose the right column.
+If you change the document type, cut-over date, file, date format or column mapping, run the
+check again. The confirmation applies to the rows and opening account in the latest check.
 
 They behave exactly as the documents a move brings over (above): issued with their numbers and `imported_cutover`,
 posting nothing (the opening journal holds them), out of VAT returns and e-invoicing; statements, ageing, reminders and
