@@ -1224,13 +1224,21 @@ test('attendance clock: one tap per state, the running total, typed punches in U
 	const day = [p('in', '2026-12-01T08:00:00+04:00'), p('break_start', '2026-12-01T12:00:00+04:00'), p('break_end', '2026-12-01T13:00:00+04:00')];
 	assert.equal(workedSoFar(day, Date.parse('2026-12-01T15:30:00+04:00')), 6 * 60 + 30, 'four hours, the break, then 2:30 running');
 	assert.equal(workedSoFar(day.slice(0, 2), Date.parse('2026-12-01T15:30:00+04:00')), 4 * 60, 'on a break the total stops');
-	assert.deepEqual(punchesFrom('2026-12-01', { in: '22:00', out: '06:00' }), [
+	assert.deepEqual(punchesFrom('2026-12-01', { in: '22:00', breaks: [], out: '06:00' }), [
 		{ kind: 'in', at: '2026-12-01T22:00:00+04:00' },
 		{ kind: 'out', at: '2026-12-02T06:00:00+04:00' }
 	], 'a night shift ends the next day');
-	assert.deepEqual(punchesFrom('2026-12-01', { in: '08:00', break_start: '', out: '' }).map((x) => x.kind), ['in'], 'empty times are left out');
+	assert.deepEqual(punchesFrom('2026-12-01', { in: '08:00', breaks: [], out: '' }).map((x) => x.kind), ['in'], 'empty times are left out');
 	assert.equal(uaeTime('2026-12-01T04:05:00Z'), '08:05', 'UAE time whatever the browser zone');
-	assert.deepEqual(timesOf(day), { in: '08:00', break_start: '12:00', break_end: '13:00', out: '' });
+	assert.deepEqual(timesOf(day), { in: '08:00', breaks: [{ start: '12:00', end: '13:00' }], out: '' });
+	const split = [p('in', '2026-12-01T08:00:00+04:00'), p('break_start', '2026-12-01T10:00:00+04:00'),
+		p('break_end', '2026-12-01T10:30:00+04:00'), p('break_start', '2026-12-01T14:00:00+04:00'),
+		p('break_end', '2026-12-01T14:30:00+04:00'), p('out', '2026-12-01T17:00:00+04:00')];
+	const edited = punchesFrom('2026-12-01', { ...timesOf(split), out: '17:05' });
+	assert.deepEqual(edited.slice(0, -1), split.slice(0, -1).map(({ kind, at }) => ({ kind, at })));
+	assert.equal(workedSoFar(edited.map((p) => ({ ...p, source: 'manager' })), 0), 485);
+	const open = [p('in', '2026-12-01T22:00:21+04:00'), p('break_start', '2026-12-02T00:30:31+04:00')];
+	assert.deepEqual(punchesFrom('2026-12-01', timesOf(open), open), open.map(({ kind, at }) => ({ kind, at })));
 	assert.equal(shiftMonth('2026-12', 1), '2027-01');
 	assert.equal(shiftMonth('2026-01', -1), '2025-12');
 });

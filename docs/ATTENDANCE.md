@@ -132,6 +132,8 @@ warns instead of refusing in these cases:
   - **By the employee.** They propose the times of a past shift, or of a day they forgot to clock, with
     a reason. Nothing changes until a manager approves (`pending` until then). A rejected request for a
     missing day leaves nothing behind.
+  - Both correction forms show each break in order. **Add break** adds another pair of times.
+    Changing clock-out keeps all the breaks, including breaks after midnight.
   - **By a manager.** A manager adds, changes or deletes a shift with a reason. A shift without a
     clock-out stays open, so a manager can clock someone in.
   - **Kept and audited.** Every change keeps the previous punches, who made it, when and why with the
