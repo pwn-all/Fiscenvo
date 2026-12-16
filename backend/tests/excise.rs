@@ -627,6 +627,54 @@ async fn stamp_coverage_is_used_once() {
     ceo.ok("POST", &format!("{base}/invoices/{}/issue", export["id"].as_str().unwrap()), None).await;
 }
 
+/// The stamps must be on the goods when they physically leave the zone (CD 42/2018 Arts. 2–3): a sale
+/// released on 31 October and invoiced on 2 November is not covered by a range applied on 1 November.
+#[tokio::test]
+async fn stamps_are_checked_on_the_release_day() {
+    let Some((mut ceo, base, _, zone)) = stamp_company().await else { return };
+    let cigs = item(
+        &mut ceo,
+        &base,
+        "Falcon Blue 20s",
+        "FB20",
+        json!({ "category": "cigarettes", "retail_price": "24", "content": "20", "stamps": true }),
+    )
+    .await;
+    movement(
+        &mut ceo,
+        &base,
+        &cigs,
+        json!({ "kind": "receipt", "date": "2026-10-20", "quantity": "100", "unit_cost": "6", "excise": "import", "location_id": zone }),
+    )
+    .await;
+    let stamps = format!("{base}/excise/stamps");
+    let range = json!({ "item_id": cigs, "first": "AE000000001", "last": "AE000000100", "date": "2026-11-01" });
+    ceo.ok("POST", &stamps, Some(range)).await;
+    let oasis = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis LLC", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                          "address": { "street": "Main St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let sale = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": oasis["id"], "issue_date": "2026-11-02", "currency": "AED",
+                          "stock_release_date": "2026-10-31",
+                          "payment_means": "30", "transaction_flags": "00000000", "location_id": zone,
+                          "lines": [{ "description": "Goods", "item_type": "G", "hs_code": "240220", "quantity": "100", "unit_code": "H87",
+                                      "unit_price": "30", "tax_category": "S", "item_id": cigs }] })),
+        )
+        .await;
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/invoices/{}/issue", sale["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("stamps_missing")), "{err}");
+    assert!(err["message"].as_str().unwrap().contains(": 100 more units"), "{err}");
+}
+
 /// Review fixes: a debit note and a price-only credit note move no goods, so they are no excise release,
 /// deduction or stamp need; a stock count shortage in a designated zone is a release (box 3, also in a
 /// customs zone); box 7 can be corrected down but not below zero; the Excise FAF counts no excise before
