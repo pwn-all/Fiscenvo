@@ -410,12 +410,13 @@ async fn expense_claims_end_to_end() {
     let jan = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2027-01" }))).await;
     let to_jan = json!({ "run_id": jan["id"], "employee_id": employee["id"] });
     ceo.ok("PUT", &format!("{claims}/{c3_id}/payroll"), Some(to_jan)).await;
-    ceo.ok(
-        "POST",
-        &format!("{base}/payroll/runs/{}/approve", id(&jan)),
-        Some(json!({ "updated_at": jan["updated_at"] })),
-    )
-    .await;
+    // The reimbursement was added after the approver opened this draft.
+    let jan_path = format!("{base}/payroll/runs/{}", id(&jan));
+    let (status, err) =
+        ceo.call("POST", &format!("{jan_path}/approve"), Some(json!({ "updated_at": jan["updated_at"] }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"], "run_changed");
+    ceo.approve_payroll(&jan_path).await;
     let wps = json!({ "links": [{ "kind": "payroll_run", "id": jan["id"] }] });
     ceo.ok("POST", &format!("{bank}/transactions/{}/match", line("T3")), Some(wps)).await;
     assert_eq!(sara.ok("GET", &format!("{claims}/{c3_id}"), None).await["status"], "approved");

@@ -912,28 +912,37 @@ async fn save_run_in(
     .ok_or_else(|| AppError::conflict("run_changed", "Reload and review the changed payroll run"))
 }
 
-/// A draft run an expense claim can be paid with, and (when given) an employee on it. The run stays locked
-/// until the caller's transaction ends: an approval waits for it, or is seen here once committed.
-pub(crate) async fn ensure_draft_run(
+/// A claim changes a draft's reviewed reimbursements. Lock both runs in payroll order so
+/// transfers in opposite directions cannot deadlock and invalidate both previews atomically.
+pub(crate) async fn change_reimbursement(
     conn: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
-    id: Uuid,
-    employee: Option<Uuid>,
+    from: Option<Uuid>,
+    to: Option<(Uuid, Uuid)>,
 ) -> AppResult<()> {
-    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {RUN_COLUMNS} FROM payroll_runs WHERE id = $1 AND company_id = $2 FOR SHARE"
-    )))
-    .bind(id)
-    .bind(ctx.id)
-    .fetch_optional(conn)
-    .await?
-    .ok_or_else(|| AppError::field("run_id", "not_found"))?;
-    let run = decode_run(ctx, &r)?;
-    if run.status != "draft" {
-        return Err(AppError::conflict("not_draft", "Only a draft payroll run can take or give back a claim"));
-    }
-    if employee.is_some_and(|e| !run.data.lines.iter().any(|l| l.employee_id == e)) {
-        return Err(AppError::field("employee_id", "not_in_run"));
+    let mut ids: Vec<_> = from.into_iter().chain(to.map(|(run, _)| run)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE payroll_runs SET updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+             WHERE id = $1 AND company_id = $2 RETURNING {RUN_COLUMNS}"
+        )))
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| AppError::field("run_id", "not_found"))?;
+        let run = decode_run(ctx, &row)?;
+        if run.status != "draft" {
+            return Err(AppError::conflict("not_draft", "Only a draft payroll run can take or give back a claim"));
+        }
+        if let Some((target, employee)) = to
+            && id == target
+            && !run.data.lines.iter().any(|l| l.employee_id == employee)
+        {
+            return Err(AppError::field("employee_id", "not_in_run"));
+        }
     }
     Ok(())
 }

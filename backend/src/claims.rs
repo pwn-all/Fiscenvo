@@ -1026,17 +1026,12 @@ async fn put_payroll(
         return Err(AppError::conflict("not_payable", "Only an approved claim that is not reimbursed yet can be paid"));
     }
     let mut tx = ctx.begin(&st.db).await?;
-    if let Some(old) = c.payroll_run_id {
-        crate::payroll::ensure_draft_run(&mut tx, &ctx, old, None).await?;
-    }
-    match req.run_id {
-        Some(run) => {
-            let employee = req.employee_id.ok_or_else(|| AppError::field("employee_id", "required"))?;
-            crate::payroll::ensure_draft_run(&mut tx, &ctx, run, Some(employee)).await?;
-            (c.payroll_run_id, c.doc.employee_id) = (Some(run), Some(employee));
-        }
-        None => (c.payroll_run_id, c.doc.employee_id) = (None, None),
-    }
+    let target = match req.run_id {
+        Some(run) => Some((run, req.employee_id.ok_or_else(|| AppError::field("employee_id", "required"))?)),
+        None => None,
+    };
+    crate::payroll::change_reimbursement(&mut tx, &ctx, c.payroll_run_id, target).await?;
+    (c.payroll_run_id, c.doc.employee_id) = target.unzip();
     save(&mut tx, &ctx, &c, "approved").await?;
     tx.commit().await?;
     ctx.audit(&st.db, "claim.payroll_set", json!({ "claim_id": id, "run_id": c.payroll_run_id })).await;

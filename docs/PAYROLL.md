@@ -532,7 +532,9 @@ SCR,<employer id, 13 digits>,<employer bank routing code>,<creation date YYYY-MM
   files → Payroll, linked to the run ([FILES.md](FILES.md#tax-archive)).
 - **Expense claims** paid with a run ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#with-a-payroll-run)) are not
   wages and stay out of the SIF and the run's net pay. The run lists them separately
-  (`reimbursements`, `totals.reimbursements`). A WPS bank match covers wages only. Match separate transfers
+  (`reimbursements`, `totals.reimbursements`). Adding, moving or removing a reimbursement changes each
+  affected draft's revision. Review the revised totals before approving or replacing the draft.
+  A WPS bank match covers wages only. Match separate transfers
   to their claims. Manually marking the run paid reimburses the outstanding claims and posts
   Dr 2210 Employee reimbursements payable, Cr the payment account on the payment date.
 
