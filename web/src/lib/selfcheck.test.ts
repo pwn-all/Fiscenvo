@@ -1963,7 +1963,7 @@ test('the Dirham sign replaces AED, left of the amount (B158)', () => {
 });
 
 test('retention is withheld per tax category as the server does (B151)', () => {
-	const line = (price: string, cat: 'S' | 'Z', extra: Partial<Line> = {}): Line => ({ description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: price, tax_category: cat, ...extra });
+	const line = (price: string, cat: Line['tax_category'], extra: Partial<Line> = {}): Line => ({ description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: price, tax_category: cat, ...extra });
 	// 10% of 300,000 certified; the advance deduction does not count.
 	const parts = retentionParts([line('300000', 'S'), line('30000', 'S', { quantity: '-1', deposit_id: 'd' })], { percent: '10' });
 	assert.deepEqual(parts.map((p) => [p.category, fmtCents(p.cents)]), [['S', '30000.00']]);
@@ -1972,6 +1972,8 @@ test('retention is withheld per tax category as the server does (B151)', () => {
 	assert.deepEqual(two.map((p) => fmtCents(p.cents)), ['10.00', '20.00']);
 	const capped = retentionParts([line('1000', 'S')], { percent: '10', cap: '50' });
 	assert.equal(fmtCents(capped[0]!.cents), '50.00');
+	const tiny = retentionParts([line('2500.05', 'S'), line('2500.05', 'Z'), line('2500.05', 'E'), line('0.01', 'O')], { percent: '10' });
+	assert.deepEqual(tiny.map((p) => fmtCents(p.cents)), ['250.01', '250.00', '250.01']);
 });
 
 test('R&D claim: a line per pre-approved project, blanks as 0, nothing when all blank (Cabinet Decision 215/2025)', () => {

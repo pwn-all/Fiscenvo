@@ -521,19 +521,17 @@ fn certified(lines: &[Line], t: &[calc::LineTotals]) -> Vec<(String, Decimal)> {
 }
 
 /// The lines that leave on-release retention off a tax invoice: one per tax category, in proportion to the work it
-/// certifies there, the last taking the rounding (as `orders::deposit_amounts` splits an advance).
+/// certifies there, rounding cumulative shares to the exact contractual amount.
 fn retention_lines(lines: &[Line], r: &Retention) -> Vec<Line> {
     let t = calc::compute(lines, &[], Decimal::ONE);
     let parts: Vec<(String, Decimal)> =
         certified(lines, &t.lines).into_iter().filter(|(_, b)| *b > Decimal::ZERO).collect();
     let base: Decimal = parts.iter().map(|(_, b)| *b).sum();
     let total = withheld(r, base);
-    let mut given = Decimal::ZERO;
-    let n = parts.len();
+    let mut share = calc::running_shares(total, base);
     let mut out = Vec::new();
-    for (k, (category, b)) in parts.into_iter().enumerate() {
-        let amount = if k + 1 == n { total - given } else { round2(total * b / base) };
-        given += amount;
+    for (category, b) in parts {
+        let amount = share(b);
         if amount > Decimal::ZERO {
             out.push(Line {
                 description: format!("Less retention {}% (invoiced when released)", r.percent.normalize()),
@@ -1108,12 +1106,9 @@ impl InvoiceDoc {
             });
             let total: Decimal = eligible.clone().map(|(_, (_, x))| x.net).sum();
             let net = round2((total + change) * self.fx());
-            let (mut base, mut allocated) = (Decimal::ZERO, Decimal::ZERO);
+            let mut share = calc::running_shares(net, total);
             for (i, (_, x)) in eligible {
-                base += x.net;
-                let through = round2(net * base / total);
-                values[i] = through - allocated;
-                allocated = through;
+                values[i] = share(x.net);
             }
         }
         values

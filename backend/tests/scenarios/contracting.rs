@@ -167,3 +167,28 @@ async fn release_bills_only_categories_still_held() {
     let t = tb(u, &co.base, &today().to_string()).await;
     assert_eq!((t.get("1105"), t.get("2100"), t.get("1100")), (dec("0"), dec("0"), dec("500")));
 }
+
+#[tokio::test]
+async fn retention_rounding_never_exceeds_the_contract() {
+    let Some((mut co, mut input)) = contract().await else { return };
+    let line = input["lines"][0].clone();
+    input["lines"] = ["S", "Z", "E", "O"]
+        .map(|cat| {
+            let mut l = line.clone();
+            l["unit_price"] = json!(if cat == "O" { "0.01" } else { "2500.05" });
+            l["tax_category"] = json!(cat);
+            if cat == "E" {
+                l["exemption_code"] = json!("DL8.46.2");
+            }
+            l
+        })
+        .into_iter()
+        .collect();
+    let draft = co.owner.post(&co.p("invoices"), input).await;
+    assert_eq!(d(&draft["retention_totals"]["withheld"]), dec("750.02"));
+    let path = co.p(&format!("invoices/{}", id(&draft)));
+    co.owner.post(&format!("{path}/issue"), json!({})).await;
+    let released = co.owner.post(&format!("{path}/retention/release"), json!({"amount":"0.02"})).await;
+    let draft = co.owner.get(&co.p(&format!("invoices/{}", released["invoice_id"].as_str().unwrap()))).await;
+    assert_eq!(d(&draft["totals"]["tax_exclusive"]), dec("0.02"));
+}

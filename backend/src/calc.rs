@@ -19,6 +19,24 @@ pub fn round2(d: Decimal) -> Decimal {
     r
 }
 
+/// Distribute a rounded total over positive weights. Round the cumulative amount
+/// so even very small shares cannot borrow a cent from a negative remainder.
+pub(crate) fn running_shares(total: Decimal, whole: Decimal) -> impl FnMut(Decimal) -> Decimal {
+    let (mut weight, mut given) = (Decimal::ZERO, Decimal::ZERO);
+    move |part| {
+        weight += part;
+        let through = if weight == whole {
+            total
+        } else {
+            // Large quantities can overflow an intermediate product even though the share fits.
+            round2(total.checked_mul(weight).map_or_else(|| total * (weight / whole), |n| n / whole))
+        };
+        let share = through - given;
+        given = through;
+        share
+    }
+}
+
 /// Rate printed on the document (`None` for exempt and out-of-scope supplies).
 pub fn display_rate(category: &str) -> Option<Decimal> {
     match category {

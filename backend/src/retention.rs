@@ -424,17 +424,16 @@ async fn release(
 }
 
 /// A draft tax invoice for `amount` of an on-release invoice's retention: a line per tax category of its retention
-/// lines, in proportion, the last taking the rounding; dated today, a supply of its own (Decree-Law Art. 26(1)).
+/// lines, in proportion. Dated today, a supply of its own (Decree-Law Art. 26(1)).
 fn release_input(s: &Stored, amount: Decimal, mut parts: Parts) -> InvoiceInput {
     let o = &s.doc.input;
     parts.retain(|_, part| *part > Decimal::ZERO);
     let whole: Decimal = parts.values().sum();
     let number = s.number.clone().unwrap_or_default();
-    let (mut given, n) = (Decimal::ZERO, parts.len());
+    let mut share = crate::calc::running_shares(amount, whole);
     let mut lines = Vec::new();
-    for (k, ((tax_category, exemption_code), part)) in parts.into_iter().enumerate() {
-        let price = if k + 1 == n { amount - given } else { round2(amount * part / whole) };
-        given += price;
+    for ((tax_category, exemption_code), part) in parts {
+        let price = share(part);
         if price > Decimal::ZERO {
             lines.push(Line {
                 description: format!("Retention released, tax invoice {number} of {}", o.issue_date),
