@@ -226,7 +226,9 @@ stays exactly in the FTA's format. **Tax → Check a return file** takes the FAF
 a FAF without its seal reads as `{ format: "faf", status: "unsigned" }`. Files up to 6 MB can be checked (the
 request limit, base64-encoded); a FAF saved again by another program (line ends, a byte order mark) is changed.
 
-`422 to: out_of_range` when `to` is before `from` or the period is longer than five years.
+`422 to: out_of_range` when `to` is before `from` or the period is longer than five years. When closing more than
+five years at once, the tax archive saves consecutive files and seals from the first newly closed day through
+the closing date, including the Excise files for a registered company.
 
 ## FTA test data
 

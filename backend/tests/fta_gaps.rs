@@ -3352,6 +3352,28 @@ async fn the_tax_archive_keeps_every_audit_entry_in_sealed_parts() {
     assert_eq!(count, 100001);
 }
 
+#[tokio::test]
+async fn closing_six_years_archives_adjacent_files_from_the_first_open_day() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let settings = format!("{base}/ledger/settings");
+    for end in ["2019-12-31", "2025-12-31"] {
+        b.ok("PUT", &settings, Some(json!({"books_closed_until":end}))).await;
+    }
+    let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    let period = archive["periods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Books closed 2020-01-01 – 2025-12-31")
+        .expect("all six years are covered");
+    let names: Vec<_> = period["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    for span in ["2020-01-01_2024-12-31", "2025-01-01_2025-12-31"] {
+        let file = format!("100123456700003_FAF_{span}.csv");
+        assert!(names.contains(&file.as_str()) && names.contains(&format!("{file}.seal").as_str()));
+    }
+    assert!(names.iter().any(|name| name.starts_with("audit-trail-2020-01-01-")));
+}
+
 /// B100: a purchase a bank line is matched to is reversed and entered again in one step, the match moving to the
 /// corrected copy; the configuration's readiness.
 #[tokio::test]

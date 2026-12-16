@@ -1883,7 +1883,8 @@ filing before the period locks. When it reports the return rejected, reopen the 
 - A VAT or Excise return's audit file with its seal, its return files, the filled EmaraTax template (if one was made)
   and the audit trail are kept in **Files → Tax archive** (Tax → Archive lists them; owners and admins only, like the
   audit trail). They cannot be deleted for 5 years. For a large audit trail, download the first CSV and all its
-  numbered parts. You can check the seal on each file separately.
+  numbered parts. You can check the seal on each file separately. If you close more than five years at once,
+  the folder holds consecutive FTA Audit Files and their seals covering all the newly closed days.
 
 **Tax → FTA account** lists every filed return and disclosure with what it owes, your **credits** (a return
 with a negative payable, an overpayment, a credit from before Fiscenvo) and your **refund applications**. The FTA
