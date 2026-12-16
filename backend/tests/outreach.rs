@@ -524,8 +524,34 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
     let first = |addr: &str| sent(&inbox).into_iter().find(|(_, raw, _)| raw.contains(addr)).unwrap();
     let (coral_1, sand_1, ghost_1, reef_1) =
         (first("coral@coral.ae").0, first("sand@sand.ae").0, first("ghost@ghost.ae").0, first("reef@reef.ae").0);
+    let stop = reply("sand@sand.ae", Some(&sand_1), &sand_1, "", &plain("Please unsubscribe me from these emails."));
+    let own = header(std::str::from_utf8(&stop).unwrap(), "Message-ID").unwrap();
+    // Interrupt processing at the contact write, then deliver the same reply through the mailbox.
+    let mut gate = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar(
+        "INSERT INTO outreach_contacts(company_id,customer_id) VALUES($1,$2::uuid) \
+        ON CONFLICT(company_id,customer_id) DO UPDATE SET updated_at=now() RETURNING pg_backend_pid()",
+    )
+    .bind(company)
+    .bind(cust("sand"))
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    tokio::select! {
+        _=common::wait_behind(&db,holder,1)=>{},
+        _=outreach::handle_reply(&state,&ctx,&stop)=>panic!("contact was not locked"),
+    }
+    let processed: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM outreach_messages WHERE company_id=$1 AND message_id=$2)")
+            .bind(company)
+            .bind(own)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    gate.rollback().await.unwrap();
+    assert!(!processed, "a retry needs to be able to apply the suppression");
     mails.lock().unwrap().extend([
-        reply("sand@sand.ae", Some(&sand_1), &sand_1, "", &plain("Please unsubscribe me from these emails.")),
+        stop,
         reply("coral@coral.ae", Some(&coral_1), &coral_1, "Auto-Submitted: auto-replied\r\n", &plain("I am out of office.")),
         reply("reef@reef.ae", Some(&reef_1), &reef_1, "", &plain("The amount is wrong, I will forward this to our lawyer.")),
         format!(
