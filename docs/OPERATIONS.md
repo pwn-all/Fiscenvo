@@ -329,7 +329,8 @@ Fiscenvo restarts itself with the new setting.
 - **Sign-up is by invitation.** A local install keeps one business's books, so after its first account nobody
   creates an account there without an invitation to one of its companies: `POST /api/auth/register` takes the
   invitation's token (`invitation`, sent by the sign-up page from the invitation link) and refuses anything else
-  with `403 invitation_required`, also when the token is another address's. The owner invites people from
+  with `403 invitation_required`, also when the token is another address's. Two sign-ups at once on a fresh
+  install make one first account: the other is refused the same way. The owner invites people from
   **Team** and hands them the link when the install cannot email.
 - **Recovery without email.** An install with no `SMTP_URL` cannot email the second proof that account recovery
   and a first factor for an older account ask for. In local mode, a request from this computer itself

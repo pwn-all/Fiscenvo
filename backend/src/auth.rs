@@ -664,14 +664,18 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     e.finish()?;
     // A local install keeps one business's books, and may be open to the network or the internet: after its first
     // account, only someone invited to one of its companies signs up (docs/OPERATIONS.md "Local mode").
+    let invitation_required = || {
+        AppError::new(
+            StatusCode::FORBIDDEN,
+            "invitation_required",
+            "New accounts here need an invitation: ask the owner to invite you from Team, then open the invitation link",
+        )
+    };
+    let mut first = false;
     if st.cfg.local.is_some() {
-        let first: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&st.db).await?;
+        first = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&st.db).await?;
         if !first && !crate::team::invited(&st, req.invitation.as_deref(), &email).await {
-            return Err(AppError::new(
-                StatusCode::FORBIDDEN,
-                "invitation_required",
-                "New accounts here need an invitation: ask the owner to invite you from Team, then open the invitation link",
-            ));
+            return Err(invitation_required());
         }
     }
 
@@ -679,6 +683,18 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     let keys = derive_keys(&st, &req.password, &salt, st.cfg.kdf).await?;
     let (secret, public) = crypto::keypair();
     let id = Uuid::now_v7();
+    let mut tx = st.db.begin().await?;
+    if first {
+        // Two first sign-ups at once (the check above is before the key derivation): one at a time from here, and
+        // only one of them is the install's first account.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('local:first_account', 0))")
+            .execute(&mut *tx)
+            .await?;
+        let still: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&mut *tx).await?;
+        if !still {
+            return Err(invitation_required());
+        }
+    }
     let inserted = sqlx::query(
         "INSERT INTO users (id, email, name, kdf_salt, kdf_params, auth_hash, public_key, secret_key_enc) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (email) DO NOTHING",
@@ -691,11 +707,12 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     .bind(keys.auth_hash.as_slice())
     .bind(public.as_slice())
     .bind(crypto::encrypt(&keys.kek, &user_secret_aad(id), secret.as_ref()))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
         return Err(AppError::conflict("email_taken", "An account with this email already exists"));
     }
+    tx.commit().await?;
     // No factor yet: the session can only enrol one, before any company exists.
     let cookie = create_session(&st, id, &secret, &device_key, &req.device.fingerprint, &meta, false).await?;
     let first_device = crate::alerts::device(&req.device.fingerprint, &meta.ip);
