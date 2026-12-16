@@ -645,6 +645,12 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    journal, voluntary disclosure or bank line on 7370 stay in the member's add-backs (Art. 33(2)). When only one member
    booked an intercompany document, its side is still removed and the difference is listed for you to reconcile.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
+   The interest limitation uses only external interest. Banks' and insurers' entire post-elimination profit,
+   depreciation and net interest are outside this calculation (MD126 Art. 12(5)). Their profit still counts
+   for group tax. If the limitation restricts deductions, divide deductible net interest among members in
+   proportion to their positive current net interest before carry-forward. A net interest recipient has no
+   share in that denominator. Apply each member's adjustment before its own loss ceiling, also on disclosure
+   (CTGTGR1 §9.2.3.1, examples 31–32). The group's total interest adjustment enters its tax calculation once.
 4. Losses are pooled at group level. A group return **marked filed** (*Mark as filed*, `POST
    /api/groups/:id/corporate-tax/filed { start, filed_on, reference? }`; checked again under the group's row lock, so
    of two requests at once the second gets `409 already_filed`) keeps its result, the losses and interest it

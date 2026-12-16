@@ -208,6 +208,9 @@ export type TaxGroupMember = {
 	exempt_income: string;
 	other_deductions: string;
 	standalone_income: string;
+	attributable_income?: string;
+	interest_excluded?: boolean;
+	net_interest?: string;
 	eliminated_income: string;
 	eliminated_costs: string;
 	contribution: string;

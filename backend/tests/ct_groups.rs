@@ -3176,3 +3176,70 @@ async fn small_business_relief_and_loss_transfers_are_mutually_exclusive() {
     b.ok("PUT", &profile, Some(json!({"resident":true}))).await;
     b.ok("POST", &approve, None).await;
 }
+
+async fn tax_group_pair(b: &mut Browser, start: &str, pre: &str) -> (String, String, String) {
+    let p = company(b, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(b, "Falcon Services LLC", "100345345300003").await;
+    let g = b.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let tg = json!({ "parent": p, "effective_from": start, "ownership": { s.clone(): "100" },
+        "pre_grouping_losses": { s.clone(): pre } });
+    b.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    (p, s, format!("/api/groups/{gid}/corporate-tax"))
+}
+
+async fn book_member(b: &mut Browser, id: &str, day: &str, debit: &str, credit: &str, amount: &str) {
+    b.ok("POST", &format!("/api/companies/{id}/ledger/journals"), Some(journal(day, debit, credit, amount))).await;
+}
+
+async fn corrected_member(b: &mut Browser, report: &str, company: &str, amount: &str) -> Value {
+    let body = json!({"start":"2025-01-01","rows":[{"company":company,"amount":amount}],
+        "reason":"Income correction","aware_on":"2026-11-20"});
+    b.ok("POST", &format!("{report}/disclosures?preview=true"), Some(body)).await
+}
+
+/// CTGTGR1 example 31. The subsidiary's share of the disallowance increases
+/// the income against which it can use its own pre-grouping loss.
+#[tokio::test]
+async fn group_interest_is_allocated_before_member_losses() {
+    let Some((mut b, _)) = owner("group-nie").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "30000000").await;
+    for (id, sales, dep) in [(&parent, "280000000", "150000000"), (&sub, "220000000", "100000000")] {
+        book_member(&mut b, id, "2025-01-01", "1010", "4000", sales).await;
+        book_member(&mut b, id, "2025-02-01", "7150", "1010", "100000000").await;
+        book_member(&mut b, id, "2025-03-01", "7200", "1590", dep).await;
+    }
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["interest"]["disallowed"], "50000000.00");
+    assert_eq!(r["result"]["pre_grouping_used"], "30000000.00");
+    assert_eq!(line(&r, &sub, "attributable_income").as_deref(), Some("45000000.00"));
+    assert_eq!(r["result"]["tax"], "6266250.00");
+    b.ok("POST", &format!("{report}/filed"), Some(json!({"start":"2025-01-01","filed_on":"2026-06-30"}))).await;
+    // The parent's correction expands the limit, reducing T's share of the disallowance to 10m.
+    let v = corrected_member(&mut b, &report, &parent, "100000000").await;
+    assert_eq!(v["lines"][1]["attributable_income"], "30000000.00");
+    assert_eq!(v["after"]["ct_result"]["pre_grouping_used"], "30000000.00");
+    assert_eq!(v["after"]["tax_due"], "12566250.00");
+    assert_eq!(b.ok("GET", &format!("{report}?start=2025-01-01"), None).await["result"]["tax"], "6266250.00");
+}
+
+#[tokio::test]
+async fn bank_profit_is_outside_group_interest_ebitda() {
+    let Some((mut b, _)) = owner("group-bank").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    b.ok("PUT", &format!("/api/companies/{parent}/ct-profile"), Some(json!({"bank_or_insurer":true}))).await;
+    book_member(&mut b, &parent, "2025-01-01", "1010", "4000", "50000000").await;
+    book_member(&mut b, &sub, "2025-01-01", "1010", "4000", "30000000").await;
+    book_member(&mut b, &sub, "2025-02-01", "7150", "1010", "20000000").await;
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["interest"]["ebitda"], "30000000.00");
+    assert_eq!(r["result"]["interest"]["deductible"], "12000000.00");
+    assert_eq!(r["result"]["tax"], "6086250.00");
+    b.ok("POST", &format!("{report}/filed"), Some(json!({"start":"2025-01-01","filed_on":"2026-06-30"}))).await;
+    let v = corrected_member(&mut b, &report, &parent, "20000000").await;
+    assert_eq!(v["after"]["ct_result"]["interest"]["ebitda"], "30000000.00");
+    assert_eq!(v["after"]["tax_due"], "7886250.00");
+    let v = corrected_member(&mut b, &report, &sub, "20000000").await;
+    assert_eq!(v["after"]["ct_result"]["interest"]["ebitda"], "50000000.00");
+    assert_eq!(v["after"]["tax_due"], "7616250.00");
+}

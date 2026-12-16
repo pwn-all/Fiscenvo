@@ -285,6 +285,9 @@ pub struct InterestInputs {
     expense: Decimal,
     income: Decimal,
     current: Decimal,
+    /// Bank and insurer contributions remain taxable but are outside group EBITDA.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub(crate) excluded_income: Decimal,
     depreciation: Decimal,
     de_minimis: Decimal,
     brought_in: Vec<InterestBlock>,
@@ -710,7 +713,18 @@ pub fn compute(inp: &Input) -> Result {
 /// Interest expense here is net of any specific disallowance (Art. 30(5)).
 pub(crate) fn compute_period(
     inp: &Input,
+    free_zone: Option<(&mut qfzp::Result, &BTreeMap<String, Decimal>)>,
+) -> Result {
+    compute_with_attribution(inp, free_zone, Decimal::ZERO, |_| inp.pre_grouping)
+}
+
+/// Only a Tax Group needs to attribute the deductible interest before working
+/// out how much pre-grouping loss is available (CTGTGR1 §9.2.3).
+pub(crate) fn compute_with_attribution(
+    inp: &Input,
     mut free_zone: Option<(&mut qfzp::Result, &BTreeMap<String, Decimal>)>,
+    excluded_income: Decimal,
+    pre_grouping: impl FnOnce(Option<&InterestCap>) -> Decimal,
 ) -> Result {
     let zero = round2(Decimal::ZERO);
     let mut out = Result {
@@ -843,6 +857,7 @@ pub(crate) fn compute_period(
             expense: round2(f.interest_expense - f.add_backs.interest_specific),
             income: round2(f.interest_income),
             current: round2(f.net_interest),
+            excluded_income,
             depreciation: f.depreciation,
             de_minimis,
             brought_in: inp.interest_carried.clone(),
@@ -900,7 +915,7 @@ pub(crate) fn compute_period(
     let a = apply_losses(
         out.losses_brought_in.clone(),
         continuity,
-        inp.pre_grouping,
+        pre_grouping(cap.as_ref()),
         inp.losses_received,
         inp.losses_transferred,
         inp.end,
@@ -1202,6 +1217,7 @@ fn filed_interest(r: &Result, end: Date) -> Option<InterestInputs> {
         expense: c.expense,
         income: c.income,
         current,
+        excluded_income: Decimal::ZERO,
         depreciation,
         de_minimis,
         brought_in,
@@ -1461,7 +1477,7 @@ fn interest_cap(f: &InterestInputs, before: Decimal, end: Date) -> (InterestCap,
     let brought = live.iter().map(|b| b.amount).sum::<Decimal>() + f.undated_used;
     let current = f.current;
     let net = (current + brought).max(Decimal::ZERO);
-    let ebitda = round2((before + current + f.depreciation).max(Decimal::ZERO));
+    let ebitda = round2((before - f.excluded_income + current + f.depreciation).max(Decimal::ZERO));
     let limit = round2(de_minimis).max(round2(ebitda * Decimal::new(30, 2)));
     let applies = net > de_minimis;
     let deductible = if applies { net.min(limit) } else { net };

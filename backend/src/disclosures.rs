@@ -353,7 +353,7 @@ pub(crate) fn ct_corrected(
     (delta, received, revenue): (Decimal, Decimal, Decimal),
     end: Date,
     carried: Option<Carried>,
-    pre_grouping: Option<Decimal>,
+    members: Option<&mut [crate::tax_group::MemberOut]>,
 ) -> Value {
     use crate::corporate_tax as ct;
     let mut out = figures.clone();
@@ -378,11 +378,15 @@ pub(crate) fn ct_corrected(
         Some(c) => (c.losses, Some(c.rd), Some(c.interest)),
         None => (ct::brought_in(&filed, end), None, None),
     };
-    let pre = pre_grouping.unwrap_or(filed.pre_grouping_used);
     // `relieve_again` applies what was received in all, used or beyond the cap: a change of it goes with the unused part.
     let mut now = ct::Result { losses_received_unused: filed.losses_received_unused + received, ..filed.clone() };
     ct::correct_revenue(&mut now, revenue, prior_high);
+    if let (Some(lines), Some(basis)) = (members.as_deref(), &mut now.interest_inputs) {
+        basis.excluded_income = lines.iter().filter(|l| l.interest_excluded).map(|l| l.contribution).sum();
+    }
     let change = ct::interest_again(&mut now, income - filed.taxable_income, interest, end);
+    let pre = members
+        .map_or(filed.pre_grouping_used, |lines| crate::tax_group::attribute_interest(lines, now.interest.as_ref()));
     let mut r = ct::relieve_again(&now, change, end, pool, pre);
     r.tax = if r.sbr_applied || !r.taxable_person {
         round2(Decimal::ZERO)

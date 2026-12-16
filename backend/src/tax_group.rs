@@ -295,14 +295,56 @@ pub struct MemberOut {
     pub add_backs: Decimal,
     pub exempt_income: Decimal,
     pub other_deductions: Decimal,
-    /// Taxable income before losses on its own; also the income its pre-grouping losses may use.
+    /// The member's standalone income before the group's interest limitation.
     pub standalone_income: Decimal,
+    /// Current external net interest before group relief (CTGTGR1 §9.2.3).
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub net_interest: Decimal,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interest_excluded: bool,
+    /// Frozen loss ceiling. Older returns used standalone income.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributable_income: Option<Decimal>,
     pub eliminated_income: Decimal,
     pub eliminated_costs: Decimal,
     /// What it adds to the group's taxable income before losses.
     pub contribution: Decimal,
     pub pre_grouping_available: Decimal,
     pub pre_grouping_used: Decimal,
+}
+
+impl MemberOut {
+    fn loss_ceiling(&self) -> Decimal {
+        self.attributable_income.unwrap_or(self.standalone_income).max(Decimal::ZERO)
+    }
+
+    fn usable(&self) -> Decimal {
+        self.pre_grouping_available.min(self.loss_ceiling())
+    }
+}
+
+/// CTGTGR1 §9.2.3.1, examples 31–32. Allocate the deductible amount (including
+/// carry) over positive current NIE only. When the rule causes no limitation,
+/// each member deducts its own NIE. Cumulative rounding preserves the last fils.
+pub(crate) fn attribute_interest(lines: &mut [MemberOut], cap: Option<&corporate_tax::InterestCap>) -> Decimal {
+    let total: Decimal = lines.iter().map(|l| l.net_interest.max(Decimal::ZERO)).sum();
+    let limited = cap.filter(|c| c.deductible < c.net && !total.is_zero());
+    let mut running = Decimal::ZERO;
+    let mut apportioned = Decimal::ZERO;
+    for line in lines.iter_mut() {
+        let own = line.net_interest.max(Decimal::ZERO);
+        let adjustment = if let Some(c) = limited {
+            running += own;
+            let share = round2(c.deductible * running / total);
+            let deductible = share - apportioned;
+            apportioned = share;
+            own - deductible
+        } else {
+            Decimal::ZERO
+        };
+        line.attributable_income = Some(round2(line.standalone_income + adjustment));
+    }
+    lines.iter().map(MemberOut::usable).sum()
 }
 
 /// The group's Corporate Tax for one period from its members' figures. `losses` is the group pool;
@@ -340,6 +382,9 @@ pub fn compute(
                 exempt_income: exempt,
                 other_deductions: deductions,
                 standalone_income: standalone,
+                net_interest: if m.interest_excluded { Decimal::ZERO } else { round2(f.net_interest) },
+                interest_excluded: m.interest_excluded,
+                attributable_income: None,
                 eliminated_income: round2(m.eliminated_income),
                 eliminated_costs: round2(m.eliminated_costs),
                 contribution: standalone - f.add_backs.total() + kept - round2(m.eliminated_income)
@@ -358,8 +403,12 @@ pub fn compute(
         add_backs: AddBacks { other: sum(|l| l.add_backs), ..Default::default() },
         exempt_income: sum(|l| l.exempt_income),
         other_deductions: sum(|l| l.other_deductions),
-        // Interest between members nets out: one's expense is the other's income.
-        interest_expense: members.iter().filter(|m| !m.interest_excluded).map(|m| m.figures.interest_expense).sum(),
+        // The member figures here already exclude interest on eliminated transactions.
+        interest_expense: members
+            .iter()
+            .filter(|m| !m.interest_excluded)
+            .map(|m| m.figures.interest_expense - m.figures.add_backs.interest_specific)
+            .sum(),
         interest_income: members.iter().filter(|m| !m.interest_excluded).map(|m| m.figures.interest_income).sum(),
         net_interest: members.iter().filter(|m| !m.interest_excluded).map(|m| m.figures.net_interest).sum(),
         // A bank's or insurer's depreciation stays out of the group's EBITDA too (MD 126/2023 Art. 12(5)).
@@ -368,9 +417,9 @@ pub fn compute(
         unrealised: members.iter().map(|m| round2(m.figures.unrealised)).sum(),
         tp_downward: members.iter().map(|m| round2(m.figures.tp_downward.max(Decimal::ZERO))).sum(),
     };
-    // Each member's pre-grouping losses reach at most its own income (MD 301/2024 Art. 7(1)(a)).
-    let usable: Vec<Decimal> =
-        lines.iter().map(|l| l.pre_grouping_available.min(l.standalone_income.max(Decimal::ZERO))).collect();
+    // MD 126/2023 Art. 12(5). Exclude the entire post-elimination income of banks
+    // and insurers for the interest test alone. Their profit still bears CT.
+    let excluded_income = lines.iter().filter(|l| l.interest_excluded).map(|l| l.contribution).sum();
     let input = corporate_tax::Input {
         start,
         end,
@@ -394,7 +443,7 @@ pub fn compute(
         losses_received: Decimal::ZERO,
         losses_transferred: Decimal::ZERO,
         interest_excluded: false,
-        pre_grouping: usable.iter().sum(),
+        pre_grouping: Decimal::ZERO,
         exempt_from: None,
         exemption_pending: false,
         // The thresholds apply to the members' spend and staff together (MD 24/2026 Art. 2(3)).
@@ -411,7 +460,9 @@ pub fn compute(
         listed: false,
         rd_late: false,
     };
-    let mut r = corporate_tax::compute(&input);
+    let mut r = corporate_tax::compute_with_attribution(&input, None, excluded_income, |cap| {
+        attribute_interest(&mut lines, cap)
+    });
     if !loss_continuity {
         // Pre-grouping losses meet the same test (Art. 42(5)): when it fails they are gone for good.
         let lost = lines.iter().map(|l| l.pre_grouping_available).sum::<Decimal>();
@@ -422,8 +473,8 @@ pub fn compute(
     }
     // The 75% cap (Art. 37(2)) is shared: members use it in their order.
     let mut left = r.pre_grouping_used;
-    for (l, u) in lines.iter_mut().zip(usable) {
-        l.pre_grouping_used = u.min(left);
+    for l in &mut lines {
+        l.pre_grouping_used = l.usable().min(left);
         left -= l.pre_grouping_used;
     }
     (r, lines)
@@ -717,7 +768,7 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             let mut usable = Decimal::ZERO;
             for line in &lines {
                 let b = c.balances.entry(line.company).or_insert(line.pre_grouping_available);
-                usable += (*b).min(line.standalone_income.max(Decimal::ZERO));
+                usable += (*b).min(line.loss_ceiling());
                 fits &= lost || line.pre_grouping_used <= *b;
                 *b = if lost { Decimal::ZERO } else { (*b - line.pre_grouping_used).max(Decimal::ZERO) };
             }
@@ -764,6 +815,25 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
                 vec![],
                 vec![],
             );
+            // The group and each member use external interest only. Netting the
+            // two sides is insufficient when allocating a cap or excluding a bank.
+            let internal: Vec<_> = postings[i]
+                .iter()
+                .filter(|x| {
+                    x.date >= p.start && x.date <= p.end && x.source_id.is_some_and(|id| ic[i].contains_key(&id))
+                })
+                .cloned()
+                .collect();
+            if !internal.is_empty() {
+                let pl = books[i].pl(&internal, p.start, p.end, Basis::Accrual);
+                let (expense, income) = corporate_tax::interest(&books[i], &pl, &m.profile.interest_accounts);
+                input.accrual.interest_expense -= expense;
+                input.accrual.interest_income -= income;
+                input.accrual.net_interest -= expense - income;
+                let codes = books[i].depreciation_codes();
+                input.accrual.depreciation -=
+                    pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum::<Decimal>();
+            }
             if let Some(claim) = &mut input.rd {
                 claim.projects.retain(|x| rd_projects[i].contains(&x.project_id));
             }
@@ -1058,7 +1128,6 @@ fn group_corrected(
 ) -> (corporate_tax::Result, Vec<MemberOut>, BTreeMap<Uuid, Decimal>) {
     let (filed, _, lines) = base;
     let mut lines = named(lines, ms.iter().map(|m| m.id));
-    let mut usable = Vec::with_capacity(lines.len());
     for line in &mut lines {
         let change: Decimal = rows.iter().filter(|r| r.company == line.company).map(|r| r.amount).sum();
         line.standalone_income += change;
@@ -1066,7 +1135,6 @@ fn group_corrected(
         if let Some(b) = carry.and_then(|c| c.balances.get(&line.company)) {
             line.pre_grouping_available = *b;
         }
-        usable.push(line.pre_grouping_available.min(line.standalone_income.max(Decimal::ZERO)));
     }
     let delta: Decimal = rows.iter().map(|r| r.amount).sum();
     let carried = carry.map(|c| crate::disclosures::Carried {
@@ -1080,7 +1148,7 @@ fn group_corrected(
         (delta, Decimal::ZERO, Decimal::ZERO),
         end,
         carried,
-        Some(usable.iter().sum()),
+        Some(&mut lines),
     );
     let mut r: corporate_tax::Result =
         serde_json::from_value(after["ct_result"].clone()).unwrap_or_else(|_| filed.clone());
@@ -1092,8 +1160,8 @@ fn group_corrected(
     }
     // The 75% cap (Art. 37(2)) is shared: members use it in their order, as `compute` does.
     let (mut left, mut balances) = (r.pre_grouping_used, BTreeMap::new());
-    for (line, u) in lines.iter_mut().zip(usable) {
-        line.pre_grouping_used = u.min(left);
+    for line in &mut lines {
+        line.pre_grouping_used = line.usable().min(left);
         left -= line.pre_grouping_used;
         let balance = if kept { line.pre_grouping_available - line.pre_grouping_used } else { Decimal::ZERO };
         balances.insert(line.company, round2(balance));
@@ -1511,6 +1579,7 @@ fn table(names: &[(Uuid, String)], tg: &TaxGroup, c: &Computed) -> (Vec<String>,
         "Intercompany costs removed",
         "Contribution",
         "Pre-grouping losses used",
+        "Attributable income",
     ]
     .map(String::from)
     .to_vec();
@@ -1530,6 +1599,7 @@ fn table(names: &[(Uuid, String)], tg: &TaxGroup, c: &Computed) -> (Vec<String>,
                 l.eliminated_costs.to_string(),
                 l.contribution.to_string(),
                 l.pre_grouping_used.to_string(),
+                l.attributable_income.unwrap_or(l.standalone_income).to_string(),
             ]
         })
         .collect();
@@ -1623,6 +1693,31 @@ mod tests {
         assert!(r.warnings.contains(&"interest_limitation_applies".to_string()));
         let r = run(&[with("12000000.01", "0", true), with("0", "0", false)]);
         assert!(!r.warnings.contains(&"interest_limitation_applies".to_string()), "a bank's interest is left out");
+    }
+
+    /// CTGTGR1 example 32. Net interest recipients do not dilute the
+    /// allocation to the members with positive net interest expenditure.
+    #[test]
+    fn only_positive_net_interest_shares_the_deduction() {
+        let mut lines: Vec<MemberOut> =
+            [("30000000", "100000000"), ("20000000", "100000000"), ("100000000", "-100000000")]
+                .into_iter()
+                .map(|(income, net)| MemberOut {
+                    standalone_income: d(income),
+                    contribution: d(income),
+                    net_interest: d(net),
+                    pre_grouping_available: d("100000000"),
+                    ..Default::default()
+                })
+                .collect();
+        let mut cap =
+            corporate_tax::InterestCap { net: d("100000000"), deductible: d("90000000"), ..Default::default() };
+        attribute_interest(&mut lines, Some(&cap));
+        assert_eq!(lines[1].loss_ceiling(), d("75000000"));
+        assert_eq!(lines[2].loss_ceiling(), d("100000000"));
+        cap.deductible = cap.net;
+        attribute_interest(&mut lines, Some(&cap));
+        assert_eq!(lines[1].loss_ceiling(), d("20000000"));
     }
 
     fn facts() -> Facts {
