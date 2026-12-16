@@ -458,6 +458,24 @@ async fn supplies_based_percentage_from_tax_years_after_october_2027() {
         .map(n),
         ["6000", "8000", "1000", "75", "75"]
     );
+    // A transfer of a going concern (Art. 7(2)) only in the register did not enter those
+    // supplies. Removing its proceeds would wipe out unrelated taxable turnover.
+    let building = post(
+        &mut b,
+        &base,
+        purchase("2026-03-10", "20000000", "1000000", "taxable", json!({"capitalize":true,"useful_life_months":300})),
+    )
+    .await;
+    b.ok(
+        "PUT",
+        &format!("{base}/ledger/fixed-assets/{building}"),
+        Some(json!({
+            "disposed":"2028-05-20","proceeds":"500000","capital_scheme":{"building":true,"transferred":"2028-05-20"}
+        })),
+    )
+    .await;
+    let r = &b.ok("GET", &format!("{base}/filings/vat/2028-04-01"), None).await["vat"]["recovery"];
+    assert_eq!([&r["supplies"]["taxable"], &r["supplies"]["total"], &r["recoverable"]].map(n), ["6000", "8000", "75"]);
     // The tax year that commenced on 1 April 2027 still divides input tax.
     post(&mut b, &base, purchase("2028-02-12", "2000", "100", "residual", json!({}))).await;
     let r = &b.ok("GET", &format!("{base}/filings/vat/2028-01-01"), None).await["vat"]["recovery"];

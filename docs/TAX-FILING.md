@@ -744,7 +744,8 @@ sees no change: every purchase stays "taxable".
 - For tax years commencing after 1 October 2027 (Cabinet Decision No. 149 of 2026, footnote 39): taxable supplies
   (standard-rated, zero-rated and domestic reverse-charge sales) ÷ all supplies (those plus exempt sales), leaving out
   supplies of capital assets (invoice lines selling a fixed asset, and disposal proceeds recorded in the fixed asset
-  register before sales went on invoices) and reverse-charge receipts, rounded the same way. Out-of-scope sales count
+  register alone) and reverse-charge receipts, rounded the same way. Register-only proceeds appear in the excluded
+  value without reducing other supplies. Out-of-scope sales count
   for nothing, except a line marked *Supply made outside the UAE that would be taxable here* (`would_be_taxable`,
   Decree-Law Art. 54(1)(b): input tax on such supplies is recoverable), which counts as a taxable supply; tax years on
   the input-tax method never read it. The switch follows each tax year's first day. The sales are the return's: profit margin scheme sales

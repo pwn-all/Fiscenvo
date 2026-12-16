@@ -688,8 +688,6 @@ impl Docs<'_> {
         out
     }
 
-    // shortcut: a disposal recorded in the register before sales went on invoices is taken as a taxable supply; add a
-    // choice in the register if customers need it.
     pub fn supplies(&self, start: Date, end: Date) -> Supplies {
         let mut out = Supplies::default();
         // Art. 55(7) as amended: the supplies of the return (an agent's sales are its principal's, Decree-Law
@@ -737,11 +735,10 @@ impl Docs<'_> {
                 _ => {}
             }
         }
-        // Disposals recorded in the register (`ledger::disposals`: not the ones sold on an invoice).
-        let recorded: Decimal = self.disposals.iter().filter(|(d, _)| start <= *d && *d <= end).map(|x| x.1).sum();
-        let capital = recorded.min(out.taxable.max(Decimal::ZERO));
-        out.capital_assets += recorded;
-        (out.taxable, out.total) = (out.taxable - capital, out.total - capital);
+        // Register-only disposals never entered these sales. Show their excluded value once, including
+        // transfers of a business (Decree-Law Art. 7(2)), without deducting it from unrelated supplies.
+        out.capital_assets +=
+            self.disposals.iter().filter(|(d, _)| start <= *d && *d <= end).map(|x| x.1).sum::<Decimal>();
         out
     }
 }

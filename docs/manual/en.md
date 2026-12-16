@@ -2071,6 +2071,9 @@ the reduction as a negative amount.
 
 Tax → **Disclosures** lists them all.
 
+When recovery uses the ratio of taxable to total supplies, fixed asset sales are excluded. A disposal recorded
+only in the register appears among the excluded amounts and leaves your other supplies unchanged.
+
 ### 6.14 VAT registration thresholds and deferred input VAT
 
 The **Tax** page compares your taxable supplies of the last 12 months, including zero-rated bank income less refunds,

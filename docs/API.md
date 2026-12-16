@@ -1768,6 +1768,7 @@ type Filing = {
     // Partial exemption, only for a company that apportions input tax (TAX-FILING.md): the period's method
     // ("standard" | "specified" | "alternative", reference), basis ("input_tax" | "supplies"), input_tax
     // { taxable, exempt, residual, residual_box10 }, supplies { taxable, total, capital_assets } | null, percent,
+    // capital_assets shows excluded proceeds. Register-only disposals do not reduce taxable or total.
     // computed, recoverable, recoverable_box10, and annual: the yearly correction in box 9's adjustment column
     // ({ year_start, year_end, basis, input_tax, supplies, percent, computed, recovered, recoverable, adjustment,
     // actual_use: { method, percent, recoverable, threshold, adjustment } | null }) | null, capital_assets: the capital
