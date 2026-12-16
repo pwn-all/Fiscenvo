@@ -325,6 +325,21 @@ fn project_from_row(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Pr
     })
 }
 
+/// Hold the terms used to price work until its entry or draft is saved. In particular a currency
+/// edit and the first time entry cannot both commit from different versions of the project.
+async fn hold_project(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, project: &Project) -> AppResult<()> {
+    let updated: OffsetDateTime =
+        sqlx::query_scalar("SELECT updated_at FROM projects WHERE id=$1 AND company_id=$2 FOR SHARE")
+            .bind(project.id)
+            .bind(ctx.id)
+            .fetch_one(tx)
+            .await?;
+    if project.updated_at != rfc3339(updated) {
+        return Err(AppError::conflict("project_changed", "Reload the project to use the latest terms"));
+    }
+    Ok(())
+}
+
 /// Every project of the company, sorted by name.
 pub async fn load_projects(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Project>> {
     let rows = sqlx::query("SELECT id, data, created_at, updated_at FROM projects WHERE company_id = $1")
@@ -613,6 +628,8 @@ pub struct EntryIn {
     pub description: Option<String>,
     /// Default: true on hourly projects.
     pub billable: Option<bool>,
+    /// On edit, explicitly take the current project rates.
+    pub reprice: bool,
 }
 
 /// The entry for `req` on `project`, rates snapshotted from the project.
@@ -660,6 +677,7 @@ pub async fn log_time(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppResul
     data.validate()?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    hold_project(&mut tx, ctx, &project).await?;
     sqlx::query("INSERT INTO time_entries (id, company_id, project_id, user_id, data) VALUES ($1, $2, $3, $4, $5)")
         .bind(id)
         .bind(ctx.id)
@@ -682,9 +700,21 @@ async fn update_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -
     } else {
         open_project(st, ctx, req.project_id).await?
     };
-    let data = entry_data(&project, old.user_id, &req);
+    let mut req = req;
+    let same = project.id == old.project_id;
+    if same {
+        req.billable.get_or_insert(old.data.billable);
+    }
+    let mut data = entry_data(&project, old.user_id, &req);
+    if same && !req.reprice {
+        data.cost_rate = old.data.cost_rate;
+        if old.data.billable && data.billable {
+            data.rate = old.data.rate;
+        }
+    }
     data.validate()?;
     let mut tx = ctx.begin(&st.db).await?;
+    hold_project(&mut tx, ctx, &project).await?;
     let done = sqlx::query(concat!(
         "UPDATE time_entries t SET project_id = $3, data = $4, updated_at = now() \
          WHERE t.id = $1 AND t.company_id = $2 AND t.running_since IS NULL AND ",
@@ -779,6 +809,7 @@ pub async fn start_timer(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppRe
     check.validate()?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    hold_project(&mut tx, ctx, &project).await?;
     let since: OffsetDateTime = sqlx::query_scalar(
         "INSERT INTO time_entries (id, company_id, project_id, user_id, running_since, data) \
          VALUES ($1, $2, $3, $4, now(), $5) RETURNING running_since",
@@ -1031,6 +1062,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     }
     let mut lines = time_lines(&p, &chosen, &member_names(st, ctx).await?);
     let mut tx = ctx.begin(&st.db).await?;
+    hold_project(&mut tx, ctx, &p).await?;
     let all_expenses = expenses::lock_for_billing(&mut tx, ctx, &req.expense_ids).await?;
     let billed = billed_expenses(&mut *tx, ctx).await?;
     let mut costs = Vec::new();
@@ -1229,6 +1261,7 @@ async fn set_locked(st: &AppState, ctx: &CompanyCtx, pid: Uuid, req: CellIn) -> 
                 description: e.data.description.clone(),
                 billable: Some(e.data.billable),
                 user_id: None,
+                reprice: false,
             };
             update_entry(st, ctx, e.id, req).await?;
         }
@@ -1357,7 +1390,25 @@ async fn update(
     check_links(&st, &ctx, &data).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "project", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE projects SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING id")
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT data FROM projects WHERE id=$1 AND company_id=$2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let before: ProjectData = open_doc(&ctx.dek, "projects", id, &stored)?;
+    if before.currency != data.currency
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM time_entries WHERE company_id=$1 AND project_id=$2)",
+        )
+        .bind(ctx.id)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(AppError::conflict("project_currency", "The project has time entries in its current currency"));
+    }
+    sqlx::query("UPDATE projects SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1 AND company_id = $2 RETURNING id")
         .bind(id)
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, "projects", id, &data))
@@ -1685,6 +1736,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     description: s("description"),
                     billable: flag(&input["billable"]),
                     user_id: None,
+                    reprice: false,
                 };
                 let e = log_time(st, ctx, req).await?;
                 let summary = format!("{} h on {} ({})", hours(e.data.minutes), p.data.name, e.data.date);

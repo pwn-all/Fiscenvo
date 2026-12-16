@@ -1,5 +1,8 @@
 // Strings for projects and time tracking. `ar` must cover every key of `en`.
 export const en = {
+	'pj.reprice': 'Use current billing and cost rates for this entry',
+	'err.project_changed': 'The project changed. Reload it to use the latest terms.',
+	'err.project_currency': 'This project has time entries. Use a new project for a different currency.',
 	'pj.nav': 'Projects',
 	'pj.title': 'Projects & time',
 	'pj.sub': 'Track time and costs per project, bill unbilled work and see what each project earns.',
@@ -104,6 +107,9 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'pj.reprice': 'Use current billing and cost rates for this entry',
+	'err.project_changed': 'The project changed. Reload it to use the latest terms.',
+	'err.project_currency': 'This project has time entries. Use a new project for a different currency.',
 	'pj.nav': 'المشاريع',
 	'pj.title': 'المشاريع والوقت',
 	'pj.sub': 'تتبّع الوقت والتكاليف لكل مشروع، وأصدر فواتير العمل غير المفوتر، واعرف ربح كل مشروع.',

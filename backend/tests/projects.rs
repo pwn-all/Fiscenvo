@@ -237,6 +237,33 @@ async fn split_costs_are_rebilled_once_per_project() {
     }
 }
 
+#[tokio::test]
+async fn time_edits_keep_prices_and_currency_until_repriced() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let pid = hourly(&mut ceo, &base, &customer, "A", "100").await;
+    let project = format!("{base}/projects/{pid}");
+    let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+    let rate = |hourly: &str, cost: &str, currency: &str| {
+        json!({"name":"A", "customer_id":customer,
+        "billing":"project_rate", "hourly_rate":hourly, "currency": currency, "members":[{"user_id":me, "cost_rate":cost}]})
+    };
+    ceo.ok("PUT", &project, Some(rate("100", "40", "AED"))).await;
+    let mut time = json!({"project_id":pid, "date":"2026-03-03", "minutes":60});
+    let entry = ceo.ok("POST", &format!("{base}/time-entries"), Some(time.clone())).await;
+    let path = format!("{base}/time-entries/{}", entry["id"].as_str().unwrap());
+    ceo.ok("PUT", &project, Some(rate("150", "60", "AED"))).await;
+    time["description"] = json!("Details");
+    let edit = ceo.ok("PUT", &path, Some(time.clone())).await;
+    assert_eq!((&edit["rate"], &edit["cost_rate"]), (&json!("100"), &json!("40")));
+    assert_eq!(ceo.call("PUT", &project, Some(rate("150", "60", "USD"))).await.0.as_u16(), 409);
+    time["minutes"] = json!(90);
+    ceo.ok("PUT", &format!("{base}/timesheet"), Some(time.clone())).await;
+    assert_eq!(ceo.ok("GET", &project, None).await["figures"]["unbilled_time"], "150.00");
+    time["reprice"] = json!(true);
+    let edit = ceo.ok("PUT", &path, Some(time)).await;
+    assert_eq!((&edit["rate"], &edit["cost_rate"]), (&json!("150"), &json!("60")));
+}
+
 /// Exempt projects invoice with their exemption reason, the domestic reverse charge is refused, a supplier
 /// credit note or a repeated id is never billed, a refused invoice leaves no draft behind, and time billed
 /// while it is being edited or deleted stays as billed.

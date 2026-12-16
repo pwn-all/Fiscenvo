@@ -19,7 +19,10 @@ Code: `backend/src/projects.rs`, migration `0016_projects.sql`, UI `web/src/rout
 | `non_billable` | no | – |
 
 Each time entry keeps a snapshot of its billing rate and cost rate when it is logged, so changing a
-rate later does not reprice old work. Billable projects need a customer.
+rate later does not reprice old work. A memo or duration edit, including a timesheet correction,
+preserves those rates. Choose **Use current billing and cost rates** (`reprice: true` on PUT) to
+price the entry again. Moving the entry uses the destination project's rates and currency.
+The project currency stays fixed while the project has time entries. Billable projects need a customer.
 
 ## Data and encryption
 
