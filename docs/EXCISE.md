@@ -193,7 +193,8 @@ retail sales price) and the excise tax:
 
 **Stockpiling (EX203D).** When a tax rate rises, or goods become excise goods, the goods a business holds beyond its
 usual stock are taxed on the difference (Executive Regulation Art. 11, as amended by Cabinet Decision 108/2023). On
-the return of that month, **Stockpiling (EX203D)** takes each affected item (stock-tracked excise goods) with the day
+the return of that month, **Stockpiling (EX203D)** lists stock-tracked excise goods. Reopening an
+approved return refreshes the list. The schedule takes each affected item (stock-tracked excise goods) with the day
 the tax rose, the tax already paid per unit and any units to exclude, and works out from its stock history outside
 designated zones:
 
