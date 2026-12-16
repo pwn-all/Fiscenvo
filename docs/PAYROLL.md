@@ -304,7 +304,9 @@ Full-time hours a week**, default 48, the Labour Law's maximum, Art. 17(1)) give
   15 days a year at 20 of 40 hours ([ATTENDANCE.md](ATTENDANCE.md#leave)).
 
 A **temporary contract of less than a year** (People: contract type temporary, contract end under a year after the
-joining date) earns no end-of-service gratuity (Art. 30(2)): neither the entitlement nor the provision. Each run line
+joining date) earns no end-of-service gratuity (Art. 30(2)): neither the entitlement nor the provision. The service
+actually given decides: a worker kept on past the contract end (a later end date, or still employed) who reaches a
+year earns gratuity (Art. 51(1)), and the final settlement always judges by its last day. Each run line
 keeps the share and the temporary flag it was made with, so a later change moves no booked month. **Not modelled:**
 a worker who moved between full and part time: the share of their hours as they are now applies to their whole
 service (the provision is re-measured in the month the hours change).

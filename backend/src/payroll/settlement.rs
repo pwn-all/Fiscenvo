@@ -247,13 +247,13 @@ fn compute(
     terms: &super::provisions::Terms,
 ) -> Settlement {
     // UAE nationals have a pension instead of gratuity (Art. 51); service ends where a pension or a savings scheme
-    // covers the worker; part-time workers have their hours' share, a temporary contract under a year none (Executive
-    // Regulation Art. 30).
+    // covers the worker; part-time workers have their hours' share (Executive Regulation Art. 30(1)). A temporary
+    // contract under a year (Art. 30(2)) is service under a year to the last day, which the one-year minimum pays
+    // nothing; one the worker was kept on past is judged by the service actually given.
     let (end, basic) = super::gratuity_terms(&e.data, last);
     let ratio = terms.ratio(&e.data).unwrap_or(Decimal::ONE);
     let (years, gratuity) = gratuity(basic, joining, end, unpaid_days(runs, e.id, end), true, ratio);
-    let none = e.data.nationality == "AE" || terms.temporary.contains(&e.id);
-    let gratuity = if none { round2(Decimal::ZERO) } else { gratuity };
+    let gratuity = if e.data.nationality == "AE" { round2(Decimal::ZERO) } else { gratuity };
     let notice = days_of(e.data.fixed(), req.notice_days.into());
     let month_days = Decimal::from(month_bounds(last).1.day());
     Settlement {

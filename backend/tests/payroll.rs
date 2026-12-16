@@ -1791,6 +1791,39 @@ async fn a_leavers_last_month_is_paid_once() {
     assert_eq!(runs.as_array().unwrap().iter().filter(|r| r["status"] == "approved").count(), 4, "{runs}");
 }
 
+/// A temporary contract ending six months in that the worker was kept on past is judged by the service actually given
+/// (Art. 51(1)): joined 1 January 2025, contract end 30 June 2025, last day 31 March 2026, basic 10,000: 455 days,
+/// 10,000 / 30 × 21 × 455 / 365 = 8,726.03; and the months run since accrue the provision.
+#[tokio::test]
+async fn a_temporary_contract_kept_on_past_a_year_earns_gratuity() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("temp-{run}@payroll.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    let mut emp = person("Ravi", "304", "IN", "2025-01-01", "10000", "0", None);
+    emp["end_date"] = json!("2026-03-31");
+    let e = ceo.ok("POST", &p("employees"), Some(emp)).await;
+    let mut profile = ceo.ok("GET", &p(&format!("people/{}", e["id"].as_str().unwrap())), None).await;
+    profile["contract_type"] = json!("temporary");
+    profile["contract_end"] = json!("2025-06-30");
+    ceo.ok("PUT", &p(&format!("people/{}", e["id"].as_str().unwrap())), Some(profile)).await;
+    let march = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-03" }))).await;
+    assert!(line_of(&march, &e).1.get("temporary").is_none(), "{march}");
+    let leaving = json!({ "employee_id": e["id"], "last_day": "2026-03-31", "reason": "contract_expiry",
+                          "leave_days": "0" });
+    let s = ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    assert_eq!(dec(&s["settlement"]["gratuity"]), Decimal::new(872603, 2), "{s}");
+}
+
 /// Connects the fake bank (provider `demo`) and chooses it, with its AED account, for salary files; returns the
 /// connection's id.
 async fn connect_bank(ceo: &mut Browser, base: &str) -> String {

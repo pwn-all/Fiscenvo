@@ -650,17 +650,22 @@ pub(crate) async fn sync_leaver(conn: &mut sqlx::PgConnection, employee: Uuid, l
 }
 
 /// Employees on a temporary contract of less than a year, who earn no end-of-service gratuity (Executive Regulation,
-/// Cabinet Resolution No. 1 of 2022, Art. 30(2)): payroll's provision stays 0 for them.
+/// Cabinet Resolution No. 1 of 2022, Art. 30(2)): payroll's provision stays 0 for them. The service is the contract's
+/// or longer: a worker kept on past the contract end (their end date, or still employed today) has served that long,
+/// and a year of it earns gratuity (Decree-Law No. 33 of 2021, Art. 51(1)).
 pub(crate) async fn short_temporary(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashSet<Uuid>> {
-    let short = |p: &Person| {
-        let (Some(joining), Some(end)) =
-            (v::parse_date(&p.data.joining_date), p.hr.contract_end.as_deref().and_then(v::parse_date))
-        else {
-            return false;
-        };
-        p.hr.contract_type.as_deref() == Some("temporary") && under_a_year(joining, end)
+    let today = crate::invoices::today();
+    Ok(load_all(st, ctx).await?.iter().filter(|p| short_temporary_on(p, today)).map(|p| p.id).collect())
+}
+
+fn short_temporary_on(p: &Person, today: Date) -> bool {
+    let (Some(joining), Some(contract_end)) =
+        (v::parse_date(&p.data.joining_date), p.hr.contract_end.as_deref().and_then(v::parse_date))
+    else {
+        return false;
     };
-    Ok(load_all(st, ctx).await?.iter().filter(|p| short(p)).map(|p| p.id).collect())
+    let served = p.data.end_date.as_deref().and_then(v::parse_date).unwrap_or(today);
+    p.hr.contract_type.as_deref() == Some("temporary") && under_a_year(joining, contract_end.max(served))
 }
 
 /// Whether a contract from `joining` to its last day `end` is shorter than a year of service.
@@ -2111,6 +2116,26 @@ mod tests {
         assert!(under_a_year(joining, date!(2026 - 12 - 30)), "a day short of a year");
         assert!(!under_a_year(joining, date!(2026 - 12 - 31)), "a full year");
         assert!(!under_a_year(joining, date!(2027 - 06 - 30)));
+        // A six-month contract the worker was kept on past: their actual service decides.
+        let worker = |end: Option<&str>| Person {
+            id: Uuid::nil(),
+            data: crate::payroll::EmployeeData {
+                joining_date: "2026-01-01".into(),
+                end_date: end.map(Into::into),
+                ..Default::default()
+            },
+            hr: HrData {
+                contract_type: Some("temporary".into()),
+                contract_end: Some("2026-06-30".into()),
+                ..Default::default()
+            },
+            user_id: None,
+        };
+        let early = date!(2026 - 09 - 01);
+        assert!(short_temporary_on(&worker(None), early), "still under a year of service");
+        assert!(!short_temporary_on(&worker(None), date!(2027 - 01 - 01)), "still employed after a year");
+        assert!(short_temporary_on(&worker(Some("2026-06-30")), date!(2028 - 01 - 01)), "left at the contract end");
+        assert!(!short_temporary_on(&worker(Some("2027-03-31")), early), "end date 15 months in");
     }
 
     #[test]
