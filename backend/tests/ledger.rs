@@ -141,6 +141,21 @@ async fn ledger_end_to_end() {
         )
         .await;
     assert_eq!((status, err["fields"]["lines"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("unbalanced")));
+    // The largest decimal on one line is refused as out of range: adding it to the other lines never overflows.
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{l}/journals"),
+            Some(json!({ "date": "2026-02-01", "memo": "Huge", "lines": [
+                { "account": "1010", "debit": "1000" },
+                { "account": "1010", "debit": "79228162514264337593543950335" },
+                { "account": "3000", "credit": "1000" } ] })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["lines.1.debit"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
     let mistake = ceo
         .ok(
             "POST",

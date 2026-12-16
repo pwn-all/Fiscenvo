@@ -2442,7 +2442,11 @@ impl JournalData {
                 e.add(format!("lines.{i}.debit"), "one_side");
             }
         }
-        let (dr, cr) = self.lines.iter().fold((Decimal::ZERO, Decimal::ZERO), |(d, c), l| (d + l.debit, c + l.credit));
+        // Saturating: an amount beyond the limit is already refused above, and must not overflow the sum first.
+        let (dr, cr) = self
+            .lines
+            .iter()
+            .fold((Decimal::ZERO, Decimal::ZERO), |(d, c), l| (d.saturating_add(l.debit), c.saturating_add(l.credit)));
         if dr != cr || dr.is_zero() {
             e.add("lines", "unbalanced");
         }
