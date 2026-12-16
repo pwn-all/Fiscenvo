@@ -2856,8 +2856,8 @@ pub(crate) async fn issue_loaded(
     // Ordered quantities and advances it bills: within what is delivered and not yet deducted (orders lock).
     crate::orders::check_invoice(st, ctx, &mut tx, &mut s).await?;
     // Retention it releases: within what is held (those invoices locked); where its retention waits (B151).
-    let credit_docs = credits::check(&mut tx, ctx, &s).await?;
-    crate::retention::check_invoice(st, ctx, &mut tx, &mut s, &credit_docs).await?;
+    credits::check(&mut tx, ctx, &mut s).await?;
+    crate::retention::check_invoice(st, ctx, &mut tx, &mut s).await?;
     // The tax invoices of the advances it deducts, which its e-invoice references (MoF guidelines App. 5 §17.1).
     s.doc.advances.clear();
     if s.kind == "invoice" {

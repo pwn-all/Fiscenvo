@@ -95,10 +95,10 @@ fn history(docs: &[Stored], customer: Option<Uuid>) -> Balances {
 }
 
 /// Called in the issuing transaction for ordinary, self-billed and buyer-issued notes.
-pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Stored) -> AppResult<Vec<Stored>> {
+pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
     let ids = references(s);
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return if s.kind == "credit_note" { crate::retention::check_credit(s, &[]) } else { Ok(()) };
     }
     crate::orders::lock_invoices(tx, ctx, &ids).await?;
     let docs = load_kinds(&mut *tx, ctx, s.kind == "self_billed").await?;
@@ -109,6 +109,9 @@ pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Sto
         }
         ensure_creditable(original)?;
     }
+    if s.kind == "credit_note" {
+        crate::retention::check_credit(s, &docs)?;
+    }
     let mut balances = history(&docs, s.doc.input.customer_id);
     if !allocate(s, &mut balances) {
         return Err(AppError::conflict(
@@ -116,7 +119,7 @@ pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Sto
             "The credit exceeds the remaining amount, VAT or quantity of the referenced invoices",
         ));
     }
-    Ok(docs)
+    Ok(())
 }
 
 pub(crate) struct Consideration {

@@ -690,6 +690,7 @@ async fn deliveries_undo_bill_and_portal_follow_what_left() {
     let so = confirmed(&mut b).await;
     let both = json!({ "lines": [{ "line": 0, "quantity": "5" }, { "line": 0, "quantity": "5" }], "date": day(3), "deliver": true });
     let dn = id(&b.ok("POST", &format!("{base}/sales-orders/{so}/deliver"), Some(both)).await);
+    bill["supply_date"] = json!(day(3));
     bill["lines"] = json!([paper_line(&so, "4", json!(paper))]);
     let inv = id(&b.ok("POST", &format!("{base}/invoices"), Some(bill.clone())).await);
     b.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
@@ -707,6 +708,7 @@ async fn deliveries_undo_bill_and_portal_follow_what_left() {
     let five = |d: i64| json!({ "lines": [{ "line": 0, "quantity": "5" }], "date": day(d), "deliver": true });
     let dn1 = id(&b.ok("POST", &format!("{o2}/deliver"), Some(five(5))).await);
     let dn2 = id(&b.ok("POST", &format!("{o2}/deliver"), Some(five(2))).await);
+    bill["supply_date"] = json!(day(5));
     bill["lines"] = json!([paper_line(&so2, "5", json!(paper))]);
     let inv2 = id(&b.ok("POST", &format!("{base}/invoices"), Some(bill.clone())).await);
     b.ok("POST", &format!("{base}/invoices/{inv2}/issue"), None).await;

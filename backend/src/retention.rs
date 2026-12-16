@@ -132,7 +132,6 @@ pub async fn check_invoice(
     ctx: &CompanyCtx,
     tx: &mut sqlx::PgConnection,
     s: &mut Stored,
-    credit_docs: &[Stored],
 ) -> AppResult<()> {
     let t = s.doc.totals();
     let lines = &s.doc.input.lines;
@@ -142,7 +141,7 @@ pub async fn check_invoice(
             Some(crate::ledger::role_code_for(&custom, crate::ledger::acct::RETENTION_RECEIVABLE)?);
     }
     if s.kind == "credit_note" {
-        return check_credit(s, credit_docs);
+        return Ok(());
     }
     let lines = &s.doc.input.lines;
     let mut ids: Vec<Uuid> = lines.iter().filter_map(|l| l.retention_of).collect();
@@ -196,7 +195,7 @@ pub async fn check_invoice(
 /// - its retention lines give back retention its original invoice left off and still holds, at most that;
 /// - its release lines (`retention_of`) are those of the release invoice it credits, and put the retention back in
 ///   1105 at the rate it came in at.
-fn check_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
+pub(crate) fn check_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
     let note = s.doc.input.credit_note.clone().unwrap_or_default();
     let mut credits: Vec<Uuid> =
         note.original_invoice_id.into_iter().chain(note.references.iter().filter_map(|r| r.invoice_id)).collect();

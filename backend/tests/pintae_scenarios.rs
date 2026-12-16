@@ -1466,6 +1466,12 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
         .ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": cn_xml.replace("SBCN-00001", "SBCN-00009") })))
         .await;
     assert_eq!(again["blocking"], json!(["self_billing_agreement_missing"]), "{again}");
+    // The buyer already credited one quarter. Refuse a full second credit, then credit half.
+    let (status, err) = ceo.call("POST", &format!("{copper}/invoices/{own_id}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_original")));
+    let mut own = ceo.ok("GET", &format!("{copper}/invoices/{own_id}"), None).await;
+    own["lines"][0]["quantity"] = json!("0.50");
+    ceo.ok("PUT", &format!("{copper}/invoices/{own_id}"), Some(own)).await;
     let issued = ceo.ok("POST", &format!("{copper}/invoices/{own_id}/issue"), None).await;
     assert_eq!(issued["credit_note"]["original_number"], "SB-00001", "{issued}");
     // A buyer's credit note naming the sale without its date (optional in IBG-03), booked with a reason: the sale's date.
