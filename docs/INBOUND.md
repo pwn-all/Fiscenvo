@@ -43,6 +43,9 @@ Transmission](E-INVOICING.md#transmission)).
 
 ## Parsing and checks
 
+- **Read again once.** A ready document read by an earlier version of the reader (one that kept fewer fields: allowance
+  details, item identifiers, goods types, rounding, every item classification) is read again from its XML the next
+  time the inbox is listed and kept so; a booked or dismissed one stays as it was.
 - **Fields read:**
   - invoice number, issue date, due date, type code and currency;
   - supplier and buyer: name, TRN (the `VAT` `PartyTaxScheme`), TIN, country and endpoint; an identifier under the

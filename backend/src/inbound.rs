@@ -156,7 +156,12 @@ pub struct Parsed {
     pub payable: Decimal,
     /// Arithmetic and identity problems, as codes.
     pub checks: Vec<String>,
+    /// The `PARSER` it was read with (0: before it was kept).
+    pub parser: u16,
 }
+
+/// Raised whenever `parse_ubl` reads more: a ready document read before is read again once (`InboundDoc::refresh`).
+const PARSER: u16 = 1;
 
 impl Parsed {
     /// Its date of supply (IBT-007) when an invoice states one before its issue date; a credit note counts on its own
@@ -378,6 +383,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
     flag(pint_ae && !type_code.as_deref().is_some_and(|t| known.contains(&t)), "type_unknown");
     flag(!pint_ae, "not_pint_ae");
     Ok(Parsed {
+        parser: PARSER,
         kind: kind.into(),
         type_code,
         profile,
@@ -920,37 +926,18 @@ impl InboundDoc {
         }
     }
 
-    // Older ready rows kept the totals but no category detail (VAT Decree-Law Art. 39).
-    // Only the pending view is refreshed. Never rewrite a booked document.
+    /// A ready document read by an earlier `PARSER` (older rows kept the totals but no category detail, item
+    /// identifiers, goods types or rounding: VAT Decree-Law Art. 39). Never a booked one: it stays as booked.
+    fn stale(&self, status: &str) -> bool {
+        status == "ready" && self.parsed.as_ref().is_some_and(|p| p.parser < PARSER)
+    }
+
+    /// Read again when `stale`, for `line_items` and booking.
     fn refresh(mut self, status: &str) -> Self {
-        // Rows read before the item identifiers, reverse-charge goods types and the payable's rounding were kept: read
-        // again for `line_items` and booking.
-        let ids = |p: &Parsed| {
-            p.lines.iter().all(|l| l.seller_item_id.is_none() && l.gtin.is_none())
-                && (self.xml.contains("SellersItemIdentification") || self.xml.contains("StandardItemIdentification"))
-        };
-        let later = |p: &Parsed| {
-            (p.lines.iter().all(|l| l.rc_goods_type.is_none()) && self.xml.contains("NatureCode"))
-                || (p.rounding.is_zero() && self.xml.contains("PayableRoundingAmount"))
-                || (p.tax_inclusive_aed.is_none() && self.xml.contains("aedtotal-incl-vat"))
-                // Read before every item classification was: its code may sit in a later one.
-                || p.lines.iter().any(|l| {
-                    (l.item_type.is_none() && self.xml.contains("CommodityCode"))
-                        || (l.tax_category.as_deref() == Some("AE")
-                            && l.rc_goods_type.is_none()
-                            && self.xml.contains("NatureCode"))
-                })
-        };
-        if status == "ready"
-            && self.parsed.as_ref().is_some_and(|p| {
-                (p.allowance_charges.is_empty() && (!p.allowances.is_zero() || !p.charges.is_zero()))
-                    || ids(p)
-                    || later(p)
-            })
+        if self.stale(status)
+            && let Ok(p) = parse_ubl(&self.xml)
         {
-            if let Ok(p) = parse_ubl(&self.xml) {
-                self.parsed = Some(p);
-            }
+            self.parsed = Some(p);
         }
         self
     }
@@ -1124,20 +1111,35 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
-    rows.iter()
-        .map(|r| {
-            let id: Uuid = r.get("id");
-            Ok(Stored {
-                id,
-                source: r.get("source"),
-                status: r.get("status"),
-                expense_id: r.get("expense_id"),
-                received_at: r.get("received_at"),
-                doc: open_doc::<InboundDoc>(&ctx.dek, "inbound_invoices", id, r.get::<Vec<u8>, _>("data").as_slice())?
-                    .refresh(r.get("status")),
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let (id, status, data): (Uuid, String, Vec<u8>) = (r.get("id"), r.get("status"), r.get("data"));
+        let doc = open_doc::<InboundDoc>(&ctx.dek, "inbound_invoices", id, &data)?;
+        let stale = doc.stale(&status);
+        let doc = doc.refresh(&status);
+        // Kept as read now, so it is read once: unless it was booked, dismissed or changed meanwhile.
+        if stale && !doc.stale(&status) {
+            sqlx::query(
+                "UPDATE inbound_invoices SET data = $3 WHERE id = $1 AND company_id = $2 AND status = 'ready' \
+                 AND data = $4",
+            )
+            .bind(id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
+            .bind(&data)
+            .execute(&st.db)
+            .await?;
+        }
+        out.push(Stored {
+            id,
+            source: r.get("source"),
+            status,
+            expense_id: r.get("expense_id"),
+            received_at: r.get("received_at"),
+            doc,
+        });
+    }
+    Ok(out)
 }
 
 async fn with_duplicates(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Vec<Stored>, Vec<expenses::StoredExpense>)> {
@@ -2291,7 +2293,9 @@ mod tests {
         );
         // A ready document stored before the rounding was read is read again from its XML.
         let mut old = json!(InboundDoc::new(xml, None));
-        old["parsed"].as_object_mut().unwrap().remove("rounding");
+        for field in ["rounding", "parser"] {
+            old["parsed"].as_object_mut().unwrap().remove(field);
+        }
         let doc = serde_json::from_value::<InboundDoc>(old).unwrap().refresh("ready");
         assert_eq!(doc.parsed.unwrap().rounding, dec("-0.02"));
     }
@@ -2459,7 +2463,9 @@ mod tests {
         assert_eq!(got, [(dec("1200.00"), dec("60.00")), (dec("-200.00"), dec("-10.00"))]);
         assert_eq!(parts[1].description, "Discount");
         let mut old = json!(InboundDoc::new(xml, None));
-        old["parsed"].as_object_mut().unwrap().remove("allowance_charges");
+        for field in ["allowance_charges", "parser"] {
+            old["parsed"].as_object_mut().unwrap().remove(field);
+        }
         let doc = serde_json::from_value::<InboundDoc>(old).unwrap().refresh("ready");
         let booked = expense_from(doc.parsed.as_ref().unwrap(), None, None, None, None);
         assert_eq!(booked.gross(), dec("1050"));
@@ -2582,10 +2588,17 @@ mod tests {
         .unwrap();
         let Err(AppError::Validation(fields)) = received_input(&rc, Uuid::now_v7(), None, None) else { panic!() };
         assert!(fields.contains(&("lines.0.gtin".into(), "invalid")), "{fields:?}");
-        // A ready row read when only the first classification was: read again.
+        // A ready row read when only the first classification was: read again, once. One read by this parser is not,
+        // whatever its lines carry; nor a booked one.
         let mut old = InboundDoc::new(xml.clone(), None);
         old.parsed.as_mut().unwrap().lines[0].item_type = None;
-        assert_eq!(old.refresh("ready").parsed.unwrap().lines[0].item_type.as_deref(), Some("G"));
+        assert!(!old.stale("ready"));
+        assert_eq!(old.clone().refresh("ready").parsed.unwrap().lines[0].item_type, None);
+        old.parsed.as_mut().unwrap().parser = 0;
+        assert!(old.stale("ready") && !old.stale("converted"));
+        let read = old.refresh("ready");
+        assert_eq!(read.parsed.as_ref().unwrap().lines[0].item_type.as_deref(), Some("G"));
+        assert!(!read.stale("ready"));
         for (tag, amount, payable) in
             [("PayableRoundingAmount", "-0.02", "1259.98"), ("PrepaidAmount", "500.00", "760.00")]
         {

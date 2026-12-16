@@ -259,6 +259,28 @@ async fn inbound_e_invoices() {
     assert_eq!(res.status(), StatusCode::OK);
     let name = res.headers()["content-disposition"].to_str().unwrap();
     assert!(name.starts_with("attachment; filename=\"__INV-") && name.ends_with(".xml\""), "{name}");
+
+    // A ready document an older version read (no parser mark, a line's classification missing) is read again on the
+    // next list and kept so: later lists read it as stored, whatever its lines carry.
+    let profile = json!({
+        "legal_name": "Dune Traders LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100765432100003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let recovery = made["recovery_key"].as_str().unwrap().to_string();
+    let third = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let doc = ceo.ok("POST", &format!("{third}/inbound"), Some(json!({ "xml": xml }))).await;
+    let doc = doc["id"].as_str().unwrap().to_string();
+    common::edit_sealed(&db, &third, &recovery, "inbound_invoices", &doc, |d| {
+        d["parsed"].as_object_mut().unwrap().remove("parser");
+        d["parsed"]["lines"][0]["item_type"] = Value::Null;
+    })
+    .await;
+    ceo.ok("GET", &format!("{third}/inbound"), None).await;
+    let mut kept = Value::Null;
+    common::edit_sealed(&db, &third, &recovery, "inbound_invoices", &doc, |d| kept = d["parsed"].clone()).await;
+    assert_eq!((kept["parser"].as_u64(), kept["lines"][0]["item_type"].as_str()), (Some(1), Some("S")), "{kept}");
 }
 
 /// What the fake providers hold for the buyer: A-Cube's incoming documents (its id and the XML), Flick's incoming
