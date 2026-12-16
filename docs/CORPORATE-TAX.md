@@ -656,10 +656,12 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   whole group, every member's lines, the accounting schedule and the disclosures, and the group's screen reads it. Every
   other company, a member or one taken out with returns filed with it, keeps only its own part
   (`tax_group::kept_by`): the group's dates, whether it is still in it, its own ownership, joining day and
-  pre-grouping losses, and of each return filed with it its own line, pre-grouping balance and disclosure rows. That is
-  all its own returns need (`Membership`: its group periods, Art. 40(4); what it takes out, Art. 42(6)), and its
-  admins, who read its backups, see nothing of the Parent's or the other members' figures. A company taken out of the
-  group was in it for the returns filed with it, from the first to the last. Every change rewrites every record in one
+  pre-grouping losses, and of each return filed with it its own line, pre-grouping balance and disclosure rows. That is all its own returns need (`Membership`: its group periods, Art. 40(4); what it takes out,
+  Art. 42(6)), and its admins, who read its backups, see nothing of the Parent's or the other members' figures. A
+  company taken out of the group was in it from its first day in the group (the group's start or its joining day, kept
+  as `left` when it is taken out) to the last return filed with it: a group year is the group's whether or not its
+  return was marked filed, so the company's own return of that year is refused and its loss stays pooled. A company
+  taken out before this day was kept counts from its first return filed with the group. Every change rewrites every record in one
   transaction from the Parent's; key rotation re-seals each with its company, and a password reset of the user who
   defined the group loses nothing. A record restored from a backup is a closed copy, the restored company taken out of
   the group: its own returns keep its filed group years, and it never becomes a group to work with or writes into the
