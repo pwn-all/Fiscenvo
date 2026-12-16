@@ -205,7 +205,7 @@
 					<p class="small muted pad">{t('pj.no_expenses')}</p>
 				{:else}
 					<ul class="list">
-						{#each p.expenses as x (x.id)}
+						{#each p.expenses as x (x.id + (x.invoice_id ?? ''))}
 							<li>
 								<a class="list-item row-btn" href="/c/{cid}/expenses?open={x.id}">
 									<span class="grow stack tiny"><span class="strong ellipsis">{x.supplier_name}</span><span class="small muted ellipsis">{date(x.date)} · {x.description}</span></span>

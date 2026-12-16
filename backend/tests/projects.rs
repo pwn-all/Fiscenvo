@@ -11,12 +11,8 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-#[tokio::test]
-async fn projects_time_and_billing() {
-    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
-        eprintln!("DATABASE_URL_TEST not set, skipping");
-        return;
-    };
+async fn setup() -> Option<(axum::Router, sqlx::PgPool, Browser, String, Value)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
@@ -43,6 +39,26 @@ async fn projects_time_and_billing() {
         )
         .await;
 
+    Some((app, db, ceo, base, customer["id"].clone()))
+}
+
+async fn hourly(ceo: &mut Browser, base: &str, customer: &Value, name: &str, rate: &str) -> String {
+    let p = ceo
+        .ok(
+            "POST",
+            &format!("{base}/projects"),
+            Some(json!({
+                "name": name, "customer_id": customer, "billing": "project_rate", "hourly_rate": rate
+            })),
+        )
+        .await;
+    p["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn projects_time_and_billing() {
+    let Some((app, _db, mut ceo, base, customer)) = setup().await else { return };
+
     // --- Project ------------------------------------------------------------------------------------
     let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
     let (status, err) = ceo.call("POST", &format!("{base}/projects"), Some(json!({ "name": "Website" }))).await;
@@ -51,7 +67,7 @@ async fn projects_time_and_billing() {
         .ok(
             "POST",
             &format!("{base}/projects"),
-            Some(json!({ "name": "Website redesign", "customer_id": customer["id"], "billing": "project_rate",
+            Some(json!({ "name": "Website redesign", "customer_id": customer, "billing": "project_rate",
                          "hourly_rate": "400", "budget_hours": "10", "budget_amount": "5000",
                          "members": [{ "user_id": me, "cost_rate": "150" }] })),
         )
@@ -188,42 +204,47 @@ async fn projects_time_and_billing() {
     assert_eq!(ceo.ok("GET", &project, None).await["figures"]["unbilled_hours"], "1.5");
 }
 
+#[tokio::test]
+async fn split_costs_are_rebilled_once_per_project() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let a = hourly(&mut ceo, &base, &customer, "A", "100").await;
+    let b = hourly(&mut ceo, &base, &customer, "B", "100").await;
+    let part = |project: &str, amount: &str, vat: &str| {
+        json!({"description": "Photos", "category": "other",
+        "project_id": project, "net_amount": amount, "vat_amount": vat, "treatment": "standard"})
+    };
+    let expense = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({
+                "date": "2026-03-08", "supplier_name": "Studio", "supplier_country": "AE", "currency": "AED", "description": "Licences",
+                "lines": [part(&a, "500", "25"), part(&b, "400", "20"), part(&a, "100", "5")]
+            })),
+        )
+        .await;
+    let request = json!({"expense_ids": [expense["id"]]});
+    for (pid, expected) in [(a, "600.00"), (b, "400.00")] {
+        let project = format!("{base}/projects/{pid}");
+        let url = format!("{project}/invoice");
+        let before = ceo.ok("GET", &project, None).await;
+        assert_eq!(before["figures"]["unbilled_expenses"], expected);
+        assert!(before["expenses"][0]["invoice_id"].is_null());
+        let out = ceo.ok("POST", &url, Some(request.clone())).await;
+        assert_eq!(out["project"]["figures"]["draft"], expected);
+        assert_eq!(out["project"]["expenses"][0]["invoice_id"], out["invoice_id"]);
+        assert_eq!(ceo.call("POST", &url, Some(request.clone())).await.0.as_u16(), 422);
+    }
+}
+
 /// Exempt projects invoice with their exemption reason, the domestic reverse charge is refused, a supplier
 /// credit note or a repeated id is never billed, a refused invoice leaves no draft behind, and time billed
 /// while it is being edited or deleted stays as billed.
 #[tokio::test]
 async fn exempt_projects_and_billing_races() {
-    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
-        eprintln!("DATABASE_URL_TEST not set, skipping");
-        return;
-    };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
-    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
-    let mut ceo = Browser::new(&app);
-    ceo.register("Aisha", &format!("pmx-{run}@falcon.ae"), "correct horse battery staple").await;
-    let profile = json!({
-        "legal_name": "Falcon Finance LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
-        "vat_registered": true, "trn": "100123456700003",
-        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
-        "bank": { "iban": "AE070331234567890123456" }
-    });
-    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let base = format!("/api/companies/{cid}");
-    let customer = ceo
-        .ok(
-            "POST",
-            &format!("{base}/customers"),
-            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
-                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
-        )
-        .await;
+    let Some((_app, db, mut ceo, base, customer)) = setup().await else { return };
     let project = |tax: &str, code: Option<&str>| {
-        json!({ "name": "Loan advisory", "customer_id": customer["id"], "billing": "project_rate", "hourly_rate": "500",
+        json!({ "name": "Loan advisory", "customer_id": customer, "billing": "project_rate", "hourly_rate": "500",
                 "tax_category": tax, "exemption_code": code })
     };
     let (status, err) = ceo.call("POST", &format!("{base}/projects"), Some(project("E", None))).await;

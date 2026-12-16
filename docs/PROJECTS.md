@@ -27,7 +27,7 @@ rate later does not reprice old work. Billable projects need a customer.
 | ----- | --------- | ----------------------------------------------- |
 | `projects` | id, company, timestamps | name, code, customer, status, billing, currency, rates, fee, budgets, dates, notes, VAT category and exemption reason, member rates, R&D pre-approval |
 | `time_entries` | id, company, project, member, billing invoice, timer start, timestamps | date, minutes, task, description, billable, rate and cost rate snapshots |
-| `project_expense_billings` | expense id, company, invoice id | – |
+| `project_expense_billings` | expense id, company, invoice id, project id, purchase line numbers | – |
 
 Both `data` columns are re-encrypted on key rotation (`projects::ROTATED`) and included in the full
 backup. Projects are archived, never deleted.
@@ -59,8 +59,9 @@ currency:
 
 - one line per **task and rate** (on `member_rate` projects also per member), in the order the work
   was first done, quantity in hours (2 decimals), unit `HUR`;
-- one line per selected expense at its net AED amount (converted at `exchange_rate` for non-AED
-  projects); supplier credit notes lower the project's cost but are not re-billed, nor are releases of
+- one line for the unbilled share of each selected expense in this project, converted from AED at `exchange_rate`
+  for non-AED projects. A split purchase can be billed independently to each project. Older invoices with an
+  ambiguous project still reserve the full expense. Supplier credit notes lower the project's cost but are not re-billed, nor are releases of
   imported goods from a customs suspension (see Limits);
 - for fixed-fee projects, one line for `fixed_amount`.
 

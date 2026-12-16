@@ -435,16 +435,75 @@ async fn load_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Entr
     load_entries(st, ctx, Some(project)).await?.into_iter().find(|e| e.id == id).ok_or_else(AppError::not_found)
 }
 
-/// Expense id → the live invoice that re-billed it.
-async fn billed_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Uuid>> {
+struct ExpenseShare {
+    lines: Vec<i32>,
+    net: Decimal,
+    invoice_id: Option<Uuid>,
+}
+
+#[derive(Default)]
+struct Billings {
+    lines: HashMap<(Uuid, Uuid, i32), Uuid>,
+    legacy: HashMap<(Uuid, Option<Uuid>), Uuid>,
+}
+
+impl Billings {
+    /// Combine one project's lines by billing invoice. The unbilled share can still be selected by expense id.
+    fn shares(&self, e: &expenses::StoredExpense, project: Uuid) -> Vec<ExpenseShare> {
+        let mut shares: Vec<ExpenseShare> = Vec::new();
+        for (line, net) in e.data.project_lines(project) {
+            let invoice_id = self
+                .lines
+                .get(&(e.id, project, line))
+                .or_else(|| self.legacy.get(&(e.id, Some(project))))
+                .or_else(|| self.legacy.get(&(e.id, None)))
+                .copied();
+            if let Some(share) = shares.iter_mut().find(|s| s.invoice_id == invoice_id) {
+                share.lines.push(line);
+                share.net += net;
+            } else {
+                shares.push(ExpenseShare { lines: vec![line], net, invoice_id });
+            }
+        }
+        shares
+    }
+
+    fn open(&self, e: &expenses::StoredExpense, project: Uuid) -> Option<ExpenseShare> {
+        if e.data.credit_note || e.data.customs_release {
+            return None;
+        }
+        self.shares(e, project).into_iter().find(|s| s.invoice_id.is_none())
+    }
+}
+
+async fn billed_expenses(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Billings> {
     let rows = sqlx::query(
-        "SELECT b.expense_id, b.invoice_id FROM project_expense_billings b JOIN invoices i ON i.id = b.invoice_id \
+        "SELECT b.expense_id, b.project_id, b.line_numbers, b.invoice_id, \
+         CASE WHEN b.project_id IS NULL THEN i.data END AS legacy FROM project_expense_billings b \
+         JOIN invoices i ON i.id = b.invoice_id AND i.company_id = b.company_id \
          WHERE b.company_id = $1 AND i.deleted_at IS NULL",
     )
     .bind(ctx.id)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?;
-    Ok(rows.iter().map(|r| (r.get("expense_id"), r.get("invoice_id"))).collect())
+    let mut billed = Billings::default();
+    for row in rows {
+        let expense = row.get("expense_id");
+        let invoice = row.get("invoice_id");
+        if let Some(project) = row.get("project_id") {
+            for line in row.get::<Vec<i32>, _>("line_numbers") {
+                billed.lines.insert((expense, project, line), invoice);
+            }
+        } else {
+            // Previous drafts billed a single project. If an edit made the project ambiguous, retain
+            // the old whole-expense restriction rather than risk billing the same cost twice.
+            let doc: invoices::InvoiceDoc = open_doc(&ctx.dek, "invoices", invoice, &row.get::<Vec<u8>, _>("legacy"))?;
+            let mut ids = doc.input.lines.iter().filter_map(|l| l.project_id);
+            let project = ids.next().filter(|p| ids.all(|id| id == *p));
+            billed.legacy.insert((expense, project), invoice);
+        }
+    }
+    Ok(billed)
 }
 
 /// Member names of the company (also of people who left but still own entries).
@@ -830,7 +889,7 @@ pub fn figures(p: &ProjectData, entries: &[&Entry], costs: &[Cost], billed: &[Bi
 struct Book {
     entries: Vec<Entry>,
     expenses: Vec<expenses::StoredExpense>,
-    billed_expenses: HashMap<Uuid, Uuid>,
+    billed_expenses: Billings,
     invoices: Vec<invoices::Stored>,
 }
 
@@ -844,7 +903,7 @@ impl Book {
                 .into_iter()
                 .filter(|e| !e.data.customs_release)
                 .collect(),
-            billed_expenses: billed_expenses(st, ctx).await?,
+            billed_expenses: billed_expenses(&st.db, ctx).await?,
             invoices: invoices::load_all(st, ctx).await?,
         })
     }
@@ -854,8 +913,8 @@ impl Book {
         let costs: Vec<Cost> = self
             .expenses
             .iter()
-            .filter_map(|e| Some((e, e.data.project_net_aed(p.id)?)))
-            .map(|(e, aed)| Cost { aed, billed: self.billed_expenses.contains_key(&e.id) })
+            .flat_map(|e| self.billed_expenses.shares(e, p.id))
+            .map(|share| Cost { aed: share.net, billed: share.invoice_id.is_some() })
             .collect();
         let billed: Vec<Billed> = self
             .invoices
@@ -970,26 +1029,18 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             _ => return Err(AppError::field("entry_ids", "invalid")),
         }
     }
-    let billed = billed_expenses(st, ctx).await?;
-    let all_expenses = expenses::load_range(st, ctx, None, None).await?;
-    let mut costs = Vec::new();
-    for eid in &req.expense_ids {
-        match all_expenses.iter().find(|e| e.id == *eid) {
-            // A supplier credit note lowers the project's cost but is not re-billed; a customs release adds none.
-            Some(e)
-                if e.data.project_net_aed(id).is_some()
-                    && !e.data.credit_note
-                    && !e.data.customs_release
-                    && !billed.contains_key(&e.id)
-                    && !costs.iter().any(|c: &&expenses::StoredExpense| c.id == e.id) =>
-            {
-                costs.push(e)
-            }
-            _ => return Err(AppError::field("expense_ids", "invalid")),
-        }
-    }
     let mut lines = time_lines(&p, &chosen, &member_names(st, ctx).await?);
-    for e in &costs {
+    let mut tx = ctx.begin(&st.db).await?;
+    let all_expenses = expenses::lock_for_billing(&mut tx, ctx, &req.expense_ids).await?;
+    let billed = billed_expenses(&mut *tx, ctx).await?;
+    let mut costs = Vec::new();
+    for (i, eid) in req.expense_ids.iter().enumerate() {
+        let invalid = || AppError::field("expense_ids", "invalid");
+        if req.expense_ids[..i].contains(eid) {
+            return Err(invalid());
+        }
+        let e = all_expenses.iter().find(|e| e.id == *eid).ok_or_else(invalid)?;
+        let share = billed.open(e, id).ok_or_else(invalid)?;
         let what = [e.data.supplier_name.as_str(), e.data.description.as_str()]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -1001,12 +1052,13 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             quantity: Decimal::ONE,
             unit_code: "C62".into(),
             // A zero or absurdly small rate gives no price here; the invoice's own checks refuse the rate.
-            unit_price: e.data.project_net_aed(id).unwrap_or_default().checked_div(fx).map(round2).unwrap_or_default(),
+            unit_price: share.net.checked_div(fx).map(round2).unwrap_or_default(),
             tax_category: p.data.tax_category.clone(),
             exemption_code: p.data.exemption_code.clone(),
             project_id: Some(id),
             ..Default::default()
         });
+        costs.push((e.id, share.lines));
     }
     if let Some(a) = req.fixed_amount {
         if p.data.billing != "fixed_fee" || a <= Decimal::ZERO {
@@ -1037,8 +1089,6 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     };
     // The draft and the billing marks commit together: work billed elsewhere meanwhile leaves no draft behind.
     let entry_ids: Vec<Uuid> = chosen.iter().map(|e| e.id).collect();
-    let expense_ids: Vec<Uuid> = costs.iter().map(|e| e.id).collect();
-    let mut tx = ctx.begin(&st.db).await?;
     let invoice_id = invoices::insert_draft_in(ctx, &mut tx, input).await?;
     // Concurrent requests may bill the same work: every row must still be unbilled when marked.
     let marked = sqlx::query(concat!(
@@ -1052,18 +1102,20 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    let linked = sqlx::query(
-        "INSERT INTO project_expense_billings (expense_id, company_id, invoice_id) SELECT unnest($2::uuid[]), $1, $3 \
-         ON CONFLICT (expense_id) DO UPDATE SET invoice_id = EXCLUDED.invoice_id \
-         WHERE EXISTS (SELECT 1 FROM invoices i WHERE i.id = project_expense_billings.invoice_id AND i.deleted_at IS NOT NULL)",
-    )
-    .bind(ctx.id)
-    .bind(&expense_ids)
-    .bind(invoice_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if marked != entry_ids.len() as u64 || linked != expense_ids.len() as u64 {
+    for (expense, numbers) in &costs {
+        sqlx::query(
+            "INSERT INTO project_expense_billings (expense_id, company_id, invoice_id, project_id, line_numbers) \
+                     VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(expense)
+        .bind(ctx.id)
+        .bind(invoice_id)
+        .bind(id)
+        .bind(numbers)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if marked != entry_ids.len() as u64 {
         return Err(AppError::conflict("already_billed", "Some of this work was just billed elsewhere"));
     }
     tx.commit().await?;
@@ -1072,7 +1124,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     ctx.audit(
         &st.db,
         "project.invoiced",
-        json!({ "project_id": id, "invoice_id": inv.id, "entries": entry_ids.len(), "expenses": expense_ids.len() }),
+        json!({ "project_id": id, "invoice_id": inv.id, "entries": entry_ids.len(), "expenses": costs.len() }),
     )
     .await;
     Ok(inv)
@@ -1267,10 +1319,9 @@ async fn detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     out["expenses"] = json!(
         book.expenses
             .iter()
-            .filter_map(|e| Some((e, e.data.project_net_aed(id)?)))
-            .map(|(e, net)| json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
-                             "description": e.data.description, "net_aed": net,
-                             "credit_note": e.data.credit_note, "invoice_id": book.billed_expenses.get(&e.id) }))
+            .flat_map(|e| book.billed_expenses.shares(e, id).into_iter().map(move |share| json!({
+                "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name, "description": e.data.description,
+                "net_aed": share.net, "credit_note": e.data.credit_note, "invoice_id": share.invoice_id })))
             .collect::<Vec<_>>()
     );
     out["invoices"] = json!(
@@ -1660,16 +1711,11 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let req = InvoiceIn {
                     entry_ids: entries.iter().filter(|e| time && e.unbilled()).map(|e| e.id).collect(),
                     expense_ids: if flag(&input["include_expenses"]).unwrap_or(false) {
-                        let billed = billed_expenses(st, ctx).await?;
+                        let billed = billed_expenses(&st.db, ctx).await?;
                         expenses::load_range(st, ctx, None, None)
                             .await?
                             .iter()
-                            .filter(|e| {
-                                e.data.project_net_aed(p.id).is_some()
-                                    && !e.data.credit_note
-                                    && !e.data.customs_release
-                                    && !billed.contains_key(&e.id)
-                            })
+                            .filter(|e| billed.open(e, p.id).is_some())
                             .map(|e| e.id)
                             .collect()
                     } else {

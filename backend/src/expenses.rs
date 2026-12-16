@@ -854,11 +854,21 @@ impl ExpenseData {
     /// The net in AED of its lines charged to `project` (a line without one follows the document), `None` if none is.
     /// An advance is money held, no cost: the bill it is applied to brings the cost.
     pub fn project_net_aed(&self, project: Uuid) -> Option<Decimal> {
+        let lines = self.project_lines(project);
+        (!lines.is_empty()).then(|| lines.into_iter().map(|(_, net)| net).sum())
+    }
+
+    /// One-based line number and its cost in AED. A purchase without lines is one allocation.
+    pub(crate) fn project_lines(&self, project: Uuid) -> Vec<(i32, Decimal)> {
         if self.category == "supplier_advance" {
-            return None;
+            return Vec::new();
         }
-        let parts: Vec<ExpenseData> = self.parts().into_iter().filter(|p| p.project_id == Some(project)).collect();
-        (!parts.is_empty()).then(|| parts.iter().map(|p| p.totals().net_aed).sum())
+        self.parts()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, p)| p.project_id == Some(project))
+            .map(|(i, p)| (i as i32 + 1, p.totals().net_aed))
+            .collect()
     }
 
     /// The payments recorded on it (a bill's).
@@ -1550,6 +1560,20 @@ pub async fn load_range(
     to: Option<Date>,
 ) -> AppResult<Vec<StoredExpense>> {
     load(&st.db, ctx, from, to, false, None).await
+}
+
+/// Lock selected purchases in a stable order before checking their billing links.
+pub(crate) async fn lock_for_billing(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+) -> AppResult<Vec<StoredExpense>> {
+    sqlx::query("SELECT id FROM expenses WHERE company_id=$1 AND id=ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+    load(tx, ctx, None, None, false, Some(ids)).await
 }
 
 /// Booked expenses with these ids, whatever their date (the purchases behind fixed assets).
