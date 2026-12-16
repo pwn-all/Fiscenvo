@@ -227,7 +227,7 @@ invoices bill) offers a release or write-off only while something is held.
 
 **Subcontractors.** A subcontractor's bill can hold retention back too: see [PURCHASING.md](PURCHASING.md#retention).
 
-Credit notes: a credit note of an on-release invoice copies its retention lines (it reverses the VAT and the 1105
+A credit note of an on-release invoice keeps its negative retention quantities when edited and saved (it reverses the VAT and the 1105
 of what it credits, and what the invoice still holds goes down by as much); on issue its retention lines must give
 back retention its invoice still holds (`422 lines.N.retention: invalid | out_of_range`), and release lines only
 those of the release invoice it credits (`lines.N.retention_of`), which take the retention back into 1105. To credit

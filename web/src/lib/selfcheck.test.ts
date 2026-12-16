@@ -131,12 +131,19 @@ test('identifier validators', () => {
 	assert.ok(isPhone('+971 4 300 1234'));
 	assert.ok(!isPhone('0501234567'));
 	assert.ok(isDecimal('12.3456', 4) && !isDecimal('1.23456', 4) && !isDecimal('-1', 4));
-	// A deposit deduction is the one negative line; zero is never a quantity.
+	const deposit = { deposit_id: 'advance' };
 	assert.deepEqual(
-		[lineQuantity('2', false), lineQuantity('-1', true), lineQuantity('-1', false), lineQuantity('0', false), lineQuantity('0', true), lineQuantity('1', true)],
+		[lineQuantity('2', {}), lineQuantity('-1', deposit), lineQuantity('-1', {}), lineQuantity('0', {}), lineQuantity('0', deposit), lineQuantity('1', deposit)],
 		[null, null, 'invalid_decimal', 'out_of_range', 'out_of_range', 'out_of_range']
 	);
 	assert.ok(isHttpsUrl('https://example.ae') && !isHttpsUrl('http://example.ae'));
+});
+
+test('retention deductions on credits are negative while releases are positive', () => {
+	assert.equal(lineQuantity('-1', { retention: true }), null);
+	assert.equal(lineQuantity('1', { retention: true }), 'out_of_range');
+	assert.equal(lineQuantity('1', { retention: false }), null);
+	assert.equal(lineQuantity('-1', {}), 'invalid_decimal');
 });
 
 test('expense helpers: VAT suggestion, recoverable share, sums', () => {

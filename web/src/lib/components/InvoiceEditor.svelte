@@ -532,7 +532,7 @@
 		inv.lines.forEach((l, i) => {
 			const p = `lines.${i}.`;
 			e[p + 'description'] = l.description.trim() ? null : 'required';
-			e[p + 'quantity'] = lineQuantity(l.quantity, !!l.deposit_id);
+			e[p + 'quantity'] = lineQuantity(l.quantity, l);
 			e[p + 'unit_price'] = decimal(l.unit_price, 4);
 			e[p + 'discount_percent'] =
 				decimal(l.discount_percent, 4, false) ?? (Number(l.discount_percent ?? 0) > 100 ? 'out_of_range' : null);
