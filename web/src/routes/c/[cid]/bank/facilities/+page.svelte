@@ -10,7 +10,7 @@
 	import { date, money, today } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { CURRENCIES, type Expense } from '#lib/types.ts';
-	import type { BankOverview, Facility, FacilityKind } from '#lib/bank.ts';
+	import { facilityEventCurrency, type BankOverview, type Facility, type FacilityKind } from '#lib/bank.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Picker from '#lib/components/Picker.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -32,7 +32,8 @@
 	let editing = $state<Facility | null>(null);
 	let busy = $state(false);
 	let errors = $state<Record<string, string>>({});
-	let bills = $state<Expense[]>([]);
+	let purchases = $state<Expense[]>([]);
+	const bills = $derived(purchases.filter((x) => x.due_date && !x.credit_note && Number(x.open_balance ?? 0) > 0));
 	// Purchase orders a letter of credit pays for (docs/FACILITIES.md); without the purchases area, none.
 	let orders = $state<{ id: string; number: string; supplier_name?: string | null }[]>([]);
 
@@ -225,9 +226,9 @@
 		current = f;
 		ev = { kind: '', date: today(), amount: '', expiry: '', expense_id: '', note: '', rate: '', day_count: 'act/360' };
 		detailOpen = true;
-		if (f.kind !== 'guarantee' && !bills.length) {
+		if (f.kind !== 'guarantee') {
 			get<Expense[]>(`/api/companies/${cid}/expenses`).then(
-				(all) => (bills = all.filter((x) => x.due_date && !x.credit_note && Number(x.open_balance ?? 0) > 0)),
+				(all) => (purchases = all),
 				() => {}
 			);
 		}
@@ -250,21 +251,24 @@
 	const needsBill = (k: string) => ['documents', 'trust_receipt', 'bill_paid'].includes(k);
 	const needsExpiry = (k: string) => ['amended', 'extended', 'trust_receipt'].includes(k);
 
+	const amountCurrency = $derived(facilityEventCurrency(ev.kind, current?.currency ?? '', bills.find((b) => b.id === ev.expense_id)?.currency));
+
 	async function record(e: SubmitEvent) {
 		e.preventDefault();
-		if (!current || !ev.kind) return;
+		if (!current || !ev.kind || !amountCurrency || (needsBill(ev.kind) && !ev.expense_id)) return;
 		busy = true;
 		try {
 			current = await post<Facility>(`${api}/${current.id}/events`, {
 				kind: ev.kind,
 				date: ev.date,
 				amount: needsAmount(ev.kind) && ev.amount ? decimalInput(ev.amount) : undefined,
+				amount_currency: ev.kind === 'bill_paid' ? amountCurrency : undefined,
 				expiry: needsExpiry(ev.kind) && ev.expiry ? ev.expiry : undefined,
 				expense_id: needsBill(ev.kind) ? ev.expense_id || undefined : undefined,
 				note: ev.note || undefined,
 				loan: ev.kind === 'trust_receipt' ? { rate: decimalInput(ev.rate) || '0', day_count: ev.day_count } : undefined
 			});
-			ev.kind = '';
+			show(current);
 			toast(t('tr.f_event_saved'));
 			load();
 		} catch (err) {
@@ -280,6 +284,7 @@
 		if (!current || !(await ask({ title: t('tr.f_undo'), body: t('tr.f_undo_body'), confirm: t('tr.f_undo'), danger: true }))) return;
 		try {
 			current = await del<Facility>(`${api}/${current.id}/events/last`);
+			show(current);
 			load();
 		} catch (err) {
 			toastError(err);
@@ -507,7 +512,7 @@
 					<ul class="list">
 						{#each f.events as e, n (n)}
 							<li class="row between small">
-								<span>{date(e.date)} · {tc('tr.f_event', e.kind)}{#if e.amount}{' · '}{money(e.amount, f.currency)}{/if}{#if e.expiry} → {date(e.expiry)}{/if}{#if e.loan_id}{' · '}<button type="button" class="link" onclick={() => { const loan = list?.find((x) => x.id === e.loan_id); if (loan) show(loan); }}>{t('tr.f_open_loan')}</button>{/if}</span>
+								<span>{date(e.date)} · {tc('tr.f_event', e.kind)}{#if e.amount}{' · '}{@const unit = facilityEventCurrency(e.kind, f.currency, e.amount_currency ?? purchases.find((b) => b.id === e.expense_id)?.currency)}{unit ? money(e.amount, unit) : e.amount}{/if}{#if e.expiry} → {date(e.expiry)}{/if}{#if e.loan_id}{' · '}<button type="button" class="link" onclick={() => { const loan = list?.find((x) => x.id === e.loan_id); if (loan) show(loan); }}>{t('tr.f_open_loan')}</button>{/if}</span>
 								<span class="muted">{e.by ?? ''}</span>
 							</li>
 						{/each}
@@ -516,17 +521,20 @@
 				{#if canWrite() && events(f).length}
 					<form class="stack tight card-inner" onsubmit={record}>
 						<div class="grid c3">
-							<Field id="fe-kind" label={t('tr.f_event_kind')} bind:value={ev.kind} options={[{ value: '', label: t('common.select') }, ...events(f).map((k) => ({ value: k, label: tc('tr.f_event', k) }))]} />
+							<Field id="fe-kind" label={t('tr.f_event_kind')} bind:value={ev.kind} oninput={() => { ev.expense_id = ''; ev.amount = ''; }} options={[{ value: '', label: t('common.select') }, ...events(f).map((k) => ({ value: k, label: tc('tr.f_event', k) }))]} />
 							<Field id="fe-date" label={t('tr.date')} type="date" bind:value={ev.date} />
-							{#if needsAmount(ev.kind)}<Field id="fe-amount" label={t('tr.amount_in', { currency: f.currency })} bind:value={ev.amount} inputmode="decimal" dir="ltr" optional={ev.kind === 'amended'} />{/if}
 							{#if needsExpiry(ev.kind)}<Field id="fe-expiry" label={ev.kind === 'trust_receipt' ? t('tr.f_maturity') : t('tr.f_new_expiry')} type="date" bind:value={ev.expiry} optional={ev.kind === 'amended'} />{/if}
 							{#if needsBill(ev.kind)}
 								<Field
 									id="fe-bill"
 									label={t('tr.f_bill')}
 									bind:value={ev.expense_id}
+									oninput={() => (ev.amount = '')}
 									options={[{ value: '', label: t('common.select') }, ...bills.filter((b) => ev.kind !== 'trust_receipt' || (b.currency === f.currency && f.events.some((e) => e.kind === 'documents' && e.expense_id === b.id && e.date <= ev.date))).map((b) => ({ value: b.id, label: `${b.supplier_name} · ${b.document_number ?? date(b.date)} · ${money(b.open_balance ?? '0', b.currency)}` }))]}
 								/>
+							{/if}
+							{#if needsAmount(ev.kind) && amountCurrency}
+								<Field id="fe-amount" label={t('tr.amount_in', { currency: amountCurrency })} bind:value={ev.amount} inputmode="decimal" dir="ltr" optional={ev.kind === 'amended'} />
 							{/if}
 							{#if ev.kind === 'trust_receipt'}
 								<Field id="fe-rate" label={t('tr.f_interest')} bind:value={ev.rate} inputmode="decimal" dir="ltr" />
@@ -536,7 +544,7 @@
 						{#if ev.kind}<p class="small muted">{tc('tr.f_event_hint', ev.kind)}</p>{/if}
 						<div class="row between">
 							{#if f.events.length}<button type="button" class="btn sm ghost danger" onclick={undo}>{t('tr.f_undo')}</button>{:else}<span></span>{/if}
-							<button type="submit" class="btn primary" disabled={busy || !ev.kind}>{t('tr.f_record')}</button>
+							<button type="submit" class="btn primary" disabled={busy || !ev.kind || !amountCurrency || (needsBill(ev.kind) && !ev.expense_id)}>{t('tr.f_record')}</button>
 						</div>
 					</form>
 				{:else if canWrite() && f.events.length}

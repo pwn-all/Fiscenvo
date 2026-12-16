@@ -157,6 +157,42 @@ async fn a_trust_receipt_only_finances_what_the_credit_presented() {
     assert_eq!(balance(&mut b, &base, "2026-01-31", "7300").await, dec("0"));
 }
 
+#[tokio::test]
+async fn loan_bill_events_confirm_the_bill_currency() {
+    let Some((_, _, mut b, base, acc)) = setup("loan-currency").await else { return };
+    let facilities = format!("{base}/bank/facilities");
+    let loan = b
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({"kind":"loan","name":"Import","bank":"ADCB","account_id":acc,
+        "amount":"100000","start":"2026-01-01","expiry":"2026-06-30","loan":{"method":"bullet","rate":"0"}})),
+        )
+        .await;
+    let bill = b
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({"date":"2026-01-02","supplier_name":"Parts","description":"Tools",
+        "category":"cost_of_sales","currency":"USD","exchange_rate":"3.6725","net_amount":"20000","vat_amount":"0",
+        "treatment":"out_of_scope","due_date":"2026-02-02"})),
+        )
+        .await;
+    let events = format!("{facilities}/{}/events", loan["id"].as_str().unwrap());
+    let mut body = json!({"kind":"bill_paid","date":"2026-01-09","expense_id":bill["id"],"amount":"10000","amount_currency":"AED"});
+    let (s, err) = b.call("POST", &events, Some(body.clone())).await;
+    assert_eq!((s, field(&err, "amount_currency")), (StatusCode::UNPROCESSABLE_ENTITY, Some("other_currency")));
+    body["amount_currency"] = json!(null);
+    assert_eq!(b.call("POST", &events, Some(body.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    body["amount_currency"] = json!("USD");
+    let saved = b.ok("POST", &events, Some(body)).await;
+    assert_eq!(saved["events"][0]["amount_currency"], "USD");
+    assert_eq!(dec(saved["drawn"].as_str().unwrap()), dec("36725"));
+    assert_eq!(balance(&mut b, &base, "2026-01-31", "2610").await, dec("-36725"));
+    let current = b.ok("GET", &format!("{base}/expenses/{}", bill["id"].as_str().unwrap()), None).await;
+    assert_eq!(dec(current["open_balance"].as_str().unwrap()), dec("10000"));
+}
+
 /// B082: a 120,000 annuity at 6% over 12 months; its drawdown and two instalments matched from the statement post the
 /// principal to 2610 and the interest out of what accrued (Dr 7150, Cr 2620, by month and due date); Corporate Tax
 /// reads the interest from 7150.

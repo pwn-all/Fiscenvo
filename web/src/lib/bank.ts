@@ -179,7 +179,11 @@ export type Reconciliation = {
 
 export type FacilityKind = 'line' | 'loan' | 'lc' | 'guarantee';
 export type FacilityPart = 'drawdown' | 'instalment' | 'margin' | 'release' | 'charge' | 'invocation';
-export type FacilityEvent = { kind: string; date: string; amount?: string | null; expiry?: string | null; expense_id?: string | null; loan_id?: string | null; note?: string | null; by?: string | null };
+export function facilityEventCurrency(kind: string, facilityCurrency: string, billCurrency?: string): string | undefined {
+	return kind === 'bill_paid' ? billCurrency : facilityCurrency;
+}
+
+export type FacilityEvent = { kind: string; date: string; amount?: string | null; amount_currency?: string | null; expiry?: string | null; expense_id?: string | null; loan_id?: string | null; note?: string | null; by?: string | null };
 /** A bank facility (docs/FACILITIES.md): a credit line, a loan, a letter of credit or a guarantee, with its figures. */
 export type Facility = {
 	id: string;

@@ -27,7 +27,14 @@ import { hi } from './i18n/locales/hi.ts';
 import { es } from './i18n/locales/es.ts';
 import type { Line } from './types.ts';
 
-import { reviewedImport } from './bank.ts';
+import { facilityEventCurrency, reviewedImport } from './bank.ts';
+
+test('Direct loan payments use the selected bill currency', () => {
+	assert.equal(facilityEventCurrency('bill_paid', 'AED', 'USD'), 'USD');
+	assert.equal(facilityEventCurrency('bill_paid', 'AED', undefined), undefined);
+	assert.equal(facilityEventCurrency('documents', 'USD', 'EUR'), 'USD');
+	assert.equal(facilityEventCurrency('amended', 'AED', 'USD'), 'AED');
+});
 
 test('Bank import only submits the file and mapping that were previewed', () => {
 	const mapping = { header_row: 0, date: 0, description: [1], amount: 2, date_format: 'auto', decimal_comma: false };

@@ -141,6 +141,9 @@ pub struct Event {
     pub date: String,
     /// Amended, released, invoked or claimed amount; documents presented; a bill paid (in the bill's currency).
     pub amount: Option<Decimal>,
+    /// A direct payment's denomination stays with the event, even once the bill is closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_currency: Option<String>,
     /// A new expiry (amended, extended), or the trust receipt's maturity.
     pub expiry: Option<String>,
     pub expense_id: Option<Uuid>,
@@ -1197,6 +1200,7 @@ struct EventIn {
     kind: String,
     date: String,
     amount: Option<Decimal>,
+    amount_currency: Option<String>,
     expiry: Option<String>,
     expense_id: Option<Uuid>,
     note: Option<String>,
@@ -1311,13 +1315,20 @@ async fn add_event_held(
             ctx.need(Area::Purchases, true)?;
             let bill = req.expense_id.ok_or_else(|| AppError::field("expense_id", "required"))?;
             crate::expenses::lock_unbatched(&mut tx, &ctx, &[bill]).await?;
+            let e = crate::expenses::load_locked(&mut tx, &ctx, bill, false)
+                .await
+                .map_err(|_| AppError::field("expense_id", "invalid"))?;
+            if req.kind == "bill_paid" {
+                // Earlier clients could only confirm an amount labelled in the loan's own currency.
+                if req.amount_currency.as_deref().unwrap_or(&f.data.currency) != e.data.currency {
+                    return Err(AppError::field("amount_currency", "other_currency"));
+                }
+                event.amount_currency = Some(e.data.currency.clone());
+            }
             let new_loan;
             let (loan, movements) = if req.kind == "trust_receipt" {
                 // The loan the bank gives for the bill, in dirhams at the credit's rate, repaid at maturity.
                 let terms = req.loan.clone().unwrap_or_default();
-                let e = crate::expenses::load_locked(&mut tx, &ctx, bill, false)
-                    .await
-                    .map_err(|_| AppError::field("expense_id", "invalid"))?;
                 if e.data.currency != f.data.currency {
                     return Err(AppError::field("expense_id", "other_currency"));
                 }

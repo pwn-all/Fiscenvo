@@ -38,7 +38,10 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   (`409 period_locked`), as is a change of its terms that moves posted interest.
 - **Drawdown** (money in, `part: "drawdown"`): Dr bank, Cr 2610 Bank borrowings; never more than the principal
   (`422 links: exceeds_facility`). A loan can also **pay a bill directly** (event `bill_paid`, e.g. a vehicle loan paid
-  to the dealer). The bill records a payment by `loan` (Dr 2000, Cr 2610). Bank draws and direct payments
+  to the dealer). Choose the bill before entering the amount in its currency. Send `amount_currency` with
+  `bill_paid`. Omitting it confirms AED. A different currency from the locked bill returns
+  `422 amount_currency: other_currency`. The amount stays in the bill currency in the event history,
+  and the bill's rate determines the AED draw. The bill records a payment by `loan` (Dr 2000, Cr 2610). Bank draws and direct payments
   share the same cumulative AED limit. Drawing AED 8,000 of AED 10,000 leaves AED 2,000 for bills.
   Exceeding that limit returns `422 amount: exceeds_facility`. The bill must be posted, payable and free of
   pending payment batches (`409 not_posted`, `not_a_bill`, `in_payment_batch`). Pay imported bills after
@@ -120,7 +123,7 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 | GET | `` | – | `Facility[]` with figures: loans `schedule` (`paid`), `drawn`, `repaid`, `outstanding`, `current`, `non_current`, `accrued_interest`; lines `utilised`, `available` (AED); credits and guarantees `open_amount`, `drawn`; all `margin_held`, `lines`, `status` |
 | POST / PUT | `[/:id]` | `{ kind, name, bank, reference?, account_id?, line_id?, currency?, rate?, amount, start, expiry?, notes?, loan?: { rate, method, every, day_count, schedule? }, supplier?, purchase_order_id?, direction?, guarantee_kind?, counterparty?, claim_expiry?, link?: { kind, id }, margin_percent?, commission_percent?, commission_months? }` (`kind` fixed once made) | `Facility`; `422` field errors (loans in AED: `currency: invalid`; `loan.schedule: invalid`; `amount: terms_locked` once lines are matched); `409 period_locked` |
 | DELETE | `/:id` | – | `204`; `409 facility_used` while lines, events or other facilities refer to it |
-| POST | `/:id/events` | `{ kind, date, amount?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open \| exceeds_facility`, `expense_id: required \| invalid \| not_presented \| other_currency`, `date: before_cutover`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in a closed period (`409 period_locked`) |
+| POST | `/:id/events` | `{ kind, date, amount?, amount_currency?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open \| exceeds_facility`, `expense_id: required \| invalid \| not_presented \| other_currency`, `date: before_cutover`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in a closed period (`409 period_locked`) |
 | DELETE | `/:id/events/last` | – | `Facility` |
 | GET | `/report?date&format` | – | `{ date, header, rows }`, or the file |
 
