@@ -97,6 +97,9 @@ fn sql(kind: &str) -> AppResult<(&'static str, &'static str)> {
 pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
     let (trash, _) = sql(kind)?;
     let mut tx = ctx.begin(&st.db).await?;
+    if kind == "file" {
+        crate::excise::index_declarations(&mut tx, ctx).await?;
+    }
     let done = sqlx::query(trash).bind(id).bind(ctx.id).bind(ctx.auth.user_id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
@@ -108,6 +111,18 @@ pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid
     // seen here, or waits and finds it deleted.
     if kind == "customer" {
         crate::virtual_accounts::ensure_none_live(&mut tx, ctx, id).await?;
+    }
+    if kind == "file" {
+        // The UPDATE above holds this row against a concurrent receipt (Declaration::retain).
+        let retained: bool =
+            sqlx::query_scalar("SELECT excise_evidence IS NOT FALSE FROM files WHERE id=$1 AND company_id=$2")
+                .bind(id)
+                .bind(ctx.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if retained {
+            return Err(AppError::conflict("file_in_use", "An excise receipt relies on this supplier declaration"));
+        }
     }
     if kind == "file" || kind == "folder" {
         // Its public links stop with it (files.rs "Links"); restoring it does not bring them back.
@@ -312,12 +327,14 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
         // Files before their folders (a purged folder takes the trashed files still in it). A direct-debit mandate's
         // signed form is the payer's authorisation: it stays, and so do the folders holding it; a mandate whose form is
         // not known yet (recorded before migration 0316) keeps the company's whole trash until a visit reads it.
-        "DELETE FROM files f WHERE f.deleted_at < now() - interval '30 days' AND NOT EXISTS (SELECT 1 FROM dd_mandates m \
+        // Retain the evidence of paid excise in the same way, including unindexed declarations.
+        "DELETE FROM files f WHERE f.excise_evidence IS FALSE AND f.deleted_at < now() - interval '30 days' AND NOT EXISTS (SELECT 1 FROM dd_mandates m \
          WHERE m.company_id = f.company_id AND (m.form_file_id = f.id OR NOT m.form_indexed)) RETURNING id",
         "DELETE FROM file_folders f WHERE f.deleted_at < now() - interval '30 days' AND NOT EXISTS ( \
          WITH RECURSIVE tree(id) AS (SELECT f.id UNION ALL SELECT c.id FROM file_folders c JOIN tree t ON c.parent_id = t.id) \
-         SELECT 1 FROM files x JOIN dd_mandates m ON m.company_id = x.company_id \
-         AND (m.form_file_id = x.id OR NOT m.form_indexed) WHERE x.folder_id IN (SELECT id FROM tree)) RETURNING id",
+         SELECT 1 FROM files x WHERE x.folder_id IN (SELECT id FROM tree) AND (x.excise_evidence IS NOT FALSE OR \
+         EXISTS (SELECT 1 FROM dd_mandates m WHERE m.company_id = x.company_id \
+         AND (m.form_file_id = x.id OR NOT m.form_indexed)))) RETURNING id",
     ] {
         let ids: Vec<Uuid> = sqlx::query_scalar(table).fetch_all(db).await?;
         total += ids.len() as u64;

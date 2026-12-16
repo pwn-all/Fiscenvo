@@ -1803,7 +1803,8 @@ the invoice uses the delivery date, then the supply date, then the issue date fo
 For goods sent abroad, mark the export and record its evidence on the invoice.
 A sale from a designated zone counts as a release until the export is evidenced. Use stock transfers
 between warehouses and record the actual batch on any goods return. The deduction follows the units
-from their original receipt and is available only once.
+from their original receipt and is available only once. Select the supplier declaration when recording
+duty paid on a purchase. Files keeps that version even when you upload a replacement.
 
 ### 6.6 Filing
 

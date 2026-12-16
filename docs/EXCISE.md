@@ -156,7 +156,11 @@ Notes:
   receipt, lot, quantity, tax and declaration file. A thousand 330 ml cans taxed at AED 1 each in
   December 2025 still support AED 1,000 on export after the 1 January 2026 sugar change (CD 197/2025).
 - For a duty-paid purchase from a registered supplier, record `supplier_excise_declaration` with AED
-  `per_unit` and `file` (an existing company file ID) on the receipt. Keep the invoice and evidence
+  `per_unit` and `file` (an existing company file ID) on the receipt. The selected `version_id`, or the
+  current version if omitted, is fixed when posting. The file and all its versions are protected
+  from deletion and purge. Restore rebuilds these links before committing the company data.
+  For older receipts the app checks the version current when they were
+  recorded. Missing evidence cannot support a new deduction. Keep the invoice and evidence
   identifying the same goods. Opening stock takes the same declaration for the duty paid on it before the books
   started here. Unsupported units contribute zero and trigger `excise_deduction_evidence_missing`.
   Check the declaration and continued availability of evidence before claiming.

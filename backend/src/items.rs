@@ -1260,9 +1260,13 @@ pub struct StoredMovement {
 }
 
 pub(crate) async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
+    movements_on(&mut *st.db.acquire().await?, ctx).await
+}
+
+pub(crate) async fn movements_on(db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
     let rows = sqlx::query("SELECT id, item_id, data FROM stock_movements WHERE company_id = $1 ORDER BY id")
         .bind(ctx.id)
-        .fetch_all(&st.db)
+        .fetch_all(db)
         .await?;
     rows.iter()
         .map(|r| {
@@ -1674,8 +1678,9 @@ pub async fn checked_movement(
         (Some(x), Some("import" | "production"), Some(day)) => Some(crate::excise::unit_tax(x, day, true)),
         _ => None,
     };
-    if let Some(d) = &m.supplier_excise_declaration {
-        d.validate(st, ctx, item, &m).await?;
+    if let Some(mut d) = m.supplier_excise_declaration.take() {
+        d.version_id = Some(d.validate(st, ctx, item, &m).await?);
+        m.supplier_excise_declaration = Some(d);
     }
     if m.excise.is_some() && item.data.excise.is_none() {
         return Err(AppError::field("excise", "invalid")); // excise events are for excise goods
@@ -1738,6 +1743,9 @@ pub async fn insert_movement(
     m: &MovementData,
 ) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
+    if let Some(proof) = &m.supplier_excise_declaration {
+        proof.retain(db, ctx).await?;
+    }
     sqlx::query("INSERT INTO stock_movements (id, company_id, item_id, data) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(ctx.id)

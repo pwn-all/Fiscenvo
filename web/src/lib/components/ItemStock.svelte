@@ -23,7 +23,7 @@
 	type Mode = 'value' | 'receipt' | 'adjustment' | 'opening' | 'move' | null;
 	let duty = $state('');
 	let file = $state('');
-	let files = $state<{ id: string; name: string; }[]>([]);
+	let files = $state<{ id: string; name: string; version_id: string }[]>([]);
 	let mode = $state<Mode>(null);
 	let f = $state({ date: today(), quantity: '', unit_cost: '', expense_id: '', reason: '', location_id: '', excise: '', permit_no: '', lots: [] as LotLine[], to_bin: '' });
 	let errors = $state<Record<string, string>>({});
@@ -71,7 +71,7 @@
 	async function open(m: Exclude<Mode, null>) {
 		mode = m;
 		duty = file = '';
-		if ((m === 'receipt' || m === 'opening') && item.excise) get<{ id: string; name: string; }[]>(`/api/companies/${cid}/files?all=true`).then((r) => files = r, () => { });
+		if ((m === 'receipt' || m === 'opening') && item.excise) get<{ id: string; name: string; version_id: string }[]>(`/api/companies/${cid}/files?all=true`).then((r) => files = r, () => { });
 		errors = {};
 		error = '';
 		f = {
@@ -125,7 +125,7 @@
 				date: f.date,
 				quantity: mode === 'value' ? '0' : f.quantity.trim(),
 				value: mode === 'value' ? decimalInput(f.quantity) : undefined,
-				supplier_excise_declaration: declared && (duty || file) ? { per_unit: decimalInput(duty), file } : undefined,
+				supplier_excise_declaration: declared && (duty || file) ? { per_unit: decimalInput(duty), file, version_id: files.find((f) => f.id === file)?.version_id } : undefined,
 				unit_cost: mode === 'value' || mode === 'adjustment' || mode === 'move' ? undefined : f.unit_cost.trim(),
 				expense_id: mode === 'receipt' && f.expense_id ? f.expense_id : undefined,
 				reason: f.reason.trim() || undefined,

@@ -1627,3 +1627,67 @@ async fn a_return_restores_the_original_lot_and_duty_once() {
     assert_eq!(paid[0]["lot"], "A");
     assert_eq!(num(&paid[0]["tax"]), d("5"));
 }
+
+#[tokio::test]
+async fn supplier_declarations_keep_the_version_that_supported_the_receipt() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let files = format!("{}/files", w.base);
+    let folder = w.b.ok("POST", &format!("{files}/folders"), Some(json!({"name":"Receipts"}))).await;
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let proof = json!({"filename":"supplier.png","file":PNG,"folder_id":folder["id"]});
+    let file = w.b.ok("POST", &files, Some(proof)).await;
+    let id = file["id"].as_str().unwrap();
+    let receipt = json!({"kind":"receipt","quantity":"100","date":"2026-01-01","unit_cost":"8",
+        "supplier_excise_declaration":{"per_unit":"5","file":id}});
+    movement(&mut w.b, &w.base, &w.energy, receipt).await;
+    w.evidenced_export("2026-01-02", &w.energy.clone(), "100", &w.main.clone()).await;
+    let path = format!("{files}/{id}");
+    w.b.ok("POST", &format!("{path}/versions"), Some(json!({"filename":"new.png","file":PNG}))).await;
+    let f = w.period("2026-01").await;
+    assert_eq!(boxed(&f, "7").1, d("500"));
+    assert_eq!(w.b.call("DELETE", &path, None).await.0, StatusCode::CONFLICT);
+    assert_eq!(f["excise"]["declarations"]["deductible"][0]["paid_layers"][0]["version_id"], file["version_id"]);
+
+    // Restoring remaps the evidence and version together. The sealed receipt
+    // must protect the copied proof before the first background index pass.
+    let mut profile = w.b.ok("GET", &w.base, None).await["profile"].clone();
+    profile["legal_name"] = json!("Falcon copy");
+    let other = w.b.ok("POST", "/api/companies", Some(json!({"profile":profile}))).await;
+    let copy = format!("/api/companies/{}", other["company"]["id"].as_str().unwrap());
+    common::backup_into(&mut w.b, &w.base, &copy, FIXTURE_PASSWORD).await;
+    let copied = w.b.ok("GET", &format!("{copy}/filings/excise/2026-01-01"), None).await;
+    assert_eq!(boxed(&copied, "7").1, d("500"));
+    let layer = &copied["excise"]["declarations"]["deductible"][0]["paid_layers"][0];
+    assert!(layer["version_id"].is_string());
+    let file_copy = layer["file"].as_str().unwrap();
+    assert_ne!(file_copy, id);
+    assert_eq!(w.b.call("DELETE", &format!("{copy}/files/{file_copy}"), None).await.0, StatusCode::CONFLICT);
+
+    // A folder already in the trash on upgrade must not take its proof with it.
+    let folder_id = folder["id"].as_str().unwrap();
+    for sql in [
+        "UPDATE files SET deleted_at=now()-interval '31 days' WHERE folder_id=$1",
+        "UPDATE file_folders SET deleted_at=now()-interval '31 days' WHERE id=$1",
+    ] {
+        sqlx::query(sql).bind(folder_id.parse::<uuid::Uuid>().unwrap()).execute(&db).await.unwrap();
+    }
+    fiscenvo::trash::purge(&db).await.unwrap();
+    let version = file["version_id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+    // Simulate a missing original in a restored archive. The replacement cannot prove the old purchase.
+    for sql in
+        ["UPDATE file_folders SET deleted_at=NULL WHERE id=$1", "UPDATE files SET deleted_at=NULL WHERE folder_id=$1"]
+    {
+        assert_eq!(
+            sqlx::query(sql).bind(folder_id.parse::<uuid::Uuid>().unwrap()).execute(&db).await.unwrap().rows_affected(),
+            1
+        );
+    }
+    assert_eq!(
+        sqlx::query("DELETE FROM file_versions WHERE id=$1").bind(version).execute(&db).await.unwrap().rows_affected(),
+        1
+    );
+    let f = w.period("2026-01").await;
+    assert_eq!(boxed(&f, "7").1, d("0"));
+    assert!(f["checks"].as_array().unwrap().iter().any(|c| c["code"] == "excise_deduction_evidence_missing"));
+}

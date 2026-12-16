@@ -648,7 +648,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   EX201/EX202A/EX202B/EX203 lines, ledger postings, digital tax stamp records with a release rule, and the Excise FAF
   with the FTA's transfer references, the stock held at registration, foreign-currency purchases and a read-back
   check. Box 5 is filled from an EX203D stockpiling schedule worked out from the stock history. A drink is taxed at a
-  lower sugar band only with a laboratory report accepted by the FTA, kept in Files ([details](docs/EXCISE.md)).
+  lower sugar band only with a laboratory report accepted by the FTA, kept in Files. Releases follow the movement
+  date and destination. Paid duty follows the goods through transfers and returns, with the supporting supplier
+  declaration version retained ([details](docs/EXCISE.md)).
 
 **Payments**
 

@@ -358,6 +358,8 @@ fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
 pub struct Declaration {
     pub per_unit: Decimal,
     pub file: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<Uuid>,
 }
 
 impl Declaration {
@@ -367,7 +369,7 @@ impl Declaration {
         ctx: &CompanyCtx,
         item: &Item,
         m: &items::MovementData,
-    ) -> AppResult<()> {
+    ) -> AppResult<Uuid> {
         // Opening stock carries the duty paid before the books started here, with its evidence, like a purchase.
         if !matches!(m.kind.as_str(), "receipt" | "opening") || m.excise.is_some() || item.data.excise.is_none() {
             return Err(AppError::field("supplier_excise_declaration", "invalid"));
@@ -384,8 +386,93 @@ impl Declaration {
         if !crate::files::visible(st, ctx, self.file, false).await? {
             return Err(AppError::field("supplier_excise_declaration.file", "invalid"));
         }
+        sqlx::query_scalar(
+            "SELECT id FROM file_versions WHERE company_id=$1 AND file_id=$2
+            AND ($3::uuid IS NULL OR id=$3) ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(ctx.id)
+        .bind(self.file)
+        .bind(self.version_id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(|| AppError::field("supplier_excise_declaration.file", "invalid"))
+    }
+
+    /// The file row serialises a receipt with trashing its declaration. Either the receipt keeps the
+    /// proof or the file has already gone to the trash and the receipt fails in the same transaction.
+    pub(crate) async fn retain(&self, db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+        let held = sqlx::query("UPDATE files SET excise_evidence=true WHERE company_id=$1 AND id=$2
+            AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM file_versions WHERE company_id=$1 AND file_id=$2 AND id=$3)")
+            .bind(ctx.id).bind(self.file).bind(self.version_id).execute(db).await?;
+        if held.rows_affected() != 1 {
+            return Err(AppError::field("supplier_excise_declaration.file", "invalid"));
+        }
         Ok(())
     }
+}
+
+/// The purge runs without company keys. Keep potential evidence until a visit can read the legacy
+/// declarations. The flag only changes from unknown to known, or to true when a receipt is posted.
+pub(crate) async fn index_declarations(db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+    let pending: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM files WHERE company_id=$1 AND excise_evidence IS NULL)")
+            .bind(ctx.id)
+            .fetch_one(&mut *db)
+            .await?;
+    if pending {
+        let ids: Vec<_> = items::movements_on(db, ctx)
+            .await?
+            .iter()
+            .filter_map(|m| m.data.supplier_excise_declaration.as_ref().map(|d| d.file))
+            .collect();
+        sqlx::query("UPDATE files SET excise_evidence = id = ANY($2) WHERE company_id=$1 AND excise_evidence IS NULL")
+            .bind(ctx.id)
+            .bind(&ids)
+            .execute(db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Verify evidence against the company's original versions in one read. A receipt predating version
+/// references uses the version that was current when it was recorded, never a later replacement.
+async fn check_versions(st: &AppState, ctx: &CompanyCtx, movements: &mut [items::StoredMovement]) -> AppResult<()> {
+    let mut ids = Vec::new();
+    let mut files = Vec::new();
+    let mut versions = Vec::new();
+    for m in movements.iter() {
+        if let Some(d) = &m.data.supplier_excise_declaration {
+            ids.push(m.id);
+            files.push(d.file);
+            versions.push(d.version_id);
+        }
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let valid: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT m.id, v.id FROM unnest($2::uuid[], $3::uuid[], $4::uuid[]) AS u(movement, file, version)
+         JOIN stock_movements m ON m.company_id=$1 AND m.id=u.movement
+         JOIN files f ON f.company_id=$1 AND f.id=u.file AND f.deleted_at IS NULL
+         CROSS JOIN LATERAL (
+             SELECT id FROM file_versions WHERE company_id=$1 AND file_id=f.id
+             AND (id=u.version OR (u.version IS NULL AND created_at<=m.created_at))
+             ORDER BY created_at DESC, id DESC LIMIT 1
+         ) v",
+    )
+    .bind(ctx.id)
+    .bind(&ids)
+    .bind(&files)
+    .bind(&versions)
+    .fetch_all(&st.db)
+    .await?;
+    let found: HashMap<_, _> = valid.into_iter().collect();
+    for m in movements {
+        if let Some(d) = &mut m.data.supplier_excise_declaration {
+            d.version_id = found.get(&m.id).copied();
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -395,6 +482,8 @@ struct PaidLayer {
     quantity: Decimal,
     tax: Decimal,
     file: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version_id: Option<Uuid>,
     supported: bool,
 }
 
@@ -465,13 +554,15 @@ fn replay_layers(events: &mut [Ev], paid_from: Option<Date>, locations: bool, in
         for (lot, mut qty) in parts {
             if incoming {
                 let part = if qty == left { tax } else { round2(tax * qty / left) };
+                let supported = e.kind != "purchase" || e.file.is_some() && (!locations || e.version_id.is_some());
                 stock.entry((e.item_id, source)).or_default().push(PaidLayer {
                     receipt: e.source_id,
                     lot,
                     quantity: qty,
-                    tax: part,
+                    tax: if supported { part } else { Decimal::ZERO },
                     file: e.file,
-                    supported: e.kind != "purchase" || e.file.is_some(),
+                    version_id: if locations { e.version_id } else { None },
+                    supported,
                 });
                 tax -= part;
                 left -= qty;
@@ -501,6 +592,7 @@ fn replay_layers(events: &mut [Ev], paid_from: Option<Date>, locations: bool, in
                         quantity: qty,
                         tax: Decimal::ZERO,
                         file: None,
+                        version_id: None,
                         supported: false,
                     });
                 }
@@ -578,6 +670,8 @@ pub struct Ev {
     lots: Vec<items::LotLine>,
     paid: Vec<PaidLayer>,
     file: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version_id: Option<Uuid>,
     missing: bool,
     #[serde(serialize_with = "ymd")]
     pub date: Date,
@@ -646,11 +740,13 @@ impl Books {
         } else {
             Vec::new()
         };
+        let mut movements = items::load_movements(st, ctx).await?;
+        check_versions(st, ctx, &mut movements).await?;
         Ok(Books {
             profile,
             items,
             locations: inventory::load_locations(st, ctx).await?,
-            movements: items::load_movements(st, ctx).await?,
+            movements,
             transfers: inventory::load_transfers(st, ctx).await?,
             invoices,
             paid_from,
@@ -797,6 +893,7 @@ pub fn derive(b: &Books) -> Vec<Ev> {
             tax_paid_per_unit: per_unit,
             lots: lots.to_vec(),
             file: declaration.map(|d| d.file),
+            version_id: declaration.and_then(|d| d.version_id),
             paid: Vec::new(),
             missing: false,
             date,
@@ -2325,6 +2422,7 @@ mod tests {
                 missing: false,
                 paid: vec![],
                 file: Some(file),
+                version_id: Some(Uuid::now_v7()),
                 tax_paid_per_unit: None,
                 lots: lot
                     .map(|l| items::LotLine { lot: Some(l.into()), quantity, ..Default::default() })

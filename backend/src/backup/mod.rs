@@ -1058,6 +1058,10 @@ async fn apply_rows(
                 if table == "dd_mandates" {
                     row.entry("form_indexed").or_insert(json!(false));
                 }
+                // Rebuild retention from the restored receipts even if the backup predates migration 0522.
+                if table == "files" {
+                    row.insert("excise_evidence".into(), Value::Null);
+                }
                 for c in &refs {
                     if row.get(*c).is_some_and(|v| !v.is_null() && !ours(v)) {
                         return Err(Refusal { code: "invalid_record", detail: name.clone() }.into());
@@ -1134,6 +1138,9 @@ async fn apply_rows(
         }
         done += insert(&mut tx, table, &batch_cols, &mut batch).await?;
     }
+    // Read the remapped receipts before committing. A supplied flag cannot
+    // release their evidence and an ordinary file stays eligible for purge.
+    crate::excise::index_declarations(&mut tx, ctx).await?;
     if old_excise_movements {
         // Apply migration 0521 once all the periods of an older backup are known.
         sqlx::query(
