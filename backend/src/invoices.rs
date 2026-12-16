@@ -2427,6 +2427,10 @@ fn validate_adjustments(input: &InvoiceInput, e: &mut Errors) {
             e.add(f("tax_category"), "not_for_self_billing");
         }
     }
+    // Totals only from amounts already within their limits: an out-of-range one would overflow the computation.
+    if !e.0.is_empty() {
+        return;
+    }
     let t = calc::compute_doc(&input.lines, &input.adjustments, &[], Decimal::ONE);
     for b in t.breakdown.iter().filter(|b| b.taxable < Decimal::ZERO) {
         if let Some(i) = input.adjustments.iter().position(|a| !a.charge && a.tax_category == b.category) {
