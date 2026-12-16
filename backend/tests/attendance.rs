@@ -507,6 +507,21 @@ async fn time_and_attendance_end_to_end() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
     assert_eq!(sara.ok("GET", &format!("{att}/me"), None).await["linked"], true, "her own clock stays");
 
+    // The 16th sick day is half pay. The new allowance starts on the joining anniversary.
+    let sick = ceo.ok("POST", &format!("{base}/employees"), Some(employee("Maya", "2010", "2025-01-01", None))).await;
+    let maya = id(&sick);
+    ceo.ok(
+        "POST",
+        &format!("{att}/leave"),
+        Some(json!({"employee_id":maya,"kind":"sick","from":"2025-12-16","to":"2026-01-01"})),
+    )
+    .await;
+    let december = ceo.ok("GET", &format!("{att}/timesheets/{maya}?month=2025-12"), None).await;
+    assert_eq!(december["sheet"]["totals"]["half_pay_days"], 1);
+    assert_eq!(december["balances"]["sick"]["full"], 15);
+    let january = ceo.ok("GET", &format!("{att}/timesheets/{maya}?month=2026-01"), None).await;
+    assert_eq!(january["balances"]["sick"]["full"], 1);
+
     // --- Each employee sees only their own time ---------------------------------------------------
     for (method, path) in [
         ("GET", "attendance/team"),

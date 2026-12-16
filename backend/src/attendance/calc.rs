@@ -615,7 +615,7 @@ pub fn part_time_days(ratio: Decimal) -> Decimal {
 
 /// The service year (from the joining anniversary) a date falls in, from 0.
 pub fn service_year(joining: Date, date: Date) -> i32 {
-    months_between(joining, date.next_day().expect("a day")) / 12
+    months_between(joining, date) / 12
 }
 
 /// Pay of the `nth` sick day (from 1) after probation in a service year (Decree-Law Art. 31(3)): 15 days
@@ -856,7 +856,10 @@ mod tests {
         );
         assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 10, None), d("22"), "unpaid days are not service");
         assert_eq!(service_year(join, date!(2027 - 01 - 13)), 0);
-        assert_eq!(service_year(join, date!(2027 - 01 - 14)), 1);
+        assert_eq!(service_year(join, date!(2027 - 01 - 14)), 0);
+        assert_eq!(service_year(join, date!(2027 - 01 - 15)), 1);
+        assert_eq!(service_year(date!(2024 - 02 - 29), date!(2025 - 02 - 28)), 0);
+        assert_eq!(service_year(date!(2024 - 02 - 29), date!(2025 - 03 - 01)), 1);
         // Part time (Executive Regulation Art. 18): 20 of 40 hours, 15 days a year; never below five; part of a day
         // is a day.
         let half = Some(d("0.5"));

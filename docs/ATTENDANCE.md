@@ -190,7 +190,8 @@ warns instead of refusing in these cases:
   - Until the company chooses, calendar days are counted, and the leave tab says so.
   - Other leave counts calendar days.
 - **Sick leave.**
-  - Sick leave counts per service year, from the joining anniversary. The law says "per year" and does
+  - Sick leave counts per service year. The new allowance starts on the joining anniversary itself
+    (1 March in a non-leap year for a 29 February start). The law says "per year" and does
     not define it.
   - The probation end is set per person. Sick days on or before it are unpaid (Art. 31(2)) and do not
     use up the paid days: the 15 full and 30 half days count from the end of probation (Art. 31(3)).
