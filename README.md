@@ -500,7 +500,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     reminders and a commitments report.
 - **Payroll** ([details](docs/PAYROLL.md)):
   - salary days counted once across the regular run and final settlement.
-  - employees and monthly runs;
+  - employees and monthly runs; a new employee's pay asked in the same flow as their HR profile (or marked not on
+    payroll), and nobody missing pay is skipped or paid zero: the run names them and the bell tells who sets pay;
   - **WPS salary files (SIF)**;
   - end-of-service gratuity (Art. 51), with ledger postings;
   - pensions of UAE and GCC nationals (the General Pension and Social Security Authority, with rates by the date the

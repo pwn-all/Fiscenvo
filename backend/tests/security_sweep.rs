@@ -1077,7 +1077,8 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     let person = post!(
         "people",
         json!({ "name": format!("{m} Mona"), "nationality": "EG", "joining_date": "2027-02-01", "department": "Sales",
-                "work_email": "mona@falcon.ae", "work_locations": [{ "from": "2027-02-01", "emirate": "DXB", "free_zone": true }] })
+                "work_email": "mona@falcon.ae", "work_locations": [{ "from": "2027-02-01", "emirate": "DXB", "free_zone": true }],
+                "pay": { "basic": "4500.50", "housing": "1000", "routing_code": "803320101", "iban": "AE070331234567890123456" } })
     );
     // The Corporate Tax participations register (CT Law Art. 23).
     let held = json!({ "participations": [{ "name": format!("{m} Gulf Holdings"), "country": "SA", "percent": "10",

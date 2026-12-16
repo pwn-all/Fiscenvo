@@ -55,13 +55,48 @@ personal data: only members who reach People see it at all, in Files too ([FILES
 employees' UAE documents with a file are listed in Files → *From records* for owners and admins who reach
 People, opened through People without being copied.
 
-**Employees without pay yet.** HR can add someone before their pay is known: a new joiner, or a hired
-applicant. Such a record shows **Pay details missing** in both lists (`payroll_ready: false`). The person is
-never paid without pay details:
+## Adding an employee
 
-- a pay run for a month in which they are employed is refused (`409 payroll_details_missing`) until an
-  admin completes the pay, labour card and bank details in Payroll;
-- a payroll register import refuses the row (`employee: payroll_details_missing`).
+**New employee** (and **Hire** in Recruitment) is one flow: the person and the job, then the **pay**. The pay step is
+shown only to members who may change pay (owners, and admins whose Payroll access is full); it offers three choices:
+
+- **Set the pay now**: the basic salary (required), the housing, transport and other allowances (optional), and,
+  if known, the bank routing code and the IBAN or salary card. Pay is monthly, in AED, from the joining date (WPS
+  pays monthly; a joiner's first month is pro rata, [PAYROLL.md](PAYROLL.md#pay-runs)). A part-time contract also asks
+  the contracted hours a week. The amounts are checked like Payroll's, before anything adds them up: at most AED 10
+  million each, two decimals, the basic above zero (`pay.basic: required | out_of_range | invalid_decimal`, and so on
+  for `pay.housing`, `pay.transport`, `pay.other_allowances`, `pay.hours_per_week`; `pay.iban: invalid_iban`,
+  `pay.routing_code: invalid`).
+- **Later, in Payroll**: the employee shows **Pay details missing** until an owner or admin sets it.
+- **Not on payroll**: a partner, a contractor or anyone paid outside payroll (`off_payroll`). They are never in a pay
+  run and never show as missing pay; Payroll can put them on payroll later. Pay with it is refused
+  (`off_payroll: with_pay`).
+
+The pay goes straight into the Payroll record, sealed with the company key like any pay; People's answer never shows
+it. Later changes are Payroll's: `PUT /people/:id` ignores `pay` and `off_payroll`, and Payroll's amendment history
+keeps every change after the first ([LEDGER.md → Amendments](LEDGER.md#amendments)). The audit log records whether the
+pay was set (`people.profile_created` and `recruitment.applicant_hired` carry `pay: set | pending | off_payroll`),
+never the amounts.
+
+**HR without pay.** A member who reaches People but not Payroll (or only views it) never sees the pay step; sending
+`pay` or `off_payroll` is refused (`403 area_restricted`). After saving they are told that pay is set in Payroll by an
+owner or admin, and those who may set it get a bell notice.
+
+**Employees without pay yet.** Someone added without pay (by HR, or with "Later"), or whose bank details are still
+missing, shows **Pay details missing** (`payroll_ready: false`):
+
+- on the People list and on the person, prominently for those who reach Payroll, with **Set the pay** opening their
+  Payroll record (`/payroll?tab=employees&employee=<id>`); others see that Payroll sets it;
+- in Payroll → Employees, and in Payroll → Pay runs as the people a run for the chosen month would leave out;
+- in the bell of owners and admins who reach Payroll: `pay_missing` with their count, for those not yet gone. Dismissed,
+  it comes back once someone else is added without pay.
+
+They are never paid without pay details, and never paid zero:
+
+- a pay run for a month in which they are employed is refused (`409 payroll_details_missing`, the message names each
+  of them) until an admin completes the pay, labour card and bank details in Payroll, or marks them not on payroll;
+- a payroll register import refuses the row (`employee: payroll_details_missing`; `not_on_payroll` for someone
+  marked so).
 
 The labour card (MOHRE person) number is optional in People, because it exists only once the work permit is
 issued. Payroll still requires it for the WPS file.
@@ -285,8 +320,9 @@ Automation rules hear an applicant's `stage_changed` (people area).
   company's mail server ([SMTP](API.md#company-email-server-smtp)), else the instance's. Both are bilingual.
 - **Reject.** Optionally emails a short, polite bilingual note, with an optional personal message.
 - **Hire.** Opens a form prefilled from the application and the offer: name, personal email and phone, start
-  date, and the position's title, department and contract type. It creates the employee profile without pay
-  (see "Employees without pay yet"), marks the applicant hired and links the two.
+  date, and the position's title, department and contract type, with the pay step of
+  [Adding an employee](#adding-an-employee) (the offer's salary shown beside it). It creates the employee profile,
+  marks the applicant hired and links the two.
 - **Erase.** Deletes an applicant and their CV for good, at once.
 
 ### Privacy and retention (UAE PDPL)
@@ -345,7 +381,7 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 
 | Method and path | What |
 | --------------- | ---- |
-| `GET`, `POST /people` | Profiles, without pay. Create one: `name`, `nationality`, `joining_date` required; HR fields as above; `user_id` links a login; `custom_fields` (employee fields, required ones enforced). |
+| `GET`, `POST /people` | Profiles, without pay (`payroll_ready`, `off_payroll`). Create one: `name`, `nationality`, `joining_date` required; HR fields as above; `user_id` links a login; `custom_fields` (employee fields, required ones enforced); optional pay terms `pay: {basic, housing?, transport?, other_allowances?, routing_code?, iban?, hours_per_week?}` or `off_payroll: true`, from members with full Payroll access only (`403 area_restricted` otherwise; [Adding an employee](#adding-an-employee)). |
 | `GET`, `PUT`, `DELETE /people/:id` | A profile with its `documents`; `DELETE` as Payroll's (refused with payroll history). |
 | `GET /people/org-chart` | `{roots: [{id, name, designation, department, reports: […]}]}` |
 | `GET`, `PUT /people/settings` | `{reminder_days, retention_days, stages: [{id, name}], emiratisation: {band: large \| small \| null, listed_sector, fine}}` |
@@ -357,7 +393,7 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 | `PUT`, `DELETE /people/documents/:doc` | Edit (a new expiry date restarts the reminders) or delete. |
 | `GET /people/documents/:doc/file` | The file. |
 | `POST /people/documents/:doc/approve`, `/reject` | Decide an employee's upload; `reject` takes `{note}`. `409 not_pending` once decided. |
-| `GET`, `PUT /people/me` | Self-service: own profile with `manager_name` and `documents`, without `checklist`, `end_date`, `custom_fields` and `payroll_ready`; `PUT` takes the contact fields. `404 no_profile` when nothing is linked. |
+| `GET`, `PUT /people/me` | Self-service: own profile with `manager_name` and `documents`, without `checklist`, `end_date`, `custom_fields`, `payroll_ready` and `off_payroll`; `PUT` takes the contact fields. `404 no_profile` when nothing is linked. |
 | `POST /people/me/documents`, `GET /people/me/documents/:doc/file` | Upload a renewed document (`pending`, file required); read own files. |
 | `GET /people/me/payslips/:run_id` | Own salary slip (PDF) of an approved or paid run; `404` otherwise. `GET /people/me` lists them (`payslips`). |
 | `POST /people/me/certificates`, `GET /people/me/certificates/:id` | Ask for a certificate (`{kind, addressee?}`, `409 already_requested`; 10 an hour); download an issued one. `GET /people/me` lists them (`certificates`). |
@@ -369,7 +405,7 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 | `POST /recruitment/applicants/:id/notes` | `{text}` |
 | `POST /recruitment/applicants/:id/interviews` | `{at: "YYYY-MM-DDTHH:MM", minutes, location, interviewers: [user ids], notify}`; answers `emailed`. |
 | `POST /recruitment/applicants/:id/reject` | `{notify, message}`; answers `emailed`. |
-| `POST /recruitment/applicants/:id/hire` | A profile as for `POST /people`, prefilled from the application where empty; answers `{applicant, employee}`. `409 not_active` if already decided. |
+| `POST /recruitment/applicants/:id/hire` | A profile as for `POST /people` (pay terms included), prefilled from the application where empty; answers `{applicant, employee}`. `409 not_active` if already decided. |
 
 Public routes, without a session:
 

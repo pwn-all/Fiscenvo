@@ -1716,6 +1716,19 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 	assert.deepEqual(withoutIloe(staff, docs, '2026-12-14').map((p) => p.id), ['b', 'd']);
 });
 
+import { blankPay, payBody } from './people.ts';
+import { needsPay, type Employee } from './payroll.ts';
+
+test('a new employee\'s pay terms and who a pay run would refuse', () => {
+	const pay = { ...blankPay(), basic: '12,500.50', housing: '٣٠٠٠', iban: ' AE07 0331 ' };
+	assert.deepEqual(payBody(pay), { pay: { basic: '12500.50', housing: '3000', transport: '', other_allowances: '', routing_code: '', iban: 'AE07 0331', hours_per_week: null } });
+	assert.deepEqual(payBody({ ...pay, mode: 'off' }), { off_payroll: true }, 'not on payroll sends no pay');
+	assert.deepEqual(payBody({ ...pay, mode: 'later' }), {}, 'later: neither');
+	const e = (id: string, joining_date: string, more: Partial<Employee> = {}) => ({ id, name: id, joining_date, payroll_ready: false, ...more }) as Employee;
+	const list = [e('ready', '2026-01-01', { payroll_ready: true }), e('joiner', '2026-11-30'), e('later', '2026-12-01'), e('gone', '2026-01-01', { end_date: '2026-10-31' }), e('partner', '2026-01-01', { off_payroll: true }), e('leaver', '2026-01-01', { end_date: '2026-11-01' })];
+	assert.deepEqual(needsPay(list, '2026-11').map((x) => x.id), ['joiner', 'leaver']);
+});
+
 import { folderOption, linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, previewRequests, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
 
 test('document previews discard late fetches even after reopening the same scan', () => {

@@ -783,6 +783,236 @@ async fn iloe_and_emiratisation() {
     }
 }
 
+/// Adding an employee asks for the pay in the same flow (docs/PEOPLE.md "Adding an employee"): set now, later in
+/// Payroll (a bell notice to those who may set it), or not on payroll; never from someone without payroll access.
+/// A pay run names everyone it would leave out instead of paying them zero.
+#[tokio::test]
+async fn adding_an_employee_with_pay_terms() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let email = format!("ceo-{run}@paystart.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &email, PW).await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let profile = json!({
+        "legal_name": "Pearl Services LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": false, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p = |t: &str| format!("/api/companies/{cid}/{t}");
+    // An HR manager without pay, and an admin who may only look at payroll.
+    let mut admins = Vec::new();
+    for (name, level) in [("Hana", "none"), ("Vera", "view")] {
+        let mail = format!("{}-{run}@paystart.ae", name.to_lowercase());
+        let invite = ceo.ok("POST", &p("invitations"), Some(json!({ "email": mail, "role": "admin" }))).await;
+        let mut b = Browser::new(&app);
+        b.register(name, &mail, PW).await;
+        verify_email(&mut b, &inbox, &mail).await;
+        b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+        let members = ceo.ok("GET", &p("members"), None).await;
+        let uid = members["members"].as_array().unwrap().iter().find(|m| m["email"] == mail).unwrap()["user_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        ceo.ok("PUT", &p(&format!("members/{uid}/access")), Some(json!({ "access": { "payroll": level } }))).await;
+        admins.push(b);
+    }
+    let [mut hana, mut vera] = admins.try_into().ok().unwrap();
+    let month = fiscenvo::invoices::today().to_string()[..7].to_string();
+    let person = |name: &str| json!({ "name": name, "nationality": "IN", "joining_date": format!("{month}-01") });
+    let with = |name: &str, pay: Value| {
+        let mut b = person(name);
+        b["pay"] = pay;
+        b
+    };
+    let bank = |basic: &str| json!({ "basic": basic, "routing_code": "803320101", "iban": "AE070331234567890123456" });
+
+    // --- Amounts are checked before anything adds them up; nothing is stored on a refusal -----------------------
+    let max = "79228162514264337593543950335"; // rust_decimal's largest: two of them would overflow a sum
+    for (pay, name, code) in [
+        (json!({}), "pay.basic", "required"),
+        (json!({ "basic": "0" }), "pay.basic", "required"),
+        (json!({ "basic": "-1" }), "pay.basic", "out_of_range"),
+        (json!({ "basic": "10000000.01" }), "pay.basic", "out_of_range"),
+        (json!({ "basic": "100.001" }), "pay.basic", "invalid_decimal"),
+        (json!({ "basic": "5000", "housing": "10000000.01" }), "pay.housing", "out_of_range"),
+        (
+            json!({ "basic": max, "housing": max, "transport": max, "other_allowances": max }),
+            "pay.basic",
+            "out_of_range",
+        ),
+        (json!({ "basic": "5000", "transport": "-0.01" }), "pay.transport", "out_of_range"),
+        (json!({ "basic": "5000", "iban": "GB29NWBK60161331926819" }), "pay.iban", "invalid_iban"),
+        (json!({ "basic": "5000", "routing_code": "12" }), "pay.routing_code", "invalid"),
+        (json!({ "basic": "5000", "hours_per_week": "200" }), "pay.hours_per_week", "out_of_range"),
+    ] {
+        let (status, err) = ceo.call("POST", &p("people"), Some(with("X", pay.clone()))).await;
+        assert_eq!(
+            (status, field(&err, name).as_deref()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+            "{pay}: {err}"
+        );
+    }
+    let (status, _) =
+        ceo.call("POST", &p("people"), Some(with("X", json!({ "basic": "99999999999999999999999999999999" })))).await;
+    assert!(status.is_client_error(), "beyond a decimal: {status}");
+    let mut both = with("X", json!({ "basic": "5000" }));
+    both["off_payroll"] = json!(true);
+    let (status, err) = ceo.call("POST", &p("people"), Some(both)).await;
+    assert_eq!((status, field(&err, "off_payroll").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("with_pay")));
+    assert_eq!(ceo.ok("GET", &p("people"), None).await.as_array().unwrap().len(), 0, "nothing stored");
+
+    // --- Set now: the pay lands in Payroll, People's answer shows none of it ------------------------------------
+    let mut body = with(
+        "Ravi Kumar",
+        json!({ "basic": "10000000.00", "housing": "3000", "transport": "500.50",
+                                             "routing_code": "803320101", "iban": "ae07 0331 2345 6789 0123 456" }),
+    );
+    body["person_id"] = json!("12345678");
+    let ravi = ceo.ok("POST", &p("people"), Some(body)).await;
+    assert!(["basic", "housing", "iban", "routing_code"].iter().all(|k| ravi.get(k).is_none()), "{ravi}");
+    assert_eq!((ravi["payroll_ready"].as_bool(), ravi["off_payroll"].as_bool()), (Some(true), Some(false)));
+    let pay = ceo.ok("GET", &p(&format!("employees/{}", id(&ravi))), None).await;
+    assert_eq!(
+        (pay["basic"].as_str(), pay["fixed_monthly"].as_str(), pay["iban"].as_str()),
+        (Some("10000000.00"), Some("10003500.50"), Some("AE070331234567890123456")),
+        "the upper limit itself is a salary"
+    );
+    // Later: only a basic salary (the bank details follow), or nothing at all; or not on payroll.
+    let lina = ceo.ok("POST", &p("people"), Some(with("Lina Haddad", json!({ "basic": "6123.45" })))).await;
+    assert_eq!(lina["payroll_ready"], false);
+    let omar = ceo.ok("POST", &p("people"), Some(person("Omar Saleh"))).await;
+    let mut partner = person("Khalid Partner");
+    partner["off_payroll"] = json!(true);
+    let partner = ceo.ok("POST", &p("people"), Some(partner)).await;
+    assert_eq!((partner["off_payroll"].as_bool(), partner["payroll_ready"].as_bool()), (Some(true), Some(false)));
+
+    // --- Only those who may change pay set it -------------------------------------------------------------------
+    for b in [&mut hana, &mut vera] {
+        let (status, err) = b.call("POST", &p("people"), Some(with("Y", json!({ "basic": "5000" })))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
+    }
+    let mut off = person("Y");
+    off["off_payroll"] = json!(true);
+    assert_eq!(hana.call("POST", &p("people"), Some(off)).await.0, StatusCode::FORBIDDEN, "not on payroll is pay too");
+    let sami = hana.ok("POST", &p("people"), Some(person("Sami Nasser"))).await;
+    assert_eq!(sami["payroll_ready"], false);
+    assert_eq!(hana.call("GET", &p(&format!("employees/{}", id(&sami))), None).await.0, StatusCode::FORBIDDEN);
+    // A hire carries the pay the same way.
+    let applicant = |name: &str| json!({ "name": name, "email": format!("{}@mail.ae", name.to_lowercase()) });
+    let a1 = ceo.ok("POST", &p("recruitment/applicants"), Some(applicant("Noor"))).await;
+    let a2 = ceo.ok("POST", &p("recruitment/applicants"), Some(applicant("Yusuf"))).await;
+    let hire = |a: &Value| p(&format!("recruitment/applicants/{}/hire", id(a)));
+    let hired = json!({ "nationality": "PK", "joining_date": format!("{month}-01"), "pay": { "basic": "7000", "housing": "1500" } });
+    assert_eq!(hana.call("POST", &hire(&a2), Some(hired.clone())).await.0, StatusCode::FORBIDDEN);
+    let noor = ceo.ok("POST", &hire(&a1), Some(hired)).await["employee"].clone();
+    let noor_pay = ceo.ok("GET", &p(&format!("employees/{}", id(&noor))), None).await;
+    assert_eq!((noor_pay["basic"].as_str(), noor_pay["housing"].as_str()), (Some("7000"), Some("1500")));
+    let audit: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT action, details->>'pay' FROM audit_log WHERE company_id = $1::uuid \
+         AND action IN ('people.profile_created', 'recruitment.applicant_hired') ORDER BY id",
+    )
+    .bind(&cid)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let words: Vec<&str> = audit.iter().filter_map(|(_, w)| w.as_deref()).collect();
+    assert_eq!(words, ["set", "set", "pending", "off_payroll", "pending", "set"], "{audit:?}");
+    let logged: String =
+        sqlx::query_scalar("SELECT string_agg(details::text, ' ') FROM audit_log WHERE company_id = $1::uuid")
+            .bind(&cid)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(!logged.contains("6123.45") && !logged.contains("10000000.00"), "no amounts in the audit log");
+
+    // --- The bell tells those who may set pay, nobody else --------------------------------------------------------
+    let pay_notice = |v: &Value| v["notices"].as_array().unwrap().iter().find(|n| n["code"] == "pay_missing").cloned();
+    let notice = pay_notice(&ceo.ok("GET", &p("notifications?notices=true"), None).await).expect("a notice");
+    assert_eq!(
+        (notice["n"].as_i64(), notice["tone"].as_str()),
+        (Some(4), Some("warn")),
+        "Lina, Omar, Sami, Noor: {notice}"
+    );
+    assert!(pay_notice(&hana.ok("GET", &p("notifications?notices=true"), None).await).is_none());
+
+    // --- A run names everyone it would leave out, and pays nobody zero --------------------------------------------
+    let (status, err) = ceo.call("POST", &p("payroll/runs"), Some(json!({ "month": month }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("payroll_details_missing")), "{err}");
+    let message = err["message"].as_str().unwrap();
+    for name in ["Lina Haddad", "Omar Saleh", "Sami Nasser", "Noor"] {
+        assert!(message.contains(name), "{name} in {message}");
+    }
+    assert!(!message.contains("Ravi") && !message.contains("Khalid"), "{message}");
+    // Payroll completes three and marks one not on payroll.
+    for (i, e) in [&lina, &omar, &noor].into_iter().enumerate() {
+        let path = p(&format!("employees/{}", id(e)));
+        let mut d = ceo.ok("GET", &path, None).await;
+        for (k, v) in bank(d["basic"].as_str().filter(|b| *b != "0").unwrap_or("4500")).as_object().unwrap() {
+            d[k] = v.clone();
+        }
+        d["person_id"] = json!(format!("2000000{i}"));
+        assert_eq!(ceo.ok("PUT", &path, Some(d)).await["payroll_ready"], true);
+    }
+    let path = p(&format!("employees/{}", id(&sami)));
+    let mut d = ceo.ok("GET", &path, None).await;
+    d["off_payroll"] = json!(true);
+    d["housing"] = json!("10000000.01");
+    let (status, err) = ceo.call("PUT", &path, Some(d.clone())).await;
+    assert_eq!((status, field(&err, "housing").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
+    d["housing"] = json!("0");
+    assert_eq!(ceo.ok("PUT", &path, Some(d)).await["off_payroll"], true);
+    assert!(pay_notice(&ceo.ok("GET", &p("notifications?notices=true"), None).await).is_none());
+    let draft = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": month }))).await;
+    let mut paid: Vec<&str> = draft["lines"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap()).collect();
+    paid.sort();
+    assert_eq!(paid, ["Lina Haddad", "Noor", "Omar Saleh", "Ravi Kumar"], "partners are not in a run");
+    assert!(
+        draft["lines"].as_array().unwrap().iter().all(|l| l["fixed"].as_str().unwrap().parse::<f64>().unwrap() > 0.0)
+    );
+    // A register line for someone not on payroll is refused too.
+    let row = json!({ "employee_id": id(&partner), "basic": "100" });
+    let checked =
+        ceo.ok("POST", &p("payroll/import"), Some(json!({ "month": month, "dry_run": true, "rows": [row] }))).await;
+    assert_eq!(checked["rows"][0]["errors"]["employee"], "not_on_payroll", "{checked}");
+    // Payroll's own form: not on payroll needs no pay, and the amounts given are still checked.
+    let base = json!({ "name": "Rana", "nationality": "LB", "joining_date": "2026-01-01", "off_payroll": true });
+    let mut big = base.clone();
+    big["other_allowances"] = json!("10000000.01");
+    let (status, err) = ceo.call("POST", &p("employees"), Some(big)).await;
+    assert_eq!(
+        (status, field(&err, "other_allowances").as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let rana = ceo.ok("POST", &p("employees"), Some(base)).await;
+    assert_eq!((rana["off_payroll"].as_bool(), rana["payroll_ready"].as_bool()), (Some(true), Some(false)));
+    // A final settlement is Payroll's pay too: refused for someone not on payroll.
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &p("payroll/settlements"),
+            Some(json!({ "employee_id": id(&rana), "last_day": format!("{month}-01"), "reason": "resignation" })),
+        )
+        .await;
+    assert_eq!(
+        (status, field(&err, "off_payroll").as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("not_on_payroll")),
+        "{err}"
+    );
+}
+
 /// A ClamAV daemon for tests: reads one INSTREAM and answers FOUND when the file holds the EICAR test string.
 async fn fake_clamd() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
