@@ -545,7 +545,10 @@ async fn vat_summary_cutover_credit_and_trashed_drafts() {
     let paid = issue(&mut owner, invoice("2026-07-01")).await;
     let pay = json!({ "date": "2026-07-02", "amount": "1050", "method": "30" });
     owner.ok("POST", &format!("{base}/invoices/{}/payments", id(&paid)), Some(pay)).await;
-    let note = id(&owner.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&paid)), None).await);
+    let mut draft = owner.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&paid)), None).await;
+    let note = id(&draft);
+    draft["issue_date"] = json!("2026-07-03");
+    owner.ok("PUT", &format!("{base}/invoices/{note}"), Some(draft)).await;
     owner.ok("POST", &format!("{base}/invoices/{note}/issue"), None).await;
     let apply = |date: &str| json!({ "invoice_id": opening["id"], "amount": "100", "date": date });
     let (status, err) =

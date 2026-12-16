@@ -193,7 +193,7 @@ async fn full_business_and_security_flow() {
         .ok(
             "POST",
             &format!("{base}/invoices/{cn_id}/apply-credit"),
-            Some(json!({ "invoice_id": inv, "amount": "100" })),
+            Some(json!({ "invoice_id": inv, "amount": "100", "date": "2027-01-25" })),
         )
         .await;
     assert_eq!(invoice_due(part.clone()), "425.00");
@@ -202,7 +202,7 @@ async fn full_business_and_security_flow() {
         .call(
             "POST",
             &format!("{base}/invoices/{cn_id}/apply-credit"),
-            Some(json!({ "invoice_id": inv, "amount": "500" })),
+            Some(json!({ "invoice_id": inv, "amount": "500", "date": "2027-01-25" })),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "more than the credit left");
@@ -553,6 +553,14 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
     let other = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("EUR", Some("4.2")))).await;
     let other_id = other["id"].as_str().unwrap().to_string();
     ceo.ok("POST", &format!("{base}/invoices/{other_id}/issue"), None).await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/invoices/{cn_id}/apply-credit"),
+            Some(json!({ "invoice_id": other_id, "date": "2026-11-30" })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
     let applied =
         ceo.ok("POST", &format!("{base}/invoices/{cn_id}/apply-credit"), Some(json!({ "invoice_id": other_id }))).await;
     assert_eq!(

@@ -649,6 +649,7 @@ async fn acube_and_flick_adapters() {
         "{out}"
     );
     assert_eq!(copy["lines"], now["lines"]);
+    assert_eq!(cn["payments"][0]["date"], cn["issue_date"].as_str().unwrap().max("2027-01-05"));
     let original = ceo.ok("GET", &format!("{base}/invoices/{delivered}"), None).await;
     assert_eq!(
         (original["reissued_as"].as_str(), original["payment_status"].as_str()),

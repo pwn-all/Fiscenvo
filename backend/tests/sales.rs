@@ -576,6 +576,29 @@ async fn control(ceo: &mut Browser, base: &str, code: &str, as_of: &str) -> rust
         .map_or(rust_decimal::Decimal::ZERO, |r| dec(&r["debit"]) - dec(&r["credit"]))
 }
 
+#[tokio::test]
+async fn pre_issue_receipts_are_customer_credits() {
+    let Some((_, _, _, mut ceo, base, _)) = company("early").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let buyer = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    let (id, _) = invoice(&mut ceo, &base, &buyer, "2026-04-02", "2026-05-01", "1000", false).await;
+    let path = format!("{base}/invoices/{id}");
+    ceo.ok("POST", &format!("{path}/payments"), Some(json!({"date":"2026-03-31","amount":"1050","method":"30"}))).await;
+    let statement = |to: &str| format!("{base}/customers/{buyer}/statement?from=2026-03-01&to={to}");
+    let march = ceo.ok("GET", &statement("2026-03-31"), None).await;
+    let a = &march["accounts"][0];
+    assert_eq!(a["closing"], "-1050.00");
+    assert_eq!(a["items"][0]["kind"], "advance");
+    assert_eq!(a["items"][0]["date"], "2026-03-31");
+    assert_eq!(dec(&a["items"][0]["open"]), dec(&a["closing"]));
+    assert_eq!(dec(&a["aging"][0]), dec(&a["closing"]));
+    let aged = ceo.ok("GET", &format!("{base}/ledger/reports/aged-receivables?as_of=2026-03-31"), None).await;
+    assert_eq!(dec(&aged["reconciliation"]["difference"]), rust_decimal::Decimal::ZERO);
+    let april = ceo.ok("GET", &statement("2026-04-02"), None).await;
+    assert_eq!(april["accounts"][0]["items"], json!([]));
+    assert_eq!(april["accounts"][0]["closing"], "0.00");
+}
+
 /// B071, B072, B076: statements (activity and open items, PDF, XLSX, CSV, email, bulk and monthly runs), ageing tied to
 /// 1100 and 2000 with its drill-down, supplier statements, and WhatsApp sends.
 #[tokio::test]

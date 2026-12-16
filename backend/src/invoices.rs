@@ -3084,8 +3084,8 @@ pub(crate) async fn issue_loaded(
     for target in targets.into_iter().filter(|_| credit && !self_billed) {
         // The invoice may be written meanwhile (a payment page): each try reloads both documents.
         for _ in 0..3 {
-            let auto = ApplyIn { invoice_id: Some(target), amount: None, date: Some(s.doc.input.issue_date.clone()) };
-            match apply_credit(st, ctx, id, auto).await {
+            let auto = ApplyIn { invoice_id: Some(target), ..Default::default() };
+            match settle_credit(st, ctx, id, auto, true).await {
                 Ok(applied) => {
                     s = applied;
                     break;
@@ -3518,8 +3518,8 @@ pub async fn received_booked(st: &AppState, ctx: &CompanyCtx, mut s: Stored) -> 
     crate::webhooks::emit(st, ctx.id, event, data).await;
     let original = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id);
     if let Some(original) = original.filter(|_| s.kind == "credit_note") {
-        let auto = ApplyIn { invoice_id: Some(original), amount: None, date: Some(s.doc.input.issue_date.clone()) };
-        match apply_credit(st, ctx, s.id, auto).await {
+        let auto = ApplyIn { invoice_id: Some(original), ..Default::default() };
+        match settle_credit(st, ctx, s.id, auto, true).await {
             Ok(applied) => s = applied,
             Err(e) => tracing::info!("received credit note {} not applied: {e:?}", s.id),
         }
@@ -4004,6 +4004,10 @@ async fn apply(
 /// Applies credit from an issued credit note to an open invoice of the same customer and currency:
 /// the invoice balance and the credit left both fall by the amount; no money moves.
 pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn) -> AppResult<Stored> {
+    settle_credit(st, ctx, id, req, false).await
+}
+
+async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, on_issue: bool) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut cn = load(st, ctx, id).await?;
     if !cn.issued() || cn.kind != "credit_note" {
@@ -4021,13 +4025,21 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
     let held = crate::payments::held_by_refunds(st, ctx, &cn).await?;
     let open = (cn.doc.totals().due - held).min(inv.doc.totals().due);
     let amount = round2(req.amount.unwrap_or(open));
-    let date = req.date.unwrap_or_else(|| today().to_string());
+    // Automatic settlement can only start once both documents exist, even for a future-dated sale.
+    let date = if on_issue {
+        a.issue_date.as_str().max(&b.issue_date).to_owned()
+    } else {
+        req.date.unwrap_or_else(|| today().to_string())
+    };
     let mut e = Errors::default();
     match v::parse_date(&date) {
         None => e.add("date", "invalid_date"),
         // As for a payment: a document brought over at a cut-over is settled after it (its opening balance
         // holds what came before), and neither side's opening settlement could be undone later.
         Some(d) if [&inv, &cn].iter().any(|s| s.imported.is_some_and(|c| d <= c)) => e.add("date", "before_cutover"),
+        Some(d) if [a, b].iter().any(|i| v::parse_date(&i.issue_date).is_some_and(|issued| d < issued)) => {
+            e.add("date", "out_of_range");
+        }
         Some(_) => {}
     }
     if amount <= Decimal::ZERO || amount > open {
