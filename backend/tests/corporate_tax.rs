@@ -2154,3 +2154,34 @@ async fn basis_change_reconciles_unpaid_items_and_expense_tags_once() {
     assert!(!has_check(&f, "ct_basis_approval_required"));
     assert_eq!(b.ok("GET", &format!("{base}/filings/ct/2027-01-01"), None).await["ct"]["tax_due"], "0.00");
 }
+
+#[tokio::test]
+async fn recovered_vat_follows_the_recoverable_expense_line() {
+    let Some(mut b) = owner("ct-mixed-bill").await else { return };
+    let calendar = json!({"vat_period_months":3,"vat_first_period_start":"2027-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Events LLC", calendar).await;
+    let bill = json!({"date":"2027-01-02","supplier_name":"Events","supplier_country":"AE","description":"Event",
+        "category":"office","currency":"AED","net_amount":"0","vat_amount":"0","treatment":"standard",
+        "document_number":"EV-1","due_date":"2027-01-31","intended_payment_method":"cash",
+        "lines":[{"description":"Hospitality","category":"entertainment","net_amount":"10000","vat_amount":"500",
+            "treatment":"standard","recoverable_percent":"0"},
+            {"description":"Exhibition","category":"office","net_amount":"120000","vat_amount":"6000",
+            "treatment":"standard","recoverable_percent":"100"}]});
+    let expense = b.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let id = expense["id"].as_str().unwrap();
+    let ct = format!("{base}/filings/ct/2027-01-01");
+    let before = b.ok("GET", &ct, None).await;
+    assert_eq!(before["ct"]["add_backs"]["client_entertainment_addback"], "5250.00");
+    b.ok(
+        "POST",
+        &format!("{base}/expenses/{id}/payments"),
+        Some(json!({"date":"2027-02-01","amount":"136500","method":"bank_transfer"})),
+    )
+    .await;
+    let after = b.ok("GET", &ct, None).await;
+    assert_eq!(after["ct"]["add_backs"]["client_entertainment_addback"], "5250.00");
+    assert_eq!(after["ct"]["accounting_profit"], "-130500.00");
+    assert_eq!(after["ct"]["losses"]["created"], "125250.00");
+    let check = b.ok("GET", &format!("{base}/faf/check?from=2027-01-01&to=2027-03-31"), None).await;
+    assert_eq!((&check["purchases"]["ok"], &check["vat_accounts"]["ok"]), (&json!(true), &json!(true)));
+}

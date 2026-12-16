@@ -777,6 +777,33 @@ impl ExpenseData {
         vat
     }
 
+    /// Input VAT before the cash limit, by originating line. Allocate each box's
+    /// actual residual recovery on running totals so its last fils stays in that box.
+    pub(crate) fn input_vat_lines(&self, residual: (Decimal, Decimal)) -> Vec<(ExpenseData, Decimal)> {
+        let recovered = [residual.0, residual.1];
+        let totals = if recovered == [Decimal::ZERO; 2] { recovered } else { self.residual_by_box() };
+        let mut running = [Decimal::ZERO; 2];
+        self.split()
+            .into_iter()
+            .filter_map(|p| {
+                let i = match (p.treatment.as_str(), p.customs.as_str()) {
+                    ("standard", _) | ("import_goods", "paid_at_customs") => 0,
+                    ("reverse_charge", _) | ("import_goods", "reverse_charge") => 1,
+                    _ => return None,
+                };
+                let t = p.totals();
+                let mut vat = t.recoverable_vat_aed;
+                if !totals[i].is_zero() && !t.residual_vat_aed.is_zero() {
+                    let share = |amount: Decimal| round2(recovered[i] * amount / totals[i]);
+                    let before = share(running[i]);
+                    running[i] += t.residual_vat_aed;
+                    vat += share(running[i]) - before;
+                }
+                (!vat.is_zero()).then_some((p, vat))
+            })
+            .collect()
+    }
+
     /// Paid partly in cash, the value above `CASH_LIMIT` and the part paid in cash not: the app recovers the input tax
     /// (the cash share counts), and the adviser decides (`cash_part_paid`).
     pub fn cash_part_paid(&self) -> bool {
@@ -1414,15 +1441,11 @@ impl StoredExpense {
             return Vec::new();
         }
         let Some(tp) = d.tax_point() else { return Vec::new() };
-        let (mut v9, mut v10) = residual;
-        for p in d.split() {
-            let vat = p.totals().recoverable_vat_aed;
-            match (p.treatment.as_str(), p.customs.as_str()) {
-                ("standard", _) | ("import_goods", "paid_at_customs") => v9 += vat,
-                ("reverse_charge", _) | ("import_goods", "reverse_charge") => v10 += vat,
-                _ => {}
-            }
+        let mut vat = [Decimal::ZERO; 2];
+        for (p, amount) in d.input_vat_lines(residual) {
+            vat[usize::from(p.self_assessed())] += amount;
         }
+        let [v9, v10] = vat;
         let payable = self.payable_amount();
         if (v9.is_zero() && v10.is_zero()) || payable <= Decimal::ZERO {
             return Vec::new();

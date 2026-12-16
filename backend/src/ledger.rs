@@ -1822,7 +1822,7 @@ pub const INPUT_VAT: &str = "input_vat";
 
 /// A bill's input VAT changes after its tax point (`StoredExpense::input_vat_changes`), accrual basis only: VAT taken
 /// back while unpaid moves from 1300 to the company's `suspended` account (1310) and back when paid; VAT the cash limit
-/// takes or gives back moves between its cost (its first line's account) and 1300. On the cash basis the books hold a
+/// takes or gives back moves between each eligible line’s cost and 1300. On the cash basis the books hold a
 /// bill's input VAT only as it is paid, so these book nothing there (the return lists them as entered).
 pub fn input_vat_postings(e: &StoredExpense, suspended: &str) -> Vec<Posting> {
     input_vat_postings_with(e, suspended, Default::default())
@@ -1832,9 +1832,6 @@ fn input_vat_postings_with(e: &StoredExpense, suspended: &str, residual: (Decima
     let d = &e.data;
     // A capital purchase's too: the register keeps the cost of its tax point (`expense_asset`), so 1500 stays equal to
     // it and a disposal clears it.
-    let first = d.parts().into_iter().next();
-    let cost = first.as_ref().map_or_else(|| d.cost_account(), |p| p.cost_account());
-    let dims = first.map(|p| p.dims).unwrap_or_default();
     let reference = d.document_number.clone().unwrap_or_default();
     e.input_vat_changes_with(residual)
         .into_iter()
@@ -1847,11 +1844,18 @@ fn input_vat_postings_with(e: &StoredExpense, suspended: &str, residual: (Decima
                 "released" => "Input VAT released: supplier and supply verified",
                 _ => "Input VAT and the cash payment limit",
             };
-            let lines = vec![
-                signed(suspended, c.suspended),
-                signed(&cost, -c.cost).with_dims(&dims),
-                signed(acct::VAT_INPUT, c.cost - c.suspended),
-            ];
+            let mut lines = vec![signed(suspended, c.suspended), signed(acct::VAT_INPUT, c.cost - c.suspended)];
+            if !c.cost.is_zero() {
+                // The cash limit takes or releases the entire eligible amount. Keep even
+                // lines on the same account separate for CT (Arts. 32 and 33).
+                for (p, vat) in d.input_vat_lines(residual) {
+                    let amount = if c.cost.is_sign_positive() { -vat } else { vat };
+                    lines.push(PostLine {
+                        deductibility: Some(p.deductibility().to_owned()),
+                        ..signed(&p.cost_account(), amount).with_dims(&p.dims)
+                    });
+                }
+            }
             entry(c.date, INPUT_VAT, e.id, &reference, &format!("{memo}: {}", d.supplier_name), lines)
         })
         .collect()
