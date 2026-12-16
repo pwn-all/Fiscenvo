@@ -1039,3 +1039,80 @@ async fn intercompany_margin_follows_a_part_received_bill() {
     assert_eq!(profit(&u.get(&pl("2026-03-01", "2026-04-30")).await), dec("0"));
     check_books(u, &buyer, "2026-04-30", "all received", Expect::default()).await;
 }
+
+/// One receipt of ten scanners from another member, billed on one invoice or on two (4 + 6): each bill traces its
+/// own units and amount of the shared receipt, so the margin deferred while the buyer holds them and released when
+/// it resells three is the same either way, in the group statements and in the Tax Group.
+#[tokio::test]
+async fn intercompany_margin_follows_each_bill_of_a_shared_receipt() {
+    let (a, b) = ("100123456700003", "100765432100003");
+    for split in [&["10"][..], &["4", "6"]] {
+        let Some(mut co) = Co::start("Owner", profile("Seller LLC", "", a)).await else { return };
+        let u = &mut co.owner;
+        let buyer_id = id(&u.post("/api/companies", json!({"profile":profile("Buyer LLC","",b)})).await["company"]);
+        let group = id(&u.post("/api/groups", json!({"name":"Trading","companies":[co.cid,buyer_id]})).await);
+        let (seller, buyer) = (co.base.clone(), format!("/api/companies/{buyer_id}"));
+        for member in [&seller, &buyer] {
+            let settings = json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","ct_year_end_month":12});
+            u.put(&format!("{member}/tax-settings"), settings).await;
+        }
+        let tax_group = json!({"parent":co.cid,"effective_from":"2026-01-01","ownership":{buyer_id.clone():"100"}});
+        u.put(&format!("/api/groups/{group}/tax-group"), tax_group).await;
+        let contact = |name: &str, trn: &str| {
+            json!({"kind":"business","name":name,"legal_name":name,"trn":trn,
+            "address":{"street":"Street","city":"Dubai","country":"AE","emirate":"DXB"}})
+        };
+        let inside = id(&u.post(&format!("{seller}/customers"), contact("Buyer LLC", b)).await);
+        let outside = id(&u.post(&format!("{buyer}/customers"), contact("Client LLC", "100999888700003")).await);
+        let product = json!({"name":"Scanner","sku":"SCAN","item_type":"G","unit_code":"H87","hs_code":"847130","price":"100","track_stock":true});
+        let a_item = id(&u.post(&format!("{seller}/items"), product.clone()).await);
+        let b_item = id(&u.post(&format!("{buyer}/items"), product).await);
+        let opening = json!({"date":"2026-03-01","kind":"opening","quantity":"10","unit_cost":"80"});
+        u.post(&format!("{seller}/items/{a_item}/movements"), opening).await;
+        let line = |item: &str, qty: &str| {
+            json!({"item_id":item,"description":"Scanner","item_type":"G","unit_code":"H87","hs_code":"847130",
+                "quantity":qty,"unit_price":"100","tax_category":"S"})
+        };
+        let mut numbers = vec![];
+        for qty in split {
+            let sale = json!({"customer_id":inside,"issue_date":"2026-03-02","kind":"invoice","currency":"AED",
+                "payment_means":"30","lines":[line(&a_item, qty)]});
+            let invoice = id(&u.post(&format!("{seller}/invoices"), sale).await);
+            numbers.push(u.post(&format!("{seller}/invoices/{invoice}/issue"), json!({})).await["number"].clone());
+        }
+        let po = json!({"supplier":{"name":"Seller LLC","trn":a},"issue_date":"2026-03-01","currency":"AED",
+            "lines":[line(&b_item, "10")]});
+        let order = format!("{buyer}/purchase-orders/{}", id(&u.post(&format!("{buyer}/purchase-orders"), po).await));
+        u.post(&format!("{order}/mark-sent"), json!({})).await;
+        u.post(&format!("{order}/receive"), json!({"date":"2026-03-02","lines":[{"line":0,"quantity":"10"}]})).await;
+        let report = |kind: &str, range: &str| format!("/api/groups/{group}/report?kind={kind}&{range}");
+        let group_stock = async |u: &mut User, to: &str| {
+            let t = u.get(&report("tb", &format!("to={to}"))).await;
+            assert_eq!(d(&t["totals"][0]["total"]), Decimal::ZERO, "group trial balance");
+            let lines = t["sections"][0]["lines"].as_array().unwrap().clone();
+            lines.iter().find(|l| l["code"] == "1200").map_or(Decimal::ZERO, |row| d(&row["total"]))
+        };
+        let mut billed = Decimal::ZERO;
+        for (qty, number) in split.iter().zip(&numbers) {
+            let bill = json!({"date":"2026-03-03","document_number":number,"lines":[{"line":0,"quantity":qty}]});
+            u.post(&format!("{order}/bill"), bill).await;
+            // The buyer holds all ten at 100; only the units billed so far defer the seller's 20 a unit.
+            billed += dec(qty);
+            assert_eq!(group_stock(u, "2026-03-31").await, dec("1000") - dec("20") * billed, "{split:?} {qty}");
+        }
+        let profit =
+            |p: &Value| d(&p["totals"].as_array().unwrap().iter().find(|r| r["key"] == "net_profit").unwrap()["total"]);
+        let march = u.get(&report("pl", "from=2026-03-01&to=2026-03-31")).await;
+        assert_eq!((march["mismatches"].clone(), profit(&march)), (json!([]), dec("0")), "{split:?}");
+        let resale = json!({"customer_id":outside,"issue_date":"2026-04-01","kind":"invoice","currency":"AED",
+            "payment_means":"30","lines":[line(&b_item, "3")]});
+        let invoice = id(&u.post(&format!("{buyer}/invoices"), resale).await);
+        u.post(&format!("{buyer}/invoices/{invoice}/issue"), json!({})).await;
+        // Three resold at the buyer's cost: the group earns their 3 × 20 and still holds seven at 80.
+        assert_eq!(profit(&u.get(&report("pl", "from=2026-04-01&to=2026-04-30")).await), dec("60"), "{split:?}");
+        assert_eq!(group_stock(u, "2026-04-30").await, dec("560"), "{split:?}");
+        let ct = u.get(&format!("/api/groups/{group}/corporate-tax?start=2026-01-01")).await;
+        assert_eq!(d(&ct["result"]["accounting_income"]), dec("60"), "{split:?}");
+        check_books(u, &buyer, "2026-04-30", "resold", Expect::default()).await;
+    }
+}
