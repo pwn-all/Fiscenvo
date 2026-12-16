@@ -423,5 +423,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.bad_signature': 'توقيع الحزمة غير صالح: عُدّلت بعد التوقيع أو وُقّعت بمفتاح آخر.',
 	'v.not_wasm': 'لا تحتوي الحزمة على وحدة WebAssembly.',
 	'v.manifest_invalid': 'تعذّرت قراءة ملف تعريف الحزمة.',
-	'fprov.plugin': 'من خلال المكون الإضافي للتسجيل {name}'
+	'fprov.plugin': 'من خلال المكون الإضافي لتقديم الإقرارات الضريبية {name}'
 };
