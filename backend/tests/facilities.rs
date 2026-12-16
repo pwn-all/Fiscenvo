@@ -366,6 +366,60 @@ async fn loans_accrue_interest_and_split_instalments() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
 }
 
+/// A repayment beyond the instalment repays principal ahead: of 60,000 paid on the first due date only January's 600
+/// of interest is interest, 59,400 is principal (2610 60,600, 2620 clear; the cash basis expenses 600). The bank's
+/// payoff of the 60,600 left with 303 of interest closes the loan: what accrued on the original schedule and was not
+/// charged comes back off the interest expense, so both bases end at the 903 the bank charged.
+#[tokio::test]
+async fn loans_prepayment_reduces_principal() {
+    let Some((_app, _db, mut ceo, base, acc)) = setup("prepay").await else { return };
+    let terms = json!({ "rate": "6", "method": "annuity", "every": 1, "day_count": "30/360" });
+    let loan = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/facilities"),
+            Some(json!({ "kind": "loan", "name": "ENBD term loan", "bank": "Emirates NBD", "reference": "TL-4472", "account_id": acc,
+                         "amount": "120000", "start": "2026-01-01", "expiry": "2027-01-01", "loan": terms })),
+        )
+        .await;
+    let lines = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "01/01/2026;LOAN DISBURSEMENT TL-4472;L0;;120,000.00\n01/02/2026;LOAN PREPAYMENT TL-4472;L1;60,000.00;\n\
+         01/03/2026;LOAN SETTLEMENT TL-4472;L2;60,903.00;\n",
+    )
+    .await;
+    take(&mut ceo, &base, &lines["L0"], &loan, "drawdown").await;
+    let link = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "instalment" }] });
+    ceo.ok("POST", &format!("{base}/bank/transactions/{}/match", lines["L1"]), Some(link.clone())).await;
+    assert_eq!(
+        (balance(&mut ceo, &base, "2026-02-01", "2610").await, balance(&mut ceo, &base, "2026-02-01", "2620").await),
+        (dec("-60600"), dec("0")),
+        "59,400 repays principal, 600 the interest accrued"
+    );
+    let cash = |as_of: &str| format!("{base}/ledger/reports/trial-balance?as_of={as_of}&basis=cash");
+    let cash_7150 = |tb: &Value| -> rust_decimal::Decimal {
+        tb["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["code"] == "7150")
+            .map(|r| dec(r["debit"].as_str().unwrap()) - dec(r["credit"].as_str().unwrap()))
+            .sum()
+    };
+    assert_eq!(cash_7150(&ceo.ok("GET", &cash("2026-02-28"), None).await), dec("600"));
+    ceo.ok("POST", &format!("{base}/bank/transactions/{}/match", lines["L2"]), Some(link)).await;
+    let f = ceo.ok("GET", &format!("{base}/bank/facilities/{}", loan["id"].as_str().unwrap()), None).await;
+    assert_eq!(dec(f["outstanding"].as_str().unwrap()), dec("0"), "{f}");
+    assert!(f["schedule"].as_array().unwrap().iter().all(|r| r["paid"] == true), "{f}");
+    for code in ["2610", "2620"] {
+        assert_eq!(balance(&mut ceo, &base, "2026-12-31", code).await, dec("0"), "{code}");
+    }
+    assert_eq!(balance(&mut ceo, &base, "2026-12-31", "7150").await, dec("903"), "no interest accrues once repaid");
+    assert_eq!(cash_7150(&ceo.ok("GET", &cash("2026-12-31"), None).await), dec("903"));
+}
+
 /// B083: a USD 100,000 letter of credit at 3.6725 with a 10% margin puts 36,725 in 1190 (no creditor); its 500 charge
 /// with 25 VAT is a purchase; the credit line shows what is used; the supplier's bill settled into a 90-day trust receipt
 /// at 8% puts 367,250 in 2610, September's 30 days accrue 2,448.33, repaying at maturity clears 2610 and 2620; the margin

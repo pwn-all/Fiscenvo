@@ -1755,6 +1755,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - To finance a bill with a trust receipt, first present it under the letter of credit. Use a bill in the same currency
   and make sure its unpaid amount fits the documents presented by the financing date.
 - Match loan repayments in date order. If you missed one, undo later repayments first and match them again in order.
+  A repayment beyond the instalment (a prepayment) pays only the interest accrued so far and repays principal with the
+  rest; a payment that covers all the principal left repays the loan.
   To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.
