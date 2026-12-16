@@ -268,3 +268,19 @@ async fn revalue_the_posted_balance_of_a_part_paid_bill() {
     let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
     assert_eq!((t.get("2000"), t.get("7310")), (dec("-3.70"), dec("0.02")));
 }
+
+#[tokio::test]
+async fn closing_checks_coverage_of_a_completed_run() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    foreign_bill(&mut co, "USD", "3.6725", "100").await;
+    co.owner.post(&co.p("ledger/fx-revaluations"), json!({"date":"2026-01-31","rates":{"USD":"3.7"}})).await;
+    let missing = async |co: &mut Co| {
+        let close = co.owner.get(&co.p("close/2026-01-31")).await;
+        close["checks"].as_array().unwrap().iter().find(|c| c["key"] == "fx_not_revalued").unwrap()["count"].clone()
+    };
+    assert_eq!(missing(&mut co).await, 0);
+    foreign_bill(&mut co, "EUR", "4", "10000").await;
+    assert_eq!(missing(&mut co).await, 1);
+}

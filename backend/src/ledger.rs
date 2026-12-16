@@ -3581,6 +3581,12 @@ impl Books {
         all.dedup();
         all
     }
+
+    /// A backdated transaction can introduce a currency after a run was saved.
+    pub(crate) fn missing_closing_rates(&self, day: Date) -> usize {
+        let run = self.src.runs.iter().find(|r| r.date == day);
+        self.foreign_currencies(day).iter().filter(|c| run.is_none_or(|r| !r.data.rates.contains_key(*c))).count()
+    }
     /// A run's unrealised gain (positive) or loss per currency on its day.
     pub fn revaluation_effect(&self, run: Uuid, day: Date) -> BTreeMap<String, Decimal> {
         let mut out = BTreeMap::new();

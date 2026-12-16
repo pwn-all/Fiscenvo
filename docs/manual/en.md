@@ -1000,6 +1000,8 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
   account balances at the closing rate (the Central Bank's unless you type one). The difference is booked to 7310 and
   reversed the next day. **Accounting → Reports → Exchange differences** shows realised and unrealised differences per
   currency, and the general ledger shows each line's amount in its own currency.
+  The closing checklist counts currencies still missing a rate. If a backdated entry adds a
+  currency after revaluation, undo the run and run it again before closing the period.
 
 ### 4.9 Online store orders (Shopify, WooCommerce)
 
