@@ -185,6 +185,18 @@ pub struct CreditNoteRef {
     /// credit settles them in order (docs/E-INVOICING.md "One credit note for several invoices").
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<InvoiceRef>,
+    /// Per invoice, original first. Only set at issue, after previous credits are accounted for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<CreditValue>,
+}
+
+/// Executive Regulation Art. 60(1)(e). The tax is what's shown to the customer, excluding
+/// the supplier's own profit margin VAT.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CreditValue {
+    pub before_aed: Decimal,
+    pub corrected_aed: Decimal,
+    pub vat_aed: Decimal,
 }
 
 /// An earlier invoice a document names (IBG-03 "Preceding invoice reference"): its id here, its number and date.
@@ -1737,6 +1749,9 @@ pub fn normalize(input: &mut InvoiceInput) {
         (input.attachments, input.embed_pdf) = (Vec::new(), false);
     }
     let credit = input.credit();
+    for note in [&mut input.credit_note, &mut input.debit_note].into_iter().flatten() {
+        note.values.clear();
+    }
     if let Some(c) = &mut input.credit_note {
         if !credit || input.kind == "self_billed" {
             c.references.clear(); // only a sales credit note credits several invoices
@@ -3688,6 +3703,7 @@ pub fn note_input(
         reason,
         event_date: None,
         references: Vec::new(),
+        values: Vec::new(),
     };
     let (credit_note, debit_note) = if debit { (None, Some(reference)) } else { (Some(reference), None) };
     // The change of price is revenue of the note's own date (IFRS 15.88), not of the invoice's service period,

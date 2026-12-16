@@ -771,6 +771,7 @@ type Invoice = {
   credit_note?: { original_invoice_id?: string; original_number?: string; original_issue_date?: string;
                   reason_code: "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E" | "VD";
                   reason?: string;
+                  values?: {before_aed: string; corrected_aed: string; vat_aed: string}[]; // read-only, original first
                   event_date?: string };  // credit notes: the day of the event it records (Art. 61(1)), not after
                                   // issue_date (422 credit_note.event_date: out_of_range); it is due 14 days later
   einvoice_excluded?: "sovereign" | "airline_ticket" | "airline_ancillary" | "airway_bill" | "financial_services"

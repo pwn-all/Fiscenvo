@@ -44,6 +44,13 @@ impl Balance {
     }
 }
 
+/// Remaining value of the supply, not the unpaid balance. Payment does not change it.
+fn supply(balances: &Balances, id: &Uuid) -> (Decimal, Decimal) {
+    let Some(b) = balances.get(id) else { return (Decimal::ZERO, Decimal::ZERO) };
+    let net: Decimal = b.available.iter().filter(|(k, _)| matches!(k, Limit::Net(_))).map(|(_, v)| *v).sum();
+    (round2(net * b.fx), b.available.get(&Limit::VatAed("S".into())).copied().unwrap_or_default())
+}
+
 fn references(s: &Stored) -> Vec<Uuid> {
     let Some(c) = s.doc.input.credit_note.as_ref().filter(|_| s.doc.input.credit()) else { return Vec::new() };
     c.original_invoice_id.into_iter().chain(c.references.iter().filter_map(|r| r.invoice_id)).collect()
@@ -284,7 +291,7 @@ pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut
     }
     crate::orders::lock_invoices(tx, ctx, &ids).await?;
     let docs = load_kinds(&mut *tx, ctx, s.kind == "self_billed").await?;
-    for id in ids {
+    for &id in &ids {
         let original = docs.iter().find(|o| o.id == id && o.issued()).ok_or_else(AppError::not_found)?;
         if !original.doc.input.same_principal(&s.doc.input) {
             return Err(AppError::field("credit_note.original_invoice_id", "invalid"));
@@ -298,11 +305,24 @@ pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut
         price_margin_credit(s, &docs)?;
     }
     let mut balances = history(&docs, s.doc.input.customer_id);
+    let before: Vec<_> = ids.iter().map(|id| supply(&balances, id)).collect();
     if !allocate(s, &mut balances) {
         return Err(AppError::conflict(
             "credit_exceeds_original",
             "The credit exceeds the remaining amount, VAT or quantity of the referenced invoices",
         ));
+    }
+    // Freeze the adjusted values under the same row locks as the credit limit. Reprinting this
+    // note must not deduct a later one (Executive Regulation Art. 60(1)(e)).
+    if let Some(note) = &mut s.doc.input.credit_note {
+        note.values = ids
+            .iter()
+            .zip(before)
+            .map(|(id, (before_aed, tax))| {
+                let (corrected_aed, remaining) = supply(&balances, id);
+                CreditValue { before_aed, corrected_aed, vat_aed: tax - remaining }
+            })
+            .collect();
     }
     Ok(())
 }

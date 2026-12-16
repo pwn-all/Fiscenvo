@@ -1297,3 +1297,32 @@ async fn summary_notes_keep_the_reference_period_without_reopening_its_revenue()
     assert_eq!(vat_box(&q2, "1b").1, "-4.00");
     assert_eq!(q2["vat_accounts"]["ok"], true);
 }
+
+#[tokio::test]
+async fn each_credit_prints_the_adjusted_value_of_the_supply() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Work", "S", "1000", "S")]))).await;
+    let mut notes = Vec::new();
+    for price in ["200", "100"] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sale)), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["lines"][0]["unit_price"] = json!(price);
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+        note["credit_note"]["values"] = json!([{"before_aed":"123","corrected_aed":"1","vat_aed":"7"}]);
+        let draft = b.ok("PUT", &path, Some(note)).await;
+        assert!(draft["credit_note"]["values"].is_null());
+        b.ok("POST", &format!("{path}/issue"), None).await;
+        notes.push(path);
+    }
+    for (path, before, corrected, vat) in
+        [(&notes[1], "800.00", "700.00", "5.00"), (&notes[0], "1000.00", "800.00", "10.00")]
+    {
+        let printed = b.ok("GET", path, None).await;
+        assert_eq!(
+            printed["credit_note"]["values"],
+            json!([{"before_aed":before,"corrected_aed":corrected,"vat_aed":vat}])
+        );
+        assert_eq!(b.call("GET", &format!("{path}/pdf"), None).await.0, StatusCode::OK);
+    }
+}
