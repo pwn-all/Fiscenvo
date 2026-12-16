@@ -948,6 +948,15 @@ impl ExpenseData {
     /// A purchase saved with a payment date still to come is a bill due then: it is paid when a payment is
     /// recorded, never by the date passing (`today`). An advance is money paid, never a bill.
     pub fn plan_as_bill(&mut self, today: Date) {
+        self.planned_due_date(today);
+        if self.due_date.is_some() {
+            self.paid_at = None;
+        } else {
+            self.intended_payment_method = None; // paid when bought
+        }
+    }
+
+    fn planned_due_date(&mut self, today: Date) {
         let later = self.paid_at.as_deref().and_then(v::parse_date).is_some_and(|p| p > today);
         if self.due_date.is_none()
             && later
@@ -956,11 +965,6 @@ impl ExpenseData {
         {
             self.due_date = self.paid_at.take();
             self.paid_account = None;
-        }
-        if self.due_date.is_some() {
-            self.paid_at = None;
-        } else {
-            self.intended_payment_method = None; // paid when bought: `payment_method` says how
         }
     }
 
@@ -2555,11 +2559,15 @@ pub(crate) async fn plan_bill(
     data: &mut ExpenseData,
     pay_later: bool,
 ) -> AppResult<()> {
-    data.plan_as_bill(crate::invoices::today());
+    let today = crate::invoices::today();
     if pay_later && data.due_date.is_none() {
-        data.due_date = Some(crate::suppliers::due_date(st, ctx, data).await?);
-        (data.paid_at, data.paid_account) = (None, None);
+        data.planned_due_date(today);
+        if data.due_date.is_none() {
+            data.due_date = Some(crate::suppliers::due_date(st, ctx, data).await?);
+            data.paid_account = None;
+        }
     }
+    data.plan_as_bill(today);
     Ok(())
 }
 

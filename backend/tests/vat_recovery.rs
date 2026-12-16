@@ -2216,3 +2216,22 @@ async fn foreign_order_bills_distinguish_customs_goods_from_services() {
     assert_eq!(vat_box(&f, "3").1, "10");
     assert_eq!(vat_box(&f, "10").1, "510");
 }
+
+#[tokio::test]
+async fn supplier_terms_do_not_clear_intended_cash() {
+    let Some((mut b, base)) = setup().await else { return };
+    let bill = purchase(
+        "2027-01-05",
+        "120000",
+        "6000",
+        "taxable",
+        json!({
+        "document_number":"C-1","pay_later":true,"intended_payment_method":"cash"}),
+    );
+    let out = b.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    assert_eq!(out["due_date"], "2027-01-05");
+    assert_eq!(out["intended_payment_method"], "cash");
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert_eq!(vat_box(&ret, "9").1, "0");
+    assert_eq!(ret["vat"]["input_vat"]["cash_blocked_vat"], "6000.00");
+}
