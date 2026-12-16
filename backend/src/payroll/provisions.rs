@@ -217,8 +217,8 @@ impl Held {
         let g = self.gratuities.entry(l.employee_id).or_default();
         g.unpaid += super::not_service(l);
         g.insured |= super::covered(l);
-        if let Some(c) = &l.scheme {
-            g.scheme = Some((v::parse_date(&c.from).expect("validated scheme"), c.basic));
+        if let Some(terms) = l.savings() {
+            g.scheme = Some(terms);
         }
         let Some(dates) = l.service.or_else(|| {
             let d = &employee?.data;

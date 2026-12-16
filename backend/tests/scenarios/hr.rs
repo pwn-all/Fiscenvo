@@ -941,6 +941,53 @@ async fn annual_provision_uses_service_only_through_the_pay_date() {
 }
 
 #[tokio::test]
+async fn imported_scheme_costs_preserve_only_pre_enrolment_gratuity() {
+    let Some(co) = Co::start(
+        "Fatima Al Hashemi",
+        profile("Al Noor Facilities Management LLC", "النور لإدارة المرافق ذ.م.م", "100123456700003"),
+    )
+    .await
+    else {
+        return;
+    };
+    let (base, mut u) = (co.base, co.owner);
+    let p = |t: &str| format!("{base}/{t}");
+    u.put(&p("payroll/settings"), json!({ "employer_id":"330894", "routing_code":"203526101" })).await;
+    for (number, country) in [("611", "IN"), ("612", "SA")] {
+        let mut emp = json!({
+            "name":format!("Member {number}"), "nationality":country, "person_id":number,
+            "joining_date":"2025-01-01", "routing_code":"803320101","iban":"AE070331234567890123456","basic":"10000"
+        });
+        if country == "IN" {
+            emp["eos"] = json!({"scheme":"savings","from":"2026-01-01","basic":"9000"});
+        } else {
+            emp["pension"] = json!({"scheme":"gcc","country":"SA","registered_on":"2025-01-01","employee_rate":"9","employer_rate":"15"});
+        }
+        u.post(&p("employees"), emp).await;
+    }
+    let register = u
+        .post(
+            &p("payroll/import"),
+            json!({"month":"2026-04","rows":[
+                {"person_id":"611","basic":"10000","employer_costs":"583"},
+                {"person_id":"612","basic":"10000","deductions":"900","employer_costs":"1500"}
+            ]}),
+        )
+        .await;
+    u.b.approve_payroll(&p(&format!("payroll/runs/{}", id(&register["run"])))).await;
+    // The provider includes contributions. Only 2025 is still due, at the pre-scheme wage.
+    let g = u.get(&p("payroll/gratuity?as_of=2026-04-30")).await;
+    assert_eq!(d(&g["total_entitlement"]), dec("6300"));
+    assert_eq!(d(&g["total_provision"]), dec("6300"));
+    let t = check_books(&mut u, &base, "2026-04-30", "Imported contributions", Expect::default()).await;
+    assert_eq!(t.get("2300"), dec("-6300"));
+    assert_eq!(t.get("2500"), dec("-2083"));
+    for account in ["2310", "2320"] {
+        assert_eq!(t.get(account), Decimal::ZERO);
+    }
+}
+
+#[tokio::test]
 async fn final_salary_carries_its_share_of_the_months_pension() {
     let Some(co) = Co::start(
         "Fatima Al Hashemi",

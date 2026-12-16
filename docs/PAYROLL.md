@@ -482,6 +482,11 @@ the external payroll system before importing. Other employees and months remain 
 The register's deductions and employer costs are aggregate amounts, including any external pension
 contributions. Saving edits to an imported draft keeps those amounts without calculating local pension or
 savings-scheme contributions on top. The aggregate alone cannot identify individual fund contributions.
+At approval the service history still records when a pension replaced gratuity or a savings scheme
+started. For the [alternative scheme](https://uaelegislation.gov.ae/en/legislations/2309) the provision
+keeps only the gratuity earned before enrolment, valued at that date's basic wage (Cabinet Resolution
+96/2023 Art. 5(3)). For example, an employee who joined on 1 January 2025 and enrolled on 1 January 2026
+at AED 9,000 basic keeps AED 6,300 of gratuity even if imported pay rises to AED 10,000.
 
 A gratuity accrual column is not imported. Fiscenvo calculates its own end-of-service provision from
 the contractual basic pay (see below), and booking the provider's figure as well would double it. If

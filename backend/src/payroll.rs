@@ -108,6 +108,9 @@ pub(crate) struct ServiceDates {
     joining: Date,
     end: Option<Date>,
     insured_from: Option<Date>,
+    /// A register reports the aggregate cost, but gratuity still stops at enrolment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    savings: Option<(Date, Option<Decimal>)>,
 }
 
 impl ServiceDates {
@@ -122,6 +125,7 @@ impl EmployeeData {
             joining: v::parse_date(&self.joining_date)?,
             end: self.end_date.as_deref().and_then(v::parse_date),
             insured_from: self.pension.as_ref().filter(|p| !p.gratuity).and_then(|p| v::parse_date(&p.registered_on)),
+            savings: self.eos.as_ref().map(|s| (s.from(), s.basic)),
         })
     }
 
@@ -401,6 +405,15 @@ impl RunLine {
         let start = v::parse_date(&self.start).expect("validated run line");
         let end = v::parse_date(&self.end).expect("validated run line");
         (start, end)
+    }
+
+    /// Service cutoff and basic wage at enrolment, including externally paid contributions
+    /// (Cabinet Resolution 96/2023 Art. 5(3)). Read only the terms sealed with this line.
+    fn savings(&self) -> Option<(Date, Option<Decimal>)> {
+        if let Some(s) = &self.scheme {
+            return Some((v::parse_date(&s.from).expect("validated scheme"), s.basic));
+        }
+        self.service?.savings.filter(|(from, _)| *from <= self.period().1)
     }
 
     pub fn days(&self) -> u32 {
@@ -1079,7 +1092,7 @@ async fn update_settings(
 /// Unpaid leave days of a line, which are not gratuity service (Decree-Law 33/2021 Art. 51(4)); none count while a
 /// pension or a savings scheme covers the employee, whose service for gratuity has ended (`service_end`).
 fn not_service(l: &RunLine) -> u32 {
-    if covered(l) || l.scheme.is_some() { 0 } else { l.leave_days }
+    if covered(l) || l.savings().is_some() { 0 } else { l.leave_days }
 }
 
 /// The last day of gratuity service up to `until` with a savings scheme too: the day before the scheme started
@@ -1138,6 +1151,7 @@ fn salary_period(e: &Employee, runs: &[Run], start: Date, end: Date) -> Option<(
 /// A line of an employee a pension insures instead of gratuity.
 fn covered(l: &RunLine) -> bool {
     l.pension.as_ref().is_some_and(|p| !p.gratuity)
+        || l.service.and_then(|s| s.insured_from).is_some_and(|from| from <= l.period().1)
 }
 
 /// The approved or paid final settlement of an employee: their gratuity is paid, the provision released.
