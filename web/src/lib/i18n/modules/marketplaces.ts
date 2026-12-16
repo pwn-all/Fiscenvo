@@ -75,7 +75,7 @@ export const en = {
 	'mkt.fee_invoice': 'Number of the marketplace’s tax invoice for these fees',
 	'mkt.fee_invoice_hint': 'Input VAT on the fees is recovered only with this tax invoice (VAT Decree-Law Art. 55(1)). Without it the VAT is part of the cost; add the number to the expense when the invoice arrives.',
 	'mkt.orders_invoiced': 'Each order is already an invoice in Fiscenvo',
-	'mkt.orders_invoiced_hint': 'Then only the fees and the payout are booked, and the order money pays those invoices, found by order number. Otherwise each month’s sales are recorded as one summary simplified tax invoice and the refunds as one credit note.',
+	'mkt.orders_invoiced_hint': 'Only unique order references such as “Amazon.ae order ABC-123” or “noon order N-1” identify an AED invoice for payment. Otherwise each month’s sales are recorded as one summary simplified tax invoice and the refunds as one credit note.',
 	'mkt.plugin_on': 'The Amazon.ae plugin books your orders as invoices, so this stays on and nothing is booked twice.',
 	'mkt.payouts': 'Payouts to your bank',
 	'mkt.payouts_hint': 'Each payout is suggested in bank reconciliation when the money arrives.',

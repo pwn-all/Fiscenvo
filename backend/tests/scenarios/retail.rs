@@ -290,6 +290,48 @@ async fn pending_cash_returns_reserve_the_points_they_withdraw() {
     assert_eq!(t.get("2400"), Decimal::ZERO);
 }
 
+async fn marketplace_sale(u: &mut User, base: &str, buyer: &Value, notes: &str) -> String {
+    let path = format!("{base}/invoices");
+    let draft = u.post(&path,json!({"customer_id":buyer, "issue_date":"2026-03-01", "notes":notes,
+        "lines":[{"description":"Delivery","quantity":"1","item_type":"S","unit_code":"C62","unit_price":"100","tax_category":"S"}]})).await;
+    let url = format!("{path}/{}", id(&draft));
+    u.post(&format!("{url}/issue"), json!({})).await;
+    url
+}
+
+#[tokio::test]
+async fn order_money_follows_only_a_unique_marketplace_order() {
+    let Some((mut co, _, cart)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let buyer = &cart["customer_id"];
+    let right = marketplace_sale(u, &base, buyer, "Amazon.ae order ABC-123 (id ABC-123).").await;
+    let unrelated = marketplace_sale(u, &base, buyer, "Reference ABC-123").await;
+    let other = marketplace_sale(u, &base, buyer, "noon order ABC-123").await;
+    let one = marketplace_sale(u, &base, buyer, "Amazon.ae order XY-789").await;
+    let two = marketplace_sale(u, &base, buyer, "Amazon.ae order XY-789").await;
+    let import = u
+        .post(
+            &format!("{base}/marketplaces/import"),
+            json!({
+                "marketplace":"amazon","orders_invoiced":true,"reference":"AA1",
+                "rows":[{"date":"2026-03-03","kind":"sale","order":"ABC-123","amount":"105"},
+                        {"date":"2026-03-03","kind":"sale","order":"XY-789","amount":"105"}],
+                "payouts":[{"date":"2026-03-04","amount":"210"}]
+            }),
+        )
+        .await;
+    assert_eq!(u.get(&right).await["payment_status"], "paid");
+    for path in [unrelated, other, one, two] {
+        assert!(u.get(&path).await["payments"].as_array().unwrap().is_empty());
+    }
+    let s = &import["settlement"];
+    assert_eq!(s["payments"], 1);
+    assert_eq!(d(&s["unbooked"]), dec("105"));
+    let tb = check_books(u, &base, "2026-03-31", "Matched marketplace orders", Expect::default()).await;
+    assert_eq!(tb.get("1160"), dec("105"));
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];

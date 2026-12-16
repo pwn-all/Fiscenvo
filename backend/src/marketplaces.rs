@@ -334,15 +334,53 @@ fn overlaps(a: (&str, &str), b: (&str, &str)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
-/// Words of a document's notes and references, to find an order's invoice by its number.
-fn order_tokens(i: &InvoiceInput) -> Vec<String> {
-    let text = [i.notes.as_deref(), i.purchase_order.as_deref(), i.buyer_reference.as_deref()];
-    text.into_iter()
-        .flatten()
-        .flat_map(|t| t.split_whitespace())
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_uppercase())
-        .filter(|w| w.len() >= 3)
-        .collect()
+/// One explicit marketplace/order reference per line. The Amazon integration writes
+/// "Amazon.ae order X (id X).". A word in an unrelated memo does not identify a sale.
+fn order_links(marketplace: &str, input: &InvoiceInput) -> std::collections::BTreeSet<String> {
+    let market = label(marketplace).to_uppercase();
+    let mut links = std::collections::BTreeSet::new();
+    let fields = [&input.notes, &input.purchase_order, &input.buyer_reference];
+    for line in fields.into_iter().flatten().flat_map(|text| text.lines()) {
+        let line = line.trim().trim_end_matches('.').to_uppercase();
+        let Some(order) = line.strip_prefix(&market).and_then(|s| s.strip_prefix(" ORDER")) else { continue };
+        let single = order.strip_prefix(' ');
+        let Some(ids) = single.or_else(|| order.strip_prefix("S ")) else { continue };
+        let ids = if let Some((id, suffix)) = ids.split_once(" (ID ") {
+            if suffix.strip_suffix(')') != Some(id) {
+                continue;
+            }
+            id
+        } else {
+            ids
+        };
+        let list = ids.replace(" AND ", ",");
+        let ids: Vec<_> = list.split(',').map(str::trim).collect();
+        if (single.is_some() && ids.len() != 1)
+            || ids.iter().any(|id| {
+                id.is_empty() || !id.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+            })
+        {
+            continue;
+        }
+        links.extend(ids.into_iter().map(str::to_string));
+    }
+    links
+}
+
+fn order_invoices<'a>(
+    marketplace: &str,
+    docs: &'a [invoices::Stored],
+) -> HashMap<String, Option<&'a invoices::Stored>> {
+    let mut orders = HashMap::new();
+    for s in docs
+        .iter()
+        .filter(|s| s.issued() && s.kind == "invoice" && s.imported.is_none() && s.doc.input.currency == "AED")
+    {
+        for order in order_links(marketplace, &s.doc.input) {
+            orders.entry(order).and_modify(|candidate| *candidate = None).or_insert(Some(s));
+        }
+    }
+    orders
 }
 
 // ---------------------------------------------------------------------------
@@ -503,18 +541,12 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     let sales: Decimal = sums.months.values().map(|m| m.2).sum();
     let refunds: Decimal = sums.months.values().map(|m| m.3).sum();
     if orders_mode {
-        // The order money pays each order's invoice, found by its number in the notes or references; the
-        // rest (orders without an open invoice here, refunds, money without an order number) stays in 1160.
-        let mut by_token: HashMap<String, &invoices::Stored> = HashMap::new();
-        for s in &customer_docs {
-            for t in order_tokens(&s.doc.input) {
-                by_token.entry(t).or_insert(s);
-            }
-        }
+        // Keep ambiguous orders in clearing. A second invoice never wins by sort order.
+        let orders = order_invoices(&req.marketplace, &customer_docs);
         // Per invoice, so an invoice for several orders gets all their money in one payment, capped at its due.
         let mut per_invoice: BTreeMap<Uuid, (&invoices::Stored, Vec<&str>, Decimal)> = BTreeMap::new();
         for (order, net) in sums.by_order.iter().filter(|(_, n)| **n > Decimal::ZERO) {
-            let Some(inv) = by_token.get(&order.to_uppercase()) else { continue };
+            let Some(Some(inv)) = orders.get(&order.to_uppercase()) else { continue };
             let e = per_invoice.entry(inv.id).or_insert((inv, Vec::new(), Decimal::ZERO));
             e.1.push(order);
             e.2 += *net;
@@ -780,7 +812,17 @@ fn document_input(s: &Settlement, step: &Step, customer: Uuid, registered: bool)
     }
 }
 
-async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, customer: Option<Uuid>) -> AppResult<()> {
+async fn run(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    s: &mut Settlement,
+    customer: Option<Uuid>,
+    resume: bool,
+) -> AppResult<()> {
+    // An interrupted plan may predate a second invoice for an order, or the explicit reference format.
+    let docs = if resume && s.orders_mode { invoices::load_all(st, ctx).await? } else { Vec::new() };
+    let current = order_invoices(&s.marketplace, &docs);
     let registered = ctx.profile(&st.db).await?.vat_registered;
     let reference = payment_reference(s, id);
     let ours = |p: &invoices::Payment| p.method == METHOD && p.reference.as_deref() == Some(reference.as_str());
@@ -848,7 +890,13 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                 let doc = step.id.expect("planned with its invoice");
                 let d = invoices::load(st, ctx, doc).await?;
                 let amount = step.amount.min(d.doc.totals().due);
-                if d.issued() && amount > Decimal::ZERO && !d.doc.payments.iter().any(ours) {
+                let linked = !resume
+                    || step.order.as_deref().is_some_and(|orders| {
+                        orders.split(", ").all(|order| {
+                            current.get(&order.to_uppercase()).copied().flatten().is_some_and(|s| s.id == doc)
+                        })
+                    });
+                if linked && d.issued() && amount > Decimal::ZERO && !d.doc.payments.iter().any(ours) {
                     let pay = PaymentIn {
                         date: step.date.clone(),
                         amount,
@@ -1053,7 +1101,7 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppRes
             return Err(AppError::conflict("busy", "This report is being imported right now; reload in a moment"));
         }
     }
-    run(st, ctx, id, &mut data, customer).await?;
+    run(st, ctx, id, &mut data, customer, resume).await?;
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, ctx, id, &data, "booked").await?;
     tx.commit().await?;
@@ -1204,14 +1252,15 @@ mod tests {
     }
 
     #[test]
-    fn order_numbers_are_found_in_notes() {
+    fn order_references_are_scoped_to_the_marketplace() {
         let i = InvoiceInput {
             notes: Some("Amazon.ae order 171-1234567-7654321 (id 171-1234567-7654321).".into()),
-            purchase_order: Some("NAEH4001".into()),
+            purchase_order: Some("noon order NAEH4001".into()),
+            buyer_reference: Some("Reference 171-0000000-0000000".into()),
             ..Default::default()
         };
-        let t = order_tokens(&i);
-        assert!(t.contains(&"171-1234567-7654321".to_string()));
-        assert!(t.contains(&"NAEH4001".to_string()));
+        assert_eq!(order_links("amazon", &i), ["171-1234567-7654321".to_string()].into());
+        assert_eq!(order_links("noon", &i), ["NAEH4001".to_string()].into());
+        assert!(order_links("other", &i).is_empty());
     }
 }

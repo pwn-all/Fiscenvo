@@ -97,8 +97,10 @@ happens with the [Amazon.ae plugin](plugins/amazon.md) or with invoices entered 
 already an invoice in Fiscenvo* (remembered per marketplace) books **no sales or refunds**:
 
 - the money of each order **pays that order's invoice** (payment method `marketplace`, into 1160). The
-  invoice is found by its order number in the invoice's notes, purchase order or buyer reference (the
-  plugin writes it in the notes). Only invoices in AED are paid, as the report's money is AED. An invoice
+  order must identify exactly one AED invoice. Enter a line such as `Amazon.ae order ABC-123`,
+  `noon order NAEH4001` or `Marketplace order S-1` in the notes, purchase order or buyer reference.
+  The Amazon plugin already writes the reference. For several orders use `Amazon.ae orders A-1 and A-2`.
+  Unlabelled or ambiguous references leave the money in clearing for reconciliation. An invoice
   for several orders gets their money together, in one payment, up to what it still owes;
 - the money of orders without an open invoice here, refunds, and money without an order number stay in
   the clearing account, shown as *order money with no invoice here*.
