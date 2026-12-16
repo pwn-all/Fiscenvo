@@ -146,6 +146,8 @@ pub fn compute_doc(lines: &[Line], adjustments: &[Adjustment], payments: &[Payme
             let tax = round2(net * charged_rate(&l.tax_category) / HUNDRED);
             let margin_vat = if l.tax_category != MARGIN {
                 Decimal::ZERO
+            } else if !l.margin_credit.is_empty() {
+                l.margin_credit.iter().map(|p| p.vat).sum()
             } else if let Some(cost) = l.margin_cost {
                 margin_vat(net, Decimal::ONE, Some(cost))
             } else {
@@ -159,7 +161,11 @@ pub fn compute_doc(lines: &[Line], adjustments: &[Adjustment], payments: &[Payme
                 net_aed: aed(net),
                 tax_aed: aed(tax),
                 margin_vat,
-                margin_vat_aed: aed(margin_vat),
+                margin_vat_aed: if l.tax_category == MARGIN && !l.margin_credit.is_empty() {
+                    l.margin_credit.iter().map(|p| p.vat_aed).sum()
+                } else {
+                    aed(margin_vat)
+                },
             }
         })
         .collect();

@@ -1834,6 +1834,7 @@ mod tests {
             origin_country: None,
             margin_sources: Vec::new(),
             margin_cost: None,
+            margin_credit: Vec::new(),
             retention: false,
             retention_of: None,
             retention_rate: None,

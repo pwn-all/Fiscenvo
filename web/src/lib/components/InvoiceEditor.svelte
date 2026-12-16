@@ -949,7 +949,7 @@
 							{#if line.tax_category === 'N'}
 								<div class="field">
 									<label for="l{i}-cost">{t('mg.purchase_price')}</label>
-									<input id="l{i}-cost" bind:value={line.purchase_price} inputmode="decimal" dir="ltr" placeholder="0.00" title={t('mg.purchase_hint')} aria-invalid={!!lineErr(i, 'purchase_price')} />
+									<input id="l{i}-cost" readonly={isCredit} bind:value={line.purchase_price} inputmode="decimal" dir="ltr" placeholder="0.00" title={t('mg.purchase_hint')} aria-invalid={!!lineErr(i, 'purchase_price')} />
 									{#if lineErr(i, 'purchase_price')}<span class="err">{tc('v', lineErr(i, 'purchase_price'))}</span>{/if}
 								</div>
 							{:else}
@@ -1337,7 +1337,7 @@
 		<div class="card totals stack tight" aria-live="polite">
 			{#if flags[MARGIN]}
 				<!-- The buyer sees only the total (Executive Regulation Art. 29(7)); the VAT on the margin is ours to pay. -->
-				<div class="row between small"><span class="muted">{t('mg.vat')}</span><span class="num">{money(totals.margin_vat, inv.currency)}</span></div>
+				<div class="row between small"><span class="muted">{t('mg.vat')}</span><span class="num">{isCredit || inv.lines.some((l) => l.margin_sources?.length) ? t('mg.on_issue') : money(totals.margin_vat, inv.currency)}</span></div>
 				<hr class="divider detail" style="margin: 4px 0" />
 				<div class="row between total"><span>{t('p.total_margin')}</span><span class="num">{money(totals.tax_inclusive, inv.currency)}</span></div>
 			{:else}
@@ -1371,7 +1371,7 @@
 				{/if}
 			{/if}
 			{#if inv.currency !== 'AED'}
-				<div class="row between small"><span class="muted">{t('tot.aed_vat')}</span><span class="num">{money(flags[MARGIN] ? totals.margin_vat_aed : totals.tax_total_aed)}</span></div>
+				<div class="row between small"><span class="muted">{t('tot.aed_vat')}</span><span class="num">{flags[MARGIN] && (isCredit || inv.lines.some((l) => l.margin_sources?.length)) ? t('mg.on_issue') : money(flags[MARGIN] ? totals.margin_vat_aed : totals.tax_total_aed)}</span></div>
 				<div class="row between small"><span class="muted">{t('tot.aed_total')}</span><span class="num">{money(totals.tax_inclusive_aed)}</span></div>
 			{/if}
 			<button type="submit" class="btn primary block" style="margin-top: 8px" disabled={busy}>{busy ? t('common.loading') : mode === 'quote' ? t('sq.save') : mode === 'order' ? t('so.save') : mode === 'template' ? t('common.save') : t('ed.save_draft')}</button>

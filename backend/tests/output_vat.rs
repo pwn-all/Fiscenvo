@@ -1086,3 +1086,25 @@ async fn margin_cost_of_a_lot_is_shared_by_the_units_sold() {
         assert_eq!(l["margin_vat"], "250.00");
     }
 }
+
+#[tokio::test]
+async fn margin_price_credits_reverse_only_the_remaining_positive_margin() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let car = id(&b.ok("POST", &format!("{base}/expenses"), Some(margin_purchase("Used car", "42000"))).await);
+    let sold = issued(&mut b, &base, margin_sale(&buyer, "52500", json!([car]))).await;
+    assert_eq!(sold["totals"]["margin_vat"], "500.00");
+    for (discount, vat) in [("2100", "100.00"), ("10500", "400.00"), ("2100", "0.00")] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sold)), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["issue_date"] = json!("2026-03-21");
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+        note["lines"][0]["unit_price"] = json!(discount);
+        b.ok("PUT", &path, Some(note)).await;
+        let issued = b.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!(issued["totals"]["margin_vat"], vat);
+    }
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    assert_eq!(vat_box(&ret, "1b").1, "0.00");
+    assert_eq!(ret["vat_accounts"]["ok"], true);
+}

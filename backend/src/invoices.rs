@@ -46,6 +46,17 @@ pub const SELF_BILLING_CREDIT_PREFIX: &str = "SBCN-";
 // Model
 // ---------------------------------------------------------------------------
 
+/// The original goods, consideration and tax a margin credit reverses, frozen on issue.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct MarginPart {
+    pub sale: Uuid,
+    pub index: usize,
+    pub amount: Decimal,
+    pub qty: Decimal,
+    pub vat: Decimal,
+    pub vat_aed: Decimal,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Line {
@@ -115,6 +126,8 @@ pub struct Line {
     /// Total allocated cost in document currency, before rounding a unit price for display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub margin_cost: Option<Decimal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub margin_credit: Vec<MarginPart>,
     /// Retention left off this tax invoice (B151, `Retention::vat` "on_release"): quantity −1, what is withheld as the
     /// price, in one tax category. Set by the app from the invoice's `retention` (`normalize`); work certified all the
     /// same, so the ledger books it in retention receivable (1105), not as less revenue.
@@ -1748,6 +1761,7 @@ pub fn normalize(input: &mut InvoiceInput) {
             l.margin_sources.clear();
         }
         l.margin_cost = None;
+        l.margin_credit.clear();
         l.margin_sources.sort();
         l.margin_sources.dedup();
         crate::items::LotLine::normalize(&mut l.lots);

@@ -162,9 +162,7 @@ async fn margin_scheme_agent_and_self_billing_month() {
     assert_eq!(t.get("2050"), dec("-2100"), "what the buyer still owes is the insurer's");
 
     // --- Corrections: USD 1,000 off the Lexus (all of it margin) and AED 1,000 off the premium, credited ---
-    let lexus_cn =
-        credit(&mut hamad, &base, &id(&lexus), "2026-11-26", json!({ "unit_price": "1000", "purchase_price": "0" }))
-            .await;
+    let lexus_cn = credit(&mut hamad, &base, &id(&lexus), "2026-11-26", json!({ "unit_price": "1000" })).await;
     assert_eq!(d(&lexus_cn["totals"]["margin_vat"]), dec("47.62"), "1,000 × 5/105");
     let premium_cn = credit(&mut hamad, &base, &id(&premium), "2026-11-27", json!({ "unit_price": "1000" })).await;
     assert_eq!(premium_cn["principal_id"].as_str(), Some(insurer.as_str()), "a credit note keeps the principal");

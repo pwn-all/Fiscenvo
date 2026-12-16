@@ -57,6 +57,7 @@ type Balances = HashMap<Uuid, Balance>;
 fn allocate(note: &Stored, balances: &mut Balances) -> bool {
     let ids = references(note);
     let mut request = Balance::of(note);
+    let margin: Vec<_> = note.doc.input.lines.iter().flat_map(|l| &l.margin_credit).collect();
     for id in ids {
         let Some(sale) = balances.get_mut(&id) else { continue };
         let mut gross = Decimal::ZERO;
@@ -68,7 +69,17 @@ fn allocate(note: &Stored, balances: &mut Balances) -> bool {
             let money = matches!(key, Limit::Net(_) | Limit::Tax);
             let convert = money && sale.fx != request.fx;
             let asked = if convert { round2(*left * request.fx / sale.fx) } else { *left };
-            let taken = asked.min(*room);
+            let cap = if margin.is_empty() {
+                asked
+            } else {
+                let by_sale = margin.iter().filter(|p| p.sale == id);
+                match key {
+                    Limit::Net(_) => by_sale.map(|p| p.amount).sum(),
+                    Limit::VatAed(_) => by_sale.map(|p| p.vat_aed).sum(),
+                    _ => asked,
+                }
+            };
+            let taken = asked.min(*room).min(cap);
             *room -= taken;
             if money {
                 gross += taken;
@@ -94,6 +105,137 @@ fn history(docs: &[Stored], customer: Option<Uuid>) -> Balances {
     balances
 }
 
+/// One original margin line. Reducing the price leaves the purchase cost in place.
+/// Returning goods also removes the share of the cost belonging to the returned units.
+struct MarginLine<'a> {
+    sale: Uuid,
+    index: usize,
+    line: &'a Line,
+    price: Decimal,
+    units: Decimal,
+    cost: Decimal,
+}
+
+impl MarginLine<'_> {
+    fn vat(&self) -> Decimal {
+        let cost = round2(self.cost * (self.units / self.line.quantity));
+        calc::margin_vat(self.price, Decimal::ONE, Some(cost))
+    }
+}
+
+fn margin_lines(docs: &[Stored], customer: Option<Uuid>) -> Vec<MarginLine<'_>> {
+    let mut lines = Vec::new();
+    for s in docs
+        .iter()
+        .filter(|s| s.issued() && s.doc.input.customer_id == customer && s.doc.input.margin() && !s.doc.input.credit())
+    {
+        for (index, (line, lt)) in s.doc.input.lines.iter().zip(s.doc.totals().lines).enumerate() {
+            if line.quantity > Decimal::ZERO {
+                lines.push(MarginLine {
+                    sale: s.id,
+                    index,
+                    line,
+                    price: lt.net,
+                    units: line.quantity,
+                    cost: line
+                        .margin_cost
+                        .unwrap_or_else(|| round2(line.quantity * line.purchase_price.unwrap_or_default())),
+                });
+            }
+        }
+    }
+    lines
+}
+
+/// References are consumed in the same order as consideration. Prefer the actual item,
+/// then its description and position. A single-line invoice can have a renamed adjustment.
+fn margin_delta(s: &Stored, lines: &mut [MarginLine<'_>]) -> Option<Vec<Vec<MarginPart>>> {
+    let ids = references(s);
+    let returned = goods_move(&s.kind, &s.doc.input);
+    let fx = s.doc.fx();
+    let mut credits = Vec::new();
+    for (i, (l, lt)) in s.doc.input.lines.iter().zip(s.doc.totals().lines).enumerate() {
+        let mut parts = Vec::new();
+        let mut net = lt.net;
+        let mut units = if returned { l.quantity } else { Decimal::ZERO };
+        for id in &ids {
+            let mut candidates: Vec<_> =
+                lines.iter_mut().filter(|m| m.sale == *id && m.line.item_id == l.item_id).collect();
+            let single = candidates.len() == 1;
+            candidates.retain(|m| single || l.item_id.is_some() || m.line.description == l.description);
+            candidates.sort_by_key(|m| (m.line.description != l.description, m.index != i, m.index));
+            for m in candidates {
+                if m.units.is_zero() || (returned && units.is_zero()) || (!returned && net.is_zero()) {
+                    continue;
+                }
+                let qty = units.min(m.units);
+                let amount = if returned && qty < units { round2(net * (qty / units)) } else { net }.min(m.price);
+                let before = m.vat();
+                m.units -= qty;
+                m.price -= amount;
+                let after = m.vat();
+                let vat = before - after;
+                if vat < Decimal::ZERO {
+                    return None;
+                }
+                net -= amount;
+                units -= qty;
+                parts.push(MarginPart {
+                    sale: *id,
+                    index: m.index,
+                    amount,
+                    qty,
+                    vat,
+                    vat_aed: round2(before * fx) - round2(after * fx),
+                });
+            }
+        }
+        if net > Decimal::ZERO || units > Decimal::ZERO {
+            return None;
+        }
+        credits.push(parts);
+    }
+    Some(credits)
+}
+
+/// Apply earlier credits to the corresponding supplies. Keep the tax of existing credits
+/// unchanged, including notes written before the allocation was saved.
+fn price_margin_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
+    let mut lines = margin_lines(docs, s.doc.input.customer_id);
+    let mut prior: Vec<_> = docs
+        .iter()
+        .filter(|n| {
+            n.issued()
+                && n.doc.input.credit()
+                && n.doc.input.customer_id == s.doc.input.customer_id
+                && n.doc.input.margin()
+        })
+        .collect();
+    prior.sort_by_key(|n| (&n.doc.issued_at, n.created_at, n.id));
+    for n in prior {
+        if n.doc.input.lines.iter().all(|l| l.margin_credit.is_empty()) {
+            margin_delta(n, &mut lines);
+        } else {
+            for p in n.doc.input.lines.iter().flat_map(|l| &l.margin_credit) {
+                if let Some(m) = lines.iter_mut().find(|m| m.sale == p.sale && m.index == p.index) {
+                    m.price -= p.amount;
+                    m.units -= p.qty;
+                }
+            }
+        }
+    }
+    let parts = margin_delta(s, &mut lines).ok_or_else(|| {
+        AppError::conflict(
+            "credit_exceeds_original",
+            "Check the credited item, its price and the units still held by the buyer",
+        )
+    })?;
+    for (l, parts) in s.doc.input.lines.iter_mut().zip(parts) {
+        l.margin_credit = parts;
+    }
+    Ok(())
+}
+
 /// Called in the issuing transaction for ordinary, self-billed and buyer-issued notes.
 pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
     let ids = references(s);
@@ -111,6 +253,9 @@ pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut
     }
     if s.kind == "credit_note" {
         crate::retention::check_credit(s, &docs)?;
+    }
+    if s.doc.input.margin() {
+        price_margin_credit(s, &docs)?;
     }
     let mut balances = history(&docs, s.doc.input.customer_id);
     if !allocate(s, &mut balances) {

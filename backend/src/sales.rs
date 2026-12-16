@@ -861,6 +861,7 @@ pub(crate) fn for_customer(mut json: Value) -> Value {
     {
         line.remove("purchase_price");
         line.remove("margin_cost");
+        line.remove("margin_credit");
         line.remove("margin_sources");
     }
     if let Some(t) = o.get_mut("totals").and_then(Value::as_object_mut) {

@@ -694,6 +694,11 @@ name the same purchase, they share its cost in proportion to the units sold. The
 allocations so the cost is counted exactly once. Record separate purchases for lots sold on separate invoices.
 Lines without links keep the price typed.
 
+For a price reduction, keep the line description and item of the original goods. The app calculates the
+reduction in VAT on the remaining positive margin when you issue the credit. Earlier credits count even
+if unapplied. A return also removes the original cost of the units coming back. For example, on a car
+bought for AED 42,000 and sold for AED 52,500, a discount of AED 2,100 reverses AED 100 of the AED 500 VAT.
+
 The **stock book** Art. 29(6)(a) asks for is the register `margin`: every good bought for the scheme with its cost and
 its sale, or on hand, and the sales typed without a link. For goods bought from a person who is not registered, the
 purchase invoice Art. 29(6)(b) has the buyer issue (its name, address and TRN, the seller's name and address, the date,
