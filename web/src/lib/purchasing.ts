@@ -1,6 +1,44 @@
 // Purchase order and expense approval API types (backend/src/purchasing.rs).
-import type { Expense } from './types.ts';
+import { BLOCKED_CATEGORIES, type EmployeeBenefit, type Expense, type PurchaseLine } from './types.ts';
 import { decimalInput, parseDec } from './calc.ts';
+
+/** The document's tax fields mirror its first line. Each line keeps its own decisions. */
+export function editPurchaseLine(line: Partial<PurchaseLine> = {}) {
+	const category = line.category ?? 'other';
+	return {
+		description: line.description ?? '',
+		category,
+		treatment: line.treatment ?? 'standard',
+		net_amount: line.net_amount ?? '',
+		vat_amount: line.vat_amount ?? '',
+		recoverable_percent: line.recoverable_percent ?? (BLOCKED_CATEGORIES.includes(category) ? '0' : '100'),
+		customs: line.customs ?? 'reverse_charge',
+		account: line.account ?? '',
+		attribution: line.attribution ?? 'taxable',
+		deductibility: line.deductibility ?? '',
+		project_id: line.project_id ?? '',
+		benefit: { exception: 'none', ...(line.employee_benefit ?? {}) } as EmployeeBenefit,
+		dims: { ...(line.dims ?? {}) }
+	};
+}
+
+export function purchaseLineInput(line: ReturnType<typeof editPurchaseLine>): PurchaseLine {
+	return {
+		description: line.description.trim(),
+		category: line.category,
+		treatment: line.treatment,
+		net_amount: decimalInput(line.net_amount).trim(),
+		vat_amount: decimalInput(line.vat_amount).trim() || '0',
+		recoverable_percent: decimalInput(line.recoverable_percent).trim(),
+		customs: line.treatment === 'import_goods' ? line.customs : undefined,
+		account: line.account || null,
+		attribution: line.attribution,
+		deductibility: line.deductibility || null,
+		project_id: line.project_id || null,
+		employee_benefit: line.category === 'employee_benefits' ? line.benefit : undefined,
+		dims: line.dims
+	};
+}
 
 export function receiptQuantities(quantities: string[]) {
 	return quantities

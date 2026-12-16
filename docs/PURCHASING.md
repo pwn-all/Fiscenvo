@@ -224,6 +224,12 @@ and employee-benefit record. The document's net and VAT are their totals; its tr
 the first line. A purchase without lines (every one recorded before lines existed) is one line, its header, and a
 single line sent is stored as the header: one-line purchases post and report exactly as before.
 
+Editing the document preserves each line's VAT use, customs treatment, project, employee-benefit evidence
+and Corporate Tax selection. To repeat a decision explicitly, apply the first line's VAT use or Corporate Tax
+selection to all lines. VAT Decree-Law 8/2017 Art. 54 and Executive Regulation Arts. 53 and 55 distinguish
+recoverable uses and blocked input tax. Corporate Tax Decree-Law 47/2022 Arts. 32–33 cover restricted
+entertainment and non-deductible amounts.
+
 - **VAT return:** each line in its own box (9, 3 and 10, 6, margin goods), the boxes computed line by line
   (RD Appendix 8; Decree-Law Art. 55); checks such as `expense_vat_mismatch` look at each line.
 - **Ledger:** each line's cost on its account, input VAT (1300) and self-assessed VAT (2100) of every line;

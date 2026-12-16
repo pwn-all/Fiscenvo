@@ -1287,7 +1287,10 @@ return warns you when the TRN is missing.
 exempt one, imported services and zero-rated samples), choose **Split into lines** and give each line its
 description, category, VAT treatment, amounts and recoverable share, and, when your chart has your own expense
 accounts, the account. Each line goes to its own VAT return box, its own FTA Audit File line and its own account;
-the document is recorded once. **Back to one line** adds the lines up again.
+the document is recorded once. You can set VAT use, Corporate Tax treatment and project separately on each
+line. For example, two lines with AED 5 VAT each give AED 5 recoverable if one is fully taxable use and the
+other fully exempt use. To repeat the first line's VAT use or Corporate Tax selection, choose its **Apply**
+button. **Back to one line** adds up the amounts and keeps the first line's tax choices.
 
 **Received later.** If the tax invoice reached you after its date, enter **Tax invoice received on**: its VAT is
 recovered in the return of the day it arrived, even when its own date's return is already filed. To claim it in

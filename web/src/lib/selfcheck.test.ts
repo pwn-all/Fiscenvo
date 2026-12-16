@@ -6,7 +6,21 @@ import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, li
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
-import { receiptQuantities } from './purchasing.ts';
+import { editPurchaseLine, purchaseLineInput, receiptQuantities } from './purchasing.ts';
+
+test('Purchase edits keep each line’s VAT use, tax treatment and supporting details', () => {
+	const standard = { description: 'Printed material', category: 'office', treatment: 'standard', net_amount: '100', vat_amount: '5',
+		recoverable_percent: '100', attribution: 'taxable', deductibility: 'normal' } as const;
+	const exempt = { ...standard, category: 'employee_benefits', attribution: 'exempt', deductibility: 'fine_penalty',
+		employee_benefit: { exception: 'labour_law', policy_file: 'Terms' }, project_id: 'site', account: '7105', dims: { dept: 'east' } } as const;
+	const lines = [standard, exempt].map(editPurchaseLine);
+	const saved = lines.map(purchaseLineInput);
+	assert.deepEqual(saved.map((line) => line.attribution), ['taxable', 'exempt']);
+	assert.deepEqual(saved.map((line) => line.deductibility), ['normal', 'fine_penalty']);
+	assert.deepEqual(saved[1], { ...exempt, customs: undefined });
+	const goods = { ...standard, treatment: 'import_goods', customs: 'suspended', attribution: 'residual' } as const;
+	assert.equal(purchaseLineInput(editPurchaseLine(goods)).customs, 'suspended');
+});
 
 test('Receipt quantities leave cleared goods out of a delivery', () => {
 	assert.deepEqual(receiptQuantities(['', '0', '٠٫٠٠٠٠']), []);
