@@ -47,7 +47,7 @@
 			warn = bos.warn;
 			jurisdiction = cfg.jurisdiction || 'mainland';
 			// A change starts from the register in force: edit what moved rather than typing everyone again.
-			if (!asOf && list.people.length) rows = list.people.map((p) => ({ ...blank(), ...p.person, percent: String(p.person.percent), owners: (p.person.owners ?? []).map((o) => ({ ...blank(), ...o, percent: String(o.percent) })) }));
+			if (!asOf) rows = list.people.length ? list.people.map((p) => ({ ...blank(), ...p.person, percent: String(p.person.percent), owners: (p.person.owners ?? []).map((o) => ({ ...blank(), ...o, percent: String(o.percent) })) })) : [blank()];
 			error = '';
 		} catch (e) {
 			error = errorText(e);
@@ -88,8 +88,6 @@
 		try {
 			const next = await put<Saved>(`${base}/shareholders`, { effective_on: effective, people: rows.filter((r) => r.name.trim()).map(clean) });
 			saved = next;
-			owners = next.beneficial;
-			warn = next.warn;
 			toast(t('reg.save'));
 			await load();
 		} catch (err) {

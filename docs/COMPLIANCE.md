@@ -317,7 +317,7 @@ the losses continue against a register that shows a change of more than 50%, the
 `ct_register_ownership_changed` points at it), and a filed or approved return keeps its snapshot. Earlier periods that are not approved are worked out the same way, so a loss
 forfeited in one year is not carried into the next. A listed company (Article 39(3)) should not keep the register here
 for this purpose. A Tax Group member with no ownership figure is prefilled from the register (the direct holding of
-the parent's legal name); it is not forced to 95%. `GET /registers/related-parties` suggests holders of 50% or more as
+the parent’s legal name at `effective_from`, Corporate Tax Articles 40 and 41). A later transfer cannot qualify an earlier formation. Check the other conditions, including voting rights and entitlement to profits and net assets. `GET /registers/related-parties` suggests holders of 50% or more as
 related parties and connected persons; nothing is saved onto the transfer pricing profile.
 
 ### Review
@@ -425,7 +425,7 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET/PUT | `/registers/settings` | `{jurisdiction: "mainland"\|"difc"\|"adgm"\|"financial_free_zone"\|"government", retention_days?: 1825..36500}` | `{jurisdiction, retention_days}` |
-| GET | `/registers/shareholders?as_of=` | – | `{people: [{id, effective_on, ended_on, created_at, person}]}` (`as_of` absent: the latest register) |
+| GET | `/registers/shareholders?as_of=` | – | `{people: [{id, effective_on, ended_on, created_at, person}]}` (default `as_of` is today in the UAE) |
 | PUT | `/registers/shareholders` | `{effective_on, people: Person[]}` | `201 {effective_on, due_on, beneficial, warn, filing}` (`422 people: percent_total`) |
 | DELETE | `/registers/shareholders/:id` | – | `204` (`409 register_retained` within the retention period) |
 | GET | `/registers/beneficial?as_of=` | – | `{beneficial: [{name, percent, basis: "ownership"\|"control"\|"senior", complete, …personal fields of Person}], warn, as_of}` |

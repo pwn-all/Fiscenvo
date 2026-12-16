@@ -2276,7 +2276,8 @@ company wholly owned by government). Register rows cannot be deleted for five ye
 
 Open **Owner details** for each individual, including those who own shares through another company. Enter their
 nationality, birth date and place, residence or notice address, passport or ID number, country of issue and issue
-and expiry dates. Enter each change from its actual effective date. Check any missing or conflicting details and
+and expiry dates. Enter each change from its actual effective date. Future transfers appear only from that day. Choose **As of**
+to view the register on a different date. A Tax Group’s automatic holding uses its formation date. Check any missing or conflicting details and
 confirm ownership dates against the supporting records before filing. The PDF summarises the register. Use the
 spreadsheet for the full text and retain the evidence required by Cabinet Decision 109/2023, Articles 8 and 10.
 

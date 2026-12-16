@@ -392,16 +392,14 @@ async fn all_rows(st: &AppState, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<
     Ok(out)
 }
 
-/// On `day`: started and not yet ended. `None`: the rows that have not ended (the latest register).
-fn in_force(r: &Held, day: Option<Date>) -> bool {
-    match day {
-        Some(day) => r.effective_on <= day && r.ended_on.is_none_or(|end| end > day),
-        None => r.ended_on.is_none(),
-    }
+/// The date a replacement starts is the first day the previous holding no longer counts.
+fn in_force(r: &Held, day: Date) -> bool {
+    r.effective_on <= day && r.ended_on.is_none_or(|end| end > day)
 }
 
 async fn rows(st: &AppState, ctx: &CompanyCtx, kind: &str, as_of: Option<Date>) -> AppResult<Vec<Held>> {
-    Ok(all_rows(st, ctx, kind).await?.into_iter().filter(|r| in_force(r, as_of)).collect())
+    let day = as_of.unwrap_or_else(crate::invoices::today);
+    Ok(all_rows(st, ctx, kind).await?.into_iter().filter(|r| in_force(r, day)).collect())
 }
 
 fn person_json(r: &Held) -> Value {
@@ -715,10 +713,10 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
     Ok(crate::io::download(crate::io::XLSX_TYPE, format!("register-{stamp}.xlsx"), crate::io::xlsx(&sheets)))
 }
 
-/// A direct shareholder whose folded name is `name`, and the percent they hold on the current register.
-pub async fn held_by_name(st: &AppState, ctx: &CompanyCtx, name: &str) -> AppResult<Option<Decimal>> {
+/// Direct holding of the named parent at group formation (Corporate Tax Arts. 40–41).
+pub async fn held_by_name(st: &AppState, ctx: &CompanyCtx, name: &str, on: Date) -> AppResult<Option<Decimal>> {
     let want = key_of(name);
-    let people = rows(st, ctx, "shareholder", None).await?;
+    let people = rows(st, ctx, "shareholder", Some(on)).await?;
     let sum: Decimal = people.iter().filter(|r| key_of(&r.person.name) == want).map(|r| r.person.percent).sum();
     Ok((sum > Decimal::ZERO).then_some(sum))
 }
@@ -729,7 +727,7 @@ pub async fn held_by_name(st: &AppState, ctx: &CompanyCtx, name: &str) -> AppRes
 /// which defaults to losses continuing).
 pub async fn continuity_keep(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Option<bool>> {
     let all = all_rows(st, ctx, "shareholder").await?;
-    if !all.iter().any(|r| in_force(r, Some(from))) {
+    if !all.iter().any(|r| in_force(r, from)) {
         return Ok(None);
     }
     let mut days: Vec<Date> = all.iter().map(|r| r.effective_on).filter(|d| *d > from && *d <= to).collect();
@@ -738,7 +736,7 @@ pub async fn continuity_keep(st: &AppState, ctx: &CompanyCtx, from: Date, to: Da
     days.dedup();
     let snapshots: Vec<_> = days
         .iter()
-        .map(|d| holdings(&all.iter().filter(|r| in_force(r, Some(*d))).map(|r| r.person.clone()).collect::<Vec<_>>()))
+        .map(|d| holdings(&all.iter().filter(|r| in_force(r, *d)).map(|r| r.person.clone()).collect::<Vec<_>>()))
         .collect();
     Ok(Some(keeps_losses(continuity(&snapshots))))
 }

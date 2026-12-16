@@ -271,6 +271,19 @@ async fn registers_chain_history_boundaries_and_roles() {
     assert_eq!(names, ["K"]);
     let before = admin.ok("GET", &format!("{holders}?as_of=2026-05-19"), None).await;
     assert_eq!(before["people"].as_array().unwrap().len(), 3, "A, D and B Ltd until 20 May");
+    let tomorrow = fiscenvo::invoices::today().next_day().unwrap().to_string();
+    admin
+        .ok("PUT", &holders, Some(json!({"effective_on":tomorrow,"people":[person("New Owner","natural","100")]})))
+        .await;
+    let owners = format!("{base}/registers/beneficial");
+    assert_eq!(admin.ok("GET", &holders, None).await["people"][0]["person"]["name"], "محمد");
+    assert_eq!(admin.ok("GET", &owners, None).await["beneficial"][0]["name"], "محمد");
+    assert_eq!(
+        admin.ok("GET", &format!("{owners}?as_of={tomorrow}"), None).await["beneficial"][0]["name"],
+        "New Owner"
+    );
+    let (_, _, xlsx) = raw(&admin, &format!("{base}/registers/export?format=xlsx")).await;
+    assert!(!xlsx.windows(9).any(|w| w == b"New Owner"));
     // The records are kept at least five years (Art. 11(8)): a shorter retention is refused.
     let (status, _) = admin
         .call(
