@@ -372,7 +372,9 @@ that waited for its register while later sales were counted.
 - **Derived, never stored twice.** Points are frozen on the sale's till record (earned, redeemed, the value of a
   point then) and a customer's balance is worked out from its issued POS documents: sending the same sale again
   finds its receipt (as every sale's `client_id`), so it never earns twice. Points are used oldest first and expire
-  `expiry_months` after they were earned (none without it); `GET /pos/loyalty?customer=` gives the balance and its
+  `expiry_months` after they were earned. Each award keeps its own expiry, including no expiry.
+  For older awards without stored terms, the first settings change preserves the preceding expiry
+  policy. Removing or changing the policy affects only future awards. The request `GET /pos/loyalty?customer=` gives the balance and its
   worth for the till. A balance opens only the POS documents written since the last one counted: what the issued
   ones hold for loyalty is kept with the company's data, sealed with the company key (`pos_loyalty`, one checkpoint
   per company), moved on by the read that counts them (the sale's own transaction when a till redeems points) and
@@ -383,10 +385,13 @@ that waited for its register while later sales were counted.
   the ledger (the checkpoint then moves on at the next read).
 - **Refunds.** A refund takes back the points its share of the sale earned, never more than the sale earned less
   earlier refunds, nor more than the customer has left (points spent already stay spent). A sale to a named customer
-  can be refunded **as points** (`method: "loyalty"`): the amount comes back as points at the value of a point.
+  can be refunded **as points** (`method: "loyalty"`): the amount comes back as points at the current redemption value.
 - **Books** (both bases; IFRS 15.B39-B43): the value of points earned is a liability, deferred revenue in **2400**
   (Dr 4000 Sales / Cr 2400 on the sale's day); a points tender pays the invoice out of 2400 (`ledger::payment_account`
-  `loyalty`); points a refund takes back return their value to sales; points that expire unused become revenue on
+  `loyalty`). The ledger releases the carrying amount of the oldest points used, rounding the balance on
+  each lot to fils. When a change of value makes the tender differ from that amount, a separate entry on
+  the redemption date adjusts sales and deferred revenue for the difference. A refund withdrawing earned
+  points releases their carrying amount. Points that expire unused become revenue on
   the day they expire (breakage, IFRS 15.B46). The tax invoice shows the full price paid partly with points: VAT is on
   the full price (points are a means of payment the shop issued); a shop whose adviser treats redemption as a discount
   should not use the points tender. The Z report lists points as a tender of their own; expected cash is unchanged.

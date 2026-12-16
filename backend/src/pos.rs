@@ -84,6 +84,13 @@ pub struct Loyalty {
     pub expiry_months: Option<u32>,
 }
 
+/// An award keeps its expiry policy, including an explicit promise of no expiry. Awards that predate
+/// per-sale terms follow the policy in force immediately before the first settings change.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct LoyaltyTerms {
+    pub expiry_months: Option<u32>,
+}
+
 /// The document's payment means, from the UAE list: cash, else a card (54, credit card: the list has no bank card).
 fn document_means(card: bool) -> &'static str {
     if card { "54" } else { "10" }
@@ -117,6 +124,8 @@ pub struct PosSettings {
     /// Loyalty points, when the shop runs them (B155).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loyalty: Option<Loyalty>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_terms: Option<LoyaltyTerms>,
 }
 
 /// A register and the stock location it sells from (`None`: the default location, `inventory::location_for`).
@@ -165,6 +174,16 @@ impl PosSettings {
     }
 }
 
+impl PosSettings {
+    fn terms(&self) -> LoyaltyTerms {
+        LoyaltyTerms { expiry_months: self.loyalty.as_ref().and_then(|l| l.expiry_months) }
+    }
+
+    fn legacy_expiry(&self) -> Option<u32> {
+        self.legacy_terms.unwrap_or_else(|| self.terms()).expiry_months
+    }
+}
+
 impl Default for PosSettings {
     fn default() -> Self {
         Self {
@@ -177,6 +196,7 @@ impl Default for PosSettings {
             registers: Vec::new(),
             price_list_id: None,
             loyalty: None,
+            legacy_terms: None,
         }
     }
 }
@@ -517,6 +537,8 @@ pub struct SaleData {
     pub redeemed: Decimal,
     #[serde(skip_serializing_if = "Decimal::is_zero")]
     pub point_value: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terms: Option<LoyaltyTerms>,
 }
 
 /// Takings by tender and currency: physical amounts (cash net of change).
@@ -1043,6 +1065,9 @@ async fn put_settings(
     s.currencies = currencies;
     s.registers = registers;
     s.price_list_id = req.price_list_id;
+    if s.legacy_terms.is_none() && s.loyalty != req.loyalty {
+        s.legacy_terms = Some(s.terms());
+    }
     s.loyalty = req.loyalty;
     s.prefix = req.prefix;
     s.cashier_max_discount = req.cashier_max_discount;
@@ -2165,6 +2190,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         points,
         redeemed,
         point_value,
+        terms: (!points.is_zero() || !redeemed.is_zero()).then(|| settings.terms()),
         ..Default::default()
     };
     insert_pending(&mut tx, &ctx, id, &doc, session.id, None, &sale).await?;
@@ -2634,14 +2660,18 @@ async fn refund(
     // refund paid back as points gives them back.
     let settings = load_settings(&st, &ctx).await?;
     let sale_total = orig.doc.totals().tax_inclusive;
-    let value = match till.point_value.is_zero() {
-        true => settings.loyalty.as_ref().map_or(Decimal::ZERO, |l| l.value),
-        false => till.point_value,
-    };
     let back: Decimal = tenders.iter().filter(|t| t.method == "loyalty").map(|t| t.amount).sum();
-    if !back.is_zero() && (value.is_zero() || orig.doc.input.customer_id == settings.walk_in_customer_id) {
-        return Err(AppError::field("method", "invalid"));
-    }
+    let value = if back.is_zero() {
+        till.point_value
+    } else {
+        // A new award must be spendable for exactly the amount credited at today's redemption rate.
+        settings
+            .loyalty
+            .as_ref()
+            .filter(|_| orig.doc.input.customer_id != settings.walk_in_customer_id)
+            .ok_or_else(|| AppError::field("method", "invalid"))?
+            .value
+    };
     // Points already spent cannot come back: never more than the customer has left.
     let take_back = match (till.points > Decimal::ZERO && !sale_total.is_zero(), orig.doc.input.customer_id) {
         (true, Some(c)) => (till.points * total / sale_total)
@@ -2658,6 +2688,7 @@ async fn refund(
         points: -take_back.max(Decimal::ZERO),
         redeemed: if back.is_zero() { Decimal::ZERO } else { -(back / value).round_dp(4) },
         point_value: value,
+        terms: (!take_back.is_zero() || !back.is_zero()).then(|| settings.terms()),
         ..Default::default()
     };
     insert_pending(&mut tx, &ctx, cn, &doc, session.id, Some(id), &sale).await?;
@@ -3092,6 +3123,10 @@ pub struct PointsEvent {
     pub earned: Decimal,
     pub redeemed: Decimal,
     pub value: Decimal,
+    #[serde(default)]
+    pub terms: Option<LoyaltyTerms>,
+    #[serde(default)]
+    pub tender: Decimal,
 }
 
 /// A customer's points by date, oldest earned first used and first to expire (`expiry_months` after they were earned):
@@ -3101,38 +3136,62 @@ pub fn points(
     expiry_months: Option<u32>,
     today: time::Date,
 ) -> (Decimal, Vec<(time::Date, Decimal, Decimal)>) {
+    point_movements(events, expiry_months, today, |_, _| {})
+}
+
+/// Round the liability still outstanding on each lot, so even many partial redemptions release
+/// exactly the amount deferred. The ledger also needs the cost of the lots each document consumed.
+fn point_movements(
+    events: &[PointsEvent],
+    legacy_expiry: Option<u32>,
+    today: time::Date,
+    mut released: impl FnMut(&PointsEvent, Decimal),
+) -> (Decimal, Vec<(time::Date, Decimal, Decimal)>) {
     let mut events: Vec<&PointsEvent> = events.iter().collect();
-    // Stable: a day's events keep the order the till recorded them in (`points_events`), so points earned in the
-    // morning pay in the afternoon; ids (hashes of the till's sale) say nothing of time.
+    // Stable: a day's events keep the till's order. Sale ids say nothing of time.
     events.sort_by_key(|e| e.date);
-    // Lots: (earned on, points left, value of a point).
-    let mut lots: Vec<(time::Date, Decimal, Decimal)> = Vec::new();
+    struct Lot {
+        ends: Option<time::Date>,
+        left: Decimal,
+        value: Decimal,
+    }
+    let mut lots = Vec::new();
     let mut expired = Vec::new();
-    let expire = |lots: &mut Vec<(time::Date, Decimal, Decimal)>, expired: &mut Vec<_>, until: time::Date| {
-        let Some(months) = expiry_months else { return };
-        for lot in lots.iter_mut() {
-            let ends = crate::expenses::add_months(lot.0, months as i32);
-            if ends <= until && lot.1 > Decimal::ZERO {
-                expired.push((ends, lot.1, lot.2));
-                lot.1 = Decimal::ZERO;
+    let mut expire = |lots: &mut Vec<Lot>, until: time::Date| {
+        lots.retain(|lot| {
+            if lot.left.is_zero() {
+                return false;
             }
-        }
+            if let Some(ends) = lot.ends.filter(|day| *day <= until) {
+                expired.push((ends, lot.left, lot.value));
+                return false;
+            }
+            true
+        });
     };
     for e in events {
-        expire(&mut lots, &mut expired, e.date);
-        // Earned (and given back as points) add a lot; redeemed and taken back use the oldest first.
+        expire(&mut lots, e.date);
+        let months = e.terms.map_or(legacy_expiry, |t| t.expiry_months);
+        let ends = months.map(|m| crate::expenses::add_months(e.date, m as i32));
         for gained in [e.earned, -e.redeemed].into_iter().filter(|p| *p > Decimal::ZERO) {
-            lots.push((e.date, gained, e.value));
+            lots.push(Lot { ends, left: gained, value: e.value });
         }
         let mut used: Decimal = [-e.earned, e.redeemed].into_iter().filter(|p| *p > Decimal::ZERO).sum();
-        for lot in lots.iter_mut() {
-            let take = used.min(lot.1);
-            lot.1 -= take;
+        let mut cost = Decimal::ZERO;
+        for lot in &mut lots {
+            if used.is_zero() {
+                break;
+            }
+            let take = used.min(lot.left);
+            let before = round2(lot.left * lot.value);
+            lot.left -= take;
             used -= take;
+            cost += before - round2(lot.left * lot.value);
         }
+        released(e, cost);
     }
-    expire(&mut lots, &mut expired, today);
-    (lots.iter().map(|l| l.1).sum(), expired)
+    expire(&mut lots, today);
+    (lots.iter().map(|l| l.left).sum(), expired)
 }
 
 /// One counted POS document's loyalty movement: its customer, when the till wrote it (`pos_sales.created_at`) and what
@@ -3242,8 +3301,15 @@ async fn points_events(
                 if let (Some(customer), Some(date)) =
                     (doc.input.customer_id, crate::validate::parse_date(&doc.input.issue_date))
                 {
-                    let event =
-                        PointsEvent { id, date, earned: sale.points, redeemed: sale.redeemed, value: sale.point_value };
+                    let event = PointsEvent {
+                        id,
+                        date,
+                        earned: sale.points,
+                        redeemed: sale.redeemed,
+                        value: sale.point_value,
+                        terms: sale.terms,
+                        tender: sale.tenders.iter().filter(|t| t.method == "loyalty").map(|t| t.amount).sum(),
+                    };
                     counted = Some(Movement { customer, at: r.get("created_at"), event });
                 }
             }
@@ -3299,16 +3365,15 @@ async fn points_events(
     Ok(out)
 }
 
-/// A customer's points left today (`409`-free: zero without loyalty).
+/// Outstanding awards, including points a refund can still withdraw while new awards are disabled.
 async fn points_left(
     db: &mut PgConnection,
     ctx: &CompanyCtx,
     settings: &PosSettings,
     customer: Uuid,
 ) -> AppResult<Decimal> {
-    let Some(l) = &settings.loyalty else { return Ok(Decimal::ZERO) };
     let events = points_events(db, ctx, true).await?.remove(&customer).unwrap_or_default();
-    Ok(points(&events, l.expiry_months, crate::invoices::today()).0)
+    Ok(points(&events, settings.legacy_expiry(), crate::invoices::today()).0)
 }
 
 #[derive(Deserialize, Default)]
@@ -3352,12 +3417,20 @@ async fn loyalty_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Post
     };
     let mut out = Vec::new();
     for (customer, list) in &events {
-        for e in list.iter().filter(|e| !e.earned.is_zero()) {
-            let memo = if e.earned > Decimal::ZERO { "Loyalty points earned" } else { "Loyalty points taken back" };
-            out.push(entry(e.date, e.id, memo, round2(e.earned * e.value)));
-        }
-        let months = settings.loyalty.as_ref().and_then(|l| l.expiry_months);
-        for (date, pts, value) in points(list, months, crate::invoices::today()).1 {
+        let (_, expired) = point_movements(list, settings.legacy_expiry(), crate::invoices::today(), |e, cost| {
+            // Previous documents keep the entries originally recognised for them.
+            if !e.earned.is_zero() {
+                let award = e.earned > Decimal::ZERO;
+                let memo = if award { "Loyalty points earned" } else { "Loyalty points taken back" };
+                let amount = if award || e.terms.is_none() { round2(e.earned * e.value) } else { -cost };
+                out.push(entry(e.date, e.id, memo, amount));
+            }
+            if e.terms.is_some() && e.redeemed > Decimal::ZERO && e.tender != cost {
+                // The tender debits 2400 at face value. Release only the FIFO carrying amount.
+                out.push(entry(e.date, e.id, "Loyalty redemption remeasurement", e.tender - cost));
+            }
+        });
+        for (date, pts, value) in expired {
             out.push(entry(date, *customer, "Loyalty points expired", -round2(pts * value)));
         }
     }
@@ -3414,6 +3487,8 @@ mod tests {
             earned: earned.parse().unwrap(),
             redeemed: redeemed.parse().unwrap(),
             value: Decimal::new(5, 2),
+            terms: None,
+            tender: Decimal::ZERO,
         };
         let d = |s: &str| s.parse::<Decimal>().unwrap();
         // 100 earned in January, 50 in March; 120 redeemed in April use January's 100 and 20 of March's.

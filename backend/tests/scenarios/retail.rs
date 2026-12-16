@@ -214,6 +214,38 @@ async fn foreign_returns_cannot_be_paid_in_dirham_points() {
     assert_eq!(d(&back["tenders"][0]["amount"]), d(&paid["document"]["totals"]["tax_inclusive"]));
 }
 
+async fn points_shop(earn: &str) -> Option<(Co, Value, String, Value)> {
+    let (mut co, _, sale) = shop().await?;
+    let settings = json!({"prefix":"POS-","cashier_max_discount":"0","cashier_refunds":true,
+        "loyalty":{"earn":earn,"value":"0.05","expiry_months":12}});
+    let url = co.p("pos/settings");
+    co.owner.put(&url, settings.clone()).await;
+    let points = co.p(&format!("pos/loyalty?customer={}", sale["customer_id"].as_str().unwrap()));
+    Some((co, sale, points, settings))
+}
+
+#[tokio::test]
+async fn points_spent_at_a_new_rate_release_the_carrying_amount() {
+    let Some((mut co, mut order, points, mut settings)) = points_shop("1").await else { return };
+    let base = co.base.clone();
+    let sales = co.p("pos/sales");
+    let u = &mut co.owner;
+    u.post(&sales, order.clone()).await;
+    let day = today().to_string();
+    let before =
+        check_books(u, &base, &day, "Earned at five fils", Expect { deposits: false, ..Default::default() }).await;
+    assert_eq!(before.get("2400"), dec("-5.25"));
+    settings["loyalty"]["value"] = json!("0.10");
+    u.put(&format!("{base}/pos/settings"), settings).await;
+    order["client_id"] = json!(uuid::Uuid::now_v7());
+    order["payments"] = json!([{"method":"loyalty","amount":"10.50"},{"method":"cash","amount":"94.50"}]);
+    u.post(&sales, order).await;
+    assert_eq!(d(&u.get(&points).await["points"]), dec("94"));
+    let after =
+        check_books(u, &base, &day, "Spent at ten fils", Expect { deposits: false, ..Default::default() }).await;
+    assert_eq!(after.get("2400"), dec("-9.40"), "only the 94 newly issued points remain");
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];
