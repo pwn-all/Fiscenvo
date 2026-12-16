@@ -267,14 +267,18 @@ Ask a member, a contact (customer or supplier) or anyone with a name and an emai
 document by a deadline. The upload link takes up to 10 files (the same types and size as uploads); each file
 is encrypted in the uploader's browser and becomes a file in the chosen folder at the next member visit,
 linked to the contact asked and to any records named on the request, *uploaded by "name (upload link)"*. A
-file the app does not accept is dropped then (audited as `file.request_upload_refused`). Trashing the folder
+file the app does not accept is dropped then (audited as `file.request_upload_refused`). Only the
+first retained file marks the request received. If the entire submission is refused, the request
+stays open for reminders and the recipient can try again with a fresh upload allowance. On upgrade, an
+active request marked received reopens only if no uploads are pending and the audit log confirms that
+every upload was refused. Requests with incomplete histories keep their existing status. Trashing the folder
 revokes the request; what arrived before lands at the top level, unless the folder (or one above it) was
 restricted to an area or to members: then it waits for the folder to be restored, and goes with it when the
 trash is purged.
 
 - **Email**: optional when creating; the link is always shown to copy.
 - **Reminders**: when the link was emailed, a reminder goes out when the deadline is two days away or past and
-  nothing arrived, at most every three days, during the company's automation (a member opening the app, or
+  no file has been accepted, at most every three days, during the company's automation (a member opening the app, or
   `POST /automation/run`): the server holds no company key otherwise, and the address is sealed.
 - **The bell**: a member asked for a document sees it with its upload link; the member who asked sees their
   overdue requests and the requests and signatures answered in the last 7 days

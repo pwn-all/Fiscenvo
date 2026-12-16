@@ -98,6 +98,41 @@ fn sid(v: &Value) -> String {
 }
 
 #[tokio::test]
+async fn only_proven_unfulfilled_requests_reopen_on_upgrade() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    // In order: all refused, incomplete log, accepted file, queued upload, revoked link, different company.
+    sqlx::raw_sql(
+        r#"
+        CREATE TEMP TABLE file_links (
+            id int, company_id int, kind text DEFAULT 'request', status text DEFAULT 'received',
+            uses int, done_at timestamptz DEFAULT now(), revoked_at timestamptz, expires_at timestamptz
+        ) ON COMMIT DROP;
+        CREATE TEMP TABLE file_link_items(link_id int, incoming bool) ON COMMIT DROP;
+        CREATE TEMP TABLE audit_log (company_id int, action text, details jsonb) ON COMMIT DROP;
+        INSERT INTO file_links (id,company_id,uses) VALUES (1,1,1),(2,1,2),(3,1,1),(4,1,1),(5,1,1),(6,2,1);
+        UPDATE file_links SET revoked_at=now() WHERE id=5;
+        INSERT INTO audit_log
+            SELECT 1, 'file.request_upload_refused', jsonb_build_object('link_id', id) FROM file_links;
+        INSERT INTO audit_log VALUES (1, 'file.received', '{"link_id":"3"}');
+        INSERT INTO file_link_items VALUES (4,true);
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0584_reopen_rejected_requests.sql")).execute(&mut *tx).await.unwrap();
+    let opened: Vec<i32> =
+        sqlx::query_scalar("SELECT id FROM file_links WHERE status='open' AND done_at IS NULL AND uses=0 ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(opened, [1]);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
 async fn files_workspace() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
@@ -585,6 +620,21 @@ async fn files_workspace() {
         (Some("Trade licence 2027"), Some("Oasis Retail"))
     );
     let aad = format!("files-link-upload:{}", rl.id);
+    // Receiving an envelope does not mean the requested file passed acceptance.
+    let rejected = br#"{"name":"licence.pdf"}
+%PDF-1.7
+<< /Names << /EmbeddedFiles 3 0 R >> >>
+%%EOF"#;
+    let (status, _) =
+        public(&mut visitor, "POST", &format!("{rpath}/upload"), &rl.proof, None, Some(seal(&rl, &aad, rejected)))
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    let links = ceo.ok("GET", &at("files/links"), None).await;
+    let pending = links.as_array().unwrap().iter().find(|x| x["id"] == to_oasis["id"]).unwrap();
+    assert_eq!(pending["status"], "open");
+    assert!(pending["done_at"].is_null());
+    sqlx::query("UPDATE file_links SET reminded_at=NULL WHERE id=$1::uuid").bind(&rl.id).execute(&db).await.unwrap();
+    assert_eq!(ceo.ok("POST", &at("automation/run"), None).await["files"]["reminded"], 1);
     let mut good = b"{\"name\":\"licence.png\"}\n".to_vec();
     good.extend_from_slice(PNG);
     let (status, up) =
@@ -619,7 +669,7 @@ async fn files_workspace() {
     .fetch_one(&db)
     .await
     .unwrap();
-    assert_eq!(refused, 2, "the executable and the active PDF");
+    assert_eq!(refused, 3, "the attachment, executable and active PDF");
     let mine = ceo.ok("GET", &at("files/links"), None).await;
     let req = mine.as_array().unwrap().iter().find(|x| x["id"] == to_oasis["id"]).unwrap();
     assert_eq!(

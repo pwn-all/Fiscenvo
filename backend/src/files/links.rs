@@ -1012,9 +1012,20 @@ async fn receive(
     } else {
         None
     };
-    let (mut n, mut first) = (0, None);
+    let mut n = 0;
     for item in items {
         let mut tx = ctx.begin(&st.db).await?;
+        // Serialize acceptance with other uploads and visits. A receipt means we retained a file.
+        let Some(enc) =
+            sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM file_links WHERE id=$1 AND company_id=$2 FOR UPDATE")
+                .bind(id)
+                .bind(ctx.id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            break;
+        };
+        let mut current: LinkData = open_doc(&ctx.dek, "file_links", id, &enc)?;
         let Some(r) = sqlx::query("DELETE FROM file_link_items WHERE id = $1 RETURNING nonce, blob")
             .bind(item)
             .fetch_optional(&mut *tx)
@@ -1040,6 +1051,17 @@ async fn receive(
             None => false,
         };
         let Some((name, bytes, mime)) = parsed.filter(|_| clean) else {
+            if !current.fulfilled {
+                // A failed batch must not exhaust the link. This also reopens older requests
+                // provisionally marked received while the uploads awaited a member's visit.
+                sqlx::query(
+                    "UPDATE file_links SET status='open',done_at=NULL,uses=0 WHERE id=$1 AND \
+                   NOT EXISTS(SELECT 1 FROM file_link_items WHERE link_id=$1 AND incoming)",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
             ctx.audit(&st.db, "file.request_upload_refused", json!({ "link_id": id })).await;
             continue;
@@ -1057,40 +1079,23 @@ async fn receive(
         };
         let version = VersionData { filename: name, uploaded_by: by, signature: None };
         let fid = super::insert_in(&mut tx, ctx, folder, &file, &bytes, mime, &version).await?;
+        let first = !current.fulfilled;
+        if first {
+            current.fulfilled = true;
+            sqlx::query("UPDATE file_links SET status='received', done_at=now(), data=$2 WHERE id=$1")
+                .bind(id)
+                .bind(seal_doc(&ctx.dek, "file_links", id, &current))
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
+        if first {
+            crate::rules::emit(st, ctx.id, "file", fid, "request_fulfilled", &[], &[]).await;
+        }
         ctx.audit(&st.db, "file.received", json!({ "link_id": id, "file_id": fid, "mime": mime })).await;
-        first.get_or_insert(fid);
         n += 1;
     }
-    if let Some(file) = first {
-        fulfilled(st, ctx, id, file).await?;
-    }
     Ok(n)
-}
-
-/// A request is fulfilled once, by its first file, whatever arrives later: automation rules hear of it on
-/// that file (`request_fulfilled`). The link row is locked so two visits storing uploads at once announce it
-/// once.
-async fn fulfilled(st: &AppState, ctx: &CompanyCtx, id: Uuid, file: Uuid) -> AppResult<()> {
-    let mut tx = ctx.begin(&st.db).await?;
-    let enc: Vec<u8> = sqlx::query_scalar("SELECT data FROM file_links WHERE id = $1 AND company_id = $2 FOR UPDATE")
-        .bind(id)
-        .bind(ctx.id)
-        .fetch_one(&mut *tx)
-        .await?;
-    let mut d: LinkData = open_doc(&ctx.dek, "file_links", id, &enc)?;
-    if d.fulfilled {
-        return Ok(());
-    }
-    d.fulfilled = true;
-    sqlx::query("UPDATE file_links SET data = $2 WHERE id = $1")
-        .bind(id)
-        .bind(seal_doc(&ctx.dek, "file_links", id, &d))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    crate::rules::emit(st, ctx.id, "file", file, "request_fulfilled", &[], &[]).await;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1453,7 +1458,7 @@ async fn public_upload(
     let (nonce, data) = req.bytes(super::FILE_MAX + 1024)?;
     let mut tx = st.db.begin().await?;
     let uses: i32 = sqlx::query_scalar(
-        "UPDATE file_links SET uses = uses + 1, status = 'received', done_at = COALESCE(done_at, now()), last_used_at = now() \
+        "UPDATE file_links SET uses = uses + 1, last_used_at = now() \
          WHERE id = $1 AND uses < $2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) RETURNING uses",
     )
     .bind(id)
