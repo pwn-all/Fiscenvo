@@ -282,6 +282,62 @@ fn resign(parts: &[Vec<u8>], name: &str, edit: impl Fn(Vec<u8>) -> Vec<u8>) -> V
         .collect()
 }
 
+async fn backup_owner() -> Option<(sqlx::PgPool, Browser)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
+    b.register("Owner", &format!("restore-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    Some((db, b))
+}
+
+async fn new_company(b: &mut Browser, name: &str) -> String {
+    let c = b.ok("POST", "/api/companies", Some(json!({"profile":profile(name)}))).await;
+    format!("/api/companies/{}", c["company"]["id"].as_str().unwrap())
+}
+
+async fn sample_backup(b: &mut Browser) -> Vec<Vec<u8>> {
+    let base = new_company(b, "Falcon Trading LLC").await;
+    b.ok("GET", &format!("{base}/stock/locations"), None).await;
+    export(b, &base, 1).await.into_iter().map(|(_, b)| b).collect()
+}
+
+#[tokio::test]
+async fn restore_excludes_postings_and_invalidates_old_period_checks() {
+    let Some((db, mut ceo)) = backup_owner().await else { return };
+    let parts = sample_backup(&mut ceo).await;
+    let target = new_company(&mut ceo, "Falcon Restored LLC").await;
+    ceo.ok("GET", &format!("{target}/stock/locations"), None).await;
+    // Pause just after the empty check. The company row must exclude a posting
+    // (FOR KEY SHARE), even if no invoice sequence or close date changes.
+    let dest: Uuid = target.rsplit('/').next().unwrap().parse().unwrap();
+    let seq = "SELECT filed_seq FROM companies WHERE id=$1";
+    let before: i64 = sqlx::query_scalar(seq).bind(dest).fetch_one(&db).await.unwrap();
+    let mut pause = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM stock_locations WHERE company_id=$1 FOR UPDATE")
+        .bind(dest)
+        .fetch_one(&mut *pause)
+        .await
+        .unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *pause).await.unwrap();
+    let probe = db.clone();
+    let posting = tokio::spawn(async move {
+        wait_behind(&probe, holder, 1).await;
+        let result =
+            sqlx::query("SELECT id FROM companies WHERE id=$1 FOR KEY SHARE NOWAIT").bind(dest).fetch_one(&probe).await;
+        pause.commit().await.unwrap();
+        matches!(result, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03"))
+    });
+    let done = restore(&mut ceo, &target, &parts, ZIP_PW, true).await;
+    assert_eq!(done["status"], "restored", "{done}");
+    let after: i64 = sqlx::query_scalar(seq).bind(dest).fetch_one(&db).await.unwrap();
+    assert_eq!(
+        (posting.await.unwrap(), after),
+        (true, before + 1),
+        "exclude new postings and invalidate earlier period checks"
+    );
+}
+
 #[tokio::test]
 async fn full_backup_round_trip() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {

@@ -166,7 +166,9 @@ A transfer due that day stays paid if an account recorded the payment. Earlier p
 Newer backups keep their own cutoff. The original purchase and any filed return stay intact
 (Cabinet Decision 74 of 2023, Arts. 2 and 4, accounting records and supporting documents).
 
-**Only into an empty company.** A restore never merges into a company in use: the server refuses with
+**Only into an empty company.** The final check and restore hold the same exclusive [company row lock](https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-ROWS)
+as filing a return. A posting checked against the earlier books must reload and retry, so it
+cannot change a restored filing (Cabinet Decision 74 of 2023, Articles 2 and 4). The server refuses with
 `company_not_empty` when the company has any record. So nothing in it is a duplicate of something already
 there, and every row of the backup comes back as it was, without the duplicate checks of manual entry and
 imports: two purchases with the same supplier and document number on different dates (a duplicate the user

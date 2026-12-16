@@ -980,9 +980,9 @@ async fn apply_rows(
         }
     }
 
-    let mut tx = ctx.begin(&st.db).await?;
-    // A second restore into the same company waits here, then finds it no longer empty.
-    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
+    // Restoring replaces the books and their filing locks. Exclude ordinary
+    // postings before checking emptiness, just as when filing a return.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     if !sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(tables::emptiness_sql()))
         .bind(ctx.id)
         .fetch_one(&mut *tx)
@@ -1132,6 +1132,8 @@ async fn apply_rows(
         }
         done += insert(&mut tx, table, &batch_cols, &mut batch).await?;
     }
+    // Invalidate every prior period check, even when the close date is unchanged.
+    sqlx::query("UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = $1").bind(ctx.id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(done)
 }

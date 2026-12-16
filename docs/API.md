@@ -2179,6 +2179,10 @@ type BackupJob = {
 };
 ```
 
+Restore takes an exclusive company lock before the final emptiness check. A posting that used
+the previous period locks may receive `409 period_locked`. Reload the restored books and
+check the posting date before retrying.
+
 A refused check or restore is audited as `data.import_refused` with its reason; a restore as `data.imported`
 (`format: "full"`, rows and files).
 
