@@ -141,7 +141,8 @@ An issued cheque must clear on its drawing account (`422 wrong_account`).
 session-only: `POST /payment-batches/:id/bank-send` (owner/admin, the owner's `bank_payments` switch, `{live,
 purpose?}`; API tokens need the `full` scope), `POST /payment-batches/:id/bank-status` and `POST
 /payment-batches/bill-inquiry` (accountant+), `GET /payment-batches/bank?account_id=` (accountant+). Automation
-also asks the bank about sent payments not asked for 15 minutes (statuses only).
+also asks the bank about sent payments not asked for 15 minutes (statuses only). A retry rechecks the
+outstanding instructions against the locked purchases and supplier details (`409 batch_changed`).
 
 ### Direct debits
 

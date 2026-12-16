@@ -1503,7 +1503,8 @@ and admins, instead of the file:
    someone opens the company). A **rejected** payment puts its bills back among the bills to pay; when the bank
    rejected every payment, bills a supplier's credit note covers are still settled by it. If the bank did not
    answer, the batch shows **Not confirmed**: check the status, or choose **Send again** (the bank never pays the
-   same instruction twice).
+   same instruction twice). A retry checks the remaining bills and supplier bank details again. If a bill
+   changed, check the batch and the bank's status before arranging a replacement payment.
 3. When the statement shows the payment, accept the bank line's suggestion as for a file.
 
 **Utility bills.** In **New payment batch**, choose **Utility bill through your bank**, pick the biller, enter your

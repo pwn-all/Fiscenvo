@@ -2268,7 +2268,14 @@ pub(crate) struct Payer {
 }
 
 pub(crate) async fn payer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Payer> {
-    let a = load_account(st, ctx, id).await.map_err(|_| AppError::field("account_id", "invalid"))?;
+    as_payer(load_account(st, ctx, id).await.map_err(|_| AppError::field("account_id", "invalid"))?)
+}
+
+pub(crate) async fn payer_locked(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<Payer> {
+    as_payer(lock_account(db, ctx, id).await?)
+}
+
+fn as_payer(a: AccountData) -> AppResult<Payer> {
     if a.card() || a.clearing() || a.cash() || a.archived {
         return Err(AppError::field("account_id", "invalid"));
     }

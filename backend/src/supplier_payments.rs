@@ -401,6 +401,12 @@ pub struct BankPayment {
     pub released: Vec<Item>,
 }
 
+impl BankPayment {
+    fn outstanding(&self) -> bool {
+        matches!(self.status.as_str(), "unknown" | "not_sent")
+    }
+}
+
 impl BankSend {
     /// The bank may hold or have paid something of it: no cancelling.
     pub fn live(&self) -> bool {
@@ -1570,15 +1576,21 @@ async fn debtor(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Debtor>
 /// fit several profiles) only while the batch's profile is the one that fits it. An edit since would pay the wrong amount
 /// or payee: cancel the batch and make a new one.
 async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> {
+    check_items(st, ctx, b, &b.data.items.iter().collect::<Vec<_>>()).await
+}
+
+async fn check_items(st: &AppState, ctx: &CompanyCtx, b: &Batch, items: &[&Item]) -> AppResult<()> {
+    let ids: Vec<Uuid> = items.iter().map(|i| i.expense_id).collect();
     let rows: HashMap<Uuid, StoredExpense> =
-        expenses::load_range(st, ctx, None, None).await?.into_iter().map(|e| (e.id, e)).collect();
+        expenses::load_ids(st, ctx, &ids).await?.into_iter().map(|e| (e.id, e)).collect();
     let profiles = suppliers::load_all(st, ctx).await?;
     // A utility bill is paid to its biller: only the bill itself must be unchanged.
     let by_biller = b.data.method == "biller";
-    let stale = b.data.items.iter().any(|i| {
+    let stale = items.iter().any(|i| {
         rows.get(&i.expense_id).is_none_or(|r| {
             let d = &r.data;
-            !i.pays(r, &b.data.currency)
+            open(r).is_none()
+                || !i.pays(r, &b.data.currency)
                 || (!by_biller
                     && d.supplier_id.is_none()
                     && suppliers::payee(&profiles, d.supplier_trn.as_deref(), &d.supplier_name).map(|p| p.id)
@@ -1990,10 +2002,7 @@ fn mode_changed() -> AppError {
 fn sendable(b: &Batch) -> bool {
     match &b.data.bank {
         None => b.status == "approved",
-        Some(s) => {
-            matches!(b.status.as_str(), "approved" | "sent")
-                && s.payments.iter().any(|p| matches!(p.status.as_str(), "unknown" | "not_sent"))
-        }
+        Some(s) => matches!(b.status.as_str(), "approved" | "sent") && s.payments.iter().any(BankPayment::outstanding),
     }
 }
 
@@ -2015,7 +2024,7 @@ fn instructions(b: &BatchData, s: &BankSend) -> Vec<Value> {
     let ts = transfers(&b.items);
     s.payments
         .iter()
-        .filter(|p| matches!(p.status.as_str(), "unknown" | "not_sent"))
+        .filter(|p| p.outstanding())
         .filter_map(|p| {
             let t = ts.iter().find(|t| t.first().end_to_end == p.end_to_end)?;
             let (i, amount) = (t.first(), format!("{:.2}", p.amount));
@@ -2125,18 +2134,43 @@ async fn send_locked(
     if b.data.bank.is_none() && file_downloaded(st, ctx, &b).await? {
         return Err(file_downloaded_error());
     }
+    // Hold the submitted amounts and beneficiaries through the write that
+    // records this attempt. Earlier transfers may already be settled.
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, ctx, &b).await?;
+    let items = match &b.data.bank {
+        Some(s) if s.provider != route.provider => return Err(no_route()),
+        Some(s) if s.sandbox != route.sandbox => return Err(mode_changed()),
+        Some(s) => {
+            let transfers = transfers(&b.data.items);
+            let mut items = Vec::new();
+            for payment in s.payments.iter().filter(|p| p.outstanding()) {
+                let t = transfers
+                    .iter()
+                    .find(|t| t.first().end_to_end == payment.end_to_end && t.amount == payment.amount)
+                    .ok_or_else(batch_changed)?;
+                items.extend_from_slice(&t.items);
+            }
+            items
+        }
+        None => b.data.items.iter().collect(),
+    };
+    let suppliers: Vec<Uuid> = items.iter().filter_map(|i| i.supplier_id).collect::<HashSet<_>>().into_iter().collect();
+    sqlx::query("SELECT id FROM suppliers WHERE company_id=$1 AND id=ANY($2) ORDER BY id FOR SHARE")
+        .bind(ctx.id)
+        .bind(&suppliers)
+        .fetch_all(&mut *tx)
+        .await?;
+    expenses::lock_rows(&mut tx, ctx, &items.iter().map(|i| i.expense_id).collect::<Vec<_>>()).await?;
+    check_items(st, ctx, &b, &items).await?;
+    for supplier in suppliers {
+        crate::sanctions::hold_supplier_confirmed(st, ctx, supplier).await?;
+    }
+    if crate::bank::payer_locked(&mut tx, ctx, b.account_id).await?.currency != b.data.currency {
+        return Err(AppError::conflict("batch_changed", "The paying account's currency changed"));
+    }
     match &mut b.data.bank {
         None => {
-            unchanged(st, ctx, &b).await?;
-            for supplier in b.data.items.iter().filter_map(|i| i.supplier_id).collect::<HashSet<_>>() {
-                crate::sanctions::hold_supplier_confirmed(st, ctx, supplier).await?;
-            }
-            if crate::bank::payer(st, ctx, b.account_id).await?.currency != b.data.currency {
-                return Err(AppError::conflict(
-                    "batch_changed",
-                    "The paying account's currency changed; cancel this batch",
-                ));
-            }
             let payments: Vec<BankPayment> = transfers(&b.data.items)
                 .iter()
                 .filter(|t| !t.amount.is_zero())
@@ -2163,13 +2197,8 @@ async fn send_locked(
                 payments,
             });
         }
-        // Sent again only where it was first sent: the same provider, the same sandbox or live.
-        Some(s) if s.provider != route.provider => return Err(no_route()),
-        Some(s) if s.sandbox != route.sandbox => return Err(mode_changed()),
         Some(s) => s.resend(now),
     }
-    let mut tx = ctx.begin(&st.db).await?;
-    lock(&mut tx, ctx, &b).await?;
     let status = b.status.clone();
     transition_tx(&mut tx, ctx, &mut b, &[status.as_str()], &status).await?;
     tx.commit().await?;
