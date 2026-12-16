@@ -234,7 +234,7 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
     let oct_id = id(&oct);
     assert_eq!(oct["lines"].as_array().unwrap().len(), 3);
     assert_eq!(d(&oct["totals"]["net"]), dec("36000"), "20,000 + 9,000 + 7,000 fixed pay");
-    fatima.post(&p(&format!("payroll/runs/{oct_id}/approve")), json!({})).await;
+    fatima.b.approve_payroll(&p(&format!("payroll/runs/{oct_id}"))).await;
     let sif = fatima.get(&p(&format!("payroll/runs/{oct_id}/sif"))).await;
     let content = sif["content"].as_str().unwrap();
     assert_eq!(content.lines().filter(|l| l.starts_with("EDR,")).count(), 3, "{content}");
@@ -261,6 +261,22 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
         (Some(true), Decimal::ZERO),
         "pension instead"
     );
+
+    let profile = p(&format!("people/{rajesh}"));
+    let original = khalid.get(&profile).await;
+    let mut correction = original.clone();
+    correction["joining_date"] = json!("2023-02-01");
+    khalid.put(&profile, correction).await;
+    let after = check_books(
+        &mut fatima,
+        &base,
+        &now,
+        "HR service correction",
+        Expect { payroll_clear: true, ..Default::default() },
+    )
+    .await;
+    assert_eq!(after.get("2300"), t.get("2300"));
+    khalid.put(&profile, original).await;
 
     // The October statement: the WPS transfer is the payment the run recorded, so the line is kept, not posted again.
     let opening = dec("300000");
@@ -395,7 +411,7 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
     let requests = team["requests"].as_array().unwrap().clone();
     assert_eq!(requests.len(), 2, "{team}");
     for r in &requests {
-        khalid.post(&format!("{att}/shifts/{}/approve", id(r)), json!({})).await;
+        khalid.post(&format!("{att}/shifts/{}/approve", id(r)), json!({"request_at":r["request"]["at"]})).await;
     }
     let pending = team["leave"].as_array().unwrap().clone();
     assert_eq!(pending.len(), 1, "{team}");
@@ -469,7 +485,7 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
     assert_eq!(d(&line(&nov, &rajesh)["variable"]), dec("156.25"), "the attendance overtime stays");
     let nov_net = d(&nov["totals"]["net"]);
     assert_eq!(nov_net, dec("9156.25") + dec("3953.33") + dec("20000") + dec("4433.33"));
-    fatima.post(&p(&format!("payroll/runs/{nov_id}/approve")), json!({})).await;
+    fatima.b.approve_payroll(&p(&format!("payroll/runs/{nov_id}"))).await;
     let sif = fatima.get(&p(&format!("payroll/runs/{nov_id}/sif"))).await;
     let content = sif["content"].as_str().unwrap().to_string();
     let edr: Vec<Vec<&str>> =
@@ -698,10 +714,10 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     let receipt = json!({ "date": "2026-10-12", "supplier_name": "Dubai Taxi", "amount": "105", "vat_amount": "5",
                           "vat_document": "simplified", "category": "travel" });
     raj.post(&p(&format!("claims/{claim}/receipts")), receipt).await;
-    raj.post(&p(&format!("claims/{claim}/submit")), json!({})).await;
-    fatima.post(&p(&format!("claims/{claim}/approve")), json!({})).await;
+    let submitted = raj.post(&p(&format!("claims/{claim}/submit")), json!({})).await;
+    fatima.post(&p(&format!("claims/{claim}/approve")), json!({"updated_at":submitted["updated_at"]})).await;
     fatima.put(&p(&format!("claims/{claim}/payroll")), json!({ "run_id": oct_id, "employee_id": rajesh })).await;
-    fatima.post(&p(&format!("payroll/runs/{oct_id}/approve")), json!({})).await;
+    fatima.b.approve_payroll(&p(&format!("payroll/runs/{oct_id}"))).await;
     let claim_status =
         |c: Value| (c["status"].as_str().map(str::to_string), c["reimbursement"]["date"].as_str().map(str::to_string));
     let oct_lines = [
@@ -714,10 +730,7 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
         .await;
     let lines = fatima.get(&p(&format!("bank/transactions?account_id={wps_acc}"))).await;
     let (wps_oct, dewa) = (line_id(&lines, "WPS1028"), line_id(&lines, "DEWA1"));
-    // The claims' transfer is booked by the run's payment (Cr 1011 from the claim): kept, not posted again.
-    fatima
-        .post(&p(&format!("bank/transactions/{}/ignore", line_id(&lines, "CLM1028"))), json!({ "ignored": true }))
-        .await;
+    let claim_line = line_id(&lines, "CLM1028");
     let suggested = fatima.get(&p(&format!("bank/transactions/{wps_oct}/suggestions"))).await;
     assert_eq!(
         (suggested[0]["kind"].as_str(), suggested[0]["id"].as_str()),
@@ -752,7 +765,14 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
         (Some("paid"), Some("2026-10-28"), Some("1011"))
     );
     let after_oct = opening - net - dec("105") - dec("1250");
-    // The claim paid with the run is reimbursed with it, on the line's date.
+    let t =
+        check_books(&mut fatima, &base, &now, "Only WPS matched", Expect { payroll_clear: true, ..Default::default() })
+            .await;
+    assert_eq!(t.get("2210"), dec("-105"));
+    assert_eq!(t.get("1011"), after_oct + dec("105"));
+    fatima
+        .post(&p(&format!("bank/transactions/{claim_line}/match")), json!({"links":[{"kind":"claim","id":claim}]}))
+        .await;
     let reimbursed = claim_status(fatima.get(&p(&format!("claims/{claim}"))).await);
     assert_eq!(reimbursed, (Some("reimbursed".into()), Some("2026-10-28".into())));
     check_books(&mut fatima, &base, &now, "October matched", Expect { payroll_clear: true, ..Default::default() })
@@ -765,17 +785,17 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     assert_eq!(t.get("2200"), -net);
     assert_eq!(
         claim_status(fatima.get(&p(&format!("claims/{claim}"))).await).0.as_deref(),
-        Some("approved"),
-        "owed again"
+        Some("reimbursed"),
+        "the separate transfer is still matched"
     );
-    assert_eq!(t.get("2210"), dec("-105"));
+    assert_eq!(t.get("2210"), dec("0"));
     fatima.post(&p(&format!("bank/transactions/{wps_oct}/match")), pay).await;
     check_bank(&mut fatima, &base, &wps_acc, &now, after_oct, "October matched again").await;
 
     // --- November: marked paid on 30/11 from the current account; the transfer left the payroll account on 01/12 ---
     let nov = fatima.post(&p("payroll/runs"), json!({ "month": "2026-11" })).await;
     let nov_id = id(&nov);
-    fatima.post(&p(&format!("payroll/runs/{nov_id}/approve")), json!({})).await;
+    fatima.b.approve_payroll(&p(&format!("payroll/runs/{nov_id}"))).await;
     fatima.post(&p(&format!("payroll/runs/{nov_id}/paid")), json!({ "date": "2026-11-30" })).await;
     let mut all = oct_lines.to_vec();
     all.push(("01/12/2026", "WPS SALARY TRANSFER NOV-2026 ALNOOR", "WPS1201", -net));
@@ -809,6 +829,8 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     // --- A salary returned by Anil's bank and paid again: owed in 2200 meanwhile --------------------------------
     all.push(("03/12/2026", "WPS RETURN ACCOUNT CLOSED ANIL MENON", "RET1203", dec("7000")));
     all.push(("05/12/2026", "SALARY TRANSFER ANIL MENON NEW IBAN", "SAL1205", dec("-7000")));
+    all.push(("06/12/2026", "WPS RETURN REPLACEMENT ANIL MENON", "RET1206", dec("7000")));
+    all.push(("06/12/2026", "SALARY TRANSFER ANIL MENON CORRECTED", "SAL1206", dec("-7000")));
     fatima
         .post(&p(&format!("bank/accounts/{wps_acc}/import")), import(statement_signed(opening, &all), "dec.csv"))
         .await;
@@ -824,7 +846,7 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     fatima.post(&p(&format!("bank/transactions/{back}/match")), returned.clone()).await;
     let t = check_books(&mut fatima, &base, &now, "salary returned", Expect::default()).await;
     assert_eq!(t.get("2200"), dec("-7000"), "Anil is owed his November salary again");
-    fatima.post(&p(&format!("bank/transactions/{again}/match")), returned).await;
+    fatima.post(&p(&format!("bank/transactions/{again}/match")), returned.clone()).await;
     let t = check_books(
         &mut fatima,
         &base,
@@ -835,6 +857,29 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     .await;
     assert_eq!(t.get("2200"), Decimal::ZERO);
     fatima.fails(StatusCode::CONFLICT, "POST", &p(&format!("bank/transactions/{back}/reset")), Some(json!({}))).await;
+    // A replacement can itself come back. Undoing either earlier leg alone would be invalid.
+    let (bounced, final_pay) = (line_id(&lines, "RET1206"), line_id(&lines, "SAL1206"));
+    let suggested = fatima.get(&p(&format!("bank/transactions/{bounced}/suggestions"))).await;
+    fatima.post(&p(&format!("bank/transactions/{bounced}/match")), returned.clone()).await;
+    assert!(
+        suggested
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "payroll_return" && c["id"] == nov_id && c["employee_id"] == anil)
+    );
+    let t = check_books(&mut fatima, &base, &now, "replacement returned", Expect::default()).await;
+    assert_eq!(t.get("2200"), dec("-7000"));
+    for prior in [&back, &again] {
+        fatima
+            .fails(StatusCode::CONFLICT, "POST", &p(&format!("bank/transactions/{prior}/reset")), Some(json!({})))
+            .await;
+    }
+    fatima.post(&p(&format!("bank/transactions/{final_pay}/match")), returned).await;
+    let t =
+        check_books(&mut fatima, &base, &now, "replacement paid", Expect { payroll_clear: true, ..Default::default() })
+            .await;
+    assert_eq!(t.get("2200"), Decimal::ZERO);
     check_bank(&mut fatima, &base, &wps_acc, &now, after_nov, "December payroll account").await;
 
     // A run the WPS line paid stays paid while a salary of it is returned: that return is undone first.
@@ -855,4 +900,168 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     check_books(&mut fatima, &base, &now, "October unpaid again", Expect::default()).await;
     // The accountant with payroll totals sees the same books.
     assert_eq!(tb(&mut priya, &base, &now).await.bal, tb(&mut fatima, &base, &now).await.bal);
+}
+
+#[tokio::test]
+async fn annual_provision_uses_service_only_through_the_pay_date() {
+    let Some(co) = Co::start("Fatima", profile("Al Noor LLC", "النور", "100123456700003")).await else { return };
+    let (base, mut u) = (co.base, co.owner);
+    let p = |t: &str| format!("{base}/{t}");
+    u.put(&p("payroll/settings"), json!({"employer_id":"330894","routing_code":"203526101"})).await;
+    let employee = u
+        .post(
+            &p("employees"),
+            json!({"name":"Arun","person_id":"303","nationality":"IN",
+        "joining_date":"2025-01-01","routing_code":"803320101","iban":"AE070331234567890123456","basic":"9000"}),
+        )
+        .await;
+    let staff = id(&employee);
+    let hours = json!({"start":"08:00","end":"17:00","break_minutes":60});
+    u.put(
+        &p("attendance/settings"),
+        json!({"version":null,"policy":{"annual_leave_days":"calendar"},"exceptions":[],
+        "schedules":[{"name":"Office","days":[hours,hours,hours,hours,hours,null,null]}]}),
+    )
+    .await;
+    u.post(&p("attendance/leave"), json!({"employee_id":staff,"kind":"unpaid","from":"2026-01-01","to":"2026-01-01"}))
+        .await;
+    let sheet = p(&format!("attendance/timesheets/{staff}"));
+    let balance = u.get(&format!("{sheet}?month=2025-12")).await;
+    assert_eq!(d(&balance["balances"]["annual"]["accrued"]), dec("30"));
+    u.post(&format!("{sheet}/approve"), json!({"month":"2026-01"})).await;
+    let jan_run = u.post(&p("payroll/runs"), json!({"month":"2026-01"})).await;
+    let jan = p(&format!("payroll/runs/{}", id(&jan_run)));
+    u.put(&jan, json!({"lines":[{"employee_id":staff,"leave_encashment_days":"1"}]})).await;
+    u.b.approve_payroll(&jan).await;
+    let dec_run = u.post(&p("payroll/runs"), json!({"month":"2025-12"})).await;
+    let run = u.b.approve_payroll(&p(&format!("payroll/runs/{}", id(&dec_run)))).await;
+    assert_eq!(d(&run["lines"][0]["provision"]["leave_days"]), dec("30"));
+    let t = check_books(&mut u, &base, "2025-12-31", "Annual leave provision", Expect::default()).await;
+    assert_eq!(t.get("2330"), dec("-9000"));
+}
+
+#[tokio::test]
+async fn imported_scheme_costs_preserve_only_pre_enrolment_gratuity() {
+    let Some(co) = Co::start(
+        "Fatima Al Hashemi",
+        profile("Al Noor Facilities Management LLC", "النور لإدارة المرافق ذ.م.م", "100123456700003"),
+    )
+    .await
+    else {
+        return;
+    };
+    let (base, mut u) = (co.base, co.owner);
+    let p = |t: &str| format!("{base}/{t}");
+    u.put(&p("payroll/settings"), json!({ "employer_id":"330894", "routing_code":"203526101" })).await;
+    for (number, country) in [("611", "IN"), ("612", "SA")] {
+        let mut emp = json!({
+            "name":format!("Member {number}"), "nationality":country, "person_id":number,
+            "joining_date":"2025-01-01", "routing_code":"803320101","iban":"AE070331234567890123456","basic":"10000"
+        });
+        if country == "IN" {
+            emp["eos"] = json!({"scheme":"savings","from":"2026-01-01","basic":"9000"});
+        } else {
+            emp["pension"] = json!({"scheme":"gcc","country":"SA","registered_on":"2025-01-01","employee_rate":"9","employer_rate":"15"});
+        }
+        u.post(&p("employees"), emp).await;
+    }
+    let register = u
+        .post(
+            &p("payroll/import"),
+            json!({"month":"2026-04","rows":[
+                {"person_id":"611","basic":"10000","employer_costs":"583"},
+                {"person_id":"612","basic":"10000","deductions":"900","employer_costs":"1500"}
+            ]}),
+        )
+        .await;
+    u.b.approve_payroll(&p(&format!("payroll/runs/{}", id(&register["run"])))).await;
+    // The provider includes contributions. Only 2025 is still due, at the pre-scheme wage.
+    let g = u.get(&p("payroll/gratuity?as_of=2026-04-30")).await;
+    assert_eq!(d(&g["total_entitlement"]), dec("6300"));
+    assert_eq!(d(&g["total_provision"]), dec("6300"));
+    let t = check_books(&mut u, &base, "2026-04-30", "Imported contributions", Expect::default()).await;
+    assert_eq!(t.get("2300"), dec("-6300"));
+    assert_eq!(t.get("2500"), dec("-2083"));
+    for account in ["2310", "2320"] {
+        assert_eq!(t.get(account), Decimal::ZERO);
+    }
+}
+
+#[tokio::test]
+async fn final_salary_carries_its_share_of_the_months_pension() {
+    let Some(co) = Co::start(
+        "Fatima Al Hashemi",
+        profile("Al Noor Facilities Management LLC", "النور لإدارة المرافق ذ.م.م", "100123456700003"),
+    )
+    .await
+    else {
+        return;
+    };
+    let (base, mut u) = (co.base, co.owner);
+    let p = |t: &str| format!("{base}/{t}");
+    u.put(&p("payroll/settings"), json!({ "employer_id": "330894", "routing_code": "203526101" })).await;
+    for (number, days) in [("401", 30), ("402", 11)] {
+        let employee = u
+            .post(
+                &p("employees"),
+                json!({
+                    "name": format!("Mariam {number}"), "nationality": "AE", "person_id": number,
+                    "joining_date": "2024-01-01", "routing_code": "803320101", "iban": "AE070331234567890123456",
+                    "basic": "10000", "pension": { "scheme": "gpssa", "registered_on": "2024-01-01" }
+                }),
+            )
+            .await;
+        let s = u
+            .post(
+                &p("payroll/settlements"),
+                json!({
+                    "employee_id": id(&employee), "last_day": "2026-04-30", "reason": "resignation",
+                    "salary_days": days, "leave_days": "0"
+                }),
+            )
+            .await;
+        if days == 30 {
+            let t = &s["totals"];
+            assert_eq!(d(&t["net"]), dec("8900"));
+            assert_eq!((d(&t["pension_employee"]), d(&t["pension_employer"])), (dec("1100"), dec("1250")));
+        }
+        let run = p(&format!("payroll/runs/{}", id(&s)));
+        u.b.approve_payroll(&run).await;
+        u.post(&format!("{run}/paid"), json!({ "date": "2026-04-30" })).await;
+    }
+    let april = u.post(&p("payroll/runs"), json!({ "month": "2026-04" })).await;
+    assert_eq!(april["lines"].as_array().unwrap().len(), 1);
+    let run = p(&format!("payroll/runs/{}", id(&april)));
+    u.b.approve_payroll(&run).await;
+    u.post(&format!("{run}/paid"), json!({ "date": "2026-04-30" })).await;
+    let t =
+        check_books(&mut u, &base, "2026-04-30", "April", Expect { payroll_clear: true, ..Default::default() }).await;
+    assert_eq!((t.get("2310"), t.get("6305")), (dec("-4700"), dec("2500")));
+    assert_eq!(t.get("1010"), dec("-17800"));
+
+    // Salary earned through mid-month is paid at month end, after the final provisions are released.
+    let leaving = u
+        .post(
+            &p("employees"),
+            json!({
+                "name":"Manoj", "person_id":"403", "nationality":"IN", "joining_date":"2025-01-01",
+                "end_date":"2026-05-15", "basic":"9000", "iban":"AE070331234567890123456","routing_code":"803320101"
+            }),
+        )
+        .await;
+    let may = u.post(&p("payroll/runs"), json!({"month":"2026-05"})).await;
+    u.b.approve_payroll(&p(&format!("payroll/runs/{}", id(&may)))).await;
+    let s = u
+        .post(
+            &p("payroll/settlements"),
+            json!({"employee_id":id(&leaving),"last_day":"2026-05-15",
+        "reason":"resignation","leave_days":"0"}),
+        )
+        .await;
+    u.b.approve_payroll(&p(&format!("payroll/runs/{}", id(&s)))).await;
+    for day in ["2026-05-15", "2026-05-31"] {
+        let t = check_books(&mut u, &base, day, "Released gratuity", Expect::default()).await;
+        assert_eq!(t.get("2300"), dec("0"));
+        assert_eq!(t.get("6310"), d(&s["settlement"]["gratuity"]));
+    }
 }

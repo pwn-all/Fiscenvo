@@ -185,7 +185,7 @@ async fn file_imports_from_every_app() {
             serde_json::from_str(&fixture(&format!("{source}.json")).replace("sara@falcon.example", &sara_email))
                 .unwrap();
         let body = |dry: bool, extra: Value| {
-            let mut b = json!({ "source": source, "bundle": bundle, "dry_run": dry });
+            let mut b = json!({ "source": source, "namespace": "main", "bundle": bundle, "dry_run": dry });
             b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             b
         };
@@ -320,14 +320,22 @@ async fn file_imports_from_every_app() {
             first["deals"] = json!([]);
             first["tasks"] = json!([]);
             let one = ceo
-                .ok("POST", &format!("{base2}/crm/import"), Some(json!({ "source": "hubspot", "bundle": first })))
+                .ok(
+                    "POST",
+                    &format!("{base2}/crm/import"),
+                    Some(json!({ "source": "hubspot", "namespace":"main", "bundle": first })),
+                )
                 .await;
             assert_eq!(counts(&one["result"]), [3, 1, 0, 0, 0]);
             let mut second = bundle.clone();
             second["accounts"] = json!([]);
             second["contacts"] = json!([]);
             let two = ceo
-                .ok("POST", &format!("{base2}/crm/import"), Some(json!({ "source": "hubspot", "bundle": second })))
+                .ok(
+                    "POST",
+                    &format!("{base2}/crm/import"),
+                    Some(json!({ "source": "hubspot", "namespace":"main", "bundle": second })),
+                )
                 .await;
             assert_eq!(counts(&two["result"]), [0, 0, 3, 1, 1], "{two}");
             check_scenario(&mut ceo, &base2, &sara_id, &me, source, true).await;
@@ -349,7 +357,11 @@ async fn file_imports_from_every_app() {
         { "id": "x2", "title": "" }
     ], "notes": [{ "id": "n1", "body": "Nobody's note" }] });
     let report = ceo
-        .ok("POST", &format!("{base}/crm/import"), Some(json!({ "source": "other", "bundle": messy, "dry_run": true })))
+        .ok(
+            "POST",
+            &format!("{base}/crm/import"),
+            Some(json!({ "source": "other", "namespace":"main", "bundle": messy, "dry_run": true })),
+        )
         .await["report"]
         .clone();
     let problems: HashMap<String, u64> = report["problems"]
@@ -376,7 +388,11 @@ async fn file_imports_from_every_app() {
         "notes": [{ "body": "Floating note" }]
     });
     let done = ceo
-        .ok("POST", &format!("{base}/crm/import"), Some(json!({ "source": "other", "bundle": no_ids })))
+        .ok(
+            "POST",
+            &format!("{base}/crm/import"),
+            Some(json!({ "source": "other", "namespace":"main", "bundle": no_ids })),
+        )
         .await["result"]
         .clone();
     assert_eq!(counts(&done), [2, 1, 2, 0, 0], "the unlinked note stays out: {done}");
@@ -396,7 +412,7 @@ async fn file_imports_from_every_app() {
         "notes": row(json!({ "id": "n1", "body": "Call notes", "deal": "d1" })),
         "tasks": row(json!({ "id": "t1", "subject": "Follow up", "deal": "d1" }))
     });
-    let body = |dry: bool| json!({ "source": "other", "bundle": overlap, "dry_run": dry });
+    let body = |dry: bool| json!({ "source": "other", "namespace":"main", "bundle": overlap, "dry_run": dry });
     let report = ceo.ok("POST", &format!("{base}/crm/import"), Some(body(true))).await["report"].clone();
     assert_eq!(counts(&report["counts"]), [1, 1, 1, 1, 1], "{report}");
     let done = ceo.ok("POST", &format!("{base}/crm/import"), Some(body(false))).await["result"].clone();
@@ -415,8 +431,13 @@ async fn file_imports_from_every_app() {
         "deals": [deal("Omar Saleh"), deal("Mona Saleh"), deal("Omar Saleh")],
         "tasks": [task("a@example.com"), task("b@example.com"), task("a@example.com")]
     });
-    let done = ceo.ok("POST", &format!("{base}/crm/import"), Some(json!({ "source": "other", "bundle": alike }))).await
-        ["result"]
+    let done = ceo
+        .ok(
+            "POST",
+            &format!("{base}/crm/import"),
+            Some(json!({ "source": "other", "namespace":"main", "bundle": alike })),
+        )
+        .await["result"]
         .clone();
     assert_eq!(counts(&done), [2, 0, 2, 0, 2], "{done}");
     let deals = ceo.ok("GET", &format!("{base}/crm/deals"), None).await;
@@ -424,6 +445,44 @@ async fn file_imports_from_every_app() {
         deals.as_array().unwrap().iter().filter(|d| d["title"] == "Delta deal").map(|d| &d["customer_name"]).collect();
     people.sort_by_key(|p| p.to_string());
     assert_eq!(people, [&json!("Mona Saleh"), &json!("Omar Saleh")]);
+
+    // External IDs are local to the account that exported them. A later activities file
+    // must find its own deal even when that deal is absent from the file.
+    let import = format!("{base}/crm/import");
+    let file = |namespace: &str, bundle: Value| json!({"source":"bitrix24","namespace":namespace,"bundle":bundle});
+    for name in ["North", "South"] {
+        let deal = file(name, json!({"deals":[{"id":"17","title":name}]}));
+        assert_eq!(ceo.ok("POST", &import, Some(deal.clone())).await["result"]["deals"], 1);
+        assert_eq!(ceo.ok("POST", &import, Some(deal)).await["result"]["already"], 1);
+        let tasks = file(name, json!({"tasks":[{"id":"4","subject":name,"deal":"17"}]}));
+        assert_eq!(ceo.ok("POST", &import, Some(tasks)).await["result"]["tasks"], 1);
+    }
+    let deals = ceo.ok("GET", &format!("{base}/crm/deals"), None).await;
+    let tasks = ceo.ok("GET", &format!("{base}/crm/tasks?scope=all&include_done=true"), None).await;
+    for name in ["North", "South"] {
+        assert_eq!(by(&tasks, "title", name)["deal_id"], by(&deals, "title", name)["id"]);
+    }
+    let (status, err) = ceo.call("POST", &import, Some(file("  ", json!({})))).await;
+    assert_eq!((status, err["fields"]["namespace"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let overview = ceo.ok("GET", &import, None).await;
+    assert_eq!(overview["imported"]["bitrix24"], 4);
+
+    // Prior imports had no account attribution. They can only be claimed explicitly, once.
+    let mut existing = json!({"source":"zoho","namespace":"East","bundle":{"deals":[{"id":"17","title":"East"}]}});
+    ceo.ok("POST", &import, Some(existing.clone())).await;
+    sqlx::query(
+        "UPDATE migration_records SET source='crm:zoho' WHERE company_id=$1::uuid AND source LIKE 'crm:zoho:%'",
+    )
+    .bind(base.trim_start_matches("/api/companies/"))
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, err) = ceo.call("POST", &import, Some(existing.clone())).await;
+    assert_eq!((status, err["fields"]["adopt_legacy"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    existing["adopt_legacy"] = json!(true);
+    assert_eq!(ceo.ok("POST", &import, Some(existing)).await["result"]["already"], 1);
+    let new_account = json!({"source":"zoho","namespace":"West","bundle":{"deals":[{"id":"17","title":"West"}]}});
+    assert_eq!(ceo.ok("POST", &import, Some(new_account)).await["result"]["deals"], 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +543,9 @@ async fn fake(State(f): State<Arc<Fake>>, uri: Uri, headers: HeaderMap, body: By
     let refuse = |s: StatusCode| (s, axum::Json(json!({ "message": "no" }))).into_response();
     let rows = |key: &str, v: Value| json!({ key: v });
 
+    if path == "/hubspot/account-info/v3/details" {
+        return ok(json!({"portalId":12345}));
+    }
     if let Some(p) = path.strip_prefix("/hubspot/crm/v3") {
         if auth == "Bearer pat-slow" {
             // Slow enough for the test to rotate the company key while the read runs.
@@ -767,7 +829,7 @@ async fn fake(State(f): State<Arc<Fake>>, uri: Uri, headers: HeaderMap, body: By
         let token = if f2["grant_type"] == "refresh_token" { "sf-at-2" } else { "sf-at-1" };
         let base = f.base.lock().unwrap().clone();
         return ok(
-            json!({ "access_token": token, "refresh_token": "sf-rt", "instance_url": format!("{base}/sf-instance"), "token_type": "Bearer" }),
+            json!({ "access_token": token, "refresh_token": "sf-rt", "id":"https://login.salesforce.com/id/00D012345678901234/005012345678901234","instance_url": format!("{base}/sf-instance"), "token_type": "Bearer" }),
         );
     }
     if let Some(p) = path.strip_prefix("/sf-instance/services/data/v62.0/query") {
@@ -928,12 +990,25 @@ async fn api_connections() {
         let (status, err) = ceo.call("POST", &format!("{base}/crm/import"), Some(json!({ "job": id }))).await;
         assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("import_not_ready")));
         // Reading again brings nothing new.
-        let again =
-            ceo.ok("POST", &format!("{base}/crm/import/connect"), Some(body)).await["id"].as_str().unwrap().to_string();
+        let again = ceo.ok("POST", &format!("{base}/crm/import/connect"), Some(body.clone())).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(wait(&mut ceo, &base, &again).await["status"], "ready");
         let second =
             ceo.ok("POST", &format!("{base}/crm/import"), Some(json!({ "job": again }))).await["result"].clone();
         assert_eq!(counts(&second), [0; 5], "{source}: {second}");
+        if source == "bitrix24" {
+            let from = body["token"].as_str().unwrap().replace("falcon.bitrix24.com", "south.bitrix24.com");
+            body["token"] = json!(from);
+            let third = ceo.ok("POST", &format!("{base}/crm/import/connect"), Some(body)).await["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(wait(&mut ceo, &base, &third).await["status"], "ready");
+            let result = ceo.ok("POST", &format!("{base}/crm/import"), Some(json!({"job":third}))).await;
+            assert_eq!(result["result"]["deals"], 3);
+        }
         let audit: Vec<Value> = sqlx::query_scalar(
             "SELECT details FROM audit_log WHERE company_id = $1::uuid AND action LIKE 'crm.import%'",
         )

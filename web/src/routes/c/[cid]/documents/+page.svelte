@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onDestroy, untrack } from 'svelte';
+	import { untrack } from 'svelte';
+	import { previewRequests } from '#lib/files.ts';
 	import { page } from '$app/state';
 	import { ApiError, del, get, getBlob, post, put } from '#lib/api.ts';
 	import { readReceipt, ReceiptError } from '#lib/receipts/reader.ts';
@@ -26,43 +27,54 @@
 	let jobs = $state<Job[]>([]);
 	let dragging = $state(false);
 
+	const startPreview = previewRequests();
+	let inbox = 0;
 	$effect(() => {
 		const id = cid;
+		const current = ++inbox;
 		untrack(() => {
 			items = null;
-			load(id);
+			load(id, current);
 			get<AiSettings>(`/api/companies/${id}/ai`).then((s) => (aiEnabled = s.ai_enabled && s.provider !== 'none'), () => {});
 		});
+		return () => {
+			inbox++;
+			open = false;
+			reviewing = null;
+			clearPreview();
+			Object.values(thumbs).forEach((url) => URL.revokeObjectURL(url));
+			thumbs = {};
+		};
 	});
 
-	async function load(id: string) {
+	async function load(id: string, current: number) {
 		error = '';
 		try {
-			items = await get<DocumentItem[]>(`/api/companies/${id}/documents`);
-			loadThumbs(items);
+			const list = await get<DocumentItem[]>(`/api/companies/${id}/documents`);
+			if (inbox !== current) return;
+			items = list;
+			loadThumbs(list);
 			// Sent here from Files ("create an expense"): open it for review.
 			const want = items.find((d) => d.id === page.url.searchParams.get('review'));
 			if (want) review(want);
 		} catch (e) {
-			error = errorText(e);
+			if (inbox === current) error = errorText(e);
 		}
 	}
 
 	// shortcut: thumbnails are fetched one by one for the first 60 images; paginate if inboxes grow large.
 	async function loadThumbs(list: DocumentItem[]) {
+		const current = inbox;
 		for (const d of list.filter((d) => d.mime.startsWith('image/') && !thumbs[d.id]).slice(0, 60)) {
 			try {
-				thumbs[d.id] = URL.createObjectURL(await getBlob(`/api/companies/${cid}/documents/${d.id}/file`));
+				const blob = await getBlob(`/api/companies/${cid}/documents/${d.id}/file`);
+				if (inbox !== current) return;
+				thumbs[d.id] ??= URL.createObjectURL(blob);
 			} catch {
 				/* thumbnail is optional */
 			}
 		}
 	}
-	onDestroy(() => {
-		if (previewUrl && !Object.values(thumbs).includes(previewUrl)) URL.revokeObjectURL(previewUrl);
-		Object.values(thumbs).forEach((u) => URL.revokeObjectURL(u));
-	});
-
 	const readDataUrl = (blob: Blob) =>
 		new Promise<string>((resolve, reject) => {
 			const r = new FileReader();
@@ -220,18 +232,24 @@
 	let previewUrl = $state<string | null>(null);
 	let parsing = $state(false);
 
+	function clearPreview() {
+		// Thumbnails belong to the list. Only release URLs created for the preview itself.
+		if (previewUrl && !Object.values(thumbs).includes(previewUrl)) URL.revokeObjectURL(previewUrl);
+		previewUrl = null;
+	}
+
 	async function review(doc: DocumentItem) {
+		const current = startPreview(doc.id);
+		clearPreview();
 		reviewing = doc;
 		open = true;
-		// Thumbnails are shared with the list; only blobs fetched here are revoked.
-		if (previewUrl && !Object.values(thumbs).includes(previewUrl)) URL.revokeObjectURL(previewUrl);
 		previewUrl = thumbs[doc.id] ?? null;
-		if (!previewUrl) {
-			try {
-				previewUrl = URL.createObjectURL(await getBlob(`/api/companies/${cid}/documents/${doc.id}/file`));
-			} catch (e) {
-				toastError(e);
-			}
+		if (previewUrl) return;
+		try {
+			const blob = await getBlob(`/api/companies/${cid}/documents/${doc.id}/file`);
+			if (open && current(reviewing?.id)) previewUrl = URL.createObjectURL(blob);
+		} catch (e) {
+			if (open && current(reviewing?.id)) toastError(e);
 		}
 	}
 
@@ -418,7 +436,7 @@
 	</div>
 </Modal>
 
-<Modal bind:open title={t('doc.review')} wide onclose={() => (reviewing = null)}>
+<Modal bind:open title={t('doc.review')} wide onclose={() => { reviewing = null; clearPreview(); }}>
 	{#if reviewing}
 		{@const doc = reviewing}
 		<div class="review">
@@ -455,7 +473,7 @@
 					{#if doc.expense_id}<a class="btn" href="/c/{cid}/expenses?open={doc.expense_id}">{t('doc.open_expense')}</a>{/if}
 				{:else if canWrite()}
 					<p class="small muted">{doc.parsed ? t('doc.check_ai') : t('doc.fill_manually')}</p>
-					{#key doc.parsed?.at ?? doc.id}
+					{#key doc.id + (doc.parsed?.at ?? '')}
 						<ExpenseForm
 							{cid}
 							prefill={doc.parsed?.suggestion}

@@ -187,27 +187,43 @@ export function workedSoFar(punches: Punch[], now: number): number {
 	return Math.floor(total / 60_000);
 }
 
-/** Punches typed as UAE times of `day` ("08:00"); a time earlier than the one before is the next day. */
-export function punchesFrom(day: string, times: { in: string; break_start?: string; break_end?: string; out: string }): { kind: PunchKind; at: string }[] {
-	const order: PunchKind[] = ['in', 'break_start', 'break_end', 'out'];
-	const rows = order.filter((k) => times[k as keyof typeof times]).map((k) => ({ kind: k, time: times[k as keyof typeof times]! }));
+export type BreakTimes = { start: string; end: string };
+type ShiftTimes = { in: string; breaks: BreakTimes[]; out: string };
+
+/** A time earlier than the preceding punch is on the next UAE day. */
+export function punchesFrom(day: string, times: ShiftTimes, original: Punch[] = []): { kind: PunchKind; at: string }[] {
+	const rows: { kind: PunchKind; time: string }[] = [{ kind: 'in', time: times.in }];
+	for (const b of times.breaks) rows.push({ kind: 'break_start', time: b.start }, { kind: 'break_end', time: b.end });
+	rows.push({ kind: 'out', time: times.out });
 	let date = day;
 	let last = '';
-	return rows.map((r) => {
+	return rows.filter((r) => r.time).map((r, i) => {
 		if (last && r.time < last) {
 			const d = new Date(`${date}T12:00:00Z`);
 			d.setUTCDate(d.getUTCDate() + 1);
 			date = d.toISOString().slice(0, 10);
 		}
 		last = r.time;
-		return { kind: r.kind, at: `${date}T${r.time}:00+04:00` };
+		// Keep the seconds on unchanged clock punches when correcting another time.
+		const at = `${date}T${r.time}:00+04:00`;
+		const old = original[i];
+		const unchanged = old?.kind === r.kind && Math.floor(Date.parse(old.at) / 60_000) === Date.parse(at) / 60_000;
+		return { kind: r.kind, at: unchanged ? old.at : at };
 	});
 }
 
 /** A shift's punches back as the times of the request form. */
-export function timesOf(punches: Punch[]): { in: string; break_start: string; break_end: string; out: string } {
-	const at = (k: PunchKind) => uaeTime(punches.find((p) => p.kind === k)?.at);
-	return { in: at('in'), break_start: at('break_start'), break_end: at('break_end'), out: at('out') };
+export function timesOf(punches: Punch[]): ShiftTimes {
+	const times: ShiftTimes = { in: '', breaks: [], out: '' };
+	for (const p of punches) {
+		const time = uaeTime(p.at);
+		if (p.kind === 'break_start') times.breaks.push({ start: time, end: '' });
+		else if (p.kind === 'break_end') {
+			const b = times.breaks.at(-1);
+			if (b) b.end = time;
+		} else times[p.kind] = time;
+	}
+	return times;
 }
 
 /** Monday-first weekday names in the UI language. */

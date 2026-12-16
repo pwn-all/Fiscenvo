@@ -1424,7 +1424,7 @@ struct ContactPatch {
     call_rejected: Option<bool>,
 }
 
-async fn save_contact(st: &AppState, company: Uuid, customer: Uuid, c: &ContactPatch) -> AppResult<()> {
+async fn save_contact(db: impl sqlx::PgExecutor<'_>, company: Uuid, customer: Uuid, c: &ContactPatch) -> AppResult<()> {
     sqlx::query(
         "INSERT INTO outreach_contacts (company_id, customer_id, do_not_contact, dncr, call_consent, email_opt_out, call_rejected) \
          VALUES ($1, $2, COALESCE($3, false), COALESCE($4, false), COALESCE($5, false), COALESCE($6, false), COALESCE($7, false)) \
@@ -1440,7 +1440,7 @@ async fn save_contact(st: &AppState, company: Uuid, customer: Uuid, c: &ContactP
     .bind(c.call_consent)
     .bind(c.email_opt_out)
     .bind(c.call_rejected)
-    .execute(&st.db)
+    .execute(db)
     .await?;
     Ok(())
 }
@@ -1464,7 +1464,7 @@ async fn put_contact(
     session_only(&ctx)?;
     ctx.require(Role::Admin)?;
     customers::load(&st.db, &ctx, customer).await?;
-    save_contact(&st, ctx.id, customer, &req).await?;
+    save_contact(&st.db, ctx.id, customer, &req).await?;
     ctx.audit(&st.db, "outreach.contact_updated", json!({ "customer": customer })).await;
     Ok(Json(contact_json(&contact(&st, ctx.id, customer).await?)))
 }
@@ -1738,16 +1738,19 @@ async fn step(st: &AppState, ctx: &CompanyCtx, c: &Campaign, t: &Target, now: Of
         }
     };
     let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
     if c.data.mode == "approve" {
         // The target waits for a person (the approvals queue).
-        insert_message(st, ctx, id, t.id, "out", &s.channel, "draft", None, Some(t.step), &d).await?;
+        insert_message(&mut tx, ctx, id, t.id, "out", &s.channel, "draft", None, Some(t.step), &d).await?;
         sqlx::query("UPDATE outreach_targets SET next_at = NULL, last_error = NULL, updated_at = now() WHERE id = $1")
             .bind(t.id)
-            .execute(&st.db)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         return Ok(());
     }
-    insert_message(st, ctx, id, t.id, "out", &s.channel, "approved", None, Some(t.step), &d).await?;
+    insert_message(&mut tx, ctx, id, t.id, "out", &s.channel, "approved", None, Some(t.step), &d).await?;
+    tx.commit().await?;
     let now = now + started.elapsed();
     dispatch(st, ctx, c, t, Pending { id, channel: s.channel.clone(), data: d }, now).await
 }
@@ -1907,7 +1910,7 @@ async fn failed(
 
 #[allow(clippy::too_many_arguments)]
 async fn insert_message(
-    st: &AppState,
+    db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
     target: Uuid,
@@ -1918,7 +1921,6 @@ async fn insert_message(
     step: Option<i32>,
     d: &MessageData,
 ) -> AppResult<bool> {
-    let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(
         "INSERT INTO outreach_messages (id, company_id, target_id, direction, channel, status, message_id, step, data) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (company_id, message_id) DO NOTHING",
@@ -1932,9 +1934,8 @@ async fn insert_message(
     .bind(message_id)
     .bind(step)
     .bind(seal_doc(&ctx.dek, "outreach_messages", id, d))
-    .execute(&mut *tx)
+    .execute(db)
     .await?;
-    tx.commit().await?;
     Ok(r.rows_affected() == 1)
 }
 
@@ -2181,17 +2182,28 @@ async fn collect_calls(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
         let detail = json!({ "summary": s.summary, "date": s.promised_date });
         d.outcome = Some(outcome.clone());
         d.detail = Some(detail.clone());
-        update_message(st, ctx, id, "completed", None, &d).await?;
+        let mapped = call_outcome(&outcome);
+        let t = load_target(st, ctx, r.get("target_id")).await?;
+        let mut tx = ctx.begin(&st.db).await?;
+        let claimed = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM outreach_messages WHERE id=$1 AND company_id=$2 AND status='placed' FOR UPDATE",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if claimed.is_none() {
+            continue;
+        }
+        set_message(&mut tx, ctx, id, "completed", None, &d).await?;
+        if let Some(result) = mapped {
+            suppress(&mut tx, ctx, &t, result, &detail, "call").await?;
+        }
+        tx.commit().await?;
         n += 1;
         // Nobody reached (no answer, busy, voicemail, …): the sequence goes on as scheduled.
-        let Some(mapped) = call_outcome(&outcome) else { continue };
-        let t = load_target(st, ctx, r.get("target_id")).await?;
+        let Some(mapped) = mapped else { continue };
         let c = load_campaign(st, ctx, t.campaign).await?;
-        if matches!(mapped, "not_interested" | "opt_out") {
-            // TDRA: no further call after a refusal.
-            let no_calls = ContactPatch { call_rejected: Some(true), ..Default::default() };
-            save_contact(st, ctx.id, t.customer, &no_calls).await?;
-        }
         apply_outcome(st, ctx, &c, &t, mapped, &detail, "call").await?;
     }
     Ok(n)
@@ -2561,17 +2573,77 @@ pub async fn handle_reply(st: &AppState, ctx: &CompanyCtx, raw: &[u8]) -> AppRes
     };
     d.outcome = outcome.clone();
     d.detail = Some(detail.clone());
-    if !insert_message(st, ctx, id, target, "in", "email", status, own_id.as_deref(), None, &d).await? {
+    let mut tx = ctx.begin(&st.db).await?;
+    if !insert_message(&mut tx, ctx, id, target, "in", "email", status, own_id.as_deref(), None, &d).await? {
         return Ok(false); // seen before
     }
+    if let Some(o) = &outcome {
+        suppress(&mut tx, ctx, &t, o, &detail, "email").await?;
+    }
+    tx.commit().await?;
     if let Some(o) = outcome {
-        if o == "opt_out" {
-            let stop = ContactPatch { email_opt_out: Some(true), do_not_contact: Some(true), ..Default::default() };
-            save_contact(st, ctx.id, t.customer, &stop).await?;
-        }
         apply_outcome(st, ctx, &c, &t, &o, &detail, "email").await?;
     }
     Ok(true)
+}
+
+fn stop_contact(outcome: &str, channel: &str) -> Option<ContactPatch> {
+    match (channel, outcome) {
+        ("email", "opt_out") => {
+            Some(ContactPatch { email_opt_out: Some(true), do_not_contact: Some(true), ..Default::default() })
+        }
+        ("call", "not_interested" | "opt_out") => {
+            Some(ContactPatch { call_rejected: Some(true), ..Default::default() })
+        }
+        _ => None,
+    }
+}
+
+/// A refusal must take effect before the reply ID or completed call can suppress a retry.
+async fn suppress(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    t: &Target,
+    outcome: &str,
+    detail: &Value,
+    channel: &str,
+) -> AppResult<()> {
+    if let Some(stop) = stop_contact(outcome, channel) {
+        save_contact(&mut *tx, ctx.id, t.customer, &stop).await?;
+        let mut data = t.data.clone();
+        data.summary = detail["summary"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        save_outcome(tx, ctx, t, "done", outcome, None, &data).await?;
+    }
+    Ok(())
+}
+
+async fn save_outcome(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    t: &Target,
+    state: &str,
+    outcome: &str,
+    next_at: Option<OffsetDateTime>,
+    data: &TargetData,
+) -> AppResult<()> {
+    // Drafts written before the reply are out of date.
+    sqlx::query(
+        "UPDATE outreach_messages SET status = 'skipped' WHERE target_id = $1 AND status IN ('draft', 'approved')",
+    )
+    .bind(t.id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE outreach_targets SET state = $2, outcome = $3, next_at = $4, data = $5, updated_at = now() WHERE id = $1",
+    )
+    .bind(t.id)
+    .bind(state)
+    .bind((outcome != "other").then_some(outcome))
+    .bind(next_at)
+    .bind(seal_doc(&ctx.dek, "outreach_targets", t.id, data))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 /// Moves the customer along after a reply or a call: the target's state, the deal stage and tasks,
@@ -2655,25 +2727,11 @@ async fn apply_outcome(
             ("replied", None)
         }
     };
-    let mut tx = ctx.begin(&st.db).await?;
-    // Drafts written before the reply are out of date.
-    sqlx::query(
-        "UPDATE outreach_messages SET status = 'skipped' WHERE target_id = $1 AND status IN ('draft', 'approved')",
-    )
-    .bind(t.id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE outreach_targets SET state = $2, outcome = $3, next_at = $4, data = $5, updated_at = now() WHERE id = $1",
-    )
-    .bind(t.id)
-    .bind(state)
-    .bind((outcome != "other").then_some(outcome))
-    .bind(next_at)
-    .bind(seal_doc(&ctx.dek, "outreach_targets", t.id, &data))
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    if stop_contact(outcome, channel).is_none() {
+        let mut tx = ctx.begin(&st.db).await?;
+        save_outcome(&mut tx, ctx, t, state, outcome, next_at, &data).await?;
+        tx.commit().await?;
+    }
     let note = crm::NoteIn {
         customer_id: Some(t.customer),
         deal_id: t.deal,

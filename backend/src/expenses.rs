@@ -616,6 +616,13 @@ pub struct ExpenseTotals {
     pub total_aed: Decimal,
 }
 
+/// Self-assessed VAT is rounded to a fil in AED (Executive Regulation Art. 61, VATP004).
+/// Keep the exact 5% of the foreign net until `totals` applies the tax exchange rate.
+pub(crate) fn self_assessed_vat(net: Decimal, currency: &str) -> Decimal {
+    let vat = (net * Decimal::new(5, 2)).normalize();
+    if currency != "AED" && vat.scale() > 2 { vat } else { round2(vat) }
+}
+
 impl ExpenseData {
     pub fn fx(&self) -> Decimal {
         if self.currency == "AED" { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
@@ -634,6 +641,10 @@ impl ExpenseData {
     /// Import VAT the company itself accounts for in the return (reverse charge): owed to the FTA, not paid.
     pub fn self_assessed(&self) -> bool {
         self.treatment == "reverse_charge" || (self.treatment == "import_goods" && self.customs == "reverse_charge")
+    }
+
+    fn vat_precision(&self) -> u32 {
+        if self.currency != "AED" && self.self_assessed() { 4 } else { 2 }
     }
 
     /// The purchase line by line, each as a one-line purchase: the header with the line's amounts, tax, account and
@@ -927,11 +938,29 @@ impl ExpenseData {
     /// The net in AED of its lines charged to `project` (a line without one follows the document), `None` if none is.
     /// An advance is money held, no cost: the bill it is applied to brings the cost.
     pub fn project_net_aed(&self, project: Uuid) -> Option<Decimal> {
-        if self.category == "supplier_advance" {
-            return None;
+        let lines = self.project_lines(project);
+        (!lines.is_empty()).then(|| lines.into_iter().map(|(_, net)| net).sum())
+    }
+
+    /// One-based line number and its cost in AED. A purchase without lines is one allocation.
+    pub(crate) fn project_lines(&self, project: Uuid) -> Vec<(i32, Decimal)> {
+        self.project_allocations()
+            .into_iter()
+            .filter_map(|(id, line, net)| (id == project).then_some((line, net)))
+            .collect()
+    }
+
+    pub(crate) fn project_allocations(&self) -> Vec<(Uuid, i32, Decimal)> {
+        if self.category == "supplier_advance"
+            || (self.project_id.is_none() && self.lines.iter().all(|l| l.project_id.is_none()))
+        {
+            return Vec::new();
         }
-        let parts: Vec<ExpenseData> = self.parts().into_iter().filter(|p| p.project_id == Some(project)).collect();
-        (!parts.is_empty()).then(|| parts.iter().map(|p| p.totals().net_aed).sum())
+        self.parts()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| Some((p.project_id?, i as i32 + 1, p.totals().net_aed)))
+            .collect()
     }
 
     /// The payments recorded on it (a bill's).
@@ -1185,7 +1214,8 @@ impl ExpenseData {
             None => {}
         }
         e.decimal("net_amount", self.net_amount, Decimal::ZERO, max, 2);
-        e.decimal("vat_amount", self.vat_amount, Decimal::ZERO, max, 2);
+        let precision = parts.iter().map(Self::vat_precision).max().unwrap_or_else(|| self.vat_precision());
+        e.decimal("vat_amount", self.vat_amount, Decimal::ZERO, max, precision);
         e.opt_text("notes", &self.notes, 2000);
         let (start, end) = (self.service_start.as_deref(), self.service_end.as_deref());
         match (start.map(v::parse_date), end.map(v::parse_date)) {
@@ -1291,13 +1321,16 @@ impl ExpenseData {
         }
         e.opt(&f("account"), &self.account, is_code, "invalid");
         e.decimal(&f("net_amount"), self.net_amount, min, max, 2);
-        e.decimal(&f("vat_amount"), self.vat_amount, min, max, 2);
+        e.decimal(&f("vat_amount"), self.vat_amount, min, max, self.vat_precision());
         if (!self.claims_vat() && !self.vat_amount.is_zero())
             || (self.vat_amount.is_sign_negative() != self.net_amount.is_sign_negative() && !self.vat_amount.is_zero())
         {
             e.add(f("vat_amount"), "out_of_range"); // zero-rated, exempt and out-of-scope purchases carry no VAT
         }
-        e.decimal(&f("recoverable_percent"), self.recoverable_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+        // A linked marketplace credit may need a more precise rate to reverse the last
+        // fil of input tax on a large fee (marketplaces::fee_share).
+        let precision = if self.credit_note && self.payment_method.as_deref() == Some("marketplace") { 12 } else { 2 };
+        e.decimal(&f("recoverable_percent"), self.recoverable_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, precision);
         if self.deductibility.as_deref().is_some_and(|d| !DEDUCTIBILITY.contains(&d)) {
             e.add(f("deductibility"), "invalid");
         }
@@ -1629,6 +1662,20 @@ pub async fn load_range(
     to: Option<Date>,
 ) -> AppResult<Vec<StoredExpense>> {
     load(&st.db, ctx, from, to, false, None).await
+}
+
+/// Lock selected purchases in a stable order before checking their billing links.
+pub(crate) async fn lock_for_billing(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+) -> AppResult<Vec<StoredExpense>> {
+    sqlx::query("SELECT id FROM expenses WHERE company_id=$1 AND id=ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+    load(tx, ctx, None, None, false, Some(ids)).await
 }
 
 /// Booked expenses with these ids, whatever their date (the purchases behind fixed assets).
@@ -2067,6 +2114,15 @@ async fn paid_from_float(
     Ok(())
 }
 
+/// A member entering a new purchase, including from the document inbox. Generated bills
+/// use the same defaults in `check_accounts` without requiring a member to supply missing values.
+pub(crate) async fn validate_entry(st: &AppState, ctx: &CompanyCtx, data: &mut ExpenseData) -> AppResult<Date> {
+    let date = data.validate()?;
+    crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
+    crate::ledger::purchase_dims(st, ctx, data, true).await?;
+    Ok(date)
+}
+
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<ExpenseIn>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
@@ -2077,9 +2133,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     data.payments = Some(Vec::new()); // recorded by `add_payment`, bank lines and payment batches only
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
     paid_from_float(&st, &ctx, &mut data, float).await?;
-    let date = data.validate()?;
-    crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
-    crate::ledger::purchase_dims(&st, &ctx, &mut data, true).await?;
+    let date = validate_entry(&st, &ctx, &mut data).await?;
     let mut e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
     // A purchase paid when bought, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
     if let Some(m) = e.data.payment_method.as_deref() {
@@ -2299,7 +2353,12 @@ pub async fn update(
         let kept = data.capitalize && approval.is_none();
         crate::ledger::check_purchase_asset(&mut tx, &ctx, id, kept.then_some(&next)).await?;
     }
+    crate::projects::keep_billed_costs(&mut tx, &ctx, &e, &data).await?;
+    let matched = purchasing::rematch(&st, &mut tx, &ctx, &e, &data).await?;
     tx.commit().await?;
+    if let Some(doc) = matched {
+        crate::approvals::notify_submitted(&st, &ctx, "bill", &doc.label, doc.amount_aed).await;
+    }
     ctx.audit(&st.db, "expense.updated", json!({ "expense_id": id, "approval": approval })).await;
     crate::rules::emit(&st, ctx.id, "expense", id, "updated", &fields_changed, &[]).await;
     let was_pending = e.approval.as_deref() == Some("pending");
@@ -4023,12 +4082,24 @@ pub fn sanitize(raw: &Value) -> Value {
     put("document_number", s("document_number").map(|x| json!(x.chars().take(100).collect::<String>())));
     put("date", s("date").filter(|x| v::parse_date(x).is_some()).map(|x| json!(x)));
     put("description", s("description").map(|x| json!(x.chars().take(500).collect::<String>())));
-    put("currency", s("currency").map(|x| x.to_ascii_uppercase()).filter(|x| v::is_currency(x)).map(|x| json!(x)));
-    let (net, vat, total) = (dec("net_amount"), dec("vat_amount"), dec("total_amount"));
-    let net = net.or_else(|| total.zip(vat).map(|(t, v)| t - v));
+    let currency = s("currency").map(|x| x.to_ascii_uppercase()).filter(|x| v::is_currency(x));
+    put("currency", currency.as_ref().map(|x| json!(x)));
+    let treatment = s("treatment").filter(|x| TREATMENTS.contains(&x.as_str()));
+    put("treatment", treatment.as_ref().map(|x| json!(x)));
+    // A foreign seller does not charge the buyer's reverse charge. Use the price paid and
+    // suggest the buyer's tax separately, including on each line of a mixed purchase.
+    let amounts = |kind: &str, net: Option<Decimal>, vat: Option<Decimal>, total: Option<Decimal>| {
+        if matches!(kind, "reverse_charge" | "import_goods") {
+            let paid = net.or(total);
+            (paid, paid.map(|n| self_assessed_vat(n, currency.as_deref().unwrap_or("AED"))))
+        } else {
+            (net.or_else(|| total.zip(vat).map(|(t, v)| t - v)), vat)
+        }
+    };
+    let (net, vat) =
+        amounts(treatment.as_deref().unwrap_or_default(), dec("net_amount"), dec("vat_amount"), dec("total_amount"));
     put("net_amount", net.map(|x| json!(x)));
     put("vat_amount", vat.map(|x| json!(x)));
-    put("treatment", s("treatment").filter(|x| TREATMENTS.contains(&x.as_str())).map(|x| json!(x)));
     let category = s("category").filter(|x| CATEGORIES.contains(&x.as_str()));
     if category.as_deref().is_some_and(|c| BLOCKED_CATEGORIES.contains(&c)) {
         put("recoverable_percent", Some(json!("0"))); // blocked input tax by default; the accountant can change it
@@ -4051,11 +4122,15 @@ pub fn sanitize(raw: &Value) -> Value {
                         t("category").filter(|x| CATEGORIES.contains(&x.as_str()) && x != "supplier_advance");
                     let category = category.unwrap_or_else(|| "other".into());
                     let blocked = BLOCKED_CATEGORIES.contains(&category.as_str());
+                    let treatment = t("treatment")
+                        .filter(|x| TREATMENTS.contains(&x.as_str()))
+                        .unwrap_or_else(|| "standard".into());
+                    let (net, vat) = amounts(&treatment, amount("net_amount"), amount("vat_amount"), None);
                     Some(json!({
                         "description": t("description").unwrap_or_default().chars().take(500).collect::<String>(),
-                        "net_amount": amount("net_amount")?,
-                        "vat_amount": amount("vat_amount").unwrap_or_default(),
-                        "treatment": t("treatment").filter(|x| TREATMENTS.contains(&x.as_str())).unwrap_or_else(|| "standard".into()),
+                        "net_amount": net?,
+                        "vat_amount": vat.unwrap_or_default(),
+                        "treatment": treatment,
                         "category": category,
                         "recoverable_percent": if blocked { "0" } else { "100" },
                     }))

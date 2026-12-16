@@ -82,7 +82,9 @@ recipients, subject, origin (`manual`, `recurring`, `reminder`), result and atta
 `GET /api/companies/:cid/{invoices|quotes}/:id/pdf` returns `application/pdf` (`Content-Disposition:
 attachment; filename="INV-00004.pdf"`), any member. Draft invoices render with a DRAFT label. The PDF
 is rendered on the server from the decrypted document while serving the request (`backend/src/pdf.rs`,
-A4, English and Arabic labels like the printed view) and is never stored. A debit note prints as
+A4, English and Arabic labels like the printed view) and is never stored. Long line descriptions and printed
+item fields continue on a new page under the same line number. The quantities and amounts appear once.
+An exempt or out-of-scope advance uses *Invoice · Advance Payment*. A taxable debit note prints as
 *Tax Invoice · Debit Note* with the invoice it raises ([E-INVOICING.md](E-INVOICING.md#debit-notes)). The font is IBM Plex Sans
 Arabic (Latin and Arabic glyphs, SIL OFL 1.1), embedded in the binary from `backend/assets/fonts/`.
 
@@ -119,7 +121,10 @@ posts nothing.
 
 - **Which.** An invoice's payment gives an RV, a credit note's refund a PV (`GET /invoices/:id/payments/:pid/voucher`);
   a bill's payment (`?payment_id`, default its latest) or a purchase paid when bought gives a PV, a supplier's refund on
-  its credit note an RV (`GET /expenses/:id/voucher`). Applied credit is no voucher (no money moves).
+  its credit note an RV (`GET /expenses/:id/voucher`). The default selects the latest positive bank transfer,
+  cash, cheque or card payment. Applying a credit or advance, withholding or releasing retention and clearing
+  a bill through borrowing do not issue vouchers. Print the original advance payment once. Employee outlays
+  and fees withheld by a marketplace have no direct supplier payment voucher.
 - **One receipt for one payment.** A bank line matched to several invoices, or one cheque settling several, is one
   voucher listing them all, its number on each payment (a cheque presented again after a bounce pays anew: another
   receipt).
@@ -132,7 +137,7 @@ posts nothing.
 ## Recurring invoices
 
 ```ts
-RecurringIn = { name?: string; template: InvoiceInput; frequency: "weekly"|"monthly"|"quarterly"|"yearly";
+RecurringIn = { updated_at?: string; name?: string; template: InvoiceInput; frequency: "weekly"|"monthly"|"quarterly"|"yearly";
   interval: number /* 1–52 */; start_date: string; end_date?: string; max_runs?: number;
   due_days?: number /* default: the customer's payment terms, else the company's (SUPPLIERS.md "Payment terms") */; auto_issue: boolean; auto_send: boolean /* needs auto_issue */;
   send_to: string[]; message?: string; subscription?: { plan: string } /* the log is the app's */ }
@@ -186,10 +191,16 @@ of a month): its start (new), each change of plan and its cancellation.
   - The plan, its pending adjustments and any prorated drafts are saved together, under the schedule's lock.
     A simultaneous repeat of the same price change sees the updated price and adds no second draft or allowance.
 - **Cancel** (`POST /recurring/:id/cancel { date, reason? }`): no run on or after `date` (the schedule ends the day
-  before); the log records the churn.
+  before); the log records the churn. To edit an existing subscription, send the `updated_at` returned
+  by GET and keep `subscription.plan`. A stale edit returns `409 recurring_changed`. Even a fresh edit
+  cannot remove the cancellation or move the last run past it. Existing invoices stay as issued.
 - **Report** (`GET /reports/mrr?from=YYYY-MM&to=YYYY-MM&format=`; *Recurring → Subscriptions*): MRR and ARR at each
   month's end, the active subscriptions, and what moved MRR in the month: new, expansion, contraction, churn. A
-  cancellation effective 1 April shows in April.
+  cancellation effective 1 April shows in April. A fixed term ends after the final run's service period.
+  For example, a monthly plan starting on 1 January for three runs (or with 1 March as the last run
+  date) counts through March and shows churn on 1 April. An earlier cancellation takes precedence.
+  The detail, report and portal use `ends` for the first day without service. This does not change
+  invoices or the VAT date of supply (VAT Decree-Law Art. 26(1)).
 - The customer portal lists the customer's subscriptions (plan, amount, how often, next invoice or the day it ends);
   one cancelled with effect from today or earlier is no longer listed.
 

@@ -2,6 +2,7 @@
 // printer's dot width, so the browser shapes the Arabic, and goes out as an ESC/POS raster image over Web Serial or
 // WebUSB: it prints on any ESC/POS printer, with or without Arabic code pages. Settings live on this device
 // (localStorage, per company); the server is not involved. Without a connected printer the till uses the print dialog.
+import { documentTitle } from '#lib/sales.ts';
 import { bi, type Key } from '#lib/i18n/index.svelte.ts';
 import { printedPrice, sumAmounts } from '#lib/calc.ts';
 import { lineGross, type Receipt } from '#lib/pos.ts';
@@ -352,8 +353,7 @@ export function renderReceipt(receipt: Receipt, widthDots: number): HTMLCanvasEl
 	const d = receipt.document;
 	const seller = d.seller;
 	const credit = d.kind === 'credit_note';
-	// The words the law asks for: "Tax Invoice" (simplified to a consumer: Executive Regulation Art. 59(2)), or "Tax Credit Note".
-	const title = credit ? bi('p.credit_note') : d.b2c ? bi('p.simplified_tax_invoice') : bi('p.tax_invoice');
+	const title = bi(documentTitle(d, d.seller.vat_registered));
 	const p = sheet(widthDots);
 	const big = { size: Math.round((p.u * 14) / 12), bold: true, center: true };
 	const small = { size: Math.round((p.u * 11) / 12) };
@@ -388,6 +388,9 @@ export function renderReceipt(receipt: Receipt, widthDots: number): HTMLCanvasEl
 		p.pair(`${nq.format(Number(l.quantity))} × ${printedPrice(l.unit_price)}${disc} · ${rate(l.tax_category)}`, amt(lineGross(d.totals, i)), small);
 	});
 	p.rule();
+	d.adjustments?.forEach((a, i) => {
+		p.pair(`${a.reason} · ${rate(a.tax_category)}`, `${a.charge ? '+' : '−'}${amt(d.totals.adjustments?.[i]?.amount)}`);
+	});
 	p.pair(L('p.subtotal'), amt(d.totals.tax_exclusive));
 	for (const b of d.totals.breakdown) p.pair(`${L('p.vat')} ${rate(b.category)}`, amt(b.tax));
 	p.pair(`${L('p.total')} ${d.currency}`, amt(d.totals.tax_inclusive), { size: Math.round((p.u * 15) / 12), bold: true });

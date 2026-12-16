@@ -82,6 +82,7 @@
 		try {
 			const r = await post<{ invoice_id: string }>(`/api/companies/${cid}/projects/${id}/invoice`, {
 				entry_ids: Object.keys(pickTime).filter((k) => pickTime[k]),
+				entry_versions: Object.fromEntries(unbilled.filter((e) => pickTime[e.id]).map((e) => [e.id, e.updated_at])),
 				expense_ids: Object.keys(pickExp).filter((k) => pickExp[k]),
 				fixed_amount: fixedAmount.trim() && Number(fixedAmount) > 0 ? fixedAmount.trim() : null,
 				exchange_rate: p?.currency !== 'AED' ? rate.trim() || null : null,
@@ -91,6 +92,7 @@
 		} catch (err) {
 			billError = errorText(err);
 			billErrors = fieldErrors(err);
+			if (billErrors.entry_ids === 'missing_rate') billError = t('pj.missing_rate');
 		} finally {
 			busy = false;
 		}
@@ -164,7 +166,7 @@
 					{/if}
 				</div>
 			{/if}
-			{#if p.fixed_fee}<p class="small">{t('pj.fee_remaining', { amount: money(p.figures.fee_remaining, p.currency) })}</p>{/if}
+			{#if p.fixed_fee}<p class="small">{t('pj.fee_remaining', { amount: p.figures.fee_remaining === null ? '—' : money(p.figures.fee_remaining, p.currency) })}</p>{/if}
 		</section>
 
 		{#key p.updated_at}<CustomValues {cid} object="project" id={p.id} values={p.custom_fields} />{/key}
@@ -205,7 +207,7 @@
 					<p class="small muted pad">{t('pj.no_expenses')}</p>
 				{:else}
 					<ul class="list">
-						{#each p.expenses as x (x.id)}
+						{#each p.expenses as x (x.id + (x.invoice_id ?? ''))}
 							<li>
 								<a class="list-item row-btn" href="/c/{cid}/expenses?open={x.id}">
 									<span class="grow stack tiny"><span class="strong ellipsis">{x.supplier_name}</span><span class="small muted ellipsis">{date(x.date)} · {x.description}</span></span>
@@ -262,7 +264,7 @@
 						<label class="check pick">
 							<input type="checkbox" bind:checked={pickTime[e.id]} />
 							<span class="grow">{date(e.date)} · {[e.task, e.description].filter(Boolean).join(' · ') || p.name}{e.user_name ? ` · ${e.user_name}` : ''}</span>
-							<span class="num">{formatDuration(e.minutes)} · {money(e.value, p.currency)}</span>
+							<span class="num">{formatDuration(e.minutes)} · {e.rate == null ? t('pj.no_rate') : money(e.value, p.currency)}</span>
 						</label>
 					{/each}
 				</fieldset>

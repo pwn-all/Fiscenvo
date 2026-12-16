@@ -31,6 +31,64 @@ const DEFAULT_RETENTION: i32 = 1825;
 /// Arts. 8, 10 and 15: tell the registrar within 15 days of the change.
 const FILING_DAYS: i64 = 15;
 
+/// Cabinet Decision 109/2023 Art. 8(2)(a)–(c). Older and partially collected records can have gaps.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Particulars {
+    pub nationality: Option<String>,
+    pub birth: Option<String>,
+    pub birth_place: Option<String>,
+    pub address: Option<String>,
+    pub id_number: Option<String>,
+    pub id_country: Option<String>,
+    pub id_issued: Option<String>,
+    pub id_expiry: Option<String>,
+    #[serde(skip)]
+    conflict: bool,
+}
+
+impl Particulars {
+    /// The same person can own both directly and through another shareholder. Keep only
+    /// consistent information across the paths and flag conflicting records for correction.
+    fn include(&mut self, other: &Self) {
+        for (field, value) in [
+            (&mut self.nationality, &other.nationality),
+            (&mut self.birth, &other.birth),
+            (&mut self.birth_place, &other.birth_place),
+            (&mut self.address, &other.address),
+            (&mut self.id_number, &other.id_number),
+            (&mut self.id_country, &other.id_country),
+            (&mut self.id_issued, &other.id_issued),
+            (&mut self.id_expiry, &other.id_expiry),
+        ] {
+            if let Some(value) = value.as_ref().filter(|v| !v.trim().is_empty()) {
+                if field.as_ref().is_some_and(|p| p.trim() != value.trim()) {
+                    self.conflict = true;
+                } else {
+                    *field = Some(value.clone());
+                }
+            }
+        }
+    }
+
+    fn complete(&self) -> bool {
+        !self.conflict
+            && [
+                &self.nationality,
+                &self.birth,
+                &self.birth_place,
+                &self.address,
+                &self.id_number,
+                &self.id_country,
+                &self.id_issued,
+                &self.id_expiry,
+            ]
+            .into_iter()
+            .all(|v| v.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            && self.birth.as_deref().and_then(v::parse_date).is_some()
+    }
+}
+
 /// A person on the shareholder register. A legal person carries the people who own it (`owners`);
 /// a nominee carries the person they represent (`represented`) and is not themself a beneficial owner.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -42,23 +100,25 @@ pub struct Person {
     pub percent: Decimal,
     pub control: bool,
     pub senior: bool,
-    pub nationality: Option<String>,
-    pub birth: Option<String>,
-    pub address: Option<String>,
-    pub id_number: Option<String>,
+    #[serde(flatten)]
+    pub particulars: Particulars,
     pub owners: Vec<Person>,
     pub represented: Option<Box<Person>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Beneficial {
-    // The identity document stays in the sealed register. Never include it in suggestions or exports.
+    // The match key only, never serialized: the ID the register export needs is in `particulars`.
     #[serde(skip)]
     identity: Identity,
     pub name: String,
     pub percent: Decimal,
     /// `ownership` (25% or more), `control`, or `senior` (Art. 5(6), only when nobody else is identified).
     pub basis: String,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(flatten)]
+    pub particulars: Particulars,
 }
 
 fn dec(n: i64) -> Decimal {
@@ -76,7 +136,7 @@ struct Identity {
 
 impl Person {
     fn identity(&self) -> Identity {
-        let id = v::fold(self.id_number.as_deref().unwrap_or_default());
+        let id = v::fold(self.particulars.id_number.as_deref().unwrap_or_default());
         let numbered = !id.is_empty();
         Identity { legal: self.kind == "legal", numbered, value: if numbered { id } else { v::fold(&self.name) } }
     }
@@ -86,62 +146,56 @@ impl Person {
 /// their stake is walked through `owners`. Exactly 25% counts; 24.99% does not. `warn` is set when
 /// nobody reaches 25%, nobody has control, and no senior manager was named.
 pub fn beneficial(people: &[Person]) -> (Vec<Beneficial>, bool) {
-    let mut owned: BTreeMap<Identity, (String, Decimal)> = BTreeMap::new();
-    let mut control = BTreeMap::new();
-    let mut senior = BTreeMap::new();
+    let mut owned: BTreeMap<Identity, Person> = BTreeMap::new();
     for p in people {
-        walk(p, dec(100), &mut owned, &mut control, &mut senior);
+        walk(p, p.percent, &mut owned);
     }
-    let mut out: Vec<Beneficial> = Vec::new();
-    for (k, (name, pct)) in &owned {
-        if *pct >= dec(BO_MIN) {
-            out.push(Beneficial { identity: k.clone(), name: name.clone(), percent: *pct, basis: "ownership".into() });
-        } else if control.contains_key(k) {
-            out.push(Beneficial { identity: k.clone(), name: name.clone(), percent: *pct, basis: "control".into() });
-        }
-    }
-    if out.is_empty() {
-        for (k, (name, pct)) in &senior {
-            out.push(Beneficial { identity: k.clone(), name: name.clone(), percent: *pct, basis: "senior".into() });
-        }
-    }
+    let senior_only = !owned.values().any(|p| p.percent >= dec(BO_MIN) || p.control);
+    let mut out: Vec<_> = owned
+        .into_iter()
+        .filter_map(|(identity, p)| {
+            let basis = if p.percent >= dec(BO_MIN) {
+                "ownership"
+            } else if p.control {
+                "control"
+            } else if p.senior && senior_only {
+                "senior"
+            } else {
+                return None;
+            };
+            let particulars = if p.particulars.conflict { Particulars::default() } else { p.particulars };
+            Some(Beneficial {
+                identity,
+                name: p.name,
+                percent: p.percent,
+                basis: basis.into(),
+                complete: particulars.complete(),
+                particulars,
+            })
+        })
+        .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.basis.cmp(&b.basis)));
     let warn = out.is_empty();
     (out, warn)
 }
 
-fn walk(
-    p: &Person,
-    weight: Decimal,
-    owned: &mut BTreeMap<Identity, (String, Decimal)>,
-    control: &mut BTreeMap<Identity, String>,
-    senior: &mut BTreeMap<Identity, (String, Decimal)>,
-) {
-    let slice = weight * p.percent / dec(100);
+fn walk(p: &Person, slice: Decimal, owned: &mut BTreeMap<Identity, Person>) {
     if let Some(rep) = &p.represented {
-        let mut via = (**rep).clone();
-        via.percent = dec(100);
-        walk(&via, slice, owned, control, senior);
-        return;
-    }
-    if p.kind == "legal" {
+        walk(rep, slice, owned);
+    } else if p.kind == "legal" {
         for o in &p.owners {
-            walk(o, slice, owned, control, senior);
+            walk(o, slice * o.percent / dec(100), owned);
         }
-        return;
-    }
-    let name = p.name.trim().to_string();
-    if name.is_empty() {
-        return;
-    }
-    let k = p.identity();
-    let e = owned.entry(k.clone()).or_insert_with(|| (name.clone(), Decimal::ZERO));
-    e.1 += slice;
-    if p.control {
-        control.insert(k.clone(), name.clone());
-    }
-    if p.senior {
-        senior.insert(k, (name, slice));
+    } else if !p.name.trim().is_empty() {
+        let e = owned.entry(p.identity()).or_insert_with(|| Person {
+            name: p.name.trim().to_owned(),
+            kind: "natural".into(),
+            ..Default::default()
+        });
+        e.percent += slice;
+        e.control |= p.control;
+        e.senior |= p.senior;
+        e.particulars.include(&p.particulars);
     }
 }
 
@@ -220,13 +274,32 @@ fn check_people(people: &[Person], e: &mut Errors, path: &str, top: bool) {
         if p.kind != "natural" && p.kind != "legal" {
             e.add(format!("{at}.kind"), "invalid");
         }
+        let d = &p.particulars;
         for (field, value, max) in [
-            ("nationality", &p.nationality, 100),
-            ("birth", &p.birth, 100),
-            ("address", &p.address, 500),
-            ("id_number", &p.id_number, 50),
+            ("nationality", &d.nationality, 100),
+            ("birth", &d.birth, 100),
+            ("birth_place", &d.birth_place, 200),
+            ("address", &d.address, 500),
+            ("id_number", &d.id_number, 50),
+            ("id_country", &d.id_country, 100),
         ] {
             e.opt_text(&format!("{at}.{field}"), value, max);
+        }
+        let mut date = |field: &str, value: &Option<String>| {
+            let text = value.as_deref().filter(|s| !s.trim().is_empty())?;
+            let parsed = v::parse_date(text);
+            if parsed.is_none() {
+                e.add(format!("{at}.{field}"), "invalid_date");
+            }
+            parsed
+        };
+        let issued = date("id_issued", &d.id_issued);
+        let expiry = date("id_expiry", &d.id_expiry);
+        if issued.zip(expiry).is_some_and(|(start, end)| end < start) {
+            e.add(format!("{at}.id_expiry"), "out_of_range");
+        }
+        if d.birth.as_deref().and_then(v::parse_date).zip(issued).is_some_and(|(birth, start)| birth > start) {
+            e.add(format!("{at}.id_issued"), "out_of_range");
         }
         if p.percent < Decimal::ZERO || p.percent > dec(100) {
             e.add(format!("{at}.percent"), "invalid");
@@ -335,16 +408,14 @@ async fn all_rows(st: &AppState, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<
     Ok(out)
 }
 
-/// On `day`: started and not yet ended. `None`: the rows that have not ended (the latest register).
-fn in_force(r: &Held, day: Option<Date>) -> bool {
-    match day {
-        Some(day) => r.effective_on <= day && r.ended_on.is_none_or(|end| end > day),
-        None => r.ended_on.is_none(),
-    }
+/// The date a replacement starts is the first day the previous holding no longer counts.
+fn in_force(r: &Held, day: Date) -> bool {
+    r.effective_on <= day && r.ended_on.is_none_or(|end| end > day)
 }
 
 async fn rows(st: &AppState, ctx: &CompanyCtx, kind: &str, as_of: Option<Date>) -> AppResult<Vec<Held>> {
-    Ok(all_rows(st, ctx, kind).await?.into_iter().filter(|r| in_force(r, as_of)).collect())
+    let day = as_of.unwrap_or_else(crate::invoices::today);
+    Ok(all_rows(st, ctx, kind).await?.into_iter().filter(|r| in_force(r, day)).collect())
 }
 
 fn person_json(r: &Held) -> Value {
@@ -453,6 +524,7 @@ async fn save_shareholders(
             percent: b.percent,
             control: b.basis == "control",
             senior: b.basis == "senior",
+            particulars: b.particulars.clone(),
             ..Default::default()
         })
         .collect();
@@ -524,6 +596,33 @@ struct ExportQuery {
     lang: String,
 }
 
+/// A new shareholder snapshot need not interrupt beneficial ownership. Join adjacent
+/// intervals for the same owner, ignoring rows superseded on the day they began (Art. 8(2)(d)–(e)).
+/// The owner is followed by identity; a row without an identifier (saved before particulars were kept) by name.
+fn tenure(history: &[Held], owner: &Beneficial, on: Date) -> Option<(Date, Option<Date>)> {
+    let same = |p: &Person| {
+        let k = p.identity();
+        if k.numbered && owner.identity.numbered {
+            k == owner.identity
+        } else {
+            v::fold(&p.name) == v::fold(&owner.name)
+        }
+    };
+    let mut period: Option<(Date, Option<Date>)> = None;
+    for row in history.iter().filter(|r| r.ended_on != Some(r.effective_on) && same(&r.person)) {
+        if let Some((_, end)) = &mut period
+            && *end == Some(row.effective_on)
+        {
+            *end = row.ended_on;
+        } else if row.effective_on <= on {
+            period = Some((row.effective_on, row.ended_on));
+        } else {
+            break;
+        }
+    }
+    period.filter(|(_, end)| end.is_none_or(|d| d > on))
+}
+
 /// The register in English or Arabic (`lang=ar`), as a spreadsheet or a PDF (the report font draws Arabic names).
 async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ExportQuery>) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
@@ -567,6 +666,45 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
             vec![b.name.clone(), b.percent.to_string(), basis]
         })
         .collect();
+    let history = all_rows(&st, &ctx, "beneficial").await?;
+    let mut details = Vec::new();
+    let mut incomplete = bos.is_empty();
+    for (i, b) in bos.iter().enumerate() {
+        let span = people.first().and_then(|r| tenure(&history, b, r.effective_on));
+        let d = &b.particulars;
+        incomplete |= !d.complete() || span.is_none();
+        let value = |s: &Option<String>| s.clone().unwrap_or_default();
+        for (label, text) in [
+            (l("Full name", "الاسم الكامل"), b.name.clone()),
+            (l("Nationality", "الجنسية"), value(&d.nationality)),
+            (l("Date of birth", "تاريخ الميلاد"), value(&d.birth)),
+            (l("Place of birth", "مكان الميلاد"), value(&d.birth_place)),
+            (l("Residence or notice address", "عنوان الإقامة أو الإخطار"), value(&d.address)),
+            (l("Passport or ID number", "رقم جواز السفر أو الهوية"), value(&d.id_number)),
+            (l("Country of issue", "بلد الإصدار"), value(&d.id_country)),
+            (l("Issue date", "تاريخ الإصدار"), value(&d.id_issued)),
+            (l("Expiry date", "تاريخ الانتهاء"), value(&d.id_expiry)),
+            (l("Became an owner", "تاريخ اكتساب الصفة"), span.map(|(start, _)| start.to_string()).unwrap_or_default()),
+            (
+                l("Ceases to be an owner", "تاريخ زوال الصفة"),
+                span.and_then(|(_, end)| end).map(|d| d.to_string()).unwrap_or_default(),
+            ),
+        ] {
+            details.push(vec![(i + 1).to_string(), label, text]);
+        }
+    }
+    let mut particulars = sheet(
+        l("Beneficial owner details", "بيانات المالكين الفعليين"),
+        vec![l("Owner", "المالك"), l("Field", "الحقل"), l("Value", "القيمة")],
+        details,
+    );
+    particulars.numeric.fill(false);
+    if incomplete {
+        particulars.note += &l(" · Incomplete owner details", " · بيانات المالكين غير مكتملة");
+    }
+    if q.format == "pdf" {
+        particulars.note += &l(" · Summary, see XLSX for full text", " · ملخص، راجع ملف إكسل للنص الكامل");
+    }
     let sheets = vec![
         sheet(
             l("Partners or shareholders", "الشركاء أو المساهمون"),
@@ -580,9 +718,10 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
         ),
         sheet(
             l("Beneficial owners", "المالكين الفعليين"),
-            vec![l("Name", "الاسم"), l("Percent", "النسبة المئوية"), l("Basis", "Basis")],
+            vec![l("Name", "الاسم"), l("Percent", "النسبة المئوية"), l("Basis", "الأساس")],
             owners,
         ),
+        particulars,
     ];
     let format = if q.format == "pdf" { "pdf" } else { "xlsx" };
     ctx.audit(&st.db, "register.exported", json!({ "as_of": stamp, "format": format, "lang": lang })).await;
@@ -598,11 +737,17 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
     Ok(crate::io::download(crate::io::XLSX_TYPE, format!("register-{stamp}.xlsx"), crate::io::xlsx(&sheets)))
 }
 
-/// Prefer the legal identifier, falling back to the name only where the
-/// register does not give one. Do not combine a namesake with a known parent.
-pub async fn held_by_company(st: &AppState, ctx: &CompanyCtx, name: &str, id: &str) -> AppResult<Option<Decimal>> {
+/// Direct holding of the parent at group formation (Corporate Tax Arts. 40–41). Prefer the legal identifier, falling
+/// back to the name only where the register does not give one. Do not combine a namesake with a known parent.
+pub async fn held_by_company(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    id: &str,
+    on: Date,
+) -> AppResult<Option<Decimal>> {
     let (name, id) = (v::fold(name), v::fold(id));
-    let people = rows(st, ctx, "shareholder", None).await?;
+    let people = rows(st, ctx, "shareholder", Some(on)).await?;
     let (mut matched, mut unnamed, mut ambiguous) = (Decimal::ZERO, Decimal::ZERO, false);
     for r in &people {
         let person = &r.person;
@@ -635,7 +780,7 @@ pub async fn continuity_keeps(
 ) -> AppResult<Vec<Option<bool>>> {
     let all = all_rows(st, ctx, "shareholder").await?;
     let keeps = |from: Date| {
-        if !all.iter().any(|r| in_force(r, Some(from))) {
+        if !all.iter().any(|r| in_force(r, from)) {
             return None;
         }
         let mut days: Vec<Date> = all.iter().map(|r| r.effective_on).filter(|d| *d > from && *d <= to).collect();
@@ -644,9 +789,7 @@ pub async fn continuity_keeps(
         days.dedup();
         let snapshots: Vec<_> = days
             .iter()
-            .map(|d| {
-                holdings(&all.iter().filter(|r| in_force(r, Some(*d))).map(|r| r.person.clone()).collect::<Vec<_>>())
-            })
+            .map(|d| holdings(&all.iter().filter(|r| in_force(r, *d)).map(|r| r.person.clone()).collect::<Vec<_>>()))
             .collect();
         Some(keeps_losses(continuity(&snapshots)))
     };
@@ -821,5 +964,39 @@ mod tests {
                 "people.1.represented.0.kind:invalid",
             ]
         );
+    }
+
+    #[test]
+    fn tenure_follows_the_id_and_falls_back_to_the_name_for_rows_without_one() {
+        let d = |s: &str| v::parse_date(s).unwrap();
+        let held = |name: &str, id: Option<&str>, from: &str, to: Option<&str>| {
+            let mut person = n(name, 100);
+            person.particulars.id_number = id.map(str::to_string);
+            Held {
+                id: Uuid::nil(),
+                effective_on: d(from),
+                ended_on: to.map(d),
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                person,
+            }
+        };
+        let history = [
+            held("Zain", None, "2025-01-01", Some("2025-03-01")),
+            held("Zain", Some("P1"), "2025-03-01", Some("2025-07-01")),
+            held("Zain Ahmad", Some("P1"), "2025-07-01", None),
+        ];
+        let owner = |name: &str| {
+            let mut p = n(name, 100);
+            p.particulars.id_number = Some("P1".into());
+            beneficial(&[p]).0.remove(0)
+        };
+        assert_eq!(tenure(&history, &owner("Zain"), d("2025-08-01")), Some((d("2025-01-01"), None)));
+        // The row without an ID matches only its own name.
+        assert_eq!(tenure(&history, &owner("Zain Ahmad"), d("2025-08-01")), Some((d("2025-03-01"), None)));
+        // A namesake with another ID is someone else.
+        let mut other = n("Zain", 100);
+        other.particulars.id_number = Some("P2".into());
+        let (owners, _) = beneficial(&[other]);
+        assert_eq!(tenure(&history[1..], &owners[0], d("2025-04-01")), None);
     }
 }

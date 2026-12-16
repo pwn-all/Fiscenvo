@@ -6,7 +6,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date as day, money, today } from '#lib/format.ts';
 	import { mapSettlement, normDecimal, parseCsv, presetKind, readXlsx, ROW_KINDS, SETTLEMENT_KINDS, settlementMapping, type Csv, type Marketplace, type SettlementMapping, type SettlementPayout } from '#lib/importers.ts';
-	import { MARKETPLACES, presetsFor, restoreMapping, saveMapping, type ImportBody, type Overview, type Settlement, type SettlementPlan } from '#lib/marketplaces.ts';
+	import { MARKETPLACES, settlementForm, presetsFor, restoreMapping, saveMapping, type ImportBody, type Overview, type Settlement, type SettlementPlan } from '#lib/marketplaces.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Modal from './Modal.svelte';
@@ -27,10 +27,9 @@
 	// Check step
 	let supplierName = $state('');
 	let supplierTrn = $state('');
-	let feeInvoice = $state('');
+	let form = $state(settlementForm());
 	let ordersInvoiced = $state(false);
 	let payouts = $state<SettlementPayout[]>([]);
-	let overlapOk = $state(false);
 	let plan = $state<SettlementPlan | null>(null);
 	let planError = $state('');
 	let busy = $state(false);
@@ -38,6 +37,10 @@
 	const profile = $derived(overview.profiles[marketplace]);
 	const plugin = $derived(marketplace === 'amazon' && overview.amazon_plugin);
 	const mapped = $derived(file ? mapSettlement(file, mapping, preset) : null);
+	const feeCredit = $derived(Number(sumOf((mapped?.rows ?? []).filter((r) => r.kind === 'fee_vat').map((r) => r.amount))) > 0);
+	const feeOptions = $derived(overview.settlements.filter((s) => s.status === 'booked' && s.marketplace === marketplace)
+		.flatMap((s) => s.documents.filter((d) => d.kind === 'expense' && !!d.id && Number(d.vat) > 0)
+			.map((d) => ({ value: d.id!, label: [day(d.date), s.supplier_name, s.fee_invoice, s.reference, money(d.total)].filter(Boolean).join(' · ') }))));
 	const net = $derived(mapped ? sumOf(mapped.rows.map((r) => r.amount)) : '0.00');
 
 	function sumOf(values: string[]): string {
@@ -51,13 +54,14 @@
 		fileError = '';
 		plan = null;
 		planError = '';
-		overlapOk = false;
+		form = settlementForm();
 	}
 	$effect(() => {
 		if (!open) reset();
 	});
 
 	function pickMarketplace(m: string) {
+		form = settlementForm();
 		marketplace = m as Marketplace;
 		preset = presetsFor(marketplace)[0]!;
 		if (file) applyMapping();
@@ -77,14 +81,20 @@
 		const picked = input.files?.[0];
 		input.value = '';
 		if (!picked) return;
+		form = settlementForm();
+		const selection = form;
+		file = null;
 		fileError = '';
-		plan = null;
+		remembered = false;
+		changed();
 		try {
 			const parsed = /\.xlsx$/i.test(picked.name) ? await readXlsx(await picked.arrayBuffer()) : parseCsv(await picked.text());
+			if (selection !== form) return;
 			if (!parsed.headers.length || !parsed.rows.length) throw new Error('empty');
 			file = { ...parsed, name: picked.name };
 			applyMapping();
 		} catch (err) {
+			if (selection !== form) return;
 			file = null;
 			fileError = err instanceof Error && err.message === 'empty' ? t('mkt.empty_file') : t('mkt.bad_file');
 		}
@@ -102,7 +112,10 @@
 		next[i] = Number(v);
 		return next.filter((x, n) => x >= 0 || n < i).filter((x) => x >= 0);
 	};
-	const changed = () => (plan = null);
+	function changed() {
+		plan = null;
+		planError = '';
+	}
 
 	// --- Check ---------------------------------------------------------------------------------------
 	function enterCheck() {
@@ -123,26 +136,34 @@
 			reference: mapped?.reference,
 			rows: mapped?.rows ?? [],
 			payouts: payouts.map((p) => ({ ...p, amount: normDecimal(p.amount) ?? p.amount })).filter((p) => p.date && Number(p.amount) !== 0),
-			fee_invoice: feeInvoice.trim() || undefined,
+			fee_invoice: form.feeInvoice.trim() || undefined,
+			fee_expense_id: feeCredit && form.feeExpense ? form.feeExpense : undefined,
 			supplier_name: supplierName.trim() || undefined,
 			supplier_trn: supplierTrn.replace(/\s/g, '') || undefined,
 			orders_invoiced: ordersInvoiced,
-			overlap_ok: overlapOk,
+			overlap_ok: form.overlapOk,
 			mapping: file ? saveMapping(mapping, file.headers, preset) : undefined
 		};
 	}
 
 	function explain(e: unknown): string {
 		const fields = Object.entries(fieldErrors(e));
-		return fields.length ? fields.map(([f, code]) => `${f}: ${tc('v', code)}`).join(' · ') : errorText(e);
+		return fields.length
+			? fields.map(([f, code]) => `${f === 'fee_expense_id' ? t('mkt.fee_expense') : f}: ${tc('v', code)}`).join(' · ')
+			: errorText(e);
 	}
 
 	async function check() {
+		const checking = form;
+		const request = body();
+		const current = () => checking === form && JSON.stringify(request) === JSON.stringify(body());
 		busy = true;
 		planError = '';
 		try {
-			plan = await post<SettlementPlan>(`${base}/preview`, body());
+			const result = await post<SettlementPlan>(`${base}/preview`, request);
+			if (current()) plan = result;
 		} catch (e) {
+			if (!current()) return;
 			plan = null;
 			planError = explain(e);
 		} finally {
@@ -168,7 +189,7 @@
 
 	const locked = $derived((plan?.warnings ?? []).filter((w) => w.startsWith('period_locked:')));
 	const bookedAlready = $derived(plan?.duplicate?.status === 'booked');
-	const ready = $derived(!!plan && !locked.length && !bookedAlready && (!plan.overlaps.length || overlapOk || !!plan.duplicate));
+	const ready = $derived(!!plan && !locked.length && !bookedAlready && (!plan.overlaps.length || form.overlapOk || !!plan.duplicate));
 	const warning = (w: string) => (w.startsWith('period_locked:') ? t('mkt.w.period_locked', { date: day(w.slice(14)) }) : tc('mkt.w', w));
 	const canNext = $derived(step === 1 ? !!file : step === 2 ? mapping.date.length > 0 && mapping.amounts.length > 0 && !!mapped?.rows.length : true);
 	function jump(n: number) {
@@ -278,9 +299,14 @@
 			<div class="grid c3">
 				<Field id="mkt-supplier" label={t('mkt.supplier')} bind:value={supplierName} hint={t('mkt.supplier_hint')} maxlength={200} oninput={changed} />
 				<Field id="mkt-trn" label={t('mkt.supplier_trn')} bind:value={supplierTrn} inputmode="numeric" maxlength={20} optional oninput={changed} />
-				<Field id="mkt-fee-invoice" label={t('mkt.fee_invoice')} bind:value={feeInvoice} maxlength={100} optional oninput={changed} />
+				<Field id="mkt-fee-invoice" label={t('mkt.fee_invoice')} bind:value={form.feeInvoice} maxlength={100} optional oninput={changed} />
 			</div>
-			<p class="small muted">{t('mkt.fee_invoice_hint')}</p>
+			{#if feeCredit}
+				<Picker id="mkt-fee-expense" label={t('mkt.fee_expense')} bind:value={form.feeExpense} options={feeOptions} onchange={changed} />
+				<p class="small muted" dir="auto">{t('mkt.fee_expense_hint')}</p>
+			{:else}
+				<p class="small muted">{t('mkt.fee_invoice_hint')}</p>
+			{/if}
 			<label class="check">
 				<input type="checkbox" bind:checked={ordersInvoiced} disabled={plugin} onchange={changed} />
 				<span class="stack tight"><span>{t('mkt.orders_invoiced')}</span><span class="small muted">{plugin ? t('mkt.plugin_on') : t('mkt.orders_invoiced_hint')}</span></span>
@@ -302,7 +328,7 @@
 				<button type="button" class="btn sm" onclick={() => ((payouts = [...payouts, { date: today(), amount: '' }]), changed())}><Icon name="plus" size={16} />{t('mkt.add_payout')}</button>
 			</div>
 
-			{#if planError}<div class="alert danger" role="alert">{planError}</div>{/if}
+			{#if planError}<div class="alert danger" role="alert" dir="auto">{planError}</div>{/if}
 			{#if plan}
 				<section class="card plan stack" aria-live="polite">
 					<div class="row between">
@@ -314,7 +340,7 @@
 					{:else if plan.overlaps.length}
 						<div class="alert warn stack tight">
 							<span>{t('mkt.overlap', { periods: plan.overlaps.map((o) => `${o.reference ?? ''} ${day(o.start)} – ${day(o.end)}`.trim()).join(', ') })}</span>
-							<label class="check"><input type="checkbox" bind:checked={overlapOk} /><span>{t('mkt.overlap_ok')}</span></label>
+							<label class="check"><input type="checkbox" bind:checked={form.overlapOk} /><span>{t('mkt.overlap_ok')}</span></label>
 						</div>
 					{/if}
 					{#each plan.warnings.filter((w) => w !== 'no_payout' || !payouts.length) as w (w)}

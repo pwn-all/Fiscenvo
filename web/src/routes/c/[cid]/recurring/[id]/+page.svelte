@@ -150,7 +150,7 @@
 			</div>
 			{#if canWrite()}
 				<div class="row">
-					{#if r.subscription && !r.subscription.cancelled_on}
+					{#if r.subscription && !r.subscription.cancelled_on && (!r.ends || r.ends > today())}
 						<button class="btn" onclick={openChange} disabled={!!busy}>{t('sub.change')}</button>
 						<button class="btn ghost" onclick={() => ((cn = { date: today(), reason: '' }), (cancelOpen = true))} disabled={!!busy}>{t('sub.cancel')}</button>
 					{/if}
@@ -173,7 +173,7 @@
 					<h2>{r.subscription.plan}</h2>
 					<span class="row">
 						<span class="badge info">{t('sub.mrr', { amount: money(r.mrr ?? '0') })}</span>
-						{#if r.subscription.cancelled_on}<span class="badge warn">{t('sub.ends', { date: date(r.subscription.cancelled_on) })}</span>{/if}
+						{#if r.ends}<span class="badge warn">{t('sub.ends', { date: date(r.ends) })}</span>{/if}
 					</span>
 				</div>
 				<ul class="log">

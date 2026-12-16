@@ -34,7 +34,8 @@ Code: `backend/src/pos.rs`, migration `0056_pos.sql`. UI: `web/src/routes/c/[cid
    dot is the decimal point and commas are thousands separators, ignored (`2,000.00` is 2000).
 5. **Print the receipt** (80 mm, English and Arabic) or start the next sale.
 6. **Refund** from a receipt number or from the session's recent receipts. Choose quantities per line and
-   pay back in cash or by card. This issues a credit note and a refund receipt.
+   pay back in cash or by card. The lookup and the refund amount show the original receipt currency.
+   This issues a credit note and a refund receipt.
 7. **Cash in / out** for change from the safe or a bank deposit.
 8. **Close the register** with the counted cash. The difference is booked and the session's Z report is
    kept as a PDF. **Sessions and settings** lists every session with its X/Z report.
@@ -81,16 +82,23 @@ The limit applies to the **combined discount of each line**. Line and order disc
   mirrors `calc.rs`): line net rounded per line, VAT per category on the category's total, half away from
   zero. So the screen, the receipt and the books always agree. A line's amount "incl. VAT" is its net plus
   its own VAT. The legal figures are the totals and the VAT per rate.
+- **Checkout prices.** Before taking payment online, the till sends the selected customer, currency,
+  quantities, lots and discounts to `POST /pos/sales` with `preview: true` and a `client_id`. It shows the
+  priced total including quantity breaks, and sends the returned `quote` with that sale. The quote holds
+  the prices, VAT and exchange rate for that cart on that Gulf calendar day, even if a price list changes
+  during a terminal payment. A different cart must be priced again. Offline checkout uses the saved shelf prices.
 - **Tax-free tags.** A retailer in the Tax Refunds for Tourists Scheme enters the tourist's tag when the sale is
   paid (`tax_free_tag` on `POST /pos/sales`): at least AED 250 of standard-rated goods excluding VAT, items outside
   the scheme left out ([TAX-FILING.md](TAX-FILING.md#tax-free-tags)).
-- **Discounts** reduce the value of the supply (Decree-Law Art. 39). The engine has no document-level
-  allowance, so an order discount is applied to each line.
+- **Discounts** reduce the value of the supply (Decree-Law Art. 39). The till applies an order discount to each line.
 - **Walk-in customer (default).** An individual with no TRN, TIN or Peppol endpoint, at the shop's
-  address, created on first use. A sale to it is a **simplified tax invoice** (Executive Regulation
+  address, created on first use. A taxable sale to it is a **simplified tax invoice** (Executive Regulation
   Art. 59(2), see [E-INVOICING.md](E-INVOICING.md#sales-to-consumers-b2c)). It is not an e-invoice and is
   never sent to the ASP.
-- **A chosen customer.** A business buyer, or an individual with a TRN, gets a full **tax invoice**, which
+- **Commercial receipts.** Sales consisting only of exempt or out-of-scope items, including those by
+  nonregistered sellers, print as **Invoice**. Their refunds print as **Credit Note**. This applies to
+  the till, offline sales and thermal printing (VAT Decree-Law Arts. 65 and 70, Executive Regulation Arts. 59 and 60).
+- **A chosen customer.** On a taxable sale a business buyer, or an individual with a TRN, gets a full **tax invoice**, which
   is an e-invoice. The usual buyer checks apply (`422 customer.*`). Submit it to the ASP from the invoice
   page, like any other invoice.
 - **Numbering (decision): a series per register.** Each register session numbers its receipts in its own
@@ -128,7 +136,12 @@ The limit applies to the **combined discount of each line**. Line and order disc
   pay back 0.11 twice. So, per VAT category, a refund that returns the rest of the category takes exactly the
   net that is left, and with it the VAT that is left; a partial refund moves its net by a few fils at most,
   toward less, so that what is left still carries the VAT that is left (here 0.09, then 0.12). The fils go on
-  the category's line with the largest net, stated as its net unit price. The till asks for the amount first
+  the category's line with the largest net, stated as its net unit price. When a four-decimal unit price
+  cannot express that amount, the receipt shows a separate rounding charge or allowance in the same VAT
+  category. If no split can preserve both the sale's net and its rounded VAT, the till stops before payment
+  (`422 lines: refund_together`). For example, AED 0.10 at 5% carries one fil of VAT, but two credits of
+  AED 0.05 would carry none (VAT Executive Regulation Art. 61). Return the remaining items in that VAT
+  category together. The till asks for the amount first
   (`preview: true` in `RefundIn`) and pays back exactly that, by hand or on a terminal. A preview has no side
   effects: it ignores `client_id`, never replays or issues an interrupted refund, and keeps nothing.
 
@@ -204,22 +217,30 @@ The till keeps selling when the network drops: to walk-in customers, for cash (A
 recorded manually. A card terminal, a business buyer, refunds and closing need the network. It opens
 offline only in a browser still signed in: signing out drops the device key and the till's start-up copy,
 so nobody sells offline on a signed-out device (sales still queued stay sealed for the next sign-in).
+Offline checkout waits for the IndexedDB transaction to complete and requests strict durability on
+writes. This asks the browser to flush the data to storage first. Without IndexedDB the till must
+receive a server receipt before showing a completed sale. Clearing browser data can still erase unsent
+sales. Sync the register before clearing any data.
 
 - **Numbers.** The register's series makes this possible: the till knows its next number (`next_receipt`
   in the session) and keeps numbering in order. A register session belongs to the device that opened it
   (a random id the till keeps; a sale from any other device, or one that does not say which it is, gets
-  `409 other_device`), so two tills never use the same number. On the device, an offline sale's number and
-  the queued sale are written in one IndexedDB transaction (a counter per session, never behind the
+  `409 other_device`), so two tills never use the same number. Every sale reserves its number on the device before sending or printing.
+  Online requests include `receipt_seq`, checked against the same series. The number and
+  the encrypted sale are written in one IndexedDB transaction (a counter per session, never behind the
   server's next number): a number is never taken without its sale (a closed browser, a full disk), two tabs
   never take the same one, a dropped sale's number is never taken again, and a queued sale is never replaced.
   A write counts only once its transaction has committed, so a receipt is printed only for a sale that is
   stored. Two tabs opening a session at once use the same key and device id (created if absent, in one
-  transaction).
+  transaction). A lost reply can be retried from that reservation. A definite refusal releases an
+  unprinted number only if no later sale has taken a number. Otherwise the earlier number waits for
+  the manager to void it, and the later receipt keeps its number.
 - **The sale** is priced from the till's copy of the catalogue, computed as the engine will compute it,
   printed at once with its number and time, and queued. The till's copy of the session, catalogue and
   company and the queue are kept in IndexedDB, **encrypted** (below).
 - **Sending.** When the network is back (and every 30 seconds while something waits) the till sends the
-  queue in number order to `POST /pos/sales` with `offline: { seq, sold_at }` and the unit prices it charged.
+  queue in number order to `POST /pos/sales` with `offline: { seq, sold_at }` and the unit prices,
+  VAT categories and exemption codes on the receipt.
   The server accepts a number only if it is exactly the register's next (`409 out_of_order`; `409
   number_taken` for one already used or void), so the series stays gapless. Every sale carries the till's
   own id for it (`client_id`, required offline), from which the server derives its document id: the same
@@ -228,7 +249,9 @@ so nobody sells offline on a signed-out device (sales still queued stay sealed f
   number), so it is never taken for synced. New sales wait until the queue is through. The invoice is issued then, dated the day of the sale (Gulf time): stock, the
   ledger and the VAT return follow from it as from any sale.
 - **Conflicts.** The receipt the customer holds is a legal document, so an offline sale is recorded at the
-  price the till charged even if the catalogue price changed or the item was archived meanwhile; each
+  price and VAT treatment the till charged. The server checks the VAT category and exemption code against
+  the item and its revisions since opening. An older receipt without a classification stops for resolution
+  if that treatment has changed. A change of price or classification, or archiving the item, is reported. Each
   difference is kept on the sale (`conflicts`), shown in the sync log and counted in the Z report for the
   manager. Discount limits still apply, to the price too: the offline flag is the till's word, so a cashier's
   offline price must be within the discount limit of a price the item had since the session opened (the
@@ -237,20 +260,29 @@ so nobody sells offline on a signed-out device (sales still queued stay sealed f
   period was filed, …) stops the queue, since later numbers depend on it; it is shown in the sync log and an
   accountant, admin or owner may drop it (it stays in the log). Dropping first voids its number on the
   server (`POST /pos/sessions/:id/void`, the register's next number only, listed in the Z report), so the
-  sales numbered after it still go through. The register cannot close while sales wait in any tab: closing
+  sales numbered after it still go through. The drop applies only to the refused sale the manager saw.
+  A different sale that later took the same unprinted number stays queued.
+  The register cannot close while sales wait in any tab: closing
   checks the device's queue and marks the register closing in the same transaction, and no tab queues a
-  sale while that mark stands (it lapses after two minutes, for a tab that closed mid-way). Once the server
+  sale until the close is refused. If the reply is lost, retry the close online. After a tab disappears
+  during closing, another tab can retry the close after two minutes. Neither a lost reply nor a
+  timeout reopens the register for sales. Once the server
   has closed the register the mark becomes permanent (it survives the shredding of the session's records), so
-  a tab still open on it, or opened later, queues and prints nothing more for it.
+  a stale close attempt cannot clear it. A tab still open on the register, or opened later, queues and
+  prints nothing more for it.
 - **A sale interrupted after it took its number** (the server restarted, the connection broke) keeps its
   number, its card approvals and its draft together; sent again under its `client_id` it is issued under that
-  number. A refund carries a `client_id` the same way. The till keeps these ids (and a terminal operation's)
+  number. The till sends the original `session_id` with sales and refunds. After closing, a retry can
+  retrieve its receipt from that session and cannot post it in the new session. A refund carries a
+  `client_id` the same way. The till keeps these ids (and a terminal operation's)
   after any answer that does not say the request was refused (a network error, a 5xx, a gateway's error), so
   its retry replays the same sale or refund; only a 4xx with the server's error code starts a new one, and so
   does any change to the cart (items, quantities, discounts, customer, currency): another cart is another sale.
   Card approvals taken for a cart that is cleared are listed as unused, to use or pay back. A
   refund whose recording got no sure answer is sent again exactly as it was (same `client_id`, same terminal
-  approval) before anything else, also after the refund window is reopened: a new preview would count
+  approval) before anything else, also after the refund window is reopened. The receipt lookup and refund
+  fields stay locked while the outcome is uncertain. Reusing the id for another receipt, quantity or
+  tender returns `409 sale_conflict`. A new preview would count
   against the quantities the first one may already have taken. One never sent again is dropped at closing and its number is reused (the last one) or listed as
   void. A sale that fails to issue gives its number and approvals back at once.
 - **Encryption at rest and the threat model.** Everything the till keeps for offline work is AES-256-GCM
@@ -344,17 +376,20 @@ With one installed, the payment window offers its terminals, and **Card recorded
 ## Loyalty points
 
 Shops can run loyalty points (B155, *POS settings → Loyalty points*: `loyalty: { earn, value, expiry_months? }`).
-A customer chosen at the till earns `earn` points per AED it paid otherwise than with points (whole points, rounded
+Points apply to AED sales and refunds only. A foreign-currency return is paid back in its own currency
+by cash or card. A customer chosen at the till earns `earn` points per AED it paid otherwise than with points (whole points, rounded
 down) and pays with them as a tender (`{ method: "loyalty", amount }`, AED), each point worth `value` AED. The walk-in
 customer neither earns nor pays with points, nor does an offline sale (points are checked online, `422 payments:
 invalid`); spending more than the customer has is `422 payments: loyalty_balance`, checked under a lock of the
-customer so two tills never spend the same points; the points of every sale not issued yet count as spent, also of one
-that waited for its register while later sales were counted.
+customer shared with returns. A pending redemption or return reserves the points it withdraws. New points,
+including a refund paid back as points, become available only when the document is issued.
 
 - **Derived, never stored twice.** Points are frozen on the sale's till record (earned, redeemed, the value of a
   point then) and a customer's balance is worked out from its issued POS documents: sending the same sale again
   finds its receipt (as every sale's `client_id`), so it never earns twice. Points are used oldest first and expire
-  `expiry_months` after they were earned (none without it); `GET /pos/loyalty?customer=` gives the balance and its
+  `expiry_months` after they were earned. Each award keeps its own expiry, including no expiry.
+  For older awards without stored terms, the first settings change preserves the preceding expiry
+  policy. Removing or changing the policy affects only future awards. The request `GET /pos/loyalty?customer=` gives the balance and its
   worth for the till. A balance opens only the POS documents written since the last one counted: what the issued
   ones hold for loyalty is kept with the company's data, sealed with the company key (`pos_loyalty`, one checkpoint
   per company), moved on by the read that counts them (the sale's own transaction when a till redeems points) and
@@ -363,12 +398,16 @@ that waited for its register while later sales were counted.
   gone), every document is counted again. It is left out of backups and counted again after a restore. Writing it
   never waits: not for another writer, nor for a sign-off or a filing holding the company exclusively while it reads
   the ledger (the checkpoint then moves on at the next read).
-- **Refunds.** A refund takes back the points its share of the sale earned, never more than the sale earned less
+- **Refunds.** A refund takes back the points earned on the cumulative share returned, rounded to
+  whole points, less earlier withdrawals. It never takes more than the sale earned less
   earlier refunds, nor more than the customer has left (points spent already stay spent). A sale to a named customer
-  can be refunded **as points** (`method: "loyalty"`): the amount comes back as points at the value of a point.
+  can be refunded **as points** (`method: "loyalty"`): the amount comes back as points at the current redemption value.
 - **Books** (both bases; IFRS 15.B39-B43): the value of points earned is a liability, deferred revenue in **2400**
   (Dr 4000 Sales / Cr 2400 on the sale's day); a points tender pays the invoice out of 2400 (`ledger::payment_account`
-  `loyalty`); points a refund takes back return their value to sales; points that expire unused become revenue on
+  `loyalty`). The ledger releases the carrying amount of the oldest points used, rounding the balance on
+  each lot to fils. When a change of value makes the tender differ from that amount, a separate entry on
+  the redemption date adjusts sales and deferred revenue for the difference. A refund withdrawing earned
+  points releases their carrying amount. Points that expire unused become revenue on
   the day they expire (breakage, IFRS 15.B46). The tax invoice shows the full price paid partly with points: VAT is on
   the full price (points are a means of payment the shop issued); a shop whose adviser treats redemption as a discount
   should not use the points tender. The Z report lists points as a tender of their own; expected cash is unchanged.
@@ -495,19 +534,24 @@ type Tender = { method: 'cash' | 'card'; amount: string; currency?: string;   //
   terminal?: { operation: string } };   // a card approved on a terminal; receipts add install, terminal, transaction_id, reference, card
 type SaleIn = {
   customer_id?: string;   // default: the walk-in customer
+  preview?: boolean;      // with client_id: price the cart, returning { quote, total, lines, exchange_rate }
+  quote?: string;         // with that client_id and cart: settle at the quoted price
   lines: { item_id: string; quantity: string; discount_percent?: string;
-           unit_price?: string }[];  // 1–200 catalogue items, not archived; unit_price only offline (what the till charged)
+           unit_price?: string; tax_category?: string; exemption_code?: string }[]; // the offline price and VAT snapshot
   payments: Tender[];     // what the customer hands over
   currency?: string;      // AED (default) or a configured currency
   device?: string;        // the till's id; a session opened with one takes sales from that device only
+  session_id?: string;    // the session in which the till priced this sale
   client_id?: string;     // the till's id for this sale (UUID), the same on every retry; required offline
+  receipt_seq?: number;   // number reserved on this device before an online request, requires client_id
   offline?: { seq: number; sold_at: string };  // a sale made without the network: its number in the series, its time
   notes?: string;
 };
-type RefundIn = { lines: { line: number; quantity: string }[]; method: 'cash' | 'card'; reason?: string;
+type RefundIn = { lines: { line: number; quantity: string }[]; method: 'cash' | 'card' | 'loyalty'; reason?: string;
   terminal?: { operation: string };   // a card refund approved on a terminal (`/pos/terminal/refund`)
+  session_id?: string;                // original refund session
   client_id?: string;                 // the till's id for this refund, the same on every retry
-  preview?: boolean };                // only the refund's lines and total (`{ total, lines }`); nothing kept
+  preview?: boolean };                // only the refund calculation (`{ total, lines, adjustments }`); nothing kept
 type Receipt = {
   document: Invoice & { seller: CompanyProfile };   // the issued document, seller as issued
   session_id: string; refund_of: string | null;
@@ -545,10 +589,11 @@ Sale errors besides the invoice's own (`422 lines.N.*`, `customer.*`):
 - `lines.N.discount_percent: discount_limit`; `lines.N.unit_price: discount_limit` (a cashier's offline price, see Conflicts);
 - `payments: insufficient`: less than the total; `payments: out_of_range`: card above the total;
 - `payments.N.method: invalid`; `payments.N.currency: invalid` (not configured, not cash, or not an AED sale);
+- `409 quote_changed` (the quote no longer matches the sale or its date).
 - `currency: invalid`; `409 rate_outdated` (the rate is older than yesterday);
 - `409 other_device` (the session belongs to another till, or the request names no device), `409 out_of_order`
   (an offline sale after the register's next), `409 number_taken` (its number is already used or void),
-  `409 sale_conflict` (the same `client_id` under another number), `422 client_id: required` (offline),
+  `409 sale_conflict` (the same `client_id` under another number, payload or original receipt), `422 client_id: required` (offline),
   `422 offline.sold_at: out_of_range`, `422 customer_id: invalid` (offline: walk-in only);
 - `409 terminal_not_approved` (no approval of this session under that operation, or not for this amount and
   currency), `409 terminal_used`.

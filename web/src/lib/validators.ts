@@ -63,8 +63,14 @@ export function isDecimal(v: string, maxDp: number, allowNegative = false): bool
 	return re.test(v.trim());
 }
 
-/** An invoice line's quantity: positive, or negative on a deposit deduction (docs/SALES-ORDERS.md "Deposits"); never zero. */
-export function lineQuantity(v: string | undefined, deduction: boolean): Code {
+/** The share of input tax recovered on a purchase or reversed on a supplier credit note. */
+export function recoveryPercent(value: string, method: string, credit: boolean): boolean {
+	return isDecimal(value, credit && method === 'marketplace' ? 12 : 2) && Number(value) <= 100;
+}
+
+/** A negative quantity deducts an advance or retention left off until release (docs/SALES-ORDERS.md). */
+export function lineQuantity(v: string | undefined, line: Pick<import('./types.ts').Line, 'deposit_id' | 'retention'>): Code {
+	const deduction = !!line.deposit_id || !!line.retention;
 	if (!v?.trim()) return 'required';
 	if (!isDecimal(v, 4, deduction)) return 'invalid_decimal';
 	return (deduction ? Number(v) < 0 : Number(v) > 0) ? null : 'out_of_range';

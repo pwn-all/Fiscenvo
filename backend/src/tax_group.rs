@@ -571,14 +571,16 @@ async fn put_tax_group(
     for c in &g.companies {
         loaded.extend(member(&st, &auth, *c).await.ok());
     }
-    if let Some(parent) = loaded.iter().find(|m| m.id == tg.parent) {
+    if let Some(on) = v::parse_date(&tg.effective_from)
+        && let Some(parent) = loaded.iter().find(|m| m.id == tg.parent)
+    {
         let parent_profile = parent.ctx.profile(&st.db).await?;
         for m in &loaded {
             if m.id == tg.parent || tg.ownership.contains_key(&m.id) {
                 continue;
             }
             if let Some(pct) =
-                crate::registers::held_by_company(&st, &m.ctx, &parent_profile.legal_name, &parent_profile.legal_id)
+                crate::registers::held_by_company(&st, &m.ctx, &parent_profile.legal_name, &parent_profile.legal_id, on)
                     .await?
             {
                 tg.ownership.insert(m.id, pct);

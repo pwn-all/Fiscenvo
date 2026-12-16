@@ -99,6 +99,19 @@ async fn trash_documents_import_export() {
     let (status, _) = ceo.call("POST", &format!("{base}/documents/{doc_id}/parse"), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "AI must be switched on first");
     // Results read on the user's device are re-validated by the server like cloud AI output.
+    let imported = json!({
+        "currency": "USD", "treatment": "reverse_charge", "total_amount": "100.10", "vat_amount": "0",
+        "lines": [
+            {"description":"Hosting","net_amount":"100.10","vat_amount":"0","treatment":"reverse_charge"},
+            {"description":"Setup","net_amount":"0","treatment":"zero"}
+        ]
+    });
+    let local =
+        ceo.ok("PUT", &format!("{base}/documents/{doc_id}/parsed"), Some(json!({"raw":imported,"engine":"ocr"}))).await;
+    let service = &local["parsed"]["suggestion"];
+    assert_eq!(service["net_amount"], "100.10");
+    assert_eq!(service["vat_amount"], "5.005");
+    assert_eq!(service["lines"][0]["vat_amount"], "5.005");
     let raw = json!({ "supplier_name": "DEWA", "supplier_trn": "12345", "date": "2026-10-05", "net_amount": "1,000.00",
                       "vat_amount": "50.00", "category": "utilities", "confidence": "high", "notes": "ok" });
     let (status, _) = ceo

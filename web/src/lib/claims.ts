@@ -20,6 +20,7 @@ export type ReceiptInput = {
 	amount: string;
 	vat_amount: string;
 	vat_document: VatDocument;
+	treatment?: 'reverse_charge' | 'import_goods' | null;
 	project_id?: string | null;
 	notes?: string | null;
 	/** Category `employee_benefits`: the exception that lets the company recover its VAT. */
@@ -69,7 +70,9 @@ export function fromScan(s: Record<string, unknown>): Partial<Record<keyof Recei
 		if (v) out[k] = v;
 	}
 	// Reverse charge and import VAT are self-assessed, never paid to the seller: not part of what the employee paid.
-	const selfAssessed = ['reverse_charge', 'import_goods'].includes(str('treatment') ?? '');
+	const kind = str('treatment');
+	const selfAssessed = kind === 'reverse_charge' || kind === 'import_goods';
+	if (selfAssessed) out.treatment = kind;
 	const [net, vat] = [str('net_amount'), selfAssessed ? '0.00' : str('vat_amount')];
 	if (net) out.amount = sumAmounts([net, vat]);
 	if (vat) out.vat_amount = vat;

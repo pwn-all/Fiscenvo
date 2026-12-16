@@ -611,6 +611,13 @@ async fn suppliers_portal_and_payments() {
         "the incoming invoice (1050) and the unpaid No Bank Co bill (105) are still owed"
     );
     assert_eq!(state(&ceo.ok("GET", &format!("{sup}/{gulf_id}"), None).await, &b1), "paid");
+    ceo.ok("POST", &portal, Some(json!({}))).await;
+    let paid_page = view(&app, &g).await.1.unwrap();
+    let paid_gp9 = paid_page["bills"].as_array().unwrap().iter().find(|b| b["id"] == b1).unwrap();
+    assert_eq!(paid_gp9["state"], "paid");
+    assert_eq!(paid_gp9["original_amount"], "1050.00");
+    assert_eq!(paid_gp9["outstanding"], "0.00");
+    assert_eq!(gp9["outstanding"], "1050.00");
     assert_eq!(ceo.call("POST", &format!("{batches}/{batch_id}/cancel"), None).await.0, StatusCode::CONFLICT);
     // Undoing the match takes each bill's payment back: owed again, due when planned; the batch is sent again.
     ceo.ok("POST", &format!("{bank}/transactions/{line_id}/reset"), None).await;
@@ -1014,14 +1021,19 @@ async fn supplier_payment_guards() {
     let (status, err) = acc.call("POST", &matching, Some(to_batch.clone())).await;
     assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bill_changed")));
     ceo.ok("PUT", &format!("{exp}/{g2}"), Some(bill(gulf_name, Some(gulf_trn), "GP-2", "AED", "200", "10"))).await;
-    adm.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    let saved = adm.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
     let mut noted = bill(gulf_name, Some(gulf_trn), "GP-2", "AED", "200", "10");
     noted["notes"] = json!("Checked");
     assert_eq!(acc.ok("PUT", &format!("{exp}/{g2}"), Some(noted)).await["approval"], "pending");
     let (status, err) = acc.call("POST", &matching, Some(to_batch.clone())).await;
     assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bill_changed")));
     ceo.ok("POST", &format!("{exp}/{g2}/approve"), Some(json!({}))).await;
-    adm.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": false }))).await;
+    adm.ok(
+        "PUT",
+        &format!("{base}/expense-approvals/settings"),
+        Some(json!({ "enabled": false, "updated_at":saved["updated_at"] })),
+    )
+    .await;
     assert_eq!(acc.ok("POST", &matching, Some(to_batch)).await["status"], "matched");
     assert_eq!(ceo.ok("GET", &format!("{batches}/{paid_id}"), None).await["status"], "paid");
 
@@ -1856,6 +1868,10 @@ async fn bills_stay_open_until_paid() {
     assert_eq!(bal(&mut ceo, "1450").await, Decimal::ZERO);
     let a = ceo.ok("GET", &format!("{exp}/{advance}"), None).await;
     assert_eq!(a["open_balance"].as_str(), Some("0.00"), "the advance is used up");
+    // Only the original advance proves a payment. Its application creates no second voucher.
+    let pv = ceo.ok("GET", &format!("{exp}/{advance}/voucher?format=json"), None).await;
+    assert_eq!(dec(&pv["amount"]), dec(&json!("5000")));
+    assert_eq!(ceo.call("GET", &format!("{exp}/{order}/voucher?format=json"), None).await.0, StatusCode::CONFLICT);
     // An advance is not a purchase: no VAT, no cost.
     let (status, err) =
         ceo.call("POST", &exp, Some(bill("ADV-X", -1, "100", "5", json!({ "category": "supplier_advance" })))).await;

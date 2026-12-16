@@ -6,9 +6,10 @@
 	import { get, getBlob, downloadBlob, post, put } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, monthLabel, today } from '#lib/format.ts';
+	import { date, dateTime, monthLabel, today } from '#lib/format.ts';
 	import { hm, punchesFrom, shiftMonth, timesOf, uaeTime, type SheetMonth, type SheetRow, type Shift, type Totals } from '#lib/attendance.ts';
 	import Field from './Field.svelte';
+	import ShiftBreaks from './ShiftBreaks.svelte';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
 
@@ -47,7 +48,7 @@
 	}
 
 	// --- One employee's month --------------------------------------------------------------------
-	type Detail = { employee: { id: string; name: string }; month: string; closed: boolean; sheet: SheetMonth; shifts: Shift[] };
+	type Detail = { employee: { id: string; name: string }; month: string; closed: boolean; sheet: SheetMonth; shifts: Shift[]; deleted_shifts: Shift[] };
 	let detail = $state<Detail | null>(null);
 	let open = $state(false);
 	async function show(id: string) {
@@ -73,10 +74,11 @@
 	}
 
 	let fixOpen = $state(false);
-	let fix = $state({ id: '' as string | null, date: '', in: '', break_start: '', break_end: '', out: '', reason: '' });
+	let fix = $state({ id: '' as string | null, date: '', ...timesOf([]), original: [] as Shift['punches'], reason: '' });
 	let fixErrors = $state<Record<string, string>>({});
 	function edit(day: string, s?: Shift) {
-		fix = { id: s?.id ?? null, date: day, ...(s ? timesOf(s.punches) : { in: '', break_start: '', break_end: '', out: '' }), reason: '' };
+		const original = s?.punches ?? [];
+		fix = { id: s?.id ?? null, date: day, ...timesOf(original), original, reason: '' };
 		fixErrors = {};
 		fixOpen = true;
 	}
@@ -87,7 +89,7 @@
 		fixErrors = {};
 		try {
 			// No clock-out leaves the shift open (clocked in on the employee's behalf).
-			const punches = remove ? [] : punchesFrom(fix.date, { in: fix.in, break_start: fix.break_start || undefined, break_end: fix.break_end || undefined, out: fix.out });
+			const punches = remove ? [] : punchesFrom(fix.date, fix, fix.original);
 			const body = { employee_id: detail.employee.id, date: fix.date, punches, reason: fix.reason };
 			if (fix.id) await put(`${base}/shifts/${fix.id}`, body);
 			else await post(`${base}/shifts`, body);
@@ -201,6 +203,25 @@
 					</tbody>
 				</table>
 			</div>
+			{#if detail.deleted_shifts?.length}
+				<details class="card soft">
+					<summary>{t('att.deleted_shifts', { n: detail.deleted_shifts.length })}</summary>
+					{#each detail.deleted_shifts as shift (shift.id)}
+						<h3>{date(shift.day)}</h3>
+						<ol class="stack tight">
+							{#each shift.history as change}
+								<li>
+									<strong>{tc('att.change', change.what)}</strong> · {change.by_name} · {dateTime(change.at)}
+									{#if change.reason}<div dir="auto">{change.reason}</div>{/if}
+									{#if change.before.length}
+										<div class="small muted">{t('att.before_change')} <bdi dir="ltr">{change.before.map((p) => uaeTime(p.at)).join(' · ')}</bdi></div>
+									{/if}
+								</li>
+							{/each}
+						</ol>
+					{/each}
+				</details>
+			{/if}
 			{#if writable}
 				<div class="row between">
 					{#if detail.sheet.status === 'approved'}
@@ -221,9 +242,8 @@
 		<div class="grid c2">
 			<Field id="cor-in" label={t('att.action.in')} type="time" bind:value={fix.in} />
 			<Field id="cor-out" label={t('att.action.out')} type="time" bind:value={fix.out} optional hint={t('att.out_empty_hint')} />
-			<Field id="cor-bs" label={t('att.action.break_start')} type="time" bind:value={fix.break_start} optional />
-			<Field id="cor-be" label={t('att.action.break_end')} type="time" bind:value={fix.break_end} optional />
 		</div>
+		<ShiftBreaks idp="cor" bind:breaks={fix.breaks} />
 		{#if fixErrors.punches}<p class="err">{tc('att.punch_err', fixErrors.punches)}</p>{/if}
 		<Field id="cor-reason" label={t('att.reason')} type="textarea" rows={2} bind:value={fix.reason} error={fixErrors.reason} hint={t('att.reason_hint')} />
 		<div class="row between">

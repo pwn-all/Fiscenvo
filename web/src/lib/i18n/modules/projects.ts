@@ -1,5 +1,16 @@
 // Strings for projects and time tracking. `ar` must cover every key of `en`.
 export const en = {
+	'pj.reprice': 'Use current billing and cost rates for this entry',
+	'err.project_changed': 'The project changed. Reload it to use the latest terms.',
+	'err.project_currency': 'This project has time entries. Use a new project for a different currency.',
+	'err.time_changed': 'The selected time changed. Reload the project and check the entries.',
+	'pj.no_rate': 'Missing rate',
+	'pj.missing_rate': 'An entry has no billing rate. Set a member or fallback rate, then edit the entry to use the current rates.',
+	'err.project_cost_billed': 'A billed purchase line must keep its project, position and AED amount.',
+	'pj.purchase_project': 'Use purchase project',
+	'pj.saved_project': 'Saved project',
+	'pj.merge_projects': 'Choose the same project on each line to combine them.',
+	'err.project_work_changed': 'The work on this draft changed or was billed elsewhere. Check the project before invoicing.',
 	'pj.nav': 'Projects',
 	'pj.title': 'Projects & time',
 	'pj.sub': 'Track time and costs per project, bill unbilled work and see what each project earns.',
@@ -104,6 +115,17 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'pj.reprice': 'Use current billing and cost rates for this entry',
+	'err.project_changed': 'The project changed. Reload it to use the latest terms.',
+	'err.project_currency': 'This project has time entries. Use a new project for a different currency.',
+	'err.time_changed': 'The selected time changed. Reload the project and check the entries.',
+	'pj.no_rate': 'Missing rate',
+	'pj.missing_rate': 'An entry has no billing rate. Set a member or fallback rate, then edit the entry to use the current rates.',
+	'err.project_cost_billed': 'A billed purchase line must keep its project, position and AED amount.',
+	'pj.purchase_project': 'Use purchase project',
+	'pj.saved_project': 'Saved project',
+	'pj.merge_projects': 'Choose the same project on each line to combine them.',
+	'err.project_work_changed': 'The work on this draft changed or was billed elsewhere. Check the project before invoicing.',
 	'pj.nav': 'المشاريع',
 	'pj.title': 'المشاريع والوقت',
 	'pj.sub': 'تتبّع الوقت والتكاليف لكل مشروع، وأصدر فواتير العمل غير المفوتر، واعرف ربح كل مشروع.',

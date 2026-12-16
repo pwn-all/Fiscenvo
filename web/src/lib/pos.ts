@@ -18,6 +18,7 @@ export type PosItem = {
 	price: string;
 	currency: string;
 	tax_category: TaxCategory;
+	exemption_code?: string | null;
 	on_hand: string | null;
 	/** Batch or serial tracking: a serial item is sold one scanned serial number per unit. */
 	tracking?: Tracking;
@@ -119,7 +120,7 @@ export type Report = {
 	difference: string | null;
 };
 export type CashMove = { kind: 'in' | 'out'; amount: string; reason: string; at: string };
-export type SessionDocument = { id: string; kind: 'invoice' | 'credit_note'; number: string; total: string; issued_at?: string; tenders: Tender[] };
+export type SessionDocument = { id: string; kind: 'invoice' | 'credit_note'; number: string; currency: string; total: string; issued_at?: string; tenders: Tender[] };
 export type Session = {
 	id: string;
 	number: number;
@@ -226,6 +227,7 @@ export function toLine(c: CartLine, orderDiscount: string, sale: SaleCurrency = 
 		unit_price: priceIn(item, sale),
 		discount_percent: compound(c.discount, orderDiscount) || undefined,
 		tax_category: item.tax_category,
+		exemption_code: item.exemption_code ?? undefined,
 		item_id: item.id
 	};
 }

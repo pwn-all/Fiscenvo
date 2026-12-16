@@ -119,7 +119,7 @@ struct Step {
     month: Option<String>,
     from: Option<String>,
     order: Option<String>,
-    /// Credit note: the earlier summary invoice it corrects (`None`: this settlement's invoice of its month).
+    /// Original summary invoice (when not this settlement's), or original fee expense for a fee credit.
     original: Option<Uuid>,
     /// Credit note: the month of this settlement's own summary it corrects (none on settlements saved before
     /// it was kept: then its own month).
@@ -143,7 +143,7 @@ struct Settlement {
     fee_vat: Decimal,
     other: Decimal,
     recoverable: bool,
-    /// A fee credit's recoverable share, mirrored from the latest booked fees (`None`: 100 or 0 by `recoverable`).
+    /// A fee credit's recoverable share, mirrored from the linked expense (`None`: 100 or 0 by `recoverable`).
     recoverable_percent: Option<Decimal>,
     fee_invoice: Option<String>,
     supplier_name: String,
@@ -165,6 +165,8 @@ struct ImportIn {
     reference: Option<String>,
     rows: Vec<Row>,
     payouts: Vec<Payout>,
+    /// The original marketplace fee expense a VAT-bearing fee credit corrects.
+    fee_expense_id: Option<Uuid>,
     /// The marketplace's tax invoice for the fees: its number makes the input VAT recoverable.
     fee_invoice: Option<String>,
     supplier_name: Option<String>,
@@ -334,15 +336,53 @@ fn overlaps(a: (&str, &str), b: (&str, &str)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
-/// Words of a document's notes and references, to find an order's invoice by its number.
-fn order_tokens(i: &InvoiceInput) -> Vec<String> {
-    let text = [i.notes.as_deref(), i.purchase_order.as_deref(), i.buyer_reference.as_deref()];
-    text.into_iter()
-        .flatten()
-        .flat_map(|t| t.split_whitespace())
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_uppercase())
-        .filter(|w| w.len() >= 3)
-        .collect()
+/// One explicit marketplace/order reference per line. The Amazon integration writes
+/// "Amazon.ae order X (id X).". A word in an unrelated memo does not identify a sale.
+fn order_links(marketplace: &str, input: &InvoiceInput) -> std::collections::BTreeSet<String> {
+    let market = label(marketplace).to_uppercase();
+    let mut links = std::collections::BTreeSet::new();
+    let fields = [&input.notes, &input.purchase_order, &input.buyer_reference];
+    for line in fields.into_iter().flatten().flat_map(|text| text.lines()) {
+        let line = line.trim().trim_end_matches('.').to_uppercase();
+        let Some(order) = line.strip_prefix(&market).and_then(|s| s.strip_prefix(" ORDER")) else { continue };
+        let single = order.strip_prefix(' ');
+        let Some(ids) = single.or_else(|| order.strip_prefix("S ")) else { continue };
+        let ids = if let Some((id, suffix)) = ids.split_once(" (ID ") {
+            if suffix.strip_suffix(')') != Some(id) {
+                continue;
+            }
+            id
+        } else {
+            ids
+        };
+        let list = ids.replace(" AND ", ",");
+        let ids: Vec<_> = list.split(',').map(str::trim).collect();
+        if (single.is_some() && ids.len() != 1)
+            || ids.iter().any(|id| {
+                id.is_empty() || !id.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+            })
+        {
+            continue;
+        }
+        links.extend(ids.into_iter().map(str::to_string));
+    }
+    links
+}
+
+fn order_invoices<'a>(
+    marketplace: &str,
+    docs: &'a [invoices::Stored],
+) -> HashMap<String, Option<&'a invoices::Stored>> {
+    let mut orders = HashMap::new();
+    for s in docs
+        .iter()
+        .filter(|s| s.issued() && s.kind == "invoice" && s.imported.is_none() && s.doc.input.currency == "AED")
+    {
+        for order in order_links(marketplace, &s.doc.input) {
+            orders.entry(order).and_modify(|candidate| *candidate = None).or_insert(Some(s));
+        }
+    }
+    orders
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +465,7 @@ async fn save_step(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &Settlement) ->
 
 struct Built {
     data: Settlement,
+    credited: FeeCredits,
     fingerprint: Vec<u8>,
     duplicate: Option<StoredSettlement>,
     overlaps: Vec<StoredSettlement>,
@@ -474,6 +515,24 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     let dates = validate_rows(&rows)?;
     let sums = sums(&rows, &dates);
     let (settings, settings_saved) = load_settings(st, ctx).await?;
+    let fingerprint = fingerprint(&settings.salt, &req.marketplace, reference.as_deref(), &rows);
+    let mut previous = Vec::new();
+    let mut duplicate = None;
+    if settings_saved {
+        let fp: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM marketplace_settlements WHERE company_id = $1 AND fingerprint = $2")
+                .bind(ctx.id)
+                .bind(&fingerprint)
+                .fetch_optional(&st.db)
+                .await?;
+        for s in load_all(st, ctx).await? {
+            if Some(s.id) == fp {
+                duplicate = Some(s);
+            } else if s.data.marketplace == req.marketplace {
+                previous.push(s);
+            }
+        }
+    }
     let profile = settings.profiles.get(&req.marketplace).cloned().unwrap_or_default();
     let supplier_name = clean(&req.supplier_name)
         .or(profile.supplier_name.clone())
@@ -503,18 +562,12 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     let sales: Decimal = sums.months.values().map(|m| m.2).sum();
     let refunds: Decimal = sums.months.values().map(|m| m.3).sum();
     if orders_mode {
-        // The order money pays each order's invoice, found by its number in the notes or references; the
-        // rest (orders without an open invoice here, refunds, money without an order number) stays in 1160.
-        let mut by_token: HashMap<String, &invoices::Stored> = HashMap::new();
-        for s in &customer_docs {
-            for t in order_tokens(&s.doc.input) {
-                by_token.entry(t).or_insert(s);
-            }
-        }
+        // Keep ambiguous orders in clearing. A second invoice never wins by sort order.
+        let orders = order_invoices(&req.marketplace, &customer_docs);
         // Per invoice, so an invoice for several orders gets all their money in one payment, capped at its due.
         let mut per_invoice: BTreeMap<Uuid, (&invoices::Stored, Vec<&str>, Decimal)> = BTreeMap::new();
         for (order, net) in sums.by_order.iter().filter(|(_, n)| **n > Decimal::ZERO) {
-            let Some(inv) = by_token.get(&order.to_uppercase()) else { continue };
+            let Some(Some(inv)) = orders.get(&order.to_uppercase()) else { continue };
             let e = per_invoice.entry(inv.id).or_insert((inv, Vec::new(), Decimal::ZERO));
             e.1.push(order);
             e.2 += *net;
@@ -594,22 +647,37 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         }
     }
     // The fees: one expense (a supplier credit note when the report gives more back than it charges).
-    let mut recoverable = registered && fee_invoice.is_some() && (trn.is_some() || profile.supplier_trn.is_some());
+    let supplier_trn = trn.or_else(|| {
+        let same = profile.supplier_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&supplier_name));
+        if same { profile.supplier_trn.clone() } else { None }
+    });
+    let supplier = FeeSupplier { name: &supplier_name, trn: supplier_trn.as_deref() };
+    let mut recoverable = registered && fee_invoice.is_some() && supplier.trn.is_some();
     let mut percent = None;
+    let mut credited = FeeCredits::default();
     if !sums.fees.is_zero() || !sums.fee_vat.is_zero() {
         let credit = sums.fees < Decimal::ZERO || (sums.fees.is_zero() && sums.fee_vat < Decimal::ZERO);
-        if credit {
-            // Fees given back reverse the input VAT their charge recovered (Decree-Law Art. 61-62), no more:
-            // as the latest fees of this marketplace were treated; without any, as their document allows.
-            if let Some(p) = last_fee_recovered(st, ctx, &req.marketplace).await? {
-                let p = if registered { p } else { Decimal::ZERO };
-                (recoverable, percent) = (p > Decimal::ZERO, Some(p));
-            }
-        }
         let sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         let (net, vat) = (sums.fees * sign, sums.fee_vat * sign);
         if vat < Decimal::ZERO {
             return Err(AppError::field("rows", "fee_vat_sign"));
+        }
+        let mut original = None;
+        if credit && registered && vat > Decimal::ZERO {
+            let existing = duplicate.as_ref().and_then(|s| s.data.steps.iter().find(|x| x.kind == "expense_credit"));
+            if let Some(done) = existing.filter(|x| x.id.is_some()) {
+                // A re-import never tries to credit the same amount a second time.
+                original = done.original;
+                percent = duplicate.as_ref().and_then(|s| s.data.recoverable_percent);
+                recoverable = duplicate.as_ref().is_some_and(|s| s.data.recoverable);
+            } else {
+                let chosen = existing.and_then(|x| x.original).or(req.fee_expense_id);
+                let id = fee_origin(&previous, chosen, &end, net, vat, supplier)?;
+                let expense = expenses::load_one(st, ctx, id).await.map_err(fee_error)?;
+                credited = FeeCredits::for_expense(&previous, id);
+                let p = fee_share(st, ctx, expense, &end, (net, vat), supplier, credited).await?;
+                (original, recoverable, percent) = (Some(id), p > Decimal::ZERO, Some(p));
+            }
         }
         if vat.is_zero() {
             warnings.push("no_fee_vat".into());
@@ -622,6 +690,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
             amount: net,
             vat,
             total: (net + vat) * sign,
+            original,
             ..Default::default()
         });
     }
@@ -664,7 +733,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         recoverable_percent: percent,
         fee_invoice,
         supplier_name,
-        supplier_trn: trn.or(profile.supplier_trn.clone()),
+        supplier_trn,
         payouts,
         steps,
         rows: rows.len(),
@@ -672,49 +741,149 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         unbooked: round2(unbooked),
         left: round2(left),
     };
-    let fingerprint = fingerprint(&settings.salt, &req.marketplace, reference.as_deref(), &rows);
-    let mut duplicate = None;
-    let mut overlapping = Vec::new();
-    if settings_saved {
-        let fp: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM marketplace_settlements WHERE company_id = $1 AND fingerprint = $2")
-                .bind(ctx.id)
-                .bind(&fingerprint)
-                .fetch_optional(&st.db)
-                .await?;
-        for s in load_all(st, ctx).await? {
-            if Some(s.id) == fp {
-                duplicate = Some(s);
-            } else if s.data.marketplace == data.marketplace
-                && overlaps((&s.data.start, &s.data.end), (&data.start, &data.end))
-            {
-                overlapping.push(s);
-            }
-        }
-    }
-    Ok(Built { data, fingerprint, duplicate, overlaps: overlapping, warnings, settings })
+    let overlapping =
+        previous.into_iter().filter(|s| overlaps((&s.data.start, &s.data.end), (&data.start, &data.end))).collect();
+    Ok(Built { data, credited, fingerprint, duplicate, overlaps: overlapping, warnings, settings })
 }
 
-/// The share of input VAT the latest fees booked from this marketplace's settlements recovered, as the
-/// expense says now (its tax invoice may have been added since); `None` when there are none in the books.
-async fn last_fee_recovered(st: &AppState, ctx: &CompanyCtx, marketplace: &str) -> AppResult<Option<Decimal>> {
-    let mut earlier: Vec<StoredSettlement> =
-        load_all(st, ctx).await?.into_iter().filter(|s| s.data.marketplace == marketplace).collect();
-    earlier.sort_by(|a, b| b.data.end.cmp(&a.data.end));
-    for s in earlier {
-        for id in s.data.steps.iter().filter(|x| x.kind == "expense" && x.vat > Decimal::ZERO).filter_map(|x| x.id) {
-            match expenses::load_one(st, ctx, id).await {
-                // Waiting for approval, rejected or reversed: not in the books, so nothing it recovered to reverse.
-                Ok(e) if !e.booked() => continue,
-                Ok(e) => {
-                    return Ok(Some(if e.data.claims_vat() { e.data.recoverable_percent } else { Decimal::ZERO }));
-                }
-                Err(AppError::Api { code: "not_found", .. }) => continue,
-                Err(e) => return Err(e),
-            }
+#[derive(Clone, Copy)]
+struct FeeSupplier<'a> {
+    name: &'a str,
+    trn: Option<&'a str>,
+}
+
+impl FeeSupplier<'_> {
+    fn matches(self, name: &str, trn: Option<&str>) -> bool {
+        match (self.trn, trn) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.name.eq_ignore_ascii_case(name),
         }
     }
-    Ok(None)
+}
+
+/// Match only this marketplace's original charges. Earlier credits and interrupted imports reserve
+/// their shares. A single exact match can be selected automatically, a partial credit needs a link.
+fn fee_origin(
+    previous: &[StoredSettlement],
+    chosen: Option<Uuid>,
+    end: &str,
+    net: Decimal,
+    vat: Decimal,
+    supplier: FeeSupplier<'_>,
+) -> AppResult<Uuid> {
+    let steps = || {
+        previous
+            .iter()
+            .filter(|s| supplier.matches(&s.data.supplier_name, s.data.supplier_trn.as_deref()))
+            .flat_map(|s| &s.data.steps)
+    };
+    let mut available = HashMap::new();
+    for x in steps().filter(|x| x.kind == "expense" && x.date.as_str() <= end) {
+        if let Some(id) = x.id {
+            available.insert(id, (x.amount, x.vat));
+        }
+    }
+    for x in steps().filter(|x| x.kind == "expense_credit") {
+        if let Some((n, v)) = x.original.and_then(|id| available.get_mut(&id)) {
+            *n -= x.amount;
+            *v -= x.vat;
+        }
+    }
+    if let Some(id) = chosen {
+        if available.get(&id).is_some_and(|&(n, v)| net <= n && vat <= v) {
+            return Ok(id);
+        }
+        return Err(AppError::field("fee_expense_id", "invalid"));
+    }
+    let mut candidates = available.into_iter().filter(|(_, (n, v))| *n >= net && *v >= vat);
+    match (candidates.next(), candidates.next()) {
+        (Some((id, left)), None) if left == (net, vat) => Ok(id),
+        _ => Err(AppError::field("fee_expense_id", "required")),
+    }
+}
+
+fn fee_error(e: AppError) -> AppError {
+    match e {
+        AppError::Api { code: "not_found", .. } => AppError::field("fee_expense_id", "invalid"),
+        _ => e,
+    }
+}
+
+/// Earlier credit steps whose purchase was saved, including interrupted settlements.
+/// Import holds the company's marketplace lease from planning through posting.
+#[derive(Default, Clone, Copy)]
+struct FeeCredits {
+    vat: Decimal,
+    reversed: Decimal,
+}
+
+impl FeeCredits {
+    fn for_expense(previous: &[StoredSettlement], id: Uuid) -> Self {
+        let mut credited = Self::default();
+        for s in previous {
+            for step in &s.data.steps {
+                if step.kind == "expense_credit" && step.original == Some(id) && step.id.is_some() {
+                    let percent = s.data.recoverable_percent.unwrap_or(if s.data.recoverable {
+                        Decimal::ONE_HUNDRED
+                    } else {
+                        Decimal::ZERO
+                    });
+                    credited.vat += step.vat;
+                    credited.reversed += round2(step.vat * percent / Decimal::ONE_HUNDRED);
+                }
+            }
+        }
+        credited
+    }
+}
+
+/// VAT Decree-Law Art. 63(2). Compute the share of the linked tax, including the original period's
+/// residual allocation and any deferral still in force on receipt of the credit.
+async fn fee_share(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut e: expenses::StoredExpense,
+    end: &str,
+    (net, vat): (Decimal, Decimal),
+    supplier: FeeSupplier<'_>,
+    credited: FeeCredits,
+) -> AppResult<Decimal> {
+    let totals = e.data.totals();
+    if !e.booked()
+        || !supplier.matches(&e.data.supplier_name, e.data.supplier_trn.as_deref())
+        || totals.net_aed < net
+        || e.data.credit_note
+        || e.data.currency != "AED"
+        || e.data.date.as_str() > end
+        || vat <= Decimal::ZERO
+        || totals.vat_aed < vat
+    {
+        return Err(AppError::field("fee_expense_id", "invalid"));
+    }
+    let day = v::parse_date(end).ok_or_else(|| AppError::field("date", "invalid_date"))?;
+    let windows = Box::pin(crate::filings::deferrals(st, ctx, None)).await?;
+    e.deferral = windows.get(&e.id).copied();
+    let residual = if totals.residual_vat_aed.is_zero() {
+        (Decimal::ZERO, Decimal::ZERO)
+    } else {
+        Box::pin(crate::ledger::residual(st, ctx, &windows, &[&e])).await?.of(e.id)
+    };
+    let changes: Decimal = e.input_vat_changes_with(residual).iter().filter(|c| c.date <= day).map(|c| c.box9).sum();
+    let paid = totals.recoverable_vat_aed + residual.0 + changes;
+    let percent =
+        if e.data.lines.is_empty() && e.data.attribution == "taxable" && changes.is_zero() && !e.data.cash_blocked() {
+            e.data.recoverable_percent
+        } else {
+            round2(paid * Decimal::ONE_HUNDRED / totals.vat_aed).clamp(Decimal::ZERO, Decimal::ONE_HUNDRED)
+        };
+    // Allocate the tax actually recovered on the invoice cumulatively. Rounding each credit's
+    // share separately could reverse a fil twice. Keep the original rate whenever it fits.
+    let cumulative = round2((credited.vat + vat) * paid / totals.vat_aed);
+    let this = (cumulative - credited.reversed).clamp(Decimal::ZERO, vat);
+    if round2(vat * percent / Decimal::ONE_HUNDRED) == this {
+        return Ok(percent);
+    }
+    Ok((this * Decimal::ONE_HUNDRED / vat).round_dp(12).normalize())
 }
 
 // ---------------------------------------------------------------------------
@@ -780,7 +949,18 @@ fn document_input(s: &Settlement, step: &Step, customer: Uuid, registered: bool)
     }
 }
 
-async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, customer: Option<Uuid>) -> AppResult<()> {
+async fn run(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    s: &mut Settlement,
+    customer: Option<Uuid>,
+    resume: bool,
+    credited: FeeCredits,
+) -> AppResult<()> {
+    // An interrupted plan may predate a second invoice for an order, or the explicit reference format.
+    let docs = if resume && s.orders_mode { invoices::load_all(st, ctx).await? } else { Vec::new() };
+    let current = order_invoices(&s.marketplace, &docs);
     let registered = ctx.profile(&st.db).await?.vat_registered;
     let reference = payment_reference(s, id);
     let ours = |p: &invoices::Payment| p.method == METHOD && p.reference.as_deref() == Some(reference.as_str());
@@ -848,7 +1028,16 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                 let doc = step.id.expect("planned with its invoice");
                 let d = invoices::load(st, ctx, doc).await?;
                 let amount = step.amount.min(d.doc.totals().due);
-                if d.issued() && amount > Decimal::ZERO && !d.doc.payments.iter().any(ours) {
+                let linked = !resume
+                    || step.order.as_deref().is_some_and(|orders| {
+                        orders.split(", ").all(|order| {
+                            current.get(&order.to_uppercase()).copied().flatten().is_some_and(|s| s.id == doc)
+                        })
+                    });
+                let recorded = if let Some(p) = d.doc.payments.iter().find(|p| ours(p)) {
+                    // The payment committed before the import checkpoint.
+                    p.amount
+                } else if linked && d.issued() && amount > Decimal::ZERO {
                     let pay = PaymentIn {
                         date: step.date.clone(),
                         amount,
@@ -856,8 +1045,18 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                         reference: Some(reference.clone()),
                         ..Default::default()
                     };
-                    invoices::record_payment(st, ctx, doc, pay).await?;
-                }
+                    invoices::record_payment_on(st, ctx, d, pay).await?;
+                    amount
+                } else {
+                    Decimal::ZERO
+                };
+                // The invoice may have been partly or fully paid elsewhere since planning. Persist
+                // the executed amount and both sides of the shortfall with this step.
+                let short = step.total - recorded;
+                s.unbooked += short;
+                s.left -= short;
+                s.steps[i].total = recorded;
+                s.steps[i].amount = recorded;
             }
             _ if step.id.is_none() => {
                 // The fees, paid by the marketplace keeping them. Input VAT only with the marketplace's tax
@@ -866,7 +1065,20 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                 let credit = step.kind == "expense_credit";
                 let what = if credit { "fee credits" } else { "fees" };
                 let reference = s.reference.as_deref().map(|r| format!(", settlement {r}")).unwrap_or_default();
+                let mut tx = ctx.begin(&st.db).await?;
+                crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+                let mut original_document = None;
+                if let Some(origin) = step.original {
+                    let expense = expenses::load_locked(&mut tx, ctx, origin, false).await.map_err(fee_error)?;
+                    original_document = expense.data.document_number.clone();
+                    let supplier = FeeSupplier { name: &s.supplier_name, trn: s.supplier_trn.as_deref() };
+                    let p =
+                        fee_share(st, ctx, expense, &step.date, (step.amount, step.vat), supplier, credited).await?;
+                    s.recoverable_percent = Some(p);
+                    s.recoverable = p > Decimal::ZERO;
+                }
                 let data = ExpenseData {
+                    original_document,
                     date: step.date.clone(),
                     supplier_name: s.supplier_name.clone(),
                     supplier_trn: s.supplier_trn.clone(),
@@ -887,8 +1099,6 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                 let mut data = data;
                 data.normalize();
                 data.validate()?;
-                crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
-                let mut tx = ctx.begin(&st.db).await?;
                 // Kept from the payout by the marketplace, not a member's purchase: booked without approval.
                 let e = expenses::insert_row(&mut tx, ctx, data, date, None, None, Some(ctx.auth.user_id)).await?;
                 crate::review::consider_in(&mut tx, ctx, "expense", e.id, Some("import")).await?;
@@ -916,6 +1126,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/marketplaces/import", post(import))
 }
 
+fn payments_booked(s: &Settlement) -> usize {
+    s.steps.iter().filter(|x| x.kind == "payment" && x.done && x.total > Decimal::ZERO).count()
+}
+
 fn settlement_json(s: &StoredSettlement, lines: &HashMap<Uuid, (Uuid, Date)>) -> Value {
     let d = &s.data;
     let payouts: Vec<Value> = d
@@ -934,7 +1148,7 @@ fn settlement_json(s: &StoredSettlement, lines: &HashMap<Uuid, (Uuid, Date)>) ->
         "recoverable": d.recoverable, "fee_invoice": d.fee_invoice, "supplier_name": d.supplier_name,
         "unbooked": d.unbooked, "left": d.left, "payouts": payouts,
         "documents": d.steps.iter().filter(|x| x.kind != "payment").map(step_json).collect::<Vec<_>>(),
-        "payments": d.steps.iter().filter(|x| x.kind == "payment").count(),
+        "payments": payments_booked(d),
     })
 }
 
@@ -1053,12 +1267,28 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppRes
             return Err(AppError::conflict("busy", "This report is being imported right now; reload in a moment"));
         }
     }
-    run(st, ctx, id, &mut data, customer).await?;
+    if resume {
+        // A pre-link import that stopped before booking its credit still needs the original fee.
+        for x in data
+            .steps
+            .iter_mut()
+            .filter(|x| x.kind == "expense_credit" && x.id.is_none() && x.original.is_none() && x.vat > Decimal::ZERO)
+        {
+            let matched = b
+                .data
+                .steps
+                .iter()
+                .find(|s| s.kind == x.kind && s.amount == x.amount && s.vat == x.vat)
+                .ok_or_else(|| AppError::field("fee_expense_id", "invalid"))?;
+            x.original = matched.original;
+        }
+    }
+    run(st, ctx, id, &mut data, customer, resume, b.credited).await?;
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, ctx, id, &data, "booked").await?;
     tx.commit().await?;
     let documents = data.steps.iter().filter(|s| s.kind != "payment").count();
-    let payments = data.steps.len() - documents;
+    let payments = payments_booked(&data);
     ctx.audit(
         &st.db,
         "marketplace.settlement_imported",
@@ -1204,14 +1434,15 @@ mod tests {
     }
 
     #[test]
-    fn order_numbers_are_found_in_notes() {
+    fn order_references_are_scoped_to_the_marketplace() {
         let i = InvoiceInput {
             notes: Some("Amazon.ae order 171-1234567-7654321 (id 171-1234567-7654321).".into()),
-            purchase_order: Some("NAEH4001".into()),
+            purchase_order: Some("noon order NAEH4001".into()),
+            buyer_reference: Some("Reference 171-0000000-0000000".into()),
             ..Default::default()
         };
-        let t = order_tokens(&i);
-        assert!(t.contains(&"171-1234567-7654321".to_string()));
-        assert!(t.contains(&"NAEH4001".to_string()));
+        assert_eq!(order_links("amazon", &i), ["171-1234567-7654321".to_string()].into());
+        assert_eq!(order_links("noon", &i), ["NAEH4001".to_string()].into());
+        assert!(order_links("other", &i).is_empty());
     }
 }

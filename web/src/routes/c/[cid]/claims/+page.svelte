@@ -94,7 +94,7 @@
 		});
 	const saveTitle = () => current && title !== current.title && run(() => put<Claim>(`${base}/${current!.id}`, { title }), t('ecl.saved_toast'));
 	const submit = () => current && run(() => post<Claim>(`${base}/${current!.id}/submit`), t('ecl.submitted_toast'));
-	const approve = () => current && run(() => post<Claim>(`${base}/${current!.id}/approve`, {}), t('ecl.approved_toast'));
+	const approve = () => current && run(() => post<Claim>(`${base}/${current!.id}/approve`, { updated_at: current!.updated_at }), t('ecl.approved_toast'));
 
 	async function remove() {
 		if (!current || !(await ask({ title: t('ecl.delete_title'), body: t('ecl.delete_body'), confirm: t('common.delete'), danger: true }))) return;
@@ -109,7 +109,7 @@
 		if (!current) return;
 		busy = true;
 		try {
-			replace(await post<Claim>(`${base}/${current.id}/reject`, { comment: reason }));
+			replace(await post<Claim>(`${base}/${current.id}/reject`, { updated_at: current.updated_at, comment: reason }));
 			toast(t('ecl.rejected_toast'));
 			view = 'claim';
 		} catch (err) {
@@ -298,7 +298,8 @@
 								</span>
 								<span class="row between wrap meta">
 									<span class="small muted">{date(r.date)} · {tc('cat', r.category)}{#if r.notes} · {r.notes}{/if}</span>
-									{#if Number(r.vat_amount) > 0}
+									{#if r.treatment}<span class="badge">{t(`ecl.treatment.${r.treatment}`)}</span>{/if}
+									{#if r.treatment || Number(r.vat_amount) > 0}
 										<span class="badge {r.vat_recoverable ? 'ok' : ''}">{r.vat_recoverable ? t('ecl.vat_yes') : t('ecl.vat_no')}</span>
 									{/if}
 								</span>
@@ -322,8 +323,12 @@
 				<section class="card soft stack tight">
 					<h3>{t('ecl.pay_title')}</h3>
 					{#if c.payroll_run_id}
-						<p class="small">{t('ecl.in_run', { month: runMonth })}</p>
-						<div><button class="btn sm" onclick={() => setRun(false)} disabled={busy}>{t('ecl.remove_from_run')}</button></div>
+						{#if runMonth}
+							<p class="small">{t('ecl.in_run', { month: runMonth })}</p>
+							<div><button class="btn sm" onclick={() => setRun(false)} disabled={busy}>{t('ecl.remove_from_run')}</button></div>
+						{:else if runDetail?.id === c.payroll_run_id}
+							<p class="small">{t('ecl.pay_bank')}</p>
+						{/if}
 					{:else}
 						<p class="small">{t('ecl.pay_bank')}</p>
 						<span class="label">{t('ecl.pay_payroll')}</span>

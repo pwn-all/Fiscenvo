@@ -111,6 +111,7 @@ export type Rule = { enabled: boolean; threshold_aed?: string | null };
 export type Matching = { bill_on: 'ordered' | 'received'; quantity_tolerance_pct: string; price_tolerance_pct: string };
 /** Expenses' rule (flat) and the other kinds' (docs/PURCHASING.md "Approvals"). */
 export type ApprovalSettings = Rule & {
+	updated_at?: string;
 	invoices?: Rule;
 	credit_notes?: Rule;
 	purchase_orders?: Rule;

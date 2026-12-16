@@ -27,7 +27,8 @@ UI: **Sales → Marketplace settlements** (`/c/:cid/marketplaces`). Code: `backe
 4. **Check and book.** The server shows what will be booked: the documents with their totals, warnings,
    and what stays in the clearing account. Here you enter:
    - the company that bills the fees and its TRN;
-   - the number of the marketplace's tax invoice for the fees;
+   - the number of the marketplace's tax invoice for the fees in this file. Choosing another file or
+     marketplace clears the invoice evidence, original fee selection and overlap confirmation.
    - whether the orders are already invoices in Fiscenvo;
    - the payouts.
 
@@ -97,8 +98,10 @@ happens with the [Amazon.ae plugin](plugins/amazon.md) or with invoices entered 
 already an invoice in Fiscenvo* (remembered per marketplace) books **no sales or refunds**:
 
 - the money of each order **pays that order's invoice** (payment method `marketplace`, into 1160). The
-  invoice is found by its order number in the invoice's notes, purchase order or buyer reference (the
-  plugin writes it in the notes). Only invoices in AED are paid, as the report's money is AED. An invoice
+  order must identify exactly one AED invoice. Enter a line such as `Amazon.ae order ABC-123`,
+  `noon order NAEH4001` or `Marketplace order S-1` in the notes, purchase order or buyer reference.
+  The Amazon plugin already writes the reference. For several orders use `Amazon.ae orders A-1 and A-2`.
+  Unlabelled or ambiguous references leave the money in clearing for reconciliation. An invoice
   for several orders gets their money together, in one payment, up to what it still owes;
 - the money of orders without an open invoice here, refunds, and money without an order number stay in
   the clearing account, shown as *order money with no invoice here*.
@@ -142,12 +145,16 @@ Otherwise the VAT is part of the cost (0% recoverable). When the invoice arrives
 100% on the expense; that is allowed until the VAT period is filed, and Art. 55(2) allows the claim in a
 later period.
 
-A **fee credit** (a supplier credit note) reverses input VAT only as far as the fees it gives back
-recovered it (Decree-Law Art. 61-62): it takes the recoverable share (a percentage, partial ones
-included) of the latest fees booked from the same marketplace's settlements, as that expense stands now,
-with or without a credit note number. Fees waiting for approval or rejected are not in the books and are
-skipped. Without
-earlier fees in Fiscenvo it follows the rule above.
+A **fee credit** reverses the input VAT attributable to the original fee in the period the credit is
+received (VAT Decree-Law Art. 63(2)). Select the original fee expense. A single exact match for that
+marketplace and supplier can be linked automatically. The supplier must agree by TRN where both
+are recorded, otherwise by name. For a partial credit or more than one match, choose the
+expense explicitly. A credit cannot exceed the remaining charge or VAT, and pending or reversed fees
+cannot support a credit. The supplier credit note carries the original invoice number when known.
+For partial credits, Fiscenvo rounds the cumulative share of the input tax recovered on that invoice
+and deducts the amount already reversed by earlier credits. If necessary the credit's effective
+recovery percentage uses up to 12 decimal places so the remaining tax is exact to the fil.
+The original return and expense remain unchanged.
 
 A report without any VAT on its fees gets a warning: the expense is then *out of scope*,
 and the VAT is probably on a line the mapping missed.
@@ -172,8 +179,9 @@ agent's receipt is the principal's.
 
 **Payouts.** Each payout is kept with its date, amount and reference:
 
-- Amazon's comes from the report's first line (`total-amount`, `deposit-date`);
-- noon's transaction view gives its payment lines;
+- Amazon's comes from the report's first line (`total-amount`, `deposit-date`). Its currency also applies
+  to blank detail currencies. A non-AED settlement header stops the import, including the payout.
+- noon's transaction view gives its payment lines. Individual order totals are never treated as payouts.
 - otherwise the check step proposes the report's net, which you can change, add to or remove.
 
 In [bank reconciliation](BANK.md) a line of exactly that amount is suggested as **Marketplace payout**.
@@ -204,7 +212,9 @@ is booked with a journal once it is known.
   *Book it anyway* is ticked (`overlap_ok`). The same file mapped without its statement number is caught
   here. Consecutive reports often end and start on the same day; that is not an overlap.
 - **An interrupted import resumes.** Each document's id is saved with the settlement in the same
-  transaction that creates it, and each payment carries the settlement's reference. Importing the same
+  transaction that creates it, and each payment carries the settlement's reference. A resumed order
+  payment uses the remaining due. The settlement counts only payments actually made and puts any
+  difference into the unbooked order money and clearing balance. Importing the same
   report again continues where it stopped and never books anything twice. Imports of one company run one
   at a time (`409 busy`).
 - **Filed periods.** A report with a document or a payment (orders mode) dated in a filed VAT period or
@@ -232,12 +242,13 @@ All under `/api/companies/:cid/marketplaces`.
 | POST | `/preview` | `ImportIn` | what would be booked: `documents`, `payments`, `sales`, `refunds`, `fees`, `fee_vat`, `other`, `unbooked`, `left`, `payouts`, `warnings`, `duplicate`, `overlaps`; nothing is written |
 | POST | `/import` | `ImportIn` | `{ duplicate, settlement }`; `409 overlap \| period_locked \| busy`; `422` field errors (`rows.N.date`, `rows.N.kind`, `rows: fee_vat_sign`, `supplier_trn: invalid_trn`, …) |
 
-`ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, mapping? }`.
+`ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, fee_expense_id?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, mapping? }`.
 Notes on the fields:
 
 - up to 50,000 rows;
 - amounts are signed from the seller's side;
 - `supplier_name` is required for `other`;
+- `fee_expense_id` identifies the original expense for a fee credit with VAT. The credit step returns that id in `original`.
 - `mapping` is opaque, kept for the next report.
 
 Warnings:

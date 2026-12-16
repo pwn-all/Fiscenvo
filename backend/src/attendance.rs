@@ -231,13 +231,15 @@ struct EditRequest {
 /// A change to a shift's punches, kept with the shift (the audit log holds only its id).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Change {
-    /// `corrected`, `request_approved`, `request_rejected` or `auto_closed`.
+    /// `corrected`, `deleted`, `request_approved`, `request_rejected` or `auto_closed`.
     what: String,
     by: Option<Uuid>,
     by_name: String,
     at: String,
     reason: Option<String>,
     before: Vec<Punch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<EditRequest>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -246,6 +248,7 @@ struct ShiftDoc {
     punches: Vec<Punch>,
     request: Option<EditRequest>,
     history: Vec<Change>,
+    deleted: bool,
 }
 
 struct Shift {
@@ -256,6 +259,15 @@ struct Shift {
 }
 
 impl Shift {
+    fn correct(&mut self, ctx: &CompanyCtx, punches: Vec<Punch>, reason: String) {
+        let before = std::mem::replace(&mut self.doc.punches, punches);
+        let action = if self.doc.deleted { "deleted" } else { "corrected" };
+        let mut item = change(ctx, action, Some(reason), before);
+        // Keep the proposal with the change that superseded it, never in the decision queue.
+        item.request = self.doc.request.take();
+        self.doc.history.push(item);
+    }
+
     fn open(&self) -> bool {
         !self.doc.punches.is_empty() && calc::state(&self.doc.punches) != "out"
     }
@@ -279,24 +291,30 @@ impl Shift {
 
 fn decode_shift(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Shift> {
     let id: Uuid = r.get("id");
-    Ok(Shift {
-        id,
-        employee_id: r.get("employee_id"),
-        day: r.get("day"),
-        doc: open_doc(&ctx.dek, "attendance_shifts", id, r.get::<Vec<u8>, _>("data").as_slice())?,
-    })
+    let mut doc: ShiftDoc = open_doc(&ctx.dek, "attendance_shifts", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+    // A prior correction can already have superseded a proposal on an older shift.
+    if let Some(request) = &doc.request {
+        if let Some(c) = doc.history.iter_mut().find(|c| {
+            matches!(c.what.as_str(), "corrected" | "deleted")
+                && OffsetDateTime::parse(&c.at, &time::format_description::well_known::Rfc3339)
+                    .is_ok_and(|at| at >= request.at)
+        }) {
+            c.request = doc.request.take();
+        }
+    }
+    Ok(Shift { id, employee_id: r.get("employee_id"), day: r.get("day"), doc })
 }
 
 const SHIFT_COLS: &str = "SELECT id, employee_id, day, data FROM attendance_shifts";
 
-/// Shifts starting in `from..=to`, of one employee or of everyone.
+/// Active and removed shifts starting in `from..=to`, of one employee or of everyone.
 async fn load_shifts(
     st: &AppState,
     ctx: &CompanyCtx,
     employee: Option<Uuid>,
     from: Date,
     to: Date,
-) -> AppResult<Vec<Shift>> {
+) -> AppResult<(Vec<Shift>, Vec<Shift>)> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{SHIFT_COLS} WHERE company_id = $1 AND ($2::uuid IS NULL OR employee_id = $2) AND day BETWEEN $3 AND $4 \
          ORDER BY day, created_at"
@@ -307,7 +325,8 @@ async fn load_shifts(
     .bind(to)
     .fetch_all(&st.db)
     .await?;
-    rows.iter().map(|r| decode_shift(ctx, r)).collect()
+    let shifts = rows.iter().map(|r| decode_shift(ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    Ok(shifts.into_iter().partition(|s| !s.doc.deleted))
 }
 
 /// Open shifts or shifts with an edit request waiting, of one employee or of everyone.
@@ -320,7 +339,11 @@ async fn load_flagged(st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>, p
     .bind(employee)
     .fetch_all(&st.db)
     .await?;
-    rows.iter().map(|r| decode_shift(ctx, r)).collect()
+    let mut shifts = rows.iter().map(|r| decode_shift(ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    if pending {
+        shifts.retain(|s| s.doc.request.is_some());
+    }
+    Ok(shifts)
 }
 
 async fn shift_for_update(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<Shift> {
@@ -330,7 +353,11 @@ async fn shift_for_update(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: U
         .fetch_optional(conn)
         .await?
         .ok_or_else(AppError::not_found)?;
-    decode_shift(ctx, &r)
+    let shift = decode_shift(ctx, &r)?;
+    if shift.doc.deleted {
+        return Err(AppError::not_found());
+    }
+    Ok(shift)
 }
 
 async fn write_shift(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Shift) -> AppResult<()> {
@@ -344,7 +371,7 @@ async fn write_shift(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Shift)
     .bind(s.employee_id)
     .bind(s.day)
     .bind(s.open())
-    .bind(s.doc.request.is_some())
+    .bind(!s.doc.deleted && s.doc.request.is_some())
     .bind(seal_doc(&ctx.dek, "attendance_shifts", s.id, &s.doc))
     .execute(conn)
     .await;
@@ -668,13 +695,14 @@ impl Month {
 struct Book {
     settings: Settings,
     shifts: Vec<Shift>,
+    deleted_shifts: Vec<Shift>,
     leaves: Vec<Leave>,
     sheets: Vec<Sheet>,
     /// Absent days of every approved month, per employee: only for balances (`with_absences`).
-    absences: HashMap<Uuid, u32>,
+    absences: HashMap<Uuid, Vec<Date>>,
     /// Payroll's facts the balances need (`with_absences`): days encashed by approved runs per employee, and the
     /// full-time week part-time leave is a share of.
-    encashed: HashMap<Uuid, Decimal>,
+    encashed: crate::payroll::Encashments,
     full_time: Decimal,
     now: OffsetDateTime,
 }
@@ -683,9 +711,11 @@ impl Book {
     /// Everything a month needs, for one employee or everyone.
     async fn load(st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>, first: Date) -> AppResult<Self> {
         let (from, to) = month_bounds(first);
+        let (shifts, deleted_shifts) = load_shifts(st, ctx, employee, from, to).await?;
         Ok(Self {
             settings: load_settings(st, ctx).await?.0,
-            shifts: load_shifts(st, ctx, employee, from, to).await?,
+            shifts,
+            deleted_shifts,
             leaves: load_leave(st, ctx, employee).await?,
             sheets: load_sheets(st, ctx, employee, Some(from)).await?,
             absences: HashMap::new(),
@@ -699,7 +729,10 @@ impl Book {
     /// leave balances need.
     async fn with_absences(mut self, st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>) -> AppResult<Self> {
         for x in load_sheets(st, ctx, employee, None).await? {
-            *self.absences.entry(x.employee_id).or_default() += x.data.totals.absent_days;
+            self.absences
+                .entry(x.employee_id)
+                .or_default()
+                .extend(x.data.days.iter().filter(|day| day.absent).filter_map(|day| v::parse_date(&day.date)));
         }
         (self.full_time, self.encashed) = crate::payroll::leave_facts(st, ctx).await?;
         Ok(self)
@@ -724,20 +757,31 @@ impl Book {
 
     /// Annual leave (Decree-Law Art. 29) and this service year's sick leave (Art. 31), as of `as_of`.
     fn balances(&self, e: &Employee, as_of: Date) -> Value {
+        self.leave_balances(e, as_of).0
+    }
+
+    fn leave_balances(&self, e: &Employee, as_of: Date) -> (Value, AnnualBalance) {
         let person = self.settings.person(e.id);
         let mine: Vec<&Leave> = self.leaves.iter().filter(|l| l.employee_id == e.id).collect();
         let sum = |kind: &str, status: &str| -> u32 {
             mine.iter().filter(|l| l.doc.kind == kind && l.status == status).map(|l| l.days(&self.settings)).sum()
         };
-        // Unpaid leave is not service (Art. 33(2)); unpaid absence likewise (`calc::annual_accrued`).
-        let unpaid = sum("unpaid", "approved") + self.absences.get(&e.id).copied().unwrap_or(0);
         let joining = v::parse_date(&e.data.joining_date).unwrap_or(as_of);
         let until = e.data.end_date.as_deref().and_then(v::parse_date).map_or(as_of, |end| end.min(as_of));
+        // Art. 33(2) excludes unpaid leave from service. Count it and approved absences only
+        // inside the service interval used to earn this balance, even on a later approval.
+        let leave = leave_by_day(&self.leaves, e, &person);
+        let service = joining..=until;
+        let unpaid = leave.iter().filter(|(d, l)| service.contains(d) && l.kind == "unpaid").count();
+        let absent = self.absences.get(&e.id).into_iter().flatten().filter(|d| service.contains(d)).count();
+        let unpaid = (unpaid + absent) as u32;
         // A part-time worker's leave is their hours' share (Executive Regulation Art. 18).
         let ratio = crate::payroll::provisions::ratio(e.data.hours_per_week, self.full_time);
         let accrued = calc::annual_accrued(joining, until, unpaid, ratio);
         // Days paid in cash instead (Executive Regulation Art. 19(1)), by approved payroll runs.
-        let encashed = self.encashed.get(&e.id).copied().unwrap_or_default();
+        let payouts = self.encashed.get(&e.id).into_iter().flatten();
+        let encashed: Decimal = payouts.clone().map(|(_, days)| days).sum();
+        let later: Decimal = payouts.filter(|(on, _)| *on > as_of).map(|(_, days)| days).sum();
         let taken = Decimal::from(sum("annual", "approved"));
         // Approved annual leave after `as_of`: taken from the balance already, still unused on that day.
         let ahead: u32 = mine
@@ -745,22 +789,36 @@ impl Book {
             .filter(|l| l.doc.kind == "annual" && l.status == "approved")
             .map(|l| l.days_from(&self.settings, as_of.next_day().expect("a day")))
             .sum();
-        let year = calc::service_year(joining, as_of);
-        let leave = leave_by_day(&self.leaves, e, &person);
+        let year = calc::service_year(joining, until);
         let sick = |pay: Pay| {
             leave
                 .iter()
-                .filter(|(d, l)| l.kind == "sick" && l.pay == pay && calc::service_year(joining, **d) == year)
+                .filter(|(d, l)| {
+                    service.contains(d) && l.kind == "sick" && l.pay == pay && calc::service_year(joining, **d) == year
+                })
                 .count()
         };
-        json!({
+        let available = round2(accrued + person.annual_adjustment - taken - encashed);
+        let settlement = available + Decimal::from(ahead);
+        let annual = AnnualBalance { available, settlement, unused: settlement + later };
+        let report = json!({
             "annual": { "accrued": accrued, "adjustment": person.annual_adjustment, "taken": taken, "encashed": encashed,
                         "pending": sum("annual", "pending"), "ahead": ahead,
-                        "balance": round2(accrued + person.annual_adjustment - taken - encashed),
+                        "balance": available,
                         "counts": self.settings.policy.annual_leave_days },
             "sick": { "full": sick(Pay::Full), "half": sick(Pay::Half), "unpaid": sick(Pay::Unpaid), "max": 90 },
-        })
+        });
+        (report, annual)
     }
+}
+
+/// Approved future leave and payouts reserve days, but do not reduce a prior provision.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AnnualBalance {
+    pub available: Decimal,
+    pub unused: Decimal,
+    // A leaver will never take future leave. Still reserve every approved payout.
+    settlement: Decimal,
 }
 
 /// Annual leave days not taken at `as_of`, for a leaver's final settlement (`payroll::settlement`; leave approved
@@ -772,7 +830,7 @@ pub(crate) async fn annual_balance(
     e: &Employee,
     as_of: Date,
 ) -> AppResult<Option<Decimal>> {
-    Ok(annual_balances(st, ctx, std::slice::from_ref(e), as_of).await?.and_then(|b| b.get(&e.id).map(|x| x.1)))
+    Ok(annual_balances(st, ctx, std::slice::from_ref(e), as_of).await?.and_then(|b| b.get(&e.id).map(|x| x.settlement)))
 }
 
 /// The same for several employees, with the days still unused on `as_of` (the balance and the approved leave after
@@ -782,7 +840,7 @@ pub(crate) async fn annual_balances(
     ctx: &CompanyCtx,
     employees: &[Employee],
     as_of: Date,
-) -> AppResult<Option<HashMap<Uuid, (Decimal, Decimal)>>> {
+) -> AppResult<Option<HashMap<Uuid, AnnualBalance>>> {
     let used: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM attendance_settings WHERE company_id = $1)")
         .bind(ctx.id)
         .fetch_one(&st.db)
@@ -793,12 +851,7 @@ pub(crate) async fn annual_balances(
     let first = as_of.replace_day(1).expect("day 1");
     let one = (employees.len() == 1).then(|| employees[0].id);
     let book = Book::load(st, ctx, one, first).await?.with_absences(st, ctx, one).await?;
-    let balance = |e: &Employee| -> (Decimal, Decimal) {
-        let a = &book.balances(e, as_of)["annual"];
-        let balance: Decimal = a["balance"].as_str().and_then(|b| b.parse().ok()).unwrap_or_default();
-        (balance, balance + Decimal::from(a["ahead"].as_u64().unwrap_or(0)))
-    };
-    Ok(Some(employees.iter().map(|e| (e.id, balance(e))).collect()))
+    Ok(Some(employees.iter().map(|e| (e.id, book.leave_balances(e, as_of).1)).collect()))
 }
 
 async fn employees(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {
@@ -896,6 +949,7 @@ fn change(ctx: &CompanyCtx, what: &str, reason: Option<String>, before: Vec<Punc
         at: rfc3339(OffsetDateTime::now_utc()),
         reason,
         before,
+        request: None,
     }
 }
 
@@ -919,6 +973,7 @@ fn auto_close(s: &mut Shift, settings: &Settings) {
         at: rfc3339(OffsetDateTime::now_utc()),
         reason: None,
         before,
+        request: None,
     });
 }
 
@@ -938,7 +993,7 @@ async fn me_json(st: &AppState, ctx: &CompanyCtx, e: &Employee, first: Date) -> 
     let s = &book.settings;
     let schedule = s.schedule_of(e.id);
     let open = load_flagged(st, ctx, Some(e.id), false).await?.into_iter().next();
-    let today_shifts = load_shifts(st, ctx, Some(e.id), today, today).await?;
+    let (today_shifts, _) = load_shifts(st, ctx, Some(e.id), today, today).await?;
     let leave = leave_by_day(&book.leaves, e, &s.person(e.id));
     let line = lines(s, e, &today_shifts, &leave, today, today, now).pop();
     let running = open.as_ref().filter(|o| !o.forgotten(now));
@@ -1113,7 +1168,7 @@ async fn post_request(
     let punches = typed_punches(req.punches, shift.day, "request", true)?;
     ensure_open_months(&mut tx, &ctx, e.id, shift.day, shift.day).await?;
     ensure_no_overlap(&mut tx, &ctx, &shift, &punches).await?;
-    shift.doc.request = Some(EditRequest { punches, reason, at: now });
+    shift.doc.request = Some(EditRequest { punches, reason, at: OffsetDateTime::now_utc().to_offset(UAE) });
     write_shift(&mut tx, &ctx, &shift).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "attendance.edit_requested", json!({ "shift_id": shift.id, "employee_id": e.id })).await;
@@ -1436,7 +1491,7 @@ async fn team_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let today = now.date();
     let (s, _) = load_settings(st, ctx).await?;
     let open = load_flagged(st, ctx, None, false).await?;
-    let shifts = load_shifts(st, ctx, None, today, today).await?;
+    let (shifts, _) = load_shifts(st, ctx, None, today, today).await?;
     let leaves = load_leave(st, ctx, None).await?;
     let staff = employees(st, ctx).await?;
     let names: HashMap<Uuid, &str> = staff.iter().map(|e| (e.id, e.data.name.as_str())).collect();
@@ -1544,11 +1599,9 @@ async fn put_shift(
     ensure_can_decide(&st, &ctx, shift.employee_id).await?;
     ensure_open_months(&mut tx, &ctx, shift.employee_id, shift.day, shift.day).await?;
     if req.punches.is_empty() {
-        sqlx::query("DELETE FROM attendance_shifts WHERE id = $1 AND company_id = $2")
-            .bind(id)
-            .bind(ctx.id)
-            .execute(&mut *tx)
-            .await?;
+        shift.doc.deleted = true;
+        shift.correct(&ctx, Vec::new(), reason);
+        write_shift(&mut tx, &ctx, &shift).await?;
         tx.commit().await?;
         ctx.audit(&st.db, "attendance.shift_deleted", json!({ "shift_id": id, "employee_id": shift.employee_id }))
             .await;
@@ -1556,8 +1609,7 @@ async fn put_shift(
     }
     let punches = typed_punches(req.punches, shift.day, "manager", false)?;
     ensure_no_overlap(&mut tx, &ctx, &shift, &punches).await?;
-    let before = std::mem::replace(&mut shift.doc.punches, punches);
-    shift.doc.history.push(change(&ctx, "corrected", Some(reason), before));
+    shift.correct(&ctx, punches, reason);
     write_shift(&mut tx, &ctx, &shift).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "attendance.corrected", json!({ "shift_id": id, "employee_id": shift.employee_id })).await;
@@ -1567,6 +1619,7 @@ async fn put_shift(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct DecisionIn {
+    request_at: Option<String>,
     comment: Option<String>,
 }
 
@@ -1587,10 +1640,10 @@ async fn decide_request(
     ctx: &CompanyCtx,
     id: Uuid,
     approve: bool,
-    comment: Option<String>,
+    decision: DecisionIn,
 ) -> AppResult<Value> {
     manage(ctx, true)?;
-    let comment = comment_of(approve, comment)?;
+    let comment = comment_of(approve, decision.comment)?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut shift = shift_for_update(&mut tx, ctx, id).await?;
     ensure_can_decide(st, ctx, shift.employee_id).await?;
@@ -1600,6 +1653,10 @@ async fn decide_request(
         .request
         .take()
         .ok_or_else(|| AppError::conflict("no_request", "This shift has no edit request waiting"))?;
+    let reviewed = decision.request_at.ok_or_else(|| AppError::field("request_at", "required"))?;
+    if reviewed != rfc3339(request.at) {
+        return Err(AppError::conflict("changed", "The correction request changed. Reload the team"));
+    }
     if approve {
         ensure_no_overlap(&mut tx, ctx, &shift, &request.punches).await?;
     }
@@ -1627,7 +1684,7 @@ async fn approve_request(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<DecisionIn>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(decide_request(&st, &ctx, id, true, req.comment).await?))
+    Ok(Json(decide_request(&st, &ctx, id, true, req).await?))
 }
 
 async fn reject_request(
@@ -1636,7 +1693,7 @@ async fn reject_request(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<DecisionIn>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(decide_request(&st, &ctx, id, false, req.comment).await?))
+    Ok(Json(decide_request(&st, &ctx, id, false, req).await?))
 }
 
 /// Every leave request, and each employee's balances.
@@ -1817,6 +1874,7 @@ async fn get_timesheet(
         "employee": { "id": e.id, "name": e.data.name, "department": e.data.department },
         "month": month_key(first), "closed": to < book.now.date(), "sheet": book.month(&e, first).to_json(),
         "shifts": book.shifts.iter().map(|x| x.to_json(book.now)).collect::<Vec<_>>(), "leave": leave,
+        "deleted_shifts": book.deleted_shifts.iter().map(|x| x.to_json(book.now)).collect::<Vec<_>>(),
         "balances": book.balances(&e, to.min(book.now.date())),
     })))
 }
@@ -2088,13 +2146,14 @@ pub(crate) async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Va
         }
     }
     if ctx.role >= Role::Admin && ctx.reaches(Area::Attendance, false) {
-        let n: i64 = sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM attendance_shifts WHERE company_id = $1 AND pending) \
-                  + (SELECT count(*) FROM leave_requests WHERE company_id = $1 AND status = 'pending')",
-        )
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?;
+        let shifts = load_flagged(st, ctx, None, true).await?.len() as i64;
+        let n = shifts
+            + sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM leave_requests WHERE company_id = $1 AND status = 'pending'",
+            )
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
         if n > 0 {
             let today = now.date();
             out.push(json!({ "code": "attendance_pending", "date": today.to_string(), "n": n, "key": format!("attendance:{today}:{n}"),

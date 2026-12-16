@@ -202,9 +202,11 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   tolerances); a bill beyond them is held from payment until an admin releases it. Supplier e-invoices are matched
   to open orders line by line. When the supplier invoices an order in full before delivery, its goods can still be
   received as they arrive ([details](docs/PURCHASING.md)).
+  Changes to a matched bill can require fresh approval before payment in a batch.
 - **Supplier portal**: one encrypted link per supplier to acknowledge or reject its orders, follow its bills
   and payments, read remittance advice and send its invoice (PDF or PINT AE XML) into your purchases inbox for
   approval ([details](docs/SUPPLIERS.md)).
+  Bill history shows both the original amount and the outstanding balance.
 - **Supplier checks before input tax (FTA Decision 13/2026)**: each supplier's address with its emirate, the offices you deal with (purchases keep the address they were dealt with), its licence and representative; which purchases need checks (AED 10,000, 100,000 and 375,000), a step-by-step supplier check valid for 12 months with its evidence files, the supply checks on each purchase, the documented policy, a sealed register for an audit, and a VAT return warning with the input tax at risk. Owners and admins are reminded 30 days before a supplier check expires ([details](docs/SUPPLIERS.md#verification-before-input-tax-is-deducted)).
 - **Paying suppliers**: due bills in a payment batch, exported as an ISO 20022 **pain.001** file or a CSV in
   your bank's layout, a second approval above an amount the owner sets, remittance advice by email, and the
@@ -226,8 +228,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   the incoming e-invoices, with the sender, an allow-list of senders, and PDFs with active content refused
   ([details](docs/PURCHASING.md#bills-by-email)).
 - **Employee expense claims**: staff photograph out-of-pocket receipts on their phone and submit a claim;
-  an admin or the owner approves or rejects it. Input VAT is recovered only with a valid tax invoice, and
-  the claim is reimbursed by a matched bank payment or with the payroll, outside the WPS file
+  an admin or the owner reviews that submission. Input tax recovery requires supporting evidence.
+  Receipts can record reverse charge on imported services or goods. Reimbursements stay outside the WPS file
   ([details](docs/EXPENSE-CLAIMS.md)).
 - A **document inbox**: upload photos (straight from the phone camera) or PDFs of receipts and supplier
   invoices. Photos are read on the device, or by your AI provider. You review them and save them as
@@ -238,6 +240,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   expiry and password, simple e-signature requests with a signed copy and audit trail, qualified signatures
   with UAE PASS for PDFs (the company's own UAE PASS client), and document requests with deadlines and reminders
   ([details](docs/FILES.md)).
+  Signature requests name the reviewed version. Rejected uploads leave the document request open.
 - A **VAT 201 return prefilled** in EmaraTax box order (1a–14), with adjustments, automatic data checks and an
   **accountant checklist**. "Request review" emails the team asking them to confirm everything is in place;
   approval freezes a snapshot; *Mark as filed* locks the period, serialised with every write into it. Excel (XLSX),
@@ -353,19 +356,21 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   Bank rate and foreign cash with change in dirhams, **offline sales** queued encrypted on the device in the
   register's own receipt series, refunds as credit notes, registers that each sell from their own stock
   location, register sessions with cash in/out, the count at
-  closing (over/short to the ledger) and a Z report per currency; each sale is a numbered simplified tax
-  invoice (or a full one to a business) with an 80 mm receipt in English and Arabic, printed through the
+  closing (over/short to the ledger) and a Z report per currency. The till prints a numbered 80 mm receipt
+  in English and Arabic with the applicable commercial or tax title, through the
   dialog or straight to an ESC/POS printer (with the cash drawer), and a **cashier** role that sees no books
   ([details](docs/POS.md)).
 - **Loyalty points** at the till: earned, spent as a tender, expiring and taken back on refunds, their value a
   liability in deferred revenue; a sale paid on two cards is refunded to each card its own share
   ([details](docs/POS.md#loyalty-points)).
+  Each award keeps its expiry terms. Points can be spent or refunded only in AED.
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
   **payment reminders** ([details](docs/SALES.md)).
 - **Subscriptions** on recurring invoices: plan changes prorated by days as an invoice or a credit note,
   cancellations, and MRR, ARR, new, expansion, contraction and churn by month, also in the customer portal
   ([details](docs/SALES.md#subscriptions)).
+  Recurring revenue ends with the last service period.
 - **Proforma invoices** from quotes and sales orders, printed, emailed or shared by a link of their own, and the
   **UAE Dirham sign** in place of "AED" in the app and on PDFs as an option ([details](docs/SALES-ORDERS.md#proforma-invoices)).
 - **Receipt and payment vouchers** (RV and PV, each number given once, in English and Arabic with the amount in words,
@@ -393,6 +398,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   WhatsApp, and scheduled reminders and statements as approved templates from the company's own WhatsApp Business
   number to customers who agreed; open invoices and bills at a cut-over imported from a spreadsheet
   ([details](docs/STATEMENTS.md)).
+  A credit check uses today’s balance and includes the unbilled share when reopening an order.
 - **Direct debits** through the company's bank connection: customers' mandates registered with their banks, and
   invoices collected in one payment or in instalments as often as the mandate allows after the approval rule, sent by an owner or admin
   after a confirmation that says sandbox or live, never twice; a paid debit is recorded on the invoice, a debit
@@ -400,6 +406,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running
   on the server, a weekly timesheet, expenses tagged to projects, one-click invoicing of unbilled work
   and project profitability with budget burn ([details](docs/PROJECTS.md)).
+  Time keeps its recorded rates and expenses are billed by project and purchase line.
 
 **Accounting, bank and payroll**
 
@@ -482,6 +489,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     supplier's bill; guarantees issued and received with commission, release and invocation; credit-line use, expiry
     reminders and a commitments report.
 - **Payroll** ([details](docs/PAYROLL.md)):
+  - salary days counted once across the regular run and final settlement.
   - employees and monthly runs;
   - **WPS salary files (SIF)**;
   - end-of-service gratuity (Art. 51), with ledger postings;
@@ -505,6 +513,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     alternative end-of-service savings scheme instead of gratuity;
   - categories and fines of the Involuntary Loss of Employment insurance (ILOE).
 - **Time and attendance** ([details](docs/ATTENDANCE.md)):
+  - every break kept in shift corrections, with removed shifts in the history.
   - work schedules and a calendar of UAE public holidays, days off, short days and Ramadan hours;
   - Islamic public holidays suggested for any year from the Umm al-Qura calendar, with their Hijri dates;
   - one-tap clocking for staff, with corrections and leave approved by a manager;
@@ -556,6 +565,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   Kommo: export files with ready presets, or a direct connection with a token (Salesforce through your own
   app); companies, people, deals, notes and tasks keep their links, stages and owners are matched, and a
   second run brings only what is new ([details](docs/CRM-IMPORT.md)).
+  Each source account has its own import history.
 - **Contracts** on customers and suppliers, encrypted, with terms read by AI on request, linked to
   invoices and expenses, and expiry and notice reminders.
 - **"What was this payment for?"** in one click: a bank response pack with the invoice, the contract,
@@ -624,11 +634,12 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   recovered only with the marketplace's tax invoice. The payout is suggested in bank reconciliation.
   Everything runs through a clearing account. A report is booked once, overlapping periods are flagged,
   and next to the Amazon.ae plugin only fees and payouts are booked ([details](docs/MARKETPLACES.md)).
+  Fee credits use the original expense and its VAT recovery.
 - **A practice view** for accountants: every client company with its VAT and Corporate Tax deadlines,
   filing status, receivables, approvals and drafts on one page, plus the next excise return, the WPS
   payday and a GPSSA date, and a work board of those jobs.
 - **Registers, review, AML and sanctions**: registers of beneficial owners and of partners or shareholders
-  (Cabinet Decision 109/2023), which also feed Corporate Tax loss continuity (Art. 39); a review queue for
+  (Cabinet Decision 109/2023) with owner details, dated exports and Corporate Tax loss continuity (Art. 39). A review queue for
   records made by API tokens or members below accountant; an optional AML profile for dealers in precious
   metals and stones and for real-estate brokers (AED 55,000 cash threshold, linked payments, cases); and
   local sanctions screening against a list the company loads ([details](docs/COMPLIANCE.md#registers-review-aml-sanctions-and-uae-pass)).
@@ -637,6 +648,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance, read
   back against the FTA format with every problem shown, with the tax agent and customs permit numbers.
   An optional companion file holds the master files (suppliers, customers and products with their IDs and locations) and traces every listing row to its document and ledger entries. ([details](docs/FAF.md)).
+  The tax archive splits long closures into consecutive files and keeps the full audit trail in sealed parts.
 - **Official signed releases and a user and auditor manual**: the version, commit and "official" or
   "community build" show in Settings, `/api/health`, PDFs and the FAF; releases are signed keylessly
   (Sigstore) and can be verified ([releases](docs/RELEASES.md), [manual](docs/manual/en.md),

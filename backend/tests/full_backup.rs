@@ -1137,6 +1137,26 @@ async fn legacy_json_backup_rules() {
     let rows = backup["invoices"].as_array().unwrap().clone();
     let issued_row = rows.iter().find(|r| r["status"] == "issued").unwrap().clone();
     let mut draft_row = rows.iter().find(|r| r["status"] == "draft").unwrap().clone();
+    // Two drafts may be identical. Their source IDs stay distinct even if a row repeats or a draft is issued here.
+    let target = company(&mut ceo, "Drafts LLC").await;
+    let path = format!("{target}/import/backup");
+    let mut second = draft_row.clone();
+    second["id"] = json!(Uuid::new_v4());
+    let mut draft_backup = backup.clone();
+    draft_backup["invoices"] = json!([draft_row, second, draft_row]);
+    let send = |dry_run: bool| Some(json!({"backup": draft_backup, "dry_run":dry_run}));
+    let preview = ceo.ok("POST", &path, send(true)).await;
+    assert_eq!(preview["created"]["invoices"], 2);
+    let mut tab = ceo.clone();
+    let (left, right) = tokio::join!(ceo.ok("POST", &path, send(false)), tab.ok("POST", &path, send(false)));
+    let count = |r: &Value| r["created"]["invoices"].as_u64().unwrap();
+    assert_eq!(count(&left) + count(&right), 2);
+    let drafts = ceo.ok("GET", &format!("{target}/invoices"), None).await;
+    assert_eq!(drafts.as_array().unwrap().len(), 2);
+    let first = drafts[0]["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{target}/invoices/{first}/issue"), None).await;
+    assert_eq!(count(&ceo.ok("POST", &path, send(false)).await), 0);
+    assert_eq!(count(&ceo.ok("POST", &format!("{a}/import/backup"), send(true)).await), 1);
     let payment = |date: &str| json!({ "id": Uuid::new_v4(), "date": date, "amount": "10", "method": "10" });
     draft_row["doc"]["payments"] = json!([payment("2026-12-03")]);
     let mut wrong_kind = issued_row.clone();

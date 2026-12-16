@@ -11,6 +11,29 @@ use fiscenvo::{AppState, app};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
+#[test]
+fn self_assessment_keeps_tax_apart_from_the_card_charge() {
+    use fiscenvo::claims::Receipt;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let read = |kind: &str, doc: &str| {
+        serde_json::from_value::<Receipt>(json!({"date":"2026-11-12","supplier_name":"Consultant",
+                "supplier_country":"GB","category":"software","currency":"USD","exchange_rate":"3.75",
+                "tax_exchange_rate":"3.6725","amount":"100","treatment":kind,"vat_document":doc}))
+        .unwrap()
+    };
+    for treatment in ["reverse_charge", "import_goods"] {
+        let r = read(treatment, "full");
+        let e = r.expense("EC-1", "Omar", true);
+        assert!(e.self_assessed());
+        assert_eq!(r.total_aed(), d("375"));
+        assert_eq!((e.totals().total_aed, e.totals().recoverable_vat_aed), (d("367.25"), d("18.36")));
+        assert!(!r.recoverable(false));
+        assert!(!Receipt { category: "entertainment".into(), ..r.clone() }.recoverable(true));
+        let unsupported = read(treatment, "none").expense("EC-1", "Omar", true).totals();
+        assert_eq!((unsupported.vat_aed, unsupported.recoverable_vat_aed), (d("18.36"), d("0")));
+    }
+}
+
 fn num(v: &Value) -> Decimal {
     v.as_str().map(|s| s.parse().unwrap()).unwrap_or_default()
 }
@@ -192,10 +215,21 @@ async fn expense_claims_end_to_end() {
     assert_eq!(omar.call("POST", &format!("{claims}/{c1_id}/approve"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
     let count = sara.ok("GET", &format!("{claims}/count"), None).await;
     assert_eq!(count["to_decide"], 1);
-    let (status, _) = sara.call("POST", &format!("{claims}/{c1_id}/reject"), Some(json!({ "comment": " " }))).await;
+    let (status, _) = sara
+        .call(
+            "POST",
+            &format!("{claims}/{c1_id}/reject"),
+            Some(json!({ "updated_at": c1["updated_at"], "comment": " " })),
+        )
+        .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "rejecting needs a reason");
-    let c1 =
-        sara.ok("POST", &format!("{claims}/{c1_id}/reject"), Some(json!({ "comment": "Add the hotel folio" }))).await;
+    let c1 = sara
+        .ok(
+            "POST",
+            &format!("{claims}/{c1_id}/reject"),
+            Some(json!({ "updated_at": c1["updated_at"], "comment": "Add the hotel folio" })),
+        )
+        .await;
     assert_eq!(
         (c1["status"].as_str(), c1["decision"]["comment"].as_str()),
         (Some("rejected"), Some("Add the hotel folio"))
@@ -203,7 +237,7 @@ async fn expense_claims_end_to_end() {
     wait_mail(&inbox, "Add the hotel folio").await;
     assert_eq!(lina.ok("GET", &format!("{claims}/count"), None).await["rejected"], 1);
     lina.ok("PUT", &format!("{claims}/{c1_id}"), Some(json!({ "title": "Abu Dhabi client visit (with folio)" }))).await;
-    lina.ok("POST", &format!("{claims}/{c1_id}/submit"), None).await;
+    let c1 = lina.ok("POST", &format!("{claims}/{c1_id}/submit"), None).await;
 
     // An admin never decides on their own claim; the owner does.
     let c3 = sara.ok("POST", &claims, Some(json!({ "title": "Parking" }))).await;
@@ -214,12 +248,18 @@ async fn expense_claims_end_to_end() {
         Some(receipt("RTA parking", "20", "0", None, "none", "travel")),
     )
     .await;
-    sara.ok("POST", &format!("{claims}/{c3_id}/submit"), None).await;
+    let c3 = sara.ok("POST", &format!("{claims}/{c3_id}/submit"), None).await;
     let (status, err) = sara.call("POST", &format!("{claims}/{c3_id}/approve"), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_claim")));
 
     // --- Approval books the receipts: input VAT only on the valid tax invoice ---------------------
-    let c1 = sara.ok("POST", &format!("{claims}/{c1_id}/approve"), Some(json!({ "comment": "OK" }))).await;
+    let c1 = sara
+        .ok(
+            "POST",
+            &format!("{claims}/{c1_id}/approve"),
+            Some(json!({ "updated_at": c1["updated_at"], "comment": "OK" })),
+        )
+        .await;
     assert_eq!((c1["status"].as_str(), c1["total_aed"].as_str()), (Some("approved"), Some("12967.50")));
     wait_mail(&inbox, "approved your expense claim EC-00001").await;
     let booked = ceo.ok("GET", &format!("{base}/expenses"), None).await;
@@ -251,7 +291,9 @@ async fn expense_claims_end_to_end() {
         .await;
     let csv = "Date;Description;Reference;Debit;Credit\n\
                05/12/2026;TRANSFER LINA EC-00001;T1;12,967.50;\n\
-               06/12/2026;TRANSFER LINA;T2;100.00;\n";
+               06/12/2026;TRANSFER LINA;T2;100.00;\n\
+               28/01/2027;WPS PAYROLL;T3;6000.00;\n\
+               29/01/2027;TRANSFER SARA;T4;20.00;\n";
     ceo.ok(
         "POST",
         &format!("{bank}/accounts/{}/import", id(&acct)),
@@ -288,9 +330,9 @@ async fn expense_claims_end_to_end() {
     assert_eq!(lina.ok("GET", &format!("{claims}/{c1_id}"), None).await["status"], "reimbursed");
 
     // --- Reimbursed with a payroll run, outside the WPS file -------------------------------------------
-    omar.ok("POST", &format!("{claims}/{c2_id}/submit"), None).await;
-    ceo.ok("POST", &format!("{claims}/{c3_id}/approve"), Some(json!({}))).await;
-    let c2 = ceo.ok("POST", &format!("{claims}/{c2_id}/approve"), Some(json!({}))).await;
+    let c2 = omar.ok("POST", &format!("{claims}/{c2_id}/submit"), None).await;
+    ceo.ok("POST", &format!("{claims}/{c3_id}/approve"), Some(json!({"updated_at":c3["updated_at"]}))).await;
+    let c2 = ceo.ok("POST", &format!("{claims}/{c2_id}/approve"), Some(json!({"updated_at":c2["updated_at"]}))).await;
     assert_eq!(c2["total_aed"], "315.00");
     ceo.ok(
         "PUT",
@@ -342,7 +384,7 @@ async fn expense_claims_end_to_end() {
     // A claim in a run is not for the bank any more.
     let s = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", line("T2")), None).await;
     assert!(!s.as_array().unwrap().iter().any(|c| c["id"] == c2_id.as_str()));
-    ceo.ok("POST", &format!("{base}/payroll/runs/{rid}/approve"), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{rid}")).await;
     let sif = ceo.ok("GET", &format!("{base}/payroll/runs/{rid}/sif"), None).await;
     let sif = sif["content"].as_str().unwrap();
     assert!(sif.contains(",6000.00,0.00,") && sif.contains(",1,6000.00,AED,"), "WPS pays salaries only: {sif}");
@@ -363,6 +405,28 @@ async fn expense_claims_end_to_end() {
     ceo.ok("DELETE", &format!("{base}/payroll/runs/{}", id(&jan)), None).await;
     let c3 = sara.ok("GET", &format!("{claims}/{c3_id}"), None).await;
     assert_eq!((c3["status"].as_str(), c3["payroll_run_id"].is_null()), (Some("approved"), true));
+
+    // The WPS debit contains only salary. Sara's transfer is a separate payment.
+    let jan = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2027-01" }))).await;
+    let to_jan = json!({ "run_id": jan["id"], "employee_id": employee["id"] });
+    ceo.ok("PUT", &format!("{claims}/{c3_id}/payroll"), Some(to_jan)).await;
+    // The reimbursement was added after the approver opened this draft.
+    let jan_path = format!("{base}/payroll/runs/{}", id(&jan));
+    let (status, err) =
+        ceo.call("POST", &format!("{jan_path}/approve"), Some(json!({ "updated_at": jan["updated_at"] }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"], "run_changed");
+    ceo.approve_payroll(&jan_path).await;
+    let wps = json!({ "links": [{ "kind": "payroll_run", "id": jan["id"] }] });
+    ceo.ok("POST", &format!("{bank}/transactions/{}/match", line("T3")), Some(wps)).await;
+    assert_eq!(sara.ok("GET", &format!("{claims}/{c3_id}"), None).await["status"], "approved");
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2027-01-28"), None).await;
+    assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::from(20));
+    let claim = json!({ "links": [{ "kind": "claim", "id": c3_id }] });
+    ceo.ok("POST", &format!("{bank}/transactions/{}/match", line("T4")), Some(claim)).await;
+    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", line("T3")), None).await;
+    let c3 = sara.ok("GET", &format!("{claims}/{c3_id}"), None).await;
+    assert_eq!(c3["reimbursement"]["date"], "2027-01-29");
 }
 
 /// The `employee` role reaches the company's name and their own claims, nothing else.
@@ -462,7 +526,7 @@ async fn employee_role_only_claims() {
     let mine = eva.ok("GET", &format!("{base}/claims"), None).await;
     assert_eq!(mine.as_array().unwrap().len(), 1);
     assert_eq!(eva.ok("GET", &format!("{base}/claims/count"), None).await["to_decide"], 0);
-    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({}))).await;
+    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
     assert_eq!(eva.ok("GET", &format!("{base}/claims/{}", id(&c)), None).await["status"], "approved");
     // The booked expense stays out of reach.
     let expense = ceo.ok("GET", &format!("{base}/expenses"), None).await[0]["id"].as_str().unwrap().to_string();
@@ -502,10 +566,17 @@ async fn booked_claim_expense_keeps_what_is_owed() {
     let c = ceo.ok("POST", &format!("{base}/claims"), Some(json!({}))).await;
     let r = receipt("Office Mart", "105", "5", Some("100111222333003"), "simplified", "office");
     ceo.ok("POST", &format!("{base}/claims/{}/receipts", id(&c)), Some(r)).await;
-    ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
-    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({}))).await;
+    let c = ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
     let mut e = ceo.ok("GET", &format!("{base}/expenses"), None).await[0].clone();
     let path = format!("{base}/expenses/{}", id(&e));
+    let claim_id = id(&c);
+    let expense_id = id(&e);
+    let original: Vec<u8> = sqlx::query_scalar("SELECT data FROM expenses WHERE id = $1::uuid")
+        .bind(&expense_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
 
     for (field, value) in
         [("net_amount", json!("200")), ("vat_amount", json!("10")), ("payment_method", json!("bank_transfer"))]
@@ -556,8 +627,9 @@ async fn booked_claim_expense_keeps_what_is_owed() {
     let recoverable: Vec<bool> =
         c["receipts"].as_array().unwrap().iter().map(|r| r["vat_recoverable"].as_bool().unwrap()).collect();
     assert_eq!(recoverable, [true, false]);
-    ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
-    let c = ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({}))).await;
+    let c = ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    let c =
+        ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
     assert_eq!(c["total_aed"], "7938.00", "2 × USD 1,050 at the card's 3.78");
     let vat = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
     let box9 = vat["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "9").unwrap().clone();
@@ -568,4 +640,33 @@ async fn booked_claim_expense_keeps_what_is_owed() {
     assert_eq!(fx, Some(Decimal::new(11287, 2)), "{pl}");
     let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet"), None).await;
     assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::new(804300, 2), "105 + 7,938 owed");
+
+    // An accountant restores the original VAT split while the same receipt is being reimbursed.
+    let account = ceo
+        .ok("POST", &format!("{base}/bank/accounts"), Some(json!({"name":"Current","opening_balance":"50000"})))
+        .await;
+    let csv = "Date;Description;Reference;Debit;Credit\n05/12/2026;TRANSFER;T1;105.00;\n";
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", id(&account)),
+        Some(json!({"content":csv,"filename":"dec"})),
+    )
+    .await;
+    let lines = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={}", id(&account)), None).await;
+    let bank = format!("{base}/bank/transactions/{}/match", id(&lines["items"][0]));
+    let link = json!({"links":[{"kind":"claim","id":claim_id}]});
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("UPDATE expenses SET data = $1, updated_at = now() WHERE id = $2::uuid")
+        .bind(original)
+        .bind(&expense_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let _ = tokio::join!(ceo.ok("POST", &bank, Some(link)), async {
+        common::wait_blocked(&db, 1, "expenses").await;
+        tx.commit().await.unwrap();
+    });
+    let paid = acc.ok("GET", &path, None).await;
+    assert_eq!(paid["paid_at"], "2026-12-05");
+    assert_eq!(num(&paid["totals"]["recoverable_vat_aed"]), Decimal::from(5));
 }

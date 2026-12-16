@@ -153,6 +153,7 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
             let state = if matches!(r.state, "scheduled" | "on_hold") { "unpaid" } else { r.state };
             json!({ "id": r.e.id, "number": r.e.data.document_number, "date": r.e.data.date, "due_date": r.due,
                     "currency": r.e.data.currency, "amount": r.amount, "state": state,
+                    "original_amount": r.original_amount(), "outstanding": r.outstanding(),
                     "paid_at": (state == "paid").then(|| r.e.settled_on().map(|d| d.to_string())).flatten() })
         })
         .collect();

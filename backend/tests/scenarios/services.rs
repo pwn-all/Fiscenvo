@@ -14,6 +14,166 @@ const TRN_LOGISTICS: &str = "100765432100003";
 const TRN_SUPPLIER: &str = "100222333444003";
 const TRN_HOTEL: &str = "100333444555003";
 
+#[tokio::test]
+async fn claim_decision_is_for_the_submission_seen() {
+    let Some(mut co) = Co::start("Fatima", profile("Falcon Services LLC", "فالكون للخدمات", TRN_LOGISTICS)).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let mut employee = co.member("Saeed", "employee", None).await;
+    let u = &mut co.owner;
+    let id = id(&employee.post(&format!("{base}/claims"), json!({})).await);
+    let path = format!("{base}/claims/{id}");
+    let receipt =
+        |amount: &str| json!({"date":"2026-10-12","supplier_name":"Taxi","category":"travel","amount":amount});
+    let c = employee.post(&format!("{path}/receipts"), receipt("100")).await;
+    let rid = c["receipts"][0]["id"].as_str().unwrap();
+    let submit = format!("{path}/submit");
+    let seen = employee.post(&submit, json!({})).await;
+    let reject = format!("{path}/reject");
+    let decision = json!({"updated_at":seen["updated_at"],"comment":"Check amount"});
+    u.post(&reject, decision.clone()).await;
+    employee.put(&format!("{path}/receipts/{rid}"), receipt("1000")).await;
+    let current = employee.post(&submit, json!({})).await;
+    let approve = format!("{path}/approve");
+    for url in [&approve, &reject] {
+        let err = u.fails(StatusCode::CONFLICT, "POST", url, Some(decision.clone())).await;
+        assert_eq!(err["error"], "claim_changed");
+    }
+    u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &approve, Some(json!({}))).await;
+    assert!(u.get(&format!("{base}/expenses")).await.as_array().unwrap().is_empty());
+    let saved = u.post(&approve, json!({"updated_at":current["updated_at"]})).await;
+    assert_eq!(d(&saved["total_aed"]), dec("1000"));
+}
+
+#[tokio::test]
+async fn claim_exchange_difference_cannot_enter_a_closed_day() {
+    let Some(mut co) = Co::start("Fatima", profile("Falcon Services LLC", "فالكون للخدمات", TRN_LOGISTICS)).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let day = today();
+    let next = day.next_day().unwrap().to_string();
+    let claim = u.post(&format!("{base}/claims"), json!({})).await;
+    let path = format!("{base}/claims/{}", id(&claim));
+    let receipt = json!({"date":next,"supplier_name":"Taxi","category":"travel","amount":"100",
+        "currency":"USD","exchange_rate":"3.75","tax_exchange_rate":"3.6725"});
+    u.post(&format!("{path}/receipts"), receipt).await;
+    let c = u.post(&format!("{path}/submit"), json!({})).await;
+    u.put(&format!("{base}/ledger/settings"), json!({"books_closed_until":day.to_string()})).await;
+    let err = u
+        .fails(StatusCode::CONFLICT, "POST", &format!("{path}/approve"), Some(json!({"updated_at":c["updated_at"]})))
+        .await;
+    assert_eq!(err["error"], "period_locked");
+    assert_eq!(u.get(&path).await["status"], "submitted");
+}
+
+#[tokio::test]
+async fn reverse_charged_claim_keeps_the_receipt_total_and_both_vat_boxes() {
+    let Some(mut co) = Co::start("Fatima", profile("Falcon Services LLC", "فالكون للخدمات", TRN_LOGISTICS)).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    u.put(
+        &format!("{base}/tax-settings"),
+        json!({"vat_period_months":1,"vat_first_period_start":"2026-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let claim = u.post(&format!("{base}/claims"), json!({})).await;
+    let path = format!("{base}/claims/{}", id(&claim));
+    let receipt = json!({"date":"2026-11-12","supplier_name":"Consultant","supplier_country":"GB",
+        "category":"software","currency":"AED","amount":"1000","vat_amount":"0","vat_document":"full",
+        "treatment":"reverse_charge","document_number":"INV-1"});
+    let receipts = format!("{path}/receipts");
+    for (field, value) in [("treatment", "unknown"), ("vat_document", "simplified"), ("vat_amount", "5")] {
+        let mut bad = receipt.clone();
+        bad[field] = json!(value);
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &receipts, Some(bad)).await;
+        assert!(err["fields"][field].is_string());
+    }
+    let mut usd = receipt.clone();
+    usd["currency"] = json!("USD");
+    usd["exchange_rate"] = json!("3.75");
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &receipts, Some(usd)).await;
+    assert_eq!(err["fields"]["tax_exchange_rate"], "required");
+    u.post(&receipts, receipt).await;
+    let c = u.post(&format!("{path}/submit"), json!({})).await;
+    let approved = u.post(&format!("{path}/approve"), json!({"updated_at":c["updated_at"]})).await;
+    assert_eq!(d(&approved["total_aed"]), dec("1000"));
+    let t = check_books(u, &base, "2026-11-30", "Claim with imported services", Expect::default()).await;
+    assert_eq!(t.get("2210"), dec("-1000"));
+    let f = check_vat(u, &base, "2026-11-01", "2026-11-30", "Claim with imported services").await;
+    for b in ["3", "10"] {
+        assert_eq!((vat_box(&f, b).0, vat_box(&f, b).1), (dec("1000"), dec("50")));
+    }
+}
+
+#[tokio::test]
+async fn reverse_charge_rounds_to_fils_after_currency_conversion() {
+    let Some(mut co) = Co::start("Fatima", profile("Falcon Services LLC", "فالكون للخدمات", TRN_LOGISTICS)).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    // The bill from the order takes the publication of its own date (VAT Law Art. 69).
+    sqlx::query(
+        "INSERT INTO fx_rates (provider, date, base, currency, rate) \
+                 VALUES ('cbuae', '2026-11-13', 'USD', 'AED', 3.6725) ON CONFLICT DO NOTHING",
+    )
+    .execute(&co.db)
+    .await
+    .unwrap();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({"vat_period_months":1,"vat_first_period_start":"2026-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let claim = u.post(&p("claims"), json!({})).await;
+    let path = p(&format!("claims/{}", id(&claim)));
+    u.post(
+        &format!("{path}/receipts"),
+        json!({"date":"2026-11-12","supplier_name":"Consultant","supplier_country":"GB",
+        "category":"software","currency":"USD","exchange_rate":"3.6725","tax_exchange_rate":"3.6725",
+        "amount":"100.10","vat_document":"full","treatment":"reverse_charge","document_number":"INV-1"}),
+    )
+    .await;
+    let c = u.post(&format!("{path}/submit"), json!({})).await;
+    let approved = u.post(&format!("{path}/approve"), json!({"updated_at":c["updated_at"]})).await;
+    assert_eq!(d(&approved["total_aed"]), dec("367.62"));
+
+    let po = u.post(&p("purchase-orders"),json!({
+        "supplier":{"name":"Studio","country":"GB"},"issue_date":"2026-11-12","currency":"USD","exchange_rate":"3.6725",
+        "lines":[{"description":"Photo","quantity":"1","unit_code":"C62","unit_price":"100.10","tax_category":"S"}]
+    })).await;
+    let po = p(&format!("purchase-orders/{}", id(&po)));
+    u.post(&format!("{po}/mark-sent"), json!({})).await;
+    u.post(&format!("{po}/bill"), json!({"date":"2026-11-13","document_number":"INV-2"})).await;
+
+    let bank = u.post(&p("bank/accounts"), json!({"name":"USD","currency":"USD","exchange_rate":"3.6725"})).await;
+    u.post(&p("bank/rules"),json!({"contains":"cloud services","direction":"out","supplier":"Cloud Services","category":"software","treatment":"reverse_charge","auto":true})).await;
+    u.post(&p(&format!("bank/accounts/{}/import",id(&bank))),json!({
+        "filename":"fees","content":"Transaction Date;Description;Ref No.;Debit;Credit\n14/11/2026;CLOUD SERVICES;A1;100.10;\n"
+    })).await;
+
+    // USD 5.005 at 3.6725 is AED 18.38. Rounding first to USD 5.01 would charge AED 18.40.
+    let purchases = u.get(&p("expenses")).await;
+    let tax: Vec<_> = purchases.as_array().unwrap().iter().map(|e| d(&e["totals"]["vat_aed"])).collect();
+    assert_eq!(tax, vec![dec("18.38"); 3]);
+    let t = check_books(u, &base, "2026-11-30", "Imported services in USD", Expect::default()).await;
+    assert_eq!(t.get("2210"), dec("-367.62"));
+    let f = check_vat(u, &base, "2026-11-01", "2026-11-30", "Imported services in USD").await;
+    for b in ["3", "10"] {
+        assert_eq!((vat_box(&f, b).0, vat_box(&f, b).1), (dec("1102.86"), dec("55.14")));
+    }
+}
+
 fn line(desc: &str, qty: &str, price: &str, tax: &str) -> Value {
     let mut l = json!({ "description": desc, "item_type": "S", "quantity": qty, "unit_code": "C62", "unit_price": price,
                         "tax_category": tax });
@@ -357,9 +517,12 @@ async fn services_company_year() {
     ] {
         khalid.post(&format!("{c}/receipts"), r).await;
     }
-    khalid.post(&format!("{c}/submit"), json!({})).await;
+    let submitted = khalid.post(&format!("{c}/submit"), json!({})).await;
     omar.fails(StatusCode::FORBIDDEN, "POST", &format!("{c}/approve"), Some(json!({}))).await;
-    let approved = co.owner.post(&format!("{c}/approve"), json!({ "comment": "موافق" })).await;
+    let approved = co
+        .owner
+        .post(&format!("{c}/approve"), json!({ "updated_at":submitted["updated_at"], "comment": "موافق" }))
+        .await;
     let claim_total = d(&approved["total_aed"]);
     assert_eq!(claim_total, dec("1213.76"), "1,050 + 105 + 16 × 3.6725");
     let t = check_books(&mut omar, &base, "2026-11-30", "claim approved", deferred).await;

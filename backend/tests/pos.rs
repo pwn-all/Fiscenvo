@@ -9,6 +9,24 @@ use common::{Browser, test_config};
 use fiscenvo::{AppState, app, crypto};
 use serde_json::{Value, json};
 
+#[test]
+fn loyalty_expiry_stays_with_each_award() {
+    use fiscenvo::pos::{PointsEvent, points};
+    use rust_decimal::Decimal;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let issued = time::macros::date!(2026 - 01 - 31);
+    let award = |months: Option<u32>| -> PointsEvent {
+        serde_json::from_value(json!({"id":uuid::Uuid::now_v7(),"date":issued,"earned":"100",
+                "redeemed":"0","value":"0.05","terms":{"expiry_months":months}}))
+        .unwrap()
+    };
+    let feb = time::macros::date!(2026 - 02 - 28);
+    let paid = [award(Some(1))];
+    assert_eq!(points(&paid, None, feb.previous_day().unwrap()).0, d("100"));
+    assert_eq!(points(&paid, None, feb), (Decimal::ZERO, vec![(feb, d("100"), d("0.05"))]));
+    assert_eq!(points(&[award(None)], Some(1), feb).0, d("100"), "no expiry promised");
+}
+
 #[tokio::test]
 async fn till_sells_refunds_and_closes_through_the_books() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -972,6 +990,9 @@ async fn foreign_cash_drawers_and_sale_day_rates() {
         (r["document"]["currency"].as_str(), r["document"]["exchange_rate"].as_str()),
         (Some("USD"), Some("3.6725"))
     );
+    let current = ceo.ok("GET", &format!("{pos}/sessions/{s1}"), None).await;
+    assert_eq!(current["documents"][0]["currency"], "USD", "recent receipt and refund are in dollars");
+    assert_eq!(current["documents"][0]["total"], "10.50");
     let closed = ceo.ok("POST", &format!("{pos}/sessions/{s1}/close"), Some(json!({ "counted": "100" }))).await;
     assert_eq!(closed["report"]["difference"], "0.00");
 

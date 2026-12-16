@@ -36,6 +36,7 @@
 	async function save(input: InvoiceInput) {
 		errors = {};
 		const body: RecurringIn = {
+			updated_at: existing?.updated_at,
 			name: s.name.trim() || undefined,
 			template: input,
 			frequency: s.frequency,

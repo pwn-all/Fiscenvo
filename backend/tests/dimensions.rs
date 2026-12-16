@@ -227,7 +227,7 @@ async fn dimensions_and_income_accounts_end_to_end() {
     ceo.ok("POST", &format!("{base}/employees"), Some(employee)).await;
     let payroll = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2027-01" }))).await;
     let rid = id(&payroll);
-    ceo.ok("POST", &format!("{base}/payroll/runs/{rid}/approve"), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{rid}")).await;
     ceo.ok("POST", &format!("{base}/payroll/runs/{rid}/paid"), Some(json!({ "date": "2027-01-28" }))).await;
     // One entry for the run as before: a salary line per branch, one line owed to the employees.
     let postings = ceo.ok("GET", &format!("{base}/ledger/postings?from=2027-01-01&to=2027-01-31"), None).await;
@@ -487,8 +487,23 @@ async fn required_values_bind_members_not_the_app() {
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("dims-req-{run}@falcon.ae"), "correct horse battery staple").await;
     let base = company(&mut ceo).await;
-    let branch = json!({ "name": "Branch", "values": [{ "name": "Deira" }], "required_on": ["sales", "bank"] });
-    ceo.ok("POST", &format!("{base}/dimensions"), Some(branch)).await;
+    let branch =
+        json!({ "name": "Branch", "values": [{ "name": "Deira" }], "required_on": ["sales", "bank", "purchases"] });
+    let branch = ceo.ok("POST", &format!("{base}/dimensions"), Some(branch)).await;
+    // Reviewing a scan uses the same purchase form, including its required dimensions.
+    let doc = ceo.ok("POST", &format!("{base}/documents"), Some(json!({
+        "filename": "utilities.pdf", "file": "data:application/pdf;base64,JVBERi0xLjQKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK"
+    }))).await;
+    let convert = format!("{base}/documents/{}/convert", doc["id"].as_str().unwrap());
+    let mut bill = json!({"date":"2027-01-03","supplier_name":"Water Co","description":"Water",
+        "category":"utilities","currency":"AED","net_amount":"200","vat_amount":"10","treatment":"standard"});
+    let (status, err) = ceo.call("POST", &convert, Some(json!({"expense":bill}))).await;
+    assert_eq!((status, err["fields"]["expense.dims"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    assert_eq!(ceo.ok("GET", &format!("{base}/expenses"), None).await, json!([]));
+    let value = branch["values"][0]["id"].as_str().unwrap();
+    bill["dims"] = json!({value:"100"});
+    let saved = ceo.ok("POST", &convert, Some(json!({"expense":bill}))).await;
+    assert_eq!(saved["expense"]["dims"], bill["dims"]);
     let customer = ceo
         .ok(
             "POST",

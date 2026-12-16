@@ -855,9 +855,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     data.vat_amount = crate::calc::round2(data.net_amount * Decimal::new(5, 2));
                 }
                 data.normalize();
-                let date = data.validate()?;
-                crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
-                Box::pin(crate::ledger::purchase_dims(st, ctx, &mut data, true)).await?;
+                let date = Box::pin(expenses::validate_entry(st, ctx, &mut data)).await?;
                 // Boxed, like the other large writes below: this match is polled deep inside assistant turns.
                 // Never a duplicate: a repeated call records nothing twice.
                 let e = Box::pin(expenses::insert(st, ctx, data, date, None, false)).await?;

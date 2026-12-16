@@ -11,12 +11,8 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-#[tokio::test]
-async fn projects_time_and_billing() {
-    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
-        eprintln!("DATABASE_URL_TEST not set, skipping");
-        return;
-    };
+async fn setup() -> Option<(axum::Router, sqlx::PgPool, Browser, String, Value)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
@@ -43,6 +39,26 @@ async fn projects_time_and_billing() {
         )
         .await;
 
+    Some((app, db, ceo, base, customer["id"].clone()))
+}
+
+async fn hourly(ceo: &mut Browser, base: &str, customer: &Value, name: &str, rate: &str) -> String {
+    let p = ceo
+        .ok(
+            "POST",
+            &format!("{base}/projects"),
+            Some(json!({
+                "name": name, "customer_id": customer, "billing": "project_rate", "hourly_rate": rate
+            })),
+        )
+        .await;
+    p["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn projects_time_and_billing() {
+    let Some((app, _db, mut ceo, base, customer)) = setup().await else { return };
+
     // --- Project ------------------------------------------------------------------------------------
     let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
     let (status, err) = ceo.call("POST", &format!("{base}/projects"), Some(json!({ "name": "Website" }))).await;
@@ -51,7 +67,7 @@ async fn projects_time_and_billing() {
         .ok(
             "POST",
             &format!("{base}/projects"),
-            Some(json!({ "name": "Website redesign", "customer_id": customer["id"], "billing": "project_rate",
+            Some(json!({ "name": "Website redesign", "customer_id": customer, "billing": "project_rate",
                          "hourly_rate": "400", "budget_hours": "10", "budget_amount": "5000",
                          "members": [{ "user_id": me, "cost_rate": "150" }] })),
         )
@@ -188,42 +204,296 @@ async fn projects_time_and_billing() {
     assert_eq!(ceo.ok("GET", &project, None).await["figures"]["unbilled_hours"], "1.5");
 }
 
+#[tokio::test]
+async fn split_costs_are_rebilled_once_per_project() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let a = hourly(&mut ceo, &base, &customer, "A", "100").await;
+    let b = hourly(&mut ceo, &base, &customer, "B", "100").await;
+    let part = |project: &str, amount: &str, vat: &str| {
+        json!({"description": "Photos", "category": "other",
+        "project_id": project, "net_amount": amount, "vat_amount": vat, "treatment": "standard"})
+    };
+    let expense = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({
+                "date": "2026-03-08", "supplier_name": "Studio", "supplier_country": "AE", "currency": "AED", "description": "Licences",
+                "lines": [part(&a, "500", "25"), part(&b, "400", "20"), part(&a, "100", "5")]
+            })),
+        )
+        .await;
+    let request = json!({"expense_ids": [expense["id"]]});
+    for (pid, expected) in [(a, "600.00"), (b, "400.00")] {
+        let project = format!("{base}/projects/{pid}");
+        let url = format!("{project}/invoice");
+        let before = ceo.ok("GET", &project, None).await;
+        assert_eq!(before["figures"]["unbilled_expenses"], expected);
+        assert!(before["expenses"][0]["invoice_id"].is_null());
+        let out = ceo.ok("POST", &url, Some(request.clone())).await;
+        assert_eq!(out["project"]["figures"]["draft"], expected);
+        assert_eq!(out["project"]["expenses"][0]["invoice_id"], out["invoice_id"]);
+        assert_eq!(ceo.call("POST", &url, Some(request.clone())).await.0.as_u16(), 422);
+        if expected == "600.00" {
+            let path = format!("{base}/expenses/{}", expense["id"].as_str().unwrap());
+            let mut edit = ceo.ok("GET", &path, None).await;
+            // Retagging the first line would offer the same 500 again on B.
+            edit["lines"][0]["project_id"] = edit["lines"][1]["project_id"].clone();
+            let (status, err) = ceo.call("PUT", &path, Some(edit.clone())).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(err["error"], "project_cost_billed");
+            edit["lines"][0]["project_id"] = json!(pid);
+            edit["notes"] = json!("Original photos");
+            ceo.ok("PUT", &path, Some(edit)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn released_costs_must_still_match_when_a_project_draft_returns() {
+    let Some((_app, db, mut ceo, base, customer)) = setup().await else { return };
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({"adjusting_entries_only":false}))).await;
+    let a = hourly(&mut ceo, &base, &customer, "A", "100").await;
+    let b = hourly(&mut ceo, &base, &customer, "B", "100").await;
+    let lines = |first: u32, other: u32| {
+        [&a, &b]
+            .into_iter()
+            .zip([first, other])
+            .map(|(p, net)| {
+                json!({
+                    "description": "Photos", "category": "other", "project_id": p, "net_amount": net.to_string(),
+                    "vat_amount": (net / 20).to_string(), "treatment": "standard"
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let purchase = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({
+                "date": "2026-03-08", "supplier_name": "Studio", "supplier_country": "AE", "currency": "AED",
+                "description": "Photographs", "lines": lines(600, 400)
+            })),
+        )
+        .await;
+    let source = format!("{base}/expenses/{}", purchase["id"].as_str().unwrap());
+    let project = format!("{base}/projects/{a}");
+    let selected = json!({"expense_ids": [purchase["id"]]});
+    let draft = ceo.ok("POST", &format!("{project}/invoice"), Some(selected.clone())).await;
+    let id = draft["invoice_id"].as_str().unwrap();
+    let restore = format!("{base}/trash/invoice/{id}/restore");
+    let invoice = format!("{base}/invoices/{id}");
+    ceo.ok("DELETE", &invoice, None).await;
+    let mut edit = ceo.ok("GET", &source, None).await;
+    edit["lines"] = json!(lines(600, 440));
+    ceo.ok("PUT", &source, Some(edit)).await;
+    ceo.ok("POST", &restore, None).await; // Only B's share changed.
+
+    ceo.ok("DELETE", &invoice, None).await;
+    let mut edit = ceo.ok("GET", &source, None).await;
+    edit["lines"] = json!(lines(700, 440));
+    // The edit of A's share started before restoration and holds the purchase first.
+    let mut tx = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM expenses WHERE id=$1::uuid FOR UPDATE")
+        .bind(purchase["id"].as_str().unwrap())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let mut editor = ceo.clone();
+    let (saved, ((status, err), ())) = tokio::join!(editor.call("PUT", &source, Some(edit)), async {
+        common::wait_behind(&db, holder, 1).await;
+        tokio::join!(ceo.call("POST", &restore, None), async {
+            common::wait_behind(&db, holder, 2).await;
+            tx.commit().await.unwrap();
+        })
+    });
+    assert!(saved.0.is_success(), "{saved:?}");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"], "project_work_changed");
+    let new = ceo.ok("POST", &format!("{project}/invoice"), Some(selected)).await;
+    assert_eq!(new["project"]["figures"]["draft"], "700.00");
+}
+
+#[tokio::test]
+async fn time_edits_keep_prices_and_currency_until_repriced() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let pid = hourly(&mut ceo, &base, &customer, "A", "100").await;
+    let project = format!("{base}/projects/{pid}");
+    let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+    let rate = |hourly: &str, cost: &str, currency: &str| {
+        json!({"name":"A", "customer_id":customer,
+        "billing":"project_rate", "hourly_rate":hourly, "currency": currency, "members":[{"user_id":me, "cost_rate":cost}]})
+    };
+    ceo.ok("PUT", &project, Some(rate("100", "40", "AED"))).await;
+    let mut time = json!({"project_id":pid, "date":"2026-03-03", "minutes":60});
+    let entry = ceo.ok("POST", &format!("{base}/time-entries"), Some(time.clone())).await;
+    let path = format!("{base}/time-entries/{}", entry["id"].as_str().unwrap());
+    ceo.ok("PUT", &project, Some(rate("150", "60", "AED"))).await;
+    time["description"] = json!("Details");
+    let edit = ceo.ok("PUT", &path, Some(time.clone())).await;
+    assert_eq!((&edit["rate"], &edit["cost_rate"]), (&json!("100"), &json!("40")));
+    assert_eq!(ceo.call("PUT", &project, Some(rate("150", "60", "USD"))).await.0.as_u16(), 409);
+    time["minutes"] = json!(90);
+    ceo.ok("PUT", &format!("{base}/timesheet"), Some(time.clone())).await;
+    assert_eq!(ceo.ok("GET", &project, None).await["figures"]["unbilled_time"], "150.00");
+    time["reprice"] = json!(true);
+    let edit = ceo.ok("PUT", &path, Some(time)).await;
+    assert_eq!((&edit["rate"], &edit["cost_rate"]), (&json!("150"), &json!("60")));
+}
+
+#[tokio::test]
+async fn billing_rechecks_time_versions_under_lock() {
+    let Some((_app, db, mut ceo, base, customer)) = setup().await else { return };
+    let a = hourly(&mut ceo, &base, &customer, "A", "100").await;
+    let b = hourly(&mut ceo, &base, &customer, "B", "200").await;
+    let input = json!({"project_id":a, "date":"2026-03-03", "minutes":60});
+    let entry = ceo.ok("POST", &format!("{base}/time-entries"), Some(input.clone())).await;
+    let id = entry["id"].as_str().unwrap();
+    let path = format!("{base}/time-entries/{id}");
+    let invoice = format!("{base}/projects/{a}/invoice");
+    let mut tab = ceo.clone();
+    for target in [&a, &b] {
+        let mut tx = db.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM time_entries WHERE id=$1::uuid FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let edit = json!({"project_id":target, "date":"2026-03-03", "minutes":120});
+        let bill = json!({"entry_ids":[id]});
+        let (result, (saved, ())) = tokio::join!(tab.call("PUT", &path, Some(edit)), async {
+            common::wait_behind(&db, holder, 1).await;
+            tokio::join!(ceo.call("POST", &invoice, Some(bill)), async {
+                common::wait_behind(&db, holder, 2).await;
+                tx.commit().await.unwrap();
+            })
+        });
+        assert!(result.0.is_success(), "{result:?}");
+        assert_eq!(saved.0.as_u16(), 409, "the selected entry changed: {saved:?}");
+    }
+    let project = ceo.ok("GET", &format!("{base}/projects/{b}"), None).await;
+    assert_eq!(project["figures"]["unbilled_time"], "400.00");
+    assert_eq!(ceo.ok("GET", &format!("{base}/projects/{a}"), None).await["invoices"], json!([]));
+}
+
+#[tokio::test]
+async fn missing_member_rate_never_consumes_the_selected_time() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let pid = hourly(&mut ceo, &base, &customer, "A", "200").await;
+    let path = format!("{base}/projects/{pid}");
+    let log = json!({"project_id":pid,"date":"2026-03-03","minutes":60});
+    let entries = format!("{base}/time-entries");
+    let a = ceo.ok("POST", &entries, Some(log.clone())).await;
+    let mut project = json!({"name":"A","customer_id":customer,"billing":"member_rate"});
+    ceo.ok("PUT", &path, Some(project.clone())).await;
+    let b = ceo.ok("POST", &entries, Some(log.clone())).await;
+    let selected = json!({"entry_ids":[a["id"], b["id"]]});
+    let url = format!("{path}/invoice");
+    let (status, err) = ceo.call("POST", &url, Some(selected.clone())).await;
+    assert_eq!((status.as_u16(), err["fields"]["entry_ids"].as_str()), (422, Some("missing_rate")));
+    let detail = ceo.ok("GET", &path, None).await;
+    assert_eq!(detail["invoices"], json!([]));
+    assert_eq!(detail["figures"]["unbilled_hours"], "2");
+    project["hourly_rate"] = json!("150");
+    ceo.ok("PUT", &path, Some(project)).await;
+    let mut update = log;
+    update["reprice"] = json!(true);
+    ceo.ok("PUT", &format!("{entries}/{}", b["id"].as_str().unwrap()), Some(update)).await;
+    let out = ceo.ok("POST", &url, Some(selected)).await;
+    assert_eq!(out["project"]["figures"]["draft"], "350.00");
+}
+
+#[tokio::test]
+async fn invoicing_minutes_matches_the_recorded_value_to_the_fils() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    for (rate, minutes, expected) in
+        [("600", vec![1], "10.00"), ("100", vec![1, 1, 1], "5.01"), ("123.45", vec![1439], "2960.74")]
+    {
+        let pid = hourly(&mut ceo, &base, &customer, "Design", rate).await;
+        let mut ids = Vec::new();
+        for m in minutes {
+            let time = json!({"project_id":pid,"date":"2026-03-03","minutes":m});
+            ids.push(ceo.ok("POST", &format!("{base}/time-entries"), Some(time)).await["id"].clone());
+        }
+        let path = format!("{base}/projects/{pid}");
+        assert_eq!(ceo.ok("GET", &path, None).await["figures"]["unbilled_time"], expected);
+        let bill = ceo.ok("POST", &format!("{path}/invoice"), Some(json!({"entry_ids":ids}))).await;
+        assert_eq!(bill["project"]["figures"]["draft"], expected);
+    }
+}
+
+#[tokio::test]
+async fn project_revenue_and_fixed_fee_use_discounted_converted_totals() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let project = ceo
+        .ok(
+            "POST",
+            &format!("{base}/projects"),
+            Some(json!({
+                "name":"Advisory", "customer_id":customer, "billing":"fixed_fee", "fixed_fee":"1000"
+            })),
+        )
+        .await;
+    let url = format!("{base}/projects/{}", project["id"].as_str().unwrap());
+    let bill = json!({ "kind":"invoice", "customer_id":customer, "issue_date":"2026-03-08",
+        "currency":"USD", "exchange_rate":"3.67", "payment_means":"30", "transaction_flags":"00000000",
+        "lines":[{"project_id":project["id"], "description":"Advice","item_type":"S","quantity":"1","unit_code":"HUR","unit_price":"100","tax_category":"S"}],
+        "adjustments":[{"reason":"Discount","amount":"10","tax_category":"S"}] });
+    let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(bill)).await;
+    let detail = ceo.ok("GET", &url, None).await;
+    assert_eq!(detail["figures"]["draft"], "330.30");
+    assert_eq!(detail["figures"]["fee_remaining"], "669.70");
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    let issued = ceo.ok("GET", &url, None).await;
+    assert_eq!(issued["figures"]["revenue"], "330.30");
+    assert_eq!(issued["figures"]["fee_remaining"], "669.70");
+}
+
+#[tokio::test]
+async fn restored_drafts_cannot_reuse_billed_time_or_costs() {
+    let Some((_app, db, mut ceo, base, customer)) = setup().await else { return };
+    let pid = hourly(&mut ceo, &base, &customer, "A", "100").await;
+    let path = format!("{base}/projects/{pid}/invoice");
+    let time = ceo
+        .ok(
+            "POST",
+            &format!("{base}/time-entries"),
+            Some(json!({
+                "project_id":pid,"date":"2026-03-03","minutes":60
+            })),
+        )
+        .await;
+    let cost = ceo.ok("POST", &format!("{base}/expenses"), Some(json!({
+        "date":"2026-03-03", "supplier_name":"Studio", "supplier_country":"AE", "project_id":pid,
+        "description":"Licences","category":"other","currency":"AED","net_amount":"100","vat_amount":"5","treatment":"standard"
+    }))).await;
+    for selected in [json!({"entry_ids":[time["id"]]}), json!({"expense_ids":[cost["id"]]})] {
+        let d = ceo.ok("POST", &path, Some(selected.clone())).await;
+        let old = d["invoice_id"].as_str().unwrap();
+        let invoice = format!("{base}/invoices/{old}");
+        let restore = format!("{base}/trash/invoice/{old}/restore");
+        ceo.ok("DELETE", &invoice, None).await;
+        ceo.ok("POST", &restore, None).await;
+        ceo.ok("DELETE", &invoice, None).await;
+        let new = ceo.ok("POST", &path, Some(selected)).await;
+        ceo.ok("POST", &format!("{base}/invoices/{}/issue", new["invoice_id"].as_str().unwrap()), None).await;
+        assert_eq!(ceo.call("POST", &restore, None).await.0.as_u16(), 409);
+        // A draft already restored before the collision was detected cannot be issued either.
+        sqlx::query("UPDATE invoices SET deleted_at=NULL WHERE id=$1::uuid").bind(old).execute(&db).await.unwrap();
+        assert_eq!(ceo.call("POST", &format!("{invoice}/issue"), None).await.0.as_u16(), 409);
+        ceo.ok("DELETE", &invoice, None).await;
+    }
+}
+
 /// Exempt projects invoice with their exemption reason, the domestic reverse charge is refused, a supplier
 /// credit note or a repeated id is never billed, a refused invoice leaves no draft behind, and time billed
 /// while it is being edited or deleted stays as billed.
 #[tokio::test]
 async fn exempt_projects_and_billing_races() {
-    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
-        eprintln!("DATABASE_URL_TEST not set, skipping");
-        return;
-    };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
-    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
-    let mut ceo = Browser::new(&app);
-    ceo.register("Aisha", &format!("pmx-{run}@falcon.ae"), "correct horse battery staple").await;
-    let profile = json!({
-        "legal_name": "Falcon Finance LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
-        "vat_registered": true, "trn": "100123456700003",
-        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
-        "bank": { "iban": "AE070331234567890123456" }
-    });
-    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let base = format!("/api/companies/{cid}");
-    let customer = ceo
-        .ok(
-            "POST",
-            &format!("{base}/customers"),
-            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
-                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
-        )
-        .await;
+    let Some((_app, db, mut ceo, base, customer)) = setup().await else { return };
     let project = |tax: &str, code: Option<&str>| {
-        json!({ "name": "Loan advisory", "customer_id": customer["id"], "billing": "project_rate", "hourly_rate": "500",
+        json!({ "name": "Loan advisory", "customer_id": customer, "billing": "project_rate", "hourly_rate": "500",
                 "tax_category": tax, "exemption_code": code })
     };
     let (status, err) = ceo.call("POST", &format!("{base}/projects"), Some(project("E", None))).await;

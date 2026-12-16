@@ -38,6 +38,19 @@ function round2(d: Dec): bigint {
 const mul = (a: Dec, b: Dec): Dec => ({ v: a.v * b.v, s: a.s + b.s });
 const cents = (c: bigint): Dec => ({ v: c, s: 2 });
 
+function units4(input?: string | null): bigint {
+	const d = parseDec(input);
+	return d ? (d.v * 10000n) / pow10(d.s) : 0n;
+}
+
+/** Ordered or received quantity less what was already received or billed, to four decimal places. */
+export function quantityLeft(total?: string | null, used?: string | null): string {
+	const left = units4(total) - units4(used);
+	if (left <= 0n) return '0';
+	const fraction = (left % 10000n).toString().padStart(4, '0').replace(/0+$/, '');
+	return String(left / 10000n) + (fraction ? '.' + fraction : '');
+}
+
 /** Format cents as a plain decimal string with 2 decimals ("-12.50"). */
 export function fmtCents(c: bigint): string {
 	const neg = c < 0n;
@@ -230,9 +243,48 @@ export function spreadAnnual(input: string): string[] | null {
 	return Array.from({ length: 12 }, (_, i) => fmtCents(i === 11 ? last : each));
 }
 
+/** A foreign purchase may need four places to keep 5% exact until conversion to AED (VATP004). */
+export function purchaseVatDp(currency: string, treatment: string, customs = 'reverse_charge'): number {
+	return currency !== 'AED' && (treatment === 'reverse_charge' || (treatment === 'import_goods' && customs === 'reverse_charge')) ? 4 : 2;
+}
+
+function vatAmount(units: bigint): string {
+	const digits = (units < 0n ? -units : units).toString().padStart(5, '0');
+	return (units < 0n ? '-' : '') + digits.slice(0, -4) + '.' + digits.slice(-4).replace(/0{1,2}$/, '');
+}
+
+export function sumPurchaseVat(values: string[]): string {
+	return vatAmount(values.reduce((sum, v) => sum + units4(v), 0n));
+}
+
+/** Mirror ExpenseData::totals. Residual VAT is apportioned in the return (Executive Regulation Art. 55). */
+export function recoverableVatAed(lines: { vat_amount: string; recoverable_percent: string; attribution?: string }[], exchangeRate: string): string {
+	const fx = parseDec(exchangeRate);
+	if (!fx || fx.v <= 0n) return '';
+	let total = 0n;
+	for (const line of lines) {
+		if (line.attribution === 'exempt' || line.attribution === 'residual') continue;
+		const vat = parseDec(line.vat_amount || '0');
+		const pct = parseDec(line.recoverable_percent);
+		if (!vat || !pct) return '';
+		total += round2({ v: round2(mul(vat, fx)) * pct.v, s: pct.s + 4 });
+	}
+	return fmtCents(total);
+}
+
+export function selfAssessedVatAed(net: string, exchangeRate: string): string {
+	const n = parseDec(net);
+	const fx = parseDec(exchangeRate);
+	return n && fx && fx.v > 0n ? fmtCents(round2(mul(mul(n, fx), { v: 5n, s: 2 }))) : '';
+}
+
 /** Suggested VAT for a purchase: 5% when charged or self-assessed (reverse charge, imports), otherwise 0. Goods
  * under a customs suspension carry no VAT until released. */
-export function suggestVat(net: string, treatment: string, customs = 'reverse_charge'): string {
+export function suggestVat(net: string, treatment: string, customs = 'reverse_charge', currency = 'AED'): string {
+	if (purchaseVatDp(currency, treatment, customs) === 4) {
+		const n = parseDec(net);
+		return n ? vatAmount(round2(n) * 5n) : '';
+	}
 	const vat = ['standard', 'reverse_charge', 'import_goods'].includes(treatment) && !(treatment === 'import_goods' && customs === 'suspended');
 	return vat ? percentOf(net, 5) : '0.00';
 }

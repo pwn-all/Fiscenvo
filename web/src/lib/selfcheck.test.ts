@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { automaticAdjustment, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
-import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity } from './validators.ts';
+import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
@@ -10,7 +10,7 @@ import { expiryState, lotsLeft, priceRequests, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
-import { formatDuration, parseDuration } from './projects.ts';
+import { formatDuration, parseDuration, purchaseProject } from './projects.ts';
 import { classificationVersion, sameCtVersion, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
@@ -26,6 +26,17 @@ import { zh } from './i18n/locales/zh.ts';
 import { hi } from './i18n/locales/hi.ts';
 import { es } from './i18n/locales/es.ts';
 import type { Line } from './types.ts';
+
+test('merging a split purchase keeps its project and cannot combine different allocations', () => {
+	const inherited = { project_id: null };
+	const override = { project_id: 'B' };
+	assert.equal(purchaseProject([inherited, inherited], ''), '');
+	assert.equal(purchaseProject([inherited, inherited], 'A'), 'A');
+	assert.equal(purchaseProject([override, override], 'A'), 'B');
+	assert.equal(purchaseProject([inherited, override], 'B'), 'B');
+	assert.equal(purchaseProject([inherited, override], 'A'), null);
+	assert.equal(purchaseProject([inherited, override], ''), null);
+});
 
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
@@ -172,12 +183,64 @@ test('identifier validators', () => {
 	assert.ok(isPhone('+971 4 300 1234'));
 	assert.ok(!isPhone('0501234567'));
 	assert.ok(isDecimal('12.3456', 4) && !isDecimal('1.23456', 4) && !isDecimal('-1', 4));
-	// A deposit deduction is the one negative line; zero is never a quantity.
+	const deposit = { deposit_id: 'advance' };
 	assert.deepEqual(
-		[lineQuantity('2', false), lineQuantity('-1', true), lineQuantity('-1', false), lineQuantity('0', false), lineQuantity('0', true), lineQuantity('1', true)],
+		[lineQuantity('2', {}), lineQuantity('-1', deposit), lineQuantity('-1', {}), lineQuantity('0', {}), lineQuantity('0', deposit), lineQuantity('1', deposit)],
 		[null, null, 'invalid_decimal', 'out_of_range', 'out_of_range', 'out_of_range']
 	);
 	assert.ok(isHttpsUrl('https://example.ae') && !isHttpsUrl('http://example.ae'));
+});
+
+test('retention deductions on credits are negative while releases are positive', () => {
+	assert.equal(lineQuantity('-1', { retention: true }), null);
+	assert.equal(lineQuantity('1', { retention: true }), 'out_of_range');
+	assert.equal(lineQuantity('1', { retention: false }), null);
+	assert.equal(lineQuantity('-1', {}), 'invalid_decimal');
+});
+
+import * as calculate from './calc.ts';
+
+test('purchase order remainders keep four decimal places without float errors', () => {
+	assert.equal(calculate.quantityLeft('0.3', '0.1'), '0.2');
+	assert.equal(calculate.quantityLeft('2.01', '2.0099'), '0.0001');
+	assert.equal(calculate.quantityLeft('1000000000', '999999999.9999'), '0.0001');
+	assert.equal(calculate.quantityLeft('0.3', '0.4'), '0');
+	assert.equal(calculate.quantityLeft('3.0000'), '3');
+});
+
+test('a split purchase previews the input tax available now on each project', () => {
+	const lines = [
+		{ project_id: 'a', vat_amount: '25', recoverable_percent: '100', attribution: 'taxable' },
+		{ project_id: 'b', vat_amount: '20', recoverable_percent: '100', attribution: 'exempt' },
+		{ project_id: 'b', vat_amount: '10', recoverable_percent: '100', attribution: 'residual' }
+	];
+	assert.equal(calculate.recoverableVatAed(lines, '1'), '25.00');
+	assert.equal(calculate.recoverableVatAed(lines.reverse(), '1'), '25.00');
+});
+
+test('recoverable input VAT starts with each tax amount rounded to fils', () => {
+	const part = (vat_amount: string, recoverable_percent = '100') => ({ vat_amount, recoverable_percent });
+	assert.equal(calculate.recoverableVatAed([part('5.005')], '3.6725'), '18.38');
+	assert.equal(calculate.recoverableVatAed([part('5.005', '50')], '3.6725'), '9.19');
+	assert.equal(calculate.recoverableVatAed([part('0.005', '50'), part('0.005', '50')], '3'), '0.02');
+	assert.equal(calculate.recoverableVatAed([part('5.005'), part('-0.005')], '3.6725'), '18.36');
+	assert.equal(calculate.recoverableVatAed([part('5.005')], ''), '');
+});
+
+test('foreign reverse charge keeps sub-cent VAT until conversion to dirhams', () => {
+	for (const treatment of ['reverse_charge', 'import_goods']) {
+		assert.equal(suggestVat('100.10', treatment, 'reverse_charge', 'USD'), '5.005');
+		assert.equal(suggestVat('0.09', treatment, 'reverse_charge', 'USD'), '0.0045');
+		assert.equal(calculate.purchaseVatDp('USD', treatment, 'reverse_charge'), 4);
+	}
+	assert.equal(calculate.sumPurchaseVat(['5.005', '-0.0045', '0.25']), '5.2505');
+	assert.equal(calculate.sumPurchaseVat(['0.005', '0.005']), '0.01');
+	assert.equal(calculate.selfAssessedVatAed('100.10', '3.6725'), '18.38');
+	assert.equal(calculate.selfAssessedVatAed('0.09', '3.6725'), '0.02');
+	assert.equal(calculate.selfAssessedVatAed('100.10', '1'), '5.01');
+	assert.equal(calculate.purchaseVatDp('AED', 'reverse_charge'), 2);
+	assert.equal(calculate.purchaseVatDp('USD', 'standard'), 2);
+	assert.equal(suggestVat('100.10', 'import_goods', 'paid_at_customs', 'USD'), '5.01');
 });
 
 test('expense helpers: VAT suggestion, recoverable share, sums', () => {
@@ -296,6 +359,14 @@ Total AED 88.00`,
 	assert.equal(toSuggestion({ category: 'employee_benefits' }).suggestion.recoverable_percent, '0');
 });
 
+test('a reverse-charge notice never reduces what the employee paid', () => {
+	const document = parseReceiptText('London Consulting\nTotal Amount Due USD 100.10\nVAT reverse charge applies', TODAY);
+	const suggested = toSuggestion(document).suggestion;
+	assert.equal(suggested.treatment, 'reverse_charge');
+	assert.equal(fromScan(suggested).amount, '100.10');
+	assert.equal(suggested.vat_amount, '5.005');
+});
+
 test('receipt: foreign SaaS invoice becomes a reverse-charge suggestion', () => {
 	const r = parseReceiptText(
 		`Amazon Web Services EMEA SARL
@@ -306,7 +377,12 @@ Total Amount Due USD 120.50`,
 	);
 	assert.equal(r.currency, 'USD');
 	assert.equal(r.treatment, 'reverse_charge');
-	assert.equal(r.vat_amount, '6.03', 'self-assessed 5%');
+	assert.equal(r.vat_amount, '6.025', 'retain self-assessed 5% until conversion');
+	assert.equal(toSuggestion(r).suggestion.vat_amount, '6.025');
+	const scanned = toSuggestion({ currency: 'USD', treatment: 'reverse_charge', total_amount: '100.10', vat_amount: '0' });
+	assert.equal(scanned.suggestion.net_amount, '100.10');
+	assert.equal(scanned.suggestion.vat_amount, '5.005');
+	assert.equal(toSuggestion({ currency: 'USD', treatment: 'standard', net_amount: '100.10', vat_amount: '1' }).suggestion.vat_amount, '1.00');
 	assert.equal(r.date, '2026-11-02');
 	assert.equal(r.category, 'software');
 	assert.ok(r.issues.includes('reverse_charge_guess'));
@@ -791,7 +867,24 @@ test('expense claim: a scanned receipt becomes the total paid and a guessed tax 
 	assert.equal(fromScan({ supplier_name: 'Taxi', net_amount: '50' }).amount, '50.00');
 	assert.equal(fromScan({}).amount, undefined);
 	const abroad = fromScan({ supplier_name: 'SaaS Inc', net_amount: '100.00', vat_amount: '5.00', currency: 'USD', treatment: 'reverse_charge' });
+	assert.equal(abroad.treatment, 'reverse_charge');
+	assert.equal(fromScan({ treatment: 'import_goods', net_amount: '100' }).treatment, 'import_goods');
 	assert.deepEqual([abroad.amount, abroad.vat_amount, abroad.vat_document], ['100.00', '0.00', 'none'], 'self-assessed VAT is not what was paid');
+});
+
+import * as sales from './sales.ts';
+
+test('commercial titles agree across receipts, refunds and advances', () => {
+	const sale = { kind: 'invoice', b2c: true, type_code: '480', lines: [{ tax_category: 'O' }] };
+	const title = (extra: object, registered = false) => sales.documentTitle({ ...sale, ...extra } as never, registered);
+	assert.equal(title({}), 'p.invoice_out_of_scope');
+	assert.equal(title({ kind: 'credit_note', type_code: '81' }), 'p.credit_note_out_of_scope');
+	assert.equal(title({ deposit: true }), 'p.deposit_out_of_scope');
+	assert.equal(title({ type_code: null }), 'p.invoice_out_of_scope');
+	assert.equal(title({ type_code: null }, true), 'p.invoice_out_of_scope');
+	assert.equal(title({ type_code: null, lines: [{ tax_category: 'Z' }] }, true), 'p.simplified_tax_invoice');
+	assert.equal(title({ type_code: '380', deposit: true }, true), 'p.deposit_simplified');
+	assert.equal(title({ type_code: '381', kind: 'credit_note' }, true), 'p.credit_note');
 });
 
 test('point of sale: compounded discounts, shelf prices and the cart as the invoice computes them', () => {
@@ -902,7 +995,7 @@ test('point of sale: other currencies at the Central Bank rate, foreign cash, of
 });
 
 test('offline queue: sealed at rest, sent in order, stops on the network or a refusal', async () => {
-	const store = memoryStore();
+	const store = { ...memoryStore(), durable: true };
 	const key = await sessionKey(store, 's1');
 	const sealed = await seal(key, 'a', { x: 1 });
 	assert.deepEqual(await unseal(key, 'a', sealed), { x: 1 });
@@ -929,11 +1022,12 @@ test('offline queue: sealed at rest, sent in order, stops on the network or a re
 		},
 		numberOf, (e) => e === net, () => 'refused'
 	);
-	assert.deepEqual([r, sent], [{ sent: 1, failed: false }, [9]]);
+	assert.deepEqual([r, sent], [{ sent: 1, failed: null }, [9]]);
 	r = await till.sync<{ n: number }, unknown>(async () => { throw new Error('closed'); }, numberOf, (e) => e === net, () => 'refused');
-	assert.deepEqual(r, { sent: 0, failed: true });
+	const failed = (await till.pending())[0]!;
+	assert.deepEqual(r, { sent: 0, failed: { seq: 10, ticket: failed.ticket } });
 	assert.deepEqual((await till.pending()).map((q) => q.seq), [10, 11], 'a refusal keeps the rest for the manager');
-	await till.drop(10, 'POS-1-0010', 'dropped');
+	await till.drop(failed, 'POS-1-0010', 'dropped');
 	const log = await till.history();
 	assert.ok(log.some((l) => l.status === 'synced' && l.message === 'price'));
 	assert.ok(log.some((l) => l.status === 'failed' && l.message === 'refused'));
@@ -941,8 +1035,31 @@ test('offline queue: sealed at rest, sent in order, stops on the network or a re
 	assert.deepEqual([await store.keys('queue'), await store.get('meta', 'key:s1')], [[], undefined]);
 });
 
+test('online reservations precede offline printing and only the latest refusal can release its number', async () => {
+	const store = { ...memoryStore(), durable: true };
+	const a = await Till.open(store, 'online');
+	const b = await Till.open(store, 'online');
+	const sale = async (seq: number) => ({ entry: { seq, body: { seq }, receipt: {} }, number: `N${seq}` });
+	const pending = await a.enqueue(7, sale, true);
+	const next = await b.enqueue(7, sale);
+	assert.equal(next.seq, 8, '7 still awaits the server reply');
+	assert.equal((await b.sync(async () => ({ number: 'N7' }), () => '', () => false, String)).sent, 0);
+	assert.equal(await a.settle(pending, 'refused'), false, '8 already printed, so 7 needs a void');
+	assert.equal((await b.pending())[0]?.refused, true);
+	await b.drop(pending, 'N7', 'voided');
+	await b.drop(next, 'N8', 'sent');
+	const last = await a.enqueue(7, sale, true);
+	assert.equal(last.seq, 9);
+	assert.equal(await a.settle(last, 'refused'), true);
+	const now = await b.enqueue(7, sale);
+	assert.equal(now.seq, 9);
+	assert.equal(await a.settle(last, 'refused'), false, 'a stale refusal cannot cancel the replacement');
+	await a.drop(last, 'N9', 'earlier attempt');
+	assert.equal((await a.pending())[0]?.ticket, now.ticket, 'dropping the earlier failure must keep the new sale');
+});
+
 test('offline numbers: taken with their sale in one write, by one tab, never replaced, reused or lost', async () => {
-	const store = memoryStore();
+	const store = { ...memoryStore(), durable: true };
 	const [tabA, tabB] = [await Till.open(store, 's2'), await Till.open(store, 's2')];
 	const sale = (tab: string) => (seq: number) =>
 		new Promise<{ entry: Queued; number: string }>((ok) => setTimeout(() => ok({ entry: { seq, body: { tab }, receipt: {} }, number: `N${seq}` }), 1));
@@ -954,12 +1071,13 @@ test('offline numbers: taken with their sale in one write, by one tab, never rep
 	// A write that aborts (a full disk) takes no number: the next sale gets it, nothing is skipped.
 	store.abortNext();
 	await assert.rejects(tabA.enqueue(4, sale('a')));
-	assert.equal((await tabA.enqueue(4, sale('a'))).seq, 11);
-	await tabA.drop(11, 'N11', 'dropped');
+	const last = await tabA.enqueue(4, sale('a'));
+	assert.equal(last.seq, 11);
+	await tabA.drop(last, 'N11', 'dropped');
 	assert.equal((await tabB.enqueue(4, sale('b'))).seq, 12, 'a dropped number is not taken again');
 	// Closing: refused while sales wait, in any tab; while one tab closes, no tab queues.
 	assert.equal(await tabA.beginClose(), false);
-	for (const q of await tabA.pending()) await tabA.drop(q.seq, `N${q.seq}`, 'sent');
+	for (const q of await tabA.pending()) await tabA.drop(q, `N${q.seq}`, 'sent');
 	assert.equal(await tabA.beginClose(), true);
 	await assert.rejects(tabB.enqueue(4, sale('b')), /closing/);
 	await tabA.endClose();
@@ -969,20 +1087,53 @@ test('offline numbers: taken with their sale in one write, by one tab, never rep
 });
 
 test('offline: a register closed in one tab takes no sale from a stale tab, then or later', async () => {
-	const store = memoryStore();
+	const store = { ...memoryStore(), durable: true };
 	const [tabA, tabB] = [await Till.open(store, 's4'), await Till.open(store, 's4')];
 	const sale = (seq: number) => Promise.resolve({ entry: { seq, body: {}, receipt: {} }, number: `N${seq}` });
 	assert.equal(await tabA.beginClose(), true);
 	await tabA.markClosed();
 	await tabA.shred();
+	assert.equal(await tabB.beginClose(), false, 'a stale close cannot replace the permanent mark');
+	await tabB.endClose();
 	await assert.rejects(tabB.enqueue(1, sale), /closing/, 'the stale tab still holds its key');
 	await assert.rejects((await Till.open(store, 's4')).enqueue(1, sale), /closing/, 'nor a tab opened afterwards');
 	assert.equal(await store.get('meta', 'closing:s4'), 'closed', 'kept for good, not a lapsing time');
 	assert.deepEqual(await tabB.pending(), []);
 });
 
-test('offline keys: two tabs opening a session at once share one key and one device id', async () => {
+test('offline sales stay blocked when a close may already have succeeded', async () => {
+	const store = { ...memoryStore(), durable: true };
+	const [tabA, tabB] = [await Till.open(store, 'lost'), await Till.open(store, 'lost')];
+	const sale = (seq: number) => Promise.resolve({ entry: { seq, body: {}, receipt: {} }, number: `N${seq}` });
+	assert.equal(await tabA.beginClose(), true);
+	await tabA.endClose(false); // reply lost
+	await assert.rejects(tabB.enqueue(1, sale), /closing/);
+	assert.equal(await tabB.beginClose(), true, 'the cashier can retry the close immediately');
+	await tabB.markClosed();
+	await tabA.endClose();
+	await assert.rejects(tabB.enqueue(1, sale), /closing/);
+});
+
+test('a timed-out close permits only another close until the register state is known', async () => {
+	const store = { ...memoryStore(), durable: true };
+	const tab = await Till.open(store, 'slow');
+	const sale = (seq: number) => Promise.resolve({ entry: { seq, body: {}, receipt: {} }, number: `N${seq}` });
+	await store.put('meta', 'closing:slow', Date.now() - 150_000);
+	await assert.rejects(tab.enqueue(1, sale), /closing/);
+	assert.equal(await tab.beginClose(), true);
+	await tab.markClosed();
+	await assert.rejects(tab.enqueue(1, sale), /closing/);
+});
+
+test('offline receipts require a durable store', async () => {
 	const store = memoryStore();
+	const till = await Till.open(store, 'volatile');
+	await assert.rejects(till.enqueue(1, async (seq) => ({ entry: { seq, body: {}, receipt: {} }, number: '1' })), /storage/i);
+	assert.deepEqual(await till.pending(), []);
+});
+
+test('offline keys: two tabs opening a session at once share one key and one device id', async () => {
+	const store = { ...memoryStore(), durable: true };
 	const keys = await Promise.all([sessionKey(store, 's3'), sessionKey(store, 's3')]);
 	assert.equal(keys[0], keys[1]);
 	const tabs = await Promise.all([Till.open(store, 's3'), Till.open(store, 's3')]);
@@ -1019,6 +1170,50 @@ test('marketplace presets map the synthetic noon and Amazon reports', () => {
 		const { reference, payouts, rows } = out;
 		assert.deepEqual(JSON.parse(JSON.stringify({ reference, payouts, rows })), JSON.parse(fixture(file.replace(/\.\w+$/, '.json'))), file);
 	}
+});
+
+test('marketplace import starts each report without previous evidence or overlap approval', async () => {
+	const { settlementForm } = await import('./marketplaces.ts');
+	const first = settlementForm();
+	first.feeInvoice = 'F1';
+	first.feeExpense = 'first';
+	first.overlapOk = true;
+	const next = settlementForm();
+	assert.deepEqual([next.feeInvoice, next.feeExpense, next.overlapOk], ['', '', false]);
+});
+
+test('partial marketplace credits can keep the exact VAT allocation when editing a memo', () => {
+	const pct = '49.999500005';
+	assert.equal(recoveryPercent(pct, 'marketplace', true), true);
+	assert.equal(percentOf('1000.01', pct), '500.00');
+	assert.equal(recoveryPercent(pct, 'marketplace', false), false);
+	assert.equal(recoveryPercent(pct, 'card', true), false);
+	assert.equal(recoveryPercent('100.000000000001', 'marketplace', true), false);
+});
+
+test('Amazon detail and payout inherit the settlement header currency', () => {
+	for (const currency of ['USD', 'AED']) {
+		const csv = parseCsv('settlement-id,deposit-date,total-amount,currency,transaction-type,amount-type,amount,posted-date\n' +
+			`S100,2026-03-15,100,${currency},,,,\n` +
+			'S100,,,,Order,ItemPrice,100,2026-03-14\n');
+		const out = mapSettlement(csv, settlementMapping(csv.headers, 'amazon_v2'), 'amazon_v2');
+		if (currency === 'USD') {
+			assert.ok(out.problems.some((p) => p.line === 2 && p.error === 'currency'));
+			assert.deepEqual([out.rows, out.payouts], [[], []]);
+		} else {
+			assert.equal(out.problems.length, 0);
+			assert.equal(out.rows[0]!.amount, '100.00');
+			assert.equal(out.payouts[0]!.amount, '100.00');
+		}
+	}
+});
+
+test('noon transaction totals without a payment row are not payouts', () => {
+	const csv = parseCsv('Transaction Date,Order Number,Transaction Type,Currency,Net Proceeds,Referral Fee,Total\n' +
+		'2026-03-01,N1,Order,AED,100,-5,95\n2026-03-01,N2,Order,AED,200,-10,190\n');
+	const out = mapSettlement(csv, settlementMapping(csv.headers, 'noon_transactions'), 'noon_transactions');
+	assert.equal(out.rows.length, 4);
+	assert.deepEqual(out.payouts, []);
 });
 
 test('settlement mapping: types, fee signs, payout rows, currencies and dates', () => {
@@ -1278,13 +1473,21 @@ test('attendance clock: one tap per state, the running total, typed punches in U
 	const day = [p('in', '2026-12-01T08:00:00+04:00'), p('break_start', '2026-12-01T12:00:00+04:00'), p('break_end', '2026-12-01T13:00:00+04:00')];
 	assert.equal(workedSoFar(day, Date.parse('2026-12-01T15:30:00+04:00')), 6 * 60 + 30, 'four hours, the break, then 2:30 running');
 	assert.equal(workedSoFar(day.slice(0, 2), Date.parse('2026-12-01T15:30:00+04:00')), 4 * 60, 'on a break the total stops');
-	assert.deepEqual(punchesFrom('2026-12-01', { in: '22:00', out: '06:00' }), [
+	assert.deepEqual(punchesFrom('2026-12-01', { in: '22:00', breaks: [], out: '06:00' }), [
 		{ kind: 'in', at: '2026-12-01T22:00:00+04:00' },
 		{ kind: 'out', at: '2026-12-02T06:00:00+04:00' }
 	], 'a night shift ends the next day');
-	assert.deepEqual(punchesFrom('2026-12-01', { in: '08:00', break_start: '', out: '' }).map((x) => x.kind), ['in'], 'empty times are left out');
+	assert.deepEqual(punchesFrom('2026-12-01', { in: '08:00', breaks: [], out: '' }).map((x) => x.kind), ['in'], 'empty times are left out');
 	assert.equal(uaeTime('2026-12-01T04:05:00Z'), '08:05', 'UAE time whatever the browser zone');
-	assert.deepEqual(timesOf(day), { in: '08:00', break_start: '12:00', break_end: '13:00', out: '' });
+	assert.deepEqual(timesOf(day), { in: '08:00', breaks: [{ start: '12:00', end: '13:00' }], out: '' });
+	const split = [p('in', '2026-12-01T08:00:00+04:00'), p('break_start', '2026-12-01T10:00:00+04:00'),
+		p('break_end', '2026-12-01T10:30:00+04:00'), p('break_start', '2026-12-01T14:00:00+04:00'),
+		p('break_end', '2026-12-01T14:30:00+04:00'), p('out', '2026-12-01T17:00:00+04:00')];
+	const edited = punchesFrom('2026-12-01', { ...timesOf(split), out: '17:05' });
+	assert.deepEqual(edited.slice(0, -1), split.slice(0, -1).map(({ kind, at }) => ({ kind, at })));
+	assert.equal(workedSoFar(edited.map((p) => ({ ...p, source: 'manager' })), 0), 485);
+	const open = [p('in', '2026-12-01T22:00:21+04:00'), p('break_start', '2026-12-02T00:30:31+04:00')];
+	assert.deepEqual(punchesFrom('2026-12-01', timesOf(open), open), open.map(({ kind, at }) => ({ kind, at })));
 	assert.equal(shiftMonth('2026-12', 1), '2027-01');
 	assert.equal(shiftMonth('2026-01', -1), '2025-12');
 });
@@ -1312,7 +1515,20 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 	assert.deepEqual(withoutIloe(staff, docs, '2026-12-14').map((p) => p.id), ['b', 'd']);
 });
 
-import { linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
+import { linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, previewRequests, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
+
+test('document previews discard late fetches even after reopening the same scan', () => {
+	const start = previewRequests();
+	const first = start('A');
+	const second = start('B');
+	assert.equal(first('B'), false);
+	assert.equal(second('B'), true);
+	const reopened = start('A');
+	assert.equal(first('A'), false);
+	assert.equal(second('B'), false);
+	assert.equal(reopened(undefined), false);
+	assert.equal(reopened('A'), true);
+});
 
 test('files: uploads, tags, the folder tree and link states', () => {
 	assert.equal(uploadProblem('Lease.PDF', 1000), null);
@@ -2107,6 +2323,7 @@ test('return checks open what they list: bank lines, earlier excise months, purc
 });
 
 import { debitCounts, dueTotal, plan, type DdCollection } from './directdebits.ts';
+import * as calendar from './dates.ts';
 import { dashboardPeriods, quarterStart, uaeToday } from './dates.ts';
 import type { FilingSummary } from './types.ts';
 
@@ -2120,6 +2337,13 @@ test('the current VAT estimate and the earliest unpaid deadline can refer to dif
 	assert.equal(dashboardPeriods({ vat: [{ ...prior, state: 'done' }, current], ct: [] }).deadline, current);
 });
 import { localParts } from './notify.ts';
+
+test('automatic invoice dates prefer customer terms and respect month end', () => {
+	assert.equal(calendar.invoiceDueDate('2026-01-10', 30, { days: 0, end_of_month: false }), '2026-01-10');
+	assert.equal(calendar.invoiceDueDate('2026-01-10', 30, null), '2026-02-09');
+	assert.equal(calendar.invoiceDueDate('2028-02-02', 30, { days: 0, end_of_month: true }), '2028-02-29');
+	assert.equal(calendar.invoiceDueDate('2026-12-01', 0, { days: 10, end_of_month: true }), '2027-01-10');
+});
 
 test('UAE payment day changes at 20:00 UTC, including year end', () => {
 	assert.equal(uaeToday(new Date('2026-12-31T19:59:59Z')), '2026-12-31');

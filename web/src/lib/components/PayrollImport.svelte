@@ -53,6 +53,7 @@
 		if (!picked) return;
 		fileError = '';
 		report = null;
+		file = null;
 		fixes = {};
 		try {
 			const xlsx = /\.xlsx$/i.test(picked.name);
@@ -91,7 +92,9 @@
 	async function check() {
 		busy = true;
 		try {
-			report = await post<PayrollImportReport>(`${base}/payroll/import`, { month, rows, dry_run: true });
+			const request = { month, rows, dry_run: true };
+			const preview = await post<PayrollImportReport>(`${base}/payroll/import`, request);
+			if (month === request.month && rows === request.rows) report = preview;
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -100,9 +103,10 @@
 	}
 
 	async function run() {
+		if (!report || !ready || report.expected_run.month !== month) return;
 		busy = true;
 		try {
-			const res = await post<{ run: Run; new_employees: number }>(`${base}/payroll/import`, { month, rows, create_unknown: createUnknown });
+			const res = await post<{ run: Run; new_employees: number }>(`${base}/payroll/import`, { month, rows, expected_run: report.expected_run, create_unknown: createUnknown });
 			toast(t('pim.imported'));
 			open = false;
 			file = null;

@@ -8,6 +8,8 @@
 //! - Gratuity (Federal Decree-Law No. 33 of 2021, Art. 51): last basic wage; 21 days per year for the
 //!   first five years and 30 days per further year; part-years pro rata; nothing before one year;
 //!   unpaid absence excluded; capped at two years' wage; a day's wage is the monthly basic / 30.
+use std::collections::HashSet;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -62,6 +64,9 @@ pub struct EmployeeData {
     pub dims: crate::dimensions::Dims,
     pub joining_date: String,
     pub end_date: Option<String>,
+    /// Pre-snapshot runs used the live employee. Preserve their original inputs on the first edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_service: Option<ServiceDates>,
     /// CBUAE routing code (9 digits) of the bank or exchange house that pays the employee.
     pub routing_code: String,
     /// IBAN, or the salary card number for employees paid through an exchange house.
@@ -98,7 +103,36 @@ fn wps_account(s: &str) -> bool {
     (s.starts_with("AE") && v::is_iban(s)) || digits(s, 14, 16)
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ServiceDates {
+    joining: Date,
+    end: Option<Date>,
+    insured_from: Option<Date>,
+    /// A register reports the aggregate cost, but gratuity still stops at enrolment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    savings: Option<(Date, Option<Decimal>)>,
+}
+
+impl ServiceDates {
+    fn before_pension(self, until: Date) -> Date {
+        self.insured_from.map_or(until, |from| until.min(from.max(self.joining).previous_day().expect("valid date")))
+    }
+}
+
 impl EmployeeData {
+    fn service(&self) -> Option<ServiceDates> {
+        Some(ServiceDates {
+            joining: v::parse_date(&self.joining_date)?,
+            end: self.end_date.as_deref().and_then(v::parse_date),
+            insured_from: self.pension.as_ref().filter(|p| !p.gratuity).and_then(|p| v::parse_date(&p.registered_on)),
+            savings: self.eos.as_ref().map(|s| (s.from(), s.basic)),
+        })
+    }
+
+    pub(crate) fn preserve_service(&mut self) {
+        self.legacy_service = self.legacy_service.or_else(|| self.service());
+    }
+
     pub(crate) fn normalize(&mut self) {
         self.emirates_id = self.emirates_id.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
         self.person_id = v::compact_upper(&self.person_id);
@@ -294,6 +328,9 @@ pub struct RunLine {
     /// A contractual air ticket paid with the run.
     #[serde(skip_serializing_if = "Decimal::is_zero")]
     pub air_ticket: Decimal,
+    /// Gratuity service dates at approval, kept with the salary and working hours.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) service: Option<ServiceDates>,
     /// The leave-salary and air-ticket provisions measured when the run was approved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provision: Option<provisions::Provision>,
@@ -368,6 +405,15 @@ impl RunLine {
         let start = v::parse_date(&self.start).expect("validated run line");
         let end = v::parse_date(&self.end).expect("validated run line");
         (start, end)
+    }
+
+    /// Service cutoff and basic wage at enrolment, including externally paid contributions
+    /// (Cabinet Resolution 96/2023 Art. 5(3)). Read only the terms sealed with this line.
+    fn savings(&self) -> Option<(Date, Option<Decimal>)> {
+        if let Some(s) = &self.scheme {
+            return Some((v::parse_date(&s.from).expect("validated scheme"), s.basic));
+        }
+        self.service?.savings.filter(|(from, _)| *from <= self.period().1)
     }
 
     pub fn days(&self) -> u32 {
@@ -484,6 +530,9 @@ impl RunLine {
 #[serde(default)]
 pub struct RunData {
     pub lines: Vec<RunLine>,
+    /// Existing approvals measured the regular provision before every settlement of the month.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub provisions_by_date: bool,
     pub approved_by: Option<String>,
     pub approved_at: Option<String>,
     pub paid_on: Option<String>,
@@ -525,6 +574,8 @@ pub struct BankPayment {
     pub line: Uuid,
     /// The payment date and account before the match moved them; `None`: the match marked the run paid.
     pub before: Option<(String, String)>,
+    /// Older matches implicitly reimbursed claims. Undo must still reverse that effect.
+    pub salary_only: bool,
 }
 
 /// A bank line of a salary returned (`amount` > 0: back in 2200, owed again) or paid again (< 0).
@@ -552,6 +603,13 @@ struct Run {
 const RUN_COLUMNS: &str = "id, month, status, kind, data, updated_at";
 
 impl Run {
+    fn check_revision(&self, revision: &str) -> AppResult<()> {
+        if revision != rfc3339(self.updated_at) {
+            return Err(AppError::conflict("run_changed", "Reload and review the changed payroll run"));
+        }
+        Ok(())
+    }
+
     fn to_json(&self) -> Value {
         let (gross, deductions, net) = totals(&self.data.lines);
         let sum = |f: fn(&pension::Contribution) -> Decimal| {
@@ -560,6 +618,7 @@ impl Run {
         let (under, lawful) = self.under_85();
         json!({
             "id": self.id, "month": month_key(self.month), "status": self.status, "kind": self.kind,
+            "updated_at": rfc3339(self.updated_at),
             "lines": self.data.lines.iter().map(|l| {
                 let mut o = serde_json::to_value(l).expect("serialises");
                 o["days"] = json!(l.days());
@@ -705,6 +764,7 @@ pub(crate) struct Employee {
 impl Employee {
     fn to_json(&self) -> Value {
         let mut o = serde_json::to_value(&self.data).expect("serialises");
+        o.as_object_mut().expect("employee").remove("legacy_service");
         o["id"] = json!(self.id);
         o["fixed_monthly"] = json!(self.data.fixed());
         o["payroll_ready"] = json!(self.data.validate().is_ok());
@@ -759,11 +819,15 @@ fn decode_run(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Run> {
 }
 
 async fn load_runs(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Run>> {
+    load_runs_in(&st.db, ctx).await
+}
+
+async fn load_runs_in<'e>(db: impl sqlx::PgExecutor<'e>, ctx: &CompanyCtx) -> AppResult<Vec<Run>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {RUN_COLUMNS} FROM payroll_runs WHERE company_id = $1 ORDER BY month DESC, kind, created_at"
     )))
     .bind(ctx.id)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?;
     rows.iter().map(|r| decode_run(ctx, r)).collect()
 }
@@ -790,17 +854,19 @@ pub(crate) async fn cost_by_employee(
         .collect())
 }
 
+pub(crate) type Encashments = std::collections::HashMap<Uuid, Vec<(Date, Decimal)>>;
+
 /// What annual leave balances need from payroll (`attendance`): the full-time week, and per employee the days
 /// approved and paid runs encashed.
-pub(crate) async fn leave_facts(
-    st: &AppState,
-    ctx: &CompanyCtx,
-) -> AppResult<(Decimal, std::collections::HashMap<Uuid, Decimal>)> {
-    let mut encashed = std::collections::HashMap::new();
+pub(crate) async fn leave_facts(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Decimal, Encashments)> {
+    let mut encashed = Encashments::new();
     for r in load_runs(st, ctx).await?.iter().filter(|r| r.status != "draft") {
+        if let Some(s) = &r.data.settlement {
+            encashed.entry(s.employee_id).or_default().push((r.booked_on(), s.leave_days));
+        }
         for l in &r.data.lines {
             if let Some(x) = &l.leave_encashment {
-                *encashed.entry(l.employee_id).or_default() += x.days;
+                encashed.entry(l.employee_id).or_default().push((r.booked_on(), x.days));
             }
         }
     }
@@ -838,10 +904,15 @@ async fn save_run(st: &AppState, ctx: &CompanyCtx, run: &Run, from: &str) -> App
     Ok(())
 }
 
-async fn save_run_in(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: &Run, from: &str) -> AppResult<()> {
-    let done = sqlx::query(
+async fn save_run_in(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    run: &Run,
+    from: &str,
+) -> AppResult<OffsetDateTime> {
+    sqlx::query_scalar(
         "UPDATE payroll_runs SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
-         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6",
+         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6 RETURNING updated_at",
     )
     .bind(run.id)
     .bind(ctx.id)
@@ -849,36 +920,42 @@ async fn save_run_in(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: &Run,
     .bind(seal_doc(&ctx.dek, "payroll_runs", run.id, &run.data))
     .bind(from)
     .bind(run.updated_at)
-    .execute(conn)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::conflict("run_changed", "This payroll run was changed or replaced meanwhile; reload it"));
-    }
-    Ok(())
-}
-
-/// A draft run an expense claim can be paid with, and (when given) an employee on it. The run stays locked
-/// until the caller's transaction ends: an approval waits for it, or is seen here once committed.
-pub(crate) async fn ensure_draft_run(
-    conn: &mut sqlx::PgConnection,
-    ctx: &CompanyCtx,
-    id: Uuid,
-    employee: Option<Uuid>,
-) -> AppResult<()> {
-    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {RUN_COLUMNS} FROM payroll_runs WHERE id = $1 AND company_id = $2 FOR SHARE"
-    )))
-    .bind(id)
-    .bind(ctx.id)
     .fetch_optional(conn)
     .await?
-    .ok_or_else(|| AppError::field("run_id", "not_found"))?;
-    let run = decode_run(ctx, &r)?;
-    if run.status != "draft" {
-        return Err(AppError::conflict("not_draft", "Only a draft payroll run can take or give back a claim"));
-    }
-    if employee.is_some_and(|e| !run.data.lines.iter().any(|l| l.employee_id == e)) {
-        return Err(AppError::field("employee_id", "not_in_run"));
+    .ok_or_else(|| AppError::conflict("run_changed", "Reload and review the changed payroll run"))
+}
+
+/// A claim changes a draft's reviewed reimbursements. Lock both runs in payroll order so
+/// transfers in opposite directions cannot deadlock and invalidate both previews atomically.
+pub(crate) async fn change_reimbursement(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    from: Option<Uuid>,
+    to: Option<(Uuid, Uuid)>,
+) -> AppResult<()> {
+    let mut ids: Vec<_> = from.into_iter().chain(to.map(|(run, _)| run)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE payroll_runs SET updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+             WHERE id = $1 AND company_id = $2 RETURNING {RUN_COLUMNS}"
+        )))
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| AppError::field("run_id", "not_found"))?;
+        let run = decode_run(ctx, &row)?;
+        if run.status != "draft" {
+            return Err(AppError::conflict("not_draft", "Only a draft payroll run can take or give back a claim"));
+        }
+        if let Some((target, employee)) = to
+            && id == target
+            && !run.data.lines.iter().any(|l| l.employee_id == employee)
+        {
+            return Err(AppError::field("employee_id", "not_in_run"));
+        }
     }
     Ok(())
 }
@@ -908,6 +985,25 @@ fn imported(run: &Run) -> bool {
     run.data.source.as_deref() == Some("imported")
 }
 
+/// The sealed register covers each employee's month, even if a local timesheet is approved later.
+fn imported_months(runs: &[Run]) -> HashSet<(Uuid, Date)> {
+    runs.iter().filter(|r| imported(r)).flat_map(|r| r.data.lines.iter().map(|l| (l.employee_id, r.month))).collect()
+}
+
+fn check_attendance(lines: &[RunLine], covered: &HashSet<(Uuid, Date)>) -> AppResult<()> {
+    for l in lines {
+        if let Some(a) = &l.attendance
+            && a.months.iter().filter_map(|m| parse_month(m)).any(|m| covered.contains(&(l.employee_id, m)))
+        {
+            return Err(AppError::conflict(
+                "attendance_in_run",
+                "A register and another pay run cover the same attendance. Remove the duplicate timesheet first.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Per employee of a draft run, what their approved timesheets up to the run's month suggest, leaving out the
 /// timesheets another of `runs` took. Nothing is added until an admin applies it.
 async fn attendance_suggestions(
@@ -920,7 +1016,8 @@ async fn attendance_suggestions(
     if sheets.is_empty() {
         return Ok(Vec::new());
     }
-    let taken: Vec<Uuid> = runs
+    let covered = imported_months(runs);
+    let taken: HashSet<Uuid> = runs
         .iter()
         .filter(|r| r.id != run.id)
         .flat_map(|r| r.data.lines.iter().filter_map(|l| l.attendance.as_ref()).flat_map(|a| a.timesheets.clone()))
@@ -930,8 +1027,14 @@ async fn attendance_suggestions(
         .lines
         .iter()
         .filter_map(|l| {
-            let mine: Vec<&crate::attendance::Sheet> =
-                sheets.iter().filter(|s| s.employee_id == l.employee_id && !taken.contains(&s.id)).collect();
+            let mine: Vec<&crate::attendance::Sheet> = sheets
+                .iter()
+                .filter(|s| {
+                    s.employee_id == l.employee_id
+                        && !taken.contains(&s.id)
+                        && !covered.contains(&(s.employee_id, s.month))
+                })
+                .collect();
             (!mine.is_empty()).then(|| (l.employee_id, suggest(l, &mine, &rates)))
         })
         .collect())
@@ -989,7 +1092,7 @@ async fn update_settings(
 /// Unpaid leave days of a line, which are not gratuity service (Decree-Law 33/2021 Art. 51(4)); none count while a
 /// pension or a savings scheme covers the employee, whose service for gratuity has ended (`service_end`).
 fn not_service(l: &RunLine) -> u32 {
-    if covered(l) || l.scheme.is_some() { 0 } else { l.leave_days }
+    if covered(l) || l.savings().is_some() { 0 } else { l.leave_days }
 }
 
 /// The last day of gratuity service up to `until` with a savings scheme too: the day before the scheme started
@@ -1002,23 +1105,10 @@ pub(crate) fn gratuity_terms(d: &EmployeeData, until: Date) -> (Date, Decimal) {
     }
 }
 
-/// Whether an approved or paid run up to `until` paid the employee's savings-scheme contribution: from then on the
-/// gratuity is frozen at the day before the scheme (as `insured` does for a pension).
-fn schemed(runs: &[Run], employee: Uuid, until: Date) -> bool {
-    runs.iter()
-        .filter(|r| r.status != "draft" && r.month <= until)
-        .flat_map(|r| &r.data.lines)
-        .any(|l| l.employee_id == employee && l.scheme.is_some())
-}
-
 /// The last day of gratuity service up to `until`: the day before a pension insures the employee instead
 /// (`pension::Pension.gratuity`), from the later of the joining day and the day first insured.
 pub(crate) fn service_end(d: &EmployeeData, until: Date) -> Date {
-    let covered = d.pension.as_ref().filter(|p| !p.gratuity).and_then(|p| v::parse_date(&p.registered_on));
-    match (covered, v::parse_date(&d.joining_date)) {
-        (Some(from), Some(joining)) => until.min(from.max(joining).previous_day().expect("valid date")),
-        _ => until,
-    }
+    d.service().map_or(until, |dates| dates.before_pension(until))
 }
 
 /// Days that are not gratuity service per employee up to and including `until`, from approved and paid runs.
@@ -1031,32 +1121,37 @@ fn unpaid_days(runs: &[Run], employee: Uuid, until: Date) -> u32 {
         .sum()
 }
 
-/// Whether an approved or paid run up to `until` records the employee insured by a pension instead of gratuity:
-/// from that run on the books end the gratuity service where the pension starts (`service_end`), so a pension
-/// added later never moves the provision of months booked before (`run_postings`).
-fn insured(runs: &[Run], employee: Uuid, until: Date) -> bool {
-    runs.iter()
-        .filter(|r| r.status != "draft" && r.month <= until)
-        .flat_map(|r| &r.data.lines)
-        .any(|l| l.employee_id == employee && covered(l))
-}
-
-/// A settlement line spans the employee's last month through the last working day.
-/// Only salary_days of that span are included in its fixed pay.
+/// A salary after the final month is never due. In the final month the settlement only pays its last
+/// salary_days, leaving earlier days for the regular run (Labour Law Arts. 26, 53).
 fn overlaps_salary(regular: &Run, settlement: &RunData) -> bool {
     let Some(s) = &settlement.settlement else { return false };
-    s.salary_days > 0
-        && regular.kind == "regular"
+    let last = s.last_day();
+    regular.kind == "regular"
+        && regular.month >= month_bounds(last).0
         && regular.data.lines.iter().any(|l| {
             l.employee_id == s.employee_id
-                && !l.fixed_paid().is_zero()
-                && l.days().saturating_sub(l.leave_days) + s.salary_days > settlement.lines[0].days()
+                && (regular.month > last
+                    || (s.salary_days > 0
+                        && ((!l.fixed_paid().is_zero()
+                            && l.days().saturating_sub(l.leave_days) + s.salary_days > settlement.lines[0].days())
+                            || (l.pension.is_some()
+                                && settlement.lines[0].pension.is_some()
+                                && l.period().1 > last - time::Duration::days(s.salary_days.into())))))
         })
+}
+
+fn salary_period(e: &Employee, runs: &[Run], start: Date, end: Date) -> Option<(Date, Date)> {
+    let (from, mut to) = e.data.active_in(start, end)?;
+    if let Some(s) = settled(runs, e.id).and_then(|r| r.data.settlement.as_ref()) {
+        to = to.min(s.last_day() - time::Duration::days(s.salary_days.into()));
+    }
+    (from <= to).then_some((from, to))
 }
 
 /// A line of an employee a pension insures instead of gratuity.
 fn covered(l: &RunLine) -> bool {
     l.pension.as_ref().is_some_and(|p| !p.gratuity)
+        || l.service.and_then(|s| s.insured_from).is_some_and(|from| from <= l.period().1)
 }
 
 /// The approved or paid final settlement of an employee: their gratuity is paid, the provision released.
@@ -1088,15 +1183,7 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     let mut lines: Vec<RunLine> = employees
         .iter()
         .filter_map(|e| {
-            let (from, mut to) = e.data.active_in(start, end)?;
-            // A partial settlement covers the last salary days. Leave the earlier days on payroll.
-            if let Some(r) = settled(&runs, e.id).filter(|r| r.month == start) {
-                let s = r.data.settlement.as_ref()?;
-                to = to.min(s.last_day() - time::Duration::days(s.salary_days.into()));
-                if to < from {
-                    return None;
-                }
-            }
+            let (from, to) = salary_period(e, &runs, start, end)?;
             Some(new_line(e, from, to, &terms))
         })
         .collect();
@@ -1110,6 +1197,7 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     }
     let (id, data) = (Uuid::now_v7(), RunData { lines, ..Default::default() });
     let mut tx = ctx.begin(&st.db).await?;
+    keep_employees(&mut tx, ctx, &data.lines.iter().map(|l| l.employee_id).collect::<Vec<_>>()).await?;
     let updated_at: OffsetDateTime = sqlx::query_scalar(
         "INSERT INTO payroll_runs (id, company_id, month, status, data) VALUES ($1, $2, $3, 'draft', $4) \
          ON CONFLICT (company_id, month) WHERE kind = 'regular' DO NOTHING RETURNING updated_at",
@@ -1154,34 +1242,94 @@ fn new_line(e: &Employee, from: Date, to: Date, terms: &provisions::Terms) -> Ru
 /// is now; the savings-scheme contribution likewise.
 fn set_pension(l: &mut RunLine, e: &Employee) {
     let (start, end) = l.period();
-    let month_days = u32::from(month_bounds(start).1.day());
-    l.pension = e.data.pension.as_ref().and_then(|p| {
-        let from = v::parse_date(&p.registered_on)?.max(start);
-        let days = u32::try_from((end - from).whole_days() + 1).ok().filter(|d| *d > 0)?;
-        p.contribution(&e.data, days, month_days)
-    });
+    l.pension = e.data.pension.as_ref().and_then(|p| p.for_salary(&e.data, start, end, month_bounds(end).1));
     l.scheme = provisions::contribution(&e.data, start, end);
 }
 
 /// Approves a draft: the deductions within the Labour Law's limits, loan instalments consented and within the loan,
 /// UAE nationals paid the minimum wage unless the approver overrides it with a reason (audited). A final
 /// settlement ends the employment on its last day.
-async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: Option<String>) -> AppResult<Run> {
+async fn approve_run(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    revision: Option<&str>,
+    wage_override: Option<String>,
+) -> AppResult<Run> {
     ctx.require(Role::Admin)?;
     let mut run = load_run(st, ctx, id).await?;
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be approved"));
     }
-    crate::filings::ensure_unlocked(&st.db, ctx.id, run.booked_on()).await?; // salaries post at the month end
+    run.check_revision(revision.ok_or_else(|| AppError::field("updated_at", "required"))?)?;
+    crate::filings::ensure_unlocked(&st.db, ctx.id, run.booked_on()).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    // Use attendance's run lock order, then serialize across months with the same employee locks
+    // as leave changes. Read service dates and approved runs only once those approvals have committed.
+    sqlx::query("SELECT id FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(run.month)
+        .execute(&mut *tx)
+        .await?;
+    let staff: Vec<_> = run.data.lines.iter().map(|l| l.employee_id).collect();
+    sqlx::query("SELECT id FROM employees WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(&staff)
+        .execute(&mut *tx)
+        .await?;
     let runs = load_runs(st, ctx).await?;
+    let employees = load_employees(st, ctx).await?;
+    if imported(&run) {
+        let covered = imported_months(std::slice::from_ref(&run));
+        for other in &runs {
+            check_attendance(&other.data.lines, &covered)?;
+        }
+    } else {
+        check_attendance(&run.data.lines, &imported_months(&runs))?;
+    }
+    for other in runs.iter().filter(|r| r.status != "draft" && r.id != run.id) {
+        if overlaps_salary(other, &run.data) {
+            return Err(AppError::conflict("salary_paid_by_run", "The regular run already covers these salary days"));
+        }
+        if overlaps_salary(&run, &other.data) {
+            return Err(AppError::conflict(
+                "salary_paid_by_settlement",
+                "Recreate the run to exclude settled salary days",
+            ));
+        }
+    }
+    for line in &run.data.lines {
+        let (from, to) = line.period();
+        let employee = employees.iter().find(|e| e.id == line.employee_id);
+        if employee.and_then(|e| e.data.active_in(from, to)) != Some((from, to))
+            || settled(&runs, line.employee_id).is_some_and(|r| to > r.booked_on())
+        {
+            return Err(AppError::conflict(
+                "employment_changed",
+                "Check the employee's service dates and recreate the run",
+            ));
+        }
+    }
+    if let Some(s) = &run.data.settlement {
+        let employee = employees.iter().find(|e| e.id == s.employee_id).ok_or_else(AppError::not_found)?;
+        settlement::check_leave(st, ctx, s, employee, &runs).await?;
+        if run.data.lines[0].pension != s.pension(employee) {
+            return Err(AppError::conflict(
+                "pension_changed",
+                "Check pension contributions and recreate the settlement",
+            ));
+        }
+    }
     let mut e = Errors::default();
     loans::check(&loans::load(st, ctx, None).await?, &runs, &run, &mut e);
     let mut below = Vec::new();
     if run.kind == "regular" {
-        let employees = load_employees(st, ctx).await?;
         let settings = load_settings(st, ctx).await?;
         let basis = settings.minimum_wage_basis.clone().unwrap_or_else(|| "basic".into());
         for (i, l) in run.data.lines.iter().enumerate() {
+            if l.leave_encashment.is_some() && settled(&runs, l.employee_id).is_some() {
+                e.add(format!("lines.{i}.leave_encashment_days"), "exceeds_leave_balance");
+            }
             if !l.within_art25() {
                 e.add(format!("lines.{i}.deductions"), "exceeds_legal_limit");
             }
@@ -1236,33 +1384,9 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: O
         }
     }
     run.status = "approved".into();
+    run.data.provisions_by_date = true;
     run.data.approved_by = Some(ctx.auth.name.clone());
     run.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
-    let mut tx = ctx.begin(&st.db).await?;
-    // Lock drafts too, in attendance's lock order. Concurrent approvals must see the
-    // other's committed salary even when neither run recovers a loan.
-    let month = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {RUN_COLUMNS} FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE"
-    )))
-    .bind(ctx.id)
-    .bind(run.month)
-    .fetch_all(&mut *tx)
-    .await?;
-    for row in &month {
-        let other = decode_run(ctx, row)?;
-        if other.status == "draft" {
-            continue;
-        }
-        if overlaps_salary(&other, &run.data) {
-            return Err(AppError::conflict("salary_paid_by_run", "The regular run already covers these salary days"));
-        }
-        if overlaps_salary(&run, &other.data) {
-            return Err(AppError::conflict(
-                "salary_paid_by_settlement",
-                "Recreate the run to exclude settled salary days",
-            ));
-        }
-    }
     // Two approvals recovering the same loan: the second waits here, then sees the first's instalments.
     let lent: Vec<Uuid> = run.data.lines.iter().flat_map(|l| &l.deduction_items).filter_map(|d| d.loan_id).collect();
     if !lent.is_empty() {
@@ -1275,7 +1399,7 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: O
         loans::check(&loans::load(st, ctx, None).await?, &load_runs(st, ctx).await?, &run, &mut e);
         e.finish()?;
     }
-    save_run_in(&mut tx, ctx, &run, "draft").await?;
+    run.updated_at = save_run_in(&mut tx, ctx, &run, "draft").await?;
     if let Some(s) = &run.data.settlement {
         settlement::end_employment(&mut tx, ctx, s).await?;
     }
@@ -1306,16 +1430,18 @@ async fn measure_provisions(
     for (i, l) in run.data.lines.iter_mut().enumerate() {
         let encashed = l.leave_encashment.as_ref().map_or(Decimal::ZERO, |x| x.days);
         let left = balances.as_ref().map(|b| b.get(&l.employee_id).copied().unwrap_or_default());
-        if left.is_some_and(|(b, _)| encashed > b) {
+        if encashed > Decimal::ZERO && left.is_some_and(|b| encashed > b.available) {
             e.add(format!("lines.{i}.leave_encashment_days"), "exceeds_leave_balance");
         }
         // Leave approved for later months is still unused at this month end.
-        let days = left.map(|(_, unused)| round2((unused - encashed).max(Decimal::ZERO)));
+        let days = left.map(|b| round2((b.unused - encashed).max(Decimal::ZERO)));
         let leave = days.map(|d| settlement::days_of(if gross { l.fixed } else { l.basic }, d));
-        let ticket = employees
-            .iter()
-            .find(|x| x.id == l.employee_id)
-            .and_then(|x| x.data.air_ticket.as_ref())
+        let employee = employees.iter().find(|x| x.id == l.employee_id).ok_or_else(AppError::not_found)?;
+        l.service = employee.data.service();
+        let ticket = employee
+            .data
+            .air_ticket
+            .as_ref()
             .map_or(Decimal::ZERO, |t| t.accrual(l.days(), u32::from(month_end.day())));
         l.provision =
             (leave.is_some() || !ticket.is_zero()).then_some(provisions::Provision { leave_days: days, leave, ticket });
@@ -1422,9 +1548,9 @@ async fn find_run_by_month(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppR
 async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppResult<Value> {
     let runs = load_runs(st, ctx).await?;
     let terms = provisions::Terms::load(st, ctx).await?;
-    let held = held_at(&runs, as_of);
-    let list: Vec<Value> = load_employees(st, ctx)
-        .await?
+    let employees = load_employees(st, ctx).await?;
+    let held = held_at(&runs, &employees, as_of);
+    let list: Vec<Value> = employees
         .into_iter()
         .filter_map(|e| {
             let joining = v::parse_date(&e.data.joining_date)?;
@@ -1433,10 +1559,6 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
             // count it.
             let (legal, basic) = gratuity_terms(&e.data, until);
             let unpaid = unpaid_days(&runs, e.id, legal);
-            let schemed = schemed(&runs, e.id, until);
-            let booked = if insured(&runs, e.id, until) || schemed { legal } else { until };
-            // Until a run books the scheme, the books value the provision on the last basic wage (`run_postings`).
-            let booked_basic = if schemed { basic } else { e.data.basic };
             // UAE nationals are covered by the pension scheme instead of gratuity (Art. 51(1)); a settled leaver
             // was paid it; a temporary contract under a year earns none (Executive Regulation Art. 30(2)).
             let national = e.data.nationality == "AE";
@@ -1446,10 +1568,7 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
             let (years, entitlement) = gratuity(basic, joining, legal, unpaid, true, ratio);
             let zero = round2(Decimal::ZERO);
             let none = national || settled.is_some() || temporary;
-            let provision = match none {
-                true => zero,
-                false => gratuity(booked_basic, joining, booked, unpaid_days(&runs, e.id, until), false, ratio).1,
-            };
+            let provision = round2(held.gratuity(e.id));
             let contributions: Decimal = runs
                 .iter()
                 .filter(|r| r.status != "draft" && r.booked_on() <= as_of)
@@ -1477,23 +1596,39 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
     }))
 }
 
-/// The leave-salary and air-ticket provisions per employee after the runs booked up to `until`, as `run_postings`
+/// Use the actual posting day. Preserve the previous order only for pairs already approved together
+/// under the old rule. If just one approval is new, it must never move the other one's earlier balance.
+fn provision_order(runs: &[Run]) -> Vec<&Run> {
+    let mut booked: Vec<_> = runs.iter().filter(|r| r.status != "draft").collect();
+    let legacy: HashSet<_> =
+        booked.iter().filter(|r| r.kind == "regular" && !r.data.provisions_by_date).map(|r| r.month).collect();
+    booked.sort_by_key(|r| {
+        let day = if !r.data.provisions_by_date && legacy.contains(&r.month) {
+            month_bounds(r.month).1
+        } else {
+            r.booked_on()
+        };
+        (day, r.kind == "settlement")
+    });
+    booked
+}
+
+/// The provisions per employee after the runs booked up to `until`, as `run_postings`
 /// books them.
-fn held_at(runs: &[Run], until: Date) -> provisions::Held {
-    let mut runs: Vec<&Run> = runs.iter().filter(|r| r.status != "draft" && r.booked_on() <= until).collect();
-    runs.sort_by_key(|r| (r.month, r.kind == "settlement"));
-    let (mut held, mut settled) = (provisions::Held::default(), std::collections::HashSet::new());
-    for r in runs {
+fn held_at(runs: &[Run], employees: &[Employee], until: Date) -> provisions::Held {
+    let employees: std::collections::HashMap<_, _> = employees.iter().map(|e| (e.id, e)).collect();
+    let mut held = provisions::Held::default();
+    for r in provision_order(runs).into_iter().filter(|r| r.booked_on() <= until) {
         match &r.data.settlement {
             Some(s) => {
                 held.settle(s.employee_id);
-                settled.insert(s.employee_id);
             }
             None => {
                 for l in &r.data.lines {
                     held.pay(l);
-                    if !settled.contains(&l.employee_id) {
+                    if !held.settled(&l.employee_id) {
                         held.measure(l);
+                        held.accrue(l, employees.get(&l.employee_id).copied(), r.booked_on());
                     }
                 }
             }
@@ -1570,9 +1705,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         // Owners, admins and members granted payroll totals only (`access::split`).
         return Ok(Vec::new());
     }
-    let mut runs = load_runs(st, ctx).await?;
-    // A month's regular run before its settlements: a settlement releases the provision the month's run measured.
-    runs.sort_by_key(|r| (r.month, r.kind == "settlement"));
+    let runs = load_runs(st, ctx).await?;
     let settings = load_settings(st, ctx).await?;
     let pay_account = settings.payment_account.unwrap_or_else(|| acct::BANK.into());
     let employees = load_employees(st, ctx).await?;
@@ -1618,7 +1751,7 @@ fn signed(account: &str, amount: Decimal) -> PostLine {
 /// Accrual: pay and the gratuity, leave-salary and air-ticket provisions are costs at the month end (a settlement's on
 /// its last day), payment clears 2200; encashed leave and tickets are paid out of their provisions. Cash: pay is a
 /// cost on the payment date, pension and savings-scheme contributions when 2310 or 2320 is paid (`ledger::derive`),
-/// and there is no provision. `runs` must be sorted by month, regular runs first.
+/// and there is no provision. A settlement releases only amounts booked by its last day.
 fn run_postings(
     runs: &[Run],
     employees: &[Employee],
@@ -1629,16 +1762,11 @@ fn run_postings(
     let accrual = Some(Basis::Accrual);
     let employees: HashMap<Uuid, &Employee> = employees.iter().map(|e| (e.id, e)).collect();
     let mut out = Vec::new();
-    let mut provided: HashMap<Uuid, Decimal> = HashMap::new();
-    let mut unpaid: HashMap<Uuid, u32> = HashMap::new();
-    let (mut settled, mut insured): (HashSet<Uuid>, HashSet<Uuid>) = Default::default();
-    // Savings schemes seen so far: the gratuity before them is frozen (`provisions::Contribution`).
-    let mut schemes: HashMap<Uuid, (Date, Option<Decimal>)> = HashMap::new();
     let mut held = provisions::Held::default();
     // A run whose employees are in different tracking dimensions (B115) posts one part per dimension group: each part's
     // income and expense lines in its dimensions, and the parts' entries are put together again below.
     let parts: Vec<(Run, crate::dimensions::Dims)> =
-        runs.iter().filter(|r| r.status != "draft").flat_map(by_dimensions).collect();
+        provision_order(runs).into_iter().flat_map(by_dimensions).collect();
     let mut marks: Vec<(usize, &crate::dimensions::Dims)> = Vec::new();
     for (r, dims) in &parts {
         marks.push((out.len(), dims));
@@ -1688,8 +1816,7 @@ fn run_postings(
                 // The leaver's provisions are used and released: the difference with what is owed is a cost (or a
                 // release) of the settlement (`settlement.rs`). Leave pay and the ticket come out of provisions an
                 // approval measured, else they are costs as before provisions.
-                let gratuity_held = provided.insert(s.employee_id, Decimal::ZERO).unwrap_or_default();
-                settled.insert(s.employee_id);
+                let gratuity_held = held.gratuity(s.employee_id);
                 let (leave, ticket) = held.settle(s.employee_id);
                 let pay = s.notice_pay + s.salary + if leave.is_none() { s.leave_pay } else { Decimal::ZERO };
                 let ticket_cost = if ticket.is_some() { roles.ticket_cost.as_str() } else { acct::TRAVEL };
@@ -1711,7 +1838,8 @@ fn run_postings(
                     PostLine::debit(acct::SALARIES, pay),
                     PostLine::debit(&roles.leave_cost, if leave.is_some() { s.leave_pay } else { Decimal::ZERO }),
                     PostLine::debit(ticket_cost, s.ticket),
-                    PostLine::credit(acct::SALARIES, other),
+                    // On the cash basis the employee share becomes a cost when the fund is paid.
+                    PostLine::credit(acct::SALARIES, other + pension),
                 ];
                 ("Final settlement", costs)
             }
@@ -1786,42 +1914,16 @@ fn run_postings(
                 ));
             }
         }
-        // Gratuity provision: re-measured to the accrued amount at each payroll month end.
-        for l in &r.data.lines {
-            *unpaid.entry(l.employee_id).or_default() += not_service(l);
-            if covered(l) {
-                insured.insert(l.employee_id);
-            }
-            if let Some(c) = &l.scheme {
-                schemes.insert(l.employee_id, (v::parse_date(&c.from).expect("validated scheme"), c.basic));
-            }
-        }
         if r.data.settlement.is_some() {
             continue;
         }
         let month_end = month_bounds(r.month).1;
         let mut provision = Decimal::ZERO;
-        for line in r.data.lines.iter().filter(|l| l.nationality != "AE" && !settled.contains(&l.employee_id)) {
-            let Some(e) = employees.get(&line.employee_id) else { continue };
-            let Some(joining) = v::parse_date(&e.data.joining_date) else { continue };
-            let until = e.data.end_date.as_deref().and_then(v::parse_date).map_or(month_end, |l| l.min(month_end));
-            // From the first run that records a pension (`insured`) or a savings scheme: earlier months keep what
-            // they booked. The savings scheme values the gratuity before it on the basic wage at enrolment.
-            let until = if insured.contains(&e.id) { service_end(&e.data, until) } else { until };
-            let (until, basic) = match schemes.get(&e.id) {
-                Some((from, basic)) => {
-                    (until.min(from.previous_day().expect("valid date")), basic.unwrap_or(line.basic))
-                }
-                None => (until, line.basic),
-            };
-            let ratio = line.hours_ratio.unwrap_or(Decimal::ONE);
-            let accrued = if line.temporary {
-                Decimal::ZERO
-            } else {
-                gratuity(basic, joining, until, unpaid[&e.id], false, ratio).1
-            };
-            let before = provided.insert(e.id, accrued).unwrap_or_default();
-            provision += accrued - before;
+        for l in &r.data.lines {
+            if held.settled(&l.employee_id) {
+                continue;
+            }
+            provision += held.accrue(l, employees.get(&l.employee_id).copied(), month_end);
         }
         // Gratuity counts on the last basic wage (Decree-Law 33/2021 Art. 51): after a pay cut the lower accrual
         // releases the excess, so 2300 always equals the accrued gratuity.
@@ -1844,7 +1946,10 @@ fn run_postings(
         // Leave salary re-measured to the unused leave the approval counted, the ticket's monthly share added
         // (`provisions::Held::measure`).
         let (mut leave, mut ticket) = (Decimal::ZERO, Decimal::ZERO);
-        for l in r.data.lines.iter().filter(|l| !settled.contains(&l.employee_id)) {
+        for l in &r.data.lines {
+            if held.settled(&l.employee_id) {
+                continue;
+            }
             let (a, b) = held.measure(l);
             (leave, ticket) = (leave + a, ticket + b);
         }
@@ -2003,6 +2108,7 @@ async fn create_employee(
     Input(mut data): Input<EmployeeData>,
 ) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
+    data.legacy_service = None;
     data.normalize();
     data.validate()?;
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
@@ -2031,9 +2137,11 @@ async fn update_employee(
     data.normalize();
     data.validate()?;
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
-    load_employee(&st, &ctx, id).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "employee", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    let mut previous = lock_employee(&mut tx, &ctx, id).await?;
+    previous.preserve_service();
+    data.legacy_service = previous.legacy_service;
     crate::revisions::track(&mut tx, &ctx, "employees", id, &data).await?; // pay and bank details, sealed (B046)
     sqlx::query("UPDATE employees SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
@@ -2059,18 +2167,50 @@ async fn delete_employee(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Sealed run lines have no foreign key. Protect the employees until the new records are visible to deletion.
+async fn keep_employees(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+    let found =
+        sqlx::query("SELECT id FROM employees WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR KEY SHARE")
+            .bind(ctx.id)
+            .bind(ids)
+            .fetch_all(conn)
+            .await?;
+    if found.len() != ids.len() {
+        return Err(AppError::field("employee_id", "not_found"));
+    }
+    Ok(())
+}
+
+async fn lock_employee(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<EmployeeData> {
+    let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    open_doc(&ctx.dek, "employees", id, &data)
+}
+
 /// Deletes an employee (with their HR documents), unless they have payroll history: those are kept for the
 /// records, with an end date. Payroll and People (HR) both delete through here.
 pub(crate) async fn remove_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
-    load_employee(st, ctx, id).await?;
-    if load_runs(st, ctx).await?.iter().any(|r| r.data.lines.iter().any(|l| l.employee_id == id)) {
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_employee(&mut tx, ctx, id).await?;
+    if load_runs_in(&mut *tx, ctx).await?.iter().any(|r| r.data.lines.iter().any(|l| l.employee_id == id)) {
         return Err(AppError::conflict(
             "employee_has_payroll",
             "Employees with payroll history cannot be deleted; set an end date",
         ));
     }
     // A loan's payout is in the books.
-    if !loans::load(st, ctx, Some(id)).await?.is_empty() {
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM employee_loans WHERE employee_id = $1 AND company_id = $2)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?
+    {
         return Err(AppError::conflict(
             "employee_has_loans",
             "Employees with loans or advances cannot be deleted; set an end date",
@@ -2083,7 +2223,7 @@ pub(crate) async fn remove_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -
              OR EXISTS (SELECT 1 FROM attendance_timesheets WHERE employee_id = $1)",
     )
     .bind(id)
-    .fetch_one(&st.db)
+    .fetch_one(&mut *tx)
     .await?;
     if timed {
         return Err(AppError::conflict(
@@ -2098,8 +2238,9 @@ pub(crate) async fn remove_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -
     )
     .bind(id)
     .bind(ctx.id)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -2150,6 +2291,7 @@ struct LineIn {
 
 #[derive(Deserialize)]
 struct RunIn {
+    updated_at: Option<String>,
     lines: Vec<LineIn>,
 }
 
@@ -2164,6 +2306,9 @@ async fn update_run(
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be changed"));
     }
+    if let Some(revision) = &req.updated_at {
+        run.check_revision(revision)?;
+    }
     if run.kind != "regular" {
         return Err(AppError::conflict(
             "settlement_run",
@@ -2172,6 +2317,8 @@ async fn update_run(
     }
     let (employees, loans) = (load_employees(&st, &ctx).await?, loans::load(&st, &ctx, None).await?);
     let terms = provisions::Terms::load(&st, &ctx).await?;
+    let register = imported(&run);
+    let booked_on = run.booked_on();
     // Encashing more leave than is left is refused where Attendance keeps the balance.
     let encashing = req.lines.iter().any(|l| !l.leave_encashment_days.is_zero());
     let balances = match encashing {
@@ -2188,7 +2335,7 @@ async fn update_run(
         e.decimal(&f("air_ticket"), input.air_ticket, Decimal::ZERO, Decimal::from(1_000_000), 2);
         let days = input.leave_encashment_days;
         e.decimal(&f("leave_encashment_days"), days, Decimal::ZERO, Decimal::from(365), 2);
-        if balances.as_ref().is_some_and(|b| days > b.get(&line.employee_id).map_or(Decimal::ZERO, |x| x.0)) {
+        if balances.as_ref().is_some_and(|b| days > b.get(&line.employee_id).map_or(Decimal::ZERO, |x| x.available)) {
             e.add(f("leave_encashment_days"), "exceeds_leave_balance");
         }
         line.leave_encashment =
@@ -2222,6 +2369,7 @@ async fn update_run(
                 Some(None) => e.add(g("loan_id"), "not_found"),
                 // Art. 25(1)(a): a loan is recovered with the worker's written consent only.
                 Some(Some(l)) if l.data.consent_file.is_none() => e.add(g("loan_id"), "consent_required"),
+                Some(Some(l)) if !l.data.recoverable(booked_on, false) => e.add(g("loan_id"), "not_due"),
                 _ => {}
             }
         }
@@ -2232,7 +2380,12 @@ async fn update_run(
         }
         // The contributions and the terms the gratuity follows are the employee's as they are now.
         if let Some(emp) = employees.iter().find(|x| x.id == line.employee_id) {
-            set_pension(line, emp);
+            // A register's aggregate deductions and employer costs already include its contributions.
+            if register {
+                (line.pension, line.scheme) = (None, None);
+            } else {
+                set_pension(line, emp);
+            }
             (line.hours_ratio, line.temporary) = (terms.ratio(&emp.data), terms.temporary.contains(&emp.id));
         }
         line.recompute();
@@ -2243,7 +2396,7 @@ async fn update_run(
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "payroll_runs", id, &run.data).await?;
-    save_run_in(&mut tx, &ctx, &run, "draft").await?;
+    run.updated_at = save_run_in(&mut tx, &ctx, &run, "draft").await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.run_updated", json!({ "run_id": id })).await;
     Ok(Json(run_json(&st, &ctx, &run).await?))
@@ -2274,11 +2427,12 @@ async fn delete_run(
 
 #[derive(Deserialize, Default)]
 struct ApproveIn {
+    updated_at: Option<String>,
     /// Approve UAE nationals paid below the minimum wage anyway, for this reason (audited).
     minimum_wage_override: Option<String>,
 }
 
-/// Approves a draft run (the body is optional). The answer's `warnings` lists workers the WPS 85% rule may count
+/// Approves the reviewed revision of a draft run. The answer's `warnings` lists workers the WPS 85% rule may count
 /// as unpaid: `under_85` even leaving lawful deductions out, `under_85_lawful` only when they count.
 async fn post_approve(
     State(st): State<AppState>,
@@ -2291,7 +2445,7 @@ async fn post_approve(
         false => serde_json::from_slice(&body).map_err(|_| AppError::bad_request("Invalid JSON"))?,
     };
     let reason = req.minimum_wage_override.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
-    let run = approve_run(&st, &ctx, id, reason).await?;
+    let run = approve_run(&st, &ctx, id, req.updated_at.as_deref(), reason).await?;
     let mut out = run_json(&st, &ctx, &run).await?;
     let (under, lawful) = run.under_85();
     let warn =
@@ -2302,6 +2456,7 @@ async fn post_approve(
 
 #[derive(Deserialize)]
 struct ApplyIn {
+    updated_at: Option<String>,
     employee_ids: Vec<Uuid>,
     #[serde(default)]
     remove: bool,
@@ -2332,6 +2487,9 @@ async fn post_attendance(
     let mut run = runs.swap_remove(at);
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be changed"));
+    }
+    if let Some(revision) = &req.updated_at {
+        run.check_revision(revision)?;
     }
     if run.kind != "regular" {
         return Err(AppError::conflict("settlement_run", "A final settlement takes no attendance"));
@@ -2368,7 +2526,7 @@ async fn post_attendance(
         changed += 1;
     }
     e.finish()?;
-    save_run_in(&mut tx, &ctx, &run, "draft").await?;
+    run.updated_at = save_run_in(&mut tx, &ctx, &run, "draft").await?;
     tx.commit().await?;
     ctx.audit(
         &st.db,
@@ -2405,6 +2563,7 @@ async fn paid_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Date) -> App
         return Err(AppError::conflict("not_approved", "Approve the run before marking it paid"));
     }
     crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?; // the payment posts on its date
+    loans::check_payment(st, ctx, &run, date).await?;
     run.status = "paid".into();
     run.data.paid_on = Some(date.to_string());
     run.data.paid_by = Some(ctx.auth.name.clone());
@@ -2412,7 +2571,7 @@ async fn paid_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Date) -> App
     run.data.paid_from = Some(account.clone());
     // The expense claims paid with the run are reimbursed in the same transaction.
     let mut tx = ctx.begin(&st.db).await?;
-    save_run_in(&mut tx, ctx, &run, "approved").await?;
+    run.updated_at = save_run_in(&mut tx, ctx, &run, "approved").await?;
     let claims = crate::claims::settle_run(&mut tx, ctx, id, date, &account).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "date": date, "claims": claims })).await;
@@ -2562,8 +2721,8 @@ async fn get_scheme(
 }
 
 /// A bank line paid the run (`Some((date, account))`) or that match was undone (`None`), from the bank module's
-/// `payroll_run` match: an approved run becomes paid on the line's date from its account, as "Mark as paid" does
-/// (with the expense claims paid with it); a run paid on another date or account moves its payment to the line's.
+/// `payroll_run` match: an approved run becomes paid on the line's date from its account.
+/// A match moves only the salary payment. Claims outside the SIF have separate bank debits.
 /// The undo puts back what the match changed. Both dates must be open.
 pub(crate) async fn settle_bank(
     st: &AppState,
@@ -2593,14 +2752,16 @@ async fn settle_bank_held(
 ) -> AppResult<()> {
     let mut run = load_run(st, ctx, id).await?;
     let from = run.status.clone();
+    let mut undo_legacy_claims = false;
     let mut dates: Vec<Date> = run.data.paid_on.as_deref().and_then(v::parse_date).into_iter().collect();
     match paid {
         Some((date, account)) => {
             if !["approved", "paid"].contains(&from.as_str()) || run.data.bank.is_some() {
                 return Err(AppError::field("links", "run_not_payable"));
             }
+            loans::check_payment(st, ctx, &run, date).await?;
             let before = run.data.paid_on.clone().zip(run.data.paid_from.clone());
-            run.data.bank = Some(BankPayment { line, before });
+            run.data.bank = Some(BankPayment { line, before, salary_only: true });
             run.status = "paid".into();
             run.data.paid_on = Some(date.to_string());
             run.data.paid_from = Some(account.to_string());
@@ -2609,6 +2770,7 @@ async fn settle_bank_held(
         }
         None => {
             let Some(b) = run.data.bank.take().filter(|b| b.line == line) else { return Ok(()) };
+            undo_legacy_claims = !b.salary_only;
             match b.before {
                 Some((on, account)) => {
                     dates.extend(v::parse_date(&on));
@@ -2628,20 +2790,40 @@ async fn settle_bank_held(
             }
         }
     }
+    if run.data.paid_on.as_ref().is_some_and(|on| run.data.returns.iter().any(|x| &x.date < on)) {
+        return Err(AppError::conflict("salary_returned", "The salary cannot be paid after its return"));
+    }
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
     let mut tx = ctx.begin(&st.db).await?;
     save_run_in(&mut tx, ctx, &run, &from).await?;
-    // The claims paid with the run follow its payment (`post_paid`).
-    let claims = crate::claims::unsettle_run(&mut tx, ctx, id).await?;
-    if let (Some(on), Some(account)) = (run.data.paid_on.as_deref().and_then(v::parse_date), run.data.paid_from.clone())
-    {
-        crate::claims::settle_run(&mut tx, ctx, id, on, &account).await?;
+    if undo_legacy_claims {
+        crate::claims::unsettle_run(&mut tx, ctx, id).await?;
+        if let (Some(on), Some(account)) = (run.data.paid_on.as_deref().and_then(v::parse_date), &run.data.paid_from) {
+            crate::claims::settle_run(&mut tx, ctx, id, on, account).await?;
+        }
     }
     tx.commit().await?;
     let undone = paid.is_none();
-    ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "via": "bank", "undone": undone, "claims": claims }))
-        .await;
+    ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "via": "bank", "undone": undone })).await;
     Ok(())
+}
+
+/// Replay the employee's signed movements by bank date, in match order within a day.
+/// Each repayment makes that amount returnable again. A later credit cannot fund an earlier debit.
+fn valid_returns(data: &RunData, employee: Uuid, net: Decimal, candidate: Option<(Date, Decimal)>) -> bool {
+    let Some(paid) = data.paid_on.as_deref().and_then(v::parse_date) else { return false };
+    let mut moves = Vec::new();
+    for x in data.returns.iter().filter(|x| x.employee_id == employee) {
+        let Some(date) = v::parse_date(&x.date) else { return false };
+        moves.push((date, x.amount));
+    }
+    moves.extend(candidate);
+    moves.sort_by_key(|&(date, _)| date);
+    let mut outstanding = Decimal::ZERO;
+    moves.into_iter().all(|(date, amount)| {
+        outstanding += amount;
+        date >= paid && outstanding >= Decimal::ZERO && outstanding <= net
+    })
 }
 
 /// A bank line returned an employee's salary of a paid run (`amount` > 0, it is owed again) or paid it again
@@ -2670,17 +2852,7 @@ pub(crate) async fn record_return(
     let net = l.net();
     match entry {
         Some((date, account, amount)) => {
-            let open: Decimal = run.data.returns.iter().filter(|x| x.employee_id == employee).map(|x| x.amount).sum();
-            let returned: Decimal = run
-                .data
-                .returns
-                .iter()
-                .filter(|x| x.employee_id == employee && x.amount > Decimal::ZERO)
-                .map(|x| x.amount)
-                .sum();
-            if (amount > Decimal::ZERO && returned + amount > net)
-                || (amount < Decimal::ZERO && open + amount < Decimal::ZERO)
-            {
+            if amount.is_zero() || !valid_returns(&run.data, employee, net, Some((date, amount))) {
                 return Err(AppError::field("links", "allocations_must_equal_amount"));
             }
             crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
@@ -2694,22 +2866,13 @@ pub(crate) async fn record_return(
         }
         None => {
             let Some(at) = run.data.returns.iter().position(|x| x.line == line) else { return Ok(label) };
-            // Taking back a return its payment again relied on would leave that payment paying nothing.
-            let x = &run.data.returns[at];
-            let open: Decimal = run
-                .data
-                .returns
-                .iter()
-                .filter(|r| r.employee_id == x.employee_id && r.line != line)
-                .map(|r| r.amount)
-                .sum();
-            if x.amount > Decimal::ZERO && open < Decimal::ZERO {
-                return Err(AppError::conflict("return_paid_again", "Undo the payment of this returned salary first"));
+            let x = run.data.returns.remove(at);
+            if x.employee_id != employee || !valid_returns(&run.data, employee, net, None) {
+                return Err(AppError::conflict("return_paid_again", "Undo the later salary movements first"));
             }
             if let Some(d) = v::parse_date(&x.date) {
                 crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
             }
-            run.data.returns.remove(at);
         }
     }
     save_run(st, ctx, &run, "paid").await?;
@@ -2762,20 +2925,22 @@ pub(crate) async fn payable_runs(st: &AppState, ctx: &CompanyCtx) -> AppResult<V
         .collect())
 }
 
-/// Employees of paid runs whose whole net pay could be coming back (`aed` > 0, not returned yet), or whose
+/// Employees of paid runs whose remaining pay could be coming back (`aed` > 0), or whose
 /// returned salary could be paid again (`aed` < 0, exactly what is open): (run, employee, label, the run's payment
 /// date).
 pub(crate) async fn returnable(
     st: &AppState,
     ctx: &CompanyCtx,
     aed: Decimal,
+    date: Date,
 ) -> AppResult<Vec<(Uuid, Uuid, String, String)>> {
     let mut out = Vec::new();
     for r in load_runs(st, ctx).await?.iter().filter(|r| r.status == "paid") {
         for l in &r.data.lines {
             let mine = r.data.returns.iter().filter(|x| x.employee_id == l.employee_id);
-            let (open, any) = mine.fold((Decimal::ZERO, false), |(o, _), x| (o + x.amount, true));
-            if (aed > Decimal::ZERO && !any && l.net() == aed) || (aed < Decimal::ZERO && open == -aed) {
+            let open: Decimal = mine.map(|x| x.amount).sum();
+            let exact = (aed > Decimal::ZERO && open + aed == l.net()) || (aed < Decimal::ZERO && open == -aed);
+            if exact && valid_returns(&r.data, l.employee_id, l.net(), Some((date, aed))) {
                 let paid = r.data.paid_on.clone().unwrap_or_default();
                 out.push((r.id, l.employee_id, format!("{} · {}", month_key(r.month), l.name), paid));
             }
@@ -2842,7 +3007,15 @@ pub const TOOLS: &[Tool] = &[
         description: "Approve the draft payroll run of a month, which books salaries and allows the WPS salary file.",
         access: Access::Critical,
         min_role: Role::Admin,
-        schema: || obj(json!({ "month": { "type": "string", "description": MONTH } }), &["month"]),
+        schema: || {
+            obj(
+                json!({
+                    "month": { "type": "string", "description": MONTH },
+                    "updated_at": { "type": "string", "description": "Revision from the reviewed draft in get_payroll_summary or create_payroll_run" }
+                }),
+                &["month", "updated_at"],
+            )
+        },
     },
     Tool {
         name: "get_final_settlement",
@@ -2951,7 +3124,7 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         }
         "approve_payroll_run" => {
             let run = find_run_by_month(st, ctx, &s("month").unwrap_or_default()).await?;
-            let run = approve_run(st, ctx, run.id, None).await?;
+            let run = approve_run(st, ctx, run.id, s("updated_at").as_deref(), None).await?;
             Ok((run.to_json(), card(format!("Payroll {} approved", month_key(run.month)))))
         }
         "get_final_settlement" | "create_final_settlement" => {
@@ -3365,7 +3538,9 @@ mod tests {
         assert_eq!(provision(&runs, "2026-10"), accrued(date!(2026 - 10 - 31)), "October as it was booked");
         assert_eq!(provision(&runs, "2026-11"), accrued(date!(2026 - 11 - 30)) - accrued(date!(2026 - 10 - 31)));
         assert_eq!(provision(&runs, "2026-12"), accrued(date!(2023 - 12 - 31)) - accrued(date!(2026 - 11 - 30)));
-        assert!(insured(&runs, id, date!(2026 - 12 - 31)) && !insured(&runs, id, date!(2026 - 11 - 30)));
+        let reported = |day| held_at(&runs, std::slice::from_ref(&employee), day).gratuity(id);
+        assert_eq!(reported(date!(2026 - 11 - 30)), accrued(date!(2026 - 11 - 30)));
+        assert_eq!(reported(date!(2026 - 12 - 31)), accrued(date!(2023 - 12 - 31)));
     }
 
     #[test]

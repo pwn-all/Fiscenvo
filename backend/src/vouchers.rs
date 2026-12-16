@@ -249,9 +249,19 @@ struct ExpenseQuery {
 /// The payment a purchase's voucher is for: a bill's payment that moved money (`None` for a purchase paid when bought).
 fn bill_payment(e: &StoredExpense, pid: Option<Uuid>) -> AppResult<Option<&expenses::BillPayment>> {
     if !e.is_bill() {
-        return if pid.is_some() { Err(AppError::not_found()) } else { Ok(None) };
+        if pid.is_some() {
+            return Err(AppError::not_found());
+        }
+        if matches!(e.data.payment_method.as_deref(), Some("employee" | "marketplace"))
+            || crate::bank::to_supplier(&e.data) <= Decimal::ZERO
+        {
+            return Err(AppError::conflict("not_paid", "This purchase has no direct payment"));
+        }
+        return Ok(None);
     }
-    let money = |p: &&expenses::BillPayment| p.ledger_account().is_some() && p.amount > Decimal::ZERO;
+    // A ledger account can also clear an advance or move a balance to retention or borrowing.
+    let money =
+        |p: &&expenses::BillPayment| expenses::MONEY_METHODS.contains(&p.method.as_str()) && p.amount > Decimal::ZERO;
     let p = match pid {
         Some(id) => e.data.paid().iter().filter(money).find(|p| p.id == id),
         None => e.data.paid().iter().rfind(money),
@@ -286,7 +296,13 @@ async fn expense_voucher(
             let mut tx = ctx.begin(&st.db).await?;
             let number = next_number(&mut tx, &ctx, receipt).await?;
             let (pid, n) = (p.as_ref().map(|p| p.id), number.clone());
-            expenses::change_settlement(&st, &mut tx, &ctx, id, false, move |_, d| {
+            expenses::change_settlement(&st, &mut tx, &ctx, id, false, move |before, d| {
+                if before.updated_at != e.updated_at {
+                    return Err(AppError::conflict(
+                        "expense_changed",
+                        "This purchase changed. Reload it to print the voucher.",
+                    ));
+                }
                 match pid {
                     Some(pid) => {
                         let list = d.payments.get_or_insert_with(Vec::new);

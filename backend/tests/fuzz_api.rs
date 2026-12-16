@@ -300,7 +300,11 @@ async fn fuzz_api_imports() {
             json!({ "marketplace": "noon", "rows": rows,
             "payouts": [{ "date": "2026-11-30", "amount": "94.50" }], "fee_invoice": "F-1" }),
         ),
-        ("crm", format!("{base}/crm/import"), json!({ "source": "hubspot", "bundle": bundle, "dry_run": true })),
+        (
+            "crm",
+            format!("{base}/crm/import"),
+            json!({ "source": "hubspot", "namespace":"example", "bundle": bundle, "dry_run": true }),
+        ),
         ("emaratax template", format!("{q3}/emaratax-template"), json!({ "file": template })),
         ("tally", format!("{base}/migrate/{tally}/tally"), json!({ "xml": TALLY })),
         ("inbound", format!("{base}/inbound"), json!({ "xml": UBL, "filename": "a.xml" })),

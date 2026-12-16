@@ -288,6 +288,7 @@ pub struct Entry {
     /// The live (not trashed) invoice that billed it.
     pub invoice_id: Option<Uuid>,
     pub running_since: Option<OffsetDateTime>,
+    pub updated_at: OffsetDateTime,
     pub data: EntryData,
 }
 
@@ -306,6 +307,7 @@ impl Entry {
         o.insert("user_name".into(), json!(self.user_id.and_then(|u| names.get(&u))));
         o.insert("invoice_id".into(), json!(self.invoice_id));
         o.insert("running_since".into(), json!(self.running_since.map(rfc3339)));
+        o.insert("updated_at".into(), json!(rfc3339(self.updated_at)));
         o.insert("value".into(), json!(self.data.value()));
         out
     }
@@ -323,6 +325,21 @@ fn project_from_row(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Pr
         created_at: rfc3339(r.get("created_at")),
         updated_at: rfc3339(r.get("updated_at")),
     })
+}
+
+/// Hold the terms used to price work until its entry or draft is saved. In particular a currency
+/// edit and the first time entry cannot both commit from different versions of the project.
+async fn hold_project(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, project: &Project) -> AppResult<()> {
+    let updated: OffsetDateTime =
+        sqlx::query_scalar("SELECT updated_at FROM projects WHERE id=$1 AND company_id=$2 FOR SHARE")
+            .bind(project.id)
+            .bind(ctx.id)
+            .fetch_one(tx)
+            .await?;
+    if project.updated_at != rfc3339(updated) {
+        return Err(AppError::conflict("project_changed", "Reload the project to use the latest terms"));
+    }
+    Ok(())
 }
 
 /// Every project of the company, sorted by name.
@@ -396,7 +413,7 @@ pub async fn load_project(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResul
 /// Time entries, optionally of one project; billed only counts while the invoice is not trashed.
 pub async fn load_entries(st: &AppState, ctx: &CompanyCtx, project: Option<Uuid>) -> AppResult<Vec<Entry>> {
     let rows = sqlx::query(
-        "SELECT t.id, t.project_id, t.user_id, t.running_since, t.data, \
+        "SELECT t.id, t.project_id, t.user_id, t.running_since, t.updated_at, t.data, \
                 CASE WHEN i.deleted_at IS NULL THEN t.invoice_id END AS invoice_id \
          FROM time_entries t LEFT JOIN invoices i ON i.id = t.invoice_id \
          WHERE t.company_id = $1 AND ($2::uuid IS NULL OR t.project_id = $2)",
@@ -415,6 +432,7 @@ pub async fn load_entries(st: &AppState, ctx: &CompanyCtx, project: Option<Uuid>
                 user_id: r.get("user_id"),
                 invoice_id: r.get("invoice_id"),
                 running_since: r.get("running_since"),
+                updated_at: r.get("updated_at"),
                 data: open_doc(&ctx.dek, "time_entries", id, r.get::<Vec<u8>, _>("data").as_slice())?,
             })
         })
@@ -435,16 +453,222 @@ async fn load_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Entr
     load_entries(st, ctx, Some(project)).await?.into_iter().find(|e| e.id == id).ok_or_else(AppError::not_found)
 }
 
-/// Expense id → the live invoice that re-billed it.
-async fn billed_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Uuid>> {
+struct ExpenseShare {
+    lines: Vec<i32>,
+    net: Decimal,
+    invoice_id: Option<Uuid>,
+}
+
+#[derive(Default)]
+struct Billings {
+    lines: HashMap<(Uuid, Uuid, i32), Uuid>,
+    legacy: HashMap<(Uuid, Option<Uuid>), Uuid>,
+}
+
+impl Billings {
+    fn invoice_for(&self, expense: Uuid, project: Uuid, line: i32) -> Option<Uuid> {
+        self.lines
+            .get(&(expense, project, line))
+            .or_else(|| self.legacy.get(&(expense, Some(project))))
+            .or_else(|| self.legacy.get(&(expense, None)))
+            .copied()
+    }
+
+    /// Combine one project's lines by billing invoice. The unbilled share can still be selected by expense id.
+    fn shares(&self, e: &expenses::StoredExpense, project: Uuid) -> Vec<ExpenseShare> {
+        let mut shares: Vec<ExpenseShare> = Vec::new();
+        for (line, net) in e.data.project_lines(project) {
+            let invoice_id = self.invoice_for(e.id, project, line);
+            if let Some(share) = shares.iter_mut().find(|s| s.invoice_id == invoice_id) {
+                share.lines.push(line);
+                share.net += net;
+            } else {
+                shares.push(ExpenseShare { lines: vec![line], net, invoice_id });
+            }
+        }
+        shares
+    }
+
+    fn open(&self, e: &expenses::StoredExpense, project: Uuid) -> Option<ExpenseShare> {
+        if e.data.credit_note || e.data.customs_release {
+            return None;
+        }
+        self.shares(e, project).into_iter().find(|s| s.invoice_id.is_none())
+    }
+}
+
+struct CostLink {
+    expense: Uuid,
+    invoice: Uuid,
+    project: Option<Uuid>,
+    lines: Option<Vec<i32>>,
+    released: bool,
+    invalidated: bool,
+}
+
+enum CostLinks {
+    Live,
+    Invoice(Uuid),
+    Purchase(Uuid),
+}
+
+/// The live set determines what can be billed. Editing a purchase and restoring a draft
+/// must also account for the original allocations released when the draft went into the trash.
+async fn cost_links(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, scope: CostLinks) -> AppResult<Vec<CostLink>> {
+    let (invoice, purchase) = match scope {
+        CostLinks::Live => (None, None),
+        CostLinks::Invoice(id) => (Some(id), None),
+        CostLinks::Purchase(id) => (None, Some(id)),
+    };
     let rows = sqlx::query(
-        "SELECT b.expense_id, b.invoice_id FROM project_expense_billings b JOIN invoices i ON i.id = b.invoice_id \
-         WHERE b.company_id = $1 AND i.deleted_at IS NULL",
+        "SELECT b.expense_id, b.project_id, b.line_numbers, b.invoice_id, i.deleted_at IS NOT NULL AS released, \
+         b.invalidated_at IS NOT NULL AS invalidated, CASE WHEN b.project_id IS NULL THEN i.data END AS legacy \
+         FROM project_expense_billings b JOIN invoices i ON i.id = b.invoice_id AND i.company_id = b.company_id \
+         WHERE b.company_id = $1 AND (($2::uuid IS NULL AND $3::uuid IS NULL AND i.deleted_at IS NULL) \
+         OR b.invoice_id = $2 OR b.expense_id = $3)",
     )
     .bind(ctx.id)
-    .fetch_all(&st.db)
+    .bind(invoice)
+    .bind(purchase)
+    .fetch_all(db)
     .await?;
-    Ok(rows.iter().map(|r| (r.get("expense_id"), r.get("invoice_id"))).collect())
+    let mut links = Vec::with_capacity(rows.len());
+    for row in rows {
+        let invoice = row.get("invoice_id");
+        let mut project: Option<Uuid> = row.get("project_id");
+        if project.is_none() {
+            // Previous drafts billed a single project. If an edit made the project ambiguous,
+            // keep the entire expense reserved.
+            let doc: invoices::InvoiceDoc = open_doc(&ctx.dek, "invoices", invoice, &row.get::<Vec<u8>, _>("legacy"))?;
+            let mut ids = doc.input.lines.iter().filter_map(|l| l.project_id);
+            project = ids.next().filter(|p| ids.all(|id| id == *p));
+        }
+        links.push(CostLink {
+            expense: row.get("expense_id"),
+            invoice,
+            project,
+            lines: row.get("line_numbers"),
+            released: row.get("released"),
+            invalidated: row.get("invalidated"),
+        });
+    }
+    Ok(links)
+}
+
+async fn billed_expenses(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, except: Option<Uuid>) -> AppResult<Billings> {
+    let mut billed = Billings::default();
+    for link in cost_links(db, ctx, CostLinks::Live).await? {
+        if Some(link.invoice) == except {
+            continue;
+        }
+        if let (Some(project), Some(lines)) = (link.project, link.lines) {
+            for line in lines {
+                billed.lines.insert((link.expense, project, line), link.invoice);
+            }
+        } else {
+            billed.legacy.insert((link.expense, link.project), link.invoice);
+        }
+    }
+    Ok(billed)
+}
+
+/// Called with the purchase locked. A retag, reorder or price change must not release
+/// a line already billed to another customer. Unbilled lines and notes stay editable.
+pub(crate) async fn keep_billed_costs(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    purchase: &expenses::StoredExpense,
+    next: &expenses::ExpenseData,
+) -> AppResult<()> {
+    let old = purchase.data.project_allocations();
+    if old.is_empty() {
+        return Ok(());
+    }
+    let now = if next.credit_note || next.customs_release { Vec::new() } else { next.project_allocations() };
+    if old == now {
+        return Ok(());
+    }
+    let removed: Vec<_> = old.into_iter().filter(|line| !now.contains(line)).collect();
+    let mut stale = Vec::new();
+    for link in cost_links(&mut *tx, ctx, CostLinks::Purchase(purchase.id)).await? {
+        if link.invalidated
+            || !removed.iter().any(|&(p, n, _)| {
+                link.project.is_none_or(|id| id == p) && link.lines.as_ref().is_none_or(|lines| lines.contains(&n))
+            })
+        {
+            continue;
+        }
+        if !link.released {
+            return Err(AppError::conflict(
+                "project_cost_billed",
+                "A billed purchase line must keep its project, position and amount",
+            ));
+        }
+        stale.push(link.invoice);
+    }
+    if !stale.is_empty() {
+        // Keep the link as evidence. Restoring this draft would consume the corrected cost at its old amount.
+        sqlx::query(
+            "UPDATE project_expense_billings SET invalidated_at=now() \
+             WHERE company_id=$1 AND expense_id=$2 AND invoice_id=ANY($3)",
+        )
+        .bind(ctx.id)
+        .bind(purchase.id)
+        .bind(stale)
+        .execute(tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Recheck the original work before a draft can become live or be issued. Take the same locks in
+/// the same order as billing. A released entry can be edited, deleted or billed by another invoice.
+pub(crate) async fn check_sources(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, invoice: Uuid) -> AppResult<()> {
+    let conflict = || AppError::conflict("project_work_changed", "Work on this draft changed or was billed elsewhere");
+    let time: Vec<(Uuid, OffsetDateTime)> = sqlx::query_as(
+        "SELECT entry_id, entry_version FROM project_time_billings WHERE company_id=$1 AND invoice_id=$2 ORDER BY entry_id"
+    ).bind(ctx.id).bind(invoice).fetch_all(&mut *tx).await?;
+    if !time.is_empty() {
+        let ids: Vec<_> = time.iter().map(|(entry, _)| *entry).collect();
+        let held: Vec<(Uuid, OffsetDateTime)> = sqlx::query_as(
+            "SELECT id, updated_at FROM time_entries WHERE company_id=$1 AND invoice_id=$2 AND id=ANY($3) ORDER BY id FOR UPDATE"
+        ).bind(ctx.id).bind(invoice).bind(&ids).fetch_all(&mut *tx).await?;
+        if time != held {
+            return Err(conflict());
+        }
+    }
+
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT expense_id FROM project_expense_billings WHERE company_id=$1 AND invoice_id=$2")
+            .bind(ctx.id)
+            .bind(invoice)
+            .fetch_all(&mut *tx)
+            .await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let purchases = expenses::lock_for_billing(tx, ctx, &ids).await?;
+    // The edit that last held a purchase lock may have invalidated this draft while we waited.
+    let links = cost_links(&mut *tx, ctx, CostLinks::Invoice(invoice)).await?;
+    if links.len() != ids.len() || links.iter().any(|link| link.invalidated) {
+        return Err(conflict());
+    }
+    let other = billed_expenses(&mut *tx, ctx, Some(invoice)).await?;
+    for link in links {
+        let id = link.expense;
+        let expense = purchases.iter().find(|e| e.id == id).ok_or_else(conflict)?;
+        if let (Some(project), Some(lines)) = (link.project, link.lines) {
+            let open = other.open(expense, project).ok_or_else(conflict)?;
+            if !lines.iter().all(|n| open.lines.contains(n)) {
+                return Err(conflict());
+            }
+        } else if other.lines.keys().any(|(e, p, _)| *e == id && link.project.is_none_or(|pid| *p == pid))
+            || other.legacy.keys().any(|(e, _)| *e == id)
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(())
 }
 
 /// Member names of the company (also of people who left but still own entries).
@@ -554,6 +778,9 @@ pub struct EntryIn {
     pub description: Option<String>,
     /// Default: true on hourly projects.
     pub billable: Option<bool>,
+    /// On edit, explicitly take the current project rates.
+    pub reprice: bool,
+    pub updated_at: Option<String>,
 }
 
 /// The entry for `req` on `project`, rates snapshotted from the project.
@@ -601,48 +828,90 @@ pub async fn log_time(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppResul
     data.validate()?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("INSERT INTO time_entries (id, company_id, project_id, user_id, data) VALUES ($1, $2, $3, $4, $5)")
+    hold_project(&mut tx, ctx, &project).await?;
+    let updated_at = sqlx::query_scalar("INSERT INTO time_entries (id, company_id, project_id, user_id, data) VALUES ($1, $2, $3, $4, $5) RETURNING updated_at")
         .bind(id)
         .bind(ctx.id)
         .bind(project.id)
         .bind(user)
         .bind(seal_doc(&ctx.dek, "time_entries", id, &data))
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "time.logged", json!({ "entry_id": id, "project_id": project.id })).await;
-    Ok(Entry { id, project_id: project.id, user_id: user, invoice_id: None, running_since: None, data })
+    Ok(Entry { id, project_id: project.id, user_id: user, invoice_id: None, running_since: None, updated_at, data })
+}
+
+fn time_changed() -> AppError {
+    AppError::conflict("time_changed", "Reload the time entries before continuing")
+}
+
+/// Get the locks in id order, then inspect the links in a fresh statement. Restoring a trashed
+/// invoice can change a link's availability even if the entry itself has not changed.
+async fn hold_entries(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, entries: &[&Entry]) -> AppResult<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = entries.iter().map(|e| e.id).collect();
+    let rows = sqlx::query(
+        "SELECT id, project_id, updated_at FROM time_entries WHERE company_id=$1 AND id=ANY($2) ORDER BY id FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let versions: HashMap<_, _> = rows
+        .into_iter()
+        .map(|r| (r.get::<Uuid, _>("id"), (r.get::<Uuid, _>("project_id"), r.get::<OffsetDateTime, _>("updated_at"))))
+        .collect();
+    if entries.iter().any(|e| versions.get(&e.id) != Some(&(e.project_id, e.updated_at))) {
+        return Err(time_changed());
+    }
+    Ok(())
 }
 
 async fn update_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> AppResult<Entry> {
     let old = load_entry(st, ctx, id).await?;
     check_owner(ctx, old.user_id)?;
     check_open(&old)?;
+    if req.updated_at.as_ref().is_some_and(|v| *v != rfc3339(old.updated_at)) {
+        return Err(time_changed());
+    }
     let project = if req.project_id.is_none_or(|p| p == old.project_id) {
         load_project(st, ctx, old.project_id).await?
     } else {
         open_project(st, ctx, req.project_id).await?
     };
-    let data = entry_data(&project, old.user_id, &req);
+    let mut req = req;
+    let same = project.id == old.project_id;
+    if same {
+        req.billable.get_or_insert(old.data.billable);
+    }
+    let mut data = entry_data(&project, old.user_id, &req);
+    if same && !req.reprice {
+        data.cost_rate = old.data.cost_rate;
+        if old.data.billable && data.billable {
+            data.rate = old.data.rate;
+        }
+    }
     data.validate()?;
     let mut tx = ctx.begin(&st.db).await?;
-    let done = sqlx::query(concat!(
-        "UPDATE time_entries t SET project_id = $3, data = $4, updated_at = now() \
+    hold_project(&mut tx, ctx, &project).await?;
+    hold_entries(&mut tx, ctx, &[&old]).await?;
+    let updated_at = sqlx::query_scalar(concat!(
+        "UPDATE time_entries t SET project_id = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE t.id = $1 AND t.company_id = $2 AND t.running_since IS NULL AND ",
-        open_entry!()
+        open_entry!(), " RETURNING updated_at"
     ))
     .bind(id)
     .bind(ctx.id)
     .bind(project.id)
     .bind(seal_doc(&ctx.dek, "time_entries", id, &data))
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Err(billed());
-    }
+    .fetch_optional(&mut *tx)
+    .await?.ok_or_else(billed)?;
     tx.commit().await?;
     ctx.audit(&st.db, "time.updated", json!({ "entry_id": id })).await;
-    Ok(Entry { project_id: project.id, data, ..old })
+    Ok(Entry { project_id: project.id, data, updated_at, ..old })
 }
 
 async fn delete_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
@@ -651,16 +920,19 @@ async fn delete_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()
     if old.invoice_id.is_some() {
         check_open(&old)?;
     }
+    let mut tx = ctx.begin(&st.db).await?;
+    hold_entries(&mut tx, ctx, &[&old]).await?;
     // Billed meanwhile by a concurrent invoice: the entry stays with that invoice.
     let done =
         sqlx::query(concat!("DELETE FROM time_entries t WHERE t.id = $1 AND t.company_id = $2 AND ", open_entry!()))
             .bind(id)
             .bind(ctx.id)
-            .execute(&st.db)
+            .execute(&mut *tx)
             .await?;
     if done.rows_affected() == 0 {
         return Err(billed());
     }
+    tx.commit().await?;
     ctx.audit(&st.db, "time.deleted", json!({ "entry_id": id })).await;
     Ok(())
 }
@@ -694,15 +966,16 @@ pub async fn stop_timer(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Ent
     let since = e.running_since.expect("running entries have a start");
     e.data.minutes = elapsed_minutes(since, OffsetDateTime::now_utc());
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query(
+    e.updated_at = sqlx::query_scalar(
         "UPDATE time_entries SET running_since = NULL, data = $3, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND running_since IS NOT NULL",
+         WHERE id = $1 AND company_id = $2 AND running_since IS NOT NULL RETURNING updated_at",
     )
     .bind(e.id)
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "time_entries", e.id, &e.data))
-    .execute(&mut *tx)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(time_changed)?;
     tx.commit().await?;
     ctx.audit(&st.db, "time.timer_stopped", json!({ "entry_id": e.id })).await;
     e.running_since = None;
@@ -720,6 +993,7 @@ pub async fn start_timer(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppRe
     check.validate()?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    hold_project(&mut tx, ctx, &project).await?;
     let since: OffsetDateTime = sqlx::query_scalar(
         "INSERT INTO time_entries (id, company_id, project_id, user_id, running_since, data) \
          VALUES ($1, $2, $3, $4, now(), $5) RETURNING running_since",
@@ -739,7 +1013,15 @@ pub async fn start_timer(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppRe
     })?;
     tx.commit().await?;
     ctx.audit(&st.db, "time.timer_started", json!({ "entry_id": id, "project_id": project.id })).await;
-    let entry = Entry { id, project_id: project.id, user_id: user, invoice_id: None, running_since: Some(since), data };
+    let entry = Entry {
+        id,
+        project_id: project.id,
+        user_id: user,
+        invoice_id: None,
+        running_since: Some(since),
+        updated_at: since,
+        data,
+    };
     Ok((entry, stopped))
 }
 
@@ -747,12 +1029,12 @@ pub async fn start_timer(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppRe
 // Profitability
 // ---------------------------------------------------------------------------
 
-/// An invoice line of the project: AED net (signed: credit notes negative), the same in the
-/// document currency, and whether the document is issued (else a draft).
+/// Project share of an invoice net, signed for credit notes. Both AED and the project currency
+/// when the latter can be valued.
 #[derive(Clone, Copy, Debug)]
 pub struct Billed {
     pub aed: Decimal,
-    pub amount: Decimal,
+    pub amount: Option<Decimal>,
     pub issued: bool,
 }
 
@@ -822,15 +1104,63 @@ pub fn figures(p: &ProjectData, entries: &[&Entry], costs: &[Cost], billed: &[Bi
         used_amount,
         hours_used_percent: percent(all_hours, p.budget_hours),
         amount_used_percent: used_amount.and_then(|u| percent(u, p.budget_amount)),
-        fee_remaining: p.fixed_fee.map(|f| (f - billed.iter().map(|b| b.amount).sum::<Decimal>()).max(Decimal::ZERO)),
+        fee_remaining: p.fixed_fee.and_then(|f| {
+            let used: Decimal = billed.iter().map(|b| b.amount).sum::<Option<_>>()?;
+            Some((f - used).max(Decimal::ZERO))
+        }),
     }
+}
+
+/// IFRS 15.47, 81 and VAT Decree-Law Arts. 39, 69. Include untagged work in the weights.
+fn billed_share(s: &invoices::Stored, p: &Project, fx: Option<Decimal>) -> Option<Billed> {
+    let input = &s.doc.input;
+    if input.kind == "self_billed"
+        || input.agent()
+        || s.doc.deemed
+        || !input.lines.iter().any(|l| l.project_id == Some(p.id))
+    {
+        return None;
+    }
+    let t = s.doc.totals();
+    let mut groups: Vec<(Option<Uuid>, Decimal)> = Vec::new();
+    let mut net = t.tax_exclusive - t.margin_vat - t.on_behalf;
+    for (line, lt) in input.lines.iter().zip(&t.lines) {
+        if line.asset_id.is_some() || line.retention || line.retention_of.is_some() {
+            net -= lt.net;
+            continue;
+        }
+        if line.deposit_id.is_some() {
+            continue;
+        }
+        if let Some((_, weight)) = groups.iter_mut().find(|(id, _)| *id == line.project_id) {
+            *weight += lt.net;
+        } else {
+            groups.push((line.project_id, lt.net));
+        }
+    }
+    let share = |total| {
+        crate::ledger::apportion_by(total, &groups, || None)
+            .into_iter()
+            .find(|(id, _)| *id == Some(p.id))
+            .map(|(_, amount)| amount)
+    };
+    let sign = if input.credit() { -Decimal::ONE } else { Decimal::ONE };
+    let aed = sign * share(s.doc.revenue_aed())?;
+    let amount = if p.data.currency == "AED" {
+        Some(aed)
+    } else if input.currency == p.data.currency {
+        share(net).map(|amount| sign * amount)
+    } else {
+        fx.and_then(|rate| aed.checked_div(rate)).map(round2)
+    };
+    Some(Billed { aed, amount, issued: s.issued() })
 }
 
 /// Everything profitability needs, loaded once for all projects.
 struct Book {
     entries: Vec<Entry>,
     expenses: Vec<expenses::StoredExpense>,
-    billed_expenses: HashMap<Uuid, Uuid>,
+    billed_expenses: Billings,
     invoices: Vec<invoices::Stored>,
 }
 
@@ -844,7 +1174,7 @@ impl Book {
                 .into_iter()
                 .filter(|e| !e.data.customs_release)
                 .collect(),
-            billed_expenses: billed_expenses(st, ctx).await?,
+            billed_expenses: billed_expenses(&st.db, ctx, None).await?,
             invoices: invoices::load_all(st, ctx).await?,
         })
     }
@@ -854,27 +1184,12 @@ impl Book {
         let costs: Vec<Cost> = self
             .expenses
             .iter()
-            .filter_map(|e| Some((e, e.data.project_net_aed(p.id)?)))
-            .map(|(e, aed)| Cost { aed, billed: self.billed_expenses.contains_key(&e.id) })
-            .collect();
-        let billed: Vec<Billed> = self
-            .invoices
-            .iter()
-            .flat_map(|s| {
-                let sign = if s.kind == "credit_note" { -Decimal::ONE } else { Decimal::ONE };
-                let t = s.doc.totals();
-                s.doc
-                    .input
-                    .lines
-                    .iter()
-                    .zip(t.lines)
-                    .filter(|(l, _)| l.project_id == Some(p.id))
-                    .map(move |(_, lt)| Billed { aed: sign * lt.net_aed, amount: sign * lt.net, issued: s.issued() })
-                    .collect::<Vec<_>>()
-            })
+            .flat_map(|e| self.billed_expenses.shares(e, p.id))
+            .map(|share| Cost { aed: share.net, billed: share.invoice_id.is_some() })
             .collect();
         let fx =
             if p.data.currency == "AED" { Some(Decimal::ONE) } else { rates.get(&p.data.currency).map(|q| q.rate) };
+        let billed: Vec<Billed> = self.invoices.iter().filter_map(|s| billed_share(s, p, fx)).collect();
         figures(&p.data, &entries, &costs, &billed, fx)
     }
 }
@@ -905,23 +1220,30 @@ async fn project_rates(st: &AppState, ctx: &CompanyCtx, projects: &[&Project]) -
 // ---------------------------------------------------------------------------
 
 /// Invoice lines for unbilled time: one line per task and rate (and member, on member-rate
-/// projects), in the order the work was first done; quantities in hours.
-pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>) -> Vec<Line> {
+/// projects), in the order the work was first done. Use hours when exact.
+pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>) -> AppResult<Vec<Line>> {
     let by_member = p.data.billing == "member_rate";
     let mut sorted: Vec<&&Entry> = entries.iter().collect();
     sorted.sort_by(|a, b| a.data.date.cmp(&b.data.date).then(a.id.cmp(&b.id)));
     type Key = (Option<String>, Option<Uuid>, Decimal); // task, member, rate
-    let mut groups: Vec<(Key, u32)> = Vec::new();
+    let mut groups: Vec<(Key, u32, Decimal)> = Vec::new();
     for e in sorted {
-        let key = (e.data.task.clone(), e.user_id.filter(|_| by_member), e.data.rate.unwrap_or_default());
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, m)) => *m += e.data.minutes,
-            None => groups.push((key, e.data.minutes)),
+        let key = (
+            e.data.task.clone(),
+            e.user_id.filter(|_| by_member),
+            e.data.rate.ok_or_else(|| AppError::field("entry_ids", "missing_rate"))?,
+        );
+        match groups.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, m, net)) => {
+                *m += e.data.minutes;
+                *net += e.data.value();
+            }
+            None => groups.push((key, e.data.minutes, e.data.value())),
         }
     }
-    groups
+    Ok(groups
         .into_iter()
-        .map(|((task, member, rate), minutes)| {
+        .map(|((task, member, rate), minutes, net)| {
             let mut description = p.data.name.clone();
             if let Some(t) = task {
                 description = format!("{description} — {t}");
@@ -929,25 +1251,38 @@ pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>
             if let Some(name) = member.and_then(|m| names.get(&m)) {
                 description = format!("{description} ({name})");
             }
+            // Price from the recorded minutes, including each entry's rounding. When even a
+            // four-decimal per-minute price changes the net, bill the group as one service.
+            let mins = Decimal::from(minutes);
+            let per_minute = (rate / Decimal::from(60)).round_dp(4);
+            let (quantity, unit_code, unit_price) = if minutes % 3 == 0 && round2(hours(minutes) * rate) == net {
+                (hours(minutes), "HUR", rate)
+            } else if round2(mins * per_minute) == net {
+                (mins, "MIN", per_minute)
+            } else {
+                description = format!("{description} — {minutes} min @ {rate}/h");
+                (Decimal::ONE, "C62", net)
+            };
             Line {
                 description,
                 item_type: "S".into(),
-                quantity: hours(minutes),
-                unit_code: "HUR".into(),
-                unit_price: rate,
+                quantity,
+                unit_code: unit_code.into(),
+                unit_price,
                 tax_category: p.data.tax_category.clone(),
                 exemption_code: p.data.exemption_code.clone(),
                 project_id: Some(p.id),
                 ..Default::default()
             }
         })
-        .collect()
+        .collect())
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(default)]
 pub struct InvoiceIn {
     pub entry_ids: Vec<Uuid>,
+    pub entry_versions: HashMap<Uuid, String>,
     pub expense_ids: Vec<Uuid>,
     /// A fixed-fee instalment in the project currency.
     pub fixed_amount: Option<Decimal>,
@@ -970,26 +1305,25 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             _ => return Err(AppError::field("entry_ids", "invalid")),
         }
     }
-    let billed = billed_expenses(st, ctx).await?;
-    let all_expenses = expenses::load_range(st, ctx, None, None).await?;
-    let mut costs = Vec::new();
-    for eid in &req.expense_ids {
-        match all_expenses.iter().find(|e| e.id == *eid) {
-            // A supplier credit note lowers the project's cost but is not re-billed; a customs release adds none.
-            Some(e)
-                if e.data.project_net_aed(id).is_some()
-                    && !e.data.credit_note
-                    && !e.data.customs_release
-                    && !billed.contains_key(&e.id)
-                    && !costs.iter().any(|c: &&expenses::StoredExpense| c.id == e.id) =>
-            {
-                costs.push(e)
-            }
-            _ => return Err(AppError::field("expense_ids", "invalid")),
-        }
+    if !req.entry_versions.is_empty()
+        && chosen.iter().any(|e| req.entry_versions.get(&e.id) != Some(&rfc3339(e.updated_at)))
+    {
+        return Err(time_changed());
     }
-    let mut lines = time_lines(&p, &chosen, &member_names(st, ctx).await?);
-    for e in &costs {
+    let mut lines = time_lines(&p, &chosen, &member_names(st, ctx).await?)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    hold_project(&mut tx, ctx, &p).await?;
+    hold_entries(&mut tx, ctx, &chosen).await?;
+    let all_expenses = expenses::lock_for_billing(&mut tx, ctx, &req.expense_ids).await?;
+    let billed = billed_expenses(&mut *tx, ctx, None).await?;
+    let mut costs = Vec::new();
+    for (i, eid) in req.expense_ids.iter().enumerate() {
+        let invalid = || AppError::field("expense_ids", "invalid");
+        if req.expense_ids[..i].contains(eid) {
+            return Err(invalid());
+        }
+        let e = all_expenses.iter().find(|e| e.id == *eid).ok_or_else(invalid)?;
+        let share = billed.open(e, id).ok_or_else(invalid)?;
         let what = [e.data.supplier_name.as_str(), e.data.description.as_str()]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -1001,12 +1335,13 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             quantity: Decimal::ONE,
             unit_code: "C62".into(),
             // A zero or absurdly small rate gives no price here; the invoice's own checks refuse the rate.
-            unit_price: e.data.project_net_aed(id).unwrap_or_default().checked_div(fx).map(round2).unwrap_or_default(),
+            unit_price: share.net.checked_div(fx).map(round2).unwrap_or_default(),
             tax_category: p.data.tax_category.clone(),
             exemption_code: p.data.exemption_code.clone(),
             project_id: Some(id),
             ..Default::default()
         });
+        costs.push((e.id, share.lines));
     }
     if let Some(a) = req.fixed_amount {
         if p.data.billing != "fixed_fee" || a <= Decimal::ZERO {
@@ -1037,34 +1372,40 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     };
     // The draft and the billing marks commit together: work billed elsewhere meanwhile leaves no draft behind.
     let entry_ids: Vec<Uuid> = chosen.iter().map(|e| e.id).collect();
-    let expense_ids: Vec<Uuid> = costs.iter().map(|e| e.id).collect();
-    let mut tx = ctx.begin(&st.db).await?;
     let invoice_id = invoices::insert_draft_in(ctx, &mut tx, input).await?;
     // Concurrent requests may bill the same work: every row must still be unbilled when marked.
     let marked = sqlx::query(concat!(
-        "UPDATE time_entries t SET invoice_id = $3, updated_at = now() \
-         WHERE t.company_id = $1 AND t.id = ANY($2) AND t.running_since IS NULL AND ",
+        "UPDATE time_entries t SET invoice_id = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE t.company_id = $1 AND t.id = ANY($2) AND t.project_id = $4 AND t.running_since IS NULL AND ",
         open_entry!()
     ))
     .bind(ctx.id)
     .bind(&entry_ids)
     .bind(invoice_id)
+    .bind(id)
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    let linked = sqlx::query(
-        "INSERT INTO project_expense_billings (expense_id, company_id, invoice_id) SELECT unnest($2::uuid[]), $1, $3 \
-         ON CONFLICT (expense_id) DO UPDATE SET invoice_id = EXCLUDED.invoice_id \
-         WHERE EXISTS (SELECT 1 FROM invoices i WHERE i.id = project_expense_billings.invoice_id AND i.deleted_at IS NOT NULL)",
-    )
-    .bind(ctx.id)
-    .bind(&expense_ids)
-    .bind(invoice_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if marked != entry_ids.len() as u64 || linked != expense_ids.len() as u64 {
+    for (expense, numbers) in &costs {
+        sqlx::query(
+            "INSERT INTO project_expense_billings (expense_id, company_id, invoice_id, project_id, line_numbers) \
+                     VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(expense)
+        .bind(ctx.id)
+        .bind(invoice_id)
+        .bind(id)
+        .bind(numbers)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if marked != entry_ids.len() as u64 {
         return Err(AppError::conflict("already_billed", "Some of this work was just billed elsewhere"));
+    }
+    if !entry_ids.is_empty() {
+        sqlx::query("INSERT INTO project_time_billings (invoice_id, company_id, entry_id, entry_version) \
+                     SELECT invoice_id, company_id, id, updated_at FROM time_entries WHERE company_id=$1 AND id=ANY($2)")
+            .bind(ctx.id).bind(&entry_ids).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": invoice_id, "kind": "invoice" })).await;
@@ -1072,7 +1413,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     ctx.audit(
         &st.db,
         "project.invoiced",
-        json!({ "project_id": id, "invoice_id": inv.id, "entries": entry_ids.len(), "expenses": expense_ids.len() }),
+        json!({ "project_id": id, "invoice_id": inv.id, "entries": entry_ids.len(), "expenses": costs.len() }),
     )
     .await;
     Ok(inv)
@@ -1177,6 +1518,8 @@ async fn set_locked(st: &AppState, ctx: &CompanyCtx, pid: Uuid, req: CellIn) -> 
                 description: e.data.description.clone(),
                 billable: Some(e.data.billable),
                 user_id: None,
+                reprice: false,
+                updated_at: Some(rfc3339(e.updated_at)),
             };
             update_entry(st, ctx, e.id, req).await?;
         }
@@ -1267,10 +1610,9 @@ async fn detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     out["expenses"] = json!(
         book.expenses
             .iter()
-            .filter_map(|e| Some((e, e.data.project_net_aed(id)?)))
-            .map(|(e, net)| json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
-                             "description": e.data.description, "net_aed": net,
-                             "credit_note": e.data.credit_note, "invoice_id": book.billed_expenses.get(&e.id) }))
+            .flat_map(|e| book.billed_expenses.shares(e, id).into_iter().map(move |share| json!({
+                "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name, "description": e.data.description,
+                "net_aed": share.net, "credit_note": e.data.credit_note, "invoice_id": share.invoice_id })))
             .collect::<Vec<_>>()
     );
     out["invoices"] = json!(
@@ -1306,7 +1648,25 @@ async fn update(
     check_links(&st, &ctx, &data).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "project", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE projects SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING id")
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT data FROM projects WHERE id=$1 AND company_id=$2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let before: ProjectData = open_doc(&ctx.dek, "projects", id, &stored)?;
+    if before.currency != data.currency
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM time_entries WHERE company_id=$1 AND project_id=$2)",
+        )
+        .bind(ctx.id)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(AppError::conflict("project_currency", "The project has time entries in its current currency"));
+    }
+    sqlx::query("UPDATE projects SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1 AND company_id = $2 RETURNING id")
         .bind(id)
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, "projects", id, &data))
@@ -1634,6 +1994,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     description: s("description"),
                     billable: flag(&input["billable"]),
                     user_id: None,
+                    reprice: false,
+                    updated_at: None,
                 };
                 let e = log_time(st, ctx, req).await?;
                 let summary = format!("{} h on {} ({})", hours(e.data.minutes), p.data.name, e.data.date);
@@ -1659,17 +2021,13 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let time = flag(&input["include_time"]).unwrap_or(true) && p.data.hourly();
                 let req = InvoiceIn {
                     entry_ids: entries.iter().filter(|e| time && e.unbilled()).map(|e| e.id).collect(),
+                    entry_versions: entries.iter().filter(|e| time && e.unbilled()).map(|e| (e.id, rfc3339(e.updated_at))).collect(),
                     expense_ids: if flag(&input["include_expenses"]).unwrap_or(false) {
-                        let billed = billed_expenses(st, ctx).await?;
+                        let billed = billed_expenses(&st.db, ctx, None).await?;
                         expenses::load_range(st, ctx, None, None)
                             .await?
                             .iter()
-                            .filter(|e| {
-                                e.data.project_net_aed(p.id).is_some()
-                                    && !e.data.credit_note
-                                    && !e.data.customs_release
-                                    && !billed.contains_key(&e.id)
-                            })
+                            .filter(|e| billed.open(e, p.id).is_some())
                             .map(|e| e.id)
                             .collect()
                     } else {
@@ -1717,6 +2075,7 @@ mod tests {
             user_id: Some(user),
             invoice_id: None,
             running_since: None,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
             data: EntryData {
                 date: date.into(),
                 minutes,
@@ -1754,7 +2113,7 @@ mod tests {
         ];
         let refs: Vec<&Entry> = es.iter().collect();
         let names = HashMap::from([(a, "Aisha".to_string()), (b, "Omar".to_string())]);
-        let lines = time_lines(&project("project_rate"), &refs, &names);
+        let lines = time_lines(&project("project_rate"), &refs, &names).unwrap();
         let got: Vec<(String, Decimal, Decimal)> =
             lines.iter().map(|l| (l.description.clone(), l.quantity, l.unit_price)).collect();
         assert_eq!(
@@ -1762,12 +2121,13 @@ mod tests {
             vec![
                 ("Website".into(), d("0.50"), d("400")),
                 ("Website — Design".into(), d("2.25"), d("400")), // 90 + 45 minutes
-                ("Website — Design".into(), d("0.33"), d("500")),
+                ("Website — Design".into(), d("20"), d("8.3333")),
             ]
         );
-        assert!(lines.iter().all(|l| l.unit_code == "HUR" && l.project_id == Some(Uuid::nil())));
+        assert_eq!(lines.iter().map(|l| l.unit_code.as_str()).collect::<Vec<_>>(), ["HUR", "HUR", "MIN"]);
+        assert!(lines.iter().all(|l| l.project_id == Some(Uuid::nil())));
         // Member-rate projects also split by member and name them.
-        let lines = time_lines(&project("member_rate"), &refs, &names);
+        let lines = time_lines(&project("member_rate"), &refs, &names).unwrap();
         assert_eq!(lines[1].description, "Website — Design (Aisha)");
         assert_eq!(lines.len(), 4);
     }
@@ -1788,9 +2148,9 @@ mod tests {
         p.budget_amount = Some(d("5000"));
         let costs = [Cost { aed: d("300"), billed: true }, Cost { aed: d("200"), billed: false }];
         let billed = [
-            Billed { aed: d("1100"), amount: d("1100"), issued: true },
-            Billed { aed: d("-100"), amount: d("-100"), issued: true },
-            Billed { aed: d("600"), amount: d("600"), issued: false },
+            Billed { aed: d("1100"), amount: Some(d("1100")), issued: true },
+            Billed { aed: d("-100"), amount: Some(d("-100")), issued: true },
+            Billed { aed: d("600"), amount: Some(d("600")), issued: false },
         ];
         let f = figures(&p, &refs, &costs, &billed, Some(Decimal::ONE));
         assert_eq!((f.hours, f.billable_hours, f.unbilled_hours), (d("4.5"), d("3.5"), d("1.5")));

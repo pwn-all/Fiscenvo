@@ -146,6 +146,23 @@ fn s(v: &Value) -> String {
 pub(super) async fn fetch(st: &AppState, source: &str, data: &mut JobData) -> AppResult<Bundle> {
     let token = data.token.clone().unwrap_or_default();
     let host = data.host.clone().unwrap_or_default();
+    let account = match source {
+        "hubspot" => {
+            let url = format!("{}/account-info/v3/details", base(st, "hubspot", "https://api.hubapi.com"));
+            let details = get(st, &url, &[("Authorization", format!("Bearer {token}"))]).await?;
+            s(&details["portalId"])
+        }
+        // Already checked by bitrix_webhook. Keep only the portal, never its secret path.
+        "bitrix24" => {
+            token.strip_prefix("https://").and_then(|u| u.split_once('/')).map(|(h, _)| h).unwrap_or_default().into()
+        }
+        "salesforce" => data.account.clone().unwrap_or_default(),
+        _ => host.clone(),
+    };
+    if account.trim().is_empty() {
+        return Err(source_error("The source did not identify its account"));
+    }
+    data.account = Some(account);
     match source {
         "hubspot" => hubspot(st, &token).await,
         "pipedrive" => pipedrive(st, &host, &token).await,
@@ -228,6 +245,9 @@ pub(super) async fn salesforce_exchange(st: &AppState, data: &mut JobData, code:
     .await?;
     data.access_token = Some(s(&v["access_token"])).filter(|t| !t.is_empty());
     data.refresh_token = Some(s(&v["refresh_token"])).filter(|t| !t.is_empty());
+    // The identity URL ends in /id/<organization>/<user>. A login host can serve many orgs.
+    data.account =
+        s(&v["id"]).split_once("/id/").and_then(|(_, path)| path.split_once('/')).map(|(org, _)| org.to_string());
     data.instance_url = instance(st, &s(&v["instance_url"]));
     data.verifier = None;
     if data.access_token.is_none() || data.instance_url.is_none() {

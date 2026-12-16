@@ -198,7 +198,7 @@ async fn books_on_role_accounts(own: bool) {
     let instalment = json!({ "kind": "loan", "amount": "1000", "loan_id": loan });
     let take = json!({ "lines": [{ "employee_id": mariam, "deduction_items": [instalment] }] });
     u.put(&p(&format!("payroll/runs/{nov}")), take).await;
-    u.ok("POST", &p(&format!("payroll/runs/{nov}/approve")), None).await;
+    u.b.approve_payroll(&p(&format!("payroll/runs/{nov}"))).await;
 
     // --- Interest received and paid ------------------------------------------------------------------------------
     let (income, expense) = (role("4150"), role("7150"));
@@ -310,11 +310,12 @@ async fn roles_without_a_free_code_refuse_only_what_books_to_them() {
     let err = u.fails(StatusCode::CONFLICT, "POST", &p("payroll/loans"), Some(loan)).await;
     assert_eq!(err["error"], "no_free_code");
     let oct = id(&u.post(&runs, json!({ "month": "2026-10" })).await);
-    u.ok("POST", &p(&format!("payroll/runs/{oct}/approve")), None).await;
+    u.b.approve_payroll(&p(&format!("payroll/runs/{oct}"))).await;
     let gpssa = json!({ "scheme": "gpssa", "registered_on": "2024-03-01", "number": "GP-12" });
     u.post(&employees, employee("Mariam", "101", "AE", "10000", Some(gpssa))).await;
     let nov = id(&u.post(&runs, json!({ "month": "2026-11" })).await);
-    let err = u.fails(StatusCode::CONFLICT, "POST", &p(&format!("payroll/runs/{nov}/approve")), None).await;
+    let (status, err) = u.b.try_approve_payroll(&p(&format!("payroll/runs/{nov}"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err["error"], "no_free_code");
     tb(u, &base, "2026-12-31").await;
 }

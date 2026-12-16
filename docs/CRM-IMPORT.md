@@ -95,7 +95,19 @@ member importing. Employees and cashiers cannot own deals or tasks.
 
 ## Running it again
 
-Every record brought over is remembered by its source id in `migration_records` (source `crm:<app>`,
+**Source account** identifies the organisation the files came from. Enter the same name for every
+file from that account, including later task exports. Separate accounts can both have deal 17.
+For an account also connected here, enter its portal hostname (no scheme or path), HubSpot Hub ID
+or Salesforce organisation ID. Connections read this automatically. Names ignore case and extra
+spaces. Never use a credential or webhook URL as the account name.
+
+Earlier imports that predate source accounts stay separate until you choose to link them. Only link
+them if they all came from this account. The choice applies to the whole earlier import history for
+this app, on import only. If earlier imports combined accounts, keep them separate and check the
+preview before proceeding. A connection read before the update may need to be reconnected.
+
+Every record brought over is remembered by its source id in `migration_records`
+(source `crm:<app>:<account hash>`,
 kinds `account`, `contact`, `deal`, `note`, `task`); rows without an id (Dynamics without its hidden
 column, some Kommo exports) are remembered by a fingerprint of the whole row, every field included: two
 rows that differ only in a link or an owner (two deals with the same title for different people) are two
@@ -188,11 +200,14 @@ All paths are under `/api/companies/:cid`.
 
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
-| GET | `/crm/import` | – | `{apis, redirect_uri, current: {id, source, status} \| null, imported: {app: records}}` (accountant) |
-| POST | `/crm/import` | `{source, bundle, stages?, owners?, dry_run?}` (files) or `{job, stages?, owners?, dry_run?}` (a connection, admin) | dry run `{dry_run: true, report: Report}`; else `{dry_run: false, result: Counts}`. `409 busy`, `409 import_not_ready` |
+| GET | `/crm/import` | – | `{apis, unscoped: {app: records}, redirect_uri, current: {id, source, status} \| null, imported: {app: records}}` (accountant) |
+| POST | `/crm/import` | `{source, namespace, bundle, stages?, owners?, adopt_legacy?, dry_run?}` (files) or `{job, stages?, owners?, adopt_legacy?, dry_run?}` (a connection, admin) | dry run `{dry_run: true, report: Report}`; else `{dry_run: false, result: Counts}`. `409 busy`, `409 import_not_ready` |
 | POST | `/crm/import/connect` | `{source, token?, host?, client_id?, client_secret?, sandbox?}` | `201 {id, status: "fetching" \| "connecting", authorize_url}` (Salesforce: the URL to send the browser to). Replaces an earlier connection. `422` per field (`required`, `invalid`); 20 per company per hour |
 | POST | `/crm/import/jobs/:id/callback` | `{state, code?, error?}` | `{id, status: "fetching"}`; `409 invalid_state`, `409 access_denied`, `502 source_error` |
 | GET / DELETE | `/crm/import/jobs/:id` | – | `{id, source, status, error, counts \| null, result \| null}` / `204` |
+
+`namespace` is the source account for files (1–200 characters). When `unscoped` includes this app,
+send `adopt_legacy` (true to link the earlier records, false to keep separate).
 
 `source`: `salesforce`, `hubspot`, `zoho`, `pipedrive`, `dynamics`, `freshsales`, `bitrix24`, `kommo` or
 `other`. `stages` maps the report's stage names to stage ids, `owners` its owner keys to member ids; what

@@ -836,7 +836,7 @@ async fn qfzp_free_zone_schedule() {
         ceo.ok("PUT", &format!("{base}/people/{id}"), Some(p)).await;
     }
     let run = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-03" }))).await;
-    ceo.ok("POST", &format!("{base}/payroll/runs/{}/approve", run["id"].as_str().unwrap()), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{}", run["id"].as_str().unwrap())).await;
 
     // Qualifying IP: 70 of 100 of research spent by itself, 100,000 of royalties: 91,000 is Qualifying Income.
     let ct = format!("{base}/filings/ct/2026-01-01");

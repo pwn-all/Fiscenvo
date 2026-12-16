@@ -84,6 +84,13 @@ pub struct Loyalty {
     pub expiry_months: Option<u32>,
 }
 
+/// An award keeps its expiry policy, including an explicit promise of no expiry. Awards that predate
+/// per-sale terms follow the policy in force immediately before the first settings change.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct LoyaltyTerms {
+    pub expiry_months: Option<u32>,
+}
+
 /// The document's payment means, from the UAE list: cash, else a card (54, credit card: the list has no bank card).
 fn document_means(card: bool) -> &'static str {
     if card { "54" } else { "10" }
@@ -117,6 +124,8 @@ pub struct PosSettings {
     /// Loyalty points, when the shop runs them (B155).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loyalty: Option<Loyalty>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_terms: Option<LoyaltyTerms>,
 }
 
 /// A register and the stock location it sells from (`None`: the default location, `inventory::location_for`).
@@ -165,6 +174,16 @@ impl PosSettings {
     }
 }
 
+impl PosSettings {
+    fn terms(&self) -> LoyaltyTerms {
+        LoyaltyTerms { expiry_months: self.loyalty.as_ref().and_then(|l| l.expiry_months) }
+    }
+
+    fn legacy_expiry(&self) -> Option<u32> {
+        self.legacy_terms.unwrap_or_else(|| self.terms()).expiry_months
+    }
+}
+
 impl Default for PosSettings {
     fn default() -> Self {
         Self {
@@ -177,6 +196,7 @@ impl Default for PosSettings {
             registers: Vec::new(),
             price_list_id: None,
             loyalty: None,
+            legacy_terms: None,
         }
     }
 }
@@ -490,6 +510,9 @@ impl TerminalOp {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct SaleData {
+    /// Request that obtained this id, before terminal references and change were resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_hash: Option<String>,
     /// What reached the document, in its currency: card as given, cash net of change; on a refund, what was
     /// paid back.
     pub tenders: Vec<Tender>,
@@ -514,6 +537,8 @@ pub struct SaleData {
     pub redeemed: Decimal,
     #[serde(skip_serializing_if = "Decimal::is_zero")]
     pub point_value: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terms: Option<LoyaltyTerms>,
 }
 
 /// Takings by tender and currency: physical amounts (cash net of change).
@@ -796,6 +821,20 @@ async fn own_session(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Sessio
     row.map(|r| decode_session(ctx, &r)).transpose()
 }
 
+async fn sale_session(st: &AppState, ctx: &CompanyCtx, original: Option<Uuid>) -> AppResult<Session> {
+    let Some(id) = original else {
+        return own_session(st, ctx).await?.ok_or_else(no_session);
+    };
+    let row = sqlx::query(session_sql!("WHERE s.company_id = $1 AND s.user_id = $2 AND s.id = $3"))
+        .bind(ctx.id)
+        .bind(ctx.auth.user_id)
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(no_session)?;
+    decode_session(ctx, &row)
+}
+
 fn no_session() -> AppError {
     AppError::conflict("no_open_session", "Open a register session first")
 }
@@ -877,7 +916,7 @@ async fn detail(st: &AppState, ctx: &CompanyCtx, s: &Session) -> AppResult<Value
         .iter()
         .rev()
         .map(|d| {
-            json!({ "id": d.id, "kind": d.kind, "number": d.number, "total": d.doc.totals().tax_inclusive,
+            json!({ "id": d.id, "kind": d.kind, "number": d.number, "currency": d.doc.input.currency, "total": d.doc.totals().tax_inclusive,
                     "issued_at": d.doc.issued_at, "tenders": d.sale.tenders })
         })
         .collect();
@@ -1026,6 +1065,9 @@ async fn put_settings(
     s.currencies = currencies;
     s.registers = registers;
     s.price_list_id = req.price_list_id;
+    if s.legacy_terms.is_none() && s.loyalty != req.loyalty {
+        s.legacy_terms = Some(s.terms());
+    }
     s.loyalty = req.loyalty;
     s.prefix = req.prefix;
     s.cashier_max_discount = req.cashier_max_discount;
@@ -1464,7 +1506,7 @@ async fn report_pdf(
 // Handlers: sales and refunds
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SaleLineIn {
     pub item_id: Option<Uuid>,
@@ -1474,6 +1516,9 @@ pub struct SaleLineIn {
     /// An offline sale only: the unit price (excluding VAT, in the sale's currency) the till charged from its
     /// copy of the catalogue. Online, the price always comes from the catalogue.
     pub unit_price: Option<Decimal>,
+    /// VAT printed by the offline till. Only classifications from this session's catalogue are allowed.
+    pub tax_category: Option<String>,
+    pub exemption_code: Option<String>,
     /// Batches or serials the cashier scanned (docs/ITEMS.md "Batches, serials and bins"); batches not named
     /// are taken first expiry first out.
     pub lots: Vec<crate::items::LotLine>,
@@ -1504,9 +1549,31 @@ pub struct SaleIn {
     pub device: Option<String>,
     /// The till's id for this sale, the same on every retry (required offline): see `till_sale_id`.
     pub client_id: Option<Uuid>,
+    /// Original register. A retry may find its receipt here even after the cashier has opened another one.
+    pub session_id: Option<Uuid>,
     pub offline: Option<OfflineIn>,
+    /// The number reserved by the same device counter as an offline sale.
+    pub receipt_seq: Option<u32>,
+    /// Price the cart for payment without issuing a sale. Return the quote with the final request.
+    pub preview: bool,
+    pub quote: Option<String>,
     /// The tourist's tax-free tag (Tax Refunds for Tourists Scheme): `InvoiceInput::tax_free_tag`.
     pub tax_free_tag: Option<String>,
+}
+
+/// Authenticated by the company key and bound to the session and client sale id. A price list can
+/// change while the terminal is processing the payment. The quoted cart still settles at the amount shown.
+#[derive(Serialize, Deserialize)]
+struct SaleQuote {
+    customer: Uuid,
+    currency: String,
+    day: String,
+    rate: Option<Decimal>,
+    lines: Vec<Line>,
+}
+
+fn quote_changed() -> AppError {
+    AppError::conflict("quote_changed", "Check the cart and request the price again")
 }
 
 /// Stores a sale or refund as a draft linked to the session, in a transaction that finds the session still
@@ -1736,6 +1803,10 @@ fn till_sale_id(session: Uuid, client: Uuid) -> Uuid {
     uuid::Builder::from_random_bytes(hash[..16].try_into().expect("16 bytes")).into_uuid()
 }
 
+fn request_hash(body: &impl Serialize) -> String {
+    crate::crypto::hex(&crate::crypto::sha256(&serde_json::to_vec(body).expect("POS requests serialize")))
+}
+
 /// A sale sent again (`id`, see `till_sale_id`): its receipt once issued, its issue resumed when an earlier
 /// attempt stopped after taking its number. `None`: a new sale. An offline sale must come back under the number
 /// it was given (`409 sale_conflict`).
@@ -1745,9 +1816,11 @@ async fn replay(
     session: &Session,
     id: Uuid,
     want: Option<u32>,
+    refund_of: Option<Uuid>,
+    hash: &str,
 ) -> AppResult<Option<Value>> {
     let row = sqlx::query(
-        "SELECT i.status, p.data FROM invoices i JOIN pos_sales p ON p.invoice_id = i.id \
+        "SELECT i.status, p.refund_of, p.data FROM invoices i JOIN pos_sales p ON p.invoice_id = i.id \
          WHERE i.id = $1 AND i.company_id = $2 AND p.session_id = $3",
     )
     .bind(id)
@@ -1757,6 +1830,9 @@ async fn replay(
     .await?;
     let Some(row) = row else { return Ok(None) };
     let sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, row.get::<Vec<u8>, _>("data").as_slice())?;
+    if row.get::<Option<Uuid>, _>("refund_of") != refund_of || sale.request_hash.as_deref().is_some_and(|h| h != hash) {
+        return Err(AppError::conflict("sale_conflict", "This id already belongs to a different transaction"));
+    }
     if want.is_some_and(|w| sale.seq != Some(w)) {
         return Err(AppError::conflict("sale_conflict", "This sale was recorded under another receipt number"));
     }
@@ -1842,18 +1918,38 @@ async fn earlier_items(
 /// prices the till charged; differences from today's catalogue are kept on it and reported, not refused.
 async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<SaleIn>) -> AppResult<Response> {
     can_sell(&ctx)?;
-    let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
+    let session = sale_session(&st, &ctx, req.session_id).await?;
     let mut settings = load_settings(&st, &ctx).await?;
     let mut e = Errors::default();
     e.opt_text("device", &req.device, 64);
-    let want = req.offline.as_ref().map(|o| o.seq);
+    let want = req.offline.as_ref().map(|o| o.seq).or(req.receipt_seq);
+    if req.receipt_seq.is_some() && req.receipt_seq != want {
+        return Err(AppError::field("receipt_seq", "invalid"));
+    }
     // The same sale sent again finds its document: an offline one must say which sale it is.
-    if want.is_some() && req.client_id.is_none() {
+    if (want.is_some() || req.preview || req.quote.is_some()) && req.client_id.is_none() {
         return Err(AppError::field("client_id", "required"));
     }
     let id = req.client_id.map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
-    if let Some(done) = replay(&st, &ctx, &session, id, want).await? {
+    let hash = request_hash(&(
+        req.customer_id,
+        &req.currency,
+        &req.lines,
+        &req.payments,
+        &req.notes,
+        &req.tax_free_tag,
+        &req.quote,
+    ));
+    if req.preview {
+        if req.offline.is_some() || req.quote.is_some() {
+            return Err(AppError::field("preview", "invalid"));
+        }
+        next_number(&session.data, req.device.as_deref(), None)?;
+    } else if let Some(done) = replay(&st, &ctx, &session, id, want, None, &hash).await? {
         return Ok(Json(done).into_response());
+    }
+    if session.status != "open" {
+        return Err(AppError::conflict("session_closed", "This register session is closed"));
     }
     let sold_at = match &req.offline {
         None => OffsetDateTime::now_utc(),
@@ -1876,92 +1972,135 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     };
     let day = sold_at.to_offset(time::macros::offset!(+4)).date();
     let currency = req.currency.as_deref().unwrap_or("AED").to_ascii_uppercase();
-    let rate = sale_rate(&settings, &currency, day)?;
-    if req.lines.is_empty() || req.lines.len() > 200 {
-        e.add("lines", if req.lines.is_empty() { "required" } else { "too_long" });
-    }
-    let catalogue: HashMap<Uuid, items::Item> =
-        items::load_items(&st, &ctx).await?.into_iter().map(|i| (i.id, i)).collect();
-    // The customer's price list, else the register's (B153).
-    let lists = crate::pricing::load_all(&st, &ctx).await?;
-    let customer_list = match req.customer_id {
-        Some(c) => crate::customers::load(&st.db, &ctx, c).await.ok().and_then(|c| c.data.price_list_id),
-        None => None,
-    };
-    let list = customer_list.or_else(|| settings.price_list(session.data.register.as_deref()));
-    let limit = max_discount(&ctx, &settings);
-    // The offline flag is the till's word, not proof: a cashier's offline price must be one the item had since
-    // the session opened (the till's copy of the catalogue is from then), within the discount limit.
-    let checked = req.offline.is_some() && limit < Decimal::ONE_HUNDRED;
-    let earlier = if checked {
-        let ids: Vec<Uuid> = req.lines.iter().filter_map(|l| l.item_id).collect();
-        earlier_items(&st, &ctx, &ids, session.opened_at).await?
-    } else {
-        HashMap::new()
-    };
-    let (mut lines, mut conflicts) = (Vec::new(), Vec::new());
-    for (i, l) in req.lines.iter().enumerate() {
-        // Online the price is the catalogue's, never the request's. Offline, archived items still count (they
-        // were sold), at the price the till charged.
-        let item = l.item_id.and_then(|id| catalogue.get(&id)).filter(|it| req.offline.is_some() || !it.data.archived);
-        let listed = |it: &items::Item| {
-            let (price, of, _) = crate::pricing::price_for(&lists, list, it, l.quantity, day);
-            price_in(price, &of, &currency, rate)
-        };
-        let Some((item, price)) = item.and_then(|it| Some((it, listed(it)?))) else {
-            e.add(format!("lines.{i}.item_id"), "invalid");
-            continue;
-        };
-        let charged = match (&req.offline, l.unit_price) {
-            (Some(_), Some(p)) => {
-                e.decimal(&format!("lines.{i}.unit_price"), p, Decimal::ZERO, Decimal::from(MAX), 4);
-                if p != price {
-                    conflicts.push(format!("{}: sold at {p}, catalogue now {price}", item.data.name));
-                }
-                p
-            }
-            _ => price,
-        };
-        if req.offline.is_some() && item.data.archived {
-            conflicts.push(format!("{}: archived since", item.data.name));
-        }
-        let discount = l.discount_percent.filter(|d| !d.is_zero());
-        if discount.is_some_and(|d| d > limit) {
-            e.add(format!("lines.{i}.discount_percent"), "discount_limit");
-        }
-        // Out-of-range input is refused by its own check (here or on validation), never overflows here.
-        if checked
-            && (Decimal::ZERO..=Decimal::from(MAX)).contains(&charged)
-            && discount.is_none_or(|d| (Decimal::ZERO..=limit).contains(&d))
+    let (rate, lines, conflicts) = if let Some(quote) = &req.quote {
+        e.finish()?;
+        let bytes = crate::crypto::b64u_decode(quote).ok_or_else(quote_changed)?;
+        let q: SaleQuote = open_doc(&ctx.dek, "pos_quote", id, &bytes).map_err(|_| quote_changed())?;
+        if q.customer != customer_id
+            || q.currency != currency
+            || q.day != day.to_string()
+            || q.lines.len() != req.lines.len()
+            || !q.lines.iter().zip(&req.lines).all(|(line, requested)| {
+                line.item_id == requested.item_id
+                    && line.quantity == requested.quantity
+                    && line.discount_percent.unwrap_or_default() == requested.discount_percent.unwrap_or_default()
+                    && line.lots == requested.lots
+            })
         {
-            let net = charged * (Decimal::ONE_HUNDRED - discount.unwrap_or_default());
-            let mut had = std::iter::once(&item.data).chain(earlier.get(&item.id).into_iter().flatten());
-            // Its price list's price counts as a catalogue price (the till priced it so).
-            let at = |c: Decimal| net >= c * (Decimal::ONE_HUNDRED - limit);
-            if !had.any(|d| !d.archived && price_in(d.price, &d.currency, &currency, rate).is_some_and(at))
-                && !(!item.data.archived && price.is_sign_positive() && at(price))
-            {
-                e.add(format!("lines.{i}.unit_price"), "discount_limit");
-            }
+            return Err(quote_changed());
         }
-        let d = &item.data;
-        lines.push(Line {
-            description: d.description.clone().unwrap_or_else(|| d.name.clone()),
-            name: Some(d.name.clone()),
-            item_type: d.item_type.clone(),
-            hs_code: d.hs_code.clone(),
-            quantity: l.quantity,
-            unit_code: d.unit_code.clone(),
-            unit_price: charged,
-            discount_percent: discount,
-            tax_category: d.tax_category.clone(),
-            exemption_code: d.exemption_code.clone(),
-            item_id: Some(item.id),
-            lots: l.lots.clone(),
-            ..Default::default()
-        });
-    }
-    e.finish()?;
+        (q.rate, q.lines, Vec::new())
+    } else {
+        let rate = sale_rate(&settings, &currency, day)?;
+        if req.lines.is_empty() || req.lines.len() > 200 {
+            e.add("lines", if req.lines.is_empty() { "required" } else { "too_long" });
+        }
+        let catalogue: HashMap<Uuid, items::Item> =
+            items::load_items(&st, &ctx).await?.into_iter().map(|i| (i.id, i)).collect();
+        // The customer's price list, else the register's (B153).
+        let lists = crate::pricing::load_all(&st, &ctx).await?;
+        let customer_list = match req.customer_id {
+            Some(c) => crate::customers::load(&st.db, &ctx, c).await.ok().and_then(|c| c.data.price_list_id),
+            None => None,
+        };
+        let list = customer_list.or_else(|| settings.price_list(session.data.register.as_deref()));
+        let limit = max_discount(&ctx, &settings);
+        // The offline flag is the till's word, not proof: a cashier's offline price must be one the item had since
+        // the session opened (the till's copy of the catalogue is from then), within the discount limit.
+        let checked = req.offline.is_some() && limit < Decimal::ONE_HUNDRED;
+        let earlier = if req.offline.is_some() {
+            let ids: Vec<Uuid> = req.lines.iter().filter_map(|l| l.item_id).collect();
+            earlier_items(&st, &ctx, &ids, session.opened_at).await?
+        } else {
+            HashMap::new()
+        };
+        let (mut lines, mut conflicts) = (Vec::new(), Vec::new());
+        for (i, l) in req.lines.iter().enumerate() {
+            // Online the price is the catalogue's, never the request's. Offline, archived items still count (they
+            // were sold), at the price the till charged.
+            let item =
+                l.item_id.and_then(|id| catalogue.get(&id)).filter(|it| req.offline.is_some() || !it.data.archived);
+            let listed = |it: &items::Item| {
+                let (price, of, _) = crate::pricing::price_for(&lists, list, it, l.quantity, day);
+                price_in(price, &of, &currency, rate)
+            };
+            let Some((item, price)) = item.and_then(|it| Some((it, listed(it)?))) else {
+                e.add(format!("lines.{i}.item_id"), "invalid");
+                continue;
+            };
+            let charged = match (&req.offline, l.unit_price) {
+                (Some(_), Some(p)) => {
+                    e.decimal(&format!("lines.{i}.unit_price"), p, Decimal::ZERO, Decimal::from(MAX), 4);
+                    if p != price {
+                        conflicts.push(format!("{}: sold at {p}, catalogue now {price}", item.data.name));
+                    }
+                    p
+                }
+                _ => price,
+            };
+            if req.offline.is_some() && item.data.archived {
+                conflicts.push(format!("{}: archived since", item.data.name));
+            }
+            let discount = l.discount_percent.filter(|d| !d.is_zero());
+            if discount.is_some_and(|d| d > limit) {
+                e.add(format!("lines.{i}.discount_percent"), "discount_limit");
+            }
+            // Out-of-range input is refused by its own check (here or on validation), never overflows here.
+            if checked
+                && (Decimal::ZERO..=Decimal::from(MAX)).contains(&charged)
+                && discount.is_none_or(|d| (Decimal::ZERO..=limit).contains(&d))
+            {
+                let net = charged * (Decimal::ONE_HUNDRED - discount.unwrap_or_default());
+                let mut had = std::iter::once(&item.data).chain(earlier.get(&item.id).into_iter().flatten());
+                // Its price list's price counts as a catalogue price (the till priced it so).
+                let at = |c: Decimal| net >= c * (Decimal::ONE_HUNDRED - limit);
+                if !had.any(|d| !d.archived && price_in(d.price, &d.currency, &currency, rate).is_some_and(at))
+                    && !(!item.data.archived && price.is_sign_positive() && at(price))
+                {
+                    e.add(format!("lines.{i}.unit_price"), "discount_limit");
+                }
+            }
+            let mut d = &item.data;
+            if req.offline.is_some() {
+                let mut previous = earlier.get(&item.id).into_iter().flatten().filter(|v| !v.archived);
+                if let Some(category) = &l.tax_category {
+                    let matches =
+                        |v: &items::ItemData| v.tax_category == *category && v.exemption_code == l.exemption_code;
+                    if !matches(d) {
+                        let Some(before) = previous.find(|v| matches(v)) else {
+                            e.add(format!("lines.{i}.tax_category"), "invalid");
+                            continue;
+                        };
+                        conflicts.push(format!(
+                            "{}: sold with VAT category {}, catalogue now {}",
+                            d.name, category, d.tax_category
+                        ));
+                        d = before;
+                    }
+                } else if previous.any(|v| v.tax_category != d.tax_category || v.exemption_code != d.exemption_code) {
+                    // Older tills did not send the classification. Do not guess if it changed.
+                    e.add(format!("lines.{i}.tax_category"), "required");
+                }
+            }
+            lines.push(Line {
+                description: d.description.clone().unwrap_or_else(|| d.name.clone()),
+                name: Some(d.name.clone()),
+                item_type: d.item_type.clone(),
+                hs_code: d.hs_code.clone(),
+                quantity: l.quantity,
+                unit_code: d.unit_code.clone(),
+                unit_price: charged,
+                discount_percent: discount,
+                tax_category: d.tax_category.clone(),
+                exemption_code: d.exemption_code.clone(),
+                item_id: Some(item.id),
+                lots: l.lots.clone(),
+                ..Default::default()
+            });
+        }
+        e.finish()?;
+        (rate, lines, conflicts)
+    };
     let date = day.to_string();
     let mut input = InvoiceInput {
         customer_id: Some(customer_id),
@@ -1979,6 +2118,13 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
     let total = calc::compute(&input.lines, &[], rate.unwrap_or(Decimal::ONE)).tax_inclusive;
+    if req.preview {
+        let q = SaleQuote { customer: customer_id, currency, day: date, rate, lines: input.lines };
+        let quote = crate::crypto::b64u(&seal_doc(&ctx.dek, "pos_quote", id, &q));
+        return Ok(
+            Json(json!({"quote": quote, "total": total, "lines": q.lines, "exchange_rate": rate})).into_response()
+        );
+    }
     // Foreign cash at the rate of the sale's day too, never a stale one (an unknown currency: `settle` refuses).
     let mut cash_rates = HashMap::new();
     for c in req.payments.iter().filter_map(|t| t.currency.as_deref()).filter(|c| *c != currency) {
@@ -2005,11 +2151,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
                 if req.offline.is_some() {
                     return Err(AppError::field("payments", "invalid")); // points are checked online
                 }
-                sqlx::query("SELECT id FROM customers WHERE id = $1 AND company_id = $2 FOR UPDATE")
-                    .bind(c)
-                    .bind(ctx.id)
-                    .execute(&mut *tx)
-                    .await?;
+                lock_points(&mut tx, &ctx, c).await?;
                 redeemed = (used / l.value).round_dp(4);
                 if redeemed > points_left(&mut tx, &ctx, &settings, c).await? {
                     return Err(AppError::field("payments", "loyalty_balance"));
@@ -2026,7 +2168,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     if taken {
         // The same sale, sent twice at once: the first one took the lock.
         drop(tx);
-        let done = replay(&st, &ctx, &session, id, want)
+        let done = replay(&st, &ctx, &session, id, want, None, &hash)
             .await?
             .ok_or_else(|| AppError::conflict("sale_conflict", "Send the sale again"))?;
         return Ok(Json(done).into_response());
@@ -2072,10 +2214,12 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         sold_at: Some(rfc3339(sold_at)),
         offline: req.offline.is_some(),
         conflicts,
+        request_hash: Some(hash),
         seq: Some(seq),
         points,
         redeemed,
         point_value,
+        terms: (!points.is_zero() || !redeemed.is_zero()).then(|| settings.terms()),
         ..Default::default()
     };
     insert_pending(&mut tx, &ctx, id, &doc, session.id, None, &sale).await?;
@@ -2209,7 +2353,8 @@ async fn till_items(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
                 let price = if currency == "AED" { price } else { d.price };
                 json!({ "id": i.id, "name": d.name, "description": d.description, "sku": d.sku, "barcode": d.barcode,
                         "category": d.category, "item_type": d.item_type, "unit_code": d.unit_code, "price": price,
-                        "currency": d.currency, "tax_category": d.tax_category, "on_hand": stock.get(&i.id).map(|v| v.on_hand), "tracking": d.tracking })
+                        "currency": d.currency, "tax_category": d.tax_category, "exemption_code": d.exemption_code,
+                        "on_hand": stock.get(&i.id).map(|v| v.on_hand), "tracking": d.tracking })
             })
             .collect(),
     ))
@@ -2262,7 +2407,7 @@ async fn till_customers(
     ))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RefundLine {
     /// Index of the line on the sale.
@@ -2272,7 +2417,7 @@ pub struct RefundLine {
     pub lots: Vec<crate::items::LotLine>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RefundIn {
     pub lines: Vec<RefundLine>,
@@ -2286,6 +2431,8 @@ pub struct RefundIn {
     pub reason: Option<String>,
     /// The till's id for this refund, the same on every retry (as a sale's `client_id`).
     pub client_id: Option<Uuid>,
+    /// Original register. A retry may find its receipt here even after the cashier has opened another one.
+    pub session_id: Option<Uuid>,
     /// Only work out the refund (its lines and total, what a terminal is asked to pay back); nothing is kept.
     pub preview: bool,
 }
@@ -2295,12 +2442,14 @@ pub struct RefundIn {
 /// 0.11 twice for a sale of 0.21. Per VAT category: a refund that returns the rest of the category takes
 /// exactly the net that is left (`rest`), and so the VAT that is left; a partial one moves its net by a few
 /// fils at most, toward less, so that the rest still carries the VAT that is left (`tax_rest`). The fils go
-/// on the category's line with the largest net, stated as its net unit price.
+/// on the largest line if its unit precision permits it, otherwise on a separate allowance or charge
+/// in the same VAT category. Keeping the original lines preserves return quantities and lot allocations.
 pub fn allocate_rounding(
     lines: &mut [Line],
     rest: impl Fn(&str) -> (Decimal, Decimal),
     complete: impl Fn(&str) -> bool,
-) {
+) -> AppResult<Vec<calc::Adjustment>> {
+    let mut adjustments = Vec::new();
     let cent = Decimal::new(1, 2);
     let now = calc::compute(lines, &[], Decimal::ONE);
     for b in &now.breakdown {
@@ -2315,17 +2464,30 @@ pub fn allocate_rounding(
                 .find(|n| *n > Decimal::ZERO && *n < rest && tax(*n) + tax(rest - *n) == tax_rest)
                 .unwrap_or(b.taxable.min(rest))
         };
+        // VAT Executive Regulation Art. 61. Ten fils at 5% carry one fil, yet
+        // every split into two positive amounts would round both taxes to zero.
+        if tax(n) + tax(rest - n) != tax_rest {
+            return Err(AppError::field("lines", "refund_together"));
+        }
         let shift = n - b.taxable;
         let line = (0..lines.len()).filter(|i| lines[*i].tax_category == cat).max_by_key(|i| now.lines[*i].net);
         let Some(i) = line.filter(|_| !shift.is_zero()) else { continue };
         let (target, quantity) = (now.lines[i].net + shift, lines[i].quantity);
         let price = (target / quantity).round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
-        // shortcut: a quantity whose 4-decimal net price cannot give the exact net (over 100 units) keeps the
-        // engine's rounding; split such a return if it matters.
         if target > Decimal::ZERO && round2(quantity * price) == target {
             lines[i] = Line { unit_price: price, discount_percent: None, ..lines[i].clone() };
+        } else {
+            adjustments.push(calc::Adjustment {
+                charge: shift > Decimal::ZERO,
+                reason: Some("Refund rounding".into()),
+                amount: Some(shift.abs()),
+                tax_category: cat.into(),
+                exemption_code: lines[i].exemption_code.clone(),
+                ..Default::default()
+            });
         }
     }
+    Ok(adjustments)
 }
 
 /// Returns goods of a POS sale: a credit note for the returned quantities at the sale's prices and
@@ -2340,14 +2502,18 @@ async fn refund(
     if !can_refund(&ctx, &load_settings(&st, &ctx).await?) {
         return Err(AppError::forbidden());
     }
-    let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
+    let session = sale_session(&st, &ctx, req.session_id).await?;
     // The same refund sent again (an answer lost, a restart before it was issued) finds its credit note. A
     // preview has no side effects: it never replays (which may issue an interrupted refund) and keeps nothing.
+    let hash = request_hash(&req);
     let cn = req.client_id.filter(|_| !req.preview).map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
     if !req.preview {
-        if let Some(done) = replay(&st, &ctx, &session, cn, None).await? {
+        if let Some(done) = replay(&st, &ctx, &session, cn, None, Some(id), &hash).await? {
             return Ok(Json(done).into_response());
         }
+    }
+    if session.status != "open" {
+        return Err(AppError::conflict("session_closed", "This register session is closed"));
     }
     let orig = invoices::load(&st, &ctx, id).await?;
     if !orig.issued() || orig.kind != "invoice" {
@@ -2357,7 +2523,7 @@ async fn refund(
     if req.lines.is_empty() || req.lines.len() > 200 {
         e.add("lines", if req.lines.is_empty() { "required" } else { "too_long" });
     }
-    if !TENDERS.contains(&req.method.as_str()) {
+    if !TENDERS.contains(&req.method.as_str()) || (req.method == "loyalty" && orig.doc.input.currency != "AED") {
         e.add("method", "invalid");
     }
     e.opt_text("reason", &req.reason, 500);
@@ -2382,7 +2548,7 @@ async fn refund(
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM invoices WHERE id = $1)").bind(cn).fetch_one(&mut *tx).await?;
     if taken {
         drop(tx);
-        let done = replay(&st, &ctx, &session, cn, None).await?;
+        let done = replay(&st, &ctx, &session, cn, None, Some(id), &hash).await?;
         return Ok(
             Json(done.ok_or_else(|| AppError::conflict("sale_conflict", "Send the refund again"))?).into_response()
         );
@@ -2461,8 +2627,9 @@ async fn refund(
             back.get(&j).copied().unwrap_or_default() + now == l.quantity
         })
     };
-    allocate_rounding(&mut lines, rest, complete);
+    let adjustments = allocate_rounding(&mut lines, rest, complete)?;
     let mut input = invoices::note_input(&orig, false, Some(lines), Some("DL8.61.1.D".into()), req.reason);
+    input.adjustments = adjustments;
     input.payment_means = document_means(req.method != "cash").into();
     // The goods go back where the sale took them from; once that location is archived, to this register's.
     if input.location_id.is_some_and(|l| !locations.iter().any(|x| x.id == l && !x.data.archived)) {
@@ -2470,12 +2637,18 @@ async fn refund(
     }
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
-    let total = calc::compute(&input.lines, &[], Decimal::ONE).tax_inclusive;
+    let total = calc::compute_doc(&input.lines, &input.adjustments, &[], Decimal::ONE).tax_inclusive;
     if req.preview {
-        return Ok(Json(json!({ "total": total, "lines": input.lines })).into_response());
+        return Ok(
+            Json(json!({ "total": total, "lines": input.lines, "adjustments": input.adjustments })).into_response()
+        );
     }
     let card_back = req.terminal.clone().filter(|_| req.method == "card");
     let mut tenders: Vec<Tender> = Vec::new();
+    // The same lock order as a redemption. Keep the customer's points reserved until the draft commits.
+    if let Some(c) = orig.doc.input.customer_id.filter(|_| till.points > Decimal::ZERO) {
+        lock_points(&mut tx, &ctx, c).await?;
+    }
     // A card refund approved on a terminal (`terminal_refund`) is recorded once, for exactly its amount.
     let mut data = lock_data(&mut tx, &ctx, session.id).await?;
     let approved = |r: &TerminalRef| {
@@ -2525,29 +2698,35 @@ async fn refund(
     // refund paid back as points gives them back.
     let settings = load_settings(&st, &ctx).await?;
     let sale_total = orig.doc.totals().tax_inclusive;
-    let value = match till.point_value.is_zero() {
-        true => settings.loyalty.as_ref().map_or(Decimal::ZERO, |l| l.value),
-        false => till.point_value,
-    };
     let back: Decimal = tenders.iter().filter(|t| t.method == "loyalty").map(|t| t.amount).sum();
-    if !back.is_zero() && (value.is_zero() || orig.doc.input.customer_id == settings.walk_in_customer_id) {
-        return Err(AppError::field("method", "invalid"));
-    }
+    let value = if back.is_zero() {
+        till.point_value
+    } else {
+        // A new award must be spendable for exactly the amount credited at today's redemption rate.
+        settings
+            .loyalty
+            .as_ref()
+            .filter(|_| orig.doc.input.customer_id != settings.walk_in_customer_id)
+            .ok_or_else(|| AppError::field("method", "invalid"))?
+            .value
+    };
     // Points already spent cannot come back: never more than the customer has left.
     let take_back = match (till.points > Decimal::ZERO && !sale_total.is_zero(), orig.doc.input.customer_id) {
-        (true, Some(c)) => (till.points * total / sale_total)
-            .round()
+        // Round the cumulative entitlement once, then deduct withdrawals made by earlier refunds.
+        (true, Some(c)) => ((till.points * ((refunded + total) / sale_total)).round() + points_back)
             .min(till.points + points_back)
             .min(points_left(&mut tx, &ctx, &settings, c).await?),
         _ => Decimal::ZERO,
     };
     let sale = SaleData {
         tenders,
+        request_hash: Some(hash),
         returned: taken,
         sold_at: Some(rfc3339(OffsetDateTime::now_utc())),
         points: -take_back.max(Decimal::ZERO),
         redeemed: if back.is_zero() { Decimal::ZERO } else { -(back / value).round_dp(4) },
         point_value: value,
+        terms: (!take_back.is_zero() || !back.is_zero()).then(|| settings.terms()),
         ..Default::default()
     };
     insert_pending(&mut tx, &ctx, cn, &doc, session.id, Some(id), &sale).await?;
@@ -2985,6 +3164,10 @@ pub struct PointsEvent {
     pub earned: Decimal,
     pub redeemed: Decimal,
     pub value: Decimal,
+    #[serde(default)]
+    pub terms: Option<LoyaltyTerms>,
+    #[serde(default)]
+    pub tender: Decimal,
 }
 
 /// A customer's points by date, oldest earned first used and first to expire (`expiry_months` after they were earned):
@@ -2994,38 +3177,62 @@ pub fn points(
     expiry_months: Option<u32>,
     today: time::Date,
 ) -> (Decimal, Vec<(time::Date, Decimal, Decimal)>) {
+    point_movements(events, expiry_months, today, |_, _| {})
+}
+
+/// Round the liability still outstanding on each lot, so even many partial redemptions release
+/// exactly the amount deferred. The ledger also needs the cost of the lots each document consumed.
+fn point_movements(
+    events: &[PointsEvent],
+    legacy_expiry: Option<u32>,
+    today: time::Date,
+    mut released: impl FnMut(&PointsEvent, Decimal),
+) -> (Decimal, Vec<(time::Date, Decimal, Decimal)>) {
     let mut events: Vec<&PointsEvent> = events.iter().collect();
-    // Stable: a day's events keep the order the till recorded them in (`points_events`), so points earned in the
-    // morning pay in the afternoon; ids (hashes of the till's sale) say nothing of time.
+    // Stable: a day's events keep the till's order. Sale ids say nothing of time.
     events.sort_by_key(|e| e.date);
-    // Lots: (earned on, points left, value of a point).
-    let mut lots: Vec<(time::Date, Decimal, Decimal)> = Vec::new();
+    struct Lot {
+        ends: Option<time::Date>,
+        left: Decimal,
+        value: Decimal,
+    }
+    let mut lots = Vec::new();
     let mut expired = Vec::new();
-    let expire = |lots: &mut Vec<(time::Date, Decimal, Decimal)>, expired: &mut Vec<_>, until: time::Date| {
-        let Some(months) = expiry_months else { return };
-        for lot in lots.iter_mut() {
-            let ends = crate::expenses::add_months(lot.0, months as i32);
-            if ends <= until && lot.1 > Decimal::ZERO {
-                expired.push((ends, lot.1, lot.2));
-                lot.1 = Decimal::ZERO;
+    let mut expire = |lots: &mut Vec<Lot>, until: time::Date| {
+        lots.retain(|lot| {
+            if lot.left.is_zero() {
+                return false;
             }
-        }
+            if let Some(ends) = lot.ends.filter(|day| *day <= until) {
+                expired.push((ends, lot.left, lot.value));
+                return false;
+            }
+            true
+        });
     };
     for e in events {
-        expire(&mut lots, &mut expired, e.date);
-        // Earned (and given back as points) add a lot; redeemed and taken back use the oldest first.
+        expire(&mut lots, e.date);
+        let months = e.terms.map_or(legacy_expiry, |t| t.expiry_months);
+        let ends = months.map(|m| crate::expenses::add_months(e.date, m as i32));
         for gained in [e.earned, -e.redeemed].into_iter().filter(|p| *p > Decimal::ZERO) {
-            lots.push((e.date, gained, e.value));
+            lots.push(Lot { ends, left: gained, value: e.value });
         }
         let mut used: Decimal = [-e.earned, e.redeemed].into_iter().filter(|p| *p > Decimal::ZERO).sum();
-        for lot in lots.iter_mut() {
-            let take = used.min(lot.1);
-            lot.1 -= take;
+        let mut cost = Decimal::ZERO;
+        for lot in &mut lots {
+            if used.is_zero() {
+                break;
+            }
+            let take = used.min(lot.left);
+            let before = round2(lot.left * lot.value);
+            lot.left -= take;
             used -= take;
+            cost += before - round2(lot.left * lot.value);
         }
+        released(e, cost);
     }
-    expire(&mut lots, &mut expired, today);
-    (lots.iter().map(|l| l.1).sum(), expired)
+    expire(&mut lots, today);
+    (lots.iter().map(|l| l.left).sum(), expired)
 }
 
 /// One counted POS document's loyalty movement: its customer, when the till wrote it (`pos_sales.created_at`) and what
@@ -3127,7 +3334,10 @@ async fn points_events(
             let id: Uuid = r.get("invoice_id");
             let mut sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, r.get::<Vec<u8>, _>("data").as_slice())?;
             if r.get::<String, _>("status") != "issued" {
-                (sale.points, sale.redeemed) = (Decimal::ZERO, sale.redeemed.max(Decimal::ZERO));
+                // A pending return already withdraws earned points. No award or refund tender can be
+                // spent before issue.
+                sale.points = sale.points.min(Decimal::ZERO);
+                sale.redeemed = sale.redeemed.max(Decimal::ZERO);
             }
             let mut counted = None;
             if !(sale.points.is_zero() && sale.redeemed.is_zero()) {
@@ -3135,8 +3345,15 @@ async fn points_events(
                 if let (Some(customer), Some(date)) =
                     (doc.input.customer_id, crate::validate::parse_date(&doc.input.issue_date))
                 {
-                    let event =
-                        PointsEvent { id, date, earned: sale.points, redeemed: sale.redeemed, value: sale.point_value };
+                    let event = PointsEvent {
+                        id,
+                        date,
+                        earned: sale.points,
+                        redeemed: sale.redeemed,
+                        value: sale.point_value,
+                        terms: sale.terms,
+                        tender: sale.tenders.iter().filter(|t| t.method == "loyalty").map(|t| t.amount).sum(),
+                    };
                     counted = Some(Movement { customer, at: r.get("created_at"), event });
                 }
             }
@@ -3192,16 +3409,25 @@ async fn points_events(
     Ok(out)
 }
 
-/// A customer's points left today (`409`-free: zero without loyalty).
+/// Serialize withdrawals across registers, whether the customer spends points or returns goods.
+async fn lock_points(db: &mut PgConnection, ctx: &CompanyCtx, customer: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT id FROM customers WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(customer)
+        .bind(ctx.id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Outstanding awards, including points a refund can still withdraw while new awards are disabled.
 async fn points_left(
     db: &mut PgConnection,
     ctx: &CompanyCtx,
     settings: &PosSettings,
     customer: Uuid,
 ) -> AppResult<Decimal> {
-    let Some(l) = &settings.loyalty else { return Ok(Decimal::ZERO) };
     let events = points_events(db, ctx, true).await?.remove(&customer).unwrap_or_default();
-    Ok(points(&events, l.expiry_months, crate::invoices::today()).0)
+    Ok(points(&events, settings.legacy_expiry(), crate::invoices::today()).0)
 }
 
 #[derive(Deserialize, Default)]
@@ -3245,12 +3471,20 @@ async fn loyalty_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Post
     };
     let mut out = Vec::new();
     for (customer, list) in &events {
-        for e in list.iter().filter(|e| !e.earned.is_zero()) {
-            let memo = if e.earned > Decimal::ZERO { "Loyalty points earned" } else { "Loyalty points taken back" };
-            out.push(entry(e.date, e.id, memo, round2(e.earned * e.value)));
-        }
-        let months = settings.loyalty.as_ref().and_then(|l| l.expiry_months);
-        for (date, pts, value) in points(list, months, crate::invoices::today()).1 {
+        let (_, expired) = point_movements(list, settings.legacy_expiry(), crate::invoices::today(), |e, cost| {
+            // Previous documents keep the entries originally recognised for them.
+            if !e.earned.is_zero() {
+                let award = e.earned > Decimal::ZERO;
+                let memo = if award { "Loyalty points earned" } else { "Loyalty points taken back" };
+                let amount = if award || e.terms.is_none() { round2(e.earned * e.value) } else { -cost };
+                out.push(entry(e.date, e.id, memo, amount));
+            }
+            if e.terms.is_some() && e.redeemed > Decimal::ZERO && e.tender != cost {
+                // The tender debits 2400 at face value. Release only the FIFO carrying amount.
+                out.push(entry(e.date, e.id, "Loyalty redemption remeasurement", e.tender - cost));
+            }
+        });
+        for (date, pts, value) in expired {
             out.push(entry(date, *customer, "Loyalty points expired", -round2(pts * value)));
         }
     }
@@ -3307,6 +3541,8 @@ mod tests {
             earned: earned.parse().unwrap(),
             redeemed: redeemed.parse().unwrap(),
             value: Decimal::new(5, 2),
+            terms: None,
+            tender: Decimal::ZERO,
         };
         let d = |s: &str| s.parse::<Decimal>().unwrap();
         // 100 earned in January, 50 in March; 120 redeemed in April use January's 100 and 20 of March's.
@@ -3471,8 +3707,8 @@ mod tests {
                     done.iter()
                         .fold((s.taxable, s.tax), |(n, t), x| (n - x.breakdown[0].taxable, t - x.breakdown[0].tax))
                 };
-                allocate_rounding(&mut lines, rest, |_| k == units);
-                done.push(calc::compute(&lines, &[], Decimal::ONE));
+                let adjustments = allocate_rounding(&mut lines, rest, |_| k == units).unwrap();
+                done.push(calc::compute_doc(&lines, &adjustments, &[], Decimal::ONE));
             }
             assert_eq!(done.iter().map(|t| t.tax_inclusive).sum::<Decimal>(), sale.tax_inclusive, "{units} × {price}");
             assert_eq!(done.iter().map(|t| t.tax_total).sum::<Decimal>(), sale.tax_total, "{units} × {price}");
@@ -3489,18 +3725,18 @@ mod tests {
             Line { quantity: Decimal::ONE, unit_price: d("0.50"), tax_category: "S".into(), ..Default::default() };
         let sale = calc::compute(&[half.clone(), half.clone()], &[], Decimal::ONE);
         let mut first = vec![half.clone()];
-        allocate_rounding(&mut first, |_| (d("1.00"), d("0.05")), |_| false);
+        assert!(allocate_rounding(&mut first, |_| (d("1.00"), d("0.05")), |_| false).unwrap().is_empty());
         let first = calc::compute(&first, &[], Decimal::ONE);
         let mut second = vec![half];
         let rest = (d("1.00") - first.breakdown[0].taxable, d("0.05") - first.breakdown[0].tax);
-        allocate_rounding(&mut second, |_| rest, |_| true);
+        assert!(allocate_rounding(&mut second, |_| rest, |_| true).unwrap().is_empty());
         let second = calc::compute(&second, &[], Decimal::ONE);
         assert_eq!(first.tax_inclusive + second.tax_inclusive, sale.tax_inclusive);
         assert_eq!(first.tax_total + second.tax_total, sale.tax_total);
         // A refund that needs no allocation is left alone.
         let mut lines =
             vec![Line { quantity: Decimal::ONE, unit_price: d("20"), tax_category: "S".into(), ..Default::default() }];
-        allocate_rounding(&mut lines, |_| (d("40"), d("2")), |_| false);
+        assert!(allocate_rounding(&mut lines, |_| (d("40"), d("2")), |_| false).unwrap().is_empty());
         assert_eq!((lines[0].unit_price, lines[0].discount_percent), (d("20"), None));
     }
 

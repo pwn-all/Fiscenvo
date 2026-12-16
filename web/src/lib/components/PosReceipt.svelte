@@ -39,6 +39,7 @@
 </script>
 
 <script lang="ts">
+	import { documentTitle } from '#lib/sales.ts';
 	import { bi, type Key } from '#lib/i18n/index.svelte.ts';
 	import { printedPrice, sumAmounts } from '#lib/calc.ts';
 	import { lineGross, type Receipt } from '#lib/pos.ts';
@@ -48,8 +49,7 @@
 	const d = $derived(receipt.document);
 	const seller = $derived(d.seller);
 	const credit = $derived(d.kind === 'credit_note');
-	// The words the law asks for: "Tax Invoice" (simplified to a consumer: Executive Regulation Art. 59(2)), or "Tax Credit Note".
-	const title = $derived(credit ? bi('p.credit_note') : d.b2c ? bi('p.simplified_tax_invoice') : bi('p.tax_invoice'));
+	const title = $derived(bi(documentTitle(d, seller.vat_registered)));
 	const n2 = new Intl.NumberFormat('en-AE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 	const nq = new Intl.NumberFormat('en-AE', { maximumFractionDigits: 4 });
 	const amt = (v?: string | null) => n2.format(Number(v ?? 0));
@@ -102,6 +102,9 @@
 		</div>
 	{/each}
 	<hr />
+	{#each d.adjustments ?? [] as a, i (i)}
+		<div class="rc-row"><span>{a.reason} · {rate(a.tax_category)}</span><span>{a.charge ? '+' : '−'}{amt(d.totals.adjustments?.[i]?.amount)}</span></div>
+	{/each}
 	<div class="rc-row"><span>{@render L('p.subtotal')}</span><span>{amt(d.totals.tax_exclusive)}</span></div>
 	{#each d.totals.breakdown as b (b.category)}
 		<div class="rc-row"><span>{@render L('p.vat')} {rate(b.category)}</span><span>{amt(b.tax)}</span></div>

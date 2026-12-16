@@ -45,12 +45,17 @@ the order is billed (turned into a purchase).
   - it covers what the request names (`lines: [{ line, quantity, unit_price? }]`, the supplier's quantities and prices),
     else what was received and is not billed yet, or, when nothing was received at all, what was ordered and is not
     billed yet; nothing left to bill answers `409 nothing_to_bill`;
+  - default receipt and bill quantities subtract what was already received or billed at the order's
+    four-decimal precision.
   - it has a line per order line with that line's VAT category (see [Lines](#lines)): an order mixing S, Z
     and E lines bills into one purchase whose lines land in their own boxes; one line is the purchase itself;
   - lines of stock-tracked items get category `cost_of_sales`, the others `other` (`category` in the request
     sets every line);
-  - VAT is rounded once per category, as on the order's PDF and in its totals; the category's last line takes
-    the rounding;
+  - VAT is rounded per category, as on the order's PDF and in its totals. Each line receives the increase
+    in the rounded category tax so even a one-fils line cannot be assigned negative tax (Executive
+    Regulation Art. 61). For foreign-currency reverse charge, Fiscenvo keeps 5% of the net to
+    four decimals until conversion and rounds the AED tax per line, including purchases from a
+    bank statement and [expense claims](EXPENSE-CLAIMS.md#imported-services-and-goods).
   - a foreign supplier's S and AE lines are reverse charge, with VAT self-assessed at 5%; its zero-rated, exempt
     and out-of-scope lines carry none. A domestic AE line is reverse charge too;
   - the duplicate check of manual entry applies (FTA checklist 2.17): a supplier invoice number already
@@ -100,6 +105,15 @@ keeps it held (a disputed bill: the supplier sends a credit note) and it can sti
 stays on the order (`bills[].hold`, `bills[].hold_request.decision`). A payment recorded by hand or matched from the
 bank is a person's decision and is not held.
 
+Editing the supplier's bill recalculates the variance using its original order quantities, current
+amounts and current matching tolerances. An edit that changes the supplier, currency or bill type
+requires a separate purchase. If the lines no longer correspond, the changed amounts are listed as
+unordered for review. A prior exception or dispute needs a fresh decision after the bill's details
+change, even when the revised prices are now within tolerance. The latest request controls availability
+for batches. Notes and part-payments leave the match intact. Both decisions must include the request's
+`updated_at` from the approvals queue. Reload on `409 changed`. For an older pending request whose
+purchase has already changed, save the current bill again to submit it for review.
+
 Orders from before multiple bills were supported read as before: their lines show what that bill
 covered. Limitation: a bill deleted or reversed later does not give its quantities back to the order.
 
@@ -114,7 +128,8 @@ again: an approved invoice is issued only as it was approved. Rejecting needs a 
 
 - **Sales invoices and credit notes:** issuing (`POST /invoices/:id/issue`, also the assistant's tool and a recurring
   schedule that issues on its own) answers `202` with the draft and its `approval` instead; the draft keeps no number
-  until an admin approves it, and the approval issues it with the next number of its series (gapless). A rejected
+  until an admin approves it. The decision, issue and next number of the series commit together.
+  A resubmission that changes the request during approval leaves the draft unnumbered for review. A rejected
   draft shows why; issuing it again submits it again. Credit and re-issue (`POST /invoices/:id/reissue`), whose credit
   note is issued at once, is refused while the member's credit notes wait (`409 approval_required`). Till receipts
   (point of sale) and marketplace settlement invoices issue immediately because they record completed sales.
@@ -199,8 +214,8 @@ or folder resets the read position. Each message and its read position are saved
 | POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
 | POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price? }] }` → `{ purchase_order, expense }` |
 | POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | An order whose rest will not come (partly billed, or billed in full with goods still to arrive): billed, `closed_at` set, receives no more |
-| POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at? }`: releases a bill held by matching |
-| POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/reject` | admin | `{ comment, updated_at? }`: keeps it held |
+| POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at }`: releases a bill held by matching |
+| POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/reject` | admin | `{ comment, updated_at }`: keeps it held |
 | POST | `/api/companies/:cid/purchase-orders/:id/approve`, `…/reject` | admin | An order waiting for approval before it goes out |
 | POST | `/api/companies/:cid/purchase-orders/:id/cancel` | accountant | Only while nothing was received |
 
@@ -224,6 +239,9 @@ and employee-benefit record. The document's net and VAT are their totals; its tr
 the first line. A purchase without lines (every one recorded before lines existed) is one line, its header, and a
 single line sent is stored as the header: one-line purchases post and report exactly as before.
 
+- **Receipt scans.** For reverse charge, the suggested purchase keeps the full price paid to the
+  supplier and calculates 5% separately. Confirm the treatment and, for goods, the customs status.
+  The recoverable VAT preview rounds the tax on each line in AED before applying the recovery share.
 - **VAT return:** each line in its own box (9, 3 and 10, 6, margin goods), the boxes computed line by line
   (RD Appendix 8; Decree-Law Art. 55); checks such as `expense_vat_mismatch` look at each line.
 - **Ledger:** each line's cost on its account, input VAT (1300) and self-assessed VAT (2100) of every line;
@@ -373,15 +391,17 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
   or reject. That stays a human decision in the app.
 - **Storage:** the state (`expenses.approval`) and the submitter (`expenses.submitted_by`) are plaintext,
   so queries can filter on them. The decision (who, when, comment) is encrypted (`expenses.approval_enc`),
-  and so are the rules (`purchasing_settings`).
+  and so are the rules (`purchasing_settings`). Both settings forms share one version. On either PUT, include the
+  `settings.updated_at` returned by the latest GET or save. Omit it only for the first save. A competing edit
+  returns `409 approvals_changed`. Reload both forms before retrying.
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
 | GET | `/api/companies/:cid/expense-approvals` | viewer | `{ settings, pending, rejected }` with `submitted_by_name` and `can_decide` |
 | GET | `/api/companies/:cid/expense-approvals/count` | viewer | `{ pending, rejected }`: expenses this member can decide, and their own rejected ones |
-| PUT | `/api/companies/:cid/expense-approvals/settings` | admin | `{ enabled, threshold_aed? }` (the expenses' rule only) |
+| PUT | `/api/companies/:cid/expense-approvals/settings` | admin | `{ enabled, threshold_aed?, updated_at? }` (the expenses' rule only) |
 | GET | `/api/companies/:cid/approvals` | viewer | `{ settings, requests }`: pending requests of the kinds whose area the member sees, and those rejected in the last 30 days (`kind`, `record_id`, `parent_id`, `label`, `amount_aed`, `variances`, `submitted_by_name`, `can_decide`, `decision`) |
-| PUT | `/api/companies/:cid/approvals/settings` | admin | `{ enabled, threshold_aed?, invoices, credit_notes, purchase_orders, journals: { enabled, threshold_aed? }, matching: { bill_on, quantity_tolerance_pct, price_tolerance_pct } }` |
+| PUT | `/api/companies/:cid/approvals/settings` | admin | `{ updated_at?, enabled, threshold_aed?, invoices, credit_notes, purchase_orders, journals: { enabled, threshold_aed? }, matching: { bill_on, quantity_tolerance_pct, price_tolerance_pct } }` |
 | POST | `/api/companies/:cid/invoices/:id/approve`, `…/reject` | admin | `{ comment?, updated_at?, credit_override_reason? }`: a sales invoice or credit note waiting for approval: approving issues it (`409 credit_limit_exceeded \| credit_hold` without a reason, as issuing) |
 | POST | `/api/companies/:cid/ledger/journals/:id/approve`, `…/reject` | admin | A manual journal waiting for approval: approving posts it |
 | GET / POST | `/api/companies/:cid/recurring-bills` | viewer / accountant | Schedules; `{ name?, frequency, interval, start_date, end_date?, max_runs?, book, bill: ExpenseInput }` |

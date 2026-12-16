@@ -1328,8 +1328,14 @@ pub struct CreditCheck {
 
 /// What a customer owes now in AED: its open documents at their own rates (credit lowers it).
 pub fn owed_aed(all: &[Stored], customer: Uuid) -> Decimal {
-    let mine = all.iter().filter(|s| s.issued() && !s.doc.deemed && s.doc.input.customer_id == Some(customer));
-    round2(Decimal::ZERO) + mine.map(|s| round2(invoice_open(s, Date::MAX) * s.doc.fx())).sum::<Decimal>()
+    let today = invoices::today();
+    let mine = all.iter().filter(|s| {
+        s.issued()
+            && !s.doc.deemed
+            && s.doc.input.customer_id == Some(customer)
+            && v::parse_date(&s.doc.input.issue_date).is_some_and(|date| date <= today)
+    });
+    round2(Decimal::ZERO) + mine.map(|s| round2(invoice_open(s, today) * s.doc.fx())).sum::<Decimal>()
 }
 
 /// A customer's credit on its page: limit, hold, what it owes, what its open orders hold and the policy.

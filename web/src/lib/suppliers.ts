@@ -174,6 +174,8 @@ export type Bill = {
 	due_date: string | null;
 	currency: string;
 	amount: string;
+	original_amount: string;
+	outstanding: string;
 	state: BillState;
 	paid_at: string | null;
 	/** Unpaid past its due date. */
@@ -315,7 +317,7 @@ export type SupplierOrder = {
 	answer: 'accepted' | 'rejected' | null;
 	version: string;
 };
-export type SupplierBill = { id: string; number: string | null; date: string; due_date: string | null; currency: string; amount: string; state: 'unpaid' | 'in_progress' | 'paid'; paid_at: string | null };
+export type SupplierBill = { id: string; number: string | null; date: string; due_date: string | null; currency: string; amount: string; original_amount?: string; outstanding?: string; state: 'unpaid' | 'in_progress' | 'paid'; paid_at: string | null };
 export type Remittance = {
 	number: string;
 	reference: string;
