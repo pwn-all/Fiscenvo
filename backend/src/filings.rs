@@ -771,26 +771,32 @@ pub(crate) async fn deferrals(
         None => (false, None),
     };
     let Some(cal) = settings(&st.db, ctx.id).await? else { return Ok(out) };
-    // What the group's filed returns deferred and released of its purchases, as it keeps them, with the days they
-    // reported: also without the registration (a restored member), whatever its own setting.
-    let (kept, group_days) = match group {
-        Some(_) => Default::default(),
-        None => kept_deferrals(st, ctx, &cal).await?,
-    };
+    // What the group's filed returns deferred and released of its purchases, as it keeps them: also without the
+    // registration (a restored member), whatever its own setting, and in the group's return of a registration again
+    // after a restore (its days before it are another return's), with its days in groups (`Membership`).
+    let kept = kept_deferrals(st, ctx, &cal).await?;
+    let days = crate::vat_group::Membership::load(st, ctx).await?;
     let kept_any = kept.values().any(|d| !d.deferred.is_empty() || !d.released.is_empty());
     if own_since.is_none() && rep_since.is_none() && !kept_any {
         return Ok(out);
     }
-    // Its own filed returns and, read with its key, the representative's: each for the days it reports.
+    // Its own filed returns and, read with its key, the representative's (of the days of the registration read): each
+    // for the days it reports.
     let own = filed_deferrals(st, ctx).await?;
     let rep = match group {
         Some((representative, ..)) => filed_deferrals(st, representative).await?,
-        None => kept,
+        None => Default::default(),
     };
-    let in_group = |d: Date| {
-        membership.as_ref().is_some_and(|(_, m)| m.covers(d)) || group_days.iter().any(|(a, b)| *a <= d && d <= *b)
+    let registered = |d: Date| group.is_some() && membership.as_ref().is_some_and(|(_, m)| m.covers(d));
+    let in_group = |d: Date| registered(d) || days.theirs(d);
+    let filed = |d: Date| {
+        let returns = match (in_group(d), registered(d)) {
+            (false, _) => &own,
+            (true, true) => &rep,
+            (true, false) => &kept,
+        };
+        returns.get(&vat_period(&cal, d).start)
     };
-    let filed = |d: Date| (if in_group(d) { &rep } else { &own }).get(&vat_period(&cal, d).start);
     let setting_at = |d: Date| if in_group(d) { rep_on } else { own_on };
     let from = crate::verification::in_force();
     let purchases = expenses::load_range(st, ctx, Some(from), None).await?;
@@ -811,7 +817,8 @@ pub(crate) async fn deferrals(
         let needed = a.need != crate::verification::Level::None && !a.vat.is_zero();
         let on_at = |d: Date| needed && setting_at(d);
         let verified = assessor.verified_on(&a, &e.data);
-        let released = own.values().chain(rep.values()).find_map(|f| f.released.get(&e.id)).copied();
+        let released =
+            own.values().chain(rep.values()).chain(kept.values()).find_map(|f| f.released.get(&e.id)).copied();
         if let Some(w) = deferral_window(&cal, received, tp, e.id, verified, on_at, filed, released) {
             // The filed return's amount is the record; until then, what the purchase holds now (`input_vat_changes_with`).
             let amount = filed(tp).and_then(|f| f.deferred.get(&e.id)).copied();
@@ -863,19 +870,20 @@ fn deferred_of(figures: &Value) -> Deferred {
 }
 
 /// What its VAT group's filed returns deferred and released of a member's purchases, as the member keeps them
-/// (`vat_group::Share`), by the first day of each, and the days those returns reported (`vat_group_periods`, written
-/// as the representative files): its own books and later returns read them without the representative's key or the
-/// registration, which a restored company has not.
+/// (`vat_group::Share`), by the first day of each filed for it (`vat_group_periods`, written as the representative
+/// files): its own books and later returns read them without the representative's key or the registration, which a
+/// restored company has not.
 async fn kept_deferrals(
     st: &AppState,
     ctx: &CompanyCtx,
     cal: &Settings,
-) -> AppResult<(std::collections::HashMap<Date, Deferred>, Vec<(Date, Date)>)> {
-    let days: Vec<(Date, Date)> =
-        sqlx::query_as("SELECT period_start, period_end FROM vat_group_periods WHERE company_id = $1")
-            .bind(ctx.id)
-            .fetch_all(&st.db)
-            .await?;
+) -> AppResult<std::collections::HashMap<Date, Deferred>> {
+    let days: Vec<(Date, Date)> = sqlx::query_as(
+        "SELECT period_start, period_end FROM vat_group_periods WHERE company_id = $1 AND NOT representative",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
     let mut out = std::collections::HashMap::new();
     for share in crate::vat_group::shares(st, ctx).await? {
         let start = vat_period(cal, share.start).start;
@@ -884,7 +892,7 @@ async fn kept_deferrals(
             out.insert(start, Deferred { deferred, released });
         }
     }
-    Ok((out, days))
+    Ok(out)
 }
 
 /// `inputs` and the period's input tax apportionment, which reads the tax year before it too (the wash-up). `filer`: the
@@ -1217,7 +1225,11 @@ async fn stored_returns<'a>(
            SELECT f.period_start, f.data, CASE WHEN $5 THEN NULL ELSE f.period_start END AS first_day, \
                   CASE WHEN NOT $5 THEN f.period_end WHEN f.reported_until IS NOT NULL THEN f.reported_until \
                        WHEN c.vat_group_from > f.period_start AND c.vat_group_from <= f.period_end \
-                       THEN c.vat_group_from - 1 ELSE f.period_end END AS period_end \
+                       THEN c.vat_group_from - 1 \
+                       ELSE coalesce((SELECT min(g.period_start) - 1 FROM vat_group_periods g \
+                                      WHERE g.company_id = f.company_id AND NOT g.representative \
+                                        AND g.period_start > f.period_start AND g.period_start <= f.period_end), \
+                                     f.period_end) END AS period_end \
            FROM filings f JOIN companies c ON c.id = f.company_id WHERE f.company_id = $1 AND f.kind = $4) r \
          WHERE coalesce(first_day, period_end) >= $2 AND period_end <= $3 ORDER BY period_start",
     )
@@ -1270,8 +1282,8 @@ pub(crate) async fn residual_bills(
     }
     // Its own filed returns report its own days only: a change on a day in its group was the group's to report.
     if let Some((_, filed)) = &returned {
-        let (days, representative) = crate::vat_group::days(st, ctx).await?;
-        let own = |_: &StoredExpense, d: Date| representative || !days.iter().any(|(a, b)| *a <= d && d <= *b);
+        let days = crate::vat_group::Membership::load(st, ctx).await?;
+        let own = |_: &StoredExpense, d: Date| !days.theirs(d);
         flag_legacy(cal, docs.expenses, filed, &mut r, own);
     }
     Ok(r)
@@ -3090,8 +3102,9 @@ async fn resolve(st: &AppState, ctx: &CompanyCtx, kind: &str, start: &str) -> Ap
         "excise" => return Err(AppError::conflict("excise_not_registered", "Set up the excise registration first")),
         _ => return Err(AppError::not_found()),
     };
-    if kind == "vat" {
-        crate::vat_group::participants(st, ctx, p.start, p.end).await?;
+    // A member's period in its group is the representative's to file, also restored or registered again (`own_days`).
+    if kind == "vat" && crate::vat_group::participants(st, ctx, p.start, p.end).await?.is_none() {
+        Box::pin(own_days(st, ctx, &p)).await?;
     }
     if p.start != date {
         return Err(AppError::not_found());
@@ -3225,6 +3238,18 @@ async fn begin_for(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<sqlx::
         .await?;
     }
     sqlx::query("UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = $1").bind(ctx.id).execute(&mut *tx).await?;
+    // The representative's days in the group too, marked: its own returns report them (`vat_group::Membership`).
+    if group.is_some() {
+        sqlx::query(
+            "INSERT INTO vat_group_periods (company_id, period_start, period_end, representative) \
+             VALUES ($1, $2, $3, true)",
+        )
+        .bind(ctx.id)
+        .bind(f.period.start)
+        .bind(f.period.end)
+        .execute(&mut *tx)
+        .await?;
+    }
     // The days its own return reports (`own_days`) are what it closes, kept with it: the registration that decides them
     // may be gone later (a restored company).
     if f.kind == "vat" && group.is_none() {
@@ -3341,8 +3366,9 @@ async fn group_inputs(
             .into_iter()
             .filter(|e| e.data.tax_point().is_some_and(|d| m.covers(d) && !g.internal_purchase(c.id, &e.data)))
             .collect();
-        // Each asset the group's between its owner's joining and leaving, whatever day of the period those fall on.
-        let in_group = Some(g.boundaries(c.id));
+        // Each asset the group's between its owner's joining and leaving, whatever day of the period those fall on (its
+        // days in groups: also before a registration again after a restore).
+        let in_group = Some(crate::vat_group::Membership::load(st, &c).await?.year_ends());
         let assets: Vec<recovery::CapitalAsset> =
             assets.into_iter().map(|a| recovery::CapitalAsset { in_group: in_group.clone(), ..a }).collect();
         whose.extend(bills.iter().map(|e| (e.id, c.id)).chain(assets.iter().map(|a| (a.id, c.id))));
@@ -3455,10 +3481,11 @@ async fn group_inputs(
     let new = |id: Uuid| {
         let days = g.member(id).and_then(|m| m.part(p)).unwrap_or(*p);
         let (recovered, adjustments, deferred, released) = Default::default();
-        // The 12 months before its first day too: a purchase in the group counts in the supplies it receives then
+        // The 12 months before its first day too, and those after its last read now: a purchase in the group counts in
+        // the supplies it receives over the 12 months before and after (Decision 13/2026 Art. 6(2)), as assessed here
         // (`verification::Assessor::load_in` counts each once).
         let since = crate::verification::year_before(days.start);
-        let mine = |x: &&crate::verification::GroupSupply| x.company != id && since <= x.date && x.date <= days.end;
+        let mine = |x: &&crate::verification::GroupSupply| x.company != id && since <= x.date;
         let supplies = supplies.iter().filter(mine).cloned().collect();
         let left = departed.contains(&id);
         crate::vat_group::Share {
@@ -3530,25 +3557,35 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
     Ok((fig, checks, inp))
 }
 
-/// The days of VAT period `p` a company's own return reports: all of them, but those it spent in a VAT group when the
-/// FTA set its first or last day within the period (`vat_group::Member::outside`).
-async fn own_days(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Period> {
-    // A filed return keeps the days it reported (`begin_for`): also without the registration (a restored company).
-    let kept: Option<(Option<Date>, Option<Date>)> = sqlx::query_as(
-        "SELECT reported_from, reported_until FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2",
+/// The days of VAT period `p` a company's own return reports: all of them, but those its VAT group's representative's
+/// return reports (`vat_group::Membership::own`: a member's periods in the group, and of one it joined or left within
+/// on a day the FTA set, those days), live, restored or registered again; once filed, the days it reported, kept with
+/// it. `409 vat_representative` when the group's return reports them all.
+pub(crate) async fn own_days(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Period> {
+    let kept: Option<(String, Option<Date>, Option<Date>)> = sqlx::query_as(
+        "SELECT status, reported_from, reported_until FROM filings \
+         WHERE company_id = $1 AND kind = 'vat' AND period_start = $2",
     )
     .bind(ctx.id)
     .bind(p.start)
     .fetch_optional(&st.db)
     .await?;
-    if let Some((from, until)) = kept.filter(|(a, b)| a.is_some() || b.is_some()) {
-        return Ok(Period { start: from.unwrap_or(p.start), end: until.unwrap_or(p.end), ..*p });
+    let kept = kept.filter(|k| k.0 == "filed").map(|k| (k.1, k.2));
+    reported_days(kept, &crate::vat_group::Membership::load(st, ctx).await?, p)?
+        .ok_or_else(|| AppError::conflict("vat_representative", "The VAT group's representative files this period"))
+}
+
+/// `own_days` from what its filed return kept (`reported_from`, `reported_until`; both `None`: all of `p`) and its days
+/// in VAT groups; `None`: none of them.
+fn reported_days(
+    filed: Option<(Option<Date>, Option<Date>)>,
+    membership: &crate::vat_group::Membership,
+    p: &Period,
+) -> AppResult<Option<Period>> {
+    match filed {
+        Some((from, until)) => Ok(Some(Period { start: from.unwrap_or(p.start), end: until.unwrap_or(p.end), ..*p })),
+        None => membership.own(p),
     }
-    let me = crate::vat_group::load(st, ctx).await?.and_then(|g| g.member(ctx.id).cloned());
-    Ok(match me {
-        Some(m) => m.outside(p)?.unwrap_or(*p),
-        None => *p,
-    })
 }
 
 fn ledger_basis(b: corporate_tax::Basis) -> ledger::Basis {
@@ -4665,18 +4702,17 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     .await?;
     let statuses: BTreeMap<(String, Date), (String, Date)> =
         rows.iter().map(|r| ((r.get("kind"), r.get("period_start")), (r.get("status"), r.get("due_date")))).collect();
-    // The days a filed partial return reported (`own_days`).
+    // The days a filed return reported (`own_days`).
     let reported: BTreeMap<Date, (Option<Date>, Option<Date>)> = rows
         .iter()
-        .filter(|r| r.get::<String, _>("kind") == "vat")
+        .filter(|r| r.get::<String, _>("kind") == "vat" && r.get::<String, _>("status") == "filed")
         .map(|r| (r.get("period_start"), (r.get::<Option<Date>, _>("reported_from"), r.get("reported_until"))))
-        .filter(|(_, (a, b)): &(Date, (Option<Date>, Option<Date>))| a.is_some() || b.is_some())
         .collect();
     // Periods that were already due before the company started using the app were filed elsewhere:
     // hide them unless someone started working on them here.
     let started: OffsetDateTime =
         sqlx::query_scalar("SELECT created_at FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
-    let group = crate::vat_group::load(st, ctx).await?;
+    let membership = crate::vat_group::Membership::load(st, ctx).await?;
     let list = |kind: &str, count: usize| {
         let mut out = Vec::new();
         let mut cursor = if kind == "vat" { s.vat_final.unwrap_or(today).min(today) } else { today };
@@ -4688,10 +4724,11 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
             cursor = p.start - Duration::days(1);
             // Its periods in the group are the representative's; one it joined or left within has a return of its own
             // days (`own_days`).
-            let in_group = |m: &crate::vat_group::Member| m.covers(p.start) && m.covers(p.end);
-            if kind == "vat"
-                && group.as_ref().is_some_and(|g| g.representative != ctx.id && g.member(ctx.id).is_some_and(in_group))
-            {
+            let days = match kind {
+                "vat" => reported_days(reported.get(&p.start).copied(), &membership, &p),
+                _ => Ok(Some(p)),
+            };
+            if matches!(days, Ok(None)) {
                 continue;
             }
             let stored = statuses.get(&(kind.to_string(), p.start));
@@ -4701,15 +4738,7 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
             p.due = filed_due(stored.map(|(status, due)| (status.as_str(), *due)), p.due);
             let owed = crate::tax_account::outstanding(&account, kind, p.start);
             let mut row = summary(kind, &p, stored.map_or("open", |(status, _)| status.as_str()), today, owed);
-            let me = group.as_ref().filter(|g| g.representative != ctx.id).and_then(|g| g.member(ctx.id));
-            let kept = reported.get(&p.start).filter(|_| kind == "vat");
-            let days = match kept {
-                Some((from, until)) => {
-                    Some(Period { start: from.unwrap_or(p.start), end: until.unwrap_or(p.end), ..p })
-                }
-                None => me.filter(|_| kind == "vat").and_then(|m| m.outside(&p).ok().flatten()),
-            };
-            if let Some(days) = days {
+            if let Ok(Some(days)) = days {
                 reporting_days(&mut row, &p, &days);
             }
             out.push(row);
@@ -6311,12 +6340,19 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
     let mut sent = 0;
     for cid in companies {
         let Some(s) = settings(&st.db, cid).await? else { continue };
-        // A VAT group member's periods in the group are its representative's to file (`vat_group::put`).
+        // A VAT group member's periods in the group are its representative's to file (`vat_group::put`), also those its
+        // filed (`vat_group_periods`), which a restored company keeps without the registration.
         let (started, group_from, group_until): (OffsetDateTime, Option<Date>, Option<Date>) =
             sqlx::query_as("SELECT created_at, vat_group_from, vat_group_until FROM companies WHERE id = $1")
                 .bind(cid)
                 .fetch_one(&st.db)
                 .await?;
+        let group_filed: Vec<(Date, Date)> = sqlx::query_as(
+            "SELECT period_start, period_end FROM vat_group_periods WHERE company_id = $1 AND NOT representative",
+        )
+        .bind(cid)
+        .fetch_all(&st.db)
+        .await?;
         // An excise-registered company's months: its registration is sealed, its excise returns are not.
         let excise: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'excise')")
@@ -6336,7 +6372,8 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
                 }
                 let p = of(kind, cursor);
                 cursor = p.start - Duration::days(1);
-                if kind == "vat" && group_from.is_some_and(|d| d <= p.start) && group_until.is_none_or(|d| p.end <= d) {
+                let registered = group_from.is_some_and(|d| d <= p.start) && group_until.is_none_or(|d| p.end <= d);
+                if kind == "vat" && (registered || group_filed.iter().any(|(a, b)| *a <= p.start && p.end <= *b)) {
                     continue;
                 }
                 let status: Option<String> = sqlx::query_scalar(

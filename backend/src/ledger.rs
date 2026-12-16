@@ -2181,8 +2181,9 @@ async fn ensure_recovery_unlocked(
     let invoices: Vec<Stored> = invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect();
     let income = crate::bank::income(st, ctx).await?;
     // In a VAT group the scheme's years of its days in the group are the group's (`recovery::capital_adjustments`):
-    // reported by the group's return, which filing locks here too (`vat_group_periods`).
-    let group = crate::vat_group::load(st, ctx).await?.map(|g| g.boundaries(ctx.id)).filter(|b| !b.is_empty());
+    // reported by the group's return, which filing locks here too (`vat_group_periods`); also restored or registered
+    // again (`vat_group::Membership`).
+    let group = Some(crate::vat_group::Membership::load(st, ctx).await?.year_ends()).filter(|b| !b.is_empty());
     // Counted: two assets' identical adjustments on one day are two entries.
     let entries = |register: &[Asset]| -> BTreeMap<(Date, String), usize> {
         let (disposals, capital) = (disposals(register), capital(register, expenses));
@@ -2197,16 +2198,18 @@ async fn ensure_recovery_unlocked(
         for p in crate::recovery::postings(&s, &cal, &docs(&capital), crate::filings::today()) {
             *out.entry((p.date, format!("{:?}", p.lines))).or_insert(0) += 1;
         }
-        // shortcut: a year used for both is worked out at the company's own percentage, not the group's; one that stays
-        // used for both is no change either way, the switch to or from it is seen unless the percentages are equal.
+        // A year used for both is the group's percentage, of every member's purchases: compared by its use, as the
+        // group's return worked it out (a change to its use or to the asset changes the group's adjustment).
         if let Some(cuts) = &group {
             let held: Vec<_> = capital
                 .iter()
                 .map(|a| crate::recovery::CapitalAsset { in_group: Some(cuts.clone()), ..a.clone() })
                 .collect();
-            for (on, c) in crate::recovery::capital_adjustments(&s, &cal, &docs(&held), |_| true) {
-                let entry = format!("group {} {} {} {}", c.asset_id, c.year, c.percent, c.adjustment);
-                *out.entry((on, entry)).or_insert(0) += 1;
+            for (on, mut c) in crate::recovery::capital_adjustments(&s, &cal, &docs(&held), |_| true) {
+                if c.used == "residual" {
+                    (c.percent, c.adjustment) = Default::default();
+                }
+                *out.entry((on, format!("group {c:?}"))).or_insert(0) += 1;
             }
         }
         out
@@ -2799,7 +2802,8 @@ fn register(src: &Sources) -> Vec<Asset> {
             continue;
         }
         let Some(a) = list.iter_mut().find(|a| a.id == e.id) else { continue };
-        let p = crate::filings::vat_period(cal, a.acquired);
+        // The part of its period the return reporting it covers (`recovery::period_part`).
+        let p = crate::recovery::period_part(s, cal, a.acquired);
         let mut percent = || {
             *percentages
                 .entry(p.start)
@@ -2836,10 +2840,10 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     let register = register(src);
     let mut capitalised = BTreeMap::new();
     if basis == Basis::Accrual
-        && let Some((cal, _, _)) = src.recovery.as_deref()
+        && let Some((cal, s, _)) = src.recovery.as_deref()
     {
         for a in register.iter().filter(|a| !a.capital_vat.is_zero()) {
-            let end = crate::filings::vat_period(cal, a.acquired).end;
+            let end = crate::recovery::period_part(s, cal, a.acquired).end;
             out.push(entry(
                 a.acquired,
                 "capital_vat",

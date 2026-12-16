@@ -486,7 +486,7 @@ pub struct Assessor {
     profiles: Vec<Profile>,
     checks: Vec<Check>,
     volumes: HashMap<String, Vec<(Uuid, Date, Decimal, bool)>>,
-    /// Its days in its VAT group (`vat_group::days`).
+    /// Its days in VAT groups (`vat_group::Membership`).
     group_days: Vec<(Date, Date)>,
 }
 
@@ -561,7 +561,7 @@ impl Assessor {
         // per return or list.
         let purchases = crate::expenses::load_range(st, ctx, Some(since), None).await?;
         let profiles = crate::suppliers::load_all(st, ctx).await?;
-        let (group_days, _) = crate::vat_group::days(st, ctx).await?;
+        let group_days = crate::vat_group::Membership::load(st, ctx).await?.days;
         let grouped = |day: Date| group_days.iter().any(|(a, b)| *a <= day && day <= *b);
         // Each purchase is received by the taxable person of its day: the group for a member's days in it, else the
         // company itself (Executive Regulation Art. 12(1)(e)).

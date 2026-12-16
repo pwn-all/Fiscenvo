@@ -51,20 +51,6 @@ impl Member {
         let (start, end) = (p.start.max(joined), p.end.min(left));
         (start <= end).then_some(filings::Period { start, end, due: p.due })
     }
-    /// The days of `p` outside the group, for the member's own return: `p` without the days `part` takes, `None` when
-    /// it takes them all. Joining and leaving within one period would leave two pieces: `409`.
-    pub fn outside(&self, p: &filings::Period) -> AppResult<Option<filings::Period>> {
-        let Some(inside) = self.part(p) else { return Ok(Some(*p)) };
-        match (inside.start > p.start, inside.end < p.end) {
-            (false, false) => Ok(None),
-            (true, false) => Ok(Some(filings::Period { end: inside.start.previous_day().expect("a day"), ..*p })),
-            (false, true) => Ok(Some(filings::Period { start: inside.end.next_day().expect("a day"), ..*p })),
-            (true, true) => Err(AppError::conflict(
-                "vat_group_membership_changed",
-                "This company joined and left the VAT group within one VAT period: its return is not modelled",
-            )),
-        }
-    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Group {
@@ -97,25 +83,14 @@ impl Group {
         decided_on(&s.doc.input)
             .is_some_and(|d| self.internal(id, s.doc.customer.as_ref().and_then(|c| c.data.trn.as_deref()), d))
     }
-    /// A purchase of member `id` from another member: a supply made in the membership, by the supplier's date (its
-    /// invoice received after joining is still for a supply made before). A note follows the supply it corrects: one
-    /// charging VAT is for a supply made outside the group, as a supplier's note of a supply between members carries
-    /// none (`internal_sale`; Decree-Law Art. 14(4)).
+    /// A purchase of member `id` from another member: a supply made in the membership, by the supplier's date of supply
+    /// (`supply_date`), else its invoice's date (its invoice received after joining is still for a supply made before).
+    /// A note follows the supply it corrects: one charging VAT is for a supply made outside the group, as a supplier's
+    /// note of a supply between members carries none (`internal_sale`; Decree-Law Art. 14(4)).
     pub fn internal_purchase(&self, id: Uuid, e: &crate::expenses::ExpenseData) -> bool {
         let taxed_note = (e.credit_note || e.debit_note) && !e.totals().vat_aed.is_zero();
-        !taxed_note && v::parse_date(&e.date).is_some_and(|d| self.internal(id, e.supplier_trn.as_deref(), d))
-    }
-    /// The tax years joining and leaving end (Executive Regulation Art. 55(4)(b)-(c)).
-    pub fn boundaries(&self, id: Uuid) -> Vec<recovery::YearEnd> {
-        let Some(m) = self.member(id) else { return vec![] };
-        let mut cuts = vec![];
-        if let Some(d) = v::parse_date(&m.joined).and_then(Date::previous_day) {
-            cuts.push(recovery::YearEnd { date: d.to_string(), reason: "tax_group_joined".into() })
-        }
-        if let Some(date) = &m.left {
-            cuts.push(recovery::YearEnd { date: date.clone(), reason: "tax_group_left".into() })
-        }
-        cuts
+        let supplied = v::parse_date(e.supply_date.as_deref().unwrap_or(&e.date));
+        !taxed_note && supplied.is_some_and(|d| self.internal(id, e.supplier_trn.as_deref(), d))
     }
 }
 /// The day that decides whether a sale is between members: a note's is the day of the invoice it corrects (a note follows
@@ -148,37 +123,113 @@ pub(crate) fn internal_new(
     }
 }
 
-/// A company's days in its VAT group: its membership in the registration and the group periods filed for it
-/// (`vat_group_periods`), which a restored company keeps without the registration; with `true` for the representative,
-/// whose own returns are the group's. A member's other days are its own: its own returns report them, the group is the
-/// taxable person receiving its purchases only on these (supplier checks, `verification::Assessor`).
-pub(crate) async fn days(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Vec<(Date, Date)>, bool)> {
-    let mut days: Vec<(Date, Date)> =
-        sqlx::query_as("SELECT period_start, period_end FROM vat_group_periods WHERE company_id = $1")
-            .bind(ctx.id)
-            .fetch_all(&st.db)
-            .await?;
-    let g = load(st, ctx).await?;
-    if let Some(m) = g.as_ref().and_then(|g| g.member(ctx.id))
-        && let Some(joined) = v::parse_date(&m.joined)
-    {
-        days.push((joined, m.left.as_deref().and_then(v::parse_date).unwrap_or(Date::MAX)));
-    }
-    Ok((days, g.is_some_and(|g| g.representative == ctx.id)))
+/// A company's days in VAT groups (Decree-Law Art. 14), as runs of consecutive days: the days its group's filed returns
+/// reported for it (`vat_group_periods`, its representative's marked), which a backup keeps, and its membership in the
+/// live registration, which a restored company has not and one registered again after a restore holds from then only
+/// (docs/BACKUP.md). Every question about its days asks this, whether it is in a group, left one, was restored (before
+/// or after its own returns) or registered again: its tax years (Executive Regulation Art. 55(4)(b)-(c)), the days its
+/// own returns report, its supplier checks, its capital assets scheme and its audit files.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Membership {
+    /// Every day in a group, its days as the representative too.
+    pub days: Vec<(Date, Date)>,
+    /// Those its representative's return reports (as another member): its own returns leave them out.
+    pub others: Vec<(Date, Date)>,
 }
 
-/// The dates of VAT period `p` an FTA Audit File of company `id` covers (`participants_whole`): a member's own days of
-/// a period it joined or left within (`Member::outside`); the representative's period split on each day a member
-/// joined or left within it, one file each.
-pub(crate) fn faf_ranges(g: Option<&Group>, id: Uuid, p: &filings::Period) -> AppResult<Vec<(Date, Date)>> {
-    let whole = vec![(p.start, p.end)];
-    let Some(g) = g else { return Ok(whole) };
-    if id != g.representative {
-        return Ok(match g.member(id) {
-            Some(m) => m.outside(p)?.map_or(whole, |d| vec![(d.start, d.end)]),
-            None => whole,
-        });
+impl Membership {
+    pub(crate) async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
+        let rows: Vec<(Date, Date, bool)> = sqlx::query_as(
+            "SELECT period_start, period_end, representative FROM vat_group_periods WHERE company_id = $1",
+        )
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+        Ok(Self::of(&rows, load(st, ctx).await?.as_ref(), ctx.id))
     }
+
+    /// From the filed days (`(first, last, as representative)`) and registration `g` of company `id`.
+    pub(crate) fn of(filed: &[(Date, Date, bool)], g: Option<&Group>, id: Uuid) -> Self {
+        let mut days: Vec<(Date, Date)> = filed.iter().map(|r| (r.0, r.1)).collect();
+        let mut others: Vec<(Date, Date)> = filed.iter().filter(|r| !r.2).map(|r| (r.0, r.1)).collect();
+        if let Some(g) = g
+            && let Some(m) = g.member(id)
+            && let Some(joined) = v::parse_date(&m.joined)
+        {
+            let span = (joined, m.left.as_deref().and_then(v::parse_date).unwrap_or(Date::MAX));
+            days.push(span);
+            if g.representative != id {
+                others.push(span);
+            }
+        }
+        Self { days: runs(days), others: runs(others) }
+    }
+
+    /// A day its representative's return reports, not its own.
+    pub fn theirs(&self, d: Date) -> bool {
+        self.others.iter().any(|(a, b)| *a <= d && d <= *b)
+    }
+
+    /// The days of VAT period `p` its own return reports: `p` without those its representative's reports (`theirs`);
+    /// `None` when that is all of them. Joining and leaving within one period would leave two pieces: `409`.
+    pub fn own(&self, p: &filings::Period) -> AppResult<Option<filings::Period>> {
+        let mut pieces = Vec::new();
+        let mut from = Some(p.start);
+        for (a, b) in &self.others {
+            let Some(f) = from.filter(|f| *f <= p.end) else { break };
+            if *b < f || *a > p.end {
+                continue;
+            }
+            if *a > f {
+                pieces.push((f, a.previous_day().expect("a day")));
+            }
+            from = b.next_day();
+        }
+        if let Some(f) = from.filter(|f| *f <= p.end) {
+            pieces.push((f, p.end));
+        }
+        match pieces[..] {
+            [] => Ok(None),
+            [(start, end)] => Ok(Some(filings::Period { start, end, due: p.due })),
+            _ => Err(AppError::conflict(
+                "vat_group_membership_changed",
+                "This company joined and left the VAT group within one VAT period: its return is not modelled",
+            )),
+        }
+    }
+
+    /// The tax years its days in a group end (Executive Regulation Art. 55(4)(b)-(c)): the day before each run and its
+    /// last day.
+    pub fn year_ends(&self) -> Vec<recovery::YearEnd> {
+        let cut = |d: Date, reason: &str| recovery::YearEnd { date: d.to_string(), reason: reason.into() };
+        let mut out = Vec::new();
+        for (a, b) in &self.days {
+            out.extend(a.previous_day().map(|d| cut(d, "tax_group_joined")));
+            out.extend((*b != Date::MAX).then(|| cut(*b, "tax_group_left")));
+        }
+        out
+    }
+}
+
+/// `days` sorted, those that overlap or meet merged.
+// shortcut: a restored company registered in another VAT group from the day after its old group's last filed day is one
+// run (the year end between, Art. 55(4)(b)-(c), is not made: both years are a group's, washed up by neither its own
+// returns nor books); a year end entered by hand (Settings → Tax) makes it, until a group's identity is kept per run.
+fn runs(mut days: Vec<(Date, Date)>) -> Vec<(Date, Date)> {
+    days.sort();
+    let mut out: Vec<(Date, Date)> = Vec::new();
+    for (a, b) in days {
+        match out.last_mut() {
+            Some(last) if a <= last.1 || last.1.next_day() == Some(a) => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The parts of the representative's VAT period `p` an FTA Audit File each covers (`participants_whole`): split on each
+/// day a member joined or left within it. A member's file covers its own days (`filings::own_days`).
+pub(crate) fn faf_ranges(g: &Group, p: &filings::Period) -> Vec<(Date, Date)> {
     // The first day of each part after the first.
     let mut cuts = std::collections::BTreeSet::new();
     for m in &g.members {
@@ -193,7 +244,7 @@ pub(crate) fn faf_ranges(g: Option<&Group>, id: Uuid, p: &filings::Period) -> Ap
         from = cut;
     }
     out.push((from, p.end));
-    Ok(out)
+    out
 }
 
 /// What a member keeps of one of its VAT group's approved returns (`filings::group_inputs`): what each of its purchases
@@ -263,8 +314,9 @@ pub(crate) async fn keep_shares(
 
 /// The shares of its VAT group's returns the company keeps (`keep_shares`) whose return is still approved (submitted or
 /// filed), of days it is still recorded in the group for: reopening one leaves its share without effect, with no member
-/// key needed. Without the registration (a
-/// restored company) every share kept: its backup holds only those in effect when it was made (`shares_in`).
+/// key needed. Without the registration (a restored company) every share kept: its backup holds only those in effect
+/// when it was made (`shares_in`); so are those of days before it joined, which a registration again after a restore
+/// starts after (docs/BACKUP.md): no return of that registration gave them.
 pub(crate) async fn shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Share>> {
     shares_in(&mut *st.db.acquire().await?, ctx).await
 }
@@ -282,6 +334,9 @@ pub(crate) async fn shares_in(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx) -
     let Some(g) = group.map(|b| open_doc::<Group>(&ctx.dek, "vat_group", ctx.id, &b)).transpose()? else {
         return Ok(all);
     };
+    // A registration again after a restore starts after the days of the shares it brought back: those stay as kept.
+    let joined = g.member(ctx.id).and_then(|m| v::parse_date(&m.joined));
+    let kept = |x: &Share| joined.is_none_or(|j| x.start < j);
     let approved: Vec<(Date, Date)> = sqlx::query_as(
         "SELECT period_start, period_end FROM filings WHERE company_id = $1 AND kind = 'vat' \
          AND status IN ('approved', 'submitted', 'filed')",
@@ -292,7 +347,8 @@ pub(crate) async fn shares_in(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx) -
     // A share of days in the group (not one kept by a member that left before them) is stale once the member is
     // recorded as having left before those days (the return reopened, approved again since or not).
     let mine = |x: &Share| x.left || g.member(ctx.id).is_some_and(|m| m.covers(x.start));
-    Ok(all.into_iter().filter(|x| mine(x) && approved.iter().any(|(a, b)| *a <= x.start && x.end <= *b)).collect())
+    let live = |x: &Share| mine(x) && approved.iter().any(|(a, b)| *a <= x.start && x.end <= *b);
+    Ok(all.into_iter().filter(|x| kept(x) || live(x)).collect())
 }
 
 pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Group>> {
@@ -636,6 +692,74 @@ mod tests {
     use time::macros::date;
 
     #[test]
+    fn a_members_days_are_the_same_live_restored_or_registered_again() {
+        let q3 =
+            filings::Period { start: date!(2026 - 07 - 01), end: date!(2026 - 09 - 30), due: date!(2026 - 10 - 28) };
+        let (rep, east) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let member = |company, joined: &str, left: Option<&str>| Member {
+            company,
+            joined: joined.into(),
+            left: left.map(str::to_string),
+            trn: None,
+            fta_set: true,
+        };
+        let group = |joined: &str, left: Option<&str>| Group {
+            representative: rep,
+            trn: "100444444400003".into(),
+            group_id: Uuid::nil(),
+            members: vec![member(rep, "2026-04-01", None), member(east, joined, left)],
+        };
+        let own = |m: &Membership| m.own(&q3).map(|p| p.map(|p| (p.start, p.end)));
+        let ends = |m: &Membership| m.year_ends().into_iter().map(|y| (y.date, y.reason)).collect::<Vec<_>>();
+        let cut = |d: &str, r: &str| (d.to_string(), r.to_string());
+        // East left on 15 August, a day the FTA set: the group's return reported Q2 and 1 July to 15 August for it.
+        let filed = [
+            (date!(2026 - 04 - 01), date!(2026 - 06 - 30), false),
+            (date!(2026 - 07 - 01), date!(2026 - 08 - 15), false),
+        ];
+        let leaving = group("2026-04-01", Some("2026-08-15"));
+        let left = (date!(2026 - 08 - 16), q3.end);
+        let left_ends = vec![cut("2026-03-31", "tax_group_joined"), cut("2026-08-15", "tax_group_left")];
+        for (state, m) in [
+            ("live, before the group's Q3 return", Membership::of(&filed[..1], Some(&leaving), east)),
+            ("live", Membership::of(&filed, Some(&leaving), east)),
+            ("restored", Membership::of(&filed, None, east)),
+        ] {
+            assert_eq!(own(&m).unwrap(), Some(left), "{state}");
+            assert_eq!(ends(&m), left_ends, "{state}");
+            assert!(m.theirs(date!(2026 - 08 - 15)) && !m.theirs(date!(2026 - 08 - 16)), "{state}");
+        }
+        // Restored before the group filed Q3: out of the group from its last filed day until registered again.
+        let early = Membership::of(&filed[..1], None, east);
+        assert_eq!(own(&early).unwrap(), Some((q3.start, q3.end)));
+        // A member since April restored after the group filed Q3, registered again from the first period not filed
+        // (1 October): one run from April, its tax years as before (in another group from that day too).
+        let through_q3 = [filed[0], (q3.start, q3.end, false)];
+        let again = Membership::of(&through_q3, Some(&group("2026-10-01", None)), east);
+        assert_eq!(again.days, [(date!(2026 - 04 - 01), Date::MAX)]);
+        assert_eq!(ends(&again), [cut("2026-03-31", "tax_group_joined")]);
+        assert_eq!(own(&again).unwrap(), None);
+        // Joined on 16 August: its own return has 1 July to 15 August, live or restored once the group filed Q3.
+        let joining = group("2026-08-16", None);
+        let part = [(date!(2026 - 08 - 16), q3.end, false)];
+        for m in [Membership::of(&[], Some(&joining), east), Membership::of(&part, None, east)] {
+            assert_eq!(own(&m).unwrap(), Some((q3.start, date!(2026 - 08 - 15))));
+        }
+        // Joined and left within one period: two pieces, refused.
+        let both = Membership::of(&[], Some(&group("2026-07-10", Some("2026-08-15"))), east);
+        assert!(own(&both).is_err());
+        // The representative's own returns are the group's: all its days its own, live or restored, its years cut alike.
+        let rep_rows = [(date!(2026 - 04 - 01), date!(2026 - 06 - 30), true)];
+        for m in [Membership::of(&rep_rows, Some(&leaving), rep), Membership::of(&rep_rows, None, rep)] {
+            assert_eq!(own(&m).unwrap(), Some((q3.start, q3.end)));
+            assert!(m.days[0].0 == date!(2026 - 04 - 01) && !m.theirs(date!(2026 - 05 - 01)));
+            assert_eq!(ends(&m)[0], cut("2026-03-31", "tax_group_joined"));
+        }
+        // The representative's audit files of the period split where a member joined or left within it.
+        assert_eq!(faf_ranges(&leaving, &q3), [(q3.start, date!(2026 - 08 - 15)), (date!(2026 - 08 - 16), q3.end)]);
+    }
+
+    #[test]
     fn a_day_the_fta_set_splits_the_period() {
         let q3 =
             filings::Period { start: date!(2026 - 07 - 01), end: date!(2026 - 09 - 30), due: date!(2026 - 10 - 28) };
@@ -647,38 +771,10 @@ mod tests {
             fta_set: true,
         };
         let days = |p: Option<filings::Period>| p.map(|p| (p.start, p.end));
-        // Left on 15 August: the group's to the 15th, its own from the 16th.
+        // Left on 15 August: the group's to the 15th.
         let leaving = m("2026-04-01", Some("2026-08-15"));
         assert_eq!(days(leaving.part(&q3)), Some((date!(2026 - 07 - 01), date!(2026 - 08 - 15))));
-        assert_eq!(days(leaving.outside(&q3).unwrap()), Some((date!(2026 - 08 - 16), date!(2026 - 09 - 30))));
-        // Joined on 16 August: its own to the 15th.
-        let joining = m("2026-08-16", None);
-        assert_eq!(days(joining.outside(&q3).unwrap()), Some((date!(2026 - 07 - 01), date!(2026 - 08 - 15))));
-        // The whole period in the group: no own return; none of it: all its own.
-        assert_eq!(days(m("2026-07-01", Some("2026-09-30")).outside(&q3).unwrap()), None);
-        assert_eq!(days(m("2026-10-01", None).outside(&q3).unwrap()), Some((q3.start, q3.end)));
         assert_eq!(m("2026-10-01", None).part(&q3), None);
-        // Joined and left within the period: two pieces, refused.
-        assert!(m("2026-07-10", Some("2026-08-15")).outside(&q3).is_err());
-        // The audit files of the period: the representative's split where a member joined or left within it, the
-        // member's own days.
-        let (rep, east) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let g = Group {
-            representative: rep,
-            trn: "100444444400003".into(),
-            group_id: Uuid::nil(),
-            members: vec![
-                Member { company: rep, ..m("2026-04-01", None) },
-                Member { company: east, ..m("2026-04-01", Some("2026-08-15")) },
-            ],
-        };
-        let days = |a: Date, b: Date| (a, b);
-        assert_eq!(
-            faf_ranges(Some(&g), rep, &q3).unwrap(),
-            [days(q3.start, date!(2026 - 08 - 15)), days(date!(2026 - 08 - 16), q3.end)]
-        );
-        assert_eq!(faf_ranges(Some(&g), east, &q3).unwrap(), [days(date!(2026 - 08 - 16), q3.end)]);
-        assert_eq!(faf_ranges(None, east, &q3).unwrap(), [days(q3.start, q3.end)]);
     }
 
     /// Every way a sale is found to be between members (`internal_new`, issued or booked from the buyer's document),

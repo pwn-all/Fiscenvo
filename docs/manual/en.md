@@ -2124,7 +2124,15 @@ group's or the member's own return is filed first.
 
 A member's backup restored into a new company keeps its books as they were: what the group's approved returns gave it,
 what the group's filed returns deferred until the supplier is verified, and the periods they closed. The restored company is not
-in the group; register it again from the first period not filed yet.
+in the group; register it again from the first period not filed yet. Its days in the group stay what they were, restored
+or registered again: its tax years still end where its membership did, its own return of a period the group reported in
+part holds only its other days (the periods the group reported in full stay the representative's), archiving its
+returns again makes the audit file of the days they reported, and a filed capital asset year in the group keeps its use.
+When the whole group has ended, an error found in one of its returns is corrected by a voluntary disclosure (the
+group has no later return left), which names the group's TRN.
+
+A supplier's e-invoice received after joining for a supply made before (its date of supply is earlier) stays taxable:
+the purchase keeps that date and is recovered as a supply from outside the group.
 
 The group is one taxable person for supplier checks too (FTA Decision 13/2026): what the members bought from a
 supplier while in the group decides whether a purchase from it needs checks, in the group's return and, once that

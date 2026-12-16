@@ -487,6 +487,10 @@ pub struct ExpenseData {
     /// needs a voluntary disclosure, check `input_tax_recovered_late`). Not on credit notes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vat_date: Option<String>,
+    /// The supplier's date of supply, when before its invoice's date (a received e-invoice's tax point date): a VAT
+    /// group membership counts by it (Decree-Law Art. 14; `vat_group::Group::internal_purchase`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supply_date: Option<String>,
     /// A bill: owed from its tax point until its payments settle it, due on this day (docs/PURCHASING.md "Bills").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due_date: Option<String>,
@@ -577,6 +581,7 @@ impl Default for ExpenseData {
             employee_benefit: None,
             received_on: None,
             vat_date: None,
+            supply_date: None,
             due_date: None,
             payments: None,
             supplier_office: None,
@@ -987,10 +992,14 @@ impl ExpenseData {
             &mut self.permit_no,
             &mut self.received_on,
             &mut self.vat_date,
+            &mut self.supply_date,
             &mut self.due_date,
             &mut self.intended_payment_method,
         ] {
             *s = s.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+        }
+        if self.supply_date.as_deref().is_some_and(|d| d == self.date) {
+            self.supply_date = None;
         }
         // Received on its date, or claimed when received: nothing to keep.
         if self.received_on.as_deref().is_some_and(|r| r == self.date) {
@@ -1157,6 +1166,12 @@ impl ExpenseData {
             (Some(_), _) if self.credit_note => e.add("vat_date", "invalid"), // reduced when received (Art. 63(2))
             (Some(None), _) => e.add("vat_date", "invalid_date"),
             (Some(Some(c)), Some(r)) if c < r || days(r, c) > 366 * 5 => e.add("vat_date", "out_of_range"),
+            _ => {}
+        }
+        match (self.supply_date.as_deref().map(v::parse_date), date) {
+            (None, _) => {}
+            (Some(None), _) => e.add("supply_date", "invalid_date"),
+            (Some(Some(s)), Some(d)) if s > d || days(s, d) > 366 * 5 => e.add("supply_date", "out_of_range"),
             _ => {}
         }
         match (self.due_date.as_deref().map(v::parse_date), date) {
@@ -2120,6 +2135,10 @@ pub async fn update(
     let same_supplier =
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
     data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
+    // The date of supply its supplier's e-invoice gave (`supply_date`) stays, while before the invoice's date.
+    if data.supply_date.is_none() {
+        data.supply_date = e.data.supply_date.clone().filter(|d| same_supplier && *d < data.date);
+    }
     // Its checks are recorded on their own (`verification`); its supplier's address is copied again only for another
     // supplier, or another office named (an edit that names none keeps it). Its voucher number stays.
     data.voucher = e.data.voucher.clone();
