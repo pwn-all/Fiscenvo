@@ -843,8 +843,8 @@ impl Money<'_> {
 type Settlement = (Decimal, bool, Option<Uuid>, bool, Option<Decimal>);
 type AmountsAed = (Decimal, Decimal);
 
-/// The document value settled and the money moved, in AED. A new cheque return freezes the
-/// preceding settlement as it was, even if a different payment took the last fils. Reverse the
+/// The document value settled and the money moved, in AED. Freeze each exact settlement
+/// before a later transaction reopens the debt or overpays it. Reverse a returned cheque at the
 /// actual PDC value, reopen the debt at the document rate and book the difference on the return
 /// (IAS 21.28). Older returns keep the previous treatment so closed periods stay put.
 fn settlement_values(
@@ -853,6 +853,7 @@ fn settlement_values(
     gross: Decimal,
     gross_aed: Decimal,
     settled: bool,
+    legacy: usize,
 ) -> Vec<(Decimal, Decimal)> {
     let mut out: Vec<(Decimal, Decimal)> = Vec::new();
     let (mut paid, mut booked) = (Decimal::ZERO, Decimal::ZERO);
@@ -873,7 +874,8 @@ fn settlement_values(
         }
     };
     for (amount, takes_rounding, cheque, returned, rate) in payments {
-        if returned && paid == gross {
+        let current = out.len() >= legacy;
+        if (returned || current) && paid == gross {
             settle(last, gross_aed - booked, &mut out, &mut cheques);
             booked = gross_aed;
         }
@@ -886,7 +888,7 @@ fn settlement_values(
                 *cheques.entry(id).or_default() += money;
             }
         }
-        if takes_rounding {
+        if current || takes_rounding {
             last = Some((out.len(), rate.is_some(), cheque));
         }
         out.push((aed, money));
@@ -911,11 +913,14 @@ fn dated_settlements<'a>(
     rules_from: Option<Date>,
 ) -> Vec<AmountsAed> {
     let mut rows: Vec<_> = payments.enumerate().collect();
-    let current =
-        rules_from.is_none_or(|from| rows.iter().any(|(_, (d, _))| v::parse_date(d).is_some_and(|d| d >= from)));
-    if current {
-        rows.sort_by_key(|(_, (day, _))| *day);
-        if let Some(cut) = cutover {
+    // Existing closed days keep both their original entry order and their rounding rule.
+    let prior = |day: &str| rules_from.is_some_and(|from| v::parse_date(day).is_none_or(|d| d < from));
+    let legacy = rows.iter().filter(|(_, (day, _))| prior(day)).count();
+    if legacy < rows.len() {
+        rows.sort_by_key(|(_, (day, _))| (!prior(day)).then_some(*day));
+        if let Some(cut) = cutover
+            && rows.iter().take(legacy).map(|(_, (_, (amount, ..)))| *amount).sum::<Decimal>() != gross
+        {
             // The opening journal holds round(open × rate). The synthetic settlement of the
             // rest never entered the books, including any rounding from splitting the total.
             let mut open = gross;
@@ -927,15 +932,8 @@ fn dated_settlements<'a>(
             gross_aed += round2(open * fx);
         }
     }
-    let values = settlement_values(
-        rows.iter().map(|&(_, (_, (amount, moves, cheque, returned, rate)))| {
-            (amount, moves || current, cheque, returned, rate)
-        }),
-        fx,
-        gross,
-        gross_aed,
-        settled,
-    );
+    let values =
+        settlement_values(rows.iter().map(|(_, (_, payment))| *payment), fx, gross, gross_aed, settled, legacy);
     let mut out = vec![AmountsAed::default(); rows.len()];
     for ((i, _), value) in rows.into_iter().zip(values) {
         out[i] = value;
@@ -5192,6 +5190,43 @@ mod tests {
     }
 
     #[test]
+    fn a_later_overpayment_keeps_the_clearing_event_rounding() {
+        let payment = (d("1"), true, None, false, None);
+        // Entered out of order. An already closed January keeps the old allocation, including
+        // which day took the last fils. A new January puts it on the date of settlement.
+        let rows = [("2027-01-03", payment), ("2027-01-02", payment), ("2027-02-01", payment)];
+        for from in [None, Some(day("2027-02-01"))] {
+            let at = |n| dated_settlements(rows.into_iter().take(n), d("3.6725"), d("2"), d("7.35"), true, None, from);
+            let jan = at(2);
+            assert_eq!(jan[usize::from(from.is_some())], (d("3.68"), d("3.68")));
+            let feb = at(3);
+            assert_eq!(feb[..2], jan);
+            assert_eq!(feb[2], (d("3.67"), d("3.67")));
+        }
+    }
+
+    #[test]
+    fn an_opening_balance_cleared_before_the_cutoff_keeps_its_booked_amount() {
+        let payment = (d("1"), true, None, false, None);
+        let rows = [("2026-12-31", payment), ("2027-01-03", payment), ("2027-02-01", payment)];
+        let at = |n, from| {
+            dated_settlements(
+                rows.into_iter().take(n),
+                d("3.6725"),
+                d("2"),
+                d("7.35"),
+                true,
+                Some(day("2026-12-31")),
+                from,
+            )
+        };
+        for (from, jan) in [(None, d("3.67")), (Some(day("2027-02-01")), d("3.68"))] {
+            assert_eq!(at(2, from)[1], (jan, jan));
+            assert_eq!(at(3, from)[1], (jan, jan));
+        }
+    }
+
+    #[test]
     fn returned_cheque_rounding_replacement_and_history() {
         let id = Uuid::new_v4();
         let values = |marked, replace| {
@@ -5203,7 +5238,7 @@ mod tests {
             if replace {
                 rows.push((d("1.05"), true, None, false, None));
             }
-            settlement_values(rows.into_iter(), d("3.6725"), d("2.10"), d("7.71"), replace)
+            settlement_values(rows.into_iter(), d("3.6725"), d("2.10"), d("7.71"), replace, usize::MAX)
         };
         assert_eq!(values(false, false)[1], (d("3.86"), d("3.86")));
         let after = values(true, false);

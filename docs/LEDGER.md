@@ -230,6 +230,11 @@ settled; a supplier credit note applied to a bill (by hand or set off in a payme
 applied credit books nothing. Payments recorded before rates were kept have none and post at
 the document's rate as before.
 
+The payment or credit application that clears the balance takes the remaining fils. A later
+overpayment leaves that allocation in place. For imported invoices the balance starts at its
+actual AED opening amount. Settlements already posted in closed or approved periods when this
+rule was introduced keep their original amounts.
+
 **Revaluation runs** (`POST /ledger/fx-revaluations`, Accounting → Settings → Exchange revaluation) restate, at the end
 of a day, what the books hold in other currencies (IAS 21.23 monetary items): what invoices and credit notes leave open
 in 1100 that day (less payments and refunds, and what is written off as a bad debt and not recovered) with the
