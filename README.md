@@ -225,7 +225,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   the incoming e-invoices, with the sender, an allow-list of senders, and PDFs with active content refused
   ([details](docs/PURCHASING.md#bills-by-email)).
 - **Employee expense claims**: staff photograph out-of-pocket receipts on their phone and submit a claim;
-  an admin or the owner approves or rejects it. Input VAT is recovered only with a valid tax invoice, and
+  an admin or the owner reviews repeated supplier documents before approving it or rejects the claim.
+  Input VAT is recovered only with a valid tax invoice, and
   the claim is reimbursed by a matched bank payment or with the payroll, outside the WPS file
   ([details](docs/EXPENSE-CLAIMS.md)).
 - A **document inbox**: upload photos (straight from the phone camera) or PDFs of receipts and supplier

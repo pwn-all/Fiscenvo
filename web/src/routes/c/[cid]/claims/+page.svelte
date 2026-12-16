@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { del, get, post, put } from '#lib/api.ts';
+	import { ApiError, del, get, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -94,7 +94,30 @@
 		});
 	const saveTitle = () => current && title !== current.title && run(() => put<Claim>(`${base}/${current!.id}`, { title }), t('ecl.saved_toast'));
 	const submit = () => current && run(() => post<Claim>(`${base}/${current!.id}/submit`), t('ecl.submitted_toast'));
-	const approve = () => current && run(() => post<Claim>(`${base}/${current!.id}/approve`, {}), t('ecl.approved_toast'));
+	function approve() {
+		const claim = current;
+		if (!claim) return;
+		const path = `${base}/${claim.id}/approve`;
+		return run(async () => {
+			let approved: Claim;
+			try {
+				approved = await post<Claim>(path, {});
+			} catch (e) {
+				if (!(e instanceof ApiError && e.error === 'duplicate' && Array.isArray(e.data.duplicates))) throw e;
+				const allow_duplicates: string[] = [];
+				for (const id of e.data.duplicates) {
+					const r = claim.receipts.find((r) => r.id === id);
+					if (!r) throw e;
+					const body = `${r.supplier_name} · ${r.document_number} · ${money(r.amount, r.currency)}. ${t('ecl.duplicate_receipt')}`;
+					if (!(await ask({ title: t('exp.duplicate_title'), body, confirm: t('exp.duplicate_confirm') }))) return;
+					allow_duplicates.push(r.id);
+				}
+				approved = await post<Claim>(path, { allow_duplicates });
+			}
+			toast(t('ecl.approved_toast'));
+			return approved;
+		});
+	}
 
 	async function remove() {
 		if (!current || !(await ask({ title: t('ecl.delete_title'), body: t('ecl.delete_body'), confirm: t('common.delete'), danger: true }))) return;

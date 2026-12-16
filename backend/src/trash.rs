@@ -244,10 +244,17 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
     Ok(Json(out.into_iter().map(|(_, v)| v).collect()))
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct RestoreIn {
+    allow_duplicate: bool,
+}
+
 pub async fn restore(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, kind, id)): Path<(Uuid, String, Uuid)>,
+    crate::validate::InputOr(req): crate::validate::InputOr<RestoreIn>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let (_, restore) = sql(&kind)?;
@@ -274,7 +281,16 @@ pub async fn restore(
     }
     let mut tx = ctx.begin(&st.db).await?;
     if kind == "expense" {
+        // As on an edit, serialize document checks before taking the expense row lock.
+        let all =
+            if req.allow_duplicate { Vec::new() } else { crate::expenses::documents_locked(&mut tx, &ctx).await? };
         let e = crate::expenses::load_locked(&mut tx, &ctx, id, true).await?;
+        if crate::expenses::recorded_purchase(&all, &e.data, Some(id)).is_some() {
+            return Err(AppError::conflict(
+                "duplicate",
+                "A purchase with this supplier and document number is already recorded",
+            ));
+        }
         crate::expenses::ensure_open(&st, &ctx, &e.data, e.imported).await?;
         crate::ledger::hold_lease(&mut tx, &ctx, &e.data).await?;
     }

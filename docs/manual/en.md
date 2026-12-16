@@ -1329,7 +1329,10 @@ are missing.
 **Duplicates.** If a purchase with the same document number from the same supplier (the same TRN, or
 the same name when either has no TRN) is already recorded, Fiscenvo asks before saving: **Already
 recorded?** Choose **Record anyway** only if it is a different document, for example when a supplier
-restarted its numbering in a new year. The same check applies to receipts saved from **Documents**, to
+restarted its numbering in a new year. You also see this warning when entering a bank purchase or
+restoring an expense from Trash. When approving a claim, check each flagged receipt against purchases and
+earlier receipts on the claim. Cancel and reject the claim if the employee included the same receipt twice.
+The same check applies to receipts saved from **Documents**, to
 received e-invoices and to purchases imported from a CSV file (**Settings → Import / Export**): **Check**
 lists such rows under **Possible duplicates**, with the date of the purchase already recorded or the
 earlier line of the file, and only the rows you tick are imported.

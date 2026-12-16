@@ -303,6 +303,75 @@ async fn closing_the_books_and_writes_do_not_interleave() {
 }
 
 #[tokio::test]
+async fn claim_duplicates_need_confirmation_for_each_receipt() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let purchases = format!("{base}/expenses");
+    let claims = format!("{base}/claims");
+    let trn = "100111222333003";
+    b.ok("POST", &purchases, Some(expense("2026-03-01", "DEWA", Some(trn), Some("D-1")))).await;
+    let claim = b.ok("POST", &claims, Some(json!({}))).await;
+    let path = format!("{claims}/{}", id(&claim));
+    for n in ["D-2", "d-2", " d-1 "] {
+        let receipt = json!({ "date": "2026-03-01", "supplier_name": "Dubai Electricity", "supplier_trn": trn,
+            "document_number": n, "amount": "105", "vat_amount": "5", "vat_document": "full", "category": "office" });
+        b.ok("POST", &format!("{path}/receipts"), Some(receipt)).await;
+    }
+    let c = b.ok("POST", &format!("{path}/submit"), None).await;
+    let approve = format!("{path}/approve");
+    let (status, err) = b.call("POST", &approve, Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("duplicate")));
+    let ids = &err["duplicates"];
+    assert_eq!(ids.as_array().unwrap().len(), 2);
+    assert!(ids.as_array().unwrap().contains(&c["receipts"][2]["id"]));
+    assert_eq!(b.ok("GET", &purchases, None).await.as_array().unwrap().len(), 1);
+    let partial = json!({ "allow_duplicates": [ids[0]] });
+    assert_eq!(b.call("POST", &approve, Some(partial)).await.0, StatusCode::CONFLICT);
+    let done = b.ok("POST", &approve, Some(json!({ "allow_duplicates": ids }))).await;
+    assert_eq!(done["status"], "approved");
+    assert_eq!(b.ok("GET", &purchases, None).await.as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn bank_purchases_need_duplicate_confirmation() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let accounts = format!("{base}/bank/accounts");
+    let account = b.ok("POST", &accounts, Some(json!({ "name": "Main" }))).await;
+    let entries = format!("{accounts}/{}/entries", id(&account));
+    let purchases = format!("{base}/expenses");
+    let mut bill = expense("2026-03-01", "DEWA", Some("100111222333003"), Some("D-1"));
+    b.ok("POST", &purchases, Some(bill.clone())).await;
+    let line = json!({ "date": "2026-03-01", "amount": "-105", "description": "Power" });
+    let t = b.ok("POST", &entries, Some(line.clone())).await;
+    let to_expense = format!("{base}/bank/transactions/{}/expense", id(&t));
+    let dup = (StatusCode::CONFLICT, Some("duplicate".to_owned()));
+    assert_eq!(code(b.call("POST", &to_expense, Some(bill.clone())).await), dup);
+    let mut entry = line;
+    entry["expense"] = bill.clone();
+    assert_eq!(code(b.call("POST", &entries, Some(entry.clone())).await), dup);
+    assert_eq!(b.ok("GET", &purchases, None).await.as_array().unwrap().len(), 1);
+    bill["allow_duplicate"] = json!(true);
+    b.ok("POST", &to_expense, Some(bill.clone())).await;
+    entry["expense"] = bill;
+    b.ok("POST", &entries, Some(entry)).await;
+    assert_eq!(b.ok("GET", &purchases, None).await.as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn restoring_a_purchase_checks_its_document_again() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let url = format!("{base}/expenses");
+    let doc = expense("2026-03-01", "DEWA", Some("100111222333003"), Some("D-1"));
+    let first = id(&b.ok("POST", &url, Some(doc.clone())).await);
+    b.ok("DELETE", &format!("{url}/{first}"), None).await;
+    b.ok("POST", &url, Some(doc)).await;
+    let restore = format!("{base}/trash/expense/{first}/restore");
+    assert_eq!(code(b.call("POST", &restore, None).await), (StatusCode::CONFLICT, Some("duplicate".into())));
+    assert_eq!(b.ok("GET", &url, None).await.as_array().unwrap().len(), 1);
+    b.ok("POST", &restore, Some(json!({ "allow_duplicate": true }))).await;
+    assert_eq!(b.ok("GET", &url, None).await.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn duplicate_purchases_need_a_confirmation() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
     let url = format!("{base}/expenses");

@@ -750,6 +750,7 @@ async fn submit(
 #[serde(default)]
 struct DecisionIn {
     comment: Option<String>,
+    allow_duplicates: Vec<Uuid>,
 }
 
 /// The claim an approver decides on now: submitted, and not their own (unless they are the owner).
@@ -798,8 +799,9 @@ async fn approve(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<DecisionIn>,
-) -> AppResult<Json<Value>> {
+    Input(mut req): Input<DecisionIn>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let confirmed = std::mem::take(&mut req.allow_duplicates);
     let comment = comment_of(req);
     let mut c = decidable(&st, &ctx, id, true, &comment).await?;
     let registered = registered(&st, &ctx).await?;
@@ -820,6 +822,29 @@ async fn approve(
     c.doc.decision = Some(decision(&ctx, true, comment.clone()));
     c.status = "approved".into();
     let mut tx = ctx.begin(&st.db).await?;
+    if booked.iter().any(|(_, d, _)| d.document_number.is_some()) {
+        // Check the whole claim on one read of the company's sealed purchases, including earlier
+        // receipts in this approval. Only receipt IDs from this claim go back to the approver.
+        let all = expenses::documents_locked(&mut tx, &ctx).await?;
+        let mut duplicates = Vec::new();
+        for (i, (rid, data, _)) in booked.iter().enumerate() {
+            if data.document_number.is_some()
+                && !confirmed.contains(rid)
+                && (expenses::recorded_purchase(&all, data, None).is_some()
+                    || booked[..i].iter().any(|(_, prior, _)| expenses::same_purchase(data, prior)))
+            {
+                duplicates.push(*rid);
+            }
+        }
+        if !duplicates.is_empty() {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "duplicate",
+                "message": "Confirm each repeated supplier document before approving the claim",
+                "duplicates": duplicates })),
+            ));
+        }
+    }
     save(&mut tx, &ctx, &c, "submitted").await?;
     let mut expenses = Vec::new();
     for (rid, data, date) in booked {
@@ -849,7 +874,7 @@ async fn approve(
         expenses::inserted(&st, &ctx, e).await;
     }
     notify_decided(&st, &ctx, &c, true, comment.as_deref()).await;
-    reply(&st, &ctx, id).await
+    Ok((StatusCode::OK, reply(&st, &ctx, id).await?))
 }
 
 async fn reject(

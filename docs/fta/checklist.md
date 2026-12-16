@@ -233,6 +233,8 @@ was processed)?"**
   have one, otherwise by name. The date does not matter, so a number repeated a year later is caught too;
   a supplier that really restarts its numbering is recorded only after the user confirms it in a dialog
   (`allow_duplicate`). Billing a purchase order with a supplier invoice number runs the same check and dialog.
+  Bank entry and restoring an expense from Trash use that check too. An approver must confirm each
+  repeated receipt in an employee claim, including a match with another receipt in that claim.
   CSV imports apply the same rule and import a flagged row only once the user ticks it
   (`allow_duplicates`); a restore keeps every purchase of the backup; bank statement lines already imported
   are skipped.

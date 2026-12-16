@@ -1485,7 +1485,10 @@ bidirectional controls) aside, so a bill typed again in another form is still ca
 supplier or the number. Send `allow_duplicate: true` once the user confirmed it is a different document
 (a supplier that restarted its numbering); it is not stored. Received e-invoices use the same rule
 (`POST /inbound/:id/convert`, `allow_duplicate`) and so do imports (`POST /import/expenses`: the preview lists
-the rows in `duplicates`, `allow_duplicates` imports the confirmed ones). Expenses without a document number are never checked.
+the rows in `duplicates`, `allow_duplicates` imports the confirmed ones). The same check applies when creating
+an expense from a bank line or with a manual bank entry, restoring an expense from Trash (optional body
+`{ allow_duplicate: true }`), and [approving employee claims](EXPENSE-CLAIMS.md) (confirm individual
+receipt IDs with `allow_duplicates`). Expenses without a document number are never checked.
 
 **Concurrent edits.** `PUT /expenses/:id` with the `updated_at` the expense was read with is refused with
 `409 expense_changed` when someone changed it since; without it the version the request itself read is

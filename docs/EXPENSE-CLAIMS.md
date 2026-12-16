@@ -216,7 +216,7 @@ All under `/api/companies/:cid/claims`. A claim not visible to the member answer
 | GET | `/claims/:id/receipts/:rid/file` | any | The receipt photo or PDF (after approval, the expense's attachment) |
 | POST | `/claims/extract` | viewer | `{ file }` → the expense reader's `{ suggestion, confidence, notes }` (AI on) |
 | POST | `/claims/:id/submit` | claimant | draft or rejected → submitted |
-| POST | `/claims/:id/approve` | admin | `{ comment? }`; books the expenses |
+| POST | `/claims/:id/approve` | admin | `{ comment?, allow_duplicates?: uuid[] }` books all receipts together. On `409 duplicate`, `duplicates` lists receipt IDs matching a recorded purchase or a preceding receipt. Include only IDs the approver confirms as separate documents (FTA checklist 2.17, VAT Decree-Law Art. 55). |
 | POST | `/claims/:id/reject` | admin | `{ comment }` (required) |
 | PUT | `/claims/:id/payroll` | admin | `{ run_id, employee_id }`, or `{ run_id: null }` to take it out |
 

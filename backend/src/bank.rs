@@ -1187,7 +1187,7 @@ pub(crate) async fn book_fees(
             draft.recoverable_percent = Decimal::ZERO; // Decree-Law Art. 55(1)(a): no tax invoice, no recovery
         }
         draft.supplier_country = country.into();
-        match expense_for_line(st, ctx, &mut t, draft, Some("rule")).await {
+        match expense_for_line(st, ctx, &mut t, draft, Some("rule"), false).await {
             Ok((_, created)) => n += usize::from(created),
             Err(e) => tracing::warn!("bank: fee line {} of a clearing account not booked: {e:?}", t.id),
         }
@@ -4684,6 +4684,7 @@ async fn expense_for_line(
     t: &mut Tx,
     mut data: ExpenseData,
     by: Option<&str>,
+    allow_duplicate: bool,
 ) -> AppResult<(expenses::StoredExpense, bool)> {
     ctx.require(Role::Accountant)?;
     need_areas(ctx, ["expense"])?;
@@ -4747,7 +4748,7 @@ async fn expense_for_line(
         ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "expense_id": id, "by": by })).await;
         return Ok((e, false));
     }
-    let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None, true).await?;
+    let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None, allow_duplicate).await?;
     // Insertion applies the approval policy and can turn a future payment into an unpaid bill.
     // Roll back both writes unless this purchase itself pays the line.
     if e.is_bill() || !books_on_bank(&e) || e.data.paid_date() != Some(t.date) {
@@ -4883,7 +4884,9 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
         (_, lines, ..) if !lines.is_empty() => {
             categorise_tx(st, ctx, &mut t, lines, req.note, None, req.einvoice_reason, None, true).await
         }
-        (_, _, Some(expense), ..) => expense_for_line(st, ctx, &mut t, expense.data, None).await.map(|_| ()),
+        (_, _, Some(expense), ..) => {
+            expense_for_line(st, ctx, &mut t, expense.data, None, expense.allow_duplicate).await.map(|_| ())
+        }
         (_, _, _, Some(code), _) => {
             categorise_tx(st, ctx, &mut t, one(&code, None), req.note, None, None, None, false).await
         }
@@ -5029,7 +5032,7 @@ async fn match_facility(
             }
             crate::facilities::Plan::Charge { supplier, treatment } => {
                 let draft = expense_draft(t, a, &supplier, "bank_charges", &treatment);
-                expense_for_line(st, ctx, t, draft, by).await.map(|_| ())
+                expense_for_line(st, ctx, t, draft, by, false).await.map(|_| ())
             }
         }
     }
@@ -5166,7 +5169,7 @@ async fn create_expense(
     if req.pay_later {
         return Err(AppError::field("pay_later", "bank_payment_required"));
     }
-    let (e, _) = expense_for_line(&st, &ctx, &mut t, req.data, None).await?;
+    let (e, _) = expense_for_line(&st, &ctx, &mut t, req.data, None, req.allow_duplicate).await?;
     Ok(Json(json!({ "transaction": tx_json(&t), "expense": expenses::to_json_for(&st, &ctx, &e).await? })))
 }
 
@@ -5669,7 +5672,7 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
                         (draft.supplier_trn, draft.supplier_country) = (p.data.trn.clone(), p.data.country.clone());
                     }
                     t.data.rule_id = Some(*rid);
-                    expense_for_line(st, ctx, t, draft, Some("rule"))
+                    expense_for_line(st, ctx, t, draft, Some("rule"), false)
                         .await
                         .map(|(_, created)| expenses_made += usize::from(created))
                 }

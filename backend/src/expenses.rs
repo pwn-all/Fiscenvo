@@ -1673,6 +1673,14 @@ fn document_of(d: &ExpenseData) -> (Option<&str>, &str, Option<&str>) {
     (d.supplier_trn.as_deref(), &d.supplier_name, d.document_number.as_deref())
 }
 
+pub(crate) fn same_purchase(a: &ExpenseData, b: &ExpenseData) -> bool {
+    same_document(document_of(a), document_of(b))
+}
+
+pub(crate) fn recorded_purchase(all: &[StoredExpense], d: &ExpenseData, except: Option<Uuid>) -> Option<Uuid> {
+    all.iter().find(|e| Some(e.id) != except && e.data.reversal.is_none() && same_purchase(d, &e.data)).map(|e| e.id)
+}
+
 /// `409 duplicate` when a purchase not in the trash (pending and rejected ones too) already records the
 /// same supplier document as `d`; `except` is the expense being edited. A supplier that restarts its
 /// numbering every year repeats a number: the user confirms such a purchase (`allow_duplicate`). Run in the
@@ -1690,11 +1698,10 @@ async fn ensure_not_recorded(
         return Ok(());
     }
     let all = documents_locked(tx, ctx).await?;
-    let recorded = |e: &&StoredExpense| Some(e.id) != except && e.data.reversal.is_none();
-    if let Some(e) = all.iter().filter(recorded).find(|e| same_document(document_of(d), document_of(&e.data))) {
+    if let Some(id) = recorded_purchase(&all, d, except) {
         return Err(AppError::conflict(
             "duplicate",
-            format!("A purchase with this supplier and document number is already recorded: {}", e.id),
+            format!("A purchase with this supplier and document number is already recorded: {id}"),
         ));
     }
     Ok(())
