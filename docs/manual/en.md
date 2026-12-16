@@ -1635,7 +1635,8 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   **Inventory → Landed costs**, choose the purchase, the receipts it relates to and how to share it (by quantity,
   value or weight), check the preview and save. On its date the cost moves from the purchase into the stock
   value of the received goods still held; the share of those already sold goes to cost of sales. Recoverable
-  VAT, import VAT included, is never added. To lower that purchase's cost later, cancel the landed cost first.
+  VAT, import VAT included, is never added. Manual receipts and landed costs share the available cost in the
+  first line's account and dimensions. An edit must still cover every linked receipt and landed cost.
 - **Kits and assembly.** Give an item **components**. Without stock tracking it is a kit: selling it takes its
   components out of stock. With stock tracking it is assembled: an **assembly order** consumes the components
   and adds the finished goods at their cost plus any labour you enter; a disassembly does the reverse.

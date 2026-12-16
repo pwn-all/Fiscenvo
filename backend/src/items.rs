@@ -594,10 +594,6 @@ impl MovementData {
         self.receipt_bills.clone()
     }
 
-    pub(crate) fn allocated(&self, expense_id: Uuid) -> Decimal {
-        self.shares().iter().filter(|b| b.expense_id == expense_id).map(|b| b.amount).sum()
-    }
-
     fn validate(&mut self) -> AppResult<()> {
         let mut e = Errors::default();
         if !MOVEMENT_KINDS.contains(&self.kind.as_str()) {
@@ -1669,7 +1665,9 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: Mo
     } else {
         resolve_lots(st, ctx, &mut tx, item, &mut m, "lots").await?;
     }
-    if m.expense_id.is_some() {
+    if let Some(expense) = m.expense_id {
+        let amount = round2(m.quantity * m.unit_cost.unwrap_or_default());
+        crate::assembly::reserve_cost(st, ctx, &mut tx, expense, amount, "expense_id").await?;
         // Store new manual links the same way as purchase-order allocations.
         m.receipt_bills = m.shares();
         m.expense_id = None;

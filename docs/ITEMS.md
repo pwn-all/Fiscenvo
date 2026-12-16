@@ -100,7 +100,7 @@ type Item = ItemData & { id; created_at; updated_at;
            lots: { location_id; bin: string | null; lot: string | null; quantity; expiry: string | null }[] } | null };
 type MovementData = { kind: 'opening' | 'receipt' | 'adjustment' | 'move' | 'value'; date: 'YYYY-MM-DD'; quantity: string;
   unit_cost?: string;           // AED, required for opening and receipts
-  expense_id?: string;          // receipts: the purchase it came with
+  expense_id?: string;          // receipt only, limited to the remaining purchase cost
   reason?: string;              // required for adjustments and value changes
   value?: string;               // signed AED change with kind value and quantity 0
   supplier_excise_declaration?: { per_unit: string; file: string }; // duty-paid receipts and opening stock
@@ -228,6 +228,11 @@ Each payment takes the change in the cumulative share, rounded to fils. The fina
 A cheque counts on bank clearance and undoing a payment removes its share. Existing links already cleared
 in full under the earlier cash method keep that posting. See Ministerial Decision 114/2023 Arts. 1–2 on
 cash accounting and eligibility.
+
+A manual receipt linked with `expense_id` and a landed cost share one limit. Both draw on the posted cost
+in the first purchase line's account and dimensions. The server checks availability under a purchase lock.
+A receipt over that limit returns `422 expense_id: out_of_range`. A purchase edit that would leave existing
+allocations uncovered returns `409 landed_cost`.
 
 ## Locations
 

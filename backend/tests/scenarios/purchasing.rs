@@ -170,6 +170,43 @@ async fn stock_clears_the_purchase_line_that_received_the_goods() {
 }
 
 #[tokio::test]
+async fn a_purchase_cost_is_available_for_stock_only_once() {
+    let Some(mut co) = Co::start("Aida", profile("Manual Trading LLC", "تجارة يدوية", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let mut other = co.member("Nour", "accountant", None).await;
+    let u = &mut co.owner;
+    let item = u
+        .post(
+            &format!("{base}/items"),
+            json!({"name":"Gears","item_type":"G","unit_code":"H87","price":"25","track_stock":true}),
+        )
+        .await;
+    let path = format!("{base}/items/{}/movements", id(&item));
+    let body = |amount: &str| {
+        json!({"date":"2026-03-03","supplier_name":"Parts Trading","description":"Gears","category":"cost_of_sales",
+        "currency":"AED","net_amount":amount,"vat_amount":"0","treatment":"out_of_scope"})
+    };
+    let bill = u.post(&format!("{base}/expenses"), body("1000")).await;
+    let receipt =
+        json!({"kind":"receipt","date":"2026-03-03","quantity":"100","unit_cost":"10","expense_id":bill["id"]});
+    let (a, b) = tokio::join!(u.call("POST", &path, Some(receipt.clone())), other.call("POST", &path, Some(receipt)));
+    let mut codes = [a.0.as_u16(), b.0.as_u16()];
+    codes.sort();
+    assert_eq!(codes, [201, 422], "only one receipt can consume this cost");
+    let edit = format!("{base}/expenses/{}", id(&bill));
+    for amount in ["500", "999.99"] {
+        let err = u.fails(axum::http::StatusCode::CONFLICT, "PUT", &edit, Some(body(amount))).await;
+        assert_eq!(err["error"], "landed_cost");
+    }
+    u.put(&edit, body("1000")).await;
+    let t = check_books(u, &base, "2026-03-31", "one receipt", Expect::default()).await;
+    assert_eq!((t.get("5000"), t.get("1200")), (dec("0"), dec("1000")));
+}
+
+#[tokio::test]
 async fn order_billed_in_parts_with_matching_and_approvals() {
     let Some(mut co) =
         Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
