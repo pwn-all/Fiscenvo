@@ -486,6 +486,13 @@ pub(crate) fn delivery(s: &Stored) -> Option<&str> {
     code.filter(|e| EMIRATE_BOXES.iter().any(|(_, code)| code == e))
 }
 
+/// Art. 72 and VATP033. A qualifying online sale goes to its destination. A missing destination
+/// keeps the establishment fallback and is flagged separately in the return.
+pub(crate) fn reporting_emirate<'a>(s: &'a Stored, establishment: Option<&'a str>, split: bool) -> &'a str {
+    let digital = split && s.doc.input.flag(crate::pint_ae::FLAG_ECOMMERCE);
+    digital.then(|| delivery(s)).flatten().or(s.doc.input.emirate.as_deref()).or(establishment).unwrap_or("DXB")
+}
+
 /// Whether the VAT period containing a sale uses destination reporting (VATP033).
 pub(crate) async fn ecommerce_dates(st: &AppState, ctx: &CompanyCtx) -> AppResult<impl Fn(Date) -> bool + use<>> {
     let cal = settings(&st.db, ctx.id).await?;
@@ -1383,14 +1390,13 @@ fn vat_figures(
         // Box 1a-1g of the emirate of the establishment that made the supply (Executive Regulation Art. 72(2));
         // documents issued before it was recorded, the company's.
         let digital = split && s.doc.input.flag(crate::pint_ae::FLAG_ECOMMERCE);
-        let destination = if digital { delivery(s) } else { None };
-        let box1 = emirate_box(destination.or(s.doc.input.emirate.as_deref()).or(profile.address.emirate.as_deref()));
+        let box1 = emirate_box(Some(reporting_emirate(s, profile.address.emirate.as_deref(), split)));
         let fx = s.doc.fx();
         let t = s.doc.totals();
         for b in t.breakdown {
             let (amount, vat) = (sign(s) * round2(b.taxable * fx), sign(s) * round2(b.tax * fx));
             if digital && matches!(b.category.as_str(), "S" | "N") {
-                if destination.is_none() && missing.last() != Some(&s.id.to_string()) {
+                if delivery(s).is_none() && missing.last() != Some(&s.id.to_string()) {
                     missing.push(s.id.to_string())
                 }
                 let row = online.entry(box1).or_insert((zero(), zero(), zero()));

@@ -4297,7 +4297,8 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
     let categories = calc::CATEGORIES.into_iter().chain([calc::MARGIN]);
     let mut rows: Vec<(String, Option<Decimal>, Decimal, Decimal, u32)> =
         categories.map(|c| (c.to_string(), calc::display_rate(c), zero, zero, 0)).collect();
-    // Box 1 by the emirate of the establishment that made the supply, as the return splits it.
+    // A summary may span the start or end of the destination reporting window.
+    let split = crate::filings::ecommerce_dates(&st, &ctx).await?;
     let mut box1: std::collections::BTreeMap<String, (Decimal, Decimal)> = Default::default();
     // The documents of the VAT return (VAT 201), by their tax point: the date of supply when given.
     for s in load_all(&st, &ctx).await?.iter().filter(|s| s.issued() && crate::filings::in_returns(s)) {
@@ -4316,9 +4317,8 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
                 (row.2, row.3, row.4) = (row.2 + base, row.3 + vat, row.4 + 1);
             }
             if b.category == "S" || b.category == calc::MARGIN {
-                let emirate =
-                    s.doc.input.emirate.clone().or_else(|| profile.address.emirate.clone()).unwrap_or_default();
-                let e = box1.entry(emirate).or_insert((zero, zero));
+                let emirate = crate::filings::reporting_emirate(s, profile.address.emirate.as_deref(), split(date));
+                let e = box1.entry(emirate.to_string()).or_insert((zero, zero));
                 (e.0, e.1) = (e.0 + base, e.1 + vat);
             }
         }

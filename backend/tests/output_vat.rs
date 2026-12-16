@@ -980,3 +980,18 @@ async fn marketplace_sales_and_refunds_are_grouped_by_destination() {
     assert_eq!(split(&vat["vat"], "1a_online"), (json!("200.00"), json!("10.00")));
     assert_eq!(vat_box(&vat, "1b").0, "0.00");
 }
+
+#[tokio::test]
+async fn vat_summary_uses_the_returns_delivery_emirate() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    ecommerce(&mut b, &base).await;
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut body = invoice(&buyer, "2026-01-10", json!([line("Delivery", "S", "100", "S")]));
+    body["transaction_flags"] = json!("00000010");
+    body["delivery"] = json!({"address":{"country":"AE","emirate":"SHJ","city":"Sharjah","street":"Al Wahda"}});
+    issued(&mut b, &base, body).await;
+    let vat = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    let summary = b.ok("GET", &format!("{base}/reports/vat?from=2026-01-01&to=2026-03-31"), None).await;
+    let (amount, vat) = split(&vat["vat"], "1c_online");
+    assert_eq!(summary["boxes"]["box1_by_emirate"], json!([{"emirate":"SHJ","taxable":amount,"vat":vat}]));
+}

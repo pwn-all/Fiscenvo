@@ -402,7 +402,7 @@ Art. 72(2), whose records must prove it). Each invoice records that emirate (`em
 - it is frozen on issue: moving a location to another emirate later leaves what it sold where it was;
 - invoices issued before 13 December 2026 have none and count in the company's emirate, as before.
 
-The VAT summary report lists box 1 by emirate too. The FTA Audit File has no column for it (its `Country`
+The VAT summary report applies the same destination rule as box 1 for each supply’s VAT period. The FTA Audit File has no column for it (its `Country`
 column is the destination of exported goods), so it does not carry the emirate; its totals still reconcile
 with box 1 as a whole.
 

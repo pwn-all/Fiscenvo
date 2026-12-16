@@ -2146,7 +2146,8 @@ seller's margin out of profit until the goods are resold outside the group.
 open **Settings → Tax & filing → Input VAT recovery** and, in the first step, add that year: the date it was passed,
 the amount and the Qualifying Registrant confirmation. For the next two years your e-commerce invoices are reported
 in the emirate of the delivery address, and each emirate's box shows e-commerce and other supplies separately. Check
-**E-commerce invoices without a UAE delivery emirate** before you approve.
+**E-commerce invoices without a UAE delivery emirate** before you approve. The VAT summary also uses the delivery
+emirate for sales in these reporting periods.
 
 **Stockpiling (EX203D) and sugar reports.** When an excise rate rises, open that month's excise return, add each
 product you held under **Stockpiling (EX203D)** with the excise tax already paid per unit, any units to exclude and

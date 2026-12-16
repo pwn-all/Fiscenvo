@@ -1262,7 +1262,7 @@ out_of_range` when `to` is before `from`)
   rows: { category: TaxCategory; rate: string | null; taxable_aed: string; tax_aed: string; documents: number }[];
   totals: { taxable_aed: string; tax_aed: string };
   boxes: { box1_standard: { taxable: string; vat: string };   // all emirates together
-           box1_by_emirate: { emirate: Emirate; taxable: string; vat: string }[]; // as boxes 1a–1g split it
+           box1_by_emirate: { emirate: Emirate; taxable: string; vat: string }[]; // includes qualifying e-commerce by delivery emirate for each VAT period
            box4_zero: string; box5_exempt: string; out_of_scope: string; reverse_charge: string } }
 ```
 
