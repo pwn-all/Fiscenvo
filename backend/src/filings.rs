@@ -2292,6 +2292,27 @@ pub(crate) async fn ct_disclosed(
         .collect())
 }
 
+/// CT Law Art. 37(1), (4). Insert a migrated balance once, at the first period
+/// after it arose. An actual loss from that same period takes precedence over an
+/// opening balance. An early snapshot may itself contain a future opening loss.
+fn bring_losses_forward(
+    losses: &mut Vec<corporate_tax::LossBlock>,
+    profile: &corporate_tax::Profile,
+    previous: Option<Date>,
+    start: Date,
+) {
+    losses.retain(|b| b.origin_end < start);
+    let known = losses.len();
+    for block in &profile.opening_losses {
+        if block.origin_end < start
+            && previous.is_none_or(|d| d <= block.origin_end)
+            && !losses[..known].iter().any(|b| b.origin_end == block.origin_end)
+        {
+            losses.push(block.clone());
+        }
+    }
+}
+
 /// `ct_carried_in` from the disclosures' figures `corrected` (`ct_disclosed`, with one not submitted yet among them).
 pub(crate) async fn ct_carried_with(
     st: &AppState,
@@ -2304,6 +2325,7 @@ pub(crate) async fn ct_carried_with(
     };
     let s = require_settings(st, ctx).await?;
     let mut q = ct_period(&s, first);
+    let profile = corporate_tax::load_profile(st, ctx).await?;
     let prior_high = corrected
         .range(..start)
         .filter_map(|(_, f)| ct_result(f))
@@ -2311,11 +2333,11 @@ pub(crate) async fn ct_carried_with(
     let mut carried =
         crate::disclosures::Carried { losses: r.losses_after, rd: r.rd_after, interest: r.interest_after, prior_high };
     while let Some(next) = q.end.next_day().filter(|d| *d < start) {
+        bring_losses_forward(&mut carried.losses, &profile, Some(q.start), next);
         q = ct_period(&s, next);
         let past = load(st, ctx, "ct", q).await?;
         let figures = corrected.get(&q.start).or(carried_from(&past));
         let Some(r) = figures.and_then(ct_result) else {
-            let profile = corporate_tax::load_profile(st, ctx).await?;
             let books = ledger::Books::load(st, ctx).await?;
             let rd_projects: Vec<Uuid> = crate::projects::load_projects(st, ctx)
                 .await?
@@ -2337,6 +2359,7 @@ pub(crate) async fn ct_carried_with(
         carried.rd = corporate_tax::rd_through(&r, &carried.rd, q.end);
         carried.interest = corporate_tax::interest_through(&r, &carried.interest, q.end).0;
     }
+    bring_losses_forward(&mut carried.losses, &profile, Some(q.start), start);
     Ok((q.end.next_day() == Some(start)).then_some(carried))
 }
 
@@ -2465,7 +2488,8 @@ async fn ct_replay(
         earlier.push(q);
     }
     earlier.reverse();
-    let mut losses = profile.opening_losses.clone();
+    let mut losses = Vec::new();
+    let mut previous = None;
     let mut prior = profile.history.clone();
     let mut interest: Vec<corporate_tax::InterestBlock> = Vec::new();
     let mut rd = corporate_tax::RdCarry::default();
@@ -2473,6 +2497,8 @@ async fn ct_replay(
     let mut interest_changed = Vec::new();
     for (i, q) in earlier.iter().enumerate() {
         let q = *q;
+        bring_losses_forward(&mut losses, profile, previous, q.start);
+        previous = Some(q.start);
         let past = load(st, ctx, "ct", q).await?;
         let approved = carried_from(&past);
         let snapshot = corrected.get(&q.start).or(approved).and_then(ct_result);
@@ -2570,6 +2596,7 @@ async fn ct_replay(
             }
         }
     }
+    bring_losses_forward(&mut losses, profile, previous, before);
     Ok(Replay { earlier, losses, prior, interest, rd, failed, losses_changed, interest_changed })
 }
 

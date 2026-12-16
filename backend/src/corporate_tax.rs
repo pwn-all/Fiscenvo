@@ -660,7 +660,13 @@ pub(crate) fn compute_period(
     let zero = round2(Decimal::ZERO);
     let mut out = Result {
         zero_rate_band: round2(Decimal::from(ZERO_RATE_BAND)),
-        losses_after: inp.losses.clone(),
+        // Art. 37(1). A Tax Loss can only relieve a subsequent Tax Period.
+        losses_after: inp
+            .losses
+            .iter()
+            .filter(|l| l.origin_end < inp.start && l.amount > Decimal::ZERO)
+            .cloned()
+            .collect(),
         interest_after: inp.interest_carried.clone(),
         rd_after: inp.rd_carried.clone(),
         foreign_tax_credit: zero,
@@ -818,9 +824,8 @@ pub(crate) fn compute_period(
         w.push("sbr_elected_but_not_eligible".into());
     }
 
-    let pool: Decimal = inp.losses.iter().map(|l| l.amount).sum();
-    out.losses_available = round2(pool);
-    out.losses_brought_in = inp.losses.iter().filter(|l| l.amount > Decimal::ZERO).cloned().collect();
+    out.losses_available = round2(out.losses_after.iter().map(|l| l.amount).sum());
+    out.losses_brought_in = out.losses_after.clone();
     let band = out.zero_rate_band;
     let tax_on = |ti: Decimal| round2((ti - band).max(Decimal::ZERO) * Decimal::new(9, 2));
 
@@ -828,7 +833,7 @@ pub(crate) fn compute_period(
     let continuity = inp.loss_continuity || inp.listed || inp.entity == Entity::NaturalPerson;
     out.continuity_failed = !continuity;
     let a = apply_losses(
-        inp.losses.clone(),
+        out.losses_brought_in.clone(),
         continuity,
         inp.pre_grouping,
         inp.losses_received,
@@ -853,7 +858,9 @@ pub(crate) fn compute_period(
         out.loss_created = zero;
         // Earlier losses are kept only while continuity holds (CTL Art. 39), relief year or not.
         out.losses_forfeited = a.forfeited;
-        out.losses_after = if a.forfeited.is_zero() { inp.losses.clone() } else { Vec::new() };
+        if !continuity {
+            out.losses_after.clear();
+        }
         out.losses_received_unused = round2(inp.losses_received.max(Decimal::ZERO));
         out.tax = zero;
         out.interest_after = inp

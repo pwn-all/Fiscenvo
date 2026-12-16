@@ -1877,3 +1877,32 @@ async fn natural_person_uses_calendar_years_from_2024() {
     let other = company(&mut b, "Falcon Services", calendar).await;
     assert_eq!(b.call("PUT", &format!("{other}/ct-profile"), Some(natural)).await.0.as_u16(), 422);
 }
+
+#[tokio::test]
+async fn migrated_loss_enters_only_after_its_origin_period() {
+    let Some(mut b) = owner("ct-origin").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2024-01-01", "ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    b.ok(
+        "PUT",
+        &format!("{base}/ct-profile"),
+        Some(json!({"resident":true,
+        "opening_losses":[{"origin_end":"2025-12-31","amount":"600000"}]})),
+    )
+    .await;
+    for year in 2024..=2027 {
+        b.ok(
+            "POST",
+            &format!("{base}/ledger/journals"),
+            Some(journal(&format!("{year}-03-15"), "1010", "4000", "1000000")),
+        )
+        .await;
+        let ct = format!("{base}/filings/ct/{year}-01-01");
+        let f = b.ok("GET", &ct, None).await;
+        assert_eq!(f["ct"]["losses"]["available"], if year == 2026 { "600000.00" } else { "0.00" });
+        assert_eq!(f["ct"]["tax_due"], if year == 2026 { "2250.00" } else { "56250.00" });
+        if year == 2024 {
+            approve(&mut b, &ct).await;
+        }
+    }
+}

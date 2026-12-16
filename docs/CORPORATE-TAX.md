@@ -170,6 +170,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      `relief_year_leaves_interest_carried_out_of_line_19`).
    - The pack shows the tax without the relief so you can compare.
 7. **Losses** (Art. 37–39).
+   - Enter a migrated balance with the last day of the period that generated it. Only subsequent
+     periods can use it. A loss already carried out of that period in the books takes precedence.
    - A loss is added to a pool, kept however old: a return replays every earlier Tax Period back to the first one
      (none before June 2023), and an approved or filed one hands on its snapshot's pool (test
      `loss_from_ten_periods_back_still_available`: a 2024 loss in the 2034 return, with or without a return approved
