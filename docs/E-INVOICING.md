@@ -1129,10 +1129,10 @@ An invoice can carry the reason it is excluded from e-invoicing (**More options 
 `airline_ancillary`, `airway_bill`, `financial_services` or `tax_group`. Issuing checks what the app can:
 a sovereign activity needs the company to be a Government Entity (its [profile](#your-phase-and-go-live));
 financial services only exempt (`DL8.46.1`) or zero-rated (an export of them) lines; an airway bill within 24
-months of the company's go-live; a Tax Group transaction dated up to 31 December 2028 (`422
+months of the company's go-live; a sale to a member of the same Tax Group from 1 January 2027 through 31 December 2028 (`422
 einvoice_excluded: invalid | expired`). Without a reason chosen, issuing finds two: an invoice of only exempt
 financial services (`DL8.46.1`; residential rent, `DL8.46.2`, stays in scope), and a sale to a customer marked
-**Member of the same VAT group as us** dated up to 31 December 2028. A credit or debit note follows the invoice
+**Member of the same VAT group as us** in that same window. A recorded VAT group registration on the supply date takes precedence over the checkbox. Changing customer clears the draft's Tax Group choice. A credit or debit note follows the invoice
 it corrects: excluded for the invoice's reason, not checked again (a 2029 credit note for an intra-group sale of
 2028 stays out, as the sale did), and an e-invoice when that invoice was sent voluntarily.
 

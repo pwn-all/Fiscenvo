@@ -2848,9 +2848,8 @@ pub(crate) async fn issue_loaded(
         }
         s.doc.intra_group =
             inherited_intra.unwrap_or_else(|| member && g.internal(ctx.id, customer.data.trn.as_deref(), on));
-        if member || s.doc.intra_group {
-            customer.data.same_vat_group = s.doc.intra_group;
-        }
+        // The dated registration takes precedence over the customer's standing checkbox.
+        customer.data.same_vat_group = s.doc.intra_group;
         if s.doc.intra_group {
             if self_billed || s.doc.input.agent() || s.doc.input.margin() || s.doc.deemed {
                 return Err(AppError::field("customer_id", "invalid"));

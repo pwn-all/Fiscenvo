@@ -4196,8 +4196,12 @@ struct CategoriseIn {
 
 /// Why zero-rated income booked from a bank line on or after the e-invoicing go-live needs no e-invoice (B065): a sale
 /// to a consumer (MD 244/2025 Art. 5(2)) or an Excluded Transaction (MD 243/2025 Art. 4(1)).
-fn einvoice_reason_ok(r: &str) -> bool {
-    r == "consumer" || crate::mandate::EXCLUSIONS.contains(&r)
+fn einvoice_reason_ok(r: &str, on: Date) -> bool {
+    match r {
+        "consumer" => true,
+        "tax_group" => crate::mandate::tax_group_window(on),
+        _ => crate::mandate::EXCLUSIONS.contains(&r),
+    }
 }
 
 /// One account for the whole line.
@@ -4283,7 +4287,7 @@ async fn categorise_tx(
     if zero && t.date >= crate::filings::einvoicing_golive(st, ctx, t.date, t.date).await? {
         match reason.as_deref() {
             None => return Err(AppError::field("vat", "needs_einvoice")),
-            Some(r) if !einvoice_reason_ok(r) => return Err(AppError::field("einvoice_reason", "invalid")),
+            Some(r) if !einvoice_reason_ok(r, t.date) => return Err(AppError::field("einvoice_reason", "invalid")),
             Some(_) => {}
         }
     }

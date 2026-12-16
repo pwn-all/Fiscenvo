@@ -417,8 +417,23 @@ async fn excluded_transactions_are_not_sent_unless_chosen() {
     let group = customer(&mut ceo, &a, "Falcon Logistics", json!({ "same_vat_group": true })).await;
     let other = customer(&mut ceo, &a, "Oasis", json!({})).await;
 
-    // A sale to a member of our Tax Group: excluded until 31 December 2028, so not handed over on issue.
-    let ex = issue(&mut ceo, &a, draft(&group, "2026-12-01", None, service("1000"))).await;
+    // A draft's old choice is not evidence that the final customer is a member.
+    let mut changed = draft(&group, "2028-12-31", None, service("1000"));
+    changed["einvoice_excluded"] = json!("tax_group");
+    let draft_id =
+        ceo.ok("POST", &format!("{a}/invoices"), Some(changed.clone())).await["id"].as_str().unwrap().to_string();
+    changed["customer_id"] = json!(other);
+    let path = format!("{a}/invoices/{draft_id}");
+    ceo.ok("PUT", &path, Some(changed)).await;
+    let (status, err) = ceo.call("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(
+        (status, err["fields"]["einvoice_excluded"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    // Only the 24 months from 1 January 2027 qualify (MD 197/2026, Art. 4(1)(f)).
+    let before = issue(&mut ceo, &a, draft(&group, "2026-12-31", None, service("1000"))).await;
+    assert_eq!(before["einvoice_excluded"], Value::Null);
+    let ex = issue(&mut ceo, &a, draft(&group, "2027-01-01", None, service("1000"))).await;
     assert_eq!((&ex["einvoice_excluded"], &ex["einvoice"]["status"]), (&json!("tax_group"), &json!("not_sent")));
     let sent = issue(&mut ceo, &a, draft(&other, "2026-12-01", None, service("1000"))).await;
     assert_eq!(sent["einvoice"]["status"], "accepted", "others go as issued");
@@ -427,14 +442,14 @@ async fn excluded_transactions_are_not_sent_unless_chosen() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excluded")));
     let bulk = ceo.ok("POST", &format!("{a}/einvoices/submit"), Some(json!({ "ids": [ex_id] }))).await;
     assert_eq!(bulk["results"][0]["error"], "excluded");
-    let q4 = ceo.ok("GET", &format!("{a}/filings/vat/2026-10-01"), None).await;
-    assert!(!refs(&q4, "einvoice_not_sent").as_array().unwrap().contains(&ex["id"]), "not an e-invoice to send");
+    let q1 = ceo.ok("GET", &format!("{a}/filings/vat/2027-01-01"), None).await;
+    assert!(!refs(&q1, "einvoice_not_sent").as_array().unwrap().contains(&ex["id"]), "not an e-invoice to send");
     // Sent voluntarily (MD 243/2025 Art. 4(3)): then an e-invoice like any other.
     let v = ceo.ok("POST", &format!("{a}/invoices/{ex_id}/submit?voluntary=true"), None).await;
     assert_eq!((&v["einvoice"]["status"], &v["einvoice_voluntary"]), (&json!("accepted"), &json!(true)));
     // A note follows its invoice: an e-invoice when the invoice was sent voluntarily, and excluded as the invoice
     // was, even after the exclusion's window (it counts from the invoice: no 422 for the credit note).
-    let vcn = credit(&mut ceo, &a, &ex, "2026-12-10").await;
+    let vcn = credit(&mut ceo, &a, &ex, "2027-01-10").await;
     assert_eq!((&vcn["einvoice_excluded"], &vcn["einvoice"]["status"]), (&Value::Null, &json!("accepted")), "{vcn}");
     // Sent voluntarily as its invoice was, so it risks no penalty either (MD 243/2025 Art. 4(3)).
     assert_eq!(vcn["einvoice_voluntary"], true, "{vcn}");

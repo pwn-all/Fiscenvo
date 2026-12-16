@@ -704,7 +704,7 @@ each, at most AED 5,000 a month for invoices and as much for credit notes, from 
 excluded transaction you sent voluntarily or its credit notes). The VAT return also warns about tax invoices and
 credit notes issued more than 14 days late (AED 2,500 each).
 
-**Excluded transactions.** Sales to a member of your own VAT group (until 31 December 2028; tick **Member of the
+**Excluded transactions.** Sales to a member of your own VAT group (1 January 2027 to 31 December 2028, tick **Member of the
 same VAT group as us** on the customer), exempt financial services, and the airline and government cases are not
 e-invoices: Fiscenvo marks them when you issue them (or choose the reason under **More options → E-invoicing**)
 and does not send them. You can still choose **Send voluntarily** on the invoice. If your company is a member of

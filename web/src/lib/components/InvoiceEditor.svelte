@@ -472,7 +472,7 @@
 		const p = app.company?.profile;
 		if (!p) return;
 		const own = customers.find((c) => c.tin && c.tin === p.tin);
-		if (own) return void (inv.customer_id = own.id);
+		if (own) return selectCustomer(own.id);
 		try {
 			const body = { kind: 'business', name: `${p.legal_name} (${t('dm.self_name')})`.slice(0, 200), legal_name: p.legal_name, trn: p.trn, tin: p.tin,
 				legal_id_type: p.legal_id_type, legal_id: p.legal_id, legal_id_authority: p.legal_id_authority, passport_country: p.passport_country,
@@ -714,9 +714,14 @@
 		}
 	}
 
+	function selectCustomer(id: string) {
+		if (id !== inv.customer_id && inv.einvoice_excluded === 'tax_group') inv.einvoice_excluded = null;
+		inv.customer_id = id;
+	}
+
 	function customerCreated(c: Customer) {
 		customers = [...customers, c].sort((a, b) => a.name.localeCompare(b.name));
-		inv.customer_id = c.id;
+		selectCustomer(c.id);
 		newCustomerOpen = false;
 	}
 
@@ -735,7 +740,7 @@
 					<Field
 						id="inv-customer"
 						label={selfBilled ? t('sb.supplier') : t('ed.customer')}
-						bind:value={inv.customer_id}
+						bind:value={() => inv.customer_id, selectCustomer}
 						options={parties.map((c) => ({ value: c.id, label: c.trn ? `${c.name} · ${c.trn}` : c.name }))}
 						placeholder={selfBilled ? t('sb.choose_supplier') : t('ed.choose_customer')}
 						error={errors.customer_id}

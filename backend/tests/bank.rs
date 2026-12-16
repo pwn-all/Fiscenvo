@@ -2639,3 +2639,19 @@ async fn bank_rules_with_a_supplier_and_the_assistants_bank_tools() {
     let tb = support::tb(u, &base, "2026-12-31").await;
     assert_eq!((tb.get("1100"), tb.get("7100")), (dec("0"), dec("40")));
 }
+
+#[tokio::test]
+async fn a_bank_exclusion_cannot_extend_the_tax_group_window() {
+    let Some((_db, mut b, base, _, acc)) = bank_fixture("groupwindow").await else { return };
+    b.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({"voluntary_from":"2026-07-01"}))).await;
+    let lines = statement(&mut b, &base, &acc, "31/12/2026;Export;OLD;;200.00\n01/01/2029;Export;NEW;;200.00\n").await;
+    for key in ["OLD", "NEW"] {
+        let path = format!("{base}/bank/transactions/{}/categorise", lines[key]["id"].as_str().unwrap());
+        let (status, err) =
+            b.call("POST", &path, Some(json!({"account":"4100","vat":"zero","einvoice_reason":"tax_group"}))).await;
+        assert_eq!(
+            (status, err["fields"]["einvoice_reason"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+        );
+    }
+}

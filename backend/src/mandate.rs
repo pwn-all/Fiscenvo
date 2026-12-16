@@ -36,6 +36,9 @@ const VOLUNTARY_FROM: Date = date!(2026 - 07 - 01);
 /// Transactions within a Tax Group are excluded for 24 months from 1 January 2027 (MD 243/2025 Art. 4(1)(f) as
 /// replaced by MD 197/2026).
 const TAX_GROUP_UNTIL: Date = date!(2028 - 12 - 31);
+pub(crate) fn tax_group_window(on: Date) -> bool {
+    (date!(2027 - 01 - 01)..=TAX_GROUP_UNTIL).contains(&on)
+}
 /// `auto`: a Person, phased by its Revenue; `government`: a Government Entity (Art. 5(1)(c)); `b2c_only`: only
 /// consumers as customers, not subject (Art. 5(2)).
 pub const PHASES: [&str; 3] = ["auto", "government", "b2c_only"];
@@ -507,7 +510,7 @@ pub async fn on_issue(
     }
     let on = filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
     s.doc.input.einvoice_excluded = match (s.doc.input.einvoice_excluded.clone(), inherited) {
-        (Some(reason), _) => Some(check_exclusion(st, ctx, &p, s, &reason, on).await?),
+        (Some(reason), _) => Some(check_exclusion(st, ctx, &p, s, customer, &reason, on).await?),
         // Not checked again: its window counts from the invoice it corrects (a credit note of 2029 for an intra-group
         // sale of 2028 stays out, as the sale did).
         (None, Some(Some(reason))) => Some(reason),
@@ -539,7 +542,7 @@ fn financial_services(s: &Stored) -> bool {
 fn found_exclusion(s: &Stored, customer: &CustomerData, on: Date) -> Option<&'static str> {
     if financial_services(s) {
         Some("financial_services")
-    } else if customer.same_vat_group && on <= TAX_GROUP_UNTIL {
+    } else if customer.same_vat_group && tax_group_window(on) {
         Some("tax_group")
     } else {
         None
@@ -554,6 +557,7 @@ async fn check_exclusion(
     ctx: &CompanyCtx,
     p: &Profile,
     s: &Stored,
+    customer: &CustomerData,
     reason: &str,
     on: Date,
 ) -> AppResult<String> {
@@ -568,6 +572,7 @@ async fn check_exclusion(
             return field("invalid");
         }
         "tax_group" if on > TAX_GROUP_UNTIL => return field("expired"),
+        "tax_group" if !tax_group_window(on) || !customer.same_vat_group => return field("invalid"),
         "airway_bill" => {
             let live = scope(st, ctx).await?.1.mandatory_from;
             if live.is_some_and(|l| on >= l.replace_year(l.year() + 2).expect("valid date")) {
