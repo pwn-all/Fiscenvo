@@ -61,8 +61,10 @@ return. Q4 2026 of the evidence set: box 1b 6,500.00 / VAT 325.00; box 3 367.25 
 **Evidence.** `vat-return/2026Q4-approved.json` (boxes, data checks, checklist and approval),
 `vat-return/2026Q4-export.json` and `.csv`, `faf/100123456700003_FAF_2026-10-01_2026-12-31.csv` (every
 transaction with its tax code), `invoices/*.pdf`.
-**Screens.** 06, 09, 12, 13. **Tests.** `backend/tests/fta_faf.rs` (the same data, box by box),
-`backend/tests/phase2.rs`. **Manual.** [§4](../manual/en.md#4-sales), [§5](../manual/en.md#5-purchases),
+**Screens.** 06, 09, 12, 13. **Tests.** `backend/tests/fta_evidence.rs` asserts the boxes above on the
+evidence set. `backend/tests/fta_faf.rs` books a smaller set of the same kinds of transaction and checks it box
+by box and against an expected FAF (Q4 2026 there: box 1b 6,200.00 / 310.00, box 6 20,000.00 / 1,000.00, box 9
+2,900.00 / 145.00, box 10 20,367.25 / 1,018.36; boxes 3, 4 and 5 as above). Also `backend/tests/phase2.rs`. **Manual.** [§4](../manual/en.md#4-sales), [§5](../manual/en.md#5-purchases),
 [§6](../manual/en.md#6-vat-return-preparation-and-approval).
 
 ## Case 2: Encrypted VAT return file, automatically

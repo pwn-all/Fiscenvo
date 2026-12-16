@@ -841,6 +841,23 @@ async fn fta_evidence_pack() {
     admin.ok("POST", &format!("{q4}/approve"), None).await;
     let filing = viewer.ok("GET", &q4, None).await;
     assert_eq!(filing["status"], "approved");
+    // The boxes docs/fta/test-cases.md quotes for test case 1.
+    let get = |b: &str| {
+        let row = filing["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == b).unwrap();
+        let n = |k: &str| row[k].as_str().map(|x| x.parse::<rust_decimal::Decimal>().unwrap().normalize().to_string());
+        (n("amount"), n("vat"))
+    };
+    for (b, amount, vat) in [
+        ("1b", "6500", "325"),
+        ("3", "367.25", "18.36"),
+        ("6", "20400", "1020"),
+        ("9", "3000", "150"),
+        ("10", "20767.25", "1038.36"),
+    ] {
+        assert_eq!(get(b), (Some(amount.to_string()), Some(vat.to_string())), "box {b}");
+    }
+    let rest = (get("4").0, get("5").0, get("14").1);
+    assert_eq!(rest, (Some("9922.5".into()), Some("60000".into()), Some("175".into())), "boxes 4, 5 and 14");
     pack.json(
         "vat-return/2026Q4-approved.json",
         &filing,
