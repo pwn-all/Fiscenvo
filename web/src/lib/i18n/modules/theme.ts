@@ -6,6 +6,6 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
-	'theme.title': 'Theme',
-	'theme.auto': 'Match device'
+	'theme.title': 'السمة',
+	'theme.auto': 'مطابقة الجهاز'
 };
