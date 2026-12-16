@@ -713,6 +713,7 @@ pub struct CompanyOut {
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     profile: CompanyProfile,
+    profile_version: String,
     /// What this member reaches in each area (`access.rs`), for the app's navigation.
     access: std::collections::BTreeMap<crate::access::Area, crate::access::Level>,
     /// This member clocks in as one of the company's employees (attendance.rs).
@@ -892,6 +893,7 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
     let dek = crypto::random_key();
     let recovery_raw = crypto::random_key();
     let recovery_public = crypto::public_key(&crypto::recovery_secret(&recovery_raw));
+    let data = seal_doc(&dek, "companies", id, &req.profile);
     let mut tx = st.db.begin().await?;
     let created_at: OffsetDateTime = sqlx::query_scalar(
         "INSERT INTO companies (id, recovery_public_key, recovery_wrapped_dek, data, logo_enc, adjusting_entries_only) \
@@ -900,7 +902,7 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
     .bind(id)
     .bind(recovery_public.as_slice())
     .bind(crypto::seal(&recovery_public, &recovery_aad(id, 1), dek.as_ref())?)
-    .bind(seal_doc(&dek, "companies", id, &req.profile))
+    .bind(&data)
     .bind(logo.map(|l| crypto::encrypt(&dek, format!("companies-logo:{id}").as_bytes(), &l)))
     .bind(req.adjusting_entries_only.unwrap_or(false))
     .fetch_one(&mut *tx)
@@ -921,6 +923,7 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
         key_version: 1,
         created_at,
         profile: req.profile,
+        profile_version: profile_version(&data),
         access,
         clocks: false,
         auditor: false,
@@ -932,11 +935,17 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
         .into_response())
 }
 
+// The sealed profile changes on every save, restore or key rotation. Comparing
+// the digest under the same row lock also protects a form left open in another tab.
+fn profile_version(data: &[u8]) -> String {
+    crypto::hex(&crypto::sha256(data))
+}
+
 async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<CompanyOut>> {
     let row =
         sqlx::query("SELECT data, created_at FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
-    let mut profile: CompanyProfile =
-        open_doc(&ctx.dek, "companies", ctx.id, row.get::<Vec<u8>, _>("data").as_slice())?;
+    let data: &[u8] = row.get("data");
+    let mut profile: CompanyProfile = open_doc(&ctx.dek, "companies", ctx.id, data)?;
     if ctx.role == Role::Employee {
         // Only the name an employee files claims with: no address, bank, licence or tax details.
         let CompanyProfile { legal_name, legal_name_ar, trade_name, .. } = profile;
@@ -948,6 +957,7 @@ async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
         key_version: ctx.key_version,
         created_at: row.get("created_at"),
         profile,
+        profile_version: profile_version(data),
         access: crate::access::effective(ctx.role, &ctx.limits),
         clocks: crate::attendance::linked(&st, &ctx).await?,
         auditor: ctx.auditor,
@@ -958,6 +968,7 @@ async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
 #[serde(default)]
 struct UpdateIn {
     profile: CompanyProfile,
+    profile_version: Option<String>,
 }
 
 async fn update(
@@ -975,6 +986,9 @@ async fn update(
         .bind(ctx.id)
         .fetch_one(&mut *tx)
         .await?;
+    if req.profile_version.is_some_and(|expected| expected != profile_version(&before)) {
+        return Err(AppError::conflict("profile_changed", "The company profile changed. Reload before saving."));
+    }
     let before: CompanyProfile = open_doc(&ctx.dek, "companies", ctx.id, &before)?;
     if (before.vat_registered != req.profile.vat_registered
         || before.trn != req.profile.trn
@@ -988,10 +1002,11 @@ async fn update(
     // Data registered with the FTA changed: reported to it and to the provider (docs/E-INVOICING.md).
     crate::mandate::on_profile_saved(&mut tx, &ctx, &before, &req.profile).await?;
     crate::revisions::track(&mut tx, &ctx, "companies", ctx.id, &req.profile).await?;
+    let data = seal_doc(&ctx.dek, "companies", ctx.id, &req.profile);
     let created_at: OffsetDateTime =
         sqlx::query_scalar("UPDATE companies SET data = $2 WHERE id = $1 RETURNING created_at")
             .bind(ctx.id)
-            .bind(seal_doc(&ctx.dek, "companies", ctx.id, &req.profile))
+            .bind(&data)
             .fetch_one(&mut *tx)
             .await?;
     tx.commit().await?;
@@ -1003,6 +1018,7 @@ async fn update(
         key_version: ctx.key_version,
         created_at,
         profile: req.profile,
+        profile_version: profile_version(&data),
         access,
         clocks: crate::attendance::linked(&st, &ctx).await?,
         auditor: ctx.auditor,

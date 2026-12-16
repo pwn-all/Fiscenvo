@@ -4,7 +4,7 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { fieldErrors, isOwner, loadMe, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, fieldErrors, isOwner, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime } from '#lib/format.ts';
 	import Field from './Field.svelte';
@@ -40,6 +40,12 @@
 	let empty = $state(false);
 	let exportJob = $state<Job | null>(null);
 	let restoreJob = $state<Job | null>(null);
+	let disposed = false;
+
+	// Reset all settings forms, cached settings, the company profile and logo.
+	function reloadSettings() {
+		if (!disposed && app.company?.id === cid) window.location.replace(`/c/${cid}/settings?tab=data`);
+	}
 
 	onMount(async () => {
 		try {
@@ -47,6 +53,11 @@
 			empty = o.empty;
 			exportJob = o.jobs.find((j) => j.kind === 'export') ?? null;
 			restoreJob = o.jobs.find((j) => j.kind === 'restore' && j.status !== 'uploading') ?? null;
+			// A restore may have finished while another settings tab was open.
+			if (restoreJob?.status === 'restored') {
+				const current = await get<{ profile_version: string }>(`/api/companies/${cid}`);
+				if (app.company?.profile_version !== current.profile_version) return reloadSettings();
+			}
 			poll();
 		} catch (e) {
 			toastError(e);
@@ -56,21 +67,24 @@
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	function poll() {
 		clearTimeout(timer);
-		if (running(exportJob) || running(restoreJob)) timer = setTimeout(refresh, 1500);
+		if (!disposed && (running(exportJob) || running(restoreJob))) timer = setTimeout(refresh, 1500);
 	}
 	async function refresh() {
 		try {
 			if (running(exportJob)) exportJob = await get<Job>(`${base}/jobs/${exportJob!.id}`);
 			if (running(restoreJob)) {
 				restoreJob = await get<Job>(`${base}/jobs/${restoreJob!.id}`);
-				if (restoreJob.status === 'restored') await loadMe();
+				if (restoreJob.status === 'restored') return reloadSettings();
 			}
 		} catch (e) {
 			toastError(e);
 		}
 		poll();
 	}
-	onDestroy(() => clearTimeout(timer));
+	onDestroy(() => {
+		disposed = true;
+		clearTimeout(timer);
+	});
 
 	// Export ---------------------------------------------------------------------------------------
 	let partSize = $state('250');

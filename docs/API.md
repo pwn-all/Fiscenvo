@@ -462,7 +462,7 @@ Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `files`, `ba
 | ------ | ---- | ---- | -------- |
 | POST | `/api/companies` | `{profile, logo?}` | `201 {company, recovery_key}` |
 | GET | `/api/companies/:cid` | – | `Company` |
-| PUT | `/api/companies/:cid` | `{profile}` | `Company` |
+| PUT | `/api/companies/:cid` | `{profile, profile_version?}` | `Company`. Send the version read with the profile. A stale save returns `409 profile_changed`, including after a restore or key rotation. |
 | GET | `/api/companies/:cid/logo` | – | image bytes (`image/png`, `image/jpeg` or `image/webp`), 404 if none |
 | PUT | `/api/companies/:cid/logo` | `{logo: dataUrl \| null}` | `204` |
 | GET | `/api/lookup/lei/:lei` | – | `{lei, legal_name, status, country, registration_status}` (GLEIF) |
@@ -523,7 +523,7 @@ type CompanyProfile = {
   taan?: string;
 };
 
-type Company = { id: string; role: Role; key_version: number; created_at: string; profile: CompanyProfile;
+type Company = { id: string; role: Role; key_version: number; created_at: string; profile: CompanyProfile; profile_version: string;
                  access: Record<Area, Level> }; // what this member reaches per area (see Roles → Access per area)
 ```
 

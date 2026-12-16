@@ -1215,6 +1215,25 @@ async fn restored_interrupted_bank_match_can_be_reset() {
     assert_eq!(saved["totals"]["due"], "55.00");
 }
 
+#[tokio::test]
+async fn restored_profile_rejects_an_earlier_settings_form() {
+    let Some((_, mut ceo)) = backup_owner().await else { return };
+    let parts = sample_backup(&mut ceo).await;
+    let target = new_company(&mut ceo, "Falcon Restored LLC").await;
+    let before_restore = ceo.ok("GET", &target, None).await;
+    let done = restore(&mut ceo, &target, &parts, ZIP_PW, true).await;
+    assert_eq!(done["status"], "restored", "{done}");
+    // Another tab still has the empty company's profile open.
+    let mut stale = before_restore["profile"].clone();
+    stale["trade_name"] = json!("New branding");
+    let change = json!({"profile":stale,"profile_version":before_restore["profile_version"]});
+    let (status, response) = ceo.call("PUT", &target, Some(change)).await;
+    assert_eq!((status, response["error"].as_str()), (StatusCode::CONFLICT, Some("profile_changed")));
+    let saved = ceo.ok("GET", &target, None).await;
+    assert_ne!(before_restore["profile_version"], saved["profile_version"]);
+    assert_eq!(saved["profile"]["legal_name"], "Falcon Trading LLC");
+}
+
 /// A new invoice for the first customer of a company.
 async fn invoice_for(b: &Browser, base: &str) -> Value {
     let mut b = b.clone();

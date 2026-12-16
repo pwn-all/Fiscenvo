@@ -76,6 +76,7 @@
 
 	// Company profile ------------------------------------------------------------------
 	let profile = $state<CompanyProfile>({ ...emptyProfile(), ...structuredClone($state.snapshot(app.company?.profile) ?? {}) });
+	let profileVersion = app.company?.profile_version;
 	let profileErrs = $state<Record<string, string>>({});
 	let savingProfile = $state(false);
 	let logoPreview = $state<string | null>(null);
@@ -94,7 +95,8 @@
 		if (Object.keys(profileErrs).length) return toast(t('common.fix_errors'), 'err');
 		savingProfile = true;
 		try {
-			app.company = await put<Company>(`/api/companies/${cid}`, { profile: normalizeProfile(profile) });
+			app.company = await put<Company>(`/api/companies/${cid}`, { profile: normalizeProfile(profile), profile_version: profileVersion });
+			profileVersion = app.company.profile_version;
 			useDirhamSign(!!app.company.profile.dirham_sign);
 			await loadMe();
 			toast(t('set.company_saved'));
@@ -623,6 +625,12 @@
 	@media (min-width: 640px) {
 		.save-bar {
 			bottom: var(--s2);
+		}
+	}
+	/* Leave room for the floating assistant until it fits outside the page. */
+	@media (max-width: 1359px) {
+		.save-bar {
+			padding-inline-end: 72px;
 		}
 	}
 	.session {

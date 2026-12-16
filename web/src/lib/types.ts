@@ -177,6 +177,7 @@ export type Company = {
 	key_version: number;
 	created_at: string;
 	profile: CompanyProfile;
+	profile_version: string;
 	/** What this member reaches in each area (owners: everything). Missing in a till's offline copy. */
 	access?: Partial<Record<Area, Level>>;
 	/** This member clocks in as one of the company's employees (docs/ATTENDANCE.md). */

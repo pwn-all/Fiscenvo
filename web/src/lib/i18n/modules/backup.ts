@@ -1,5 +1,6 @@
 // Strings of the full backup and restore (Settings → Import / Export, docs/BACKUP.md). `ar` must cover every key of `en`.
 export const en = {
+	'err.profile_changed': 'The company profile changed. Reload settings before saving.',
 	'bk.err.pos_pending': 'A sale or refund is still in progress at a register. Finish it there and start the backup again.',
 	'bk.export_title': 'Full backup',
 	'bk.export_sub': 'Everything in this company: every module, its settings and history, and the files (logo, receipts, attachments, contracts, inbox documents). Saved as encrypted zip parts you can open with 7-Zip, WinZip or Keka.',
@@ -94,6 +95,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'err.profile_changed': 'The company profile changed. Reload settings before saving.',
 	'bk.err.pos_pending': 'A sale or refund is still in progress at a register. Finish it there and start the backup again.',
 	'bk.export_title': 'نسخة احتياطية كاملة',
 	'bk.export_sub': 'كل شيء في هذه الشركة: كل وحدة، وإعداداتها وسجلها، والملفات (الشعار، والإيصالات، والمرفقات، والعقود، ووثائق صندوق الوارد). يتم حفظها كملفات مضغوطة مشفرة يمكنك فتحها باستخدام برامج 7-Zip أو WinZip أو Keka.',

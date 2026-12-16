@@ -2664,6 +2664,9 @@ Leave the main stock location unchanged and add no warehouses until the restore 
    It then shows what the backup holds per module and what is not in it.
 5. Choose **Restore into this company**.
 
+Settings reloads when the restore completes. If another tab still has the old profile open,
+reload it before saving. An outdated profile cannot overwrite the restored one from Settings.
+
 The restored company has every record and file of the backup, with the same document numbers, frozen
 details and XML; the ledger and the VAT figures are the same as in the original. Numbering continues
 after the restored documents. Afterwards enter the passwords of connected services again (Settings) and
