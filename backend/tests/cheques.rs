@@ -944,7 +944,11 @@ async fn cheque_books_skip_voided_leaves_and_run_out() {
     assert_eq!((voided["next"].as_str(), voided["left"].as_u64()), (Some("000100"), Some(2)), "{voided}");
     let issue = json!({ "direction": "out", "party": "Delta Supplies", "amount": "500", "date": "2026-06-05",
                         "cheque_date": "2026-07-01", "account_id": account, "book_id": book });
-    let numbers = [u.post(&p("cheques"), issue.clone()).await, u.post(&p("cheques"), issue.clone()).await];
+    let first = u.post(&p("cheques"), issue.clone()).await;
+    // The book shows the leaf the next cheque takes, past the voided one.
+    let listed = u.get(&p("bank/cheque-books")).await;
+    assert_eq!((listed["items"][0]["next"].as_str(), listed["items"][0]["left"].as_u64()), (Some("000102"), Some(1)));
+    let numbers = [first, u.post(&p("cheques"), issue.clone()).await];
     assert_eq!(numbers.map(|c| c["number"].as_str().unwrap().to_string()), ["000100", "000102"]);
     let err = u.fails(StatusCode::CONFLICT, "POST", &p("cheques"), Some(issue)).await;
     assert_eq!(err["error"], "book_used_up");

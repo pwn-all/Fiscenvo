@@ -1539,10 +1539,20 @@ impl Book {
         format!("{n:0width$}", width = self.data.width)
     }
 
+    /// The leaf issuance hands out next: voided leaves are skipped.
+    fn next_free(&self) -> i64 {
+        let mut n = self.next;
+        while self.data.voided.iter().any(|v| v.number == n) {
+            n += 1;
+        }
+        n
+    }
+
     fn to_json(&self) -> Value {
+        let next = self.next_free();
         json!({
             "id": self.id, "account_id": self.account_id, "first": self.format(self.first),
-            "last": self.format(self.last), "next": (self.next <= self.last).then(|| self.format(self.next)),
+            "last": self.format(self.last), "next": (next <= self.last).then(|| self.format(next)),
             "left": (self.last - self.next + 1).max(0) as usize
                 - self.data.voided.iter().filter(|v| v.number >= self.next).count(),
             "layout": self.data.layout, "voided": self.data.voided.iter().map(|v| json!({
@@ -1592,10 +1602,7 @@ async fn lock_book(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> A
 /// Hands out the book's next leaf, skipping voided ones; each number once, in order (under the book's row lock).
 async fn next_leaf(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
     let b = lock_book(tx, ctx, id).await?;
-    let mut n = b.next;
-    while b.data.voided.iter().any(|v| v.number == n) {
-        n += 1;
-    }
+    let n = b.next_free();
     if n > b.last {
         return Err(AppError::conflict("book_used_up", "Every leaf of this cheque book is used: add the next book"));
     }
