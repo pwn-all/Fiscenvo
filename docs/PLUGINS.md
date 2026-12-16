@@ -246,6 +246,10 @@ template grants one named site) or private network access, and acting as a membe
   webhook payload), and only for records the plugin may read; a received webhook body is stored encrypted
   under `PLUGIN_KEY` and deleted once handled.
 
+The worker commits a scheduled job's result and its next run together. On startup, daily and
+during a company automation run it restores missing schedules from current grants and manifests.
+An already queued run keeps its due time.
+
 ## Writing a plugin
 
 A plugin is a WebAssembly module built with the [Extism PDK](https://extism.org/docs/concepts/pdk) for

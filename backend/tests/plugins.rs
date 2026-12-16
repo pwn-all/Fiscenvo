@@ -1833,6 +1833,43 @@ async fn one_run_of_a_plugin_at_a_time() {
     assert_eq!(fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap(), 1);
     let jobs: Vec<(String, i32, bool)> = sqlx::query_as(job).bind(&id).fetch_all(&w.db).await.unwrap();
     assert_eq!(jobs[0], ("done".to_string(), 1, false));
+    assert_eq!(jobs[1], ("pending".to_string(), 0, true));
+    let commits: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT xmin::text) FROM plugin_jobs WHERE install_id=$1::uuid AND kind='schedule'",
+    )
+    .bind(&id)
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert_eq!(commits, 1, "completion and its successor must commit together");
+}
+
+#[tokio::test]
+async fn automation_repairs_missing_plugin_schedules_once() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let id = w.install(&probe("1.0.0", &["jobs.background"]), PROBE, &TRUSTED, &["ui.extend", "jobs.background"]).await;
+    let cid = w.cid.parse().unwrap();
+    // A previous worker stopped after completion and left no pending run.
+    sqlx::query("UPDATE plugin_jobs SET state='done' WHERE install_id=$1::uuid")
+        .bind(&id)
+        .execute(&w.db)
+        .await
+        .unwrap();
+    let run = || fiscenvo::plugins::jobs::run_due(&w.state, Some(cid));
+    let pending = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM plugin_jobs WHERE install_id=$1::uuid AND kind='schedule' \
+             AND state='pending' AND run_at > now()",
+        )
+        .bind(&id)
+        .fetch_one(&w.db)
+        .await
+        .unwrap()
+    };
+    let (a, b) = tokio::join!(run(), run());
+    assert_eq!((a.unwrap(), b.unwrap(), pending().await), (0, 0, 1));
+    w.owner.ok("POST", &format!("{}/plugins/{id}/kill", w.base), None).await;
+    assert_eq!((run().await.unwrap(), pending().await), (0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
