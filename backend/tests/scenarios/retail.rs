@@ -264,6 +264,32 @@ async fn partial_returns_take_back_the_cumulative_points_earned() {
     assert_eq!(t.get("2400"), Decimal::ZERO);
 }
 
+#[tokio::test]
+async fn pending_cash_returns_reserve_the_points_they_withdraw() {
+    let Some((mut co, mut order, points, _)) = points_shop("1").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let sales = format!("{base}/pos/sales");
+    let sale = u.post(&sales, order.clone()).await;
+    let path = format!("{sales}/{}/refund", id(&sale["document"]));
+    let body = json!({"method":"cash","lines":[{"line":0,"quantity":"1"}],"client_id":uuid::Uuid::now_v7()});
+    let credit = u.post(&path, body.clone()).await;
+    // The register saved the credit note but has not finished issuing it yet.
+    sqlx::query("UPDATE invoices SET status='draft', number=NULL WHERE id=$1::uuid")
+        .bind(id(&credit["document"]))
+        .execute(&co.db)
+        .await
+        .unwrap();
+    assert_eq!(d(&u.get(&points).await["points"]), Decimal::ZERO);
+    order["client_id"] = json!(uuid::Uuid::now_v7());
+    order["payments"] = json!([{"method":"loyalty","amount":"5.25"},{"method":"cash","amount":"99.75"}]);
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &sales, Some(order)).await;
+    assert_eq!(err["fields"]["payments"], "loyalty_balance");
+    u.post(&path, body).await;
+    let t = check_books(u, &base, &today().to_string(), "Resumed points withdrawal", Expect::default()).await;
+    assert_eq!(t.get("2400"), Decimal::ZERO);
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];

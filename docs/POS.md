@@ -366,8 +366,8 @@ by cash or card. A customer chosen at the till earns `earn` points per AED it pa
 down) and pays with them as a tender (`{ method: "loyalty", amount }`, AED), each point worth `value` AED. The walk-in
 customer neither earns nor pays with points, nor does an offline sale (points are checked online, `422 payments:
 invalid`); spending more than the customer has is `422 payments: loyalty_balance`, checked under a lock of the
-customer so two tills never spend the same points; the points of every sale not issued yet count as spent, also of one
-that waited for its register while later sales were counted.
+customer shared with returns. A pending redemption or return reserves the points it withdraws. New points,
+including a refund paid back as points, become available only when the document is issued.
 
 - **Derived, never stored twice.** Points are frozen on the sale's till record (earned, redeemed, the value of a
   point then) and a customer's balance is worked out from its issued POS documents: sending the same sale again

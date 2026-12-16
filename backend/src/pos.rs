@@ -2118,11 +2118,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
                 if req.offline.is_some() {
                     return Err(AppError::field("payments", "invalid")); // points are checked online
                 }
-                sqlx::query("SELECT id FROM customers WHERE id = $1 AND company_id = $2 FOR UPDATE")
-                    .bind(c)
-                    .bind(ctx.id)
-                    .execute(&mut *tx)
-                    .await?;
+                lock_points(&mut tx, &ctx, c).await?;
                 redeemed = (used / l.value).round_dp(4);
                 if redeemed > points_left(&mut tx, &ctx, &settings, c).await? {
                     return Err(AppError::field("payments", "loyalty_balance"));
@@ -2611,6 +2607,10 @@ async fn refund(
     }
     let card_back = req.terminal.clone().filter(|_| req.method == "card");
     let mut tenders: Vec<Tender> = Vec::new();
+    // The same lock order as a redemption. Keep the customer's points reserved until the draft commits.
+    if let Some(c) = orig.doc.input.customer_id.filter(|_| till.points > Decimal::ZERO) {
+        lock_points(&mut tx, &ctx, c).await?;
+    }
     // A card refund approved on a terminal (`terminal_refund`) is recorded once, for exactly its amount.
     let mut data = lock_data(&mut tx, &ctx, session.id).await?;
     let approved = |r: &TerminalRef| {
@@ -3293,7 +3293,10 @@ async fn points_events(
             let id: Uuid = r.get("invoice_id");
             let mut sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, r.get::<Vec<u8>, _>("data").as_slice())?;
             if r.get::<String, _>("status") != "issued" {
-                (sale.points, sale.redeemed) = (Decimal::ZERO, sale.redeemed.max(Decimal::ZERO));
+                // A pending return already withdraws earned points. No award or refund tender can be
+                // spent before issue.
+                sale.points = sale.points.min(Decimal::ZERO);
+                sale.redeemed = sale.redeemed.max(Decimal::ZERO);
             }
             let mut counted = None;
             if !(sale.points.is_zero() && sale.redeemed.is_zero()) {
@@ -3363,6 +3366,16 @@ async fn points_events(
         out.entry(c.customer).or_default().push(c.event.clone());
     }
     Ok(out)
+}
+
+/// Serialize withdrawals across registers, whether the customer spends points or returns goods.
+async fn lock_points(db: &mut PgConnection, ctx: &CompanyCtx, customer: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT id FROM customers WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(customer)
+        .bind(ctx.id)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Outstanding awards, including points a refund can still withdraw while new awards are disabled.
