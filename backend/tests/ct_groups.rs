@@ -3426,3 +3426,35 @@ async fn participation_thresholds_use_the_group_holdings_on_the_income_date() {
     assert_eq!(r["result"]["participation_exempt"], "100000.00");
     assert_eq!(r["result"]["tax"], "47250.00");
 }
+
+#[tokio::test]
+async fn shared_arrangement_workers_count_once_for_group_credit() {
+    let Some((mut b, _)) = owner("group-research").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2026-01-01", "0").await;
+    let group = format!("{report}?start=2026-01-01");
+    let mut claims = Vec::new();
+    for (id, reference) in [(&parent, "ERDC-2026-114"), (&sub, "ERDC-2026-117")] {
+        let base = format!("/api/companies/{id}");
+        let me = b.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+        let project = json!({"name":"Battery materials","billing":"non_billable","members":[{"user_id":me,"cost_rate":"500"}],
+            "rd":{"council_ref":reference,"approved_on":"2026-01-01"}});
+        let pid = b.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].clone();
+        let ct = format!("{base}/filings/ct/2026-01-01");
+        let claim = json!({"ct":{"rd":{"staff":"3","projects":[{"project_id":pid,
+            "cost_contribution":"1000000","arrangement_ref":"CCA-9","arrangement_staff":"3"}]}}});
+        b.ok("PUT", &ct, Some(claim.clone())).await;
+        claims.push((ct, claim));
+    }
+    let r = b.ok("GET", &group, None).await;
+    assert_eq!(r["result"]["rd"]["credit"], "300000.00");
+    let (ct, mut claim) = claims.pop().unwrap();
+    // Other workers are still added. Inconsistent shared counts need a correction.
+    claim["ct"]["rd"]["staff"] = json!("6");
+    b.ok("PUT", &ct, Some(claim.clone())).await;
+    assert_eq!(b.ok("GET", &group, None).await["result"]["rd"]["credit"], "500000.00");
+    claim["ct"]["rd"]["projects"][0]["arrangement_staff"] = json!("4");
+    b.ok("PUT", &ct, Some(claim.clone())).await;
+    assert_eq!(b.call("GET", &group, None).await.1["error"], "rd_arrangement_staff");
+    claim["ct"]["rd"]["projects"][0]["arrangement_staff"] = json!("7");
+    assert_eq!(b.call("PUT", &ct, Some(claim)).await.0.as_u16(), 422);
+}

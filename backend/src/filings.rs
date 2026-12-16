@@ -5359,12 +5359,19 @@ async fn update(
             if rd.projects.len() > 50 {
                 e.add("ct.rd.projects", "too_many");
             }
+            if let Err((i, field)) = rd.shared_staff(false) {
+                e.add(format!("ct.rd.projects.{i}.{field}"), "invalid");
+            }
             let approved = crate::projects::rd_project_ids(&st, &ctx).await?;
             for (i, p) in rd.projects.iter().enumerate() {
                 if !approved.contains(&p.project_id) {
                     e.add(format!("ct.rd.projects.{i}.project_id"), "invalid");
                 } else if rd.projects[..i].iter().any(|o| o.project_id == p.project_id) {
                     e.add(format!("ct.rd.projects.{i}.project_id"), "duplicate");
+                }
+                e.opt_text(&format!("ct.rd.projects.{i}.arrangement_ref"), &p.arrangement_ref, 100);
+                if let Some(count) = p.arrangement_staff {
+                    e.decimal(&format!("ct.rd.projects.{i}.arrangement_staff"), count, Decimal::ZERO, rd.staff, 2);
                 }
                 for (name, amount) in p.amounts() {
                     e.decimal(&format!("ct.rd.projects.{i}.{name}"), amount, Decimal::ZERO, max, 2);

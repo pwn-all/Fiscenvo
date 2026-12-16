@@ -2309,7 +2309,9 @@ million, a Qualifying Free Zone Person, or a Tax Group) and you have not answere
 says so. A Tax Group's page shows the group's aggregated schedule, with the trade between its members taken out.
 Set the group's realisation election in the last step of Tax Group setup. It applies to all members. Check
 that each account code has the same purpose in every member. The member rows show the income available for
-pre-grouping losses after the interest limit. Confirm loss continuity in each member's own return.
+pre-grouping losses after the interest limit. Confirm loss continuity in each member's own return. Where several members make R&D cost contributions,
+give each arrangement the same reference and full staff count on each participating claim. Include the
+shared staff in each member's total. The group counts them once.
 
 ---
 

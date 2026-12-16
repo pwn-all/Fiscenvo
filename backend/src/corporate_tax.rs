@@ -386,6 +386,11 @@ pub struct RdSpend {
     pub subcontracting: Decimal,
     /// The arm's length share contributed under a Cost Contribution Arrangement (MD Art. 11).
     pub cost_contribution: Decimal,
+    /// The common Cost Contribution Arrangement and the FTEs already included in the claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrangement_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrangement_staff: Option<Decimal>,
 }
 
 impl RdSpend {
@@ -413,6 +418,43 @@ pub struct RdClaim {
     /// The FTA accepted a claim made after the return's due date, in exceptional circumstances (CD Art. 9(3)).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub accepted_late: bool,
+}
+
+impl RdClaim {
+    /// MD 24/2026 Art. 2(3), (6). A contribution can span multiple projects.
+    /// Each arrangement's staff is included once in this member's total.
+    pub(crate) fn shared_staff(
+        &self,
+        required: bool,
+    ) -> std::result::Result<BTreeMap<String, Decimal>, (usize, &'static str)> {
+        let mut shared = BTreeMap::new();
+        let mut total = Decimal::ZERO;
+        for (i, p) in self.projects.iter().enumerate() {
+            if p.arrangement_ref.is_none()
+                && p.arrangement_staff.is_none()
+                && (!required || p.cost_contribution.is_zero())
+            {
+                continue;
+            }
+            let Some(reference) = p.arrangement_ref.as_deref().map(crate::validate::fold).filter(|r| !r.is_empty())
+            else {
+                return Err((i, "arrangement_ref"));
+            };
+            let Some(count) = p.arrangement_staff else { return Err((i, "arrangement_staff")) };
+            if p.cost_contribution <= Decimal::ZERO {
+                return Err((i, "cost_contribution"));
+            }
+            match shared.insert(reference, count) {
+                Some(other) if other != count => return Err((i, "arrangement_staff")),
+                Some(_) => {}
+                None => total = total.checked_add(count).ok_or((i, "arrangement_staff"))?,
+            }
+            if total > self.staff || count < Decimal::ZERO {
+                return Err((i, "arrangement_staff"));
+            }
+        }
+        Ok(shared)
+    }
 }
 
 /// An unused R&D Tax Credit by the Tax Period it arose in.

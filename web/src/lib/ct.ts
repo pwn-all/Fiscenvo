@@ -306,7 +306,7 @@ export type GroupDisclosureView = {
 export const RD_CATEGORIES = ['staff_costs', 'consumables', 'subcontracting', 'cost_contribution'] as const;
 export type RdCategory = (typeof RD_CATEGORIES)[number];
 /** One project's qualifying spend in the return's claim (AED, staff costs before the 30% uplift). */
-export type RdSpend = { project_id: string } & Partial<Record<RdCategory, string>>;
+export type RdSpend = { project_id: string; arrangement_ref?: string; arrangement_staff?: string } & Partial<Record<RdCategory, string>>;
 /** The claim: average R&D Staff, the projects, and a Qualifying Free Zone Person's 9% (or Top-up Tax) confirmation. */
 export type RdClaim = { staff: string; projects: RdSpend[]; qfzp_taxed?: boolean; accepted_late?: boolean };
 /** The schedule, with the pre-approved projects and what the books hold for each in the period. */
@@ -340,7 +340,7 @@ export function rdInputs(saved: RdClaim | null | undefined, rd: RdFigures | unde
 		qfzp_taxed: !!saved?.qfzp_taxed,
 		accepted_late: !!saved?.accepted_late,
 		// A category the claim left at 0 shows blank.
-		projects: rd.projects.map((p) => ({ project_id: p.id, ...Object.fromEntries(RD_CATEGORIES.map((k) => [k, Number(line(p.id)?.[k]) ? line(p.id)![k] : ''])) }))
+		projects: rd.projects.map((p) => ({ ...line(p.id), project_id: p.id, ...Object.fromEntries(RD_CATEGORIES.map((k) => [k, Number(line(p.id)?.[k]) ? line(p.id)![k] : ''])) }))
 	};
 }
 
@@ -352,7 +352,13 @@ export function rdBody(c: RdClaim | null | undefined, dec: (v: string) => string
 		staff: amount(c.staff),
 		qfzp_taxed: !!c.qfzp_taxed,
 		accepted_late: !!c.accepted_late,
-		projects: c.projects.map((p) => ({ project_id: p.project_id, ...Object.fromEntries(RD_CATEGORIES.map((k) => [k, amount(p[k])])) }))
+		projects: c.projects.map((p) => ({
+			project_id: p.project_id,
+			...Object.fromEntries(RD_CATEGORIES.map((k) => [k, amount(p[k])])),
+			...(Number(amount(p.cost_contribution)) && (p.arrangement_ref?.trim() || p.arrangement_staff?.trim())
+				? { arrangement_ref: p.arrangement_ref?.trim(), arrangement_staff: p.arrangement_staff?.trim() ? amount(p.arrangement_staff) : undefined }
+				: {})
+		}))
 	};
 }
 
@@ -361,6 +367,6 @@ export function rdErrors(c: RdClaim | null | undefined, ok: (v: string) => boole
 	const out: Record<string, string> = {};
 	if (!c) return out;
 	if (c.staff?.trim() && !ok(c.staff)) out['ct.rd.staff'] = 'invalid_decimal';
-	c.projects.forEach((p, i) => RD_CATEGORIES.forEach((k) => p[k]?.trim() && !ok(p[k]!) && (out[`ct.rd.projects.${i}.${k}`] = 'invalid_decimal')));
+	c.projects.forEach((p, i) => [...RD_CATEGORIES, 'arrangement_staff' as const].forEach((k) => p[k]?.trim() && !ok(p[k]!) && (out[`ct.rd.projects.${i}.${k}`] = 'invalid_decimal')));
 	return out;
 }

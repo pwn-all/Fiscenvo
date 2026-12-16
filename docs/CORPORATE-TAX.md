@@ -464,6 +464,12 @@ foreign tax credit.
 - **Tax Groups** (MD24 Art. 2(3), 13): the group's computation adds up the members' claims, their spend and R&D Staff
   together for the thresholds (test `rd_claims_added_up_for_the_group`: two members with one R&D Staff each earn 15%
   together), uses the credit against the group's tax and carries it with the group through its filed returns.
+  For a Cost Contribution Arrangement, each party includes all of its arrangement's eligible staff in its own
+  total (Art. 2(3)–(6)). Enter the same `arrangement_ref` and monthly average `arrangement_staff` for each
+  participating project. Report only the company's share of expenditure. The group counts each arrangement's
+  FTEs once. Three shared staff and two AED 1m contributions give AED 300,000 credit. Reconcile workers
+  split across several arrangements before entering the totals. Multiple contributing members must identify
+  each arrangement and agree on its staffing or the group calculation returns `409 rd_arrangement_staff`.
 - **Documents** (CD215 Art. 9(1); MD24 Art. 12): with a credit the return reminds you to file the claim with the
   Council approval, a senior management declaration, the breakdown of the spend and audited financial statements
   (`ct_rd_claim_documents`; `ct_rd_audit_required` while the return does not say the period was audited), and to keep
