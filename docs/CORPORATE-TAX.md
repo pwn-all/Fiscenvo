@@ -155,8 +155,9 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      member's own profile decides for its payments. No Cabinet Decision under Art. 36(6)(c) was found.
    - Costs of earning exempt income (Art. 28(2)(b)): the adjustment `exempt_income_costs`.
    - Interest on Related Party loans that Art. 31 disallows (return field 9.2.6): a manual add-back.
-   - Exempt income is deducted only when it is included in accounting income; income from
-     [participations](#participations) that meet Art. 23 is taken out line by line.
+   - Include only exempt income already recognised in profit before tax (Art. 22). A dividend
+     may be in revenue or other income. Enter it once. The manual exemption is limited to positive
+     income account balances after exempt gains already entered under [participations](#participations).
    - With the [realisation basis](#realisation-basis) elected, unrealised gains and losses in its scope come out.
    - Then the [interest limitation](#interest), after every other adjustment and before losses.
 6. **Small Business Relief** (Art. 21; MD73 as amended by MD131).

@@ -2029,17 +2029,28 @@ pub fn basis_figures(
     adj: &BTreeMap<String, Decimal>,
     interest: (Decimal, Decimal),
     depreciation: Decimal,
+    participation: &[participations::Line],
 ) -> BasisFigures {
     let revenue = match pl.basis {
         ledger::Basis::Cash => pl.income_cash_basis,
         ledger::Basis::Accrual => pl.income_accrual_basis,
     } + pl.disposal_proceeds;
     let add_backs = add_backs(&pl.tax, adj);
+    // Art. 22. Dividends may be included in revenue or other income. A loss
+    // on a different account does not reduce a dividend included in the P&L.
+    let income: Decimal = pl
+        .lines
+        .iter()
+        .filter(|l| matches!(l.group, "revenue" | "other_income") && l.amount > Decimal::ZERO)
+        .map(|l| l.amount)
+        .sum();
+    let claimed: Decimal =
+        participation.iter().filter(|l| l.exempt && l.amount > Decimal::ZERO).map(|l| l.amount).sum();
     BasisFigures {
         revenue,
         accounting_income: pl.profit_before_tax,
-        // Exempt income only counts when it is part of accounting income.
-        exempt_income: adj.get("exempt_income").copied().unwrap_or_default().min(pl.other_income.max(Decimal::ZERO)),
+        participation: participations::exempt(participation),
+        exempt_income: adj.get("exempt_income").copied().unwrap_or_default().min((income - claimed).max(Decimal::ZERO)),
         other_deductions: adj.get("other_deductions").copied().unwrap_or_default(),
         interest_expense: interest.0,
         interest_income: interest.1,
@@ -2076,11 +2087,9 @@ pub fn period_input(
     let cash = books.profit_and_loss(start, end, ledger::Basis::Cash);
     let codes = books.depreciation_codes();
     let depreciation = |pl: &ProfitAndLoss| pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum();
-    let participation =
-        participations::exempt(&participations::lines(&profile.participations, &period.participation_income));
-    let figures = |pl: &ProfitAndLoss| BasisFigures {
-        participation,
-        ..basis_figures(pl, adj, interest(books, pl, &profile.interest_accounts), depreciation(pl))
+    let participation = participations::lines(&profile.participations, &period.participation_income);
+    let figures = |pl: &ProfitAndLoss| {
+        basis_figures(pl, adj, interest(books, pl, &profile.interest_accounts), depreciation(pl), &participation)
     };
     // The election is for financial statements on the accrual basis only (Art. 20(3)).
     let accrual_figures = BasisFigures {

@@ -1950,3 +1950,26 @@ async fn cost_below_profit_before_tax_is_not_added_back() {
         assert_eq!(f["ct"]["tax_due"], "56250.00");
     }
 }
+
+#[tokio::test]
+async fn exemption_includes_dividends_booked_as_revenue() {
+    let Some(mut b) = owner("ct-dividend").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    b.ok(
+        "POST",
+        &format!("{base}/ledger/accounts"),
+        Some(json!({"code":"4010","name":"Local dividends","type":"income"})),
+    )
+    .await;
+    let journals = format!("{base}/ledger/journals");
+    b.ok("POST", &journals, Some(journal("2025-04-01", "1010", "4000", "900000"))).await;
+    b.ok("POST", &journals, Some(journal("2025-04-02", "1010", "4010", "100000"))).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let exemption = |n: &str| json!({"adjustments":{"exempt_income":n}});
+    let f = b.ok("PUT", &ct, Some(exemption("100000"))).await;
+    assert_eq!(f["ct"]["exempt_income"], "100000.00");
+    assert_eq!(f["ct"]["tax_due"], "47250.00");
+    let f = b.ok("PUT", &ct, Some(exemption("1000000.01"))).await;
+    assert_eq!(f["ct"]["exempt_income"], "1000000.00");
+}
