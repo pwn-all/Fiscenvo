@@ -322,6 +322,8 @@ carried, and the register on that day and after every change up to the period's 
 share they held counts. Every holder counts at any size, looked through companies that hold shares (Article 39(2)
 counts a change in the direct or the indirect ownership); the part of a company's stake whose owners are not entered
 stays with that company. Exactly 50% keeps the losses; 49.99% forfeits them (warning `losses_forfeited_continuity`).
+Holders are followed by ID number; an entry saved without one is the holder of the same type and name with a number
+(adding a passport number later is no change of persons), unless two numbered holders share that name.
 The register decides only when it covers that first day and the return has no answer of its own: the box "the same
 business continues" (Article 39(1)(b), a judgement only the user can make) wins when ticked or unticked (when it says
 the losses continue against a register that shows a change of more than 50%, the data check
