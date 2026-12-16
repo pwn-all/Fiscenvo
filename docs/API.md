@@ -1410,6 +1410,9 @@ type ExpenseInput = {
   received_on?: string;         // the tax invoice (credit note) was received: input tax is recovered from then (≥ date)
   vat_date?: string;            // a later day whose return claims it (not on credit notes; later than the next
                                 // return raises the check input_tax_recovered_late)
+  supply_date?: string;         // the supplier's date of supply, before `date` (a received e-invoice's tax point
+                                // date): a VAT group membership counts by it; kept when an edit by the same supplier
+                                // leaves it out while still before `date` (422 out_of_range: after `date`)
   due_date?: string;            // a bill to pay later: owed until payments settle it (not with cash, card, employee)
   pay_later?: boolean;          // request only: a bill due on the supplier's payment terms (else its date)
   // a bill's intended means of payment: "cash" counts what it still owes as paid in cash for the cash limit of input
@@ -1649,7 +1652,8 @@ The group's VAT returns and audit file are the representative's (`/api/companies
 each other member is read with the key of the person preparing them when they are an owner of it in a browser
 session, else with that member's grant (above); `403 vat_group_owner` when a member has neither; a member's own
 return for a period in the group is `409 vat_representative` (for a period it spent partly in the group, a day the
-FTA set, its own return holds the other days); `409 vat_group_changed` when the members' copies differ; FAF dates across a day a member
+FTA set, its own return holds the other days), also for a restored member or one registered again, by the group
+periods filed for it (`vat_group_periods`); `409 vat_group_changed` when the members' copies differ; FAF dates across a day a member
 joined or left `409 vat_group_membership_changed`. Filing the group's return closes the period in every member
 (audited `vat_group.filed` there, with the representative and the period). Invoices of a member carry the group TRN;
 one to another member is out of scope (`intra_group: true`, `einvoice_excluded: "tax_group"`), and a purchase from one

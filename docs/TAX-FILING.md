@@ -877,7 +877,7 @@ remaining years count as not for business, so nothing is deemed: the scheme carr
 | --- | ----------- |
 | The seller | On the asset: **Went with the business on** (`transferred`); record the sale in the register too (disposal date and price, no disposal treatment needed). The year of the scheme holding that day is adjusted on its own use up to that day (a year used for both takes its percentage up to the transfer only) in the return of the period holding it (58(15)); nothing after it, whatever tax group the seller joins or leaves later. If the day ends a VAT period, record a `business_transfer` year end too, so the tax year ends there (58(13)). |
 | The buyer | Add the asset by hand with **Received with a business: continues at year** (`continues`, 2 to 10 or 5), the first use the day after the transfer, and the seller's W and X from its register (58(4)-(5)): a transfer is not a supply, so the buyer's own purchase gives neither. The years from there are adjusted as usual. |
-| A member joining a VAT tax group | The `tax_group_joined` year end (the day before joining, Art. 55(4)(b)) comes from the group's registration ([VAT groups](#vat-groups)); record it by hand only for a group not registered here. The member's business is then the representative member's (Art. 12(1)(a), (g)): the member adjusts the year ending that day in its last return, and the group the years after. An asset the member sold before joining keeps its remaining years in that sale's return. |
+| A member joining a VAT tax group | The `tax_group_joined` year end (the day before joining, Art. 55(4)(b)) comes from the company's days in the group (its registration and the group periods filed for it, also restored: [VAT groups](#vat-groups)); record it by hand only for a group not registered here. The member's business is then the representative member's (Art. 12(1)(a), (g)): the member adjusts the year ending that day in its last return, and the group the years after. An asset the member sold before joining keeps its remaining years in that sale's return. |
 | A member leaving it | The `tax_group_left` year end (the last day as a member, Art. 55(4)(c)), likewise; the group adjusts the year ending that day in its return of the period holding it (58(15)), and the member is a registrant again the next day (Art. 15(5)) and adjusts its scheme assets again from the next year. |
 
 A VAT group registered here ([VAT groups](#vat-groups)) splits each asset the same way: the group's return adjusts a
@@ -945,8 +945,8 @@ received from a supplier that decides which checks FTA Decision 13/2026 asks for
 membership, for a member's purchases of its days in the group; a member's own purchases before it joined or after it
 left were received by it, not the group, and count only for its own days outside the group (Executive Regulation
 Art. 12(1)(e)). The group's return reads them with each member's key or grant, once per return; approving it keeps
-the other members' purchases in the group of the period and of the 12 months before it in each member's share (each
-counted once), so the member's own books, purchase screens and supplier list count them too (before approval they
+the other members' purchases in the group of the period, of the 12 months before it and those recorded after it in
+each member's share (each counted once), so the member's own books, purchase screens and supplier list count them too (before approval they
 count its own). A member restored from a backup, without the registration, keeps its days in the group from the
 group periods filed for it, for these counts and for which of its filed returns held a bill's input tax changes.
 
@@ -962,7 +962,9 @@ member (the customer's TRN is the group's or that member's own) is issued out of
 e-invoicing until 31 December 2028 (MoF E-invoicing Guidelines §6.3.3); a purchase from another member is saved only
 as out of scope (`422 treatment: out_of_scope`). The date of supply decides on both sides: an invoice issued after
 joining for a supply made before is taxed, and a purchase invoice dated before joining is recovered whenever it is
-received. A credit or debit note follows the invoice it corrects, so one for a sale made before joining keeps its VAT;
+received. A received e-invoice's date of supply (its tax point date, when before its invoice date) is kept with the
+purchase (`supply_date`; kept on later edits by the same supplier while before the invoice's date) and decides it,
+not the invoice's date. A credit or debit note follows the invoice it corrects, so one for a sale made before joining keeps its VAT;
 a supplier's note charging VAT is for a supply made outside the group and adjusts input tax as any note does. The day before a member joins and its last
 day end its tax year (Art. 55(4)(b)-(c)) for partial exemption and the capital assets scheme.
 
@@ -1034,13 +1036,39 @@ with the scope the route needs) prepares and files the group return and its FAF.
 key and rotates the member's key; the granting owner losing the membership, a replaced `PLUGIN_KEY` or a restore
 ends it too. Without an owner signed in or a grant for every member: `403 vat_group_owner`.
 
-**Limits.** A backup restored into a new company
-leaves the registration out, because it names the other members. Its books stay those of the backup: it brings the
-shares in effect then (one of a group return reopened since is left out of it), the days the group's filed returns
-closed with what they deferred and released, and the days its own return of a period it joined or left within
-reported. The restored company is not a member: register it in a group again from the first period not filed yet (the
-filed ones stay closed, `period_locked`). Capital assets moved into or out of the group are entered as the table above
-says.
+**Restored, registered again, or a group that ended.** A backup restored into a new company leaves the registration
+out, because it names the other members. Its days in groups stay: the group periods filed for it
+(`vat_group_periods`; the representative's own days too, marked, since migration 0400 also for group returns filed
+before), the shares in effect then (one of a group return reopened since is left out of it), what the group's filed
+returns deferred and released, and the days its own return of a period it joined or left within reported. Every
+question about a company's days reads these with the live registration, merged into runs of consecutive days
+(`vat_group::Membership`), so it gets the same answer live, restored (before or after its own returns), registered
+again, or after its group ended:
+- its tax years end the day before each run and on its last day (Executive Regulation Art. 55(4)(b)-(c)), so neither
+  its own returns nor its books wash a group's year up again, and the capital assets scheme passes to and from the
+  group on those days (also seen from the group's return);
+- its own return of a period the group's filed return reported in part reports the other days, also before that own
+  return is filed; a period the group reported in full answers `409 vat_representative`, and its calendar and
+  reminders skip it;
+- its books apportion a period it joined or left within in two parts, each at the figures of the return reporting it
+  (the period-end move to 7260 of each on that part's last day, a capitalised purchase's share by its part);
+- archiving its filed return again makes the audit file of the days that return reported;
+- a change to the use of a capital asset's scheme year the group's filed return adjusted is refused (`409
+  period_locked`), the use compared, not the member's own percentage (a year used for both is the group's percentage);
+- its supplier checks count the group's purchases of its days, and those recorded after them that the group's return
+  counted for its purchases (the next 12 months of Decision 13/2026 Art. 6(2)).
+
+The restored company is not a member: register it in a group again from the first period not filed yet (the filed ones
+stay closed, `period_locked`). Its shares of days before the new registration's first day stay as restored (no return
+of the new registration gave them, so its approvals and reopenings leave them be), also in its next backup; days that
+continue the old ones are one run. A restored company not registered again is out of its group from the last day the
+group filed for it. A group that ends with its representative leaves no return of the group to correct an error in:
+an error found in one of its returns is disclosed (`required`, Tax Procedures Executive Regulation Art. 10(1)(b)(2)),
+the representative's own later returns being another taxable person's; the disclosure's export names the group's TRN,
+as the return's own does. Capital assets moved into or out of the group are entered as the table above says. A
+restored company registered in another group from the day after its old group's last filed day is one run too (both
+years are a group's, washed up by neither its own returns nor books): enter the year end between by hand (Settings →
+Tax) if it matters.
 
 ### E-commerce supplies by emirate
 

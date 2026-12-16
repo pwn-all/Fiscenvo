@@ -432,12 +432,18 @@ pub fn route(kind: &str, difference: Decimal, rows: &[Row], return_left: bool) -
 }
 
 /// No VAT return is left to correct an error of `d`'s return in (Art. 10(1)(b)(2)): the registration ended (a final
-/// period) and its final return is filed, or was due, by the day the error was found.
+/// period) and its final return is filed, or was due, by the day the error was found. A VAT group's return (its
+/// representative's) has only the group's own left: none once the group ended (its last day in `Membership`), whatever
+/// the representative files on its own after.
 async fn no_return_left(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<bool> {
-    let cal = filings::settings(&st.db, ctx.id).await?;
-    let Some((cal, last)) = cal.and_then(|c| c.vat_final.map(|last| (c, last))).filter(|_| d.kind == "vat") else {
-        return Ok(false);
+    let Some(cal) = filings::settings(&st.db, ctx.id).await?.filter(|_| d.kind == "vat") else { return Ok(false) };
+    let m = crate::vat_group::Membership::load(st, ctx).await?;
+    let on = d.period_start;
+    let group_end = match m.days.iter().find(|(a, b)| *a <= on && on <= *b) {
+        Some((_, end)) if !m.theirs(on) => Some(*end).filter(|e| *e != Date::MAX),
+        _ => None,
     };
+    let Some(last) = group_end.or(cal.vat_final) else { return Ok(false) };
     let p = filings::vat_period(&cal, last);
     let filed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2 \
@@ -1091,7 +1097,9 @@ async fn export(
         let profile = ctx.profile(&st.db).await?;
         let mut out = doc.clone();
         out["form"] = json!(format!("{}-VD", d.kind.to_uppercase()));
-        out["taxpayer"] = json!({ "legal_name": profile.legal_name, "trn": profile.trn });
+        // A VAT group's return was the group's: its TRN, as the return's own export (`filings::export_json`).
+        let trn = doc["before"]["group_trn"].as_str().map(String::from).or(profile.trn);
+        out["taxpayer"] = json!({ "legal_name": profile.legal_name, "trn": trn });
         out["generator"] = json!(crate::version::product());
         let body = crate::return_file::json(&key, out).into_bytes();
         return Ok(crate::io::download("application/json", format!("{name}.json"), body));

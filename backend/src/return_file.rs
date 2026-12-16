@@ -306,10 +306,17 @@ pub async fn archive_return(
 ) -> AppResult<Vec<uuid::Uuid>> {
     let folder = period_folder(st, ctx, kind, p).await?;
     let mut ids = Vec::new();
-    // One audit file for each part of the period a VAT group's membership did not change within (`faf_ranges`); one that
+    // One audit file for each part of the representative's period a VAT group's membership did not change within
+    // (`faf_ranges`), a member's of the days its return reported (`own_days`, kept with it: also restored); one that
     // cannot be made does not keep the return's own files out of the archive.
     let ranges = match kind {
-        "vat" => crate::vat_group::faf_ranges(crate::vat_group::load(st, ctx).await?.as_ref(), ctx.id, &p)?,
+        "vat" => match crate::vat_group::load(st, ctx).await?.filter(|g| g.representative == ctx.id) {
+            Some(g) => crate::vat_group::faf_ranges(&g, &p),
+            None => {
+                let own = Box::pin(crate::filings::own_days(st, ctx, &p)).await?;
+                vec![(own.start, own.end)]
+            }
+        },
         _ => vec![(p.start, p.end)],
     };
     let mut failed = None;

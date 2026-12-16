@@ -267,11 +267,13 @@ impl Settings {
     /// Tax year `y` was the company's VAT group's (its days in the group, `membership`): the group's returns report its
     /// wash-up and the shares of it released later, not the company's own. Never seen as the group (`as_group`).
     fn group_year(&self, y: (Date, Date)) -> bool {
-        let day =
-            |reason: &str| self.membership.iter().find(|m| m.reason == reason).and_then(|m| v::parse_date(&m.date));
-        !self.as_group
-            && day("tax_group_joined").is_some_and(|before| before < y.0)
-            && day("tax_group_left").is_none_or(|last| y.0 <= last)
+        !self.as_group && self.in_group_on(y.0)
+    }
+
+    /// `d` is one of its days in a VAT group: the last `membership` year end before it is the day before it joined.
+    fn in_group_on(&self, d: Date) -> bool {
+        let cuts = self.membership.iter().filter_map(|y| Some((v::parse_date(&y.date)?, y.reason.as_str())));
+        cuts.filter(|(cut, _)| *cut < d).max().is_some_and(|(_, reason)| reason == "tax_group_joined")
     }
 
     /// The first day whose figures or entries differ between `self` and `other`, with the field that moves it.
@@ -326,9 +328,7 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
         Some(d) => open_doc(&ctx.dek, "vat_recovery", ctx.id, &d)?,
         None => Settings::default(),
     };
-    if let Some(group) = crate::vat_group::load(st, ctx).await? {
-        s.membership = group.boundaries(ctx.id);
-    }
+    s.membership = crate::vat_group::Membership::load(st, ctx).await?.year_ends();
     Ok(s)
 }
 
@@ -448,6 +448,21 @@ pub fn tax_year(s: &Settings, cal: &Calendar, d: Date) -> (Date, Date) {
         }
     }
     (start, end)
+}
+
+/// The days of the VAT period holding `d` on its side of the company's VAT group membership (`membership`): a period it
+/// joined or left within (a day the FTA set, Executive Regulation Art. 11(2)(b)) is reported in two returns, the group's
+/// and its own, each part apportioned at its own figures.
+pub(crate) fn period_part(s: &Settings, cal: &Calendar, d: Date) -> filings::Period {
+    let mut p = filings::vat_period(cal, d);
+    for cut in s.membership.iter().filter_map(|y| v::parse_date(&y.date)) {
+        if p.start <= cut && cut < d {
+            p.start = cut.next_day().unwrap_or(cut);
+        } else if d <= cut && cut < p.end {
+            p.end = cut;
+        }
+    }
+    p
 }
 
 /// The day the adjustments of the tax year ending `year_end` are reported and booked on: the first day of the next tax
@@ -880,20 +895,23 @@ impl Residual {
 /// limit took is out of its period's apportionment (`InputTax`); it gets what the period's percentage recovers of it,
 /// for when it is paid another way (Art. 54(3); `StoredExpense::input_vat_changes_with`).
 pub(crate) fn residual_bills(s: &Settings, cal: &Calendar, docs: &Docs, frozen: &BTreeMap<Date, Decimal>) -> Residual {
-    let mut periods = BTreeMap::<Date, Vec<_>>::new();
+    // By the return reporting each: a period joined or left within is two parts (`period_part`); the company's approved
+    // return of the period (`frozen`, by its last day) froze its own part's percentage, not the group's.
+    let mut periods = BTreeMap::<(Date, Date), Vec<_>>::new();
     for e in docs.expenses.iter().filter(|e| e.imported.is_none()) {
         if let Some(tp) = e.data.tax_point()
             && e.data.residual_by_box() != [Decimal::ZERO; 2]
         {
-            periods.entry(filings::vat_period(cal, tp).end).or_default().push(e);
+            let p = period_part(s, cal, tp);
+            periods.entry((p.start, p.end)).or_default().push(e);
         }
     }
     let mut out = Residual::default();
-    for (end, mut purchases) in periods {
-        let percent = frozen
-            .get(&end)
-            .copied()
-            .unwrap_or_else(|| period(s, cal, docs, filings::vat_period(cal, end).start, end).percent);
+    for ((start, end), mut purchases) in periods {
+        let whole = filings::vat_period(cal, end);
+        let own = (whole.start, whole.end) == (start, end) || !s.in_group_on(start);
+        let percent =
+            frozen.get(&whole.end).filter(|_| own).copied().unwrap_or_else(|| period(s, cal, docs, start, end).percent);
         let share = |x: Decimal| round2(x * percent / Decimal::ONE_HUNDRED);
         purchases.sort_by_key(|e| e.id);
         let (blocked, purchases): (Vec<_>, Vec<_>) = purchases.into_iter().partition(|e| e.data.cash_blocked());
@@ -1225,6 +1243,10 @@ pub struct CapitalAdjustment {
     pub reversal: bool,
     /// R - Z = W × (Q - X) / intervals: positive is more input tax, in box 9's adjustment column.
     pub adjustment: Decimal,
+    /// The use Q follows (`ATTRIBUTIONS`, or the disposal's): a VAT group's `residual` is the group's percentage, which
+    /// a member's own books cannot work out (`ledger::ensure_recovery_unlocked` compares the use).
+    #[serde(skip)]
+    pub used: String,
 }
 
 /// The years of the scheme of every asset reported on a day `wanted` accepts, each with that day. Only those years'
@@ -1349,6 +1371,7 @@ pub fn capital_adjustments(
                         after_disposal,
                         reversal,
                         adjustment: if reversal { -adjustment } else { adjustment },
+                        used: how.to_string(),
                     },
                 ));
             }
@@ -1435,23 +1458,24 @@ pub(crate) fn postings_net_of_assets(
         .filter(|e| e.imported.is_none() && !e.data.totals().residual_vat_aed.is_zero())
         .filter_map(|e| e.data.tax_point())
         .collect();
-    let starts: BTreeSet<Date> = points.iter().map(|d| filings::vat_period(cal, *d).start).collect();
+    // A period joined or left within is two parts, each at the figures of the return reporting it (`period_part`).
+    let parts: BTreeSet<(Date, Date)> =
+        points.iter().map(|d| period_part(s, cal, *d)).map(|p| (p.start, p.end)).collect();
     // By the purchases' own days: a year that starts within a period (a day the FTA set for leaving a group) is not the
     // period's first day's.
     let years: BTreeSet<(Date, Date)> = points.iter().map(|d| tax_year(s, cal, *d)).collect();
     let mut out = Vec::new();
-    for start in starts {
-        let p = filings::vat_period(cal, start);
-        let a = period(s, cal, docs, p.start, p.end);
-        let ours = group || docs.expenses(p.start, p.end).any(|e| residual.pooled.contains(&e.id));
-        let pooled = ours.then(|| residual.not_recovered(docs.expenses(p.start, p.end))).flatten();
-        let lost = pooled.unwrap_or_else(|| a.not_recoverable()) - capitalised.get(&p.end).copied().unwrap_or_default();
+    for (start, end) in parts {
+        let a = period(s, cal, docs, start, end);
+        let ours = group || docs.expenses(start, end).any(|e| residual.pooled.contains(&e.id));
+        let pooled = ours.then(|| residual.not_recovered(docs.expenses(start, end))).flatten();
+        let lost = pooled.unwrap_or_else(|| a.not_recoverable()) - capitalised.get(&end).copied().unwrap_or_default();
         if !lost.is_zero() {
             let memo = match pooled {
                 Some(_) => "Residual input VAT not recovered (VAT group)".to_string(),
                 None => format!("Residual input VAT not recovered ({}%)", a.percent),
             };
-            out.push(entry(p.end, memo, lost));
+            out.push(entry(end, memo, lost));
         }
     }
     // A year whose wash-up a VAT group's approved return reports (its day is in the group's periods, `windows`) is the
@@ -1564,7 +1588,10 @@ mod tests {
                 fta_set: false,
             }],
         };
-        let s = Settings { membership: g.boundaries(cid), ..Default::default() };
+        let s = Settings {
+            membership: crate::vat_group::Membership::of(&[], Some(&g), cid).year_ends(),
+            ..Default::default()
+        };
         assert_eq!(tax_year(&s, &cal(1, "2027-01-01"), day("2027-05-01")), (day("2027-04-01"), day("2027-09-30")));
         let mut c = cal(3, "2027-03-15");
         c.vat_first_end = Some(day("2027-05-31"));
@@ -2290,6 +2317,45 @@ mod tests {
     /// of that year, and its books post none. Here the group ends with it (its representative leaves too: the group is
     /// deregistered, Art. 11(1)(d), 55(4)(a)): the group's final return reports the wash-up on its last day, not the
     /// representative's own October return, which has no other members' purchases.
+    /// A company's tax years and VAT period parts follow its runs of days in VAT groups (`vat_group::Membership`), one or
+    /// several (restored, or in a group again): each run's days are a group's years, a period joined or left within on a
+    /// day the FTA set is two parts, each at its own percentage.
+    #[test]
+    fn a_companys_years_and_periods_follow_its_runs_in_groups() {
+        let q = cal(3, "2025-01-01");
+        let of = |days: Vec<(Date, Date)>| Settings {
+            exempt_supplies: true,
+            membership: crate::vat_group::Membership { days, others: vec![] }.year_ends(),
+            ..Default::default()
+        };
+        // In from 1 July 2025 to 30 September, and again from 1 January 2026.
+        let s = of(vec![(day("2025-07-01"), day("2025-09-30")), (day("2026-01-01"), Date::MAX)]);
+        assert_eq!(tax_year(&s, &q, day("2025-11-01")), (day("2025-10-01"), day("2025-12-31")));
+        let years = [("2025-04-01", false), ("2025-07-01", true), ("2025-10-01", false), ("2026-01-01", true)];
+        for (start, group) in years {
+            assert_eq!(s.group_year(tax_year(&s, &q, day(start))), group, "{start}");
+        }
+        // Left on 15 November: its own days of Q4 are apportioned alone, 0% of its 100 exempt (not the quarter's 50%).
+        let s = of(vec![(day("2026-07-01"), day("2026-11-15"))]);
+        let part = |d: &str| {
+            let p = period_part(&s, &q, day(d));
+            (p.start, p.end)
+        };
+        assert_eq!(part("2026-10-05"), (day("2026-10-01"), day("2026-11-15")));
+        assert_eq!(part("2026-12-05"), (day("2026-11-16"), day("2026-12-31")));
+        assert_eq!(part("2027-02-01"), (day("2027-01-01"), day("2027-03-31")));
+        let expenses = [
+            expense("2026-10-05", "100", "taxable"),
+            expense("2026-11-20", "100", "exempt"),
+            expense("2026-12-05", "100", "residual"),
+        ];
+        let docs = docs_of(&[], &expenses, &[]);
+        let moved = postings(&s, &q, &docs, day("2027-01-01"));
+        let lost: Vec<(Date, String)> = moved.iter().map(|p| (p.date, p.memo.clone())).collect();
+        assert_eq!(lost, [(day("2026-12-31"), "Residual input VAT not recovered (0%)".to_string())]);
+        assert_eq!(residual_bills(&s, &q, &docs, &BTreeMap::new()).recovered[&expenses[2].id], (d("0"), d("0")));
+    }
+
     #[test]
     fn a_member_leaving_its_group_leaves_that_years_wash_up_to_the_group() {
         let q = cal(3, "2026-01-01");

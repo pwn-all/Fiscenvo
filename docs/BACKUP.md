@@ -52,9 +52,12 @@ A VAT group's registration is left out (it names the other member companies: reg
 group again from the first period not filed yet), but what the group's approved returns gave the company's own
 purchases (`vat_group_shares_enc`) comes back with them, so its books stay as they were and its later returns take back
 or recover again from the group's figures. Only the shares in effect when the backup is made go into it: one of a group
-return reopened since is left out. The days the group's filed returns closed (`vat_group_periods`), with what they
-deferred until the supplier is verified and released, and the days its own return of a period it joined or left within
-reported (`filings.reported_from`, `reported_until`) come back too.
+return reopened since is left out. The days the group's filed returns closed (`vat_group_periods`, the
+representative's own marked), with what they deferred until the supplier is verified and released, and the days its own
+return of a period it joined or left within reported (`filings.reported_from`, `reported_until`) come back too: the
+restored company's tax years, own returns, books, capital assets scheme locks and audit files keep its days in the
+group as they were ([TAX-FILING.md](TAX-FILING.md#vat-groups), "Restored, registered again"). Registered in a group
+again, the shares of its days before that registration stay, in its next backup too.
 
 Exchange rates (`fx_rates`) are not company data: public rates, fetched again when needed
 ([FX-RATES.md](FX-RATES.md#cache)).

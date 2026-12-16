@@ -801,6 +801,8 @@ pub fn expense_from(
         credit_note: p.kind == "credit_note",
         debit_note,
         original_document: p.preceding.clone().map(|n| n.chars().take(100).collect()),
+        // Its VAT group membership counts by the day of supply (`vat_group::Group::internal_purchase`).
+        supply_date: p.supply_date().map(str::to_string),
         ..Default::default()
     };
     // Line by line (docs/INBOUND.md "Converting"): a document mixing VAT categories reports each in its own box.
@@ -2113,6 +2115,12 @@ mod tests {
         let p = parse_ubl(&referring.replace(">380</cbc:InvoiceTypeCode>", ">383</cbc:InvoiceTypeCode>")).unwrap();
         let e = expense_from(&p, None, None, None, None);
         assert_eq!((e.debit_note, e.original_document.as_deref()), (true, Some("SUP-000")));
+        // A date of supply before the invoice's is kept: a VAT group membership counts by it.
+        let supplied = SAMPLE
+            .replace("<cbc:InvoiceTypeCode>", "<cbc:TaxPointDate>2026-11-14</cbc:TaxPointDate><cbc:InvoiceTypeCode>");
+        let e = expense_from(&parse_ubl(&supplied).unwrap(), None, None, None, None);
+        assert_eq!((e.date.as_str(), e.supply_date.as_deref()), ("2026-11-20", Some("2026-11-14")));
+        assert_eq!(expense_from(&parse_ubl(SAMPLE).unwrap(), None, None, None, None).supply_date, None);
     }
 
     /// A received line is the company's item with its GTIN as barcode, else the one whose SKU is the seller's item id;
