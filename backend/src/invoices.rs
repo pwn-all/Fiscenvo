@@ -112,6 +112,9 @@ pub struct Line {
     /// input tax was not recovered (Executive Regulation Art. 29(5)); their cost is the purchase price.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub margin_sources: Vec<Uuid>,
+    /// Total allocated cost in document currency, before rounding a unit price for display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_cost: Option<Decimal>,
     /// Retention left off this tax invoice (B151, `Retention::vat` "on_release"): quantity −1, what is withheld as the
     /// price, in one tax category. Set by the app from the invoice's `retention` (`normalize`); work certified all the
     /// same, so the ledger books it in retention receivable (1105), not as less revenue.
@@ -1446,7 +1449,11 @@ pub async fn self_billed_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResult<
 }
 
 /// Sales documents, or (`self_billed`) only the self-billed invoices.
-async fn load_kinds(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, self_billed: bool) -> AppResult<Vec<Stored>> {
+pub(crate) async fn load_kinds(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    self_billed: bool,
+) -> AppResult<Vec<Stored>> {
     let rows = sqlx::query(
         "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices WHERE company_id = $1 \
          AND deleted_at IS NULL AND (kind = 'self_billed') = $2 ORDER BY created_at DESC",
@@ -1740,6 +1747,7 @@ pub fn normalize(input: &mut InvoiceInput) {
         if l.tax_category != calc::MARGIN || input.kind != "invoice" || input.debit_note.is_some() {
             l.margin_sources.clear();
         }
+        l.margin_cost = None;
         l.margin_sources.sort();
         l.margin_sources.dedup();
         crate::items::LotLine::normalize(&mut l.lots);
@@ -2836,15 +2844,15 @@ pub(crate) async fn issue_loaded(
         s.doc.input.contract = crate::contracts::for_invoice(st, ctx, s.id, &s.doc.input.currency).await?;
     }
     s.doc.supplier_bank = supplier_bank(st, ctx, &s).await?;
-    // The purchase price of margin-scheme lines linked to their purchases (Executive Regulation Art. 29(5)).
-    crate::vat_records::margin_prices(st, ctx, &mut s).await?;
-    pint_ae::check(&s.doc)?;
     crate::vat_records::tax_free_check(st, ctx, &s).await?;
     rc_refused(st, ctx, &s).await?;
     s.doc.moves_goods = Some(goods_move(&s.kind, &s.doc.input));
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
     let mut tx = ctx.begin(&st.db).await?;
+    // Price and reserve each linked purchase under its row lock until issue commits.
+    crate::vat_records::margin_prices(&mut tx, ctx, &mut s).await?;
+    pint_ae::check(&s.doc)?;
     // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
     // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
     // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.
@@ -2856,8 +2864,6 @@ pub(crate) async fn issue_loaded(
         s.doc.credit_check =
             crate::statements::credit_check(st, ctx, &mut tx, customer, unpaid, order, credit_override_reason).await?;
     }
-    // One purchase backs one margin-scheme sale (its stock book line).
-    crate::vat_records::margin_unique(st, ctx, &mut tx, &s).await?;
     // A fixed asset it sells leaves the register with it (or comes back with a credit note).
     if s.doc.input.lines.iter().any(|l| l.asset_id.is_some()) {
         crate::ledger::sell_assets(st, ctx, &mut tx, &s, original).await?;

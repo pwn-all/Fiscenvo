@@ -860,6 +860,8 @@ pub(crate) fn for_customer(mut json: Value) -> Value {
     for line in o.get_mut("lines").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut)
     {
         line.remove("purchase_price");
+        line.remove("margin_cost");
+        line.remove("margin_sources");
     }
     if let Some(t) = o.get_mut("totals").and_then(Value::as_object_mut) {
         t.remove("margin_vat");

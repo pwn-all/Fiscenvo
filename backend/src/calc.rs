@@ -144,8 +144,13 @@ pub fn compute_doc(lines: &[Line], adjustments: &[Adjustment], payments: &[Payme
             let discount = round2(gross * l.discount_percent.unwrap_or_default() / HUNDRED);
             let net = gross - discount;
             let tax = round2(net * charged_rate(&l.tax_category) / HUNDRED);
-            let margin_vat =
-                if l.tax_category == MARGIN { margin_vat(net, l.quantity, l.purchase_price) } else { Decimal::ZERO };
+            let margin_vat = if l.tax_category != MARGIN {
+                Decimal::ZERO
+            } else if let Some(cost) = l.margin_cost {
+                margin_vat(net, Decimal::ONE, Some(cost))
+            } else {
+                margin_vat(net, l.quantity, l.purchase_price)
+            };
             LineTotals {
                 gross,
                 discount,

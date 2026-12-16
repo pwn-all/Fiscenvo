@@ -1833,6 +1833,7 @@ mod tests {
             attributes: Vec::new(),
             origin_country: None,
             margin_sources: Vec::new(),
+            margin_cost: None,
             retention: false,
             retention_of: None,
             retention_rate: None,

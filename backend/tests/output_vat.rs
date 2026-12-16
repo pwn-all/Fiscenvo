@@ -1056,3 +1056,33 @@ async fn supplier_turnover_survives_recreating_its_profile() {
     assert_eq!(f["deferred_input_tax"], "250.00");
     assert_eq!(check["supplier"]["state"]["previous_12m"], "120000.00");
 }
+
+fn margin_purchase(name: &str, price: &str) -> Value {
+    json!({"date":"2026-03-01","supplier_name":"Private seller","supplier_country":"AE",
+        "description":name,"category":"cost_of_sales","currency":"AED","net_amount":price,
+        "vat_amount":"0","treatment":"margin_goods","recoverable_percent":"100"})
+}
+
+fn margin_sale(buyer: &str, price: &str, sources: Value) -> Value {
+    let mut l = line("Used goods", "G", price, "N");
+    l["margin_sources"] = sources;
+    let mut sale = invoice(buyer, "2026-03-20", json!([l]));
+    sale["transaction_flags"] = json!("00100000");
+    sale["margin_confirmed"] = json!(true);
+    sale
+}
+
+#[tokio::test]
+async fn margin_cost_of_a_lot_is_shared_by_the_units_sold() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let lot = id(&b.ok("POST", &format!("{base}/expenses"), Some(margin_purchase("Two items", "21000"))).await);
+    let mut sale = margin_sale(&buyer, "15750", json!([lot]));
+    let first = sale["lines"][0].clone();
+    sale["lines"].as_array_mut().unwrap().push(first);
+    let sold = issued(&mut b, &base, sale).await;
+    assert_eq!(sold["totals"]["margin_vat"], "500.00");
+    for l in sold["totals"]["lines"].as_array().unwrap() {
+        assert_eq!(l["margin_vat"], "250.00");
+    }
+}

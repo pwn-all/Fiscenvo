@@ -689,7 +689,10 @@ the scheme (`margin_goods`) and the costs of buying them with no input tax recov
 from them (a car bought for 40,000 with a 1,000 fee from an agent who is not registered: 41,000; sold for 52,500, VAT
 547.62). A cost whose VAT was recovered is refused (`lines.N.margin_sources: input_tax_recovered`), a link without the
 goods' purchase too (`no_purchase`), and one purchase backs one sale (`already_sold`; free again once the sale's goods
-come back with a credit note). Lines without links keep the price typed.
+come back with a credit note). Each linked purchase represents a whole lot. If several lines of one invoice
+name the same purchase, they share its cost in proportion to the units sold. The app rounds cumulative
+allocations so the cost is counted exactly once. Record separate purchases for lots sold on separate invoices.
+Lines without links keep the price typed.
 
 The **stock book** Art. 29(6)(a) asks for is the register `margin`: every good bought for the scheme with its cost and
 its sale, or on hand, and the sales typed without a link. For goods bought from a person who is not registered, the

@@ -3,6 +3,8 @@
 //! Regulation Art. 30), the profit margin scheme's stock book and purchase invoices (Art. 29(6)) and tax-free tags of
 //! the Tax Refunds for Tourists Scheme.
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::delete, routing::get, routing::post, routing::put};
@@ -485,77 +487,119 @@ pub(crate) fn charged_exports<'a>(all: impl Iterator<Item = &'a Stored>) -> Vec<
 // Profit margin scheme (Executive Regulation Art. 29(5)-(6))
 // ---------------------------------------------------------------------------
 
-/// Sets the purchase price of each margin-scheme line linked to its purchases (`Line::margin_sources`): the cost of
-/// the goods bought for the scheme (`margin_goods`) and of the costs of buying them whose input tax was not recovered
-/// (Art. 29(5), as amended by Cabinet Decision 149/2026), per unit in the document's currency. A cost whose VAT was
-/// recovered is refused. Lines without links keep the price typed (documents before links existed).
-pub(crate) async fn margin_prices(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
-    // The purchases' costs become the sale's purchase price: a member who cannot see purchases cannot link them.
-    if s.doc.input.lines.iter().any(|l| !l.margin_sources.is_empty()) {
-        ctx.need(crate::access::Area::Purchases, false)?;
-    }
-    let fx = s.doc.fx();
-    let mut e = Errors::default();
-    for (i, l) in s.doc.input.lines.iter_mut().enumerate().filter(|(_, l)| !l.margin_sources.is_empty()) {
-        let field = format!("lines.{i}.margin_sources");
-        let (mut cost, mut goods) = (Decimal::ZERO, false);
-        for id in &l.margin_sources {
-            let Ok(x) = crate::expenses::load_one(st, ctx, *id).await else {
-                e.add(field.clone(), "invalid");
-                continue;
-            };
-            let d = &x.data;
-            if d.reversal.is_some() || d.credit_note || x.approval.is_some() {
-                e.add(field.clone(), "invalid");
-            } else if d.parts().iter().all(|p| p.treatment == "margin_goods") {
-                (cost, goods) = (cost + d.totals().net_aed, true);
-            } else if !d.claimable_vat_aed().is_zero() {
-                e.add(field.clone(), "input_tax_recovered");
-            } else {
-                cost += d.totals().total_aed;
-            }
-        }
-        if !goods {
-            e.add(field, "no_purchase");
-        } else if !l.quantity.is_zero() && !fx.is_zero() {
-            l.purchase_price = Some((cost / fx / l.quantity).round_dp(4));
-        }
-    }
-    e.finish()
+/// Round cumulative shares so the cost of a lot is used exactly once, including its last fil.
+fn shares(total: Decimal, weights: &[Decimal]) -> Vec<Decimal> {
+    let sum: Decimal = weights.iter().sum();
+    let mut cumulative = Decimal::ZERO;
+    let mut used = Decimal::ZERO;
+    weights
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            cumulative += *w;
+            let fraction =
+                if sum.is_zero() { Decimal::from(i + 1) / Decimal::from(weights.len()) } else { cumulative / sum };
+            let target = round2(total * fraction);
+            let x = target - used;
+            used = target;
+            x
+        })
+        .collect()
 }
 
-/// In the issuing transaction: the linked purchases are locked, then none may back a sale already issued, unless that
-/// sale's goods came back with a credit note (two invoices issuing at once wait for each other here).
-pub(crate) async fn margin_unique(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    tx: &mut sqlx::PgConnection,
-    s: &Stored,
-) -> AppResult<()> {
-    let ids: Vec<Uuid> = s.doc.input.lines.iter().flat_map(|l| l.margin_sources.iter().copied()).collect();
+/// Each purchase is one lot. A lot named on several sale lines is split by their unit counts.
+fn margin_costs(s: &Stored, costs: &BTreeMap<Uuid, Decimal>) -> Vec<BTreeMap<Uuid, Decimal>> {
+    let mut rows = vec![BTreeMap::new(); s.doc.input.lines.len()];
+    let mut linked: BTreeMap<Uuid, Vec<usize>> = BTreeMap::new();
+    for (i, l) in s.doc.input.lines.iter().enumerate() {
+        for id in &l.margin_sources {
+            linked.entry(*id).or_default().push(i);
+        }
+    }
+    for (id, lines) in linked {
+        let Some(cost) = costs.get(&id) else { continue };
+        let quantities: Vec<_> = lines.iter().map(|&i| s.doc.input.lines[i].quantity).collect();
+        for (i, share) in lines.into_iter().zip(shares(*cost, &quantities)) {
+            rows[i].insert(id, share);
+        }
+    }
+    rows
+}
+
+/// Lock in purchase order before pricing or checking prior sales. The expense has no unit count
+/// of its own, so the complete lot must be sold together. A price adjustment is not a return.
+pub(crate) async fn margin_prices(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+    let mut ids = BTreeMap::new();
+    for (i, l) in s.doc.input.lines.iter().enumerate() {
+        for id in &l.margin_sources {
+            ids.entry(*id).or_insert(i);
+        }
+    }
     if ids.is_empty() {
         return Ok(());
     }
-    crate::expenses::lock_rows(&mut *tx, ctx, &ids).await?;
-    let all = invoices::load_all(st, ctx).await?;
-    let returned: Vec<Uuid> = all
-        .iter()
-        .filter(|n| n.issued() && invoices::goods_move(&n.kind, &n.doc.input) && n.kind == "credit_note")
-        .filter_map(|n| n.doc.input.credit_note.as_ref()?.original_invoice_id)
-        .collect();
-    let sold = |id: &Uuid| {
-        all.iter().any(|o| {
-            o.issued()
-                && o.id != s.id
-                && o.kind == "invoice"
-                && !returned.contains(&o.id)
-                && o.doc.input.lines.iter().any(|l| l.margin_sources.contains(id))
-        })
-    };
+    ctx.need(crate::access::Area::Purchases, false)?;
+    let mut costs = BTreeMap::new();
+    let mut goods = Vec::new();
     let mut e = Errors::default();
-    for (i, l) in s.doc.input.lines.iter().enumerate() {
-        if l.margin_sources.iter().any(sold) {
+    let fx = s.doc.fx();
+    for (id, i) in &ids {
+        let field = format!("lines.{i}.margin_sources");
+        let x = match crate::expenses::load_locked(tx, ctx, *id, false).await {
+            Err(AppError::Api { code: "not_found", .. }) => {
+                e.add(field, "invalid");
+                continue;
+            }
+            result => result?,
+        };
+        let d = &x.data;
+        let cost = if d.reversal.is_some() || d.credit_note || x.approval.is_some() {
+            e.add(field, "invalid");
+            continue;
+        } else if d.parts().iter().all(|p| p.treatment == "margin_goods") {
+            goods.push(*id);
+            d.totals().net_aed
+        } else if !d.claimable_vat_aed().is_zero() {
+            e.add(field, "input_tax_recovered");
+            continue;
+        } else {
+            d.totals().total_aed
+        };
+        costs.insert(*id, round2(cost / fx));
+    }
+    e.finish()?;
+    let all = invoices::load_kinds(&mut *tx, ctx, false).await?;
+    let mut e = Errors::default();
+    let rows = margin_costs(s, &costs);
+    for o in all.iter().filter(|o| o.issued() && o.kind == "invoice" && o.id != s.id && o.doc.input.margin()) {
+        let Some(i) = o.doc.input.lines.iter().flat_map(|l| &l.margin_sources).find_map(|id| ids.get(id)) else {
+            continue;
+        };
+        let returned: Decimal = all
+            .iter()
+            .filter(|n| {
+                n.issued()
+                    && n.kind == "credit_note"
+                    && invoices::goods_move(&n.kind, &n.doc.input)
+                    && n.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) == Some(o.id)
+            })
+            .flat_map(|n| &n.doc.input.lines)
+            .map(|l| l.quantity)
+            .sum();
+        if returned < o.doc.input.lines.iter().map(|l| l.quantity).sum::<Decimal>() {
             e.add(format!("lines.{i}.margin_sources"), "already_sold");
+        }
+    }
+    for (i, (l, row)) in s.doc.input.lines.iter_mut().zip(rows).enumerate() {
+        if l.margin_sources.is_empty() {
+            continue;
+        }
+        if !row.keys().any(|id| goods.contains(id)) {
+            e.add(format!("lines.{i}.margin_sources"), "no_purchase");
+        } else if !l.quantity.is_zero() {
+            let cost: Decimal = row.values().sum();
+            l.margin_cost = Some(cost);
+            l.purchase_price = Some((cost / l.quantity).round_dp(4));
         }
     }
     e.finish()
