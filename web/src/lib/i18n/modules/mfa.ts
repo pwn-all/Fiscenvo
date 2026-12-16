@@ -85,5 +85,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'team.pw_required': 'يجب عليهم تغيير كلمة المرور عند تسجيل الدخول التالي',
 	'team.pw_pending': 'تغيير كلمة المرور معلّق',
 	'err.password_change_required': 'قم بتغيير كلمة مرورك أولاً.',
-	'otp.digit': 'Digit {n} of {total}'
+	'otp.digit': 'الرقم {n} من {total}'
 };
