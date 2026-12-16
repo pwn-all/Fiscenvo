@@ -1103,6 +1103,10 @@ it may already have been printed or emailed as a tax invoice.
 
 ### Credit and re-issue
 
+When an invoice bills a delivery or disposes of a fixed asset, use a credit note for the actual change.
+The replacement cannot take over those links, so the combined action is unavailable (`409 linked_invoice`).
+It creates no draft or stock movement in that case.
+
 An e-invoice the buyer has is corrected by a credit note (MD 243/2025 Art. 6(2)(d) for administrative or numerical
 errors). **Credit and re-issue** (`POST …/reissue`) does both steps: a credit note for the whole invoice, issued at
 once (reason `DL8.61.1.A` by default: the supply as invoiced is cancelled and invoiced anew, so goods come back to

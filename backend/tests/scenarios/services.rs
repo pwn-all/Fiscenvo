@@ -516,6 +516,15 @@ async fn asset_sale_across_vat_periods() {
 }
 
 #[tokio::test]
+async fn reissue_cannot_leave_an_asset_without_its_disposal() {
+    let Some((mut co, issued)) = sold_van().await else { return };
+    let path = co.p(&format!("invoices/{}/reissue", id(&issued)));
+    let err = co.owner.fails(StatusCode::CONFLICT, "POST", &path, Some(json!({}))).await;
+    assert_eq!(err["error"], "linked_invoice");
+    assert_eq!(co.owner.get(&co.p("ledger/fixed-assets")).await[0]["disposed"], "2026-06-30");
+}
+
+#[tokio::test]
 async fn a_full_price_reduction_does_not_return_the_asset() {
     let Some((mut co, issued)) = sold_van().await else { return };
     let base = co.base.clone();

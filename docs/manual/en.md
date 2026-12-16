@@ -691,7 +691,9 @@ that **failed** while its delivery to the buyer or its report to the FTA is stil
 provider has finished with both: until then it can be neither corrected nor sent again. If the provider still
 holds the number with the version sent before, the corrected invoice is marked refused and says so: then use
 **Credit and re-issue**. If the buyer already has the e-invoice, choose **Credit and re-issue** instead: a
-credit note cancels it and a copy opens as a new draft to correct and issue.
+credit note cancels it and a copy opens as a new draft to correct and issue. For invoices linked to sales
+orders or fixed assets, handle the credit separately and check the delivery or asset register before
+invoicing again. Automatic reissue is unavailable for those invoices.
 
 **Deadlines.** Each e-invoice must be issued and sent within 14 days of its date of supply (a credit note:
 within 14 days of the event it records, which you enter as **Date of the event**; if you are not VAT

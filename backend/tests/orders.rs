@@ -713,6 +713,12 @@ async fn deliveries_undo_bill_and_portal_follow_what_left() {
     let (status, err) = b.call("POST", &cancel(&dn1), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoiced")));
     assert_eq!(b.ok("POST", &cancel(&dn2), None).await["status"], "cancelled");
+    // All delivered units are already invoiced. A second draft cannot take the delivery from the first.
+    let invoices = format!("{base}/invoices");
+    let before = b.ok("GET", &invoices, None).await;
+    let (status, err) = b.call("POST", &format!("{invoices}/{inv2}/reissue"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("linked_invoice")));
+    assert_eq!(b.ok("GET", &invoices, None).await, before);
     // Delivered at once or not at all: a refused delivery leaves no draft note behind.
     let count =
         async |b: &mut Browser| b.ok("GET", &format!("{base}/delivery-notes"), None).await.as_array().unwrap().len();

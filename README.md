@@ -123,8 +123,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   capabilities can be published again.
 - **Transmission on record**: e-invoices are sent as they are issued, queued and sent again while the provider
   does not answer, and checked until they are delivered to the buyer and reported to the FTA (two separate
-  tracks); refused ones are corrected under their number, accepted ones are cancelled by a credit note and
-  re-issued in one step, and the exact XML sent is kept with the provider's answers
+  tracks). Refused versions can be corrected under the same number. One-step credit and reissue is available
+  for accepted invoices without sales order or fixed asset links. Each live version’s exact XML is kept
+  alongside the provider's answers, including immediate refusals
   ([details](docs/E-INVOICING.md#transmission)).
 - **Sales to consumers (B2C)**, outside e-invoicing: simplified tax invoices that are numbered and counted in
   the VAT return but never sent to the ASP ([details](docs/E-INVOICING.md#sales-to-consumers-b2c)).

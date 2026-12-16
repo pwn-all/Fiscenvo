@@ -859,6 +859,12 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
             "Only an issued invoice not re-issued yet can be credited and re-issued",
         ));
     }
+    if orig.doc.input.reissue_blocked() {
+        return Err(AppError::conflict(
+            "linked_invoice",
+            "This invoice bills a delivery or sells an asset. Issue a credit note for the actual adjustment.",
+        ));
+    }
     // Its credit note is issued at once: where this member's credit notes wait for approval, they go that way instead.
     if crate::approvals::needed(st, ctx, "credit_note", orig.doc.totals().tax_inclusive_aed).await? {
         return Err(AppError::conflict(

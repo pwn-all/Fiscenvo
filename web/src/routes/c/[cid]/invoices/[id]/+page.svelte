@@ -467,6 +467,7 @@
 			inv.kind === 'invoice' &&
 			inv.status === 'issued' &&
 			!inv.reissued_as &&
+			!inv.reissue_blocked &&
 			(inv.einvoice.env ?? 'live') === 'live' &&
 			(inv.einvoice.status === 'accepted' || !!inv.einvoice.accepted_at)
 	);

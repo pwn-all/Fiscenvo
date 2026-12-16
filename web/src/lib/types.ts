@@ -599,6 +599,8 @@ export type Invoice = InvoiceInput & {
 	/** Credit and re-issue: the invoice this draft replaces, and on that invoice its replacement. */
 	replaces?: string;
 	reissued_as?: string;
+	/** A replacement cannot take over a delivery or an asset disposal. */
+	reissue_blocked?: boolean;
 	created_at: string;
 	updated_at: string;
 	issued_at?: string;

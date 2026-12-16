@@ -549,6 +549,11 @@ fn retention_lines(lines: &[Line], r: &Retention) -> Vec<Line> {
 }
 
 impl InvoiceInput {
+    /// A replacement draft cannot take over an already billed delivery or a recorded disposal.
+    pub(crate) fn reissue_blocked(&self) -> bool {
+        self.lines.iter().any(|l| l.order_line.is_some() || l.asset_id.is_some())
+    }
+
     /// What its retention withholds (B151), in its currency: upfront, `withheld` of the work it certifies; on release,
     /// what its retention lines leave off.
     pub fn retention_withheld(&self, t: &Totals) -> Decimal {
@@ -1306,6 +1311,9 @@ impl Stored {
         obj.insert("status".into(), json!(self.status));
         obj.insert("number".into(), json!(self.number));
         obj.insert("payment_status".into(), json!(self.payment_status(&totals)));
+        if self.doc.input.reissue_blocked() {
+            obj.insert("reissue_blocked".into(), json!(true));
+        }
         obj.insert("imported_cutover".into(), json!(self.imported.map(|d| d.to_string())));
         if self.doc.customer.is_none() {
             obj.insert("customer".into(), json!(live_customer));
