@@ -294,7 +294,7 @@ async fn flows(st: &AppState, ctx: &CompanyCtx, q: &ForecastQuery, today: Date, 
 }
 
 /// Tax the FTA will collect: what assessed returns still owe by their due dates (VAT, excise, Corporate Tax), and the
-/// VAT of the periods not filed yet whose return falls due in the horizon (the return as it stands, Decree-Law Art. 70:
+/// VAT of the periods not filed yet whose return falls due in the horizon (VAT Executive Regulation Art. 64:
 /// payable 28 days after the period).
 async fn taxes(st: &AppState, ctx: &CompanyCtx, today: Date, to: Date) -> AppResult<Vec<Flow>> {
     let mut out = Vec::new();
@@ -304,13 +304,16 @@ async fn taxes(st: &AppState, ctx: &CompanyCtx, today: Date, to: Date) -> AppRes
         out.push(Flow { date: o.due.max(today), amount: -o.outstanding, source: "tax", label, id: None });
     }
     let Some(cal) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(out) };
+    // VAT ER Art. 12: only the representative pays for a full group period. A member that
+    // joined or left within the period still has a return of its own for the remaining days.
+    let (group_days, representative) = crate::vat_group::days(st, ctx).await?;
     let mut day = crate::filings::vat_period(&cal, today - Duration::days(120)).start;
     while day <= to {
         let p = crate::filings::vat_period(&cal, day);
         let assessed = account.obligation("vat", p.start).is_some();
-        if p.due >= today && p.due <= to && !assessed && p.start <= today {
-            let snap = crate::filings::vat_snapshot(st, ctx, p.start, p.end).await?;
-            let payable = snap.figures["payable"].as_str().and_then(|x| x.parse::<Decimal>().ok()).unwrap_or_default();
+        let represented = !representative && group_days.iter().any(|&(a, b)| a <= p.start && p.end <= b);
+        if p.due >= today && p.due <= to && !assessed && p.start <= today && cal.registered(p.start) && !represented {
+            let payable = crate::filings::forecast_vat(st, ctx, p).await?;
             if payable > Decimal::ZERO {
                 let label = format!("VAT return to {} (as it stands)", p.end);
                 out.push(Flow { date: p.due, amount: -payable, source: "tax", label, id: None });

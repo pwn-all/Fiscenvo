@@ -241,7 +241,7 @@ period's opening, in, out and closing balance. Nothing is posted.
 | `payable` | open bills on their due date |
 | `recurring` | the next runs of recurring invoices and bills, with the company's payment terms |
 | `payroll` | approved runs on their pay day, and the months after the latest run at its net, on the 1st of the next month |
-| `tax` | VAT, excise and Corporate Tax returns assessed and unpaid on their due dates; the VAT of periods not filed whose return falls due in the horizon, as the return stands now (Decree-Law Art. 70: 28 days after the period) |
+| `tax` | Unpaid assessed VAT, excise and Corporate Tax, plus VAT due within the horizon at the approved amount or current filing preview, including saved adjustments. The representative pays group VAT and members pay only for their own days outside the group (VAT Executive Regulation Arts. 12 and 64). |
 | `loan` | facility instalments ([FACILITIES.md](FACILITIES.md)) |
 | `cheque` | cheques waiting to clear, on their date (AED cheques) |
 | `manual` | what-if items (`POST /ledger/forecast-items { date, amount, description, scenario? }`, sealed): positive in, negative out; with a `scenario`, only when that scenario is chosen. An item with `document_id` (no amount) moves an open invoice's or bill's expected date instead (the last move wins) |

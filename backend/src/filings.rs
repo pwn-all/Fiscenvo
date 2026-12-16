@@ -3703,13 +3703,36 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
     approved != live
 }
 
+fn frozen_figures(f: &Ctx) -> Option<&Value> {
+    f.data
+        .approved
+        .as_ref()
+        .filter(|_| matches!(f.status.as_str(), "approved" | "submitted" | "filed"))
+        .map(|a| &a.figures)
+}
+
+/// VAT still to file, on the same basis as the displayed return. Assessed liabilities come
+/// separately from the FTA account. A snapshot of transactions alone omits saved adjustments.
+pub(crate) async fn forecast_vat(st: &AppState, ctx: &CompanyCtx, p: Period) -> AppResult<Decimal> {
+    let f = load(st, ctx, "vat", p).await?;
+    if f.status == "filed" {
+        return Ok(Decimal::ZERO);
+    }
+    let live;
+    let shown = match frozen_figures(&f) {
+        Some(approved) => approved,
+        None => {
+            live = Box::pin(figures(st, ctx, &f)).await?.0;
+            &live
+        }
+    };
+    Ok(shown["payable"].as_str().and_then(|x| x.parse().ok()).unwrap_or_default())
+}
+
 async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     let (live, checks, inp) = figures(st, ctx, f).await?;
-    let frozen = ["approved", "submitted", "filed"].contains(&f.status.as_str());
-    let mut shown = match (&f.data.approved, frozen) {
-        (Some(a), true) => a.figures.clone(),
-        _ => live.clone(),
-    };
+    let frozen = frozen_figures(f);
+    let mut shown = frozen.unwrap_or(&live).clone();
     // Salaries per emirate are payroll totals: not shown from a snapshot to a member live figures leave them out for.
     if !ctx.payroll_totals {
         for row in shown.pointer_mut("/qfzp_schedule/emirates").and_then(Value::as_array_mut).into_iter().flatten() {
@@ -3773,7 +3796,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         "prefilled": f.data.prefilled, "box7": f.data.box7,
         "ai_review": f.data.ai_review,
         "approved": f.data.approved.as_ref().map(|a| json!({ "by": a.by, "at": a.at })),
-        "changed_since_approval": frozen && f.data.approved.as_ref().is_some_and(|a| changed_since(&f.kind, &a.figures, &live)),
+        "changed_since_approval": frozen.is_some_and(|a| changed_since(&f.kind, a, &live)),
         "unverified_input_tax": (!inp.unverified.is_empty()).then_some(unverified),
         // Deferred until verified (B177): what this return keeps out of box 9 and what it takes back in.
         "deferred_input_tax": shown["input_vat"]["deferred"].clone(),

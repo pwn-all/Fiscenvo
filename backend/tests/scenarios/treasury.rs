@@ -317,3 +317,60 @@ async fn payments_report_counts_only_cash_at_its_received_rate() {
         .await;
     assert_eq!(out["rows"], json!([["2026-01-04", "410.00"]]));
 }
+
+#[tokio::test]
+async fn forecast_uses_the_representatives_vat_return_with_customs_adjustments() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let (u, base) = (&mut co.owner, &co.base);
+    let member =
+        id(&u.post("/api/companies", json!({"profile":profile("Buyer LLC","","100765432100003")})).await["company"]);
+    let other = format!("/api/companies/{member}");
+    let first = today().replace_day(1).unwrap().to_string();
+    for company in [base, &other] {
+        u.put(
+            &format!("{company}/tax-settings"),
+            json!({"vat_period_months":1,"vat_first_period_start":first,"ct_year_end_month":12}),
+        )
+        .await;
+    }
+    let g = id(&u.post("/api/groups", json!({"name":"Trading","companies":[co.cid,member]})).await);
+    u.put(
+        &format!("/api/groups/{g}/vat-group"),
+        json!({"trn":"100444444400003","representative":co.cid,"members":[
+        {"company":co.cid,"joined":first},{"company":member,"joined":first}]}),
+    )
+    .await;
+    let buyer = id(&u
+        .post(
+            &format!("{other}/customers"),
+            json!({"kind":"business","name":"Logistics","legal_name":"Logistics LLC", "trn":"100999888700003",
+        "address":{"street":"Khalifa St","city":"Dubai","emirate":"DXB","country":"AE"}}),
+        )
+        .await);
+    let inv=id(&u.post(&format!("{other}/invoices"),json!({"kind":"invoice","customer_id":buyer,"issue_date":today().to_string(),"currency":"AED","payment_means":"30",
+        "lines":[{"description":"Freight","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"100000","tax_category":"S"}]})).await);
+    u.post(&format!("{other}/invoices/{inv}/issue"), json!({})).await;
+    let filing = u
+        .put(
+            &format!("{base}/filings/vat/{first}"),
+            json!({"box7":{"amount":"2000","vat":"100","reference":"101-1","note":"Import missing from customs data"}}),
+        )
+        .await;
+    assert_eq!(d(&filing["vat"]["payable"]), dec("5100"));
+    let mut tax = Vec::new();
+    for company in [base, &other] {
+        let f = u.get(&format!("{company}/ledger/reports/cash-forecast")).await;
+        tax.push(
+            f["flows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["source"] == "tax")
+                .map(|r| d(&r["amount"]))
+                .sum::<rust_decimal::Decimal>(),
+        );
+    }
+    assert_eq!(tax, [dec("-5100"), dec("0")]);
+}
