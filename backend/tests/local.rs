@@ -4,6 +4,9 @@
 
 mod common;
 
+use std::net::SocketAddr;
+
+use axum::extract::ConnectInfo;
 use axum::http::StatusCode;
 use common::{Browser, test_config};
 use fiscenvo::local::{Access, LocalConfig, RESTART};
@@ -192,6 +195,23 @@ async fn local_mode_access_setting() {
         let res = member.app.clone().oneshot(member.request("GET", "/api/local/ca.crt", "", true)).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "open to the network: everyone may hand the CA on");
     }
+
+    // Without email, the company recovery key works on this computer alone: being at it is the second proof.
+    let mut lost = Browser::new(&app);
+    let mut body = lost.device();
+    body["email"] = json!(email);
+    body["recovery_key"] = created["recovery_key"].clone();
+    body["new_password"] = json!("a brand new passphrase");
+    let from = |ip: [u8; 4]| {
+        let mut req = lost.request("POST", "/api/auth/recover", &body.to_string(), false);
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::from((ip, 50_000))));
+        req
+    };
+    let (another, here) = (from([192, 168, 1, 20]), from([127, 0, 0, 1]));
+    let (status, err) = lost.send(another).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("email_code_unavailable")), "{err}");
+    let (status, res) = lost.send(here).await;
+    assert_eq!((status, res["user"]["email"].as_str()), (StatusCode::OK, Some(email.as_str())), "{res}");
 
     db.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE \"{name}\" WITH (FORCE)"))).execute(&shared).await.unwrap();

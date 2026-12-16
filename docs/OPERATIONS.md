@@ -331,6 +331,13 @@ Fiscenvo restarts itself with the new setting.
   invitation's token (`invitation`, sent by the sign-up page from the invitation link) and refuses anything else
   with `403 invitation_required`, also when the token is another address's. The owner invites people from
   **Team** and hands them the link when the install cannot email.
+- **Recovery without email.** An install with no `SMTP_URL` cannot email the second proof that account recovery
+  and a first factor for an older account ask for. In local mode, a request from this computer itself
+  (loopback, with no proxy in front: not with internet access) needs no emailed code: being at the computer is
+  the second proof, as it already is for the data folder. So an owner who lost their password or authenticator
+  opens `http://localhost:<port>/recover` on this computer and uses the company recovery key. With internet
+  access, set `SMTP_URL` (or switch back to this computer only by setting `"access": "local"` in `config.json`
+  while Fiscenvo is closed) first.
 - Passkeys belong to an address. Changing it needs the authenticator app on the owner's account; everyone
   adds their passkeys again at the new address (password and authenticator app work everywhere).
 

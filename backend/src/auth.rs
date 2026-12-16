@@ -1376,6 +1376,14 @@ async fn email_code(
     ip: &str,
 ) -> AppResult<()> {
     if st.mailer.is_none() {
+        // A local install without email, used on its own computer: being at that computer is the second proof, as
+        // it is for the data folder. Behind the owner's proxy every request comes from this computer, so never then.
+        let here = st.cfg.local.is_some()
+            && !st.cfg.trust_proxy
+            && ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
+        if here {
+            return Ok(());
+        }
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
             "email_code_unavailable",

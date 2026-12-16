@@ -328,7 +328,9 @@ data or keys.
 - **Email codes** are random 6-digit numbers, stored as a SHA-256 hash bound to the user and purpose,
   valid for 10 minutes and 5 attempts; at most 5 are sent per account per hour. Without SMTP, the
   steps that need one return `email_code_unavailable`: an administrator must configure email; there is
-  no single-factor fallback.
+  no single-factor fallback. The one exception is local mode on its own computer (a loopback request with no
+  proxy in front, [OPERATIONS.md](OPERATIONS.md#who-can-open-it)), where being at the computer is the second
+  proof, as it is for the data folder.
 - **Removing factors.** The last factor cannot be removed (`422 last_factor`): disabling TOTP needs a
   passkey, removing the last passkey needs TOTP. Both lock the user row, so two parallel removals cannot
   both pass the check.
