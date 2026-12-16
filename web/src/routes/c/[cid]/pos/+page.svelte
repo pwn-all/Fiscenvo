@@ -695,18 +695,29 @@
 	);
 	// The server allocates the rounding over a sale's refunds so they add up to it (docs/POS.md): its figure is
 	// what is paid back; the estimate shows only while it is being asked.
-	let preview = $state<{ key: string; total: string } | null>(null);
-	const refundKey = $derived(sale ? `${sale.document.id}:${JSON.stringify(refundLines)}` : '');
-	const refundTotal = $derived(preview?.key === refundKey ? preview.total : estimate);
-	const askTotal = (key: string) =>
-		post<{ total: string }>(`${base}/sales/${sale!.document.id}/refund`, { lines: refundLines, session_id: refundSession, method: refundMethod, preview: true }).then(
-			(r) => (preview = { key, total: r.total })
-		);
+	let preview = $state<{ key: string; total?: string; error?: string } | null>(null);
+	const refundKey = $derived(sale ? `${sale.document.id}:${refundMethod}:${JSON.stringify(refundLines)}` : '');
+	const refundTotal = $derived(preview?.key === refundKey && preview.total ? preview.total : estimate);
+	const previewError = $derived(!refundPending && preview?.key === refundKey ? preview.error : '');
+	const askTotal = () =>
+		post<{ total: string }>(`${base}/sales/${sale!.document.id}/refund`, { lines: refundLines, session_id: refundSession, method: refundMethod, preview: true });
 	$effect(() => {
 		const key = refundKey;
 		if (!key || !refundLines.length || refundLocked) return;
-		const timer = setTimeout(() => untrack(() => askTotal(key).catch(() => {})), 250);
-		return () => clearTimeout(timer);
+		let active = true;
+		const timer = setTimeout(async () => {
+			try {
+				const { total } = await askTotal();
+				if (active) preview = { key, total };
+			} catch (e) {
+				// A refused split must not leave the estimated amount available for payment.
+				if (active && e instanceof ApiError && e.status === 422) preview = { key, error: describe(e) };
+			}
+		}, 250);
+		return () => {
+			active = false;
+			clearTimeout(timer);
+		};
 	});
 
 	function startRefund() {
@@ -725,6 +736,7 @@
 		refundError = '';
 		try {
 			sale = await get<Receipt>(id ? `${base}/sales/${id}` : `${base}/sales?number=${encodeURIComponent(refundNo.trim())}`);
+			preview = null;
 			refundMethod = 'cash';
 			back = sale.document.lines.map(() => '');
 		} catch (e) {
@@ -749,7 +761,7 @@
 				const back: { operation: string }[] = [];
 				if (refundMethod === 'card') {
 					// Sent again after a failed recording, the same refund answers as approved: it is paid back once.
-					const { total } = await askTotal(refundKey); // the server's amount, never the estimate
+					const { total } = await askTotal(); // the server's amount, never the estimate
 					let rest = cents(total);
 					for (const c of sale!.cards ?? []) {
 						const term = terminals.find((x) => x.install === c.install && x.id === c.terminal && x.refunds);
@@ -1223,9 +1235,9 @@
 			</div>
 			<Field disabled={refundLocked} id="refund-reason" label={t('pos.refund_reason')} bind:value={refundReason} optional maxlength={500} />
 			{#if refundPending && !busy}<p class="hint" role="status">{t('pos.refund_retry')}</p>{/if}
-			<button class="btn primary block big" disabled={busy || !refundLines.length} onclick={doRefund}>{t('pos.refund_total', { amount: money(refundTotal, sale.document.currency) })}</button>
+			<button class="btn primary block big" disabled={busy || !refundLines.length || !!previewError} onclick={doRefund}>{t('pos.refund_total', { amount: money(refundTotal, sale.document.currency) })}</button>
 		{/if}
-		{#if refundError}<div class="alert danger" role="alert">{refundError}</div>{/if}
+		{#if previewError || refundError}<div class="alert danger" role="alert" dir="auto">{previewError || refundError}</div>{/if}
 	</div>
 </Modal>
 

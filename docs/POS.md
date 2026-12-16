@@ -138,7 +138,10 @@ The limit applies to the **combined discount of each line**. Line and order disc
   toward less, so that what is left still carries the VAT that is left (here 0.09, then 0.12). The fils go on
   the category's line with the largest net, stated as its net unit price. When a four-decimal unit price
   cannot express that amount, the receipt shows a separate rounding charge or allowance in the same VAT
-  category. The till asks for the amount first
+  category. If no split can preserve both the sale's net and its rounded VAT, the till stops before payment
+  (`422 lines: refund_together`). For example, AED 0.10 at 5% carries one fil of VAT, but two credits of
+  AED 0.05 would carry none (VAT Executive Regulation Art. 61). Return the remaining items in that VAT
+  category together. The till asks for the amount first
   (`preview: true` in `RefundIn`) and pays back exactly that, by hand or on a terminal. A preview has no side
   effects: it ignores `client_id`, never replays or issues an interrupted refund, and keeps nothing.
 

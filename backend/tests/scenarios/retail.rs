@@ -179,7 +179,7 @@ async fn split_refunds_return_every_fils_on_large_quantities() {
     u.put(&item, tiny).await;
     sale["lines"][0]["quantity"] = json!("302");
     sale["payments"][0]["amount"] = json!("31.71");
-    let sold = u.post(&format!("{base}/pos/sales"), sale).await;
+    let sold = u.post(&format!("{base}/pos/sales"), sale.clone()).await;
     let url = format!("{base}/pos/sales/{}/refund", id(&sold["document"]));
     for (qty, total, tax) in [("1", "0.09", "0"), ("301", "31.62", "1.51")] {
         let mut r = json!({"preview":true,"method":"cash","lines":[{"line":0,"quantity":qty}]});
@@ -190,6 +190,24 @@ async fn split_refunds_return_every_fils_on_large_quantities() {
         assert_eq!(d(&back["tenders"][0]["amount"]), dec(total));
         assert_eq!(d(&back["document"]["totals"]["tax_total"]), dec(tax));
     }
+    // Two positive portions of ten fils would both post zero VAT. Refuse the
+    // impossible split before any money is paid, but accept one credit for both.
+    let mut tiny = u.get(&item).await;
+    tiny["price"] = json!("0.05");
+    u.put(&item, tiny).await;
+    sale["lines"][0]["quantity"] = json!("2");
+    sale["client_id"] = json!(uuid::Uuid::now_v7());
+    sale["payments"][0]["amount"] = json!("0.11");
+    let sold = u.post(&format!("{base}/pos/sales"), sale).await;
+    let url = format!("{base}/pos/sales/{}/refund", id(&sold["document"]));
+    for preview in [true, false] {
+        let partial = json!({"preview":preview,"method":"cash","lines":[{"line":0,"quantity":"1"}]});
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &url, Some(partial)).await;
+        assert_eq!(err["fields"]["lines"], "refund_together");
+    }
+    let full = u.post(&url, json!({"method":"cash","lines":[{"line":0,"quantity":"2"}]})).await;
+    assert_eq!(d(&full["tenders"][0]["amount"]), dec("0.11"));
+    assert_eq!(d(&full["document"]["totals"]["tax_total"]), dec("0.01"));
     let t = check_books(u, &base, &today().to_string(), "All units returned", Expect::default()).await;
     assert_eq!(t.get("4000"), Decimal::ZERO);
 }
