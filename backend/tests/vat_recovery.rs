@@ -2401,3 +2401,82 @@ async fn released_residual_input_enters_the_years_wash_up() {
     assert_eq!(vat_box(&ret, "9").2, "-1500");
     assert_eq!(ret["vat_accounts"]["ok"], true);
 }
+
+#[tokio::test]
+async fn asset_scheme_uses_the_recovery_of_all_purchase_lines() {
+    let Some((mut b, base)) = setup().await else { return };
+    let part = |attribution: &str| {
+        json!({"description":attribution,"category":"other","net_amount":"5000000",
+        "vat_amount":"250000","treatment":"standard","recoverable_percent":"100","attribution":attribution})
+    };
+    let id = post(
+        &mut b,
+        &base,
+        purchase(
+            "2026-04-15",
+            "10000000",
+            "500000",
+            "taxable",
+            json!({
+        "description":"Mixed building","capitalize":true,"useful_life_months":300,
+        "lines":[part("taxable"),part("exempt")]}),
+        ),
+    )
+    .await;
+    b.ok(
+        "PUT",
+        &format!("{base}/ledger/fixed-assets/{id}"),
+        Some(json!({"capital_scheme":{
+        "building":true, "uses":[{"year":2,"attribution":"taxable"}]}})),
+    )
+    .await;
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2028-04-01"), None).await;
+    let asset = &ret["vat"]["recovery"]["capital_assets"][0];
+    assert_eq!(
+        [&asset["input_tax"], &asset["initial_percent"], &asset["adjustment"]].map(n),
+        ["500000", "50", "25000"]
+    );
+    assert_eq!(vat_box(&ret, "9").2, "25000");
+    assert_eq!(ret["vat_accounts"]["ok"], true);
+}
+
+#[tokio::test]
+async fn asset_scheme_includes_year_one_recovery_after_non_cash_payment() {
+    let Some((mut b, base)) = setup().await else { return };
+    let id = post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-04-05",
+            "5000000",
+            "250000",
+            "taxable",
+            json!({
+        "description":"Machinery","category":"other","capitalize":true,"useful_life_months":120,
+        "document_number":"B-1","due_date":"2027-06-30","intended_payment_method":"cash"}),
+        ),
+    )
+    .await;
+    b.ok(
+        "PUT",
+        &format!("{base}/ledger/fixed-assets/{id}"),
+        Some(json!({"capital_scheme":{
+        "building":false,"uses":[{"year":2,"attribution":"exempt"}]}})),
+    )
+    .await;
+    b.ok(
+        "POST",
+        &format!("{base}/expenses/{id}/payments"),
+        Some(json!({
+        "date":"2027-07-01","amount":"5250000","method":"bank_transfer"})),
+    )
+    .await;
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2029-04-01"), None).await;
+    let asset = &ret["vat"]["recovery"]["capital_assets"][0];
+    assert_eq!(
+        [&asset["input_tax"], &asset["initial_percent"], &asset["adjustment"]].map(n),
+        ["250000", "100", "-50000"]
+    );
+    assert_eq!(vat_box(&ret, "9").2, "-50000");
+    assert_eq!(ret["vat_accounts"]["ok"], true);
+}

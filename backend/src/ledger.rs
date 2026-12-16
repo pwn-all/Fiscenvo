@@ -2165,6 +2165,28 @@ fn disposals(assets: &[Asset]) -> Vec<(Date, Decimal)> {
     assets.iter().filter(|a| a.sale.is_none()).filter_map(|a| Some((a.disposed?, a.proceeds))).collect()
 }
 
+/// Only the purchase lines establish use. A header can carry the first line's
+/// attribution for display even when the asset has multiple distinct uses.
+fn capital_use(d: &crate::expenses::ExpenseData) -> &str {
+    let (mut taxable, mut exempt) = (false, false);
+    for p in d.parts_at(None) {
+        if p.claimable_vat_aed().is_zero() {
+            continue;
+        }
+        match p.attribution.as_str() {
+            "residual" => return "residual",
+            "exempt" => exempt = true,
+            _ => taxable = true,
+        }
+    }
+    match (taxable, exempt) {
+        (true, true) => "mixed",
+        (true, false) => "taxable",
+        (false, true) => "exempt",
+        _ => &d.attribution,
+    }
+}
+
 /// The register's assets under the capital assets scheme, W and Year 1's use taken from their purchase unless entered.
 fn capital(assets: &[Asset], expenses: &[StoredExpense]) -> Vec<crate::recovery::CapitalAsset> {
     assets
@@ -2176,11 +2198,9 @@ fn capital(assets: &[Asset], expenses: &[StoredExpense]) -> Vec<crate::recovery:
                 id: a.id,
                 name: a.name.clone(),
                 first_use: opt_day(&scheme.first_use).unwrap_or(a.acquired),
-                input_tax: scheme
-                    .input_tax
-                    .or_else(|| purchase.map(|e| e.data.claimable_vat_aed()))
-                    .unwrap_or_default(),
-                attribution: purchase.map(|e| e.data.attribution.clone()),
+                input_tax: scheme.input_tax.unwrap_or_default(),
+                purchase: purchase.map(|e| Box::new(e.data.clone())),
+                attribution: purchase.map(|e| capital_use(&e.data).to_owned()),
                 disposed: a.disposed,
                 returned: a
                     .returned_sale()
@@ -4485,7 +4505,7 @@ async fn update_asset(
         a.terms.class = None;
         a.terms.class_id = None;
         let acquired = e.data.tax_point().ok_or_else(AppError::not_found)?;
-        validate_asset(&a, &chart, Some((acquired, expense_cost(e), e.data.attribution.as_str())))?;
+        validate_asset(&a, &chart, Some((acquired, expense_cost(e), capital_use(&e.data))))?;
         ensure_scrapped(&a, overlay)?;
         let row = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7);
         (row, Some(id), expense_asset(e, Some(&a)))

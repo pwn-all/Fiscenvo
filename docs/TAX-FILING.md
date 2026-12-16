@@ -858,8 +858,8 @@ in the business (58(1)); the tax year of first use is Year 1 (58(3), (14), (17))
 
 | Letter | Meaning | In Fiscenvo |
 | ------ | ------- | ----------- |
-| W | Input tax incurred on the asset in Year 1 (58(4)) | A capitalised purchase's input tax (blocked tax left out); entered for an asset added by hand |
-| X | The percentage recovered in Year 1, after its wash-up (58(5)) | From the purchase's use: taxable 100, exempt 0. Recorded in the register for a purchase used for both (Year 1's final percentage, shown in the first return of Year 2) and for an asset added by hand, so a return never reads Year 1's purchases again |
+| W | Input tax incurred on the asset in Year 1 (58(4)) | Eligible input tax on all capitalised purchase lines at the end of Year 1, including release by bank payment in that year. Enter W for an asset added by hand. |
+| X | The percentage recovered in Year 1, after its wash-up (58(5)) | For directly attributed lines, the share of their combined input tax actually recoverable. For residual use or an asset added by hand, enter the final Year 1 percentage after the wash-up. Payments after Year 1 do not change W or X. |
 | Q | The percentage of recoverable tax for the asset in each later year (58(6)) | From the asset's use that year: taxable 100, exempt or not for business 0, both: the year's final percentage (an approved alternative method's, the actual use when its adjustment applies, else the wash-up percentage) |
 
 The asset keeps its Year 1 use until you record a **change of use** from a year (2 to 10). Each year from Year 2,

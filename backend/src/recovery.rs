@@ -613,7 +613,7 @@ impl CapitalScheme {
         }
         match self.initial_percent {
             Some(x) => e.decimal("capital_scheme.initial_percent", x, Decimal::ZERO, Decimal::ONE_HUNDRED, 0),
-            None if !matches!(purchase, Some("taxable" | "exempt")) => {
+            None if !matches!(purchase, Some("taxable" | "exempt" | "mixed")) => {
                 e.add("capital_scheme.initial_percent", "required")
             }
             None => {}
@@ -642,8 +642,10 @@ pub struct CapitalAsset {
     pub name: String,
     pub scheme: CapitalScheme,
     pub first_use: Date,
-    /// W.
+    /// W for an asset added by hand or transferred from another owner.
     pub input_tax: Decimal,
+    /// The register also needs purchases outside the current return's reporting window.
+    pub(crate) purchase: Option<Box<crate::expenses::ExpenseData>>,
     /// The capitalised purchase's use (`ATTRIBUTIONS`), for an asset from one.
     pub attribution: Option<String>,
     pub disposed: Option<Date>,
@@ -1298,12 +1300,22 @@ pub fn capital_adjustments(
         };
         let n = a.scheme.intervals();
         let mut y = tax_year(s, cal, a.first_use);
-        // A purchase used for both records X (validated); one used for one kind of supply recovered 100% or nothing.
-        let x = a.scheme.initial_percent.unwrap_or(if a.attribution.as_deref() == Some("taxable") {
-            Decimal::ONE_HUNDRED
-        } else {
-            Decimal::ZERO
-        });
+        // W and X use the final Year 1 position. Ignore later payments. A residual
+        // use records its final percentage after the wash-up. Explicit register
+        // values, including those carried over in a transfer, always take priority.
+        let mut w = a.input_tax;
+        let mut initial =
+            if a.attribution.as_deref() == Some("taxable") { Decimal::ONE_HUNDRED } else { Decimal::ZERO };
+        if let Some(p) = &a.purchase {
+            let parts = p.parts_at(Some(y.1));
+            let eligible: Decimal = parts.iter().map(|d| d.claimable_vat_aed()).sum();
+            w = a.scheme.input_tax.unwrap_or(eligible);
+            if !eligible.is_zero() {
+                let recovered: Decimal = parts.iter().map(|d| d.totals().recoverable_vat_aed).sum();
+                initial = recovered * Decimal::ONE_HUNDRED / eligible;
+            }
+        }
+        let x = a.scheme.initial_percent.unwrap_or(initial);
         let mut used = a.attribution.clone().unwrap_or_else(|| {
             (if x == Decimal::ONE_HUNDRED {
                 "taxable"
@@ -1380,10 +1392,11 @@ pub fn capital_adjustments(
                 }
                 let q = match how {
                     "taxable" => Decimal::ONE_HUNDRED,
+                    "mixed" => x, // same combination of directly taxable and exempt uses
                     "residual" => year_percent(s, cal, docs, interval),
                     _ => Decimal::ZERO, // exempt, or not in the course of business
                 };
-                let adjustment = round2(a.input_tax * (q - x) / Decimal::from(100 * n));
+                let adjustment = round2(w * (q - x) / Decimal::from(100 * n));
                 out.push((
                     on,
                     CapitalAdjustment {
@@ -1393,7 +1406,7 @@ pub fn capital_adjustments(
                         intervals: n,
                         year_start: interval.0.to_string(),
                         year_end: interval.1.to_string(),
-                        input_tax: a.input_tax,
+                        input_tax: w,
                         initial_percent: x,
                         percent: q,
                         after_disposal,
@@ -2264,6 +2277,7 @@ mod tests {
             scheme,
             first_use: day(first_use),
             input_tax: d(w),
+            purchase: None,
             attribution: attribution.map(Into::into),
             disposed: None,
             returned: None,
