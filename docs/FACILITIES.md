@@ -50,7 +50,10 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   the cutover day (`422 date: before_cutover`), since the opening journal holds the balance at cutover.
 - **Instalment** (money out, `part: "instalment"`). Match repayments in date order. Undo a later repayment
   before inserting an earlier one (`422 links: repayment_order`). The next scheduled principal goes to 2610 and the rest
-  pays accrued interest (Dr 2620). The schedule, bank suggestions and cash-flow forecast track unpaid
+  pays accrued interest (Dr 2620), but never more interest than has accrued and is unpaid by the repayment's date or by
+  the due date of the instalment it pays: what is paid beyond that repays principal ahead (a prepayment reduces the
+  liability, IFRS 9 3.3.1; it is not interest expenditure under Decree-Law 47/2022 Art. 30). A repayment that covers
+  all the principal outstanding repays the loan, the rest of it being interest. The schedule, bank suggestions and cash-flow forecast track unpaid
   principal and interest separately: a row's interest is paid by one repayment that carries interest, whatever the
   bank charged (a variable rate), so an interest-only row stays due until it is paid and its repayment repays no
   principal.
@@ -69,6 +72,11 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
 Example (tests `loans_accrue_interest_and_split_instalments`): drawn 1 January, instalments of 10,327.97 on 1 February
 and 1 March: 2610 holds 100,495.42 at 31 March; 7150 holds 1,637.63 (January 580.65 and 1 February 19.35, February
 531.67 and 1 March 19.69, March 486.27 of April's instalment); 2620 holds the 486.27 not paid yet.
+
+Prepayment (test `loans_prepayment_reduces_principal`): the same loan, 60,000 paid on 1 February is 600 of interest (what
+accrued) and 59,400 of principal, so 2610 holds 60,600. The bank's settlement of 60,903 on 1 March (60,600 and 303 of
+interest on the lower balance) repays the loan; the 248.36 accrued on the original schedule and not charged comes off
+7150, so the year's interest is 903 on both bases.
 
 ## Letters of credit and trust receipts
 

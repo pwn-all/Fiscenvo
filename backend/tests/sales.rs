@@ -956,6 +956,30 @@ async fn future_collections_do_not_free_credit_today() {
     assert_eq!(ceo.ok("GET", &format!("{base}/customers/{c}"), None).await["credit"]["owed"], "1050.00");
 }
 
+/// An issued invoice is owed from the start: one dated ahead uses the credit today, so a second one is refused.
+#[tokio::test]
+async fn future_dated_invoices_use_credit_today() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("ahead").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block"}}))).await;
+    let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    set_customer(&mut ceo, &base, &c, json!({"credit_limit":"1050"})).await;
+    invoice(&mut ceo, &base, &c, &day(1), &day(31), "1000", false).await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/customers/{c}"), None).await["credit"]["owed"], "1050.00");
+    let next = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": c, "issue_date": day(1), "currency": "AED", "payment_means": "30",
+                         "transaction_flags": "00000000",
+                         "lines": [{ "description": "Goods", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] })),
+        )
+        .await;
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/invoices/{}/issue", next["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_limit_exceeded")));
+}
+
 #[tokio::test]
 async fn reopening_checks_only_the_unbilled_order_commitment() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("reopen").await else { return };
@@ -1499,6 +1523,36 @@ async fn receipt_and_payment_vouchers() {
     // Viewers download; another company does not find the payment.
     let mut viewer = co.member("Vera Viewer", "viewer", None).await;
     assert_eq!(viewer.get(&voucher(&invoices[0], &first)).await["number"], "RV-00001");
+    // Numbering writes the payment: a viewer, or an accountant who only sees the area (as an auditor), never numbers
+    // one, and the series does not move; the bill's payment likewise.
+    let mut reader =
+        co.member("Rami Reader", "accountant", Some(json!({ "sales": "view", "purchases": "view" }))).await;
+    let rest = co
+        .owner
+        .post(
+            &p(&format!("invoices/{}/payments", invoices[0])),
+            json!({ "date": "2026-11-25", "amount": "50", "method": "10" }),
+        )
+        .await;
+    let rest = rest["payments"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+    let bill = json!({ "date": "2026-11-03", "supplier_name": "Gulf Paper LLC", "description": "Paper", "category": "office",
+                       "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard", "due_date": "2026-12-03" });
+    let bill = id(&co.owner.post(&p("expenses"), bill).await);
+    co.owner
+        .post(
+            &p(&format!("expenses/{bill}/payments")),
+            json!({ "date": "2026-11-16", "amount": "105", "method": "cash" }),
+        )
+        .await;
+    for u in [&mut viewer, &mut reader] {
+        for path in [voucher(&invoices[0], &rest), p(&format!("expenses/{bill}/voucher?format=json"))] {
+            let err = u.fails(StatusCode::CONFLICT, "GET", &path, None).await;
+            assert_eq!(err["error"], "voucher_not_numbered", "{path}");
+        }
+    }
+    assert_eq!(co.owner.get(&voucher(&invoices[0], &rest)).await["number"], "RV-00004");
+    assert_eq!(co.owner.get(&p(&format!("expenses/{bill}/voucher?format=json"))).await["number"], "PV-00003");
+    assert_eq!(reader.get(&voucher(&invoices[0], &rest)).await["number"], "RV-00004", "a numbered one is a read");
     let Some(mut other) = Co::start("Other Owner", profile("Elsewhere LLC", "شركة أخرى", "100123456700003")).await
     else {
         return;

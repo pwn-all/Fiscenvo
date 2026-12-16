@@ -95,8 +95,9 @@ for approval, the approval: [PURCHASING.md](PURCHASING.md#approvals)): the reaso
 on the document (`credit_check`, outcome `overridden`, with who and when) and the audit log records `customer.credit_override`
 (ids only). Anyone else gets `403` with a reason, and so does an API token without the `full` scope.
 
-**Exposure** is what the customer owes as of today in the UAE (in AED, each document at its own rate).
-Credit notes, payments and write-offs lower the balance only from their effective dates. Add, with `include_orders`, what its confirmed sales orders still hold that no invoice bills yet,
+**Exposure** is what the customer owes as of today in the UAE (in AED, each document at its own rate). An issued
+invoice counts from the moment it is issued, even dated ahead; credit notes, payments and write-offs lower the balance
+only from their effective dates. Add, with `include_orders`, what its confirmed sales orders still hold that no invoice bills yet,
 plus the new document (what it leaves owing). The limit itself is allowed (AED 1,050.00 against 1,050 passes; 1,050.01
 does not). Checked on:
 

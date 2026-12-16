@@ -794,14 +794,23 @@ pub async fn plan(
             // The principal the schedule asks next, the rest interest: out of what accrued (2620), and on the last
             // repayment what was paid beyond or short of it, to the interest expense, so 2620 clears.
             let outstanding = (m.drawn - m.repaid).max(Decimal::ZERO);
-            let next = remaining(&f.data, &m).find_map(|(_, p, i)| (!(p + i).is_zero()).then_some(p));
-            let principal = next.unwrap_or(outstanding).min(outstanding).min(x);
+            let next = remaining(&f.data, &m).find(|(_, p, i)| !(p + i).is_zero());
             if m.drawn.is_zero() {
                 return Err(invalid("not_drawn")); // its drawdown is matched first
             }
             if outstanding.is_zero() {
                 return Err(invalid("loan_repaid"));
             }
+            let principal = if x >= outstanding {
+                outstanding
+            } else {
+                // Interest is at most what accrued unpaid by this day or the due date of the instalment it pays (paid
+                // early); beyond that it repays principal ahead, a prepayment (IFRS 9 3.3.1), not interest.
+                let due = next.as_ref().and_then(|(r, ..)| day(&r.date)).map_or(date, |d| d.max(date));
+                let accrued: Decimal = accruals(&f.data, Some(due)).iter().map(|x| x.1).sum();
+                let scheduled = next.map_or(outstanding, |x| x.1).min(x);
+                x - (x - scheduled).min((accrued - m.interest).max(Decimal::ZERO))
+            };
             let interest = x - principal;
             let mut parts = vec![post(&roles.borrowings, principal)];
             if principal == outstanding {

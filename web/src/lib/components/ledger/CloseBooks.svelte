@@ -4,6 +4,7 @@
 	import { put } from '#lib/api.ts';
 	import { errorText, fieldErrors, isAdmin, isOwner, level, toast } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { date, today } from '#lib/format.ts';
 	import Field from '#lib/components/Field.svelte';
 
@@ -22,6 +23,8 @@
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
+		// Only the owner reopens, with a reason; closing locks every module up to the date, so it is confirmed first.
+		if (until && !reopens && !(await ask({ title: t('cl.close_q', { date: date(until) }), body: t('cl.close_body', { date: date(until) }), confirm: t('lg.close.save'), danger: true }))) return;
 		errors = {};
 		error = '';
 		busy = true;

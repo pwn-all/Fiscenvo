@@ -1,7 +1,7 @@
 //! Scenario: a trading company's treasury month, November 2026, monthly VAT. A customer's transfer short by the bank's
 //! fee (B077, the difference to bank charges), a petty cash float topped up from the bank and spent, with a cash count
-//! (B080), a term loan drawn and its first instalment split by the facility (B082), money back on a supplier's credit
-//! note, and the month's bank reconciliation signed off (B078). After each phase both trial balances
+//! (B080), a term loan drawn and its first instalment with a prepayment split by the facility (B082), money back on a
+//! supplier's credit note, and the month's bank reconciliation signed off (B078). After each phase both trial balances
 //! balance, 1100 and 2000 equal their documents, the VAT return equals the ledger and the FAF, and at the end the bank
 //! equals its statement.
 
@@ -191,7 +191,7 @@ async fn treasury_month_reconciles_to_the_books() {
         (dec("1690.00"), dec("10.00"), dec("985.00"))
     );
 
-    // --- 3. A 60,000 term loan drawn on 8 November, its first instalment split by the facility ------------------------
+    // --- 3. A 60,000 term loan drawn on 8 November, its first instalment and 10,000 paid ahead split by the facility --
     let loan = u
         .post(
             &p("bank/facilities"),
@@ -203,7 +203,7 @@ async fn treasury_month_reconciles_to_the_books() {
     let drawdown = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "drawdown" }] });
     u.post(&p(&format!("bank/transactions/{}/match", line("R3"))), drawdown).await;
     let first = &loan["schedule"][0];
-    let instalment = d(&first["principal"]) + d(&first["interest"]);
+    let instalment = d(&first["principal"]) + d(&first["interest"]) + dec("10000");
     let csv = format!("Date;Description;Reference;Debit;Credit\n08/12/2026;LOAN INSTALMENT TL-9;R6;{instalment};\n");
     u.post(&p(&format!("bank/accounts/{bank}/import")), json!({ "content": csv })).await;
     let all = u.get(&p(&format!("bank/transactions?account_id={bank}&limit=50"))).await;
@@ -211,8 +211,8 @@ async fn treasury_month_reconciles_to_the_books() {
     let paid = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "instalment" }] });
     u.post(&p(&format!("bank/transactions/{r6}/match")), paid).await;
     let t = check_books(u, &base, "2026-12-08", "loan", Expect::default()).await;
-    assert_eq!(t.get("2610"), -(dec("60000") - d(&first["principal"])), "the principal repaid");
-    assert_eq!(t.get("2620"), dec("0.00"), "the first instalment's interest accrued and paid");
+    assert_eq!(t.get("2610"), -(dec("50000") - d(&first["principal"])), "the principal repaid, 10,000 of it ahead");
+    assert_eq!(t.get("2620"), dec("0.00"), "the first instalment's interest accrued and paid, no more");
     assert_eq!(t.get("7150"), d(&first["interest"]));
 
     // --- 4. Money back on a supplier's credit note settles it ---------------------------------------------------------

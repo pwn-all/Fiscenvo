@@ -956,7 +956,8 @@ already refunded stays unmatched in the Stripe balance account for you to review
 who paid, the amount in figures and words, how, and the invoices it settled with what is left of each. It gets its
 number (RV-00001, RV-00002…) the first time it is printed and keeps it; a credit note's refund gives a payment voucher
 (PV). A bill's payment or a purchase paid when bought gives a payment voucher from the purchase. One bank line or one
-cheque that paid several invoices is one receipt. The customer portal lists the receipts issued. To correct
+cheque that paid several invoices is one receipt. The customer portal lists the receipts issued. Only a member who
+records payments prints a voucher the first time; viewers and auditors download vouchers already numbered. To correct
 a numbered purchase voucher, reverse and replace the purchase or remove and record the payment again.
 The corrected voucher receives its own number.
 
@@ -1184,7 +1185,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   left points to opening balances or journals on the account itself.
 - **Credit limits.** An owner or admin edits a customer to set a **credit limit** (AED) or put it **on credit hold**.
   Under **Settings → Payments → Credit control** choose **Warn** (the invoice is issued and keeps the warning) or
-  **Refuse** (it is refused); confirmed sales orders not invoiced yet can count too. An owner or admin may still issue or
+  **Refuse** (it is refused); confirmed sales orders not invoiced yet can count too. An invoice counts as soon as it is
+issued, even dated ahead; credit notes and payments lower what is owed from their own dates. An owner or admin may still issue or
   confirm with a reason, which stays on the document. A sale paid at the till is never held back. A recurring invoice
   held back this way stays a draft and the owners are told.
 - **Payment reminders.** Set up to six levels, before or after the due date (for example 3 days before, 7 and 30 days
@@ -1757,6 +1759,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - To finance a bill with a trust receipt, first present it under the letter of credit. Use a bill in the same currency
   and make sure its unpaid amount fits the documents presented by the financing date.
 - Match loan repayments in date order. If you missed one, undo later repayments first and match them again in order.
+  A repayment beyond the instalment (a prepayment) pays only the interest accrued so far and repays principal with the
+  rest; a payment that covers all the principal left repays the loan.
   To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.
@@ -2851,14 +2855,14 @@ A period is closed in either of two ways:
 - an owner or admin **closes the books** up to a date in **Accounting → Settings → Close the books**:
   every date up to and including it is closed. Use it to close a month or a financial year, also inside
   a VAT quarter whose return is not filed yet, and also if the company is not registered for VAT. The
-  date cannot be in the future. Closing further (a later date) needs an owner or admin.
+  date cannot be in the future. Closing further (a later date) needs an owner or admin, who confirms the date first.
 
 **Accounting → Close** is the checklist for it: pick the last day of the period and Fiscenvo checks bank lines not
 reconciled, draft invoices, purchases waiting for approval and payroll runs not approved (these must be resolved),
 and shows what to review (deliveries not invoiced, balances on clearing accounts, a payment provider's clearing account
 on 1010 from before clearing accounts got their own codes, negative stock, foreign balances not revalued, VAT and
 Excise returns not filed). The count includes registered periods ending in the interval even if nobody has opened the return yet. Add your own tasks with who they are for, tick them done, then **Close the
-books**. The app checks again at sign-off, including purchases saved while the checklist was open.
+books** and confirm the date. The app checks again at sign-off, including purchases saved while the checklist was open.
 With something still open only an owner can close, giving the reason. Closed checklists keep their tasks as signed. A filed Corporate Tax return offers to
 close the books to the end of its year.
 

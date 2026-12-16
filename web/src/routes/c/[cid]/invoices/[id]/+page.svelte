@@ -904,7 +904,8 @@
 													{#if p.cheque}{' · '}<a href="/c/{cid}/bank?view=cheques&cheque={p.cheque}">{Number(p.amount) < 0 ? t('chq.returned_entry') : t('chq.in_register')}</a>{/if}
 												</span>
 											</span>
-											{#if !p.applied_with && Number(p.amount) > 0}
+											<!-- Numbering a voucher writes the payment: read-only members reprint numbered ones only. -->
+											{#if !p.applied_with && Number(p.amount) > 0 && (p.voucher || canWrite())}
 												<button class="btn ghost icon sm" aria-label={credit ? t('vch.payment') : t('vch.receipt')} title={credit ? t('vch.payment') : t('vch.receipt')} onclick={() => voucher(p)}>
 													<Icon name="receipt" size={16} />
 												</button>

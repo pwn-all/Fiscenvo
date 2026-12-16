@@ -319,8 +319,8 @@
 		{#if editing && !correcting && editing.open_balance !== undefined && !editing.approval && !editing.reversal}
 			<BillPayments {cid} expense={editing} others={items ?? []} onchange={relinked} />
 		{/if}
-		{#if editing?.id && (editing.open_balance === undefined || editing.category === 'supplier_advance') && !correcting && !editing.approval && !editing.reversal && editing.payment_method !== 'employee' && editing.payment_method !== 'marketplace'}
-			<!-- A purchase paid when bought: its payment voucher (docs/SALES.md "Vouchers"). -->
+		{#if editing?.id && (editing.open_balance === undefined || editing.category === 'supplier_advance') && !correcting && !editing.approval && !editing.reversal && editing.payment_method !== 'employee' && editing.payment_method !== 'marketplace' && (editing.voucher || canWrite())}
+			<!-- A purchase paid when bought: its payment voucher (docs/SALES.md "Vouchers"); numbered by a member who writes. -->
 			<div class="card row between wrap">
 				<span class="small muted">{t('vch.purchase_hint')}</span>
 				<button class="btn sm" type="button" onclick={() => purchaseVoucher(editing!)}><Icon name="receipt" size={16} />{t('vch.payment')}</button>

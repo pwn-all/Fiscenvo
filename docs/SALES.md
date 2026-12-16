@@ -128,9 +128,11 @@ posts nothing.
 - **One receipt for one payment.** A bank line matched to several invoices, or one cheque settling several, is one
   voucher listing them all, its number on each payment (a cheque presented again after a bounce pays anew: another
   receipt).
-- **Numbering.** `RV-00001` and `PV-00001` series, given once when the voucher is first printed (by anyone who sees the
-  payment, viewers included), in the transaction that stores it on the payment: printing again keeps it, and a
-  payment deleted later keeps its number unused, never handed out again. Audited `voucher.numbered`.
+- **Numbering.** `RV-00001` and `PV-00001` series, given once when the voucher is first printed, in the transaction that
+  stores it on the payment: printing again keeps it, and a payment deleted later keeps its number unused, never handed
+  out again. Audited `voucher.numbered`. Numbering writes the document, so only a member who records its payments
+  (accountant or above with full access to sales, or purchases for a bill) numbers a voucher; a viewer, an auditor or a
+  read-only API token reprints numbered vouchers and gets `409 voucher_not_numbered` for one not printed yet.
 - A new receipt voucher keeps the balance after that payment, including any returned excess if a cheque
   bounced. Later payments and refunds leave the printed balance unchanged.
 - A printed purchase voucher protects the payment direction, supplier, document, date, method, currency,
