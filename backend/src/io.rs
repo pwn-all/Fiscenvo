@@ -659,7 +659,9 @@ fn waiting(row: &Value) -> bool {
     row["approval"].as_str().is_some_and(|a| ["pending", "rejected"].contains(&a))
 }
 
-fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Date)> {
+/// `restore`: a row of a legacy JSON backup, which must keep its notice and settlements or be refused; a purchase
+/// file's row cannot carry a notice (it is recorded, and checked, on the bill by `POST …/bad-debt-notice`).
+fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(ExpenseData, Date)> {
     for kind in ["credit_note", "debit_note"] {
         if row.get(kind).is_some_and(|v| !v.is_boolean()) {
             return Err(AppError::field(kind, "invalid"));
@@ -668,7 +670,7 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
     let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
     // A row-by-row merge cannot substantiate the supplier notice (VAT Decree-Law
     // Art. 64(2)) or keep both sides of an application if it skips a duplicate.
-    if d.bad_debt_notice.is_some() {
+    if d.bad_debt_notice.take().is_some() && restore {
         return Err(AppError::field("bad_debt_notice", "full_backup_required"));
     }
     if d.paid().iter().any(|p| p.applied_with.is_some() || !expenses::MONEY_METHODS.contains(&p.method.as_str())) {
@@ -1008,7 +1010,7 @@ async fn import_expenses(
             }
         };
         let waits = waiting(&row);
-        let parsed = match expense_row(row, &filed) {
+        let parsed = match expense_row(row, &filed, false) {
             Ok((mut d, date)) => match import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await {
                 // The accounts it names are checked against the chart, as for a purchase entered by hand.
                 Ok(()) => crate::ledger::check_accounts(&st, &ctx, &mut d).await.map(|_| (d, date)),
@@ -1373,7 +1375,7 @@ async fn import_backup(
                 continue;
             }
         };
-        let (mut d, date) = match expense_row(row, &filed) {
+        let (mut d, date) = match expense_row(row, &filed, true) {
             Err(e) => {
                 report.error("expenses", i, e);
                 continue;
@@ -1691,18 +1693,18 @@ mod tests {
             "date": "2026-02-15", "supplier_name": "Supplier", "description": "Consulting",
             "net_amount": "100", "vat_amount": "0", "currency": "AED"
         });
-        assert!(expense_row(row.clone(), &closed).is_ok(), "a purchase wholly in the open period is accepted");
+        assert!(expense_row(row.clone(), &closed, false).is_ok(), "a purchase wholly in the open period is accepted");
         for fields in
             [json!({ "service_start": "2026-01-01", "service_end": "2026-01-31" }), json!({ "paid_at": "2026-01-31" })]
         {
             let mut input = row.clone();
             input.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
             assert!(
-                matches!(expense_row(input.clone(), &closed), Err(AppError::Validation(f))
+                matches!(expense_row(input.clone(), &closed, false), Err(AppError::Validation(f))
                     if f.iter().any(|(key, code)| key == "date" && *code == "period_locked")),
                 "the document date is open but its postings reach closed books: {input}"
             );
-            assert!(expense_row(input, &[]).is_ok(), "the same purchase is valid with the books open");
+            assert!(expense_row(input, &[], false).is_ok(), "the same purchase is valid with the books open");
         }
     }
 
