@@ -2937,14 +2937,14 @@ pub(crate) async fn apply_in(
     amount: Option<Decimal>,
     advance_only: bool,
 ) -> AppResult<(StoredExpense, Uuid)> {
-    let today = crate::invoices::today().to_string();
+    let today = crate::invoices::today();
     let pid = Uuid::now_v7();
     lock_unbatched(tx, ctx, &[id, credit_id]).await?;
     let credit =
         load_locked(tx, ctx, credit_id, false).await.map_err(|_| AppError::field("credit_note_id", "invalid"))?;
     let advance = credit.data.category == "supplier_advance";
     let bill = load_locked(tx, ctx, id, false).await?;
-    ensure_payable(&bill)?;
+    ensure_payable_on(&bill, today)?;
     let (b, c) = (&bill.data, &credit.data);
     let same_supplier = match (b.supplier_id, c.supplier_id) {
         (Some(x), Some(y)) => x == y,
@@ -2964,6 +2964,11 @@ pub(crate) async fn apply_in(
     {
         return Err(AppError::field("credit_note_id", "not_applicable"));
     }
+    // An ordinary advance is paid on purchase. Imported credits, like imported
+    // bills, settle only after their opening journal's date.
+    if !advance {
+        ensure_payable_on(&credit, today)?;
+    }
     let most = bill.open_balance().min(credit.open_balance());
     let amount = amount.map(round2).unwrap_or(most);
     if amount <= Decimal::ZERO || amount > most {
@@ -2978,7 +2983,7 @@ pub(crate) async fn apply_in(
     };
     let on_bill = BillPayment {
         id: pid,
-        date: today.clone(),
+        date: today.to_string(),
         amount,
         method: if advance { "advance" } else { "credit_note" }.into(),
         reference: c.document_number.clone(),

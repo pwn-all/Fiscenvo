@@ -39,6 +39,9 @@ a document entered here, so it cannot be used to keep a document out of VAT.
   of a credit note Dr receivables / Cr bank, a bill paid Dr payables / Cr bank). A payment or paid
   date on or before the cut-over is refused (`before_cutover`), and the carried prior payment cannot
   be deleted (`409 opening_settlement`).
+- **Credit and advances.** Apply them strictly after the cut-over of both the bill and any
+  imported supplier credit. This includes credit applied by a payment batch. An application on the
+  cut-over date returns `422 date: before_cutover`.
 - **Corrections.** An imported purchase keeps its posted details even before any payment. You can
   change notes and due dates and record payments. Deleting, reversing or changing its principal
   would leave the opening journal out of step with payables. Reconcile any correction with the

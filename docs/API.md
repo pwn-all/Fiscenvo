@@ -1493,6 +1493,8 @@ due date, reject the group with `inconsistent_header` in the row errors.
 
 An expense with `imported_cutover` has `adjusting_only: true`. Changing its posted fields, deleting
 it or reversing it returns `409 opening_balance`. Notes, due dates and settlements remain editable.
+Apply advances and supplier credits, including a payment batch offset, only after the cut-over
+of each imported document (`422 date: before_cutover`).
 
 **Concurrent edits.** `PUT /expenses/:id` with the `updated_at` the expense was read with is refused with
 `409 expense_changed` when someone changed it since; without it the version the request itself read is

@@ -79,6 +79,128 @@ async fn an_opening_bill_keeps_its_principal_and_payments() {
 }
 
 #[tokio::test]
+async fn an_imported_credit_cannot_clear_a_bill_on_cutover() {
+    let Some(mut co) = Co::start("Owner", profile("Falcon Trading LLC", "", "100123456700003")).await else { return };
+    let u = &mut co.owner;
+    let day = today().to_string();
+    let base = &co.base;
+    u.post(
+        &format!("{base}/ledger/journals"),
+        json!({"date":day,"memo":"Opening supplier credit",
+            "lines":[{"account":"2000","debit":"1000","credit":"0"},{"account":"3000","debit":"0","credit":"1000"}]
+        }),
+    )
+    .await;
+    let result = u
+        .post(
+            &format!("{base}/opening-items/import"),
+            json!({"cutover":day,"kind":"bills",
+                "rows":[{"number":"G-CR","date":day,"contact":"Gulf","trn":TRN_GULF,"credit":true,"open":"1000"}]
+            }),
+        )
+        .await;
+    assert_eq!(result["checks"]["matches"], true);
+    let path = format!("{base}/expenses");
+    let credit = u.get(&path).await[0].clone();
+    let bill = u
+        .post(
+            &path,
+            document(
+                "Gulf",
+                Some(TRN_GULF),
+                "AE",
+                "G-11",
+                &day,
+                json!({"net_amount":"1000","treatment":"out_of_scope","due_date":day}),
+            ),
+        )
+        .await;
+    let (status, r) = u
+        .call("POST", &format!("{path}/{}/apply-credit", id(&bill)), Some(json!({"credit_note_id":id(&credit)})))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r["fields"]["date"], "before_cutover");
+    for doc in u.get(&path).await.as_array().unwrap() {
+        assert_eq!(d(&doc["open_balance"]), dec("1000"));
+    }
+    let tb = check_books(u, base, &day, "unapplied opening credit", Expect::default()).await;
+    assert_eq!(tb.get("2000"), Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn an_advance_settles_an_opening_bill_only_after_cutover() {
+    let day = today().to_string();
+    for (cut, allowed) in [(today(), false), (today() - time::Duration::days(1), true)] {
+        let Some(mut co) = Co::start("Owner", profile("Falcon Trading LLC", "", "100123456700003")).await else {
+            return;
+        };
+        let u = &mut co.owner;
+        let bill = opening_bill(u, &co.base, &cut.to_string()).await;
+        let path = format!("{}/expenses", co.base);
+        let advance = u
+            .post(
+                &path,
+                document(
+                    "Gulf",
+                    Some(TRN_GULF),
+                    "AE",
+                    "A-10",
+                    &day,
+                    json!({"category":"supplier_advance", "treatment":"out_of_scope","net_amount":"1000"}),
+                ),
+            )
+            .await;
+        let apply = format!("{path}/{}/apply-credit", id(&bill));
+        let (status, r) = u.call("POST", &apply, Some(json!({"credit_note_id":id(&advance)}))).await;
+        if allowed {
+            assert!(status.is_success(), "{r}");
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(r["fields"]["date"], "before_cutover");
+        }
+        let open = if allowed { Decimal::ZERO } else { dec("1000") };
+        let tb = check_books(u, &co.base, &day, "advance against opening payable", Expect::default()).await;
+        assert_eq!((tb.get("1450"), tb.get("2000")), (open, -open));
+        for doc in u.get(&path).await.as_array().unwrap() {
+            assert_eq!(d(&doc["open_balance"]), open);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_opening_bill_cannot_be_set_off_by_a_batch_on_cutover() {
+    let Some(mut co) = Co::start("Owner", profile("Falcon Trading LLC", "", "100123456700003")).await else { return };
+    let u = &mut co.owner;
+    let base = &co.base;
+    let day = today().to_string();
+    u.post(&format!("{base}/suppliers"), json!({"name":"Gulf","trn":TRN_GULF, "iban":"AE750350000000123456789"})).await;
+    let bill = opening_bill(u, base, &day).await;
+    u.post(
+        &format!("{base}/expenses"),
+        document(
+            "Gulf",
+            Some(TRN_GULF),
+            "AE",
+            "G-C1",
+            &day,
+            json!({"credit_note":true,"net_amount":"1000","treatment":"out_of_scope","due_date":day}),
+        ),
+    )
+    .await;
+    let bank =
+        u.post(&format!("{base}/bank/accounts"), json!({"name":"Current","iban":"AE950210000000693123456"})).await;
+    let path = format!("{base}/payment-batches");
+    let batch = u.post(&path, json!({"account_id":id(&bank),"expense_ids":[id(&bill)]})).await;
+    assert_eq!(d(&batch["total"]), Decimal::ZERO);
+    let (status, r) = u.call("POST", &format!("{path}/{}/mark-sent", id(&batch)), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r["fields"]["date"], "before_cutover");
+    for doc in u.get(&format!("{base}/expenses")).await.as_array().unwrap() {
+        assert_eq!(d(&doc["open_balance"]), dec("1000"));
+    }
+}
+
+#[tokio::test]
 async fn supplier_month_with_lines_and_part_payments() {
     let Some(mut co) =
         Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
