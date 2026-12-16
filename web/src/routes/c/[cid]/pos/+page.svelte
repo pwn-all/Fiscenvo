@@ -1179,7 +1179,7 @@
 			<div class="stack tight">
 				<span class="label">{t('pos.recent')}</span>
 				<div class="row">
-					{#each recent as d (d.id)}<button class="btn sm" disabled={refundLocked} onclick={() => findSale(d.id)}><span class="mono">{d.number}</span> · {money(d.total)}</button>{/each}
+					{#each recent as d (d.id)}<button class="btn sm" disabled={refundLocked} onclick={() => findSale(d.id)}><span class="mono">{d.number}</span> · {money(d.total, d.currency)}</button>{/each}
 				</div>
 			</div>
 		{/if}
@@ -1204,7 +1204,7 @@
 			</div>
 			<Field disabled={refundLocked} id="refund-reason" label={t('pos.refund_reason')} bind:value={refundReason} optional maxlength={500} />
 			{#if refundPending && !busy}<p class="hint" role="status">{t('pos.refund_retry')}</p>{/if}
-			<button class="btn primary block big" disabled={busy || !refundLines.length} onclick={doRefund}>{t('pos.refund_total', { amount: money(refundTotal) })}</button>
+			<button class="btn primary block big" disabled={busy || !refundLines.length} onclick={doRefund}>{t('pos.refund_total', { amount: money(refundTotal, sale.document.currency) })}</button>
 		{/if}
 		{#if refundError}<div class="alert danger" role="alert">{refundError}</div>{/if}
 	</div>

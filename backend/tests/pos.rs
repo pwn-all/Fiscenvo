@@ -972,6 +972,9 @@ async fn foreign_cash_drawers_and_sale_day_rates() {
         (r["document"]["currency"].as_str(), r["document"]["exchange_rate"].as_str()),
         (Some("USD"), Some("3.6725"))
     );
+    let current = ceo.ok("GET", &format!("{pos}/sessions/{s1}"), None).await;
+    assert_eq!(current["documents"][0]["currency"], "USD", "recent receipt and refund are in dollars");
+    assert_eq!(current["documents"][0]["total"], "10.50");
     let closed = ceo.ok("POST", &format!("{pos}/sessions/{s1}/close"), Some(json!({ "counted": "100" }))).await;
     assert_eq!(closed["report"]["difference"], "0.00");
 

@@ -894,7 +894,7 @@ async fn detail(st: &AppState, ctx: &CompanyCtx, s: &Session) -> AppResult<Value
         .iter()
         .rev()
         .map(|d| {
-            json!({ "id": d.id, "kind": d.kind, "number": d.number, "total": d.doc.totals().tax_inclusive,
+            json!({ "id": d.id, "kind": d.kind, "number": d.number, "currency": d.doc.input.currency, "total": d.doc.totals().tax_inclusive,
                     "issued_at": d.doc.issued_at, "tenders": d.sale.tenders })
         })
         .collect();

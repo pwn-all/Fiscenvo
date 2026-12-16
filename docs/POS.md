@@ -34,7 +34,8 @@ Code: `backend/src/pos.rs`, migration `0056_pos.sql`. UI: `web/src/routes/c/[cid
    dot is the decimal point and commas are thousands separators, ignored (`2,000.00` is 2000).
 5. **Print the receipt** (80 mm, English and Arabic) or start the next sale.
 6. **Refund** from a receipt number or from the session's recent receipts. Choose quantities per line and
-   pay back in cash or by card. This issues a credit note and a refund receipt.
+   pay back in cash or by card. The lookup and the refund amount show the original receipt currency.
+   This issues a credit note and a refund receipt.
 7. **Cash in / out** for change from the safe or a bank deposit.
 8. **Close the register** with the counted cash. The difference is booked and the session's Z report is
    kept as a PDF. **Sessions and settings** lists every session with its X/Z report.

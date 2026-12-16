@@ -119,7 +119,7 @@ export type Report = {
 	difference: string | null;
 };
 export type CashMove = { kind: 'in' | 'out'; amount: string; reason: string; at: string };
-export type SessionDocument = { id: string; kind: 'invoice' | 'credit_note'; number: string; total: string; issued_at?: string; tenders: Tender[] };
+export type SessionDocument = { id: string; kind: 'invoice' | 'credit_note'; number: string; currency: string; total: string; issued_at?: string; tenders: Tender[] };
 export type Session = {
 	id: string;
 	number: number;
