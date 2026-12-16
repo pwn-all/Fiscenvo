@@ -314,6 +314,35 @@ pub(crate) fn emirate_row(id: &str) -> bool {
     EMIRATE_BOXES.iter().any(|(b, _)| *b == id)
 }
 
+/// FTA Decision 8/2024 Art. 2 applies to the change in each box of
+/// one return, including multiple corrections of the same emirate.
+pub(crate) fn disclosure_for_boxes<'a>(
+    rows: impl Iterator<Item = (&'a str, Decimal, Decimal)>,
+    difference: Decimal,
+) -> bool {
+    let mut boxes = BTreeMap::<&str, Decimal>::new();
+    let mut vat = Decimal::ZERO;
+    for (id, amount, tax) in rows {
+        if emirate_row(id) {
+            vat += tax;
+        } else if !matches!(id, "4" | "5") {
+            continue;
+        }
+        *boxes.entry(id).or_default() += amount;
+    }
+    let mut up = false;
+    let mut down = false;
+    for (id, amount) in boxes {
+        if emirate_row(id) {
+            up |= amount > Decimal::ZERO;
+            down |= amount < Decimal::ZERO;
+        } else if difference.is_zero() && !amount.is_zero() {
+            return true;
+        }
+    }
+    up && down && vat.is_zero()
+}
+
 /// The VAT 201 box of standard-rated supplies made in `emirate` (1b when unknown).
 pub(crate) fn emirate_box(emirate: Option<&str>) -> &'static str {
     EMIRATE_BOXES.iter().find(|(_, e)| Some(*e) == emirate).map_or("1b", |(b, _)| *b)
@@ -2007,15 +2036,10 @@ fn correction_checks(out: &mut Vec<Check>, corrections: &[Correction], p: &Perio
     let (mut disclose, mut no_difference, mut favour, mut late) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (period, rows) in &by_period {
         let net: Decimal = rows.iter().map(|c| c.payable()).sum();
-        let emirates: Vec<&&Correction> =
-            rows.iter().filter(|c| EMIRATE_BOXES.iter().any(|(b, _)| *b == c.box_id)).collect();
-        let moved = emirates.iter().any(|c| c.amount > Decimal::ZERO)
-            && emirates.iter().any(|c| c.amount < Decimal::ZERO)
-            && emirates.iter().map(|c| c.vat).sum::<Decimal>().is_zero();
-        let zero_or_exempt = rows.iter().any(|c| c.box_id == "4" || c.box_id == "5");
+        let boxes = rows.iter().map(|c| (c.box_id.as_str(), c.amount, c.vat));
         if net.abs() > CORRECTION_LIMIT {
             disclose.push(period.to_string());
-        } else if moved || (zero_or_exempt && net.is_zero()) {
+        } else if disclosure_for_boxes(boxes, net) {
             no_difference.push(period.to_string());
         } else if net < Decimal::ZERO {
             favour.push(period.to_string());

@@ -1305,7 +1305,7 @@ Art. 10). Fiscenvo prepares it from what was filed: the return's approved figure
 are *previously declared*; the rows say what each box changes by; the corrected boxes, totals and payable follow.
 
 - **Route.** Above AED 10,000 of tax difference a disclosure is *required*; with supplies moved between emirates (rows
-  of boxes 1a–1g up and down whose VAT nets to nil) too, whatever else changes, and with no difference but zero-rated
+  of distinct boxes 1a–1g, netted by box, up and down whose VAT nets to nil) too, whatever else changes, and with no difference but zero-rated
   or exempt supplies misreported (FTA Decision 8/2024), as a return's own corrections are routed; a difference in the
   company's favour makes it *optional*; up to AED 10,000 a later return may correct it instead, unless no return is
   left to take it (Art. 10(1)(b)(2): the VAT registration ended and its final return is filed, or was due, when the

@@ -435,14 +435,8 @@ pub(crate) fn shown(out: &mut Value, r: &crate::corporate_tax::Result) {
 /// it (`return_left`: `no_return_left`), tax understated by up to AED 10,000 is a disclosure too (Art. 10(1)(b)(2));
 /// no difference is none.
 pub fn route(kind: &str, difference: Decimal, rows: &[Row], return_left: bool) -> &'static str {
-    let emirates: Vec<&Row> = rows.iter().filter(|r| r.box_id.starts_with('1') && r.box_id.len() == 2).collect();
-    let moved = kind == "vat"
-        && emirates.iter().any(|r| r.amount > Decimal::ZERO)
-        && emirates.iter().any(|r| r.amount < Decimal::ZERO)
-        && emirates.iter().map(|r| r.vat).sum::<Decimal>().is_zero();
-    let zero_or_exempt =
-        kind == "vat" && rows.iter().any(|r| (r.box_id == "4" || r.box_id == "5") && !r.amount.is_zero());
-    if difference > LIMIT || moved || (difference.is_zero() && zero_or_exempt) {
+    let boxes = rows.iter().map(|r| (r.box_id.as_str(), r.amount, r.vat));
+    if difference > LIMIT || (kind == "vat" && filings::disclosure_for_boxes(boxes, difference)) {
         "required"
     } else if difference < Decimal::ZERO {
         "optional"

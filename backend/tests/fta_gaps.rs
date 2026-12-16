@@ -3924,3 +3924,24 @@ async fn registration_forecast_includes_concerned_imports_within_thirty_days() {
         }
     }
 }
+
+#[tokio::test]
+async fn disclosures_and_return_corrections_net_each_emirate_separately() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let list = format!("{base}/filings/vat/2026-01-01/disclosures");
+    let row = |name: &str, amount: &str, vat: &str| json!({"period":"2026-01-01","box":name,"amount":amount,"vat":vat,"note":"Error found"});
+    for (other, expected) in [("10", "next_return"), ("1b", "next_return"), ("1c", "required")] {
+        let rows = json!([row("1b", "1000", "50"), row(other, "-1000", "-50")]);
+        let body = json!({"rows":rows,"reason":"Correct box totals","aware_on":"2026-05-01"});
+        let disclosure = b.ok("POST", &list, Some(body)).await;
+        assert_eq!(disclosure["route"], expected);
+        if other == "10" {
+            assert_eq!(disclosure["difference"], "100.00");
+        }
+        let edit = json!({"adjustments":{},"corrections":rows});
+        let filing = b.ok("PUT", &format!("{base}/filings/vat/2026-04-01"), Some(edit)).await;
+        let error = filing["checks"].as_array().unwrap().iter().any(|c| c["code"] == "correction_no_tax_difference");
+        assert_eq!(error, expected == "required");
+    }
+}

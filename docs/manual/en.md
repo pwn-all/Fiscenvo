@@ -1755,7 +1755,7 @@ The amounts go into the box's Amount and VAT columns, as the FTA's returns guide
 
 - more than AED 10,000 of extra payable tax: a voluntary disclosure within 20 business days, not this return;
 - more than AED 10,000 less payable tax: not this return either; a voluntary disclosure is the way to claim it;
-- supplies moved between emirates, or zero-rated or exempt supplies corrected, with no tax difference: a voluntary
+- supplies moved between different emirate boxes (1a–1g, after adding up changes to each box), or zero-rated or exempt supplies corrected, with no tax difference: a voluntary
   disclosure too (FTA Decision 8/2024);
 - a lower tax of AED 10,000 or less: this return takes it, a voluntary disclosure is optional (information);
 - found while an earlier return was not due yet: it belongs in that return.
