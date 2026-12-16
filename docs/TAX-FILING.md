@@ -335,6 +335,7 @@ evidence of the method of payment on request (Art. 4). It applies to supplies wi
 | ----------------------------- | ----------- |
 | A purchase paid when bought | Payment method *Cash* |
 | A bill | Its payments made in cash (method cash, or out of 1000 Cash), and what it still owes when *How will it be paid?* (`intended_payment_method`) is *Cash*, including bills whose due date comes from supplier terms |
+| Supplier advance | Applying an advance paid in cash counts as cash on the bill. The ledger clears the advance once. |
 | Retention | Withholding and releasing retention leave cash intent unchanged. The actual payment counts when made. |
 | An employee's purchase (an expense claim) | *Paid in cash* on the receipt (`paid_in_cash`), carried into the booked purchase |
 

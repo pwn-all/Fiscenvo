@@ -3541,6 +3541,7 @@ async fn book_self_billed(
             rate: None,
             cheque: None,
             reverse_settlement: false,
+            cash_funded: false,
             cleared: None,
             voucher: None,
         };

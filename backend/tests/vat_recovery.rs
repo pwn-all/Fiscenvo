@@ -2265,3 +2265,38 @@ async fn retention_keeps_the_cash_intention_until_paid() {
     .await;
     assert_eq!(balance(&mut b, &base, "1300", "2027-02-02").await, dec("5250"));
 }
+
+#[tokio::test]
+async fn cash_advance_keeps_its_payment_method_on_the_bill() {
+    let Some((mut b, base)) = setup().await else { return };
+    let advance = post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-01-01",
+            "126000",
+            "0",
+            "taxable",
+            json!({
+        "document_number":"A-1","category":"supplier_advance","treatment":"out_of_scope","payment_method":"cash"}),
+        ),
+    )
+    .await;
+    let bill = post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-01-05",
+            "120000",
+            "6000",
+            "taxable",
+            json!({
+        "document_number":"B-1","due_date":"2027-01-20"}),
+        ),
+    )
+    .await;
+    b.ok("POST", &format!("{base}/expenses/{bill}/apply-credit"), Some(json!({"credit_note_id":advance}))).await;
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert_eq!(dec(&vat_box(&ret, "9").1) + dec(&vat_box(&ret, "9").2), Decimal::ZERO);
+    assert_eq!(balance(&mut b, &base, "1300", "2027-03-31").await, Decimal::ZERO);
+}

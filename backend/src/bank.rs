@@ -3715,6 +3715,7 @@ async fn record_links(
             rate: (a.currency != AED).then(|| a.rate()),
             cheque: None,
             reverse_settlement: false,
+            cash_funded: false,
             cleared: None,
             voucher: None,
         };

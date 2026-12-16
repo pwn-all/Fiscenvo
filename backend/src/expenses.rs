@@ -279,6 +279,9 @@ pub struct BillPayment {
     /// On new returns only. Keep earlier settlements as posted, including their exchange rounding.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reverse_settlement: bool,
+    /// The application uses 1450 in the ledger. For the cash limit the advance's original funding still counts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cash_funded: bool,
     /// When and from which bank account the bank paid the cheque: by a statement line, or marked by hand (`line` nil).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cleared: Option<crate::invoices::Deposit>,
@@ -301,6 +304,7 @@ impl Default for BillPayment {
             rate: None,
             cheque: None,
             reverse_settlement: false,
+            cash_funded: false,
             cleared: None,
             voucher: None,
         }
@@ -341,6 +345,7 @@ impl BillPayment {
     /// Money paid in cash (MD 256/2026 Art. 4(1)): by the method cash or out of the cash account.
     fn in_cash(&self) -> bool {
         self.method == "cash"
+            || (self.method == "advance" && self.cash_funded)
             || self.ledger_account().is_some_and(|c| c == crate::ledger::acct::CASH || crate::bank::cash_code(c))
     }
 }
@@ -3087,6 +3092,7 @@ pub(crate) async fn apply_in(
         date: today.clone(),
         amount,
         method: if advance { "advance" } else { "credit_note" }.into(),
+        cash_funded: advance && c.cash_share(None) > Decimal::ZERO,
         reference: c.document_number.clone(),
         account,
         applied_with: Some(credit_id),
@@ -3101,6 +3107,7 @@ pub(crate) async fn apply_in(
     };
     let on_credit = BillPayment {
         method: "applied".into(),
+        cash_funded: false,
         reference: b.document_number.clone(),
         account: None,
         applied_with: Some(id),
