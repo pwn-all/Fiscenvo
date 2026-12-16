@@ -108,6 +108,10 @@ On the cash basis a chargeback first reduces excess payments held as customer cr
 that takes receipts below the amount due reduces sales and VAT. When upgrading, postings through
 the last approved return or books closure retain their previous treatment.
 
+When one journal clears several provisions, the cash books allocate the net payment once, in
+order of gratuity, pension, savings contributions and accrued interest. A balance transferred to
+another liability waits for payment. A refund unwinds the expense it originally settled.
+
 ### Date of supply
 
 An invoice's entry (receivable, output VAT, revenue) is booked on its **date of supply** (`supply_date`, else the issue

@@ -2936,68 +2936,81 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     }
     out.sort_by_key(|p| p.date);
     if basis == Basis::Cash {
-        cash_provision(&mut out, acct::GRATUITY_PROVISION, acct::GRATUITY);
-        // Pension contributions (docs/PAYROLL.md "Pensions") likewise: a cost when paid to the fund out of 2310.
+        // Each payment can clear gratuity, pension, savings contributions and loan interest once.
         let role = |c: &str| role_code(&src.custom, c).unwrap_or_else(|| c.into());
-        cash_provision(&mut out, &role(acct::PENSION_PAYABLE), &role(acct::PENSION_EMPLOYER));
-        // Savings-scheme contributions too: a gratuity cost when paid to the scheme out of 2320.
-        cash_provision(&mut out, &role(acct::SCHEME_PAYABLE), acct::GRATUITY);
-        // Loan interest likewise: a cost when paid out of the accrued interest it is matched to (docs/FACILITIES.md).
-        cash_provision(&mut out, &role(acct::ACCRUED_INTEREST), &role(acct::INTEREST_EXPENSE));
+        let accounts = [
+            (acct::GRATUITY_PROVISION.into(), acct::GRATUITY.into()),
+            (role(acct::PENSION_PAYABLE), role(acct::PENSION_EMPLOYER)),
+            (role(acct::SCHEME_PAYABLE), acct::GRATUITY.into()),
+            (role(acct::ACCRUED_INTEREST), role(acct::INTEREST_EXPENSE)),
+        ];
+        cash_provisions(&mut out, accounts, src.rules_from);
     }
     out
 }
 
-/// No gratuity provision is built on the cash basis, so gratuity is a cost when, and as far as, money
-/// leaves a cash or bank account (codes 10xx) against it: a debit to the provision, or to another
-/// liability it was moved to first (e.g. 2200 Salaries payable). Gratuity cleared from a liability without
-/// money follows the other liabilities the same posting credits; money coming back to a liability
-/// gratuity was paid out of (e.g. a reversed payment) undoes that cost. `out` is sorted by date. The same for
-/// any liability (`provision`) the cash basis books nothing into, with its `cost` account.
-fn cash_provision(out: &mut [Posting], provision: &str, cost_account: &str) {
+/// Cash books expense a provision when paid, directly or via another liability. Each cash, debit
+/// and transfer leg can be allocated only once. A reversed payment restores the amount owed.
+fn cash_provisions(out: &mut [Posting], accounts: [(String, String); 4], rules_from: Option<Date>) {
     let money_out = |p: &Posting| -> Decimal {
         p.lines.iter().filter(|l| l.account.starts_with("10")).map(|l| l.credit - l.debit).sum()
     };
-    // Gratuity owed in each liability other than the provision, and gratuity paid out of each liability.
-    let (mut owed, mut paid) = (HashMap::<String, Decimal>::new(), HashMap::<String, Decimal>::new());
+    let mut provisions =
+        accounts.map(|(code, cost)| (code, cost, HashMap::<String, Decimal>::new(), HashMap::<String, Decimal>::new()));
+    let mut left = Vec::new();
     for day in out.chunk_by_mut(|a, b| a.date == b.date) {
-        // On one day moves count first, then payments, then money coming back, whatever the order of entry.
+        // Count transfers first, then payments, then refunds regardless of entry order.
         for pass in [std::cmp::Ordering::Equal, std::cmp::Ordering::Greater, std::cmp::Ordering::Less] {
             for p in day.iter_mut().filter(|p| money_out(p).cmp(&Decimal::ZERO) == pass) {
+                if !p.lines.iter().any(|l| l.account.starts_with('2')) {
+                    continue;
+                }
                 let net = money_out(p);
-                let (mut cash_out, mut cash_in) = (net.max(Decimal::ZERO), (-net).max(Decimal::ZERO));
-                let (mut cost, mut free) = (Decimal::ZERO, Decimal::ZERO);
-                for l in &p.lines {
-                    let held = if l.account == provision {
-                        l.debit
-                    } else if let Some(m) = owed.get_mut(&l.account) {
-                        let x = l.debit.min(*m);
-                        *m -= x;
-                        x
-                    } else {
-                        continue;
-                    };
-                    let x = held.min(cash_out);
-                    (cash_out, cost, free) = (cash_out - x, cost + x, free + held - x);
-                    *paid.entry(l.account.clone()).or_default() += x;
-                }
-                for l in p.lines.iter().filter(|l| l.account.starts_with('2')) {
-                    let back = paid.get_mut(&l.account).map_or(Decimal::ZERO, |b| {
-                        let y = l.credit.min(*b).min(cash_in);
-                        *b -= y;
-                        y
-                    });
-                    (cash_in, cost) = (cash_in - back, cost - back);
-                    if l.account != provision {
-                        let x = (l.credit - back).min(free);
-                        free -= x;
-                        *owed.entry(l.account.clone()).or_default() += back + x;
+                let mut cash = net;
+                left.clear();
+                for (provision, cost_account, owed, paid) in &mut provisions {
+                    if left.is_empty() || rules_from.is_some_and(|from| p.date < from) {
+                        cash = net;
+                        left.clear();
+                        left.extend(p.lines.iter().map(|l| (l.debit, l.credit)));
                     }
-                }
-                if !cost.is_zero() {
-                    let (debit, credit) =
-                        if cost > Decimal::ZERO { (cost_account, provision) } else { (provision, cost_account) };
-                    p.lines.extend([PostLine::debit(debit, cost.abs()), PostLine::credit(credit, cost.abs())]);
+                    let (mut cost, mut free) = (Decimal::ZERO, Decimal::ZERO);
+                    for (l, (debit, _)) in p.lines.iter().zip(&mut left) {
+                        let held = if l.account == *provision {
+                            *debit
+                        } else if let Some(m) = owed.get_mut(&l.account) {
+                            let x = (*debit).min(*m);
+                            *m -= x;
+                            x
+                        } else {
+                            continue;
+                        };
+                        *debit -= held;
+                        let x = held.min(cash.max(Decimal::ZERO));
+                        cash -= x;
+                        cost += x;
+                        free += held - x;
+                        *paid.entry(l.account.clone()).or_default() += x;
+                    }
+                    for (l, (_, credit)) in p.lines.iter().zip(&mut left).filter(|(l, _)| l.account.starts_with('2')) {
+                        let back = paid.get_mut(&l.account).map_or(Decimal::ZERO, |b| {
+                            let y = (*credit).min(*b).min((-cash).max(Decimal::ZERO));
+                            *b -= y;
+                            y
+                        });
+                        cash += back;
+                        cost -= back;
+                        *credit -= back;
+                        if l.account != *provision {
+                            let x = (*credit).min(free);
+                            *credit -= x;
+                            free -= x;
+                            *owed.entry(l.account.clone()).or_default() += back + x;
+                        }
+                    }
+                    if !cost.is_zero() {
+                        p.lines.extend([signed(cost_account, cost), signed(provision, -cost)]);
+                    }
                 }
             }
         }

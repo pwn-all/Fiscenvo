@@ -186,3 +186,36 @@ async fn treasury_month_reconciles_to_the_books() {
     let t = tb(u, &base, "2026-11-30").await;
     assert_eq!(t.get("1010"), statement, "the bank's code equals its statement");
 }
+
+#[tokio::test]
+async fn one_bank_payment_cannot_settle_two_provisions() {
+    let Some(mut co) =
+        Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let journals = co.p("ledger/journals");
+    co.owner
+        .post(
+            &journals,
+            json!({
+                "date": "2026-03-01", "memo": "Pay gratuity and transfer pension to accruals",
+                "lines": [{"account":"2300","debit":"1000"}, {"account":"2310","debit":"1000"},
+                          {"account":"1010","credit":"1000"}, {"account":"2500","credit":"1000"}]
+            }),
+        )
+        .await;
+    let cash = tb_basis(&mut co.owner, &co.base, "2026-03-01", "cash").await;
+    assert_eq!(cash.get("6310") + cash.get("6305"), dec("1000"));
+    co.owner
+        .post(
+            &journals,
+            json!({
+                "date":"2026-03-02", "memo":"Pay the remaining accrual",
+                "lines":[{"account":"2500","debit":"1000"},{"account":"1010","credit":"1000"}]
+            }),
+        )
+        .await;
+    let cash = tb_basis(&mut co.owner, &co.base, "2026-03-02", "cash").await;
+    assert_eq!((cash.get("6310"), cash.get("6305")), (dec("1000"), dec("1000")));
+}
