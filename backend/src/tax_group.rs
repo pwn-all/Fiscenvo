@@ -2,9 +2,12 @@
 //! (CT Law Art. 40-42; Ministerial Decision 301/2024 for Tax Periods from 1 January 2025, before
 //! that MD 125/2023; FTA guide CTGTGR1). Rules: docs/CORPORATE-TAX.md, "Tax Groups".
 //!
-//! A Tax Group is defined on one of the user's consolidation groups (docs/CONSOLIDATION.md) and
-//! sealed with it. Defining it and computing its tax need the Owner role in every member: the
-//! computation reads each member's books with this user's own membership key.
+//! A Tax Group is defined on one of the user's consolidation groups (docs/CONSOLIDATION.md). Its
+//! members then keep the group, each sealed with its own company key (`tax_group_records`, in its
+//! backups), with the returns marked filed and their disclosures: tax records kept 7 years (Art. 56),
+//! and what tells each member's own returns its group periods ([`memberships`]). Defining it and
+//! computing its tax need the Owner role in every member: the computation reads each member's books
+//! with this user's own membership key.
 //!
 //! The group's taxable income adds up the members' figures and removes the income and costs of
 //! their intercompany documents (the consolidation eliminations, Art. 42(1)); the AED 375,000 band
@@ -39,6 +42,114 @@ use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, io};
 
 pub const OWNERSHIP_MIN: i64 = 95;
+
+pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
+    column: "tax_group_records.data",
+    aad: "tax_group_records",
+    select: "SELECT id, data FROM tax_group_records WHERE company_id = $1",
+    update: "UPDATE tax_group_records SET data = $2 WHERE id = $1",
+}];
+
+/// A group return marked filed names `company` among its members, as filed or in a disclosure.
+pub(crate) fn filed_with(tg: &TaxGroup, company: Uuid) -> bool {
+    tg.filed
+        .iter()
+        .any(|f| f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)).any(|l| l.company == company))
+}
+
+/// A Tax Group as one of its members, or a company taken out of it, keeps it.
+pub(crate) struct Membership {
+    company: Uuid,
+    companies: Vec<Uuid>,
+    tg: TaxGroup,
+}
+
+impl Membership {
+    /// The group returns filed with the company in them, oldest first.
+    fn filed(&self) -> impl Iterator<Item = &GroupFiling> {
+        self.tg
+            .filed
+            .iter()
+            .filter(|f| named(f.latest().2, self.companies.iter().copied()).iter().any(|l| l.company == self.company))
+    }
+
+    /// The first day of the company's first group period and the last day of its last (none while it stays in the group):
+    /// a company taken out of the group was in it up to the last return filed with it.
+    fn span(&self) -> Option<(Date, Option<Date>)> {
+        let since = self.tg.since(self.company)?;
+        if self.companies.contains(&self.company) {
+            return Some((since, self.tg.effective_to.as_deref().and_then(v::parse_date)));
+        }
+        Some((since, Some(self.filed().filter_map(|f| v::parse_date(&f.end)).max()?)))
+    }
+
+    /// The company's own Tax Period `start`..`end` is one of the group's: the Parent files for the group, which is one
+    /// Taxable Person (Art. 40(4)-(5)), and its losses are the group's.
+    pub(crate) fn covers(&self, start: Date, end: Date) -> bool {
+        self.span().is_some_and(|(since, until)| since <= start && until.is_none_or(|u| end <= u))
+    }
+
+    /// The company's last group period ends on `end`.
+    pub(crate) fn ends(&self, end: Date) -> bool {
+        self.span().is_some_and(|(_, until)| until == Some(end))
+    }
+
+    /// The last return of the company's group periods (ending by `until`) marked filed.
+    fn last_filed(&self, until: Date) -> Option<&GroupFiling> {
+        self.filed().filter(|f| v::parse_date(&f.end).is_some_and(|e| e <= until)).last()
+    }
+
+    /// The last day of the company's group periods when it ended before `start` and its last return is not marked filed:
+    /// what the company took out of the group ([`Membership::carry_out`]) is then from an earlier one.
+    pub(crate) fn unfiled_before(&self, start: Date) -> Option<String> {
+        let (_, Some(until)) = self.span()? else { return None };
+        let filed_to = self.last_filed(until).and_then(|f| v::parse_date(&f.end));
+        (until < start && filed_to != Some(until)).then(|| until.to_string())
+    }
+
+    /// What the company takes out of the group after its last group period, from the last group return marked filed with
+    /// it as its last disclosure left it (none filed: as declared): its own unused pre-grouping losses (Art. 42(6),
+    /// 42(7)(b)); the Parent, when the group ends, also the group's losses, disallowed interest and R&D credits (Art.
+    /// 42(7)(a)). The group's own stay with it when a Subsidiary leaves (Art. 42(6)).
+    pub(crate) fn carry_out(&self) -> (Vec<LossBlock>, Vec<InterestBlock>, corporate_tax::RdCarry) {
+        let Some((since, Some(until))) = self.span() else { return Default::default() };
+        let last = self.last_filed(until).map(GroupFiling::latest);
+        let own = match last {
+            Some((_, balances, _)) => balances.get(&self.company),
+            None => self.tg.pre_grouping_losses.get(&self.company),
+        };
+        let (mut losses, mut interest, mut rd) = Default::default();
+        if self.company == self.tg.parent
+            && let Some((r, _, _)) = last
+        {
+            (losses, interest, rd) = (r.losses_after.clone(), r.interest_after.clone(), r.rd_after.clone());
+        }
+        if let (Some(&amount), Some(origin_end)) = (own, since.previous_day())
+            && amount > Decimal::ZERO
+        {
+            // They arose before it joined.
+            losses.push(LossBlock { origin_end, amount });
+            losses.sort_by_key(|b| b.origin_end);
+        }
+        (losses, interest, rd)
+    }
+}
+
+/// The Tax Groups the company is or was a member of, as it keeps them.
+pub(crate) async fn memberships(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Membership>> {
+    let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as("SELECT id, data FROM tax_group_records WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    let mut out = Vec::new();
+    for (id, data) in rows {
+        let g: consolidation::GroupData = crate::company::open_doc(&ctx.dek, "tax_group_records", id, &data)?;
+        if let Some(tg) = g.tax_group {
+            out.push(Membership { company: ctx.id, companies: g.companies, tg });
+        }
+    }
+    Ok(out)
+}
 
 /// The Tax Group of a consolidation group: its members are the group's companies.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -2018,6 +2129,49 @@ mod tests {
                 (3, "exempt_person")
             ]
         );
+    }
+
+    /// A group of 2025 that ended: the Subsidiary takes out its 300 of pre-grouping losses left (dated before it joined),
+    /// the Parent the group's pool (Art. 42(6), 42(7)(a)); taken out of the group, the Subsidiary keeps its filed years.
+    #[test]
+    fn what_a_member_takes_out_of_the_group() {
+        let (p, s) = (Uuid::now_v7(), Uuid::now_v7());
+        let line = |company| MemberOut { company, ..Default::default() };
+        let pool = vec![LossBlock { origin_end: date!(2025 - 12 - 31), amount: d("1000") }];
+        let tg = TaxGroup {
+            parent: p,
+            effective_from: "2025-01-01".into(),
+            effective_to: Some("2025-12-31".into()),
+            pre_grouping_losses: BTreeMap::from([(s, d("500"))]),
+            filed: vec![GroupFiling {
+                start: "2025-01-01".into(),
+                end: "2025-12-31".into(),
+                result: corporate_tax::Result { losses_after: pool.clone(), ..Default::default() },
+                balances: BTreeMap::from([(s, d("300"))]),
+                lines: vec![line(p), line(s)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let as_kept = |company, companies: Vec<Uuid>| Membership { company, companies, tg: tg.clone() };
+        let sub = as_kept(s, vec![p, s]);
+        assert!(sub.covers(date!(2025 - 01 - 01), date!(2025 - 12 - 31)) && sub.ends(date!(2025 - 12 - 31)));
+        assert!(!sub.covers(date!(2026 - 01 - 01), date!(2026 - 12 - 31)));
+        let (losses, interest, rd) = sub.carry_out();
+        assert_eq!(losses, [LossBlock { origin_end: date!(2024 - 12 - 31), amount: d("300") }]);
+        assert!(interest.is_empty() && rd.is_empty());
+        assert_eq!(as_kept(p, vec![p, s]).carry_out().0, pool);
+        assert_eq!(sub.unfiled_before(date!(2026 - 01 - 01)), None);
+        // Taken out of a group that goes on: its years are those filed with it.
+        let mut on = as_kept(s, vec![p]);
+        on.tg.effective_to = None;
+        assert!(on.covers(date!(2025 - 01 - 01), date!(2025 - 12 - 31)) && on.ends(date!(2025 - 12 - 31)));
+        assert_eq!(on.carry_out().0[0].amount, d("300"));
+        // Nothing filed: as declared, and the members are told.
+        let mut unfiled = as_kept(s, vec![p, s]);
+        unfiled.tg.filed.clear();
+        assert_eq!(unfiled.carry_out().0[0].amount, d("500"));
+        assert_eq!(unfiled.unfiled_before(date!(2026 - 01 - 01)).as_deref(), Some("2025-12-31"));
     }
 
     /// Worked example: the Parent earns 600k of which 100k from selling to the Subsidiary, which

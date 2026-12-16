@@ -287,6 +287,9 @@ export const en = {
 	'tg.remove_filed': 'A Tax Group with returns marked filed is kept: take the marks back first (a return with a voluntary disclosure stays filed).',
 	'err.group_changed': 'The group changed meanwhile: it is shown as it is now. Review it and try again.',
 	'tg.filed_cover': 'Returns marked filed: {periods}. The group\'s dates keep covering them.',
+	'chk.ct_tax_group_member': 'This Tax Period is one of a Tax Group\'s: the Parent files the group\'s return under Tax → Tax group. This return only holds the answers the group reads; it is not approved or filed (CT Law Art. 40(4)).',
+	'chk.ct_tax_group_not_filed': 'The last return of a Tax Group this company was in is not marked filed: the losses it took out of the group come from an earlier group return, or as declared. Mark the group return filed.',
+	'err.tax_group_member': 'This Tax Period is one of a Tax Group\'s: the Parent files the group\'s return, not this company.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -576,4 +579,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'tg.remove_filed': 'يتم الاحتفاظ بمجموعة ضريبية تحتوي على الإقرارات التي تم وضع علامة «مقدمة» عليها: قم بإزالة العلامات أولاً (يظل الإقرار الذي يتضمن إفصاحًا طوعيًا في حالة «مقدمة»).',
 	'err.group_changed': 'وقد تغيرت المجموعة في غضون ذلك: فهي تظهر الآن كما هي. راجعها وحاول مرة أخرى.',
 	'tg.filed_cover': 'الإقرارات التي تم وضع علامة «تم تقديمها» عليها: {periods}. وتظل تواريخ المجموعة تغطيها.',
+	'chk.ct_tax_group_member': 'This Tax Period is one of a Tax Group\'s: the Parent files the group\'s return under Tax → Tax group. This return only holds the answers the group reads; it is not approved or filed (CT Law Art. 40(4)).',
+	'chk.ct_tax_group_not_filed': 'The last return of a Tax Group this company was in is not marked filed: the losses it took out of the group come from an earlier group return, or as declared. Mark the group return filed.',
+	'err.tax_group_member': 'This Tax Period is one of a Tax Group\'s: the Parent files the group\'s return, not this company.',
 };

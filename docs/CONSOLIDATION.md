@@ -32,6 +32,26 @@ is involved, so company key rotation does not touch it.
 The server cannot read groups without the user's unlocked session. After a password reset the user has
 a new secret, so old groups can no longer be decrypted. They are skipped and can be created again.
 
+A group with a **Tax Group** is the exception: its returns marked filed and their voluntary disclosures are tax records
+kept 7 years (CT Law Art. 56), and each member's own Corporate Tax returns must know its group periods. Such a group
+lives with its member companies instead of the user's copy:
+
+| Table | Plaintext | Encrypted (`data`, company key) |
+| ----- | --------- | ------------------------------- |
+| `tax_group_records` | id, company, group id, timestamp | the whole group: name, members, year-end month, Tax Group with its filed returns and disclosures |
+
+Every member keeps the same copy, sealed with its own company key (AAD `tax_group_records:<id>`), rotated with the
+company key and in the company's backups (restored with the company as its own copy under a new group id, its own id
+in it the new company's: its returns keep its group periods; shortcut: the other members keep naming the original
+companies, so a group whose members were all restored elsewhere is set up again for the group's own screen). Any user who
+owns every member sees and works with the group (`GET /api/groups` lists it), so a password reset, the creator
+leaving or another owner taking over loses nothing (test `a_tax_group_outlives_its_creators_key`). Every change writes
+every member's copy in one transaction under their row locks (a member whose company key was rotated meanwhile:
+`409 key_rotated`); a company taken out of the group keeps its copy while a return marked filed names it, still updated
+by an owner of it. Removing the Tax Group (no returns marked filed) moves the group back to the user's own copy. A Tax
+Group defined before (migration `0670_tax_group_records`) moves from its user's copy to its members the next time that
+user lists the groups: the server holds neither key. One whose user no longer owns every member stays until then.
+
 ## Elimination
 
 **Finding intercompany documents.** Documents are matched by TRN:

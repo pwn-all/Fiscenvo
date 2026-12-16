@@ -1103,6 +1103,11 @@ async fn apply_rows(
                 if table == "files" {
                     row.insert("excise_evidence".into(), Value::Null);
                 }
+                // A Tax Group the company was in comes back as its own copy (its group periods and what it took out):
+                // the group the other members keep goes on under its id, which this copy no longer names.
+                if table == "tax_group_records" {
+                    row.insert("group_id".into(), json!(Uuid::now_v7()));
+                }
                 for c in &refs {
                     if row.get(*c).is_some_and(|v| !v.is_null() && !ours(v)) {
                         return Err(Refusal { code: "invalid_record", detail: name.clone() }.into());

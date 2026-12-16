@@ -2654,6 +2654,8 @@ struct Replay {
     /// Approved or filed periods whose losses no longer add up with what is carried into them now.
     losses_changed: Vec<String>,
     interest_changed: Vec<String>,
+    /// The Tax Groups the company is or was in.
+    groups: Vec<crate::tax_group::Membership>,
 }
 
 /// Every Tax Period before `before`, oldest first, back to the first one (none before CT started): a loss is kept
@@ -2662,7 +2664,9 @@ struct Replay {
 /// claim was not sent by its due date); the others are worked out again
 /// as their own return works them out (`ct_figures`): from the books (`derived`: a Qualifying Free Zone Person's
 /// postings by basis), with their errors of earlier periods, their transfer pricing adjustments from their documents and
-/// a Qualifying Free Zone Person's 0%/9% tax.
+/// a Qualifying Free Zone Person's 0%/9% tax. A period of a Tax Group the company was in is the group's (CT Law Art.
+/// 40(4)): its losses stay with the group, and after its last one the company carries on with what it takes out of the
+/// group (`tax_group::Membership::carry_out`, Art. 42(6)-(7)).
 async fn ct_replay(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -2673,6 +2677,7 @@ async fn ct_replay(
 ) -> AppResult<Replay> {
     let postings = |b: corporate_tax::Basis| &derived[usize::from(b == corporate_tax::Basis::Cash)];
     let earlier = earlier_periods(s, profile, before);
+    let groups = crate::tax_group::memberships(st, ctx).await?;
     let mut losses = Vec::new();
     let mut previous = None;
     let mut basis = corporate_tax::BasisHistory::default();
@@ -2683,6 +2688,16 @@ async fn ct_replay(
     let mut interest_changed = Vec::new();
     for (i, q) in earlier.iter().enumerate() {
         let q = *q;
+        if let Some(g) = groups.iter().find(|g| g.covers(q.start, q.end)) {
+            previous = Some(q.start);
+            if profile.qualifying_free_zone {
+                failed.push(None); // kept in step with `earlier` (`qfzp::lost`)
+            }
+            if g.ends(q.end) {
+                (losses, interest, rd) = g.carry_out();
+            }
+            continue;
+        }
         bring_losses_forward(&mut losses, profile, previous, q.start);
         previous = Some(q.start);
         let past = load(st, ctx, "ct", q).await?;
@@ -2779,7 +2794,7 @@ async fn ct_replay(
         }
     }
     bring_losses_forward(&mut losses, profile, previous, before);
-    Ok(Replay { earlier, basis, losses, prior, interest, rd, failed, losses_changed, interest_changed })
+    Ok(Replay { earlier, basis, losses, prior, interest, rd, failed, losses_changed, interest_changed, groups })
 }
 
 async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> AppResult<(Value, Vec<Check>)> {
@@ -2799,7 +2814,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // Submitted disclosures supersede the computation for carry-forward only. Approved and
     // filed returns continue to display exactly what was approved.
     let corrected = ct_disclosed(st, ctx, None).await?;
-    let Replay { earlier, basis, losses, prior, interest, rd, mut failed, losses_changed, interest_changed } =
+    let Replay { earlier, basis, losses, prior, interest, rd, mut failed, losses_changed, interest_changed, groups } =
         Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
             .await?;
 
@@ -2918,6 +2933,16 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     check(&mut checks, "ct_filed_return_losses_changed", "warning", losses_changed);
     check(&mut checks, "ct_filed_return_interest_changed", "warning", interest_changed);
+    // The Parent files the group's return (Art. 40(4)-(5)): approving this one is refused (`approve`).
+    let grouped = groups.iter().any(|g| g.covers(f.period.start, f.period.end));
+    check(
+        &mut checks,
+        "ct_tax_group_member",
+        "error",
+        grouped.then(|| f.period.start.to_string()).into_iter().collect(),
+    );
+    let unfiled = groups.iter().filter_map(|g| g.unfiled_before(f.period.start)).collect();
+    check(&mut checks, "ct_tax_group_not_filed", "warning", unfiled);
     if r.basis_change.is_some_and(|c| c.approval_required) && !f.data.ct.basis_change_approved {
         check(&mut checks, "ct_basis_approval_required", "error", vec!["basis_change_approved".into()]);
     }
@@ -5931,6 +5956,12 @@ pub async fn approve(
         return Err(AppError::conflict(
             "ct_basis_approval_required",
             "Confirm FTA approval of the voluntary change from cash to accrual accounting.",
+        ));
+    }
+    if checks.iter().any(|c| c.code == "ct_tax_group_member") {
+        return Err(AppError::conflict(
+            "tax_group_member",
+            "This Tax Period is one of a Tax Group's: the Parent files the group's return (Tax → Tax group), not this company",
         ));
     }
     if !transfers.is_empty() && !enough_to_give(&f, &live) {
