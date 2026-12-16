@@ -56,7 +56,8 @@
 	// The saved secret serves only the provider, URL and account it was given for (company.rs `put_asp`).
 	const same = $derived(!!einv && einv.provider === form.provider && (einv.endpoint_url ?? undefined) === endpointUrl && (einv.account ?? undefined) === (account || undefined));
 	const kept = $derived(!!einv?.has_api_key && same);
-	const testable = $derived(!!einv && (einv.provider === 'acube' || einv.provider === 'flick') && kept);
+	// The server tests the saved connection: no test while a new secret waits to be saved.
+	const testable = $derived(!!einv && (einv.provider === 'acube' || einv.provider === 'flick') && kept && !form.apiKey);
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
