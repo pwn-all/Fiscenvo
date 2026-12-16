@@ -4,7 +4,7 @@
 	import { onMount } from 'svelte';
 	import { onNavigate } from '$app/navigation';
 	import { applyLocale, t } from '#lib/i18n/index.svelte.ts';
-	import { applyTheme } from '#lib/theme.svelte.ts';
+	import { startTheme } from '#lib/theme.svelte.ts';
 	import { app, loadResidency } from '#lib/state.svelte.ts';
 	import Toasts from '#lib/components/Toasts.svelte';
 	import ConfirmHost from '#lib/components/ConfirmHost.svelte';
@@ -14,7 +14,7 @@
 
 	let { children }: { children: Snippet } = $props();
 
-	applyTheme(); // before the first paint of any page
+	startTheme(); // app.html painted it already; this follows the device and the choice from here on
 
 	// Route changes animate with the View Transitions API where the browser has it.
 	onNavigate((nav) => {

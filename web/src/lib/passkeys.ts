@@ -43,6 +43,16 @@ export function passkeyErrorText(e: unknown): string | null {
 
 export const passkeysAvailable = () => typeof window !== 'undefined' && 'PublicKeyCredential' in window && !!navigator.credentials;
 
+/** The bell suggests a passkey after a password sign-in (the login page sets the flag for this tab) until the user
+ * adds one, opens Settings from it, or answers "Not now" (never again on this browser). */
+export const offerPasskey = (user: { passkeys?: number; email_verified?: boolean } | undefined) =>
+	!!user && user.email_verified !== false && !user.passkeys && sessionStorage.getItem('offer_passkey') === '1' && localStorage.getItem('passkey_offer_dismissed') !== '1' && passkeysAvailable();
+
+export function answerPasskeyOffer(later: boolean) {
+	if (later) localStorage.setItem('passkey_offer_dismissed', '1');
+	sessionStorage.removeItem('offer_passkey');
+}
+
 /** False only when the browser says for sure that it has no PRF support (Chrome 133+, Safari 18+). */
 export async function prfMaybeSupported(): Promise<boolean> {
 	const caps = (PublicKeyCredential as unknown as { getClientCapabilities?: () => Promise<Record<string, boolean>> }).getClientCapabilities;

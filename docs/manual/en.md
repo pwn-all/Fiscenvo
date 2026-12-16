@@ -228,6 +228,18 @@ A reset or recovery removes your passkeys and authenticator app. Set up two-step
 
 > Screenshot: the Protect your account page with the Passkey and Authenticator app choices
 
+### 2.8 Theme, codes and suggestions
+
+- **Theme.** Fiscenvo follows your device's light or dark setting and switches when the device does. To keep one,
+  open the account menu (your initials) and pick **Match device**, light (sun) or dark (moon), or use **Settings →
+  Preferences → Theme**. The choice is kept in this browser. Printing always uses the light theme.
+- **6-digit codes.** An authenticator or email code goes in six boxes: type it, paste it into any box, or let your
+  phone fill it in. The sixth digit sends it (the button stays); after a wrong code the boxes empty for another try.
+- **Suggestions** appear in the notification bell, never as strips above the page: adding a passkey after a password
+  sign-in (**Add a passkey** or **Not now**) and, for owners and admins, the first-setup steps left (**Continue
+  setup** or **Hide**). They count in the bell's number. Only what stops you working stays at the top of the page:
+  no connection, and an email address still to confirm.
+
 ---
 
 ## 3. Roles and access

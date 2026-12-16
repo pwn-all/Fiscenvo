@@ -88,8 +88,8 @@ Right after a company is created (and its recovery key shown), the wizard's last
 offers the panel settings above together with the bank, moving from another app, importing customers and
 team invites. Each one is set up in place, with the same component as in Settings, or skipped; nothing is
 required, and a company that skips a service keeps using the server's default for it, as above. Skipped
-and unfinished steps stay on the dashboard under **Finish setting up** until an owner or admin hides the
-card; the checklist itself (`companies.setup`, step names and states only, not sealed) is described in
+and unfinished steps stay in the notification bell under **Finish setting up** until an owner or admin hides
+it; the checklist itself (`companies.setup`, step names and states only, not sealed) is described in
 [API.md](API.md#first-setup-checklist). Members below admin never see it.
 
 ## High-availability topology

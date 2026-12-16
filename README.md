@@ -739,8 +739,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 
 - A soft, modern PWA: installable, with a bento dashboard (receivable, revenue vs expenses, receivables by
   age, VAT estimate, deadlines, recent activity), pill navigation, and a phone layout with quick actions and a
-  bottom tab bar. Dark by default with a light theme, smooth page transitions and animated figures that turn
-  off when the system asks for reduced motion.
+  bottom tab bar. Light and dark themes that follow the device (or a choice kept per browser), smooth page
+  transitions and animated figures that turn off when the system asks for reduced motion.
 - Full **Arabic RTL** interface and English, switchable at any time; the interface is also in **Russian, Chinese, Hindi and Spanish** (tax-return labels and printed documents stay in English and Arabic, as the FTA uses them).
 - No business data is ever cached on the device.
 
@@ -803,8 +803,8 @@ Open **http://localhost:8080**, create your account and follow the company wizar
 After the recovery key, the wizard's last step, **Set up services**, lists what a company can connect:
 email (SMTP), the e-invoicing provider (ASP), the AI assistant, online payments (Stripe or a payment
 plugin), phone calls (Twilio), messenger bots, the bank, moving from another accounting app, importing
-customers and team invites. Set each one up right there or skip it. Skipped and unfinished steps stay on
-the dashboard under **Finish setting up** until you hide the card, and every service stays in Settings.
+customers and team invites. Set each one up right there or skip it. Skipped and unfinished steps stay in the
+notification bell under **Finish setting up** until you hide it, and every service stays in Settings.
 Only owners and admins see this checklist.
 
 ### Deployment

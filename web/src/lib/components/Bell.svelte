@@ -3,10 +3,12 @@
 	// company notices (licence renewal, low stock, expiring batches, regulatory deadlines), the most severe first. Refreshes on
 	// navigation (with the notices) and every minute (tasks only); a task coming due while the app is open
 	// shows a toast and, when switched on here, a browser notification. No web push: nothing arrives while
-	// the app is closed.
+	// the app is closed. Suggestions (add a passkey, finish setting up) are here too, never strips atop the page.
 	import { onMount, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { del, get, put } from '#lib/api.ts';
+	import { answerPasskeyOffer, offerPasskey } from '#lib/passkeys.ts';
+	import { showReminder, SETUP_STEPS, unfinished, type SetupStatus } from '#lib/setup.ts';
 	import { app, canWrite, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clock, date, dateTime, today } from '#lib/format.ts';
@@ -91,10 +93,31 @@
 		if (alerts && Notification.permission === 'granted') new Notification(t('ntf.due_title'), { body: x.title, tag: x.id });
 	}
 
+	let setup = $state<SetupStatus | null>(null);
+	const setupLeft = $derived(setup && showReminder(setup) ? unfinished(setup).length : 0);
+	async function hideSetup() {
+		try {
+			setup = await put<SetupStatus>(`/api/companies/${cid}/setup`, { dismissed: true });
+			toast(t('onb.hidden'));
+		} catch (e) {
+			toastError(e);
+		}
+	}
+	let passkeyAnswered = $state(false);
+	const passkey = $derived(!passkeyAnswered && offerPasskey(app.me?.user));
+	function answerPasskey(later: boolean) {
+		answerPasskeyOffer(later);
+		passkeyAnswered = true;
+	}
+	const suggestions = $derived(Number(passkey) + Number(setupLeft > 0));
+
 	onMount(() => {
 		const timer = setInterval(() => refresh(false), 60_000);
+		// Owners and admins: the first-setup steps left (a failure only leaves the suggestion out).
+		if (isAdmin()) get<SetupStatus>(`/api/companies/${cid}/setup`).then((s) => (setup = s), () => {});
 		return () => clearInterval(timer);
 	});
+
 	// Every navigation: close the panel and refresh, with the notices.
 	$effect(() => {
 		page.url.pathname;
@@ -154,7 +177,8 @@
 	const items = $derived(bellItems(tasks, notices, now, today()));
 	const mark = $derived.by(() => {
 		const m = bellMark(items);
-		return ruleAlerts.length ? { count: (m?.count ?? 0) + ruleAlerts.length, severity: m?.severity ?? ('info' as Severity) } : m;
+		const more = ruleAlerts.length + suggestions;
+		return more ? { count: (m?.count ?? 0) + more, severity: m?.severity ?? ('info' as Severity) } : m;
 	});
 	const tone: Record<Severity, string> = { critical: 'danger', warning: 'warn', info: 'info' };
 
@@ -236,13 +260,13 @@
 			{/each}
 		</ul>
 	{/if}
-	{#if !items.length && !ruleAlerts.length}
+	{#if !items.length && !ruleAlerts.length && !suggestions}
 		<div class="empty">
 			<span class="ok"><Icon name="check" /></span>
 			<strong>{t('ntf.empty')}</strong>
 			<p class="small muted">{t('ntf.empty_sub')}</p>
 		</div>
-	{:else if items.length}
+	{:else if items.length || suggestions}
 		<ul class="items">
 			{#each items as it (it.key)}
 				<li class="item {tone[it.severity]}">
@@ -271,6 +295,26 @@
 					{/if}
 				</li>
 			{/each}
+			{#if passkey}
+				<li class="item info">
+					<span class="title row tip"><Icon name="key" size={16} />{t('pk.offer_title')}</span>
+					<p class="small muted">{t('pk.offer_body')}</p>
+					<div class="row">
+						<a class="btn sm" href="/c/{cid}/settings?tab=security" onclick={() => answerPasskey(false)}>{t('pk.add')}</a>
+						<button type="button" class="btn sm ghost" onclick={() => answerPasskey(true)}><Icon name="x" size={14} />{t('pk.offer_later')}</button>
+					</div>
+				</li>
+			{/if}
+			{#if setupLeft}
+				<li class="item info">
+					<span class="title row tip"><Icon name="sliders" size={16} />{t('onb.reminder')}</span>
+					<p class="small muted">{t('onb.reminder_sub')} {t('onb.progress', { done: SETUP_STEPS.length - setupLeft, total: SETUP_STEPS.length })}</p>
+					<div class="row">
+						<a class="btn sm" href="/onboarding?company={cid}">{t('onb.continue')}</a>
+						<button type="button" class="btn sm ghost" onclick={hideSetup}><Icon name="x" size={14} />{t('onb.hide')}</button>
+					</div>
+				</li>
+			{/if}
 		</ul>
 	{/if}
 </div>
@@ -397,6 +441,10 @@
 		color: var(--text);
 		font-weight: 500;
 		overflow-wrap: anywhere;
+	}
+	.tip {
+		gap: 8px;
+		flex-wrap: nowrap;
 	}
 	.empty {
 		display: grid;

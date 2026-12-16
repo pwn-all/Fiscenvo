@@ -6,6 +6,7 @@
 	import { clean, isEmail, length, required } from '#lib/validators.ts';
 	import AuthShell from '#lib/components/AuthShell.svelte';
 	import Field from '#lib/components/Field.svelte';
+	import CodeInput from '#lib/components/CodeInput.svelte';
 	import PasswordMeter from '#lib/components/PasswordMeter.svelte';
 
 	let email = $state('');
@@ -17,6 +18,7 @@
 	let errors = $state<Record<string, string>>({});
 	let emailCode = $state('');
 	let needEmailCode = $state(false);
+	let codeBoxes = $state<ReturnType<typeof CodeInput>>();
 
 	/** An empty code asks the server for a fresh one (after it expired or ran out of attempts). */
 	function resendCode() {
@@ -52,7 +54,7 @@
 			}
 			error = errorText(err);
 			errors = fieldErrors(err);
-			if (err instanceof ApiError && err.error === 'invalid_email_code') emailCode = '';
+			if (err instanceof ApiError && err.error === 'invalid_email_code') codeBoxes?.clear();
 		} finally {
 			busy = false;
 		}
@@ -80,16 +82,7 @@
 		</div>
 		<Field id="repeat" label={t('auth.password_repeat')} type="password" bind:value={repeat} autocomplete="new-password" error={errors.repeat} />
 		{#if needEmailCode}
-			<Field
-				id="email_code"
-				label={t('mfa.email_code')}
-				hint={t('mfa.email_code_hint')}
-				bind:value={emailCode}
-				autocomplete="one-time-code"
-				inputmode="numeric"
-				maxlength={6}
-				dir="ltr"
-			/>
+			<CodeInput id="email_code" label={t('mfa.email_code')} hint={t('mfa.email_code_hint')} bind:value={emailCode} bind:this={codeBoxes} autofocus />
 			<button type="button" class="btn ghost sm" onclick={resendCode} disabled={busy}>{t('mfa.resend_code')}</button>
 		{/if}
 		<button class="btn primary block" type="submit" disabled={busy || (needEmailCode && emailCode.trim().length < 6)}>{busy ? t('common.loading') : t('auth.recover')}</button>
