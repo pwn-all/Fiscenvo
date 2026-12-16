@@ -1190,7 +1190,7 @@ async fn backup_before_recorded_bill_payments() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let mut b = Browser::new(&app(AppState::new(db, test_config(url))));
+    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
     b.register("Aisha", &format!("old-bills-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let company = async |b: &mut Browser, name: &str| {
         let c = b.ok("POST", "/api/companies", Some(json!({"profile":profile(name)}))).await;
@@ -1209,6 +1209,8 @@ async fn backup_before_recorded_bill_payments() {
     let parts = resign(&parts, &entry(&parts, "data/companies/"), |bytes| {
         let mut row: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(row.as_object_mut().unwrap().remove("bills_open_from"), Some(Value::Null));
+        assert_eq!(row.as_object_mut().unwrap().remove("ledger_rules_from"), Some(Value::Null));
+        row["books_closed_until"] = json!("2025-01-31");
         serde_json::to_vec(&row).unwrap()
     });
     let due = (fiscenvo::invoices::today() + time::Duration::days(1)).to_string();
@@ -1222,6 +1224,13 @@ async fn backup_before_recorded_bill_payments() {
     let target = company(&mut b, "Restored Bills LLC").await;
     let result = restore(&mut b, &target, &parts, ZIP_PW, true).await;
     assert_eq!(result["status"], "restored");
+    let rules_from: Option<time::Date> =
+        sqlx::query_scalar("SELECT ledger_rules_from FROM companies WHERE id = $1::text::uuid")
+            .bind(target.rsplit('/').next().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(rules_from, Some(time::macros::date!(2025 - 02 - 01)), "keep the old ledger through the restored close");
     let list = b.ok("GET", &format!("{target}/expenses"), None).await;
     assert_eq!(list[0]["due_date"], due);
     assert_eq!(list[0]["open_balance"], "105.00");
