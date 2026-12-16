@@ -3996,3 +3996,44 @@ async fn faf_preserves_signed_foreign_income_parts_from_the_bank() {
     assert!(csv.contains(",I1,1,DEPOSIT INTEREST,367.25,0.00,EX,,USD,100.00,0.00"));
     assert!(csv.contains(",I2,1,REVERSAL,-183.63,0.00,EX,,USD,-50.00,0.00"));
 }
+
+#[tokio::test]
+async fn excise_faf_stock_codes_cannot_merge_products_after_truncation() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    b.ok(
+        "PUT",
+        &format!("{base}/excise/settings"),
+        Some(json!({"registered":true,"trn":"100234567800003",
+        "registered_from":"2026-01-01","activities":["importer"],"export_evidence":true})),
+    )
+    .await;
+    for name in ["Mango", "Guava"] {
+        let item=b.ok("POST",&format!("{base}/items"),Some(json!({"name":name,
+            "sku":format!("Fruit Juice 330ml Orange label {name}"),"item_type":"G","unit_code":"H87","price":"30","hs_code":"220299",
+            "track_stock":true,"excise":{"category":"sweetened","retail_price":"3","volume_l":"0.33","sugar_g":"9"}}))).await;
+        b.ok(
+            "POST",
+            &format!("{base}/items/{}/movements", id(&item)),
+            Some(json!({"kind":"receipt","quantity":"10",
+            "date":"2026-01-10","unit_cost":"1","excise":"import"})),
+        )
+        .await;
+    }
+    let mut previous = None;
+    for from in ["2026-01-01", "2026-01-09"] {
+        let file = b.ok("GET", &format!("{base}/faf/excise?from={from}&to=2026-01-31"), None).await;
+        let mut products = std::collections::BTreeSet::new();
+        for row in
+            file["content"].as_str().unwrap().split("SFStart\r\n").nth(1).unwrap().lines().take_while(|r| *r != "SFEnd")
+        {
+            let code = row.split(',').nth(1).unwrap();
+            assert!(code.chars().count() <= 20);
+            products.insert(code.to_string());
+        }
+        assert_eq!(products.len(), 2);
+        if let Some(first) = previous {
+            assert_eq!(first, products);
+        }
+        previous = Some(products);
+    }
+}

@@ -329,7 +329,7 @@ Five tables, in this order:
    | Field | Value |
    | ----- | ----- |
    | WarehouseID | The FTA zone number of a designated zone, else the location's code or name |
-   | ProductCode | SKU, else the item id |
+   | ProductCode | SKU up to 20 characters. A longer SKU uses its first seven characters and a stable item ID suffix. Without an SKU the prefix is `item`. If two codes still coincide after CSV formatting, give the items distinct short SKUs before exporting. |
    | ExciseRate | The rate on the movement date: percent for ad valorem goods, AED per litre for sweetened drinks |
    | TransactionType | Opening balance, Import, Production, Purchase, Transfer in/out, Bin move, Sale, Return, Incorporated into other excise goods, Consumed in designated zone, Loss, Destroyed, Stock adjustment (excise goods are never assembled, so assembly rows do not occur) |
    | MovementDetails | Quantity, the location's balance after it, the document reference |

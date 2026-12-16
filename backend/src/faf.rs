@@ -1465,9 +1465,26 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     sorted.sort_by(|a, b| a.data.name.cmp(&b.data.name));
     let (mut sf_count, mut stock_ok) = (0usize, true);
     out += "SFStart\r\n";
+    let mut products = HashSet::new();
     for item in sorted {
         let (Some(val), Some(x)) = (vals.get(&item.id), item.data.excise.as_ref()) else { continue };
-        let product = text(item.data.sku.as_deref().unwrap_or(&item.id.simple().to_string()), 20);
+        // Appendix 6 Stock File: a 20-character code at SKU level. Keep short SKUs;
+        // use the random end of the item id for long ones, independently of the period.
+        let sku = text(item.data.sku.as_deref().unwrap_or(""), 64);
+        let product = if sku.is_empty() || sku.chars().count() > 20 {
+            let prefix = if sku.is_empty() { "item" } else { &sku };
+            format!("{}-{:012x}", text(prefix, 7), item.id.as_u128() & 0xffff_ffff_ffff)
+        } else {
+            sku
+        };
+        // Exact duplicates, CSV sanitisation and even a generated code matching a real SKU
+        // must never merge two products into one opening balance.
+        if !products.insert(product.clone()) {
+            return Err(AppError::conflict(
+                "excise_product_code_collision",
+                "Give each excise product a distinct SKU of up to 20 characters for the stock file",
+            ));
+        }
         for l in &b.locations {
             let here: Vec<&items::Applied> =
                 val.history.iter().filter(|a| a.location_id == l.id && a.quantity != Decimal::ZERO).collect();
