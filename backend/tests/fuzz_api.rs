@@ -171,7 +171,7 @@ async fn fuzz_api_imports() {
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    // At CI's 10,000 iterations per target the run takes over an hour: the session must outlive it.
+    // At 10,000 iterations per target (the release run) this takes over an hour: the session must outlive it.
     let mut cfg = test_config(url);
     (cfg.session_ttl_secs, cfg.session_idle_secs) = (86_400, 86_400);
     let app = app(AppState::new(db.clone(), cfg));

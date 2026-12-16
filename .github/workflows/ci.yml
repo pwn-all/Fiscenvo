@@ -83,7 +83,13 @@ jobs:
       - name: Parser fuzz tests
         env:
           SECURITY_ITERATIONS: "10000"
-        run: cargo test --locked --lib fuzz_ && cargo test --locked --test fuzz_api
+        run: cargo test --locked --lib fuzz_
+      # Every API payload is a full request with database writes: 10,000 per endpoint take over five hours on a hosted
+      # runner. Releases run it at 10,000 on a workstation (docs/RELEASES.md).
+      - name: API fuzz tests
+        env:
+          SECURITY_ITERATIONS: "1500"
+        run: cargo test --locked --test fuzz_api
 
   pint-ae:
     name: PINT AE conformance (official XSD + Schematron)
