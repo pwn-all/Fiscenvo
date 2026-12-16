@@ -115,6 +115,8 @@
 		notes: expense?.notes ?? '',
 		original_document: expense?.original_document ?? '',
 		permit_no: expense?.permit_no ?? '',
+		supply_date: expense?.supply_date ?? '',
+		import_value: expense?.import_value ?? '',
 		attribution: expense?.attribution ?? 'taxable',
 		customs: expense?.customs ?? 'reverse_charge'
 	});
@@ -159,7 +161,8 @@
 		description: string;
 		category: string;
 		treatment: string;
-		customs: PurchaseLine['customs'];
+		customs: string;
+		import_value: string;
 		net_amount: string;
 		vat_amount: string;
 		recoverable_percent: string;
@@ -176,7 +179,8 @@
 		description: l?.description ?? '',
 		category: l?.category ?? 'other',
 		treatment: l?.treatment ?? 'standard',
-		customs: l?.customs,
+		customs: l?.customs ?? 'reverse_charge',
+		import_value: l?.import_value ?? '',
 		net_amount: l?.net_amount ?? '',
 		vat_amount: l?.vat_amount ?? '',
 		recoverable_percent: l?.recoverable_percent ?? (BLOCKED_CATEGORIES.includes(l?.category as never) ? '0' : '100'),
@@ -198,6 +202,7 @@
 				category: x.category as PurchaseLine['category'],
 				treatment: x.treatment as PurchaseLine['treatment'],
 				customs: x.customs as PurchaseLine['customs'],
+				import_value: x.import_value,
 				net_amount: x.net_amount,
 				vat_amount: x.vat_amount,
 				recoverable_percent: x.recoverable_percent,
@@ -223,6 +228,7 @@
 				category: l.category,
 				treatment: l.treatment,
 				customs: l.customs ?? 'reverse_charge',
+				import_value: '',
 				net_amount: sumAmounts(lines.map((m) => m.net_amount)),
 				vat_amount: sumPurchaseVat(lines.map((m) => m.vat_amount)),
 				recoverable_percent: l.recoverable_percent
@@ -277,7 +283,7 @@
 		// Posted under "corrections by adjusting entries only": what reaches the books stays (docs/LEDGER.md).
 		frozen: !!expense?.adjusting_only && !correcting,
 		// Suggestions only fill fields the user hasn't typed into; existing values count as typed.
-		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment, expense.customs, expense.currency) : filledFrom(prefill).includes('vat_amount'),
+		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment, expense.customs, expense.currency, expense.import_value) : filledFrom(prefill).includes('vat_amount'),
 		recTouched: !!expense || filledFrom(prefill).includes('recoverable_percent')
 	});
 	const { readOnly, frozen } = init();
@@ -290,13 +296,13 @@
 		return fits.find((p) => p.id === expense?.supplier_id) ?? (fits.length === 1 ? fits[0] : undefined);
 	});
 	const offices = $derived(supplierProfile?.offices ?? []);
-	let lastVatKey = `${x.net_amount}|${x.treatment}|${x.customs}|${x.currency}`;
+	let lastVatKey = `${x.net_amount}|${x.treatment}|${x.customs}|${x.currency}|${x.import_value}`;
 	let lastCategory = x.category;
 	$effect(() => {
-		const key = `${x.net_amount}|${x.treatment}|${x.customs}|${x.currency}`;
+		const key = `${x.net_amount}|${x.treatment}|${x.customs}|${x.currency}|${x.import_value}`;
 		if (key === lastVatKey) return;
 		lastVatKey = key;
-		const s = suggestVat(x.net_amount, x.treatment, x.customs, x.currency);
+		const s = suggestVat(x.net_amount, x.treatment, x.customs, x.currency, x.import_value);
 		// Goods under a customs suspension carry no VAT: the suggestion wins even over a typed amount.
 		if ((!vatTouched || (x.treatment === 'import_goods' && x.customs === 'suspended')) && s) x.vat_amount = s;
 	});
@@ -456,6 +462,7 @@
 	function validate() {
 		return clean({
 			date: isDate(x.date) ? null : 'invalid_date',
+			supply_date: x.supply_date && !isDate(x.supply_date) ? 'invalid_date' : null,
 			supplier_name: length(x.supplier_name, 1, 200),
 			supplier_trn: optTrn(x.supplier_trn.trim()),
 			supplier_country: /^[A-Za-z]{2}$/.test(x.supplier_country.trim()) ? null : 'invalid',
@@ -467,7 +474,8 @@
 			recoverable_percent: split || recoveryPercent(x.recoverable_percent, more.payment_method, more.doc === 'credit_note') ? null : 'out_of_range',
 			notes: length(x.notes, 0, 2000, false),
 			original_document: more.doc !== 'invoice' ? length(x.original_document, 0, 100, false) : null,
-			permit_no: x.treatment === 'import_goods' ? length(x.permit_no, 0, 20, false) : null,
+			import_value: !split && imported && x.import_value && !isDecimal(decimalInput(x.import_value), 2) ? 'invalid_decimal' : null,
+			permit_no: imported ? length(x.permit_no, 0, 20, false) : null,
 			// Only what is shown and sent (`submit`): a customs release hides the period and the asset.
 			service_start: more.period && !more.capitalize && !release && !isDate(more.service_start) ? 'invalid_date' : null,
 			service_end:
@@ -488,6 +496,7 @@
 		const out: Record<string, string | null> = {};
 		lines.forEach((l, i) => {
 			out[`lines.${i}.description`] = length(l.description, 1, 500);
+			if (l.treatment === 'import_goods' && l.customs !== 'suspended' && l.import_value) out[`lines.${i}.import_value`] = isDecimal(decimalInput(l.import_value), 2, true) ? null : 'invalid_decimal';
 			out[`lines.${i}.net_amount`] = isDecimal(decimalInput(l.net_amount), 2, true) ? null : 'invalid_decimal';
 			out[`lines.${i}.vat_amount`] = !l.vat_amount.trim() || isDecimal(decimalInput(l.vat_amount), purchaseVatDp(x.currency, l.treatment, l.customs), true) ? null : 'invalid_decimal';
 			out[`lines.${i}.recoverable_percent`] = recoveryPercent(l.recoverable_percent, more.payment_method, more.doc === 'credit_note') ? null : 'out_of_range';
@@ -519,7 +528,8 @@
 						description: l.description.trim(),
 						category: l.category as PurchaseLine['category'],
 						treatment: l.treatment as PurchaseLine['treatment'],
-						customs: l.customs,
+						customs: l.treatment === 'import_goods' ? l.customs as PurchaseLine['customs'] : undefined,
+						import_value: l.treatment === 'import_goods' && l.customs !== 'suspended' ? opt(decimalInput(l.import_value)) : undefined,
 						net_amount: decimalInput(l.net_amount).trim(),
 						vat_amount: decimalInput(l.vat_amount).trim() || '0',
 						recoverable_percent: l.recoverable_percent.trim(),
@@ -535,6 +545,7 @@
 			account: split ? undefined : more.account || null,
 			employee_benefit: !split && x.category === 'employee_benefits' ? benefit : undefined,
 			received_on: more.received_on || undefined,
+			supply_date: x.supply_date || undefined,
 			vat_date: more.vat_later && more.doc !== 'credit_note' ? more.vat_date : undefined,
 			due_date: more.bill ? more.due_date || undefined : undefined,
 			pay_later: more.bill,
@@ -556,7 +567,8 @@
 			credit_note: more.doc === 'credit_note',
 			debit_note: more.doc === 'debit_note',
 			original_document: more.doc !== 'invoice' ? opt(x.original_document) : undefined,
-			permit_no: x.treatment === 'import_goods' ? opt(x.permit_no) : undefined,
+			import_value: !split && imported && x.customs !== 'suspended' ? opt(decimalInput(x.import_value)) : undefined,
+			permit_no: imported ? opt(x.permit_no) : undefined,
 			attribution: x.attribution as ExpenseInput['attribution'],
 			customs: x.treatment === 'import_goods' ? (x.customs as ExpenseInput['customs']) : undefined,
 			customs_release: release,
@@ -613,8 +625,8 @@
 	);
 	const blocked = $derived(BLOCKED_CATEGORIES.includes(x.category as never));
 	const recoverable = $derived(recoverableVatAed(split ? lines : [x], x.currency === 'AED' ? '1' : x.exchange_rate));
-	const imported = $derived(x.treatment === 'import_goods');
-	const release = $derived(imported && x.customs !== 'suspended' && more.customs_release);
+	const imported = $derived(split ? lines.some((l) => l.treatment === 'import_goods') : x.treatment === 'import_goods');
+	const release = $derived(!split && imported && x.customs !== 'suspended' && more.customs_release);
 	const claimsVat = $derived(['standard', 'reverse_charge'].includes(x.treatment) || (imported && x.customs !== 'suspended'));
 	// Executive Regulation Art. 54(3), MD 256/2026: a supply from 1 January 2027 paid, or to be paid, in cash above AED
 	// 100,000 (the value without VAT) recovers no input VAT. The server decides; this only warns while typing.
@@ -622,7 +634,7 @@
 		more.bill ? more.intended_payment_method === 'cash' : more.payment_method === 'cash' || (more.payment_method === 'employee' && more.paid_in_cash)
 	);
 	const valueAed = $derived(Number(split ? lineNet : decimalInput(x.net_amount)) * (x.currency === 'AED' ? 1 : Number(x.exchange_rate) || 0));
-	const cashOver = $derived(inCash && x.date >= '2027-01-01' && valueAed > 100000 && more.doc !== 'credit_note');
+	const cashOver = $derived(inCash && (x.supply_date || x.date) >= '2027-01-01' && valueAed > 100000 && more.doc !== 'credit_note');
 	const splitAttribution = $derived(exemptSupplies || startLines.some((l) => l.attribution && l.attribution !== 'taxable') || x.attribution !== 'taxable');
 	const showAttribution = $derived(!split && claimsVat && (exemptSupplies || x.attribution !== 'taxable'));
 	const attributions = $derived(EXPENSE_ATTRIBUTIONS.map((a) => ({ value: a, label: t(`vr.attr.${a}`), hint: t(`vr.attr.${a}_hint`) })));
@@ -679,6 +691,7 @@
 		<div class="grid c2">
 			<div class:ai={ai('date')}><Field id="ex-date" disabled={frozen} label={t('exp.date')} type="date" bind:value={x.date} error={errors.date} /></div>
 			<div class:ai={ai('document_number')}><Field id="ex-doc" disabled={frozen} label={t('exp.document_number')} bind:value={x.document_number} optional dir="ltr" error={errors.document_number} /></div>
+			<div><Field id="ex-supply-date" disabled={frozen} label={t('vr.supply_date')} type="date" bind:value={x.supply_date} optional hint={t('vr.supply_date_hint')} error={errors.supply_date} /></div>
 			<div><Field id="ex-received" disabled={frozen} label={t('bill.received_on')} type="date" bind:value={more.received_on} optional hint={t('bill.received_hint')} error={errors.received_on} /></div>
 			{#if more.doc !== 'credit_note'}
 				<div class="stack tight">
@@ -728,8 +741,13 @@
 			{/if}
 			{#if !split}
 			<div class:ai={ai('treatment')}><Field id="ex-treatment" disabled={frozen} label={t('exp.treatment')} bind:value={x.treatment} options={treatments} /></div>
+			{/if}
 			{#if imported}
 				<div><Field id="ex-permit" disabled={frozen} label={t('exp.permit_no')} bind:value={x.permit_no} optional maxlength={20} dir="ltr" hint={t('exp.permit_no_hint')} error={errors.permit_no} /></div>
+			{#if !split}
+				{#if x.customs !== 'suspended'}
+					<Field id="ex-import-value" disabled={frozen} label={t('vr.import_value')} hint={t('vr.import_value_hint')} bind:value={x.import_value} optional inputmode="decimal" dir="ltr" error={errors.import_value} />
+				{/if}
 				<div class="span2 stack tight">
 					<Picker id="ex-customs" disabled={frozen} label={t('vr.customs')} bind:value={x.customs} options={customsOptions} error={errors.customs} />
 					{#if x.customs !== 'suspended'}
@@ -766,6 +784,12 @@
 								<Field id="ex-l{i}-cat" disabled={frozen} label={t('exp.category')} bind:value={l.category} options={categories} />
 								<Field id="ex-l{i}-treat" disabled={frozen} label={t('exp.treatment')} bind:value={l.treatment} options={treatments} />
 								{#if accounts.length}<Field id="ex-l{i}-acct" disabled={frozen} label={t('bill.account')} bind:value={l.account} options={accountOptions} error={errors[`lines.${i}.account`]} />{/if}
+								{#if l.treatment === 'import_goods'}
+									<Picker id="ex-l{i}-customs" disabled={frozen} label={t('vr.customs')} bind:value={l.customs} options={customsOptions} />
+									{#if l.customs !== 'suspended'}
+										<Field id="ex-l{i}-import" disabled={frozen} label={t('vr.import_value')} hint={t('vr.import_value_hint')} bind:value={l.import_value} optional inputmode="decimal" dir="ltr" error={errors[`lines.${i}.import_value`]} />
+									{/if}
+								{/if}
 								<Field id="ex-l{i}-net" disabled={frozen} label={t('exp.net_amount')} bind:value={l.net_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.net_amount`]} />
 								<Field id="ex-l{i}-vat" disabled={frozen} label={t('exp.vat_amount')} bind:value={l.vat_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.vat_amount`]} />
 								<Field id="ex-l{i}-rec" disabled={frozen} label={t('exp.recoverable')} bind:value={l.recoverable_percent} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.recoverable_percent`]} />

@@ -732,3 +732,96 @@ async fn the_ai_review_states_its_coverage() {
     // The return itself counts every purchase: box 9 holds the small one's VAT.
     assert_eq!(find_box(&f, "9")["vat"], "0.50");
 }
+
+async fn approved_return_with_bridge() -> Option<(Browser, String, String, Arc<Notify>, Arc<Notify>)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db, cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = Browser::new(&app);
+    b.register("Owner", &format!("vat-{run}@falcon.ae"), "correct horse battery staple").await;
+    let made = b.ok("POST", "/api/companies", Some(json!({"profile":profile()}))).await;
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    b.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({"vat_period_months":3,
+        "vat_first_period_start":"2026-01-01","ct_year_end_month":12})),
+    )
+    .await;
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (incoming, wait) = (arrived.clone(), release.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new().route(
+        "/returns",
+        axum::routing::post(move || async move {
+            incoming.notify_one();
+            wait.notified().await;
+            axum::Json(json!({"status":"filed","reference":"FTA-VAT"}))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    b.ok("PUT", &format!("{base}/filing-provider"), Some(json!({"provider":"http","endpoint_url":endpoint}))).await;
+    let path = format!("{base}/filings/vat/2026-07-01");
+    approve(&mut b, &path).await;
+    Some((b, base, path, arrived, release))
+}
+
+async fn late_purchase(b: &mut Browser, base: &str) {
+    b.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(json!({"date":"2026-09-10","supplier_name":"Workshop",
+        "description":"Parts","category":"office","currency":"AED","net_amount":"100000",
+        "vat_amount":"5000","treatment":"standard","recoverable_percent":"100"})),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stale_approval_is_rejected_before_the_integrator_receives_it() {
+    let Some((mut b, base, path, arrived, release)) = approved_return_with_bridge().await else { return };
+    late_purchase(&mut b, &base).await;
+    release.notify_one();
+    assert_eq!(b.ok("GET", &path, None).await["changed_since_approval"], true);
+    let (status, err) = b.call("POST", &format!("{path}/submit"), None).await;
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(20), arrived.notified()).await.is_err());
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("changed_since_approval")));
+    assert_eq!(b.ok("GET", &path, None).await["status"], "approved");
+}
+
+#[tokio::test]
+async fn a_purchase_during_submission_preserves_the_receipt_for_confirmation() {
+    let Some((mut b, base, path, arrived, release)) = approved_return_with_bridge().await else { return };
+    let (mut tab, url) = (b.clone(), format!("{path}/submit"));
+    let pending = tokio::spawn(async move { tab.call("POST", &url, None).await });
+    tokio::time::timeout(std::time::Duration::from_secs(15), arrived.notified()).await.unwrap();
+    late_purchase(&mut b, &base).await;
+    release.notify_one();
+    let (status, answer) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["status"], "submitted");
+    let stored = b.ok("GET", &path, None).await;
+    assert_eq!(stored["changed_since_approval"], true);
+    assert_eq!(stored["integrator_answer"]["reference"], "FTA-VAT");
+    assert!(stored["filing"]["filed_at"].is_null());
+    let account = b.ok("GET", &format!("{base}/tax-account"), None).await;
+    assert_eq!(account["entries"], json!([]));
+}
+
+#[tokio::test]
+async fn integrator_cannot_submit_an_unfinished_period() {
+    let Some((mut b, base, _, arrived, release)) = approved_return_with_bridge().await else { return };
+    let year = fiscenvo::filings::today().year() + 1;
+    let path = format!("{base}/filings/vat/{year}-01-01");
+    approve(&mut b, &path).await;
+    release.notify_one();
+    let (status, err) = b.call("POST", &format!("{path}/submit"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_not_ended")));
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(20), arrived.notified()).await.is_err());
+    assert_eq!(b.ok("GET", &path, None).await["status"], "approved");
+}

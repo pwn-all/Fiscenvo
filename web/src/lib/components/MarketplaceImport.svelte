@@ -148,6 +148,7 @@
 
 	function explain(e: unknown): string {
 		const fields = Object.entries(fieldErrors(e));
+		if (fields.some(([f]) => /^rows\.\d+\.emirate$/.test(f))) return t('mkt.destination_required');
 		return fields.length
 			? fields.map(([f, code]) => `${f === 'fee_expense_id' ? t('mkt.fee_expense') : f}: ${tc('v', code)}`).join(' · ')
 			: errorText(e);
@@ -236,6 +237,7 @@
 				<Field id="mkt-date2" label={t('mkt.col.date2')} bind:value={() => slot(mapping.date, 1), (v) => ((mapping.date = setSlot(mapping.date, 1, v)), changed())} options={columnOpts} />
 				<Field id="mkt-date-fmt" label={t('mkt.date_format')} bind:value={mapping.date_format} options={dateFmts} oninput={changed} />
 				<Field id="mkt-order" label={t('mkt.col.order')} bind:value={mapping.order} options={columnOpts} oninput={changed} />
+				<Field id="mkt-emirate" label={t('mkt.col.emirate')} bind:value={mapping.emirate} options={columnOpts} oninput={changed} />
 				<Field id="mkt-reference" label={t('mkt.col.reference')} bind:value={mapping.reference} options={columnOpts} oninput={changed} />
 				<Field id="mkt-currency" label={t('mkt.col.currency')} bind:value={mapping.currency} options={columnOpts} oninput={changed} />
 				<Field id="mkt-payout" label={t('mkt.col.payout')} bind:value={mapping.payout} options={columnOpts} oninput={changed} />
@@ -353,7 +355,7 @@
 								<span class="grow stack tight">
 									<span class="strong">{tc('mkt.doc', doc.kind)}</span>
 									<span class="small muted">
-										{day(doc.date)}{#if doc.kind.startsWith('expense')} · {t('mkt.fee_vat')} {money(doc.vat)} · {plan.recoverable ? t('mkt.vat_recoverable') : t('mkt.vat_cost')}{/if}
+										{day(doc.date)}{#if doc.emirate} · {tc('emirate', doc.emirate)}{/if}{#if doc.kind.startsWith('expense')} · {t('mkt.fee_vat')} {money(doc.vat)} · {plan.recoverable ? t('mkt.vat_recoverable') : t('mkt.vat_cost')}{/if}
 									</span>
 								</span>
 								<span class="num strong">{money(doc.total)}</span>

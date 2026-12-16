@@ -242,7 +242,7 @@ async fn owner(prefix: &str) -> Option<Browser> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut b = Browser::new(&app);
     b.register("Aisha", &format!("{prefix}-{run}@falcon.ae"), PW).await;
@@ -1102,7 +1102,7 @@ async fn rd_tax_credit_from_projects_to_the_return() {
         let (status, err) = ceo.call("POST", &format!("{ct26}/mark-filed"), Some(late)).await;
         assert_eq!((status.as_u16(), err["error"].as_str()), (409, Some("rd_claim_late")), "{err}");
     }
-    let filed = json!({ "reference": "CT-26", "filed_at": "2026-12-01" });
+    let filed = json!({ "reference": "CT-26", "filed_at": "2027-01-01" });
     ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(filed)).await;
     // An error of the filed 2026 corrected in the 2028 return: 200,000 more is 18,000 of tax, which the 96,750 of credit
     // 2026 had left pays, and no later filed return used that credit: no difference in Payable Tax (Executive Regulation
@@ -1117,7 +1117,7 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     errors["ct_errors"] = json!([]);
     ceo.ok("PUT", &ct28, Some(errors)).await;
     let body = json!({ "rows": [{ "box": "taxable_income", "amount": "-125000" }], "reason": "Salaries left out",
-                       "aware_on": "2026-12-01" });
+                       "aware_on": "2027-01-01" });
     let vd = ceo.ok("POST", &format!("{ct26}/disclosures"), Some(body)).await;
     assert_eq!(
         (vd["after"]["tax_due"].as_str(), vd["after"]["payable"].as_str(), vd["difference"].as_str()),
@@ -1127,7 +1127,7 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     );
     let vid = vd["id"].as_str().unwrap();
     ceo.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
-    let submit = json!({ "reference": "VD-CT-26", "submitted_on": "2026-12-01" });
+    let submit = json!({ "reference": "VD-CT-26", "submitted_on": "2027-01-01" });
     let vd = ceo.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit)).await;
     assert_eq!(vd["status"], "submitted");
     assert_eq!(used(&ceo.ok("GET", &ct27, None).await), expected);
@@ -1138,10 +1138,10 @@ async fn rd_tax_credit_from_projects_to_the_return() {
 
     // 2027 filed. A second disclosure raising 2026's income by 1,000,000 (tax 90,000, all of it paid by 2026's own
     // credit) leaves 18,000 of it, while the filed 2027 used 96,750: that return needs its own disclosure.
-    ceo.ok("POST", &format!("{ct27}/mark-filed"), Some(json!({ "reference": "CT-27", "filed_at": "2027-12-01" })))
+    ceo.ok("POST", &format!("{ct27}/mark-filed"), Some(json!({ "reference": "CT-27", "filed_at": "2028-01-01" })))
         .await;
     let up = json!({ "rows": [{ "box": "taxable_income", "amount": "1000000" }], "reason": "Sales left out",
-                     "aware_on": "2026-12-01" });
+                     "aware_on": "2028-01-01" });
     let vd = ceo.ok("POST", &format!("{ct26}/disclosures"), Some(up)).await;
     assert_eq!(vd["difference"], "0.00", "{}", vd["after"]);
     assert_eq!(vd["rd_overused"], json!([{ "period_start": "2027-01-01", "amount": "78750.00" }]));
@@ -1149,10 +1149,10 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     // more; 2028 is left nothing.
     let vid = vd["id"].as_str().unwrap();
     ceo.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
-    let submit = json!({ "reference": "VD-CT-26-2", "submitted_on": "2026-12-02" });
+    let submit = json!({ "reference": "VD-CT-26-2", "submitted_on": "2028-01-02" });
     ceo.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit)).await;
     let none = json!({ "rows": [{ "box": "taxable_income", "amount": "0" }], "reason": "R&D credit 2026 no longer leaves",
-                       "aware_on": "2026-12-02" });
+                       "aware_on": "2028-01-02" });
     let vd = ceo.ok("POST", &format!("{ct27}/disclosures"), Some(none)).await;
     assert_eq!(
         (
@@ -1167,7 +1167,7 @@ async fn rd_tax_credit_from_projects_to_the_return() {
     assert_eq!(vd["difference"], "78750.00");
     let vid = vd["id"].as_str().unwrap();
     ceo.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
-    let submit = json!({ "reference": "VD-CT-27", "submitted_on": "2026-12-02" });
+    let submit = json!({ "reference": "VD-CT-27", "submitted_on": "2028-01-02" });
     assert_eq!(ceo.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit)).await["status"], "submitted");
     let none = (Some("0.00".to_string()), Some("0.00".to_string()), Some("281250.00".to_string()));
     assert_eq!(used(&ceo.ok("GET", &ct28, None).await), none);
@@ -1200,9 +1200,9 @@ async fn an_approved_disclosure_is_submitted_as_approved() {
     let base = company(&mut ceo, "Falcon Trading LLC", calendar).await;
     ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-03-15", "1010", "4000", "300000"))).await;
     let ct26 = format!("{base}/filings/ct/2026-01-01");
-    file(&mut ceo, &ct26, "2026-12-01").await;
+    file(&mut ceo, &ct26, "2027-01-01").await;
     let body = json!({ "rows": [{ "box": "taxable_income", "amount": "200000" }], "reason": "Sales left out",
-                       "aware_on": "2026-12-02" });
+                       "aware_on": "2027-01-02" });
     let a = ceo.ok("POST", &format!("{ct26}/disclosures"), Some(body)).await;
     let path = format!("{base}/disclosures/{}", a["id"].as_str().unwrap());
     let approved = ceo.ok("POST", &format!("{path}/approve"), Some(json!({ "revision": a["revision"] }))).await;
@@ -1210,10 +1210,10 @@ async fn an_approved_disclosure_is_submitted_as_approved() {
         (approved["difference"].as_str(), approved["changed_since_approval"].as_bool()),
         (Some("11250.00"), Some(false))
     );
-    disclose(&mut ceo, &base, &ct26, "100000", "2026-12-03").await;
+    disclose(&mut ceo, &base, &ct26, "100000", "2027-01-03").await;
     let now = ceo.ok("GET", &path, None).await;
     assert_eq!((now["difference"].as_str(), now["changed_since_approval"].as_bool()), (Some("18000.00"), Some(true)));
-    let submit = |revision: &Value| json!({ "reference": "VD-A", "submitted_on": "2026-12-04", "revision": revision });
+    let submit = |revision: &Value| json!({ "reference": "VD-A", "submitted_on": "2027-01-04", "revision": revision });
     for revision in [&approved["revision"], &now["revision"], &Value::Null] {
         let (status, err) = ceo.call("POST", &format!("{path}/submit"), Some(submit(revision))).await;
         assert_eq!((status.as_u16(), err["error"].as_str()), (409, Some("disclosure_changed")), "{err}");
@@ -1241,7 +1241,7 @@ async fn a_disclosure_that_changes_a_loss_carries_it_on() {
         format!("{base}/filings/ct/2028-01-01"),
     );
     approve(&mut ceo, &ct26).await;
-    ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(json!({ "reference": "CT-26", "filed_at": "2026-12-01" })))
+    ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(json!({ "reference": "CT-26", "filed_at": "2027-01-01" })))
         .await;
     let losses = |f: &Value| {
         let f = if f["ct"].is_object() { &f["ct"] } else { f };
@@ -1257,7 +1257,7 @@ async fn a_disclosure_that_changes_a_loss_carries_it_on() {
     };
 
     // A loss of 800,000 out of a taxable income of 500,000: no tax, 11,250 less than filed.
-    let vd = disclose(&mut ceo, &base, &ct26, "-1300000", "2026-12-01").await;
+    let vd = disclose(&mut ceo, &base, &ct26, "-1300000", "2027-01-01").await;
     assert_eq!(
         losses(&vd["after"]),
         ["-800000.00", "0.00", "800000.00", "800000.00", "0.00", "0.00"],
@@ -1276,9 +1276,9 @@ async fn a_disclosure_that_changes_a_loss_carries_it_on() {
 
     // 2027 filed with 750,000 used; corrected by +400,000 it uses the whole 800,000 (75% of 1,400,000 is more).
     approve(&mut ceo, &ct27).await;
-    ceo.ok("POST", &format!("{ct27}/mark-filed"), Some(json!({ "reference": "CT-27", "filed_at": "2026-12-02" })))
+    ceo.ok("POST", &format!("{ct27}/mark-filed"), Some(json!({ "reference": "CT-27", "filed_at": "2028-01-02" })))
         .await;
-    let vd = disclose(&mut ceo, &base, &ct27, "400000", "2026-12-03").await;
+    let vd = disclose(&mut ceo, &base, &ct27, "400000", "2028-01-03").await;
     assert_eq!(
         losses(&vd["after"]),
         ["1400000.00", "800000.00", "0.00", "0.00", "600000.00", "20250.00"],
@@ -1293,7 +1293,7 @@ async fn a_disclosure_that_changes_a_loss_carries_it_on() {
 
     // 2026's loss reduced to 500,000: reported though no tax changes. 2027 keeps the 800,000 it used and its filed
     // snapshot; 2028 gets nothing and is told 2027 no longer adds up.
-    let vd = disclose(&mut ceo, &base, &ct26, "300000", "2026-12-04").await;
+    let vd = disclose(&mut ceo, &base, &ct26, "300000", "2028-01-04").await;
     assert_eq!(losses(&vd["after"]), ["-500000.00", "0.00", "500000.00", "500000.00", "0.00", "0.00"]);
     assert_eq!(vd["difference"], "0.00");
     let f = ceo.ok("GET", &ct27, None).await;
@@ -1306,7 +1306,7 @@ async fn a_disclosure_that_changes_a_loss_carries_it_on() {
     // 2027's own disclosure starts from the 500,000 that 2026 now leaves it, not the 800,000 it carried in when filed:
     // 1,000,000 less leaves 400,000 of income, 300,000 of it (75%) relieved by the 2026 loss; the 200,000 left keeps
     // its date (2026), not CT's start. 2028 then receives it and is no longer told 2027 does not add up.
-    let vd = disclose(&mut ceo, &base, &ct27, "-1000000", "2026-12-05").await;
+    let vd = disclose(&mut ceo, &base, &ct27, "-1000000", "2028-01-05").await;
     assert_eq!(
         losses(&vd["after"]),
         ["400000.00", "300000.00", "0.00", "200000.00", "100000.00", "0.00"],
@@ -1360,15 +1360,15 @@ async fn a_disclosure_reaches_a_filed_return_through_a_period_never_approved() {
     for (date, amount) in [("2026-03-15", "500000"), ("2027-03-15", "1000000"), ("2028-03-15", "1000000")] {
         ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, "1010", "4000", amount))).await;
     }
-    for (ct, on) in [(&ct26, "2026-12-01"), (&ct28, "2026-12-02")] {
+    for (ct, on) in [(&ct26, "2027-01-01"), (&ct28, "2029-01-02")] {
         approve(&mut ceo, ct).await;
         ceo.ok("POST", &format!("{ct}/mark-filed"), Some(json!({ "reference": format!("CT-{on}"), "filed_at": on })))
             .await;
     }
-    let vd = disclose(&mut ceo, &base, &ct26, "-1300000", "2026-12-03").await;
+    let vd = disclose(&mut ceo, &base, &ct26, "-1300000", "2029-01-03").await;
     assert_eq!(vd["after"]["losses"]["carried_forward"], "800000.00");
     let body = json!({ "rows": [{ "box": "taxable_income", "amount": "-100000" }], "reason": "Costs left out",
-                       "aware_on": "2026-12-04" });
+                       "aware_on": "2029-01-04" });
     let vd = ceo.ok("POST", &format!("{ct28}/disclosures"), Some(body)).await;
     assert_eq!(vd["after"]["losses"]["available"], "50000.00", "{}", vd["after"]["losses"]);
 }
@@ -1423,13 +1423,13 @@ async fn a_loss_restored_later_does_not_pass_a_return_whose_continuity_failed() 
         ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, "1010", "4000", amount))).await;
     }
     approve(&mut ceo, &ct26).await;
-    ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(json!({ "reference": "CT-26", "filed_at": "2026-12-01" })))
+    ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(json!({ "reference": "CT-26", "filed_at": "2027-01-01" })))
         .await;
     ceo.ok("PUT", &ct27, Some(json!({ "adjustments": {}, "ct": { "loss_continuity": false } }))).await;
     approve(&mut ceo, &ct27).await;
-    ceo.ok("POST", &format!("{ct27}/mark-filed"), Some(json!({ "reference": "CT-27", "filed_at": "2026-12-02" })))
+    ceo.ok("POST", &format!("{ct27}/mark-filed"), Some(json!({ "reference": "CT-27", "filed_at": "2028-01-02" })))
         .await;
-    let vd = disclose(&mut ceo, &base, &ct26, "-1300000", "2026-12-03").await;
+    let vd = disclose(&mut ceo, &base, &ct26, "-1300000", "2028-01-03").await;
     assert_eq!(vd["after"]["losses"]["carried_forward"], "800000.00");
     let f = ceo.ok("GET", &ct28, None).await;
     assert_eq!(f["ct"]["losses"]["available"], "0.00", "{}", f["ct"]["losses"]);
@@ -1629,11 +1629,11 @@ async fn an_error_of_a_return_a_disclosure_left_less_credit_costs_its_tax() {
         ceo.ok("POST", &format!("{base}/ledger/journals"), Some(sales)).await;
     }
     ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "600000"))).await;
-    file(&mut ceo, &ct(2026), "2026-12-01").await;
+    file(&mut ceo, &ct(2026), "2027-01-01").await;
     let f = ceo.ok("GET", &ct(2027), None).await;
     assert_eq!((f["ct"]["rd"]["used"].as_str(), f["ct"]["payable"].as_str()), (Some("11250.00"), Some("0.00")));
-    file(&mut ceo, &ct(2027), "2026-12-02").await;
-    let vd = disclose(&mut ceo, &base, &ct(2026), "750000", "2026-12-03").await;
+    file(&mut ceo, &ct(2027), "2028-01-02").await;
+    let vd = disclose(&mut ceo, &base, &ct(2026), "750000", "2028-01-03").await;
     assert_eq!(vd["after"]["rd"]["carried_forward"], "11250.00", "{}", vd["after"]["rd"]);
     assert_eq!(vd["rd_overused"], json!([]));
     let errors = json!({ "adjustments": {}, "ct": {}, "ct_errors": [{ "period": "2027-01-01", "increase": "200000",
@@ -1657,13 +1657,13 @@ async fn rd_overuse_counts_a_period_never_approved_between() {
         ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, "1010", "4000", amount))).await;
     }
     ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "500000"))).await;
-    file(&mut ceo, &ct(2026), "2026-12-01").await;
+    file(&mut ceo, &ct(2026), "2027-01-01").await;
     let f = ceo.ok("GET", &ct(2028), None).await;
     let rd = &f["ct"]["rd"];
     assert_eq!((rd["brought_forward"].as_str(), rd["used"].as_str()), (Some("30000.00"), Some("30000.00")), "{rd}");
-    file(&mut ceo, &ct(2028), "2026-12-02").await;
+    file(&mut ceo, &ct(2028), "2029-01-02").await;
     let body = json!({ "rows": [{ "box": "taxable_income", "amount": "675000" }], "reason": "Sales left out",
-                       "aware_on": "2026-12-03" });
+                       "aware_on": "2029-01-03" });
     let vd = ceo.ok("POST", &format!("{}/disclosures", ct(2026)), Some(body)).await;
     assert_eq!(vd["after"]["rd"]["carried_forward"], "48000.00", "{}", vd["after"]["rd"]);
     assert_eq!(vd["rd_overused"], json!([{ "period_start": "2028-01-01", "amount": "27000.00" }]));
@@ -1688,14 +1688,14 @@ async fn a_credit_restored_later_does_not_pass_a_period_whose_register_failed() 
     let changed = json!({ "effective_on": "2027-06-01", "people": [holder("Aisha", "40"), holder("Omar", "60")] });
     ceo.ok("PUT", &holders, Some(changed)).await;
     ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "600000"))).await;
-    file(&mut ceo, &ct(2026), "2026-12-01").await;
+    file(&mut ceo, &ct(2026), "2027-01-01").await;
     let f = ceo.ok("GET", &ct(2027), None).await;
     assert_eq!(f["ct"]["ct_result"]["continuity_cut"], "2026-12-31", "{}", f["ct"]["ct_result"]);
-    file(&mut ceo, &ct(2027), "2026-12-02").await;
-    let vd = disclose(&mut ceo, &base, &ct(2026), "-600000", "2026-12-03").await;
+    file(&mut ceo, &ct(2027), "2028-01-02").await;
+    let vd = disclose(&mut ceo, &base, &ct(2026), "-600000", "2028-01-03").await;
     assert_eq!(vd["after"]["rd"]["carried_forward"], "54000.00", "{}", vd["after"]["rd"]);
     let body = json!({ "rows": [{ "box": "taxable_income", "amount": "0" }], "reason": "R&D credit restored",
-                       "aware_on": "2026-12-04" });
+                       "aware_on": "2028-01-04" });
     let vd = ceo.ok("POST", &format!("{}/disclosures", ct(2027)), Some(body)).await;
     assert_eq!(
         (vd["after"]["payable"].as_str(), vd["difference"].as_str()),
@@ -1733,13 +1733,13 @@ async fn a_credit_given_back_later_is_tested_from_its_own_period() {
         holders(&mut ceo, &base, "2026-06-01", &[("Aisha", "70"), ("Omar", "30")]).await;
         holders(&mut ceo, &base, "2028-06-01", &[("Aisha", "40"), ("Omar", "30"), ("Lina", "30")]).await;
         ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "600000"))).await;
-        file(&mut ceo, &ct(2026), "2026-12-01").await;
+        file(&mut ceo, &ct(2026), "2027-01-01").await;
         ceo.ok("PUT", &ct(2027), Some(rd_claim(&pid, "500000"))).await;
         let f = ceo.ok("GET", &ct(2027), None).await;
         assert_eq!(f["ct"]["ct_result"]["continuity_cut"], Value::Null, "{}", f["ct"]["ct_result"]);
-        file(&mut ceo, &ct(2027), "2026-12-02").await;
+        file(&mut ceo, &ct(2027), "2028-01-02").await;
         if !filed_first {
-            disclose(&mut ceo, &base, &ct(2026), "-600000", "2026-12-03").await;
+            disclose(&mut ceo, &base, &ct(2026), "-600000", "2028-01-03").await;
         }
         let f = ceo.ok("GET", &ct(2028), None).await;
         let rd = &f["ct"]["rd"];
@@ -1749,15 +1749,15 @@ async fn a_credit_given_back_later_is_tested_from_its_own_period() {
             (Some("75000.00"), Some(forfeited), Some("15000.00")),
             "{rd}"
         );
-        file(&mut ceo, &ct(2028), "2026-12-04").await;
+        file(&mut ceo, &ct(2028), "2029-01-04").await;
         if filed_first {
-            let vd = disclose(&mut ceo, &base, &ct(2026), "-600000", "2026-12-05").await;
+            let vd = disclose(&mut ceo, &base, &ct(2026), "-600000", "2029-01-05").await;
             assert_eq!(vd["after"]["rd"]["carried_forward"], "54000.00", "{}", vd["after"]["rd"]);
         }
         let f = ceo.ok("GET", &ct(2029), None).await;
         assert_eq!(f["ct"]["rd"]["brought_forward"], "0.00", "filed_first {filed_first}: {}", f["ct"]["rd"]);
         let body = json!({ "rows": [{ "box": "taxable_income", "amount": "500000" }], "reason": "Sales left out",
-                           "aware_on": "2026-12-06" });
+                           "aware_on": "2029-01-06" });
         let vd = ceo.ok("POST", &format!("{}/disclosures", ct(2028)), Some(body)).await;
         assert_eq!(vd["after"]["payable"], "60000.00", "filed_first {filed_first}: {}", vd["after"]["rd"]);
         let errors = json!({ "adjustments": {}, "ct": {}, "ct_errors": [{ "period": "2028-01-01", "increase": "100000",
@@ -1794,13 +1794,13 @@ async fn a_loss_given_back_later_is_tested_from_its_own_period() {
         holders(&mut ceo, &base, "2025-01-01", &[("Aisha", "100")]).await;
         holders(&mut ceo, &base, "2025-06-01", &[("Aisha", "70"), ("Omar", "30")]).await;
         holders(&mut ceo, &base, "2027-06-01", &[("Aisha", "40"), ("Omar", "30"), ("Lina", "30")]).await;
-        for (y, on) in [(2025, "2026-12-01"), (2026, "2026-12-02")] {
+        for (y, on) in [(2025, "2026-01-01"), (2026, "2027-01-02")] {
             approve(&mut ceo, &ct(y)).await;
             let filed = json!({ "reference": format!("CT-{y}"), "filed_at": on });
             ceo.ok("POST", &format!("{}/mark-filed", ct(y)), Some(filed)).await;
         }
         if !filed_first {
-            disclose(&mut ceo, &base, &ct(2025), "-1300000", "2026-12-03").await;
+            disclose(&mut ceo, &base, &ct(2025), "-1300000", "2027-01-03").await;
         }
         let f = ceo.ok("GET", &ct(2027), None).await;
         let c = &f["ct"];
@@ -1815,11 +1815,11 @@ async fn a_loss_given_back_later_is_tested_from_its_own_period() {
         ceo.ok(
             "POST",
             &format!("{}/mark-filed", ct(2027)),
-            Some(json!({ "reference": "CT-27", "filed_at": "2026-12-04" })),
+            Some(json!({ "reference": "CT-27", "filed_at": "2028-01-04" })),
         )
         .await;
         if filed_first {
-            let vd = disclose(&mut ceo, &base, &ct(2025), "-1300000", "2026-12-05").await;
+            let vd = disclose(&mut ceo, &base, &ct(2025), "-1300000", "2028-01-05").await;
             assert_eq!(vd["after"]["losses"]["carried_forward"], "800000.00");
         }
         let f = ceo.ok("GET", &ct(2028), None).await;
@@ -1842,12 +1842,12 @@ async fn an_error_is_charged_only_the_rd_shortfall_it_adds() {
     let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
     ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2028-03-15", "1010", "4000", "875000"))).await;
     ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "500000"))).await;
-    file(&mut ceo, &ct(2026), "2026-12-01").await;
-    file(&mut ceo, &ct(2027), "2026-12-02").await;
+    file(&mut ceo, &ct(2026), "2027-01-01").await;
+    file(&mut ceo, &ct(2027), "2028-01-02").await;
     let f = ceo.ok("GET", &ct(2028), None).await;
     assert_eq!(f["ct"]["rd"]["used"], "45000.00", "{}", f["ct"]["rd"]);
-    file(&mut ceo, &ct(2028), "2026-12-03").await;
-    let vd = disclose(&mut ceo, &base, &ct(2026), "875000", "2026-12-04").await;
+    file(&mut ceo, &ct(2028), "2029-01-03").await;
+    let vd = disclose(&mut ceo, &base, &ct(2026), "875000", "2029-01-04").await;
     assert_eq!(vd["rd_overused"], json!([{ "period_start": "2028-01-01", "amount": "15000.00" }]));
     for (increase, impact, disclosure) in [("10000", "0.00", false), ("500000", "11250.00", true)] {
         let errors = json!({ "adjustments": {}, "ct": {}, "ct_errors": [{ "period": "2027-01-01", "increase": increase,

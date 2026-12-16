@@ -85,7 +85,7 @@ refunds of booked orders are seen when they happen.
      that owns the shop. In its version select the scopes `read_orders` and `read_products` (for HS
      codes). Under *Settings → Access requests → Protected customer data access* request access to
      protected customer data (orders are customer data; the plugin reads no names, emails, phones or
-     addresses, only the delivery country). Release the version and install the app on the shop. Copy
+     street addresses, only the delivery country and province). Release the version and install the app on the shop. Copy
      the **Client ID** and **Client secret** from the app's settings. The plugin exchanges them for a
      24-hour token on each run (client credentials grant, which works only for a shop in the app's own
      organisation) and stores no token.

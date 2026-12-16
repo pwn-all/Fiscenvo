@@ -101,7 +101,10 @@ pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
             amount,
             doc: s.id,
         };
-        out.push(if cn { entry(&i.issue_date, "credit_note", -total) } else { entry(&i.issue_date, "invoice", total) });
+        // On the day 1100 books it, its date of supply (`ledger::booked_on`): the statement and its open items agree
+        // with the receivables account.
+        let booked = crate::ledger::booked_on(s).map_or_else(|| i.issue_date.clone(), |d| d.to_string());
+        out.push(if cn { entry(&booked, "credit_note", -total) } else { entry(&booked, "invoice", total) });
         for p in s.doc.payments.iter().filter(|p| p.applied_with.is_none()) {
             // A cheque of the register (B085): received, or returned unpaid (owed again).
             let kind = match (p.cheque.is_some(), p.amount < Decimal::ZERO) {
@@ -123,7 +126,7 @@ pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
         // Retention withheld upfront (B151): billed, asked for once released (as 1100 books it).
         let withheld = s.doc.retention_unreleased(&s.doc.totals(), time::Date::MIN); // before any release
         if !withheld.is_zero() {
-            out.push(entry(&i.issue_date, "retention", -withheld));
+            out.push(entry(&booked, "retention", -withheld));
             for e in s.doc.retention_events.iter().filter(|e| e.kind == "release") {
                 out.push(entry(&e.date, "retention", e.amount));
             }

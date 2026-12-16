@@ -54,6 +54,9 @@ fn evidence(e: &StoredExpense) -> String {
         .iter()
         .map(|p| {
             let mut s = format!("{} {} {}", p.date, p.method, p.amount);
+            if p.cash_funded {
+                s += " (cash)";
+            }
             if let Some(r) = &p.reference {
                 s += &format!(" ref {r}");
             }
@@ -75,7 +78,7 @@ fn evidence(e: &StoredExpense) -> String {
 /// is not (the adviser decides); `cash`: paid in cash under the limit; empty: not cash.
 fn status(e: &StoredExpense) -> &'static str {
     let d = &e.data;
-    if d.cash_blocked() || d.cash_value_aed(None) > CASH_LIMIT {
+    if d.cash_value_aed(None) > CASH_LIMIT {
         "over_limit"
     } else if d.cash_part_paid() {
         "part_cash"
@@ -100,29 +103,52 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Ran
     // shortcut: reads every purchase; select by date of supply in SQL when companies keep years of them.
     let mut all = expenses::load_range(&st, &ctx, None, None).await?;
     all.retain(|e| e.imported.is_none() && !e.data.credit_note && e.data.category != "supplier_advance");
-    let dated =
-        |e: &StoredExpense, a: time::Date, b: time::Date| v::parse_date(&e.data.date).is_some_and(|d| a < d && d <= b);
+    let windows = Box::pin(crate::filings::deferrals(&st, &ctx, None)).await?;
+    // The statement is as of its end date, including its evidence and rolling total.
+    for e in &mut all {
+        e.deferral = windows.get(&e.id).copied();
+        if let Some(payments) = &mut e.data.payments {
+            payments.retain(|p| p.money_day().is_some_and(|d| d <= to));
+        }
+    }
+    let dated = |e: &StoredExpense, a: time::Date, b: time::Date| e.data.supply_day().is_some_and(|d| a < d && d <= b);
     let mut rows: Vec<&StoredExpense> =
         all.iter().filter(|e| from.previous_day().is_some_and(|f| dated(e, f, to))).collect();
-    rows.sort_by(|a, b| (&a.data.date, &a.data.document_number).cmp(&(&b.data.date, &b.data.document_number)));
+    rows.sort_by(|a, b| {
+        (a.data.supply_day(), &a.data.document_number).cmp(&(b.data.supply_day(), &b.data.document_number))
+    });
+    let residual = Box::pin(crate::ledger::residual(&st, &ctx, &windows, &rows)).await?;
     let year_from = expenses::add_months(to, -12);
     let year_cash: Decimal = all.iter().filter(|e| dated(e, year_from, to)).map(|e| e.data.cash_value_aed(None)).sum();
     let line = |e: &StoredExpense| {
         let (d, t) = (&e.data, e.data.totals());
+        let recovered = if d.tax_point().is_some_and(|day| day <= to) {
+            let (a, b) = residual.recovered.get(&e.id).copied().unwrap_or_default();
+            let original = if d.cash_blocked() { Decimal::ZERO } else { t.recoverable_vat_aed + a + b };
+            let changes: Decimal = e
+                .input_vat_changes_with(residual.of(e.id))
+                .iter()
+                .filter(|c| c.date <= to)
+                .map(|c| c.box9 + c.box10)
+                .sum();
+            round2(original + changes)
+        } else {
+            Decimal::ZERO
+        };
         // The same as `paid` for the app to show in its language: a bill's payments and what it still owes, or the
         // means of a purchase paid when bought.
         let how = if e.is_bill() {
             json!({ "payments": d.paid().iter().map(|p| json!({ "date": p.date, "method": p.method, "amount": p.amount,
-                        "reference": p.reference, "account": p.ledger_account() })).collect::<Vec<_>>(),
+                        "reference": p.reference, "account": p.ledger_account(), "cash_funded": p.cash_funded })).collect::<Vec<_>>(),
                     "open": e.open_balance(), "intended": d.intended_payment_method })
         } else {
             json!({ "method": d.payment_method.as_deref().unwrap_or("bank_transfer"), "in_cash": d.paid_in_cash,
                     "paid_at": d.paid_at, "account": d.paid_account })
         };
         json!({
-            "id": e.id, "date": d.date, "supplier_name": d.supplier_name, "supplier_trn": d.supplier_trn,
+            "id": e.id, "date": d.supply_date.as_ref().unwrap_or(&d.date), "supplier_name": d.supplier_name, "supplier_trn": d.supplier_trn,
             "document_number": d.document_number, "currency": d.currency, "value_aed": t.net_aed, "vat_aed": t.vat_aed,
-            "recovered_vat_aed": t.recoverable_vat_aed + t.residual_vat_aed, "cash_aed": d.cash_value_aed(None),
+            "recovered_vat_aed": recovered, "cash_aed": d.cash_value_aed(None),
             "paid": evidence(e), "how": how, "status": status(e),
         })
     };
@@ -131,7 +157,7 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Ran
     let body = json!({
         "from": from.to_string(), "to": to.to_string(), "limit": CASH_LIMIT, "rows": lines,
         "totals": { "value_aed": round2(sum("value_aed")), "cash_aed": round2(sum("cash_aed")),
-                    "blocked_vat_aed": rows.iter().map(|e| e.data.cash_blocked_vat()).sum::<Decimal>() },
+                    "blocked_vat_aed": rows.iter().map(|e| e.data.cash_blocked_vat_at(Some(to))).sum::<Decimal>() },
         // The 12 consecutive months ending on `to` (MD 256/2026 Art. 3(2)).
         "year": { "from": year_from.next_day().map(|d| d.to_string()), "to": to.to_string(), "cash_aed": round2(year_cash),
                   "limit": CASH_LIMIT_YEAR, "over": year_cash > CASH_LIMIT_YEAR },

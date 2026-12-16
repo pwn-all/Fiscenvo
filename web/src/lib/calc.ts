@@ -280,13 +280,15 @@ export function selfAssessedVatAed(net: string, exchangeRate: string): string {
 
 /** Suggested VAT for a purchase: 5% when charged or self-assessed (reverse charge, imports), otherwise 0. Goods
  * under a customs suspension carry no VAT until released. */
-export function suggestVat(net: string, treatment: string, customs = 'reverse_charge', currency = 'AED'): string {
+export function suggestVat(net: string, treatment: string, customs = 'reverse_charge', currency = 'AED', importValue = ''): string {
+	// Goods declared at customs are taxed on their import value (customs value with duties), when given.
+	const base = treatment === 'import_goods' && importValue ? decimalInput(importValue) : net;
 	if (purchaseVatDp(currency, treatment, customs) === 4) {
-		const n = parseDec(net);
+		const n = parseDec(base);
 		return n ? vatAmount(round2(n) * 5n) : '';
 	}
 	const vat = ['standard', 'reverse_charge', 'import_goods'].includes(treatment) && !(treatment === 'import_goods' && customs === 'suspended');
-	return vat ? percentOf(net, 5) : '0.00';
+	return vat ? percentOf(base, 5) : '0.00';
 }
 
 /**

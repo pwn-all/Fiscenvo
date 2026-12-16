@@ -2762,3 +2762,29 @@ async fn a_bank_exclusion_cannot_extend_the_tax_group_window() {
         );
     }
 }
+
+#[tokio::test]
+async fn registration_counts_net_zero_rated_bank_supplies_only() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let (mut b, base, _, acc) = falcon(&app, "bankturnover").await;
+    let day = fiscenvo::filings::today().replace_day(1).unwrap().previous_day().unwrap();
+    let date = format!("{:02}/{:02}/{}", day.day(), day.month() as u8, day.year());
+    let csv = format!(
+        "{date};Export;E1;;390000.01\n{date};Refund;E2;15000.00;\n{date};Interest;E3;;500.00\n{date};Other;E4;;100.00\n"
+    );
+    let tx = statement(&mut b, &base, &acc, &csv).await;
+    for (r, vat) in [("E1", "zero"), ("E2", "zero"), ("E3", "exempt"), ("E4", "out_of_scope")] {
+        let path = format!("{base}/bank/transactions/{}/categorise", tx[r]["id"].as_str().unwrap());
+        b.ok(
+            "POST",
+            &path,
+            Some(json!({"account":"4100","vat":vat,"einvoice_reason":(vat=="zero").then_some("consumer")})),
+        )
+        .await;
+    }
+    let f = b.ok("GET", &format!("{base}/filings"), None).await;
+    assert_eq!(f["registration"]["supplies"], "375000.01");
+}

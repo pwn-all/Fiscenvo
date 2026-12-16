@@ -14,13 +14,17 @@ use serde_json::{Value, json};
 const PW: &str = "correct horse battery staple";
 
 async fn setup(profile_extra: Value) -> Option<(Router, Browser, String)> {
+    setup_with(profile_extra, std::convert::identity).await
+}
+
+async fn setup_with(profile_extra: Value, clock: fn(AppState) -> AppState) -> Option<(Router, Browser, String)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    let app = app(clock(AppState::new(db, test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = Browser::new(&app);
     owner.register("Aisha Owner", &format!("owner-{run}@falcon.ae"), PW).await;
@@ -261,7 +265,7 @@ async fn bad_debt_relief_follows_article_64() {
 /// the bad debt written off: refused once the recovery's return is filed, as cancelling a release is (Art. 64).
 #[tokio::test]
 async fn a_backdated_retention_release_keeps_a_filed_bad_debt_recovery() {
-    let Some((_, mut owner, base)) = setup(json!({})).await else { return };
+    let Some((_, mut owner, base)) = setup_with(json!({}), common::later_filings).await else { return };
     let oasis = customer(&mut owner, &base, json!({})).await;
     // 10,000 + 500 supplied on 10 January, 1,000 of it withheld as retention.
     let mut body = invoice(&oasis, "2026-01-10", json!([line("Fit-out", "S", "10000", "S")]));
@@ -373,11 +377,11 @@ async fn domestic_reverse_charge_needs_declarations() {
                                   { "goods_types": ["DL8.48.8.2"], "received_on": "2026-01-20", "valid_until": "2026-12-31" }]);
     c.as_object_mut().unwrap().remove("updated_at");
     owner.ok("PUT", &path, Some(c)).await;
-    // Received the same day as the supply: issued.
-    body["rc_declared_on"] = json!("2026-02-01");
+    // Received before the date of supply.
+    body["rc_declared_on"] = json!("2026-01-31");
     owner.ok("PUT", &format!("{base}/invoices/{scrap}"), Some(body)).await;
     owner.ok("POST", &format!("{base}/invoices/{scrap}/issue"), None).await;
-    // Electronics: covered from 20 January, not on the 15th; a gold declaration does not cover them.
+    // Electronics: covered after 20 January, not on the 15th; a gold declaration does not cover them.
     let phones = |date: &str| invoice(&buyer, date, json!([rc("DL8.48.8.2")]));
     let early = id(&owner.ok("POST", &format!("{base}/invoices"), Some(phones("2026-01-15"))).await);
     let res = owner.call("POST", &format!("{base}/invoices/{early}/issue"), None).await;
@@ -761,4 +765,751 @@ async fn tax_free_tags_need_the_scheme_and_its_minimum() {
     assert_eq!(field(&res, "tax_free_tag").as_deref(), Some("below_minimum"), "{}", res.1);
     let sale = owner.ok("POST", &format!("{pos}/sales"), Some(sell("2", "420.00"))).await;
     assert_eq!(sale["document"]["tax_free_tag"], "TFS-0002", "{sale}");
+}
+
+#[tokio::test]
+async fn a_sale_cannot_be_credited_twice() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Car", "G", "100", "S")]))).await;
+    let path = format!("{base}/invoices/{}/credit-note", id(&sale));
+    let first = id(&b.ok("POST", &path, None).await);
+    let next = id(&b.ok("POST", &path, None).await);
+    b.ok("POST", &format!("{base}/invoices/{first}/issue"), None).await;
+    let (status, err) = b.call("POST", &format!("{base}/invoices/{next}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_original")));
+}
+
+#[tokio::test]
+async fn cheap_return_cannot_put_more_units_back_than_were_sold() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Car", "G", "100", "S")]))).await;
+    for valid in [true, false] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sale)), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+        note["lines"][0]["unit_price"] = json!("30");
+        b.ok("PUT", &path, Some(note)).await;
+        let (status, err) = b.call("POST", &format!("{path}/issue"), None).await;
+        if valid {
+            assert_eq!(status, StatusCode::OK);
+        } else {
+            assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_original")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn credit_waiting_for_a_write_off_rechecks_relief() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = id(&issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Work", "S", "1000", "S")]))).await);
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let note = id(&b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await);
+    // Queue the write-off first, then the credit, behind the same original row.
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let mut held = db.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM invoices WHERE id=$1::uuid FOR UPDATE")
+        .bind(&sale)
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let queued = async |count: i64| {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar("WITH waiting AS (SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))) SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND (pid IN (SELECT pid FROM waiting) OR pg_blocking_pids(pid) && ARRAY(SELECT pid FROM waiting))")
+                    .bind(blocker).fetch_one(&db).await.unwrap();
+                if waiting >= count { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap()
+    };
+    let mut other = b.clone();
+    let write = async {
+        b.ok(
+            "POST",
+            &format!("{base}/invoices/{sale}/write-offs"),
+            Some(json!({"date":"2026-07-11","notified_on":"2026-07-11"})),
+        )
+        .await
+    };
+    let credit = async {
+        queued(1).await;
+        other.call("POST", &format!("{base}/invoices/{note}/issue"), None).await
+    };
+    let release = async {
+        queued(2).await;
+        held.commit().await.unwrap()
+    };
+    let (_, (status, err), _) = tokio::join!(write, credit, release);
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("written_off")));
+}
+
+#[tokio::test]
+async fn relief_uses_the_tax_left_after_a_mixed_sale_credit() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let standard = line("Work", "S", "1000", "S");
+    let sale = id(&issued(
+        &mut b,
+        &base,
+        invoice(&buyer, "2026-01-10", json!([standard, line("Transport", "S", "1000", "Z")])),
+    )
+    .await);
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let mut note = b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["issue_date"] = json!("2026-05-01");
+    note["lines"] = json!([standard]);
+    b.ok("PUT", &path, Some(note)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let off = b
+        .ok(
+            "POST",
+            &format!("{base}/invoices/{sale}/write-offs"),
+            Some(json!({"date":"2026-07-11","notified_on":"2026-07-11"})),
+        )
+        .await;
+    assert_eq!(off["bad_debts"][0]["vat"], "0.00");
+}
+
+#[tokio::test]
+async fn unapplied_multi_invoice_credit_keeps_the_secondary_supply_credited() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let body = invoice(&buyer, "2026-01-10", json!([line("Work", "S", "100", "S")]));
+    let a = id(&issued(&mut b, &base, body.clone()).await);
+    let second = id(&issued(&mut b, &base, body).await);
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let mut note = b.ok("POST", &format!("{base}/invoices/{a}/credit-note"), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["issue_date"] = json!("2026-05-01");
+    note["credit_note"]["references"] = json!([{"invoice_id":second}]);
+    note["lines"][0]["unit_price"] = json!("200");
+    b.ok("PUT", &path, Some(note)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let sale = format!("{base}/invoices/{second}");
+    let payment = id(&b.ok("GET", &sale, None).await["payments"][0]);
+    b.ok("DELETE", &format!("{sale}/payments/{payment}"), None).await;
+    let off = b
+        .call("POST", &format!("{sale}/write-offs"), Some(json!({"date":"2026-07-11","notified_on":"2026-07-11"})))
+        .await;
+    assert_eq!(field(&off, "amount").as_deref(), Some("credited"));
+}
+
+#[tokio::test]
+async fn credit_cannot_mix_principals() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let principal =
+        customer(&mut b, &base, json!({"name":"Principal","legal_name":"Principal LLC","trn":"100555666700003"})).await;
+    let mut body = invoice(&buyer, "2026-01-10", json!([line("Work", "S", "100", "S")]));
+    let a = id(&issued(&mut b, &base, body.clone()).await);
+    body["principal_id"] = json!(principal);
+    let second = id(&issued(&mut b, &base, body).await);
+    let mut note = b.ok("POST", &format!("{base}/invoices/{a}/credit-note"), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["credit_note"]["references"] = json!([{"invoice_id":second}]);
+    note["lines"][0]["unit_price"] = json!("200");
+    b.ok("PUT", &path, Some(note)).await;
+    let err = b.call("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(field(&err, "credit_note.references.0.invoice_id").as_deref(), Some("invalid"));
+}
+
+#[tokio::test]
+async fn reverse_charge_evidence_must_predate_supply_and_match_the_registration() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(
+        &mut b,
+        &base,
+        json!({"trn_verified_on":"2026-02-01",
+        "rc_declarations":[{"goods_types":["DL8.48.8.1"],"received_on":"2026-02-01"}]}),
+    )
+    .await;
+    let mut goods = line("Scrap", "G", "10000", "AE");
+    goods["rc_goods_type"] = json!("DL8.48.8.3");
+    goods["hs_code"] = json!("740400");
+    goods["gtin"] = json!("04012345123456");
+    let mut sale = invoice(&buyer, "2026-02-02", json!([goods]));
+    sale["supply_date"] = json!("2026-02-01");
+    sale["rc_declared_on"] = json!("2026-02-01");
+    let note = id(&b.ok("POST", &format!("{base}/invoices"), Some(sale)).await);
+    let res = b.call("POST", &format!("{base}/invoices/{note}/issue"), None).await;
+    assert_eq!(field(&res, "lines.0.tax_category").as_deref(), Some("rc_conditions_unmet"));
+    assert_eq!(field(&res, "customer.trn_verified_on").as_deref(), Some("required"));
+    let path = format!("{base}/customers/{buyer}");
+    let mut c = b.ok("GET", &path, None).await;
+    c["trn"] = json!("100888666700003");
+    let new = b.ok("PUT", &path, Some(c)).await;
+    assert_eq!(new["tin"], "1008886667");
+    assert!(new["trn_verified_on"].is_null());
+    assert!(new["rc_declarations"].as_array().is_none_or(Vec::is_empty));
+}
+
+async fn ecommerce(b: &mut Browser, base: &str) {
+    b.ok(
+        "PUT",
+        &format!("{base}/tax-settings/recovery"),
+        Some(json!({
+        "ecommerce":[{"exceeded_on":"2025-12-10","taxable":"100000000.01","qualifying":true}]})),
+    )
+    .await;
+}
+
+fn split(vat: &Value, id: &str) -> (Value, Value) {
+    let row = vat["emirate_split"].as_array().unwrap().iter().find(|r| r["box"] == id).unwrap();
+    (row["amount"].clone(), row["vat"].clone())
+}
+
+#[tokio::test]
+async fn marketplace_sales_and_refunds_are_grouped_by_destination() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    ecommerce(&mut b, &base).await;
+    let rows = json!([
+        {"date":"2026-03-01","order":"A","kind":"sale","amount":"105","emirate":"SHJ"},
+        {"date":"2026-03-01","order":"B","kind":"sale","amount":"210","emirate":"AUH"},
+        {"date":"2026-03-02","order":"C","kind":"sale","amount":"-52.50","emirate":"SHJ"}
+    ]);
+    let result = b
+        .ok(
+            "POST",
+            &format!("{base}/marketplaces/import"),
+            Some(json!({"marketplace":"noon","reference":"S1","rows":rows,"payouts":[]})),
+        )
+        .await;
+    assert_eq!(result["settlement"]["documents"].as_array().unwrap().len(), 3);
+    let vat = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    assert_eq!(split(&vat["vat"], "1c_online"), (json!("50.00"), json!("2.50")));
+    assert_eq!(split(&vat["vat"], "1a_online"), (json!("200.00"), json!("10.00")));
+    assert_eq!(vat_box(&vat, "1b").0, "0.00");
+}
+
+#[tokio::test]
+async fn vat_summary_uses_the_returns_delivery_emirate() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    ecommerce(&mut b, &base).await;
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut body = invoice(&buyer, "2026-01-10", json!([line("Delivery", "S", "100", "S")]));
+    body["transaction_flags"] = json!("00000010");
+    body["delivery"] = json!({"address":{"country":"AE","emirate":"SHJ","city":"Sharjah","street":"Al Wahda"}});
+    issued(&mut b, &base, body).await;
+    let vat = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    let summary = b.ok("GET", &format!("{base}/reports/vat?from=2026-01-01&to=2026-03-31"), None).await;
+    let (amount, vat) = split(&vat["vat"], "1c_online");
+    assert_eq!(summary["boxes"]["box1_by_emirate"], json!([{"emirate":"SHJ","taxable":amount,"vat":vat}]));
+}
+
+#[tokio::test]
+async fn ecommerce_corrections_reconcile_the_split_in_returns_and_disclosures() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    ecommerce(&mut b, &base).await;
+    let q = format!("{base}/filings/vat/2026-01-01");
+    let row =
+        json!({"period":"2025-10-01","box":"1c","amount":"100000","vat":"5000","note":"Online sales","online":true});
+    let ret = b.ok("PUT", &q, Some(json!({"adjustments":{},"corrections":[row]}))).await;
+    assert_eq!(split(&ret["vat"], "1c_online"), (json!("100000.00"), json!("5000.00")));
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let rows = json!([{"box":"1c","amount":"400000","vat":"20000","note":"Online","online":true},
+        {"box":"1c","amount":"100","vat":"5","note":"In store"}]);
+    let vd = b
+        .ok(
+            "POST",
+            &format!("{q}/disclosures"),
+            Some(json!({"rows":rows,"reason":"Missed sales","aware_on":"2026-05-01"})),
+        )
+        .await;
+    assert_eq!(split(&vd["before"], "1c_online"), (json!("100000.00"), json!("5000.00")));
+    assert_eq!(split(&vd["after"], "1c_online"), (json!("500000.00"), json!("25000.00")));
+    assert_eq!(split(&vd["after"], "1c_other"), (json!("100.00"), json!("5.00")));
+}
+
+#[tokio::test]
+async fn supplier_turnover_survives_recreating_its_profile() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    b.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01",
+        "ct_year_end_month":12,"defer_unverified_vat":true})),
+    )
+    .await;
+    let profile = json!({"name":"Supply Co","trn":"100000000005003",
+        "address":{"street":"SZR","city":"Dubai","emirate":"DXB","country":"AE"}});
+    let path = format!("{base}/suppliers");
+    let first = id(&b.ok("POST", &path, Some(profile.clone())).await);
+    let buy = |date: &str, net: &str, vat: &str| {
+        json!({"date":date,"supplier_name":"Supply Co","supplier_trn":"100000000005003",
+        "description":"Parts","category":"cost_of_sales","currency":"AED","net_amount":net,"vat_amount":vat,
+        "treatment":"standard","payment_method":"card"})
+    };
+    let expenses = format!("{base}/expenses");
+    let old = b.ok("POST", &expenses, Some(buy("2026-08-01", "120000", "6000"))).await;
+    assert_eq!(old["supplier_id"], first);
+    b.ok("DELETE", &format!("{path}/{first}"), None).await;
+    let second = id(&b.ok("POST", &path, Some(profile)).await);
+    let new = b.ok("POST", &expenses, Some(buy("2026-10-01", "5000", "250"))).await;
+    assert_eq!(new["supplier_id"], second);
+    let check = b.ok("GET", &format!("{expenses}/{}/verification", id(&new)), None).await;
+    assert_eq!(check["previous"], "120000.00");
+    assert_eq!(check["need"], "standard");
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    // Box 9 shows the purchase gross of the hold, then removes it in adjustments.
+    let (_, claimed, adjustment) = vat_box(&f, "9");
+    assert_eq!((claimed.as_str(), adjustment.as_str()), ("250.00", "-250.00"));
+    assert_eq!(f["deferred_input_tax"], "250.00");
+    assert_eq!(check["supplier"]["state"]["previous_12m"], "120000.00");
+}
+
+fn margin_purchase(name: &str, price: &str) -> Value {
+    json!({"date":"2026-03-01","supplier_name":"Private seller","supplier_country":"AE",
+        "description":name,"category":"cost_of_sales","currency":"AED","net_amount":price,
+        "vat_amount":"0","treatment":"margin_goods","recoverable_percent":"100"})
+}
+
+fn margin_sale(buyer: &str, price: &str, sources: Value) -> Value {
+    let mut l = line("Used goods", "G", price, "N");
+    l["margin_sources"] = sources;
+    let mut sale = invoice(buyer, "2026-03-20", json!([l]));
+    sale["transaction_flags"] = json!("00100000");
+    sale["margin_confirmed"] = json!(true);
+    sale
+}
+
+#[tokio::test]
+async fn margin_cost_of_a_lot_is_shared_by_the_units_sold() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let lot = id(&b.ok("POST", &format!("{base}/expenses"), Some(margin_purchase("Two items", "21000"))).await);
+    let mut sale = margin_sale(&buyer, "15750", json!([lot]));
+    let first = sale["lines"][0].clone();
+    sale["lines"].as_array_mut().unwrap().push(first);
+    let sold = issued(&mut b, &base, sale).await;
+    assert_eq!(sold["totals"]["margin_vat"], "500.00");
+    for l in sold["totals"]["lines"].as_array().unwrap() {
+        assert_eq!(l["margin_vat"], "250.00");
+    }
+}
+
+#[tokio::test]
+async fn margin_price_credits_reverse_only_the_remaining_positive_margin() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let car = id(&b.ok("POST", &format!("{base}/expenses"), Some(margin_purchase("Used car", "42000"))).await);
+    let sold = issued(&mut b, &base, margin_sale(&buyer, "52500", json!([car]))).await;
+    assert_eq!(sold["totals"]["margin_vat"], "500.00");
+    for (discount, vat) in [("2100", "100.00"), ("10500", "400.00"), ("2100", "0.00")] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sold)), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["issue_date"] = json!("2026-03-21");
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+        note["lines"][0]["unit_price"] = json!(discount);
+        b.ok("PUT", &path, Some(note)).await;
+        let issued = b.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!(issued["totals"]["margin_vat"], vat);
+    }
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    assert_eq!(vat_box(&ret, "1b").1, "0.00");
+    assert_eq!(ret["vat_accounts"]["ok"], true);
+}
+
+#[tokio::test]
+async fn margin_cost_excludes_a_fee_recovered_by_the_sale_date() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut goods = margin_purchase("Used car", "2100000");
+    goods["date"] = json!("2027-01-05");
+    let car = id(&b.ok("POST", &format!("{base}/expenses"), Some(goods)).await);
+    let fee = json!({"date":"2027-01-05","supplier_name":"Broker","supplier_country":"AE","supplier_trn":"100222333400003",
+        "description":"Purchase fee","category":"cost_of_sales","currency":"AED","net_amount":"120000",
+        "vat_amount":"6000","treatment":"standard","recoverable_percent":"100","document_number":"B-100",
+        "due_date":"2027-01-20","intended_payment_method":"cash"});
+    let fee = id(&b.ok("POST", &format!("{base}/expenses"), Some(fee)).await);
+    b.ok(
+        "POST",
+        &format!("{base}/expenses/{fee}/payments"),
+        Some(json!({
+        "date":"2027-01-20","method":"bank_transfer","amount":"126000"})),
+    )
+    .await;
+    let mut sale = margin_sale(&buyer, "2310000", json!([car, fee]));
+    sale["issue_date"] = json!("2027-01-20");
+    let path = format!("{base}/invoices");
+    let draft = id(&b.ok("POST", &path, Some(sale.clone())).await);
+    let res = b.call("POST", &format!("{path}/{draft}/issue"), None).await;
+    assert_eq!(field(&res, "lines.0.margin_sources").as_deref(), Some("input_tax_recovered"));
+    sale["lines"][0]["margin_sources"] = json!([car]);
+    b.ok("PUT", &format!("{path}/{draft}"), Some(sale)).await;
+    let sold = b.ok("POST", &format!("{path}/{draft}/issue"), None).await;
+    assert_eq!(sold["totals"]["margin_vat"], "10000.00");
+}
+
+#[tokio::test]
+async fn a_purchase_used_for_a_margin_sale_cannot_be_rewritten() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let car = id(&b.ok("POST", &format!("{base}/expenses"), Some(margin_purchase("Used car", "42000"))).await);
+    issued(&mut b, &base, margin_sale(&buyer, "52500", json!([car]))).await;
+    let path = format!("{base}/expenses/{car}");
+    for (verb, url, body) in [
+        ("PUT", path.clone(), Some(margin_purchase("Used car", "31500"))),
+        ("DELETE", path.clone(), None),
+        ("POST", format!("{path}/reverse"), Some(json!({}))),
+    ] {
+        let (status, err) = b.call(verb, &url, body).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("margin_source_used")));
+    }
+}
+
+#[tokio::test]
+async fn combined_margin_sale_is_apportioned_once_in_the_stock_book() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut sources = Vec::new();
+    for name in ["Left piece", "Right piece"] {
+        sources.push(id(&b.ok("POST", &format!("{base}/expenses"), Some(margin_purchase(name, "10500"))).await));
+    }
+    issued(&mut b, &base, margin_sale(&buyer, "31500", json!(sources))).await;
+    let book = b.ok("GET", &format!("{base}/reports/vat-registers/margin?from=2026-01-01&to=2026-12-31"), None).await;
+    let rows = book["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for r in rows {
+        assert_eq!((&r[3], &r[6], &r[7]), (&json!("10500.00"), &json!("15750.00"), &json!("250.00")));
+    }
+}
+
+#[tokio::test]
+async fn faf_foreign_line_vat_adds_to_the_category_total() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut sale = invoice(&buyer, "2026-03-10", json!([line("A", "S", "10.10", "S"), line("B", "S", "10.10", "S")]));
+    sale["currency"] = json!("USD");
+    sale["exchange_rate"] = json!("3.6725");
+    let sold = issued(&mut b, &base, sale).await;
+    assert_eq!(sold["totals"]["tax_total"], "1.01");
+    let faf = b.ok("GET", &format!("{base}/faf?from=2026-01-01&to=2026-03-31"), None).await;
+    let tax: Vec<_> = faf["content"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains(",USD,"))
+        .filter_map(|l| l.split(',').nth(12))
+        .collect();
+    assert_eq!(tax, ["0.51", "0.50"]);
+}
+
+#[tokio::test]
+async fn an_open_period_cannot_be_filed_and_past_periods_need_a_real_filing_day() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let today = fiscenvo::filings::today();
+    let start = format!("{}-01-01", today.year() + 1);
+    let current = format!("{base}/filings/vat/{start}");
+    let past = format!("{base}/filings/vat/2026-01-01");
+    for path in [&past, &current] {
+        for item in fiscenvo::filings::VAT_CHECKLIST {
+            b.ok("POST", &format!("{path}/confirm"), Some(json!({"item":item}))).await;
+        }
+        b.ok("POST", &format!("{path}/approve"), None).await;
+    }
+    let body = |day: &str| Some(json!({"reference":"Receipt","filed_at":day}));
+    let (status, err) = b.call("POST", &format!("{current}/mark-filed"), body(&today.to_string())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_not_ended")));
+    for day in ["2026-03-31".to_string(), today.next_day().unwrap().to_string()] {
+        let res = b.call("POST", &format!("{past}/mark-filed"), body(&day)).await;
+        assert_eq!(field(&res, "filed_at").as_deref(), Some("out_of_range"));
+    }
+    let filed = b.ok("POST", &format!("{past}/mark-filed"), body("2026-04-01")).await;
+    assert_eq!(filed["status"], "filed");
+}
+
+#[tokio::test]
+async fn margin_book_follows_partial_returns_and_resale_through_the_cutoff() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut purchase = margin_purchase("Two instruments", "21000");
+    purchase["date"] = json!("2026-01-03");
+    let lot = id(&b.ok("POST", &format!("{base}/expenses"), Some(purchase)).await);
+    let mut sale = margin_sale(&buyer, "15750", json!([lot]));
+    sale["lines"][0]["quantity"] = json!("2");
+    sale["issue_date"] = json!("2026-02-01");
+    let sold = issued(&mut b, &base, sale.clone()).await;
+    let book = async |b: &mut Browser, day: &str| {
+        let path = format!("{base}/reports/vat-registers/margin?from=2026-01-01&to={day}");
+        b.ok("GET", &path, None).await["rows"].as_array().unwrap().clone()
+    };
+    for day in ["2026-03-01", "2026-04-01"] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sold)), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["issue_date"] = json!(day);
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+        note["lines"][0]["quantity"] = json!("1");
+        b.ok("PUT", &path, Some(note)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+    }
+    assert_eq!(book(&mut b, "2026-01-31").await[0][8], "on_hand");
+    let feb = book(&mut b, "2026-02-28").await;
+    assert_eq!(feb[0][7], "500.00");
+    let march = book(&mut b, "2026-03-31").await;
+    assert_eq!(march.len(), 2);
+    let held = march.iter().find(|r| r[8] == "on_hand").unwrap();
+    let out = march.iter().find(|r| r[8] == "sold").unwrap();
+    assert_eq!(held[3], "10500.00");
+    assert_eq!(held[9], "1");
+    assert_eq!(out[9], "1");
+    assert_eq!(out[6], "15750.00");
+    assert_eq!(out[7], "250.00");
+    let back = book(&mut b, "2026-04-01").await;
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0][8], "on_hand");
+    assert_eq!(back[0][9], "2");
+    sale["issue_date"] = json!("2026-04-10");
+    issued(&mut b, &base, sale).await;
+    let resold = book(&mut b, "2026-04-10").await;
+    assert_eq!(resold.len(), 1);
+    assert_eq!(resold[0][4], "2026-04-10");
+}
+
+#[tokio::test]
+async fn summary_notes_keep_the_reference_period_without_reopening_its_revenue() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut body = invoice(&buyer, "2026-04-05", json!([line("Services", "S", "1000", "S")]));
+    body["transaction_flags"] = json!("00010000");
+    body["period_start"] = json!("2026-03-01");
+    body["period_end"] = json!("2026-03-31");
+    body["supply_date"] = json!("2026-03-31");
+    let sold = issued(&mut b, &base, body).await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let march = format!("{base}/ledger/reports/trial-balance?as_of=2026-03-31");
+    let before = b.ok("GET", &march, None).await;
+    for (kind, price) in [("credit-note", "100"), ("debit-note", "20")] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/{kind}", id(&sold)), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["issue_date"] = json!("2026-05-01");
+        note["lines"][0]["unit_price"] = json!(price);
+        b.ok("PUT", &path, Some(note)).await;
+        let issued = b.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!(issued["period_start"], "2026-03-01");
+        assert_eq!(issued["period_end"], "2026-03-31");
+    }
+    assert_eq!(b.ok("GET", &march, None).await["rows"], before["rows"]);
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat_box(&q2, "1b").1, "-4.00");
+    assert_eq!(q2["vat_accounts"]["ok"], true);
+}
+
+#[tokio::test]
+async fn each_credit_prints_the_adjusted_value_of_the_supply() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Work", "S", "1000", "S")]))).await;
+    let mut notes = Vec::new();
+    for price in ["200", "100"] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sale)), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["lines"][0]["unit_price"] = json!(price);
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+        note["credit_note"]["values"] = json!([{"before_aed":"123","corrected_aed":"1","vat_aed":"7"}]);
+        let draft = b.ok("PUT", &path, Some(note)).await;
+        assert!(draft["credit_note"]["values"].is_null());
+        b.ok("POST", &format!("{path}/issue"), None).await;
+        notes.push(path);
+    }
+    for (path, before, corrected, vat) in
+        [(&notes[1], "800.00", "700.00", "5.00"), (&notes[0], "1000.00", "800.00", "10.00")]
+    {
+        let printed = b.ok("GET", path, None).await;
+        assert_eq!(
+            printed["credit_note"]["values"],
+            json!([{"before_aed":before,"corrected_aed":corrected,"vat_aed":vat}])
+        );
+        assert_eq!(b.call("GET", &format!("{path}/pdf"), None).await.0, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn an_export_warning_clears_only_when_the_goods_are_fully_taxed() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(
+        &mut b,
+        &base,
+        json!({"trn":null, "legal_id":"1010123456",
+        "address":{"street":"King Fahd Road","city":"Riyadh","region":"Riyadh","country":"SA"}}),
+    )
+    .await;
+    let mut body = invoice(&buyer, "2026-01-01", json!([line("Cars", "G", "100000", "Z")]));
+    body["transaction_flags"] = json!("00000001");
+    body["lines"][0]["quantity"] = json!("2");
+    let sale = id(&issued(&mut b, &base, body).await);
+    let vat = format!("{base}/filings/vat/2026-04-01");
+    for (name, kind, amount, cleared) in [
+        ("Delivery", "S", "100", false),
+        ("Other goods", "G", "200000", false),
+        ("Cars", "G", "100000", false),
+        ("Cars", "G", "100000", true),
+    ] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{sale}/debit-note"), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["issue_date"] = json!("2026-04-02");
+        note["lines"] = json!([line(name, kind, amount, "S")]);
+        b.ok("PUT", &path, Some(note)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+        let f = b.ok("GET", &vat, None).await;
+        assert_eq!(check(&f, "export_evidence_missing").is_none(), cleared, "{name}");
+    }
+}
+
+/// A local note supplied through the API can name its invoice by number. Its
+/// issued copy and any later credit must use the same sale and VAT balance.
+#[tokio::test]
+async fn a_local_credit_cannot_bypass_limits_by_omitting_the_id() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Car", "G", "100", "S")]))).await;
+    let path = format!("{base}/invoices/{}/credit-note", id(&sale));
+    let first = id(&b.ok("POST", &path, None).await);
+    let mut next = b.ok("POST", &path, None).await;
+    let next_path = format!("{base}/invoices/{}", id(&next));
+    next["credit_note"]["original_invoice_id"] = Value::Null;
+    next["credit_note"]["previous_aed"] = json!("100");
+    b.ok("PUT", &next_path, Some(next)).await;
+    b.ok("POST", &format!("{base}/invoices/{first}/issue"), None).await;
+    let (status, err) = b.call("POST", &format!("{next_path}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_original")));
+}
+
+#[tokio::test]
+async fn a_linked_credit_uses_the_same_invoice_for_identification_and_values() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Work", "S", "1000", "S")]))).await;
+    let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sale)), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["credit_note"]["original_number"] = json!("OTHER-9");
+    note["credit_note"]["original_issue_date"] = json!("2026-01-01");
+    note["credit_note"]["previous_aed"] = json!("2300");
+    b.ok("PUT", &path, Some(note)).await;
+    let cn = b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(cn["credit_note"]["original_number"], sale["number"]);
+    assert_eq!(cn["credit_note"]["original_issue_date"], sale["issue_date"]);
+    assert_eq!(cn["credit_note"]["values"][0]["before_aed"], "1000.00");
+}
+
+#[tokio::test]
+async fn a_tax_credit_for_an_external_invoice_needs_its_previous_value() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut note = invoice(&buyer, "2026-01-10", json!([line("Work", "S", "100", "S")]));
+    note["kind"] = json!("credit_note");
+    note["credit_note"] =
+        json!({"original_number":"EXT-103","original_issue_date":"2025-12-10","reason_code":"DL8.61.1.C"});
+    let draft = b.ok("POST", &format!("{base}/invoices"), Some(note)).await;
+    let path = format!("{base}/invoices/{}", id(&draft));
+    let err = b.call("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(
+        (err.0, field(&err, "credit_note.previous_aed").as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let mut note = draft;
+    note["credit_note"]["previous_aed"] = json!("99.99");
+    b.ok("PUT", &path, Some(note)).await;
+    let err = b.call("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(
+        (err.0, field(&err, "credit_note.previous_aed").as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let mut note = b.ok("GET", &path, None).await;
+    note["credit_note"]["previous_aed"] = json!("800");
+    b.ok("PUT", &path, Some(note)).await;
+    let cn = b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(cn["credit_note"]["values"], json!([{"before_aed":"800.00","corrected_aed":"700.00","vat_aed":"5.00"}]));
+}
+
+async fn restore_documents(b: &mut Browser, backup: Value) -> (String, Value) {
+    let mut profile = backup["company"]["profile"].clone();
+    profile["legal_name"] = json!("Restored Cars LLC");
+    profile["trn"] = json!("100333333300003");
+    let destination = b.ok("POST", "/api/companies", Some(json!({"profile":profile}))).await;
+    let other = format!("/api/companies/{}", id(&destination["company"]));
+    let report = b.ok("POST", &format!("{other}/import/backup"), Some(json!({"backup":backup}))).await;
+    (other, report)
+}
+
+/// The document merge assigns new IDs. A price correction must still carry the
+/// original VAT, printed adjustment and links to both the sales and purchases.
+#[tokio::test]
+async fn importing_issued_documents_keeps_margin_credit_and_source_links() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let car = id(&b.ok("POST", &format!("{base}/expenses"), Some(margin_purchase("Used car", "42000"))).await);
+    let sold = issued(&mut b, &base, margin_sale(&buyer, "52500", json!([car]))).await;
+    let mut second = margin_sale(&buyer, "1000", json!([]));
+    second["lines"][0]["purchase_price"] = json!("1000");
+    let second = issued(&mut b, &base, second).await;
+    let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sold)), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["issue_date"] = json!("2026-03-21");
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+    note["credit_note"]["references"] = json!([{"invoice_id":id(&second)}]);
+    note["lines"][0]["unit_price"] = json!("2100");
+    b.ok("PUT", &path, Some(note)).await;
+    let credit = b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(credit["totals"]["margin_vat"], "100.00");
+
+    let backup = b.ok("POST", &format!("{base}/export"), Some(json!({ "password": PW }))).await;
+    let (other, report) = restore_documents(&mut b, backup.clone()).await;
+    assert_eq!(report["created"]["invoices"], 3, "{}", report["errors"]);
+    let docs = b.ok("GET", &format!("{other}/invoices"), None).await;
+    let restored = |s: &Value| id(docs.as_array().unwrap().iter().find(|r| r["number"] == s["number"]).unwrap());
+    let sale_id = restored(&sold);
+    let cn = b.ok("GET", &format!("{other}/invoices/{}", restored(&credit)), None).await;
+    assert_eq!(cn["totals"]["margin_vat"], "100.00");
+    assert_eq!(cn["credit_note"]["values"], credit["credit_note"]["values"]);
+    assert_eq!(cn["credit_note"]["original_invoice_id"], sale_id);
+    assert_eq!(cn["credit_note"]["references"][0]["invoice_id"], restored(&second));
+    assert_eq!(cn["lines"][0]["margin_credit"][0]["sale"], sale_id);
+    let costs = b.ok("GET", &format!("{other}/expenses"), None).await;
+    let sale = b.ok("GET", &format!("{other}/invoices/{sale_id}"), None).await;
+    assert_eq!(sale["lines"][0]["margin_sources"][0], costs[0]["id"]);
+    let ret = b.ok("GET", &format!("{other}/filings/vat/2026-01-01"), None).await;
+    assert_eq!(vat_box(&ret, "1b").1, "400.00");
+    assert_eq!(ret["vat_accounts"]["ok"], true);
+
+    // The portable file is editable. Do not accept an allocation to an unrelated sale.
+    let mut altered = backup;
+    let row = altered["invoices"].as_array_mut().unwrap().iter_mut().find(|r| r["kind"] == "credit_note").unwrap();
+    row["doc"]["lines"][0]["margin_credit"][0]["sale"] = json!(uuid::Uuid::nil());
+    let preview =
+        b.ok("POST", &format!("{other}/import/backup"), Some(json!({"backup":altered, "dry_run":true}))).await;
+    assert_eq!(preview["errors"][0]["fields"]["lines.0.margin_credit"], "invalid");
+}
+
+/// A partial merge keeps the original postings of issued documents from
+/// before separate VAT dates. New drafts still have to supply those dates.
+#[tokio::test]
+async fn importing_older_issued_documents_keeps_their_existing_tax_points() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut body = invoice(&buyer, "2026-04-05", json!([line("Services", "S", "1000", "S")]));
+    body["transaction_flags"] = json!("00010000");
+    body["period_start"] = json!("2026-03-01");
+    body["period_end"] = json!("2026-03-31");
+    body["supply_date"] = json!("2026-03-31");
+    issued(&mut b, &base, body).await;
+    let bill = json!({"date":"2026-03-31","supplier_name":"Shenzhen Parts","supplier_country":"CN",
+        "category":"cost_of_sales","description":"Tools","customs":"reverse_charge","permit_no":"IMP-1",
+        "currency":"AED", "net_amount":"10000","vat_amount":"500","treatment":"import_goods","vat_date":"2026-04-01"});
+    b.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let mut backup = b.ok("POST", &format!("{base}/export"), Some(json!({ "password": PW }))).await;
+    assert!(backup["invoices"][0]["doc"].as_object_mut().unwrap().remove("supply_date").is_some());
+    assert!(backup["expenses"][0].as_object_mut().unwrap().remove("supply_date").is_some());
+    let (other, report) = restore_documents(&mut b, backup).await;
+    let vat = |r: &Value, n: &str| vat_box(r, n).1.parse::<rust_decimal::Decimal>().unwrap();
+    let q1 = b.ok("GET", &format!("{other}/filings/vat/2026-01-01"), None).await;
+    let q2 = b.ok("GET", &format!("{other}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat(&q1, "6"), rust_decimal::Decimal::from(0));
+    assert_eq!(vat(&q2, "6"), rust_decimal::Decimal::from(500));
+    assert_eq!(report["created"]["invoices"], 1, "{}", report["errors"]);
+    assert_eq!(vat(&q1, "1b"), rust_decimal::Decimal::from(0));
+    assert_eq!(vat(&q2, "1b"), rust_decimal::Decimal::from(50));
 }

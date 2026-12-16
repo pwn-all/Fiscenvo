@@ -65,7 +65,9 @@ A VAT-registered seller must issue a tax invoice for every taxable supply (Feder
 Regulation, Cabinet Decision No. 52 of 2017 as amended, Art. 59(5)(a)). By the time the settlement
 arrives, these invoices have already been issued per order, by the marketplace on the seller's behalf or
 by the seller outside Fiscenvo. Fiscenvo's job is to bring those supplies into the books and into the
-VAT return, in the period of supply. So for each calendar month the report touches:
+VAT return, in the period of supply. Map the delivery emirate for every sale and refund before grouping the rows. A qualifying registrant
+must supply it during its destination-reporting periods (FTA VATP033). New summaries carry the e-commerce
+flag and the destination, if supplied. For each calendar month and destination the report touches:
 
 - **one summary simplified tax invoice** to a consumer customer named after the marketplace ("noon
   customers", "Amazon.ae customers", created on the first import). It is dated on the month's last day with
@@ -77,11 +79,11 @@ VAT return, in the period of supply. So for each calendar month the report touch
   its date;
 - **one credit note** for the month's refunds: a tax credit note (Decree-Law Art. 70, Executive
   Regulation Art. 60) with the reason *goods returned* (`DL8.61.1.D`, as at the point of sale). It corrects the latest summary the same report makes for that month or an earlier one, else the
-  latest earlier summary of the same customer (in AED). With no summary to correct, the refunds stay in the
+  latest earlier summary of the same customer and destination (in AED). With no summary to correct, the refunds stay in the
   clearing account and a warning says so.
 
 A month, rather than the whole report, keeps the output tax in the VAT period of the supplies: VAT
-periods always start on the first of a month. Customer money is netted **per order and month** before it
+periods always start on the first of a month. Customer money is netted **per order, month and destination** before it
 is split into sales and refunds. A promotion inside an order lowers that order's sale. An order sold and
 refunded in the same month nets to nothing. An order whose money is negative was refunded.
 
@@ -242,10 +244,10 @@ All under `/api/companies/:cid/marketplaces`.
 | POST | `/preview` | `ImportIn` | what would be booked: `documents`, `payments`, `sales`, `refunds`, `fees`, `fee_vat`, `other`, `unbooked`, `left`, `payouts`, `warnings`, `duplicate`, `overlaps`; nothing is written |
 | POST | `/import` | `ImportIn` | `{ duplicate, settlement }`; `409 overlap \| period_locked \| busy`; `422` field errors (`rows.N.date`, `rows.N.kind`, `rows: fee_vat_sign`, `supplier_trn: invalid_trn`, …) |
 
-`ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, fee_expense_id?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, mapping? }`.
+`ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, emirate?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, fee_expense_id?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, mapping? }`.
 Notes on the fields:
 
-- up to 50,000 rows;
+- up to 50,000 rows. `emirate` is a UAE code such as `SHJ` (`422 rows.N.emirate` if invalid or required but absent),
 - amounts are signed from the seller's side;
 - `supplier_name` is required for `other`;
 - `fee_expense_id` identifies the original expense for a fee credit with VAT. The credit step returns that id in `original`.
@@ -266,7 +268,7 @@ Warnings:
 
 `Settlement`: `{ id, status: "importing" | "booked", marketplace, reference, start, end, orders_mode, rows,
 orders, sales, refunds, fees, fee_vat, other, recoverable, fee_invoice, supplier_name, unbooked, left,
-payouts: [{ id, date, amount, reference, bank_line: { id, date } | null }], documents: [{ kind, date, month,
+payouts: [{ id, date, amount, reference, bank_line: { id, date } | null }], documents: [{ kind, date, month, emirate,
 amount, vat, total, id, number, done }], payments }`.
 
 Bank: `GET /bank/transactions/:id/suggestions` returns `kind: "payout"` candidates; `POST

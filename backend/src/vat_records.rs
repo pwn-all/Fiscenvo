@@ -3,6 +3,8 @@
 //! Regulation Art. 30), the profit margin scheme's stock book and purchase invoices (Art. 29(6)) and tax-free tags of
 //! the Tax Refunds for Tourists Scheme.
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::delete, routing::get, routing::post, routing::put};
@@ -52,26 +54,6 @@ pub fn relief_from(s: &Stored) -> Option<Date> {
     crate::sales::add_months(crate::filings::tax_date(s)?, 6)
 }
 
-/// What the customer still owes of the consideration (Art. 64(3)): the balance due, less the credit of this invoice's
-/// own credit notes not applied to it. Their VAT already reduced the output tax (Art. 61), so writing that part off
-/// would relieve the same VAT twice.
-async fn open_consideration(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Decimal> {
-    let fx = s.doc.fx();
-    let credited: Decimal = invoices::load_all(st, ctx)
-        .await?
-        .iter()
-        .filter(|c| c.issued() && c.kind == "credit_note")
-        .filter(|c| c.doc.input.credit_note.as_ref().and_then(|r| r.original_invoice_id) == Some(s.id))
-        .map(|c| {
-            let applied: Decimal =
-                c.doc.payments.iter().filter(|p| p.applied_with == Some(s.id)).map(|p| p.amount).sum();
-            // A note in another currency, at its own rate (one in the invoice's currency has the invoice's rate).
-            round2((c.doc.totals().tax_inclusive - applied) * c.doc.fx() / fx)
-        })
-        .sum();
-    Ok((s.doc.totals().due - credited).max(Decimal::ZERO))
-}
-
 /// The amount `asked` (default: all that is still owed, `open`): more than nothing and at most what is due
 /// (`out_of_range`), and not what the invoice's own credit notes hold (`credited`: apply them first).
 fn amount_check(e: &mut Errors, asked: Option<Decimal>, due: Decimal, open: Decimal) -> Decimal {
@@ -108,9 +90,13 @@ async fn write_off(
     Input(req): Input<WriteOffIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut s = invoices::load(&st, &ctx, id).await?;
+    // A credit may be issued even when nothing is left to apply. Read the sale and the
+    // credits after taking the same row lock the issuer holds until commit.
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut s = invoices::load_in(&mut tx, &ctx, id).await?;
     writable(&s)?;
-    let (due, open) = (s.doc.totals().due, open_consideration(&st, &ctx, &s).await?);
+    let c = invoices::credits::consideration(&mut *tx, &ctx, &s).await?;
+    let (due, open) = (s.doc.totals().due, c.open);
     let mut e = Errors::default();
     let amount = amount_check(&mut e, req.amount, due, open);
     let date = v::parse_date(&req.date);
@@ -157,6 +143,7 @@ async fn write_off(
         reason: req.reason,
         notified_on: req.notified_on,
         notice_file_id: req.notice_file_id,
+        after_credits: Some((c.gross, c.vat_aed)),
         account,
     });
     // More than was owed on its date (retention released only later, B151): not written off then.
@@ -164,7 +151,9 @@ async fn write_off(
         return Err(AppError::field("amount", "out_of_range"));
     }
     let stale = crate::payments::retire_stale_link(&mut s);
-    invoices::save(&st, &ctx, &mut s).await?;
+    invoices::save_in(&mut tx, &ctx, &mut [&mut s]).await?;
+    tx.commit().await?;
+    invoices::touch_portals(&st, &ctx, &[&mut s]).await;
     crate::payments::switch_off(&st, &ctx, stale).await;
     ctx.audit(&st.db, "invoice.written_off", json!({ "invoice_id": id, "write_off_id": wid })).await;
     Ok(Json(s.to_json(None)))
@@ -273,7 +262,8 @@ async fn notice(
     ctx.require(Role::Accountant)?;
     let s = invoices::load(&st, &ctx, id).await?;
     writable(&s)?;
-    let (due, open) = (s.doc.totals().due, open_consideration(&st, &ctx, &s).await?);
+    let open = invoices::credits::consideration(&st.db, &ctx, &s).await?.open;
+    let due = s.doc.totals().due;
     let mut e = Errors::default();
     let amount = amount_check(&mut e, req.amount, due, open);
     if req.to.len() > 10 {
@@ -474,7 +464,7 @@ async fn export_evidence(
 /// Day 60 and day 80 of the 90 an export has to leave (docs/TAX-FILING.md "Exports"): the exports still without
 /// complete evidence on `today`, `(count, earliest deadline, past day 80)`, for the notices.
 pub(crate) fn exports_due(all: &[Stored], today: Date) -> Option<(usize, Date, bool)> {
-    let charged = charged_exports(all.iter());
+    let charged = charged_exports(all.iter(), today);
     let due: Vec<(Date, bool)> = all
         .iter()
         .filter(|s| invoices::goods_export(s) && !charged.contains(&s.id) && !invoices::export_evidenced(s))
@@ -488,11 +478,50 @@ pub(crate) fn exports_due(all: &[Stored], today: Date) -> Option<(usize, Date, b
     Some((due.len(), first, due.iter().any(|d| d.1)))
 }
 
-/// Exports a debit note charges VAT on after all (Art. 30(9)): an issued debit note of standard-rated lines referring
-/// to them.
-pub(crate) fn charged_exports<'a>(all: impl Iterator<Item = &'a Stored>) -> Vec<Uuid> {
-    all.filter(|n| n.issued() && n.doc.input.lines.iter().any(|l| l.tax_category == "S"))
-        .filter_map(|n| n.doc.input.debit_note.as_ref()?.original_invoice_id)
+/// Only VAT on the exported goods satisfies Art. 30(9). A delivery charge or a partial
+/// reclassification leaves the evidence warning open. Several debit notes may cover one supply.
+pub(crate) fn charged_exports<'a>(
+    all: impl Iterator<Item = &'a Stored> + Clone,
+    on: Date,
+) -> std::collections::HashSet<Uuid> {
+    let mut notes: BTreeMap<Uuid, Vec<&Stored>> = BTreeMap::new();
+    for n in all.clone().filter(|n| n.issued() && n.doc.input.debit_note.is_some()) {
+        if let Some(id) = n.doc.input.debit_note.as_ref().and_then(|d| d.original_invoice_id)
+            && crate::filings::tax_date(n).is_some_and(|d| d <= on)
+        {
+            notes.entry(id).or_default().push(n);
+        }
+    }
+    all.filter(|s| invoices::goods_export(s))
+        .filter_map(|sale| {
+            let debits = notes.get(&sale.id)?;
+            let mut remaining = BTreeMap::new();
+            let mut count = |s: &Stored, category: &str, sign: Decimal| {
+                let t = s.doc.totals();
+                let input = &s.doc.input;
+                let pairs = input.lines.iter().zip(&t.lines).filter(|(l, _)| l.tax_category == category);
+                let net: Decimal = pairs.clone().map(|(_, lt)| lt.net).sum();
+                let Some(b) = t.breakdown.iter().find(|b| b.category == category && net > Decimal::ZERO) else {
+                    return;
+                };
+                // Give goods their share of document discounts. Extra charges on a debit
+                // note cannot make up a shortfall in the taxable value of the goods.
+                let base = if sign < Decimal::ZERO { b.taxable.min(net) } else { b.taxable };
+                for (line, lt) in pairs.filter(|(l, _)| l.item_type != "S") {
+                    let manual = line.item_id.is_none().then(|| (line.hs_code.clone(), v::fold(&line.description)));
+                    let key = (line.item_id, manual, line.unit_code.clone());
+                    let (qty, value) = remaining.entry(key).or_insert((Decimal::ZERO, Decimal::ZERO));
+                    *qty += sign * line.quantity;
+                    *value += sign * round2(lt.net * base / net * s.doc.fx());
+                }
+            };
+            count(sale, "Z", Decimal::ONE);
+            for debit in debits {
+                count(debit, "S", -Decimal::ONE);
+            }
+            (!remaining.is_empty() && remaining.values().all(|(q, v)| *q <= Decimal::ZERO && *v <= Decimal::ZERO))
+                .then_some(sale.id)
+        })
         .collect()
 }
 
@@ -500,80 +529,137 @@ pub(crate) fn charged_exports<'a>(all: impl Iterator<Item = &'a Stored>) -> Vec<
 // Profit margin scheme (Executive Regulation Art. 29(5)-(6))
 // ---------------------------------------------------------------------------
 
-/// Sets the purchase price of each margin-scheme line linked to its purchases (`Line::margin_sources`): the cost of
-/// the goods bought for the scheme (`margin_goods`) and of the costs of buying them whose input tax was not recovered
-/// (Art. 29(5), as amended by Cabinet Decision 149/2026), per unit in the document's currency. A cost whose VAT was
-/// recovered is refused. Lines without links keep the price typed (documents before links existed).
-pub(crate) async fn margin_prices(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
-    // The purchases' costs become the sale's purchase price: a member who cannot see purchases cannot link them.
-    if s.doc.input.lines.iter().any(|l| !l.margin_sources.is_empty()) {
-        ctx.need(crate::access::Area::Purchases, false)?;
-    }
-    let fx = s.doc.fx();
-    let mut e = Errors::default();
-    for (i, l) in s.doc.input.lines.iter_mut().enumerate().filter(|(_, l)| !l.margin_sources.is_empty()) {
-        let field = format!("lines.{i}.margin_sources");
-        let (mut cost, mut goods) = (Decimal::ZERO, false);
+/// Round cumulative shares so the cost of a lot is used exactly once, including its last fil.
+fn shares(total: Decimal, weights: &[Decimal]) -> Vec<Decimal> {
+    let sum: Decimal = weights.iter().sum();
+    let mut cumulative = Decimal::ZERO;
+    let mut used = Decimal::ZERO;
+    weights
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            cumulative += *w;
+            let fraction =
+                if sum.is_zero() { Decimal::from(i + 1) / Decimal::from(weights.len()) } else { cumulative / sum };
+            let target = round2(total * fraction);
+            let x = target - used;
+            used = target;
+            x
+        })
+        .collect()
+}
+
+/// Each purchase is one lot. A lot named on several sale lines is split by their unit counts.
+fn margin_costs(s: &Stored, costs: &BTreeMap<Uuid, Decimal>) -> Vec<BTreeMap<Uuid, Decimal>> {
+    let mut rows = vec![BTreeMap::new(); s.doc.input.lines.len()];
+    let mut linked: BTreeMap<Uuid, Vec<usize>> = BTreeMap::new();
+    for (i, l) in s.doc.input.lines.iter().enumerate() {
         for id in &l.margin_sources {
-            let Ok(x) = crate::expenses::load_one(st, ctx, *id).await else {
-                e.add(field.clone(), "invalid");
-                continue;
-            };
-            let d = &x.data;
-            if d.reversal.is_some() || d.credit_note || x.approval.is_some() {
-                e.add(field.clone(), "invalid");
-            } else if d.parts().iter().all(|p| p.treatment == "margin_goods") {
-                (cost, goods) = (cost + d.totals().net_aed, true);
-            } else if !d.claimable_vat_aed().is_zero() {
-                e.add(field.clone(), "input_tax_recovered");
-            } else {
-                cost += d.totals().total_aed;
-            }
+            linked.entry(*id).or_default().push(i);
         }
-        if !goods {
-            e.add(field, "no_purchase");
-        } else if !l.quantity.is_zero() && !fx.is_zero() {
-            l.purchase_price = Some((cost / fx / l.quantity).round_dp(4));
+    }
+    for (id, lines) in linked {
+        let Some(cost) = costs.get(&id) else { continue };
+        let quantities: Vec<_> = lines.iter().map(|&i| s.doc.input.lines[i].quantity).collect();
+        for (i, share) in lines.into_iter().zip(shares(*cost, &quantities)) {
+            rows[i].insert(id, share);
+        }
+    }
+    rows
+}
+
+/// Lock in purchase order before pricing or checking prior sales. The expense has no unit count
+/// of its own, so the complete lot must be sold together. A price adjustment is not a return.
+pub(crate) async fn margin_prices(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+    let mut ids = BTreeMap::new();
+    for (i, l) in s.doc.input.lines.iter().enumerate() {
+        for id in &l.margin_sources {
+            ids.entry(*id).or_insert(i);
+        }
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    ctx.need(crate::access::Area::Purchases, false)?;
+    let sale_day = crate::filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+    let mut costs = BTreeMap::new();
+    let mut goods = Vec::new();
+    let mut e = Errors::default();
+    let fx = s.doc.fx();
+    for (id, i) in &ids {
+        let field = format!("lines.{i}.margin_sources");
+        let x = match crate::expenses::load_locked(tx, ctx, *id, false).await {
+            Err(AppError::Api { code: "not_found", .. }) => {
+                e.add(field, "invalid");
+                continue;
+            }
+            result => result?,
+        };
+        let d = &x.data;
+        let cost = if d.reversal.is_some() || d.credit_note || x.approval.is_some() {
+            e.add(field, "invalid");
+            continue;
+        } else if d.parts().iter().all(|p| p.treatment == "margin_goods") {
+            goods.push(*id);
+            d.totals().net_aed
+        } else if d.claims_input_tax() && d.cash_value_aed(Some(sale_day)) <= crate::expenses::CASH_LIMIT {
+            e.add(field, "input_tax_recovered");
+            continue;
+        } else {
+            d.totals().total_aed
+        };
+        costs.insert(*id, round2(cost / fx));
+    }
+    e.finish()?;
+    let all = invoices::load_kinds(&mut *tx, ctx, false).await?;
+    let mut e = Errors::default();
+    let rows = margin_costs(s, &costs);
+    let changes = invoices::credits::margin_changes(&all, sale_day);
+    for o in all.iter().filter(|o| o.issued() && o.kind == "invoice" && o.id != s.id && o.doc.input.margin()) {
+        let Some(i) = o.doc.input.lines.iter().flat_map(|l| &l.margin_sources).find_map(|id| ids.get(id)) else {
+            continue;
+        };
+        let still_sold = o.doc.input.lines.iter().enumerate().any(|(index, l)| {
+            l.margin_sources.iter().any(|id| ids.contains_key(id))
+                && changes.get(&(o.id, index)).is_none_or(|c| c.qty < l.quantity)
+        });
+        if still_sold {
+            e.add(format!("lines.{i}.margin_sources"), "already_sold");
+        }
+    }
+    for (i, (l, row)) in s.doc.input.lines.iter_mut().zip(rows).enumerate() {
+        if l.margin_sources.is_empty() {
+            continue;
+        }
+        if !row.keys().any(|id| goods.contains(id)) {
+            e.add(format!("lines.{i}.margin_sources"), "no_purchase");
+        } else if !l.quantity.is_zero() {
+            let cost: Decimal = row.values().sum();
+            l.margin_cost = Some(cost);
+            l.purchase_price = Some((cost / l.quantity).round_dp(4));
         }
     }
     e.finish()
 }
 
-/// In the issuing transaction: the linked purchases are locked, then none may back a sale already issued, unless that
-/// sale's goods came back with a credit note (two invoices issuing at once wait for each other here).
-pub(crate) async fn margin_unique(
-    st: &AppState,
-    ctx: &CompanyCtx,
+/// Called after an update has locked the purchase, before it commits. Issue takes
+/// the same row lock before pricing the sale. Never rewrite a stock book source.
+pub(crate) async fn ensure_margin_source_kept(
     tx: &mut sqlx::PgConnection,
-    s: &Stored,
+    ctx: &CompanyCtx,
+    id: Uuid,
 ) -> AppResult<()> {
-    let ids: Vec<Uuid> = s.doc.input.lines.iter().flat_map(|l| l.margin_sources.iter().copied()).collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    crate::expenses::lock_rows(&mut *tx, ctx, &ids).await?;
-    let all = invoices::load_all(st, ctx).await?;
-    let returned: Vec<Uuid> = all
+    let used = invoices::load_kinds(&mut *tx, ctx, false)
+        .await?
         .iter()
-        .filter(|n| n.issued() && invoices::goods_move(&n.kind, &n.doc.input) && n.kind == "credit_note")
-        .filter_map(|n| n.doc.input.credit_note.as_ref()?.original_invoice_id)
-        .collect();
-    let sold = |id: &Uuid| {
-        all.iter().any(|o| {
-            o.issued()
-                && o.id != s.id
-                && o.kind == "invoice"
-                && !returned.contains(&o.id)
-                && o.doc.input.lines.iter().any(|l| l.margin_sources.contains(id))
-        })
-    };
-    let mut e = Errors::default();
-    for (i, l) in s.doc.input.lines.iter().enumerate() {
-        if l.margin_sources.iter().any(sold) {
-            e.add(format!("lines.{i}.margin_sources"), "already_sold");
-        }
+        .any(|s| s.issued() && s.doc.input.lines.iter().any(|l| l.margin_sources.contains(&id)));
+    if used {
+        return Err(AppError::conflict(
+            "margin_source_used",
+            "An issued margin sale uses this purchase. Correct the sale and the purchase with linked notes.",
+        ));
     }
-    e.finish()
+    Ok(())
 }
 
 /// The invoice the company issues itself for goods bought for the scheme from a person who is not registered
@@ -705,6 +791,7 @@ const COLUMNS: &[(&str, &str)] = &[
     ("bought", "Bought on"),
     ("supplier", "Seller"),
     ("goods", "Goods"),
+    ("quantity", "Quantity"),
     ("cost_aed", "Purchase price (AED)"),
     ("sold", "Sold on"),
     ("price_aed", "Selling price (AED)"),
@@ -755,7 +842,7 @@ async fn register(
             (&["date", "event", "invoice", "customer", "amount_aed", "vat_aed", "notified_on"], rows)
         }
         "exports" => {
-            let charged = charged_exports(all.iter());
+            let charged = charged_exports(all.iter(), today.min(to));
             let mut rows = Vec::new();
             for s in all.iter().filter(|s| invoices::goods_export(s) && within(crate::filings::tax_date(s))) {
                 let ev = s.doc.export_evidence.clone().unwrap_or_default();
@@ -800,7 +887,18 @@ async fn register(
             (keys, rows)
         }
         "margin" => (
-            &["bought", "supplier", "goods", "cost_aed", "sold", "invoice", "price_aed", "margin_vat_aed", "status"],
+            &[
+                "bought",
+                "supplier",
+                "goods",
+                "cost_aed",
+                "sold",
+                "invoice",
+                "price_aed",
+                "margin_vat_aed",
+                "status",
+                "quantity",
+            ],
             margin_book(&st, &ctx, &all, to).await?,
         ),
         "tax_free" => {
@@ -847,60 +945,146 @@ async fn register(
 async fn margin_book(st: &AppState, ctx: &CompanyCtx, all: &[Stored], to: Date) -> AppResult<Vec<Vec<String>>> {
     let purchases = crate::expenses::load_range(st, ctx, None, Some(to)).await?;
     let mut rows = Vec::new();
-    let sales: Vec<(&Stored, usize)> = all
-        .iter()
-        .filter(|s| s.issued() && s.kind == "invoice" && s.doc.input.margin())
-        .flat_map(|s| (0..s.doc.input.lines.len()).map(move |i| (s, i)))
-        .collect();
-    let line_vat = |s: &Stored, i: usize| s.doc.totals().lines.get(i).map(|t| t.margin_vat_aed).unwrap_or_default();
-    let price = |s: &Stored, i: usize| s.doc.totals().lines.get(i).map(|t| t.net_aed).unwrap_or_default();
+    let mut goods = BTreeMap::new();
+    let mut costs = BTreeMap::new();
     for p in purchases.iter().filter(|p| p.data.reversal.is_none() && !p.data.credit_note) {
-        if !p.data.parts().iter().all(|x| x.treatment == "margin_goods") {
-            continue;
+        let t = p.data.totals();
+        if p.data.parts().iter().all(|l| l.treatment == "margin_goods") {
+            goods.insert(p.id, p);
+            costs.insert(p.id, t.net_aed);
+        } else {
+            costs.insert(p.id, t.total_aed);
         }
-        let sale = sales.iter().find(|(s, i)| s.doc.input.lines[*i].margin_sources.contains(&p.id));
-        let costs: Decimal = sale
-            .map(|(s, i)| {
-                s.doc.input.lines[*i].margin_sources.iter().filter(|c| **c != p.id).copied().collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|c| purchases.iter().find(|x| x.id == *c))
-            .map(|x| x.data.totals().total_aed)
-            .sum();
-        let mut row = vec![
-            p.data.date.clone(),
-            p.data.supplier_name.clone(),
-            p.data.description.clone(),
-            (p.data.totals().net_aed + costs).to_string(),
-        ];
-        row.extend(match sale {
-            Some((s, i)) => vec![
-                crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default(),
-                s.number.clone().unwrap_or_default(),
-                price(s, *i).to_string(),
-                line_vat(s, *i).to_string(),
-                "sold".into(),
-            ],
-            None => vec![String::new(), String::new(), String::new(), String::new(), "on_hand".into()],
-        });
-        rows.push(row);
     }
-    for (s, i) in sales.iter().filter(|(s, i)| s.doc.input.lines[*i].margin_sources.is_empty()) {
-        let l = &s.doc.input.lines[*i];
-        let typed = round2(l.quantity * l.purchase_price.unwrap_or_default() * s.doc.fx());
+    #[derive(Default)]
+    struct Position {
+        sold: Decimal,
+        held: Decimal,
+        sold_cost: Decimal,
+        held_cost: Decimal,
+        price: Decimal,
+        vat: Decimal,
+    }
+    let changes = invoices::credits::margin_changes(all, to);
+    // A purchase has no unit count before it is linked. A later resale
+    // replaces the quantity previously returned to stock.
+    let mut on_hand: BTreeMap<_, _> = goods.keys().map(|id| (*id, (costs[id], None))).collect();
+    let mut sales: Vec<_> = all
+        .iter()
+        .filter(|s| {
+            s.issued()
+                && s.kind == "invoice"
+                && s.doc.input.margin()
+                && crate::filings::tax_date(s).is_some_and(|d| d <= to)
+        })
+        .collect();
+    sales.sort_by_key(|s| (crate::filings::tax_date(s), &s.doc.issued_at, s.id));
+    for s in sales {
+        let sold = crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default();
+        let invoice = s.number.clone().unwrap_or_default();
+        let mut totals: BTreeMap<Uuid, Position> = BTreeMap::new();
+        let by_line = margin_costs(s, &costs);
+        for (index, ((l, t), portions)) in s.doc.input.lines.iter().zip(s.doc.totals().lines).zip(by_line).enumerate() {
+            if l.quantity <= Decimal::ZERO {
+                continue;
+            }
+            let change = changes.get(&(s.id, index)).copied().unwrap_or_default();
+            let held = change.qty.min(l.quantity);
+            let qty = l.quantity - held;
+            let share = held / l.quantity;
+            let net = (t.net_aed - change.price_aed).max(Decimal::ZERO);
+            let tax = (t.margin_vat_aed - change.vat_aed).max(Decimal::ZERO);
+            if l.margin_sources.is_empty() {
+                let typed = round2(l.quantity * l.purchase_price.unwrap_or_default() * s.doc.fx());
+                let back = round2(typed * share);
+                if qty > Decimal::ZERO {
+                    rows.push(vec![
+                        String::new(),
+                        String::new(),
+                        l.description.clone(),
+                        (typed - back).to_string(),
+                        sold.clone(),
+                        invoice.clone(),
+                        net.to_string(),
+                        tax.to_string(),
+                        "typed".into(),
+                        qty.normalize().to_string(),
+                    ]);
+                }
+                if held > Decimal::ZERO {
+                    rows.push(vec![
+                        String::new(),
+                        String::new(),
+                        l.description.clone(),
+                        back.to_string(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        "on_hand".into(),
+                        held.normalize().to_string(),
+                    ]);
+                }
+                continue;
+            }
+            // Only goods appear as rows. Share the fees, proceeds and VAT by purchase cost.
+            let ids: Vec<_> = portions.keys().filter(|id| goods.contains_key(id)).copied().collect();
+            let weights: Vec<_> = ids.iter().map(|id| portions[id]).collect();
+            let fees = portions.iter().filter(|(id, _)| !goods.contains_key(id)).map(|(_, x)| *x).sum();
+            let extra = shares(fees, &weights);
+            let prices = shares(net, &weights);
+            let vat = shares(tax, &weights);
+            for (i, id) in ids.into_iter().enumerate() {
+                let row = totals.entry(id).or_default();
+                let cost = weights[i] + extra[i];
+                let back = round2(cost * share);
+                row.sold += qty;
+                row.held += held;
+                row.sold_cost += cost - back;
+                row.held_cost += back;
+                row.price += prices[i];
+                row.vat += vat[i];
+            }
+        }
+        for (id, row) in totals {
+            let p = &goods[&id].data;
+            if row.held > Decimal::ZERO {
+                on_hand.insert(id, (row.held_cost, Some(row.held)));
+            } else {
+                on_hand.remove(&id);
+            }
+            if row.sold > Decimal::ZERO {
+                rows.push(vec![
+                    p.date.clone(),
+                    p.supplier_name.clone(),
+                    p.description.clone(),
+                    row.sold_cost.to_string(),
+                    sold.clone(),
+                    invoice.clone(),
+                    row.price.to_string(),
+                    row.vat.to_string(),
+                    "sold".into(),
+                    row.sold.normalize().to_string(),
+                ]);
+            }
+        }
+    }
+    for (id, (cost, qty)) in on_hand {
+        let p = &goods[&id].data;
         rows.push(vec![
+            p.date.clone(),
+            p.supplier_name.clone(),
+            p.description.clone(),
+            cost.to_string(),
             String::new(),
             String::new(),
-            l.description.clone(),
-            typed.to_string(),
-            crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default(),
-            s.number.clone().unwrap_or_default(),
-            price(s, *i).to_string(),
-            line_vat(s, *i).to_string(),
-            "typed".into(),
+            String::new(),
+            String::new(),
+            "on_hand".into(),
+            qty.map(|q| q.normalize().to_string()).unwrap_or_default(),
         ]);
     }
+    rows.sort();
     Ok(rows)
 }
 

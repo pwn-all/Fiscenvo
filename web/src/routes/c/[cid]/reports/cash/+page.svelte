@@ -25,7 +25,7 @@
 		currency: string;
 		/** How it was paid, as the server's evidence text (`paid`, for files) has it. */
 		how:
-			| { payments: { date: string; method: string; amount: string; reference?: string | null; account?: string | null }[]; open: string; intended?: string | null }
+			| { payments: { date: string; method: string; amount: string; cash_funded?: boolean; reference?: string | null; account?: string | null }[]; open: string; intended?: string | null }
 			| { method: string; in_cash?: boolean; paid_at?: string | null; account?: string | null };
 		status: '' | 'cash' | 'part_cash' | 'over_limit';
 	};
@@ -146,7 +146,7 @@
 											<td class="small paid">
 												{#if 'payments' in r.how}
 													{#each r.how.payments as p, i (i)}
-														<span class="block">{date(p.date)} · {tc('pay.method', p.method)} · {money(p.amount, r.currency)}{#if p.reference}{' · '}<bdi>{p.reference}</bdi>{/if}{#if p.account}{' · '}<bdi>{p.account}</bdi>{/if}</span>
+														<span class="block">{date(p.date)} · {tc('pay.method', p.method)}{#if p.cash_funded} ({t('pay.method.cash')}){/if} · {money(p.amount, r.currency)}{#if p.reference}{' · '}<bdi>{p.reference}</bdi>{/if}{#if p.account}{' · '}<bdi>{p.account}</bdi>{/if}</span>
 													{/each}
 													{#if Number(r.how.open) > 0}
 														<span class="block muted">{t('cash.open', { amount: money(r.how.open, r.currency) })}{#if r.how.intended}{' · '}{tc('pay.method', r.how.intended)}{/if}</span>

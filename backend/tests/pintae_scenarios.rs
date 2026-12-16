@@ -951,6 +951,7 @@ async fn payment_means_and_code_lists() {
     // A summary invoice is a VAT document (ibr-157-ae): refused when every line is exempt, before it is numbered.
     let mut summary = invoice(&oasis, "2027-01-31", "00010000", goods("100", "E"));
     (summary["period_start"], summary["period_end"]) = (json!("2027-01-01"), json!("2027-01-31"));
+    summary["supply_date"] = summary["period_end"].clone();
     let summary = draft(&mut ceo, &base, summary).await;
     assert_eq!(refused(&mut ceo, &base, &summary).await["transaction_flags"], "not_for_out_of_scope");
     let next = draft(&mut ceo, &base, invoice(&oasis, "2027-01-31", "00000000", work("1"))).await;
@@ -1504,6 +1505,12 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
         .ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": cn_xml.replace("SBCN-00001", "SBCN-00009") })))
         .await;
     assert_eq!(again["blocking"], json!(["self_billing_agreement_missing"]), "{again}");
+    // The buyer already credited one quarter. Refuse a full second credit, then credit half.
+    let (status, err) = ceo.call("POST", &format!("{copper}/invoices/{own_id}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_original")));
+    let mut own = ceo.ok("GET", &format!("{copper}/invoices/{own_id}"), None).await;
+    own["lines"][0]["quantity"] = json!("0.50");
+    ceo.ok("PUT", &format!("{copper}/invoices/{own_id}"), Some(own)).await;
     let issued = ceo.ok("POST", &format!("{copper}/invoices/{own_id}/issue"), None).await;
     assert_eq!(issued["credit_note"]["original_number"], "SB-00001", "{issued}");
     // A buyer's credit note naming the sale without its date (optional in IBG-03), booked with a reason: the sale's date.
@@ -1970,7 +1977,7 @@ async fn self_billing_identifies_each_customer_in_a_vat_group() {
 async fn continuous_supplies_state_frequency_period_and_contract() {
     let Some((_app, mut ceo, base)) = company("continuous").await else { return };
     let oasis = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
-    let mut summary = invoice(&oasis, &gst_day(0), "00010000", work("100"));
+    let mut summary = invoice(&oasis, "2027-01-31", "00010000", work("100"));
     (summary["period_start"], summary["period_end"]) = (json!("2027-01-01"), json!("2027-02-05"));
     let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(summary.clone())).await;
     assert_eq!(
@@ -1978,6 +1985,7 @@ async fn continuous_supplies_state_frequency_period_and_contract() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("not_same_month"))
     );
     summary["period_end"] = json!("2027-01-31");
+    summary["supply_date"] = summary["period_end"].clone();
     ceo.ok("POST", &format!("{base}/invoices"), Some(summary)).await;
 
     let mut retainer = invoice(&oasis, &gst_day(0), "00001000", work("5000"));

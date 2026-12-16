@@ -755,22 +755,26 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
     assert_eq!(e["lines"].as_array().map(Vec::len), Some(2), "{e}");
     assert_eq!(e["totals"]["total_aed"], "3050.00", "the payable: 3,000 and the supplier's 50 of VAT");
     let jan = ceo.ok("GET", &format!("{buyer}/filings/vat/2027-01-01"), None).await;
-    assert_eq!(box_of(&jan, "9"), ("0.00".into(), "0.00".into()), "never in January");
+    // The gold is self-assessed on supply in January. Neither input can be recovered until receipt.
+    assert_eq!(box_of(&jan, "3"), ("2000.00".into(), "100.00".into()));
+    assert_eq!(box_of(&jan, "9"), ("0.00".into(), "0.00".into()));
+    assert_eq!(box_of(&jan, "10"), ("0.00".into(), "0.00".into()));
     let march = ceo.ok("GET", &format!("{buyer}/filings/vat/2027-03-01"), None).await;
     assert_eq!(box_of(&march, "9"), ("1000.00".into(), "50.00".into()));
-    assert_eq!(box_of(&march, "3"), ("2000.00".into(), "100.00".into()));
+    assert_eq!(box_of(&march, "3"), ("0.00".into(), "0.00".into()));
     assert_eq!(box_of(&march, "10"), ("2000.00".into(), "100.00".into()));
-    // The FTA Audit File lists the bill line by line (LineNo 1 and 2), under the supplier's date.
-    let faf = ceo.ok("GET", &format!("{buyer}/faf?from=2027-03-01&to=2027-03-31"), None).await;
+    // Each line appears once, with its original number and the supplier's date.
     let number = format!(",{},", e["document_number"].as_str().unwrap());
-    let content = faf["content"].as_str().unwrap();
-    let rows: Vec<&str> = content.lines().filter(|l| l.contains(&number) && l.contains(",20-01-2027,")).collect();
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert!(
-        rows[0].contains(",20-01-2027,") && rows[0].contains(",1,") && rows[0].contains(",1000.00,50.00,SR,"),
-        "{rows:?}"
-    );
-    assert!(rows[1].contains(",2,") && rows[1].contains(",2000.00,100.00,RC,"), "{rows:?}");
+    for (month, line, figures) in [("01", ",2,", ",2000.00,100.00,RC,"), ("03", ",1,", ",1000.00,50.00,SR,")] {
+        let path = format!("{buyer}/faf?from=2027-{month}-01&to=2027-{month}-31");
+        let faf = ceo.ok("GET", &path, None).await;
+        assert_eq!(faf["summary"]["ok"], true, "{}", faf["summary"]);
+        assert_eq!(faf["summary"]["vat_accounts"]["ok"], true, "{}", faf["summary"]);
+        let content = faf["content"].as_str().unwrap().split("PurcDataEnd").next().unwrap();
+        let rows: Vec<_> = content.lines().filter(|l| l.contains(&number)).collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains(",20-01-2027,") && rows[0].contains(line) && rows[0].contains(figures), "{rows:?}");
+    }
 
     // A supplier credit note dated 31 October 2026, received 2 November, after October was filed: it keeps its date
     // and reduces November's input tax.

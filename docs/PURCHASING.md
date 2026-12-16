@@ -56,8 +56,11 @@ the order is billed (turned into a purchase).
     Regulation Art. 61). For foreign-currency reverse charge, Fiscenvo keeps 5% of the net to
     four decimals until conversion and rounds the AED tax per line, including purchases from a
     bank statement and [expense claims](EXPENSE-CLAIMS.md#imported-services-and-goods).
-  - a foreign supplier's S and AE lines are reverse charge, with VAT self-assessed at 5%; its zero-rated, exempt
-    and out-of-scope lines carry none. A domestic AE line is reverse charge too;
+  - for a foreign supplier's S and AE lines, catalogue goods default to imports declared to UAE Customs (box 6).
+    Services and non-catalogue lines default to box 3. Confirm each taxable line's customs treatment on conversion.
+    Use `not_declared` for goods outside the declaration. Declared goods accept the [import value](TAX-FILING.md#imported-goods)
+    and can instead be paid at customs or suspended. The FTA VAT Returns User Guide explains boxes 3, 6 and 10.
+    A domestic AE line uses reverse charge. Zero-rated, exempt and out-of-scope lines carry no VAT.
   - the duplicate check of manual entry applies (FTA checklist 2.17): a supplier invoice number already
     recorded for the supplier answers `409 duplicate` (the message names the purchase) unless the request says
     `allow_duplicate: true` after the user confirmed it;
@@ -212,7 +215,7 @@ or folder resets the read position. Each message and its read position are saved
 | GET | `/api/companies/:cid/purchase-orders/:id/pdf` | viewer | `application/pdf` copy of the order |
 | POST | `/api/companies/:cid/purchase-orders/:id/mark-sent` | accountant | Draft → sent without email |
 | POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
-| POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price? }] }` → `{ purchase_order, expense }` |
+| POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, supply_date?, permit_no?, customs?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price?, customs?, import_value? }] }` → `{ purchase_order, expense }` |
 | POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | An order whose rest will not come (partly billed, or billed in full with goods still to arrive): billed, `closed_at` set, receives no more |
 | POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at }`: releases a bill held by matching |
 | POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/reject` | admin | `{ comment, updated_at }`: keeps it held |
@@ -256,6 +259,10 @@ single line sent is stored as the header: one-line purchases post and report exa
   purchase with a line per row (`POST /import/expenses`, as other apps export bills; a row repeated as it was is
   the document twice, which the duplicate rule flags), its accounts checked against the chart as in the form (a
   restored backup too); the AI reader proposes lines when a document mixes treatments.
+  On an import, put supplier cost in `net_amount` and the Art. 35 VAT base in `import_value` for
+  each line. Map `supplier_country`, `treatment` (`import_goods`), `customs`, `permit_no` and
+  `supply_date` for the declaration. Give reverse-charge VAT in its own `vat_amount` column even
+  if zero. A supplier total does not include that tax.
 - **Limits:** capitalisation is per document (one fixed asset per purchase: a bill with an asset and running costs
   is entered as two purchases); a customs release is one line; employee-benefit exceptions are set on a one-line
   purchase in the form (the API takes them per line); landed costs and stock clearing take the first line's account.

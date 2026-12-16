@@ -38,8 +38,9 @@ and the period.
 
 **Expected result.** Every item is captured with its treatment and lands in the right box of the VAT 201
 return. Q4 2026 of the evidence set: box 1b 6,500.00 / VAT 325.00; box 3 367.25 / 18.36; box 4
-9,922.50; box 5 60,000.00; box 6 20,400.00 / 1,020.00; box 9 3,000.00 / 150.00; box 10 20,767.25 /
-1,038.36; payable (box 14) 175.00.
+9,922.50; box 5 60,000.00; box 6 20,900.00 / 1,045.00; box 9 3,000.00 / 150.00; box 10 21,267.25 /
+1,063.36; payable (box 14) 175.00. RPB-2026-41 has a supplier net of 400.00 and import Excise of
+500.00. Its Art. 35 VAT base is 900.00 and its self-assessed VAT is 45.00.
 
 | No. | Data element (verbatim) | In Fiscenvo | Evidence (Q4 2026) | VAT 201 box |
 | --- | ----------------------- | ----------- | ------------------ | ----------- |

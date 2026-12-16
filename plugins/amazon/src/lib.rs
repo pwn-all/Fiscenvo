@@ -110,7 +110,7 @@ fn parse(v: &Value) -> Result<Order, String> {
     };
     // shortcut: Amazon.ae delivers in the UAE, so no export is assumed; telling exports apart needs the
     // RECIPIENT data, behind a restricted (PII) role.
-    Ok(Order { id, label, created, date, action, export: false, lines, paid, follow_ups })
+    Ok(Order { id, label, created, date, action, export: false, delivery_emirate: None, lines, paid, follow_ups })
 }
 
 /// Where the next search starts and the page in progress.

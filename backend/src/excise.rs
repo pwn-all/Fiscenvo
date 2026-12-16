@@ -1878,52 +1878,7 @@ pub enum Pending<'a> {
     Transfer(&'a inventory::TransferDoc),
 }
 
-/// Units of each item that need stamps: every unit released from a designated zone or sold in the UAE
-/// from a duty-paid location, counted once. Releases by transfer (`t`) and UAE sales from duty-paid
-/// locations (`s`) are mostly the same units, so the larger of the two counts.
-// shortcut: counted per item, not per batch; check per batch (`Valuation::places`) if the FTA asks for it per pack.
-fn stamps_needed(b: &Books, pending: Option<&Pending>) -> HashMap<Uuid, Decimal> {
-    let main = b.main();
-    let (mut zone_sales, mut t, mut s): (HashMap<Uuid, Decimal>, HashMap<Uuid, Decimal>, HashMap<Uuid, Decimal>) =
-        Default::default();
-    let mut sale = |doc: &Stored| {
-        if destination(b, doc).is_some() || !moves_goods(doc) {
-            return;
-        }
-        let sign = if doc.kind == "credit_note" { -Decimal::ONE } else { Decimal::ONE };
-        let target = if b.zone(doc.doc.input.location_id.unwrap_or(main)).is_some() { &mut zone_sales } else { &mut s };
-        for l in &doc.doc.input.lines {
-            if let Some(id) = l.item_id {
-                *target.entry(id).or_default() += sign * l.quantity;
-            }
-        }
-    };
-    for doc in &b.invoices {
-        sale(doc);
-    }
-    if let Some(Pending::Invoice(doc)) = pending {
-        sale(doc);
-    }
-    let sent = b.transfers.iter().filter(|x| x.status == "sent" || x.status == "received").map(|x| &x.doc);
-    let extra = match pending {
-        Some(Pending::Transfer(d)) => Some(*d),
-        _ => None,
-    };
-    for d in sent.chain(extra) {
-        if b.zone(d.input.from_location_id).is_some() && b.zone(d.input.to_location_id).is_none() {
-            for l in &d.input.lines {
-                *t.entry(l.item_id).or_default() += l.quantity;
-            }
-        }
-    }
-    b.items
-        .keys()
-        .map(|id| {
-            let get = |m: &HashMap<Uuid, Decimal>| m.get(id).copied().unwrap_or_default();
-            (*id, get(&zone_sales) + get(&t).max(get(&s)))
-        })
-        .collect()
-}
+mod stamps;
 
 /// The stamp rule (docs/EXCISE.md "Digital tax stamps"): goods that need stamps are released or sold
 /// only while the stamps recorded for the item cover every unit put on the market, unless an owner or
@@ -1957,21 +1912,12 @@ pub async fn check_stamps(
         return Ok(());
     }
     let Some(b) = Books::load(st, ctx, true).await? else { return Ok(()) };
-    let needed = stamps_needed(&b, Some(&pending));
-    // A document that puts no more units on the market (an export, a return, a move between zones) is
-    // never held up by a shortfall an earlier allowed document left.
-    let before = stamps_needed(&b, None);
-    let mut have: HashMap<Uuid, Decimal> = HashMap::new();
-    for (_, r) in load_ranges(st, ctx).await? {
-        *have.entry(r.item_id).or_default() += r.quantity;
-    }
+    let ranges = load_ranges(st, ctx).await?;
     for i in stamped {
-        let need = needed.get(&i.id).copied().unwrap_or_default();
-        if need <= before.get(&i.id).copied().unwrap_or_default() {
-            continue;
-        }
-        let short = need - have.get(&i.id).copied().unwrap_or_default();
-        if short > Decimal::ZERO {
+        let short = stamps::shortage(&b, i.id, &ranges, Some((source_id, &pending)));
+        // A release covered by its own batch, a return or an export cannot be
+        // held up by a shortfall from an earlier document allowed by an admin.
+        if short > Decimal::ZERO && short > stamps::shortage(&b, i.id, &ranges, None) {
             return Err(AppError::conflict(
                 "stamps_missing",
                 format!(

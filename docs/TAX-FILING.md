@@ -22,7 +22,9 @@ What the app does today:
    EmaraTax's offline template and upload that ([EmaraTax offline template](#emaratax-offline-template)). Export JSON,
    CSV, XLSX or XML in EmaraTax box order, each sealed and naming the
    taxpayer and TRN, the period and the software name and version ([Return files](#return-files)), then *Mark as filed* with the FTA
-   reference number. Marking it filed **locks the period**: nothing dated inside it can be added,
+   reference number. Submit or mark a return filed only after its reporting period has ended. Use the actual
+   filing date, up to today in the UAE. For an individual VAT return covering part of a group membership
+   period, use the end of the days reported. Marking it filed **locks the period**: nothing dated inside it can be added,
    edited or deleted.
 2. **Integrator bridge (prepared).** If you work with an FTA-approved tax integrator, set
    *Settings → Tax & filing → Integrator* to `http`. *Submit* then sends the approved figures to
@@ -30,6 +32,12 @@ What the app does today:
    `Idempotency-Key: <company>:<kind>:<period start>:<approval id>` (each approval is its own submission: a return reopened and approved again is sent as new; approvals stored before this key existed keep `<company>:<kind>:<period start>`). The body is the same JSON as the export. The reply
    `{ "id", "status": "submitted" | "filed" | "rejected", "reference", "message" }` updates the filing.
    The same SSRF protections apply as for e-invoicing endpoints.
+3. **Filing plugin.** An owner or admin can select an enabled integrator with the `tax.file` permission
+   in *Settings → Tax & filing*. Submit the approved return, then confirm the plugin's filing reference
+   against EmaraTax. Disabling the plugin or withdrawing permission removes the submission option.
+   One submission at a time is allowed per return. A concurrent submission receives
+   `409 submission_in_progress`. Plugins receive the same per-approval `idempotency_key`
+   as the HTTP connector and must use it to recognise retries.
 
 ## Return files
 
@@ -240,6 +248,12 @@ charge](#domestic-reverse-charge)).
 
 ### Credit and debit notes: their own period
 
+A newly issued credit note prints the supply value immediately before and after the credit, the difference
+and the VAT on that difference in AED for each linked invoice (Executive Regulation Art. 60(1)(e)).
+Earlier credits reduce the starting value. Payments have no effect on it. For a tax invoice issued
+elsewhere, supply its previous adjusted AED value before VAT. Reprints keep the amounts at issue.
+The supplier's own margin VAT stays private.
+
 A tax credit note's tax is "a reduction of the Output Tax for the Registrant" and "a reduction of the Input
 Tax by the Recipient ... for the Tax Period during which the Tax Credit Note was received" (Federal Decree-Law
 8/2017 Art. 63, as amended by Federal Decree-Law 18/2022); the supplier issues it within 14 days of the event
@@ -251,7 +265,8 @@ increase was identified" (Art. 62(1)). The original supply's period is never reo
 - A sales credit note (and a self-billed one) has no date of supply: one typed in is dropped when the draft
   is saved, and when it is issued. Its tax point is its issue date, so the return, the VAT summary, the FTA
   Audit File (its `InvoiceDate`), the reports and the ledger all put it in the period it is issued. A debit
-  note was already handled the same way.
+  note enters the VAT return, audit file and ledger on the day the increase was identified
+  (`debit_note.event_date`, defaulting to issue). Earlier issued notes keep their booked date.
 - A supplier credit note is a purchase marked *Credit note* with the day it was received (`received_on`): it
   reduces box 9 (or 3, 6 and 10) of the period it was received in (Art. 63(2)), whether its own date's period is
   open, approved or filed.
@@ -300,6 +315,9 @@ day of the six months leaves nothing to reduce; one on the first day after reduc
   in the return covering 1 October. Paying the full bill restores AED 25. For a VAT group, the original group
   percentage applies; a bill from before the company joined keeps what its own return recovered, and the group's
   return takes that back or recovers it again. The annual wash-up still covers all residual input tax for the year.
+  A bill excluded under the cash limit enters the wash-up in the year of release. The calculation
+  compares its final share with the amount allocated at the original period's percentage, including
+  allocations frozen by approval or made by a VAT group.
 - A tax invoice received after the six months already ended is recovered and taken back in the same return.
 - The due date is the bill's (`due_date`; a bill saved to pay later without one is due on the supplier's payment
   terms, else on its date). Payments are every one recorded on the bill: bank lines, payment batches, by hand, and a
@@ -332,12 +350,18 @@ all such supplies in twelve consecutive months (Art. 3), counts as cash "any pay
 any other means that does not enable verification of the transfer of Consideration through a licensed financial
 institution", bans splitting a supply, its consideration, invoices or payments to avoid the threshold, and asks for
 evidence of the method of payment on request (Art. 4). It applies to supplies with a date of supply from 1 January
-2027 (Art. 5).
+2027 (Art. 5). The limit, the rolling twelve months and the cash report use the date of supply, including
+the date on an incoming e-invoice. Where none is given they use the invoice date. The date the invoice
+arrives still determines when the business can first recover input tax.
 
 | Paid, or to be paid, in cash | In Fiscenvo |
 | ----------------------------- | ----------- |
 | A purchase paid when bought | Payment method *Cash* |
-| A bill | Its payments made in cash (method cash, or out of 1000 Cash), and what it still owes when *How will it be paid?* (`intended_payment_method`) is *Cash* |
+| A bill | Its payments made in cash (method cash, or out of 1000 Cash), and what it still owes when *How will it be paid?* (`intended_payment_method`) is *Cash*, including bills whose due date comes from supplier terms |
+| Supplier advance | Applying an advance paid in cash counts as cash on the bill. The ledger clears the advance once. |
+| Supplier credit note | A refund received in cash reverses the input tax on the credit. Set the recoverable share to match the original purchase. |
+| Cash-basis books | Each payment applies the cash limit as of that day. When eligibility changes, that payment adjusts the cost and input VAT on the amount paid to date. |
+| Retention | Withholding and releasing retention leave cash intent unchanged. The actual payment counts when made. |
 | An employee's purchase (an expense claim) | *Paid in cash* on the receipt (`paid_in_cash`), carried into the booked purchase |
 
 **The value and the limit (the app's reading, pending FTA guidance).** The decision compares the supply's *value*, and Decree-Law Art. 34(1) defines the value as "the
@@ -360,14 +384,18 @@ recovered; when the value is above it but the cash share is not, the input tax i
 - **Twelve months (Art. 3(2)).** The decision says neither how the months are counted nor which supplies lose recovery
   once AED 1,000,000 is passed, so nothing is disallowed silently: the error `input_tax_cash_over_aggregate` names the
   supplies of the return whose cash value takes the cash supplies of the twelve consecutive months ending on their date
-  of supply (from the day after the same date a year before, the supply itself included) above AED 1,000,000. It blocks
+  of supply (from the day after the same date a year before, the supply itself included) above AED 1,000,000. A later cash payment on an earlier bill also triggers review in the payment
+  period if any twelve-month window including that supply exceeds the limit. The earlier filing stays as filed.
+  The check blocks
   approval until the checklist item *Cash supplies over AED 1,000,000 in 12 months reviewed* is confirmed with the
   adviser's decision as its note (`cash_aggregate_reviewed`, `422 note: required` without one): set the recoverable
   share of the supplies to 0 where the adviser says so, or keep them and record why.
 - **Splitting (Art. 4(2)).** The warning `cash_split_suspected` lists purchases under the limit paid in cash that, with
   the same supplier's other cash purchases dated 30 days either side, add up to more than AED 100,000.
 - **Evidence (Art. 4(3)).** *Tax → Cash payments* (`GET /reports/cash-purchases`, CSV, XLSX or PDF) lists the
-  purchases of a range by date of supply, with the value paid in cash, the input tax recovered and how each was paid:
+  purchases of a range by date of supply. Balances, cash status, payment evidence and recovered tax reflect
+  the report end date. Recovery uses the residual VAT allocated in the original return and subsequent changes
+  through that day, including releases and verification deferrals. The report lists
   the bank line or payment batch reference and the account of every payment, the method of a purchase paid when bought,
   what a bill still owes and how it is to be paid; and the cash supplies of the twelve months to its last day against
   AED 1,000,000.
@@ -405,7 +433,7 @@ Art. 72(2), whose records must prove it). Each invoice records that emirate (`em
 - it is frozen on issue: moving a location to another emirate later leaves what it sold where it was;
 - invoices issued before 13 December 2026 have none and count in the company's emirate, as before.
 
-The VAT summary report lists box 1 by emirate too. The FTA Audit File has no column for it (its `Country`
+The VAT summary report applies the same destination rule as box 1 for each supply’s VAT period. The FTA Audit File has no column for it (its `Country`
 column is the destination of exported goods), so it does not carry the emirate; its totals still reconcile
 with box 1 as a whole.
 
@@ -425,7 +453,7 @@ with box 1 as a whole.
 | `input_tax_released` | Deferred input tax whose checks were completed, recovered in this return (information). |
 | `input_tax_adjusted` | Bills whose input tax this return takes back (unpaid six months after the due date, written off by the supplier, paid in cash above the limit after the tax point) or recovers again (paid): in box 9's adjustment column ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments); information). |
 | `input_tax_cash_over_limit` | Purchases of the period whose value paid, or to be paid, in cash is above AED 100,000: their input tax is not recovered (Executive Regulation Art. 54(3); [Cash payments](#cash-payments); error). |
-| `input_tax_cash_over_aggregate` | Purchases whose cash value takes the cash supplies of the twelve months ending on their date above AED 1,000,000 (MD 256/2026 Art. 3(2)): not disallowed by the app, ask your adviser (error; approval waits for the checklist item `cash_aggregate_reviewed`, confirmed with the reason). |
+| `input_tax_cash_over_aggregate` | Cash purchases taking a twelve-month total above AED 1,000,000, including earlier bills paid in cash this period (MD 256/2026 Art. 3(2)): not disallowed by the app, ask your adviser (error; approval waits for the checklist item `cash_aggregate_reviewed`, confirmed with the reason). |
 | `cash_part_paid` | Paid partly in cash: the value is above AED 100,000, the cash share is not; recovered, the adviser decides (warning). |
 | `cash_split_suspected` | Cash purchases from one supplier within 30 days that add up to more than AED 100,000 (MD 256/2026 Art. 4(2); warning). |
 | `expense_without_tax_invoice`, `expense_without_einvoice`, `expense_reverse_charge_undocumented`, `expense_unreadable` | Input tax without its evidence, or purchases that cannot be read: [Evidence of input tax](#evidence-of-input-tax). |
@@ -584,7 +612,12 @@ On an issued invoice (not an advance, a deemed supply or an invoice billed as a 
 In the editable e-commerce split, each row shows its automatic relief beside the manual adjustment.
 Enter only additional adjustments.
 
-Each write-off relieves the document's VAT in proportion (VATP024: 52.50 of a 105.00 invoice relieves 2.50; the
+Every credit note consumes the original invoice's remaining amount by tax category, VAT and returned
+quantities. For several references the original comes first, then the additional invoices in order.
+Unapplying a credit does not restore the VAT. Issuing a credit and writing off a debt lock the same
+invoice, so both operations check the outstanding consideration after all earlier credits.
+
+Each write-off relieves the **remaining** VAT in proportion to the consideration left after credits (VATP024: 52.50 of a 105.00 invoice relieves 2.50; the
 parts are rounded on the running total so they add up to the document's VAT), in the adjustment column of the
 emirate box of the invoice for the write-off's period (`figures.bad_debt_relief`). The ledger moves the amount out of
 1100 Receivables: its net share to 6950 Bad debts (an [account reserved for a role](LEDGER.md#accounts-reserved-for-a-role)),
@@ -626,11 +659,11 @@ otherwise the supply is standard rated and reported in box 1 (Art. 2(4); VATP047
 
 Metal scrap is declared for **each supply** (VATP047): the invoice records the day its declarations were received
 (`rc_declared_on`); a customer declaration naming metal scrap is refused (`per_supply`). Issuing an `AE` line whose
-goods no declaration dated on or before the date of supply covers, or without a verification by then, is refused
+goods no declaration dated before the date of supply covers, or without a verification by then, is refused
 (`422 lines.N.tax_category: rc_conditions_unmet`, `customer.trn_verified_on: required`), unless the company chose to
 be warned instead (*Settings → Tax*, `rc_declarations: warn`): the return then flags it
 (`domestic_reverse_charge_conditions`). The issued invoice keeps the buyer's declarations as they were when it was
-issued. For missing evidence the live check also consults the same customer with the same TRN. Recording
+issued. For missing evidence the live check also consults the same customer with the same TRN. Changing a registered customer's TRN clears its verification and declarations. Recording
 a declaration later can clear the flag when its actual receipt, validity, goods and verification cover the supply.
 Scrap still needs the individual supply's declaration. Filed snapshots stay unchanged. The declarations the company **gives** its own suppliers are kept on the supplier (`rc_declarations_given`,
 Decree-Law Art. 78(1)(j)); all of them are in the customers export and the backup.
@@ -653,7 +686,10 @@ and kept in the record's history. Its deadline is the date of supply plus 90 day
 April), or the extension. Evidence counts when it is complete and the goods left by the deadline: goods that left later
 are taxed all the same (30(9)). The bell reminds from day 60 (and more urgently from day 80) while evidence is missing;
 the return flags exports past their deadline (`export_evidence_missing`) until such evidence is recorded or a debit note
-charges the VAT (*Charge 5%* on the invoice drafts one). The same evidence decides the **excise** deduction of exported
+charges the VAT (*Charge 5%* on the invoice drafts one). The standard-rated goods on issued debit notes
+must cover each exported product's quantity and full value by the check date. For goods entered by hand,
+match the description, HS code and unit. Delivery services and other products do not clear the warning.
+The same evidence decides the **excise** deduction of exported
 excise goods ([EXCISE.md](EXCISE.md)). The export's customs declaration, Incoterms rule and the goods' origin can also be
 printed in the e-invoice ([E-INVOICING.md](E-INVOICING.md)).
 
@@ -685,12 +721,28 @@ goods whose input tax was not recoverable (Executive Regulation Art. 29(4)-(5), 
 149/2026). A margin-scheme line links the purchases its goods were bought with (`margin_sources`): the goods bought for
 the scheme (`margin_goods`) and the costs of buying them with no input tax recovered; issuing sets the purchase price
 from them (a car bought for 40,000 with a 1,000 fee from an agent who is not registered: 41,000; sold for 52,500, VAT
-547.62). A cost whose VAT was recovered is refused (`lines.N.margin_sources: input_tax_recovered`), a link without the
+547.62). The app checks cash payments through the date of sale. A cost whose VAT was recovered is refused (`lines.N.margin_sources: input_tax_recovered`), a link without the
 goods' purchase too (`no_purchase`), and one purchase backs one sale (`already_sold`; free again once the sale's goods
-come back with a credit note). Lines without links keep the price typed.
+come back with a credit note). Each linked purchase represents a whole lot. If several lines of one invoice
+name the same purchase, they share its cost in proportion to the units sold. The app rounds cumulative
+allocations so the cost is counted exactly once. Record separate purchases for lots sold on separate invoices.
+Lines without links keep the price typed. Once issued, a sale protects the goods and costs it used from
+edits, deletion and reversal (`margin_source_used`). Record correcting notes referring to the original
+documents and link any replacement sale to the corrected purchase. The original sale and its evidence stay
+in the stock book.
+
+For a price reduction, keep the line description and item of the original goods. The app calculates the
+reduction in VAT on the remaining positive margin when you issue the credit. Earlier credits count even
+if unapplied. A return also removes the original cost of the units coming back. For example, on a car
+bought for AED 42,000 and sold for AED 52,500, a discount of AED 2,100 reverses AED 100 of the AED 500 VAT.
 
 The **stock book** Art. 29(6)(a) asks for is the register `margin`: every good bought for the scheme with its cost and
-its sale, or on hand, and the sales typed without a link. For goods bought from a person who is not registered, the
+its sale, or on hand, and the sales typed without a link. A combined sale shares its proceeds, VAT and
+incidental costs among the goods in proportion to the allocated purchase costs. Each purchase appears
+once per sale, even when it supplies several lines. The register applies sales, returns and price credits through the end date.
+A partial return splits the cost and quantity between sold and on-hand rows. Only the units still
+sold carry selling price and VAT. Quantity comes from linked sale lines and stays blank for a lot
+that has never sold. For goods bought from a person who is not registered, the
 purchase invoice Art. 29(6)(b) has the buyer issue (its name, address and TRN, the seller's name and address, the date,
 the goods, the consideration and the seller's signature) is printed from the purchase
 (`GET /expenses/:id/margin-purchase-invoice`).
@@ -742,7 +794,8 @@ sees no change: every purchase stays "taxable".
 - For tax years commencing after 1 October 2027 (Cabinet Decision No. 149 of 2026, footnote 39): taxable supplies
   (standard-rated, zero-rated and domestic reverse-charge sales) ÷ all supplies (those plus exempt sales), leaving out
   supplies of capital assets (invoice lines selling a fixed asset, and disposal proceeds recorded in the fixed asset
-  register before sales went on invoices) and reverse-charge receipts, rounded the same way. Out-of-scope sales count
+  register alone) and reverse-charge receipts, rounded the same way. Register-only proceeds appear in the excluded
+  value without reducing other supplies. Out-of-scope sales count
   for nothing, except a line marked *Supply made outside the UAE that would be taxable here* (`would_be_taxable`,
   Decree-Law Art. 54(1)(b): input tax on such supplies is recoverable), which counts as a taxable supply; tax years on
   the input-tax method never read it. The switch follows each tax year's first day. The sales are the return's: profit margin scheme sales
@@ -833,8 +886,8 @@ in the business (58(1)); the tax year of first use is Year 1 (58(3), (14), (17))
 
 | Letter | Meaning | In Fiscenvo |
 | ------ | ------- | ----------- |
-| W | Input tax incurred on the asset in Year 1 (58(4)) | A capitalised purchase's input tax (blocked tax left out); entered for an asset added by hand |
-| X | The percentage recovered in Year 1, after its wash-up (58(5)) | From the purchase's use: taxable 100, exempt 0. Recorded in the register for a purchase used for both (Year 1's final percentage, shown in the first return of Year 2) and for an asset added by hand, so a return never reads Year 1's purchases again |
+| W | Input tax incurred on the asset in Year 1 (58(4)) | Eligible input tax on all capitalised purchase lines at the end of Year 1, including release by bank payment in that year. Enter W for an asset added by hand. |
+| X | The percentage recovered in Year 1, after its wash-up (58(5)) | For directly attributed lines, the share of their combined input tax actually recoverable. For residual use or an asset added by hand, enter the final Year 1 percentage after the wash-up. Payments after Year 1 do not change W or X. |
 | Q | The percentage of recoverable tax for the asset in each later year (58(6)) | From the asset's use that year: taxable 100, exempt or not for business 0, both: the year's final percentage (an approved alternative method's, the actual use when its adjustment applies, else the wash-up percentage) |
 
 The asset keeps its Year 1 use until you record a **change of use** from a year (2 to 10). Each year from Year 2,
@@ -1094,7 +1147,8 @@ exceeded, that year's taxable e-commerce supplies (AED 100,000,000.00 does not c
 Within the window, invoices flagged as e-commerce go to box 1a-1g of their UAE delivery address's emirate; other
 invoices are unchanged. Each emirate's box then shows its two rows as EmaraTax does: e-commerce supplies and other
 standard-rated supplies, each with amount, VAT and adjustment (entered per row), the box being their sum; bad-debt
-relief follows its invoice. The check `delivery_emirate_missing` lists e-commerce invoices without a UAE delivery
+relief follows its invoice. Mark corrections and voluntary disclosure rows for online sales as e-commerce.
+Use separate rows to correct both channels in one emirate. The check `delivery_emirate_missing` lists e-commerce invoices without a UAE delivery
 emirate, which stay in the emirate of the establishment. The return's export and its JSON, CSV, XLSX and XML files
 carry the rows after the boxes (`emirate_split`: `1c_online`, `1c_other`, …).
 
@@ -1108,6 +1162,17 @@ by Decree-Law No. 16 of 2025: no self-invoice), 49 and 50-51; Executive Regulati
 | Declared in the return (reverse charge, default) | A registered importer meeting the conditions of Executive Regulation Art. 48(1) | Box 6 (FTA-prefilled from customs) and box 10 | VAT owed to the FTA (2100) and recovered (1300); the supplier is paid the net | `RC` |
 | Paid at customs | Not registered at import, Art. 48(1) not met, or goods going on to another GCC state (Decree-Law Art. 48(2)): the VAT is paid "before these Goods may be released" (Art. 50(1)) | Box 9 (see below); not box 6 | The VAT is paid with the goods and recovered (1300) | `SR` |
 | Customs suspension or designated zone | Temporary admission, customs warehouse, transit, goods to be re-exported by the same person, or goods brought into a designated zone: "not treated as imported" (Art. 47(1)) | None: VAT must be 0 | Cost only | `OS` |
+
+**When to declare.** For new reverse-charge purchases, enter the date of customs clearance or supply if it differs
+from the invoice date. Under Decree-Law Arts. 25, 48 and 55, boxes 3 and 6 use the supply date even if the purchase
+is received or claimed later. Box 10 uses the recovery date. Both dates are checked against closed periods. The books
+credit 2100 and debit 1310 on the earlier day, clearing suspense as the purchase posts. Existing purchases without a
+separate date keep their recorded tax point. Check earlier returns before correcting a delayed entry.
+
+**Import value.** Enter the VAT base under Decree-Law Art. 35 in the document currency, including insurance,
+freight, customs fees and Excise paid at import, excluding VAT. It defaults to the supplier net. Check the VAT
+amount against the declaration. Each import line can have its own value. The supplier cost and the FAF purchase
+listing use the supplier invoice amount. Enter separately paid costs once in their own records.
 
 **Release.** When goods under a suspension, or from a designated zone, enter the UAE they are imported then
 (Decree-Law Art. 25(4): the date of import under the Customs Legislation). Record the release declaration as another
@@ -1175,8 +1240,10 @@ stateDiagram-v2
   is refused (`409 period_locked`) and nothing is booked into the period after the filing began. Under that lock the
   figures are computed again: when the books changed after approval, marking filed is refused
   (`409 changed_since_approval`) unless the approver confirms that the approved figures were filed on EmaraTax
-  (`accept_changes: true`, recorded in the audit trail); the difference then goes into a later return. A return filed
-  through an integrator is recorded as filed as the FTA has it.
+  (`accept_changes: true`, recorded in the audit trail). The difference then goes into a later return.
+- **Submitting through an integrator** checks the current figures and approval revision before sending.
+  Reopen and approve again if the books changed. If they change while the bridge is answering, a filing
+  receipt stays with the submitted return for an administrator to confirm. The period remains open until then.
 - **AI review (optional).** The configured assistant reads the figures, the checks and an anonymised
   document list. Counterparty names and addresses are removed; amounts, dates, treatments and
   descriptions are sent. It returns findings for the accountant. It never approves or files anything,
@@ -1193,7 +1260,7 @@ stateDiagram-v2
   SHA-256 of the approved figures it sent next to the plugin's reference (`filing.figures_sha256`), and the
   confirmation refuses `409 filing_changed` when the approved figures are no longer those. A `rejected` answer is
   shown too: reopen the return to correct it. An HTTP integrator's answer, from the bridge the admin set up, is
-  applied as before.
+  applied automatically only if the approved figures are still current.
 - **Corrections after filing** go into a later period: up to AED 10,000 net difference in a later return
   ([Corrections of earlier returns](#corrections-of-earlier-returns)), above that a [voluntary
   disclosure](#voluntary-disclosures) prepared here. Filed returns cannot be reopened.
@@ -1202,7 +1269,10 @@ stateDiagram-v2
 
 ## Reminders
 
-Emails are sent at most once per stage. Nothing is sent for filed periods or for periods more than
+The server records each recipient accepted by SMTP. While a reminder stage is current, the next
+run retries only outstanding recipients. The stage counts as sent once all current recipients have
+been accepted. This also applies to FTA account, registration and e-invoicing reminders.
+Nothing is sent for filed periods or for periods more than
 60 days overdue. Once a VAT registration has ended (its final period may end mid-month), the final return is the last
 one reminded of, and the current return. Excise returns are reminded of once the company has worked on one here (the reminder job runs without
 the company key, and the excise registration is sealed with it; an excise return row is not).
@@ -1219,8 +1289,8 @@ thresholds](#registration-thresholds) and the Exempt Person's application date e
 from `POST /automation/run` (they read sealed figures).
 
 The Tax page also shows **notices**:
-- refund applications for VAT credits older than 5 years must be made by **31 Dec 2026** (Federal
-  Decree-Law 16/2025, Art. 74);
+- the transitional deadline for using or claiming older tax credits is **31 Dec 2026** (Federal
+  Decree-Law 17/2025 Art. 3). Check the individual credit if it arose late,
 - returns filed but unpaid, credits lapsing within 90 days, voluntary disclosures due, the registration thresholds
   and the Exempt Person's application date;
 - the deadline to appoint an e-invoicing ASP;
@@ -1240,16 +1310,26 @@ them without the company key; they carry identifiers and FTA references only.
 
 - **Filing a return** writes what it assessed: the approved payable (VAT box 14, Excise box 8, Corporate Tax payable),
   due on the return's due date. A payment date typed when marking it filed records its payment. A VAT return asking
-  for its refund (box 15) records the refund application. Returns filed before the account existed are not in it:
+  for its refund (box 15) records the amount available after settling earlier tax and penalties.
+  No application is created if the full credit was used. Returns filed before the account existed are not in it:
   record a credit from one as a *credit from before the app*.
 - **Credits.** A return with a negative payable, an overpayment, a disclosure in the company's favour and a credit from
   before the app are credits, usable until five years after the end of the period they arose in (Art. 74(3) as
   amended by Federal Decree-Law 16/2025): a credit of the quarter ending 31 March 2026 is usable on 31 March 2031 and
   lapsed on 1 April 2031 (a period ending 29 February runs to 28 February).
+  Credits still held by the FTA whose five years ended before or during 2026 can be used or claimed up to
+  31 December 2026 under the transitional provision (Federal Decree-Law 17/2025 Art. 3). If a credit arose
+  during the final 90 days of its five years or later, the **refund application** has a separate deadline
+  (Tax Procedures Law Art. 38(2)–(4)). Count one year from the day the credit arose from an FTA decision,
+  or 90 days for other credits. The longer refund window does not extend offsets. Enter the actual date
+  when bringing forward a late credit. The day you transfer the balance to Fiscenvo does not extend it.
 - **The FTA's offsets.** The FTA uses credits against payable tax and penalties of the same tax (Art. 74(2)): the account
   offsets the oldest usable credit against the oldest liability as soon as both exist. An offset the FTA made against
-  something outside the app is recorded as *credit used elsewhere*.
-- **Refunds.** A refund application (VAT311) takes the amount from the oldest credits on the day it is made, so it no
+  something outside the app is recorded as *credit used elsewhere*. Record entries in date order where
+  possible. A refusal frees credit on the day of the decision. Backdating or removing an entry is refused
+  if that leaves another offset or application unfunded.
+- **Refunds.** A VAT201 Box 15 request reserves the remaining excess of that return. A separate
+  application (VAT311) takes the amount from the oldest credits on the day it is made, so it no
   longer lapses; the FTA's decision gives back what it refused, on its credit's own clock; the refund received closes
   it (with its bank line, categorised to 2100); one paid in parts, once its last part is in. Money received before
   the decision is recorded caps it: a decision for less than was already paid out is refused (`422 amount:
@@ -1260,7 +1340,8 @@ them without the company key; they carry identifiers and FTA references only.
   what is owed become a credit. A payment dated before the return was marked filed here counts from that filing (its
   own date still decides the late-payment estimate); a payment date typed when filing that is still to come records
   nothing. Penalties the FTA charged are recorded on the return they concern. The day a filed Excise return is fully
-  paid is its TaxPaymentDate in the Excise FAF (else the date typed when filing).
+  paid is its TaxPaymentDate in the Excise FAF. A deleted payment stops counting immediately.
+  Only legacy returns without an assessment use the date typed when filing.
 - **Outstanding** is what was assessed and charged, less payments and offsets. A filed return still owing after its
   due date stays *overdue* on the tax calendar, with a notice, until paid.
 - **Late payment (estimate).** 14% a year, charged monthly on what is unpaid: on the day after the due date and on the
@@ -1284,13 +1365,23 @@ Art. 10). Fiscenvo prepares it from what was filed: the return's approved figure
 are *previously declared*; the rows say what each box changes by; the corrected boxes, totals and payable follow.
 
 - **Route.** Above AED 10,000 of tax difference a disclosure is *required*; with supplies moved between emirates (rows
-  of boxes 1a–1g up and down whose VAT nets to nil) too, whatever else changes, and with no difference but zero-rated
+  of distinct boxes 1a–1g, netted by box, up and down whose VAT nets to nil) too, whatever else changes, and with no difference but zero-rated
   or exempt supplies misreported (FTA Decision 8/2024), as a return's own corrections are routed; a difference in the
   company's favour makes it *optional*; up to AED 10,000 a later return may correct it instead, unless no return is
   left to take it (Art. 10(1)(b)(2): the VAT registration ended and its final return is filed, or was due, when the
   error was found), when it is *required* too.
-- **Deadline.** 20 Business Days from the day the error was found (`aware_on`), official holidays skipped; a notice
-  shows it until it is submitted.
+- **Deadline.** Count 20 Business Days from discovery (`aware_on`), skipping official holidays.
+  A disclosure normally closes five years from the end of the relevant period, even when the 20 days
+  would run later (Tax Procedures Law Art. 46(6)). Only record an earlier submission with its true day
+  and FTA reference. A closed disclosure has no due notice. An approval covers the figures and the route they take,
+  not the time limit: a disclosure approved in time and recorded later with an earlier submission day stays approved,
+  and the limit is checked on that submission day (`409 disclosure_time_barred`).
+- **Overclaimed refunds.** From 1 January 2026, if this error overstated a refund, select the affected
+  application on the saved disclosure and review its deadline. The application must have drawn credit
+  from this period. The exception lasts until the FTA decides it (Arts. 10(2) and 46(6)). For lapsed
+  credits claimed under the 2026 transition, it also ends two years from the application (Federal
+  Decree-Law 17/2025 Art. 3(2)). The ordinary deadline still applies if later. Tax Procedures Executive
+  Regulation Art. 10(2) retains the correction rules for an error arising from a return.
 - **Penalty.** By the rule in force on the day of the disclosure. From 14 April 2026 (and always for Corporate Tax,
   Cabinet Decision 75/2023): 1% of the Tax Difference for each month or part from the day after the return's due date
   to the disclosure (Cabinet Decision 40/2017 Table 1 item 11 as amended by Cabinet Decision 129/2025); 15% more when
@@ -1397,12 +1488,19 @@ Executive Regulation Art. 7, 8 and 14; penalties: Cabinet Decision 40/2017 Table
 | Company | Test | Notice |
 | ------- | ---- | ------ |
 | Not registered | Taxable supplies of 12 months above AED 375,000.00 at the end of a month | `vat_registration_required`: apply within 30 days |
-| Not registered | Sales dated in the next 30 days above AED 375,000.00 | `vat_registration_expected` |
+| Not registered | Taxable supplies and concerned imports expected in the next 30 days above AED 375,000.00 | `vat_registration_expected` |
 | Not registered | Supplies or taxable expenses above AED 187,500.00 | `vat_registration_voluntary` |
 | Registered | Taxable supplies below AED 187,500.00 and taxable expenses not above it, over 12 consecutive months the books hold | `vat_deregistration_due`: apply within 20 Business Days |
 
+The forecast uses the first day the recorded supplies due within 30 days exceeded the threshold.
+Sales (including drafts) and concerned imports count from the day first recorded. Zero-rated
+bank income counts from categorisation. Goods under suspension count on release.
+The clock keeps running after the supply date. **Company settings → Tax** lets you record earlier grounds,
+such as a signed contract. Keep that date if a draft is later changed or removed. The earliest trigger sets
+the 30-day deadline (Executive Regulation Art. 7(2),(5)).
+
 Taxable supplies are the standard-rated, zero-rated, reverse-charge and margin-scheme lines of issued invoices (credit
-notes netted, capital assets sold left out: Art. 20) and the services and goods received from abroad (reverse charge
+notes netted, capital assets sold left out: Art. 20), zero-rated bank income net of refunds, and the services and goods received from abroad (reverse charge
 and imports, Art. 19(2)), supplier credit notes netted; goods under a customs suspension count when released, not
 when they arrive (Executive Regulation Art. 47(1)). A company not registered charges no VAT, so its sales carry `O`: they count, but for supplies
 made outside the State and exempt ones. AED 375,000.00 exactly is not above the threshold; 375,000.01 is.

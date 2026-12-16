@@ -228,6 +228,7 @@ export type TaxGroupDef = {
 	ownership: Record<string, string>;
 	pre_grouping_losses: Record<string, string>;
 	realisation?: { option: string; from: string; accounts: string[]; approved_ref?: string } | null;
+	joined_on?: Record<string, string>;
 	/** The group returns marked filed (read only): the group keeps covering them and is not removed while they are. */
 	filed?: { start: string; end: string }[];
 };
@@ -326,12 +327,12 @@ export type GroupDisclosureView = {
 	/** A preview's: sent back when recording, refused (`409 group_changed`) once the group or the disclosure works out otherwise. */
 	revision?: string;
 	reference?: string | null;
-	deadline: string;
+	deadline: string | null;
 	payment_due?: string | null;
 	before: DisclosedCt;
 	after: DisclosedCt;
 	difference: string;
-	route: 'required' | 'optional' | 'next_return';
+	route: 'required' | 'optional' | 'next_return' | 'time_barred';
 	/** Later filed group returns that used R&D credit this disclosure takes away, each needing its own. */
 	rd_overused?: { period_start: string; amount: string }[];
 	penalty: { months: number; rate: string; rule: '2026' | '2021'; audit: boolean; amount: string };

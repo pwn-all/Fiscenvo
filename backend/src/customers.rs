@@ -209,11 +209,11 @@ impl RcDeclaration {
         }
     }
 
-    /// It covers `goods` supplied on `date`: received on or before it (Art. 2(3): "prior to the date of supply")
+    /// It covers `goods` supplied on `date`: received before it (Art. 2(3): "prior to the date of supply")
     /// and still holding.
     pub fn covers(&self, goods: &str, date: time::Date) -> bool {
         self.goods_types.iter().any(|g| g == goods)
-            && v::parse_date(&self.received_on).is_some_and(|r| r <= date)
+            && v::parse_date(&self.received_on).is_some_and(|r| r < date)
             && self.valid_until.as_deref().and_then(v::parse_date).is_none_or(|u| date <= u)
     }
 }
@@ -600,16 +600,27 @@ pub async fn update(
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
     // The credit limit and hold are an owner's or admin's (going past them needs one too): others' edits keep them.
+    let current = load(&st.db, &ctx, id).await?;
+    let stored = current.data;
     if ctx.role < Role::Admin {
-        let stored = load(&st.db, &ctx, id).await?.data;
         (data.credit_limit, data.credit_hold) = (stored.credit_limit, stored.credit_hold);
     }
     data.normalize();
+    // Registration evidence belongs to the verified TRN (Cabinet Decision 153/2025 Art. 2(3)).
+    if stored.trn.is_some() && stored.trn != data.trn {
+        data.trn_verified_on = None;
+        data.trn_verification_file_id = None;
+        data.rc_declarations.clear();
+        // Keep a separately supplied TIN, but replace one carried over from the previous registration.
+        if data.tin.as_deref() == stored.trn.as_deref().and_then(|t| t.get(..10)) {
+            data.tin = data.trn.as_deref().and_then(|t| t.get(..10)).map(str::to_string);
+        }
+    }
     data.validate()?;
     crate::pricing::check_list(&st, &ctx, data.price_list_id, "price_list_id").await?;
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;
-    let version = v::version(&body.updated_at)?;
+    let version = v::version(&body.updated_at.or(Some(current.updated_at)))?;
     let saved = store(&st, &ctx, id, data, version).await?;
     let dob = saved.data.cdd.as_ref().and_then(|c| c.dob.as_deref()).and_then(v::parse_date);
     crate::sanctions::screen(&st, &ctx, "customer", id, &saved.data.name, dob).await?;

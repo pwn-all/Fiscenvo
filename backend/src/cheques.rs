@@ -346,7 +346,9 @@ async fn on_document(
                 if amount > s.doc.totals().due {
                     return Err(invalid("amount_exceeds_due"));
                 }
-                if s.imported.is_some_and(|cut| *date <= cut) {
+                if amount > Decimal::ZERO {
+                    invoices::check_receipt_date(&s, *date)?;
+                } else if s.imported.is_some_and(|cut| *date <= cut) {
                     return Err(AppError::field("date", "before_cutover"));
                 }
                 s.doc.payments.push(Payment {

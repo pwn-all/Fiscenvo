@@ -634,7 +634,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     let (mut unread, mut gone) = (HashSet::new(), HashSet::new());
     // An unread link that may still have been paid: a new link must wait for it.
     let mut inconclusive = false;
-    // The active Stripe link's error, returned once what the other links reported is saved.
+    // A provider or receipt error, returned once what the other links reported is saved.
     let mut failed = None;
     // The active on-demand session ended at the provider (rejected, expired…): never offered again.
     let mut closed = false;
@@ -786,6 +786,22 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         if date.is_empty() {
             // The provider gives no date (Adyen): the UAE date of this check, which sees it paid and records it.
             date = invoices::today().to_string();
+        }
+        // Check the actual receipt before capture or a move to the next open day.
+        // Leave this link for reconciliation without losing the other links' payments.
+        if let Some(day) = crate::validate::parse_date(&date)
+            && let Err(error) = invoices::check_receipt_date(s, day)
+        {
+            let why = if s.imported.is_some_and(|cut| day <= cut) {
+                "This receipt is on or before the import cut-over. Check the opening balance."
+            } else {
+                "This receipt predates the tax point. Record an advance and correct the invoice before matching it."
+            };
+            problem.get_or_insert_with(|| why.to_string());
+            failed.get_or_insert(error);
+            unread.insert((provider, link));
+            misdated += 1;
+            continue;
         }
         if plugin && !date_ok(&date) {
             tracing::warn!(

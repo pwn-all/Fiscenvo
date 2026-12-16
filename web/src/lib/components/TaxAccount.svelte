@@ -1,6 +1,6 @@
 <script lang="ts">
 	// The FTA account (docs/TAX-FILING.md "FTA account"): what each filed return and disclosure owes, payments and
-	// penalties, credits with the five years they can be used in, and refunds. Owners and admins record entries.
+	// penalties, credits with their offset and refund deadlines, and refunds. Owners and admins record entries.
 	import { onMount } from 'svelte';
 	import { del, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
@@ -23,7 +23,7 @@
 	let failed = $state('');
 	const ENTRIES = ['payment', 'penalty', 'opening', 'offset', 'refund_requested', 'refund_decided', 'refund_paid'];
 	const KINDS: TaxKind[] = ['vat', 'excise', 'ct'];
-	let form = $state({ entry: 'payment', kind: 'vat' as TaxKind, target: '', refund_id: '', on_date: uaeToday(), amount: '', reference: '', origin_end: '' });
+	let form = $state({ entry: 'payment', kind: 'vat' as TaxKind, target: '', refund_id: '', on_date: uaeToday(), amount: '', reference: '', origin_end: '', arose_on: '', authority_decision: false });
 
 	onMount(load);
 	async function load() {
@@ -53,7 +53,7 @@
 	const refunds = $derived((acc?.refunds ?? []).filter((r) => r.kind === form.kind).map((r) => ({ value: r.id, label: `${date(r.submitted_on)} · ${money(r.amount)}${r.reference ? ' · ' + r.reference : ''}` })));
 
 	function start(entry = 'payment', kind: TaxKind = 'vat', target = '') {
-		form = { entry, kind, target, refund_id: '', on_date: uaeToday(), amount: '', reference: '', origin_end: '' };
+		form = { entry, kind, target, refund_id: '', on_date: uaeToday(), amount: '', reference: '', origin_end: '', arose_on: '', authority_decision: false };
 		errors = {};
 		open = true;
 	}
@@ -67,7 +67,11 @@
 			if (f.target.startsWith('d:')) body.disclosure_id = f.target.slice(2);
 			else body.period_start = f.target.slice(2) || undefined;
 		}
-		if (f.entry === 'opening') body.origin_end = f.origin_end || undefined;
+		if (f.entry === 'opening') {
+			body.origin_end = f.origin_end || undefined;
+			body.arose_on = f.arose_on || undefined;
+			body.authority_decision = f.authority_decision;
+		}
 		if (f.entry === 'refund_decided' || f.entry === 'refund_paid') body.refund_id = f.refund_id || undefined;
 		try {
 			acc = await post<TaxAccount>(`${url}/entries`, body);
@@ -108,11 +112,15 @@
 		</div>
 		<div class="totals">
 			{#each KINDS as k (k)}
-				{#if Number(acc.outstanding[k]) || Number(acc.available[k]) || acc.obligations.some((o) => o.kind === k)}
+				{@const refundable = acc.refundable?.[k] ?? acc.available[k]}
+				{#if Number(acc.outstanding[k]) || Number(refundable) || acc.obligations.some((o) => o.kind === k)}
 					<div class="total">
 						<span class="small muted">{kindLabel(k)}</span>
 						<span class="strong">{t('fa.outstanding')}: {money(acc.outstanding[k])}</span>
 						<span class="small">{t('fa.available')}: {money(acc.available[k])}</span>
+						{#if Number(refundable) !== Number(acc.available[k])}
+							<span class="small">{t('fa.refundable')}: {money(refundable)}</span>
+						{/if}
 					</div>
 				{/if}
 			{/each}
@@ -188,7 +196,12 @@
 								<td class="num nowrap">{money(l.offset)}</td>
 								<td class="num nowrap">{money(l.refunded)}</td>
 								<td class="num nowrap strong">{money(l.state === 'lapsed' ? l.lapsed : l.remaining)}</td>
-								<td class="nowrap">{date(l.expires_on)}</td>
+								<td class="nowrap">
+									{date(l.expires_on)}
+									{#if l.refund_by && l.expires_on !== l.refund_by}
+										<span class="cell-line small">{t('fa.refund_by', { date: date(l.refund_by) })}</span>
+									{/if}
+								</td>
 								<td><span class="badge {tone[l.state]}">{tc('fa.lot', l.state)}</span></td>
 							</tr>
 						{/each}
@@ -256,6 +269,9 @@
 		{/if}
 		{#if form.entry === 'opening'}
 			<Field id="fa-origin" label={t('fa.origin_end')} type="date" bind:value={form.origin_end} error={errors.origin_end} />
+			<Field id="fa-arose" label={t('fa.arose_on')} type="date" bind:value={form.arose_on} error={errors.arose_on} />
+			<label class="row"><input type="checkbox" bind:checked={form.authority_decision} />{t('fa.authority_decision')}</label>
+			<p class="small muted">{t('fa.origin_hint')}</p>
 		{/if}
 		<div class="grid c2">
 			<Field id="fa-date" label={t('fa.date')} type="date" bind:value={form.on_date} error={errors.on_date} />

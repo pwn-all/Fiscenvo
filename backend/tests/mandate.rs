@@ -632,3 +632,54 @@ async fn deadlines_are_emailed_once_per_stage() {
         }
     }
 }
+
+#[tokio::test]
+async fn summary_requires_a_supply_date_in_the_month_it_covers() {
+    let Some((_, mut b)) = setup("summary").await else { return };
+    let base = company(&mut b, "Summary LLC", 12).await;
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    let mut body = draft(&buyer, "2026-04-05", None, service("10000"));
+    body["transaction_flags"] = json!("00010000");
+    body["period_start"] = json!("2026-03-01");
+    body["period_end"] = json!("2026-03-31");
+    for (date, code) in [(None, "required"), (Some("2026-04-01"), "out_of_range")] {
+        body["supply_date"] = json!(date);
+        let (status, err) = b.call("POST", &format!("{base}/invoices"), Some(body.clone())).await;
+        assert_eq!((status, err["fields"]["supply_date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)));
+    }
+    body["supply_date"] = json!("2026-03-31");
+    issue(&mut b, &base, body).await;
+    let f = b.ok("GET", &format!("{base}/faf?from=2026-01-01&to=2026-03-31"), None).await;
+    assert_eq!(f["summary"]["supplies"]["return_vat"], "500.00");
+}
+
+#[tokio::test]
+async fn payment_before_the_issued_tax_point_requires_an_advance() {
+    let Some((_, mut b)) = setup("prepay").await else { return };
+    let base = company(&mut b, "Prepay LLC", 12).await;
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    let sale = issue(&mut b, &base, draft(&buyer, "2026-04-02", Some("2026-04-01"), service("1000"))).await;
+    let path = format!("{base}/invoices/{}/payments", sale["id"].as_str().unwrap());
+    let pay = |date: &str| json!({"date":date,"amount":"525","method":"bank_transfer"});
+    let (status, err) = b.call("POST", &path, Some(pay("2026-03-31"))).await;
+    assert_eq!((status, err["fields"]["date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("advance_required")));
+    b.ok("POST", &path, Some(pay("2026-04-01"))).await;
+}
+
+#[tokio::test]
+async fn debit_note_vat_follows_discovery() {
+    let Some((_, mut b)) = setup("increase").await else { return };
+    let base = company(&mut b, "Increase LLC", 12).await;
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    let sale = issue(&mut b, &base, draft(&buyer, "2026-01-31", None, service("1000"))).await;
+    let mut note = b.ok("POST", &format!("{base}/invoices/{}/debit-note", sale["id"].as_str().unwrap()), None).await;
+    let path = format!("{base}/invoices/{}", note["id"].as_str().unwrap());
+    note["issue_date"] = json!("2026-04-02");
+    note["debit_note"]["event_date"] = json!("2026-03-31");
+    note["lines"][0]["unit_price"] = json!("10000");
+    b.ok("PUT", &path, Some(note)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let f = b.ok("GET", &format!("{base}/faf?from=2026-01-01&to=2026-03-31"), None).await;
+    assert_eq!(f["summary"]["supplies"]["return_vat"], "550.00");
+    assert_eq!(f["summary"]["ok"], true);
+}

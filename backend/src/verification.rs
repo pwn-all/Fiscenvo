@@ -533,14 +533,20 @@ pub(crate) fn profile_of<'a>(profiles: &'a [Profile], d: &ExpenseData) -> Option
     }
 }
 
-/// The supplier a purchase is from: its linked profile id (even if the profile was deleted, so surviving checks keep
-/// covering it), else the matching active profile, else its TRN, else its name.
+fn profile_key(p: &Profile) -> String {
+    p.data.trn.as_ref().map_or_else(|| p.id.to_string(), |t| format!("trn:{t}"))
+}
+
+/// Art. 6 measures purchases from the same supplier. The TRN on the bill survives a profile
+/// replacement. Checks remain attached to the profile that was actually verified.
 fn key(profiles: &[Profile], d: &ExpenseData) -> String {
-    match (d.supplier_id.or_else(|| profile_of(profiles, d).map(|p| p.id)), &d.supplier_trn) {
-        (Some(id), _) => id.to_string(),
-        (None, Some(t)) => format!("trn:{t}"),
-        (None, None) => format!("name:{}", v::fold(&d.supplier_name)),
+    if let Some(trn) = &d.supplier_trn {
+        return format!("trn:{trn}");
     }
+    if let Some(profile) = profile_of(profiles, d) {
+        return profile_key(profile);
+    }
+    d.supplier_id.map_or_else(|| format!("name:{}", v::fold(&d.supplier_name)), |id| id.to_string())
 }
 
 impl Assessor {
@@ -584,8 +590,7 @@ impl Assessor {
             // The shares of consecutive returns each keep the 12 months before their days: each purchase once.
             let mut seen = HashSet::new();
             for o in others.iter().filter(|o| o.company != ctx.id && o.date >= since && seen.insert(o.id)) {
-                let key = crate::suppliers::payee(&profiles, Some(&o.trn), "")
-                    .map_or_else(|| format!("trn:{}", o.trn), |p| p.id.to_string());
+                let key = format!("trn:{}", o.trn);
                 volumes.entry(key).or_default().push((o.id, o.date, o.net, true));
             }
         }
@@ -684,7 +689,7 @@ impl Assessor {
     /// latest check meeting `need` (so a newer standard check does not hide an expiring enhanced one above AED 375,000);
     /// otherwise the latest complete check at all.
     fn cover<'a>(&'a self, p: &Profile, today: Date) -> Cover<'a> {
-        let key = p.id.to_string();
+        let key = profile_key(p);
         let previous = self.volume(&key, year_before(today), today, Uuid::nil(), self.grouped(today));
         let next = self.volume(&key, today, year_after(today), Uuid::nil(), self.grouped(today));
         let expected = p.data.expected_annual_aed;

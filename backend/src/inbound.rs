@@ -2349,6 +2349,24 @@ mod tests {
     }
 
     #[test]
+    fn cash_rule_uses_the_inbound_supply_day_before_the_invoice() {
+        for (day, blocked) in [("2026-12-31", false), ("2027-01-01", true)] {
+            let xml = invoice_of(&[("120000", "S", "5")], "").replace(
+                "<cbc:InvoiceTypeCode>",
+                &format!("<cbc:TaxPointDate>{day}</cbc:TaxPointDate><cbc:InvoiceTypeCode>"),
+            );
+            let parsed = parse_ubl(&xml).unwrap();
+            let mut bill = expense_from(&parsed, None, None, None, None);
+            bill.received_on = Some("2027-02-01".into());
+            bill.intended_payment_method = Some("cash".into());
+            bill.normalize();
+            assert_eq!(bill.cash_blocked(), blocked);
+            assert_eq!(bill.supply_date.as_deref(), Some(day));
+            assert_eq!(bill.tax_point().unwrap().to_string(), "2027-02-01");
+        }
+    }
+
+    #[test]
     fn mixed_categories_convert_line_by_line() {
         let xml = invoice_of(
             &[("1000.00", "S", "5"), ("500.00", "Z", "0"), ("200.00", "E", "0"), ("2000.00", "AE", "5")],

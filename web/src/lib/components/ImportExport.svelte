@@ -163,7 +163,10 @@
 	const previewCols = $derived(
 		kind === 'customers'
 			? (['name', 'legal_name', 'trn', 'email', 'city', 'country'] as const)
-			: (['date', 'supplier_name', 'document_number', 'net_amount', 'vat_amount', 'treatment'] as const)
+			: [
+				'date', 'supplier_name', 'document_number', 'net_amount', 'vat_amount', 'treatment',
+				...['import_value', 'customs', 'permit_no', 'supply_date', 'recoverable_percent'].filter((f) => mapping[f] >= 0)
+			]
 	);
 	const cell = (r: Record<string, any>, k: string) => (k === 'city' || k === 'country' ? (r.address?.[k] ?? '') : (r[k] ?? ''));
 	const rowAt = (i: number) => (rows[i] ?? {}) as Record<string, any>;
@@ -348,9 +351,12 @@
 		padding: 6px 8px;
 		border-block-end: 1px solid var(--border);
 		text-align: start;
+	}
+	td {
 		white-space: nowrap;
 	}
 	th {
+		text-wrap: balance;
 		color: var(--muted);
 		font-weight: 550;
 	}

@@ -222,7 +222,8 @@ submitted after this draft was approved.
 
 **Stockpiling (EX203D).** When a tax rate rises, or goods become excise goods, the goods a business holds beyond its
 usual stock are taxed on the difference (Executive Regulation Art. 11, as amended by Cabinet Decision 108/2023). On
-the return of that month, **Stockpiling (EX203D)** takes each affected item (stock-tracked excise goods) with the day
+the return of that month, **Stockpiling (EX203D)** lists stock-tracked excise goods. Reopening an
+approved return refreshes the list. The schedule takes each affected item (stock-tracked excise goods) with the day
 the tax rose, the tax already paid per unit and any units to exclude, and works out from its stock history outside
 designated zones:
 
@@ -367,8 +368,15 @@ What Fiscenvo does:
   cost on the stamp range: the cost then moves into the stock value of the item (Dr 1200 / Cr 5160).
   Stamps are a cost of bringing the goods to a saleable condition (IAS 2.10). Without units on hand the
   cost stays in 5160.
-- **Limit**: stamps are counted per item, not per unit or batch. A range records its batch (the receipt) for the
-  audit trail.
+- **Which units count** (CD 42/2018 Arts. 2–3): a range tied to a receipt covers only units from that
+  receipt. Enter the actual date of application. A later date does not cover an earlier release.
+  Imported designated goods must already be marked before import. A release follows its batches
+  or serials and bins from dispatch through arrival. A domestic sale draws on the stock at the
+  selling location, so selling units already released needs no further stamps. The same applies
+  to a returned batch on any invoice the credit note names. An unrelated receipt, a sale before
+  arrival or stock elsewhere cannot use that release.
+  When stock shares a bin without distinct lot codes, the check counts separate receipts before
+  relying on earlier releases. Use batch or serial tracking to distinguish the packs.
 
 **Out of scope**: ordering stamps, and track-and-trace reporting. Orders go through the FTA's DTS Certify
 system and the authorised supplier. Track-and-trace means reporting goods entering, moving and leaving in

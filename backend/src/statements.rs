@@ -160,7 +160,8 @@ fn invoice_item(s: &Stored, as_of: Date, by_date: bool, buckets: &[u32]) -> Opti
         fx: s.doc.fx(),
         total: if credit { -t.tax_inclusive } else { t.tax_inclusive },
     };
-    if date > as_of {
+    // Not booked yet (1100 holds it from its date of supply: `ledger::booked_on`), a receipt recorded on it is an advance.
+    if crate::ledger::booked_on(s).is_some_and(|booked| booked > as_of) {
         // The statement already carries the receipts. Leave off only what will
         // become due on issue, so any completed refund still reduces the credit.
         let billed = t.tax_inclusive - s.doc.retention_unreleased(&t, Date::MIN);
@@ -1565,6 +1566,22 @@ mod tests {
         // By document date: INV-1 is 75 days old.
         let by_date = invoice_item(&inv, as_of, true, &BUCKETS).unwrap();
         assert_eq!((by_date.days, by_date.bucket), (75, 3));
+    }
+
+    /// A receipt recorded before its invoice is booked (one issued before the date-of-supply rule) is an advance; an
+    /// invoice booked on its date of supply before the day is open from then, as 1100 holds it.
+    #[test]
+    fn a_receipt_before_the_invoice_is_booked_is_an_advance() {
+        let as_of = date!(2026 - 03 - 31);
+        let inv =
+            || doc("invoice", "INV-7", "2026-04-02", Some("2026-05-01"), "1000", vec![("2026-03-31", "1050", false)]);
+        let early = invoice_item(&inv(), as_of, false, &BUCKETS).unwrap();
+        assert_eq!((early.kind, early.open), ("advance", d("-1050.00")));
+        let mut supplied = inv();
+        (supplied.doc.input.supply_date, supplied.doc.booked_on_supply) = (Some("2026-03-30".into()), true);
+        assert!(invoice_item(&supplied, as_of, false, &BUCKETS).is_none(), "booked on 30 March and paid");
+        supplied.doc.payments.clear();
+        assert_eq!(invoice_item(&supplied, as_of, false, &BUCKETS).unwrap().open, d("1050.00"));
     }
 
     #[test]

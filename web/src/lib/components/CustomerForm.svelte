@@ -105,6 +105,7 @@
 
 	const opt = (v?: string) => (v && v.trim() ? v.trim() : undefined);
 	// The server's rule (pint_ae::consumer): an individual without TRN, TIN, Peppol ID or tax number abroad is a consumer.
+	const registrationChanged = $derived(!!customer?.trn && customer.trn !== opt(c.trn));
 	const consumer = $derived(c.kind === 'individual' && !opt(c.trn) && !opt(c.tin) && !opt(c.peppol_endpoint) && !opt(c.foreign_tax_id));
 
 	// Due diligence (AML): only the fields filled in; nothing at all when none is.
@@ -124,7 +125,7 @@
 			legal_name: opt(c.legal_name),
 			legal_name_ar: opt(c.legal_name_ar),
 			trn,
-			tin: opt(c.tin) ?? (trn && isTrn(trn) ? trn.slice(0, 10) : undefined),
+			tin: (registrationChanged && opt(c.tin) === customer?.trn?.slice(0, 10) ? undefined : opt(c.tin)) ?? (trn && isTrn(trn) ? trn.slice(0, 10) : undefined),
 			legal_id_type: c.legal_id && c.legal_id_type ? c.legal_id_type : undefined,
 			legal_id: opt(c.legal_id),
 			legal_id_authority: c.legal_id_type === 'TL' ? opt(c.legal_id_authority) : undefined,
@@ -149,9 +150,9 @@
 			payment_terms: c.payment_terms ?? null,
 			same_vat_group: c.kind !== 'individual' && !!c.same_vat_group,
 			designated_zone: opt(c.designated_zone),
-			trn_verified_on: opt(c.trn_verified_on),
-			trn_verification_file_id: c.trn_verification_file_id,
-			rc_declarations: (c.rc_declarations ?? []).map((d) => ({ ...d, valid_until: opt(d.valid_until) })),
+			trn_verified_on: registrationChanged ? undefined : opt(c.trn_verified_on),
+			trn_verification_file_id: registrationChanged ? undefined : c.trn_verification_file_id,
+			rc_declarations: registrationChanged ? [] : (c.rc_declarations ?? []).map((d) => ({ ...d, valid_until: opt(d.valid_until) })),
 			credit_limit: String(limit).trim() ? decimalInput(String(limit)) : null,
 			credit_hold: !!c.credit_hold,
 			dunning_pause: pause.on ? { until: opt(pause.until) ?? null, reason: opt(pause.reason) ?? null } : null,
@@ -281,8 +282,13 @@
 		<legend class="section-title">{t('rcd.section')}</legend>
 		<div class="grid c2">
 			<Field id="cu-zone" label={t('dz.zone')} bind:value={c.designated_zone} optional maxlength={100} hint={t('dz.zone_hint')} error={errors.designated_zone} />
-			<Field id="cu-trn-verified" label={t('rcd.trn_verified_on')} type="date" bind:value={c.trn_verified_on} optional hint={t('rcd.trn_verified_hint')} error={errors.trn_verified_on} />
+			{#if registrationChanged}
+				<p class="alert warn small">{t('rcd.registration_changed')}</p>
+			{:else}
+				<Field id="cu-trn-verified" label={t('rcd.trn_verified_on')} type="date" bind:value={c.trn_verified_on} optional hint={t('rcd.trn_verified_hint')} error={errors.trn_verified_on} />
+			{/if}
 		</div>
+		{#if !registrationChanged}
 		<details open={!!c.rc_declarations?.length}>
 			<summary class="strong small">{t('rcd.title')}</summary>
 			<div class="stack tight">
@@ -290,6 +296,7 @@
 				<RcDeclarations bind:list={() => c.rc_declarations ?? [], (v) => (c.rc_declarations = v)} idp="cu-rcd" prefix="rc_declarations." {errors} />
 			</div>
 		</details>
+		{/if}
 		<details open={!!c.free_zone_person || !!c.reseller_evidence}>
 			<summary class="strong small">{t('ctx.fz_title')}</summary>
 			<div class="stack tight">

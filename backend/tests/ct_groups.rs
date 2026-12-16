@@ -500,7 +500,7 @@ async fn representative_files_outside_supplies_and_locks_both_members() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let app = app(common::later_filings(AppState::new(db.clone(), test_config(url))));
     let mut b = Browser::new(&app);
     let run = uuid::Uuid::now_v7();
     b.register("Owner", &format!("vat-{run}@falcon.ae"), PW).await;
@@ -933,7 +933,8 @@ async fn a_member_joining_on_a_day_the_fta_set_brings_only_its_days() {
         "{}",
         r["vat"]
     );
-    file(&mut b, &own, "2027-01-20").await;
+    // The quarter is still open, but East's own period ended on 14 November.
+    file(&mut b, &own, "2026-11-15").await;
     let r = b.ok("GET", &q4, None).await;
     assert_eq!(adjustment(&r), "-600.00", "East's own filed return decides only its own days: {}", r["vat"]);
     // Its own return filed closes its own days only: the group's are open until the group's return is filed.
@@ -1863,7 +1864,7 @@ async fn a_member_purchase_deferred_by_the_group_is_released_by_the_group() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgd-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
     let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
@@ -3144,7 +3145,7 @@ async fn a_members_group_days_from_joining_to_leaving() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgd-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
     let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
@@ -3235,6 +3236,14 @@ async fn a_members_group_days_from_joining_to_leaving() {
     assert_eq!(july["reporting_end"], "2026-07-15", "{july}");
     let r = b.ok("GET", &format!("/api/companies/{copy}/filings/vat/2026-07-01"), None).await;
     assert_eq!((r["reporting_start"].as_str(), r["reporting_end"].as_str()), (Some("2026-07-01"), Some("2026-07-15")));
+    let account = b.ok("GET", &format!("/api/companies/{copy}/tax-account"), None).await;
+    let assessed =
+        account["obligations"].as_array().unwrap().iter().find(|o| o["period_start"] == "2026-07-01").unwrap();
+    assert_eq!(assessed["period_end"], "2026-07-15");
+    let body = json!({"rows":[{"box":"1b","amount":"2000","vat":"100"}],
+        "reason":"A local sale was left out", "aware_on":"2026-11-02", "book_to":"7900"});
+    let vd = b.ok("POST", &format!("/api/companies/{copy}/filings/vat/2026-07-01/disclosures"), Some(body)).await;
+    assert_eq!(vd["period_end"], "2026-07-15");
     // A restored purchase has an id of its own: found by its number.
     let listed = b.ok("GET", &format!("/api/companies/{copy}/expenses"), None).await;
     let rows = listed.as_array().or_else(|| listed["items"].as_array()).cloned().unwrap_or_default();
@@ -3464,7 +3473,8 @@ async fn a_members_days_are_the_same_live_and_restored() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    // Q4 2026 is filed in January 2027: a later filing clock (returns are filed once their period ended).
+    let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgm-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
     let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
@@ -3548,7 +3558,8 @@ async fn a_member_registered_again_after_a_restore_keeps_its_groups_returns() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    // Q4 2026 is filed in January 2027: a later filing clock (returns are filed once their period ended).
+    let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgr2-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
     let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
@@ -4127,4 +4138,106 @@ async fn stale_classifications_cannot_replace_manual_transactions() {
     }
     let fresh = b.ok("PUT", &path, Some(remove("2025-01-01", &saved))).await;
     assert_eq!(fresh["tp_manual"], json!([]));
+}
+
+/// A subsidiary joins at an approved period boundary without reopening the earlier group returns.
+#[tokio::test]
+async fn a_new_subsidiary_joins_a_filed_group_with_its_ownership() {
+    let Some((mut ceo, _)) = owner("ctg-join").await else { return };
+    let (parent, s, gid, report) = filed_group(&mut ceo, &[]).await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let old = format!("{report}?start=2025-01-01");
+    let before = ceo.ok("GET", &old, None).await;
+    let path = format!("/api/groups/{gid}/tax-group");
+    let definition = |join: &str, pct: &str| {
+        json!({
+            "parent": parent, "effective_from": "2024-01-01", "ownership": { s.clone(): "100", x.clone(): pct },
+            "pre_grouping_losses": { s.clone(): "300000", x.clone(): "30000" }, "joined_on": { x.clone(): join }
+        })
+    };
+    let mut undated = definition("2026-01-01", "100");
+    undated.as_object_mut().unwrap().remove("joined_on");
+    let (status, err) = ceo.call("PUT", &path, Some(undated)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["fields"][format!("tax_group.joined_on.{x}")], "required");
+    let group = ceo.ok("PUT", &path, Some(definition("2026-01-01", "100"))).await;
+    assert!(group["companies"].as_array().unwrap().contains(&json!(x)));
+    assert_eq!(group["tax_group"]["joined_on"][&x], "2026-01-01");
+    for (date, pct, status) in [
+        ("2026-01-02", "100", StatusCode::UNPROCESSABLE_ENTITY),
+        ("2026-01-01", "94.99", StatusCode::UNPROCESSABLE_ENTITY),
+        ("2025-01-01", "100", StatusCode::CONFLICT),
+    ] {
+        assert_eq!(ceo.call("PUT", &path, Some(definition(date, pct))).await.0, status);
+    }
+    let after = ceo.ok("GET", &old, None).await;
+    for field in ["members", "result", "schedule"] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{x}/ledger/journals"),
+        Some(journal("2026-02-01", "1010", "4000", "100000")),
+    )
+    .await;
+    let r = ceo.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(line(&r, &x, "pre_grouping_used").as_deref(), Some("30000.00"));
+}
+
+/// CT Law Art. 42(4) and CTGTGR1 section 10.3: new subsidiaries' net income is excluded
+/// from the base for older group losses, after taking pre-grouping losses.
+#[tokio::test]
+async fn a_new_subsidiary_cannot_absorb_the_groups_old_losses() {
+    let Some((mut ceo, _)) = owner("ctg-restrict").await else { return };
+    let q = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let r = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let s = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let t = company(&mut ceo, "Falcon Transport LLC", "100567567500003").await;
+    for (company, entry) in [
+        (&q, journal("2024-06-30", "6300", "1010", "2000000")),
+        (&s, journal("2024-06-30", "6300", "1010", "600000")),
+        (&q, journal("2025-06-30", "1010", "4000", "1100000")),
+        (&s, journal("2025-06-30", "1010", "4000", "1000000")),
+        (&t, journal("2025-06-30", "6300", "1010", "500000")),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{company}/ledger/journals"), Some(entry)).await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({"name":"Falcon","companies":[q,r,s,t]}))).await;
+    let base = format!("/api/groups/{}", g["id"].as_str().unwrap());
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-group"),
+        Some(json!({
+            "parent":q, "effective_from":"2024-01-01", "ownership":{r.clone():"100",s.clone():"100",t.clone():"100"},
+            "pre_grouping_losses":{s.clone():"600000"}, "joined_on":{s.clone():"2025-01-01",t.clone():"2025-01-01"}
+        })),
+    )
+    .await;
+    let report = format!("{base}/corporate-tax");
+    let first = ceo.ok("GET", &format!("{report}?start=2024-01-01"), None).await;
+    assert_eq!(first["members"].as_array().unwrap().len(), 2);
+    assert_eq!(first["result"]["losses_after"][0]["amount"], "2000000.00");
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({"start":"2024-01-01","filed_on":"2025-06-30"}))).await;
+    let next = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    let result = &next["result"];
+    assert_eq!(result["income_before_losses"], "1600000.00");
+    assert_eq!(result["pre_grouping_used"], "600000.00");
+    assert_eq!(result["losses_used"], "975000.00");
+    assert_eq!(result["losses_after"][0]["amount"], "1625000.00");
+}
+
+/// A definition describes membership. Only the filing workflow records the return and balances.
+#[tokio::test]
+async fn a_tax_group_definition_cannot_supply_filed_returns() {
+    let Some((mut ceo, _)) = owner("ctg-new-history").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let path = format!("/api/groups/{}/tax-group", g["id"].as_str().unwrap());
+    let definition = json!({
+        "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100" },
+        "filed": [{ "start": "2025-01-01", "end": "2025-12-31", "filed_on": "2026-03-01" }]
+    });
+    let group = ceo.ok("PUT", &path, Some(definition)).await;
+    assert!(group["tax_group"]["filed"].is_null());
 }

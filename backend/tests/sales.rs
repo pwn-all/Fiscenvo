@@ -581,17 +581,28 @@ async fn pre_issue_receipts_are_customer_credits() {
     let Some((_, _, _, mut ceo, base, _)) = company("early").await else { return };
     outside_einvoicing(&mut ceo, &base).await;
     let buyer = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
-    let (id, _) = invoice(&mut ceo, &base, &buyer, "2026-04-02", "2026-05-01", "1000", false).await;
+    // Supplied on 30 March, paid on 31 March, invoiced on 2 April. A receipt before the supply itself is an advance with
+    // a tax point of its own (Decree-Law Arts. 25-26), recorded as one.
+    let line = json!({ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                       "unit_price": "1000", "tax_category": "S" });
+    let draft = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2026-04-02", "supply_date": "2026-03-30",
+                        "due_date": "2026-05-01", "currency": "AED", "payment_means": "30",
+                        "transaction_flags": "00000000", "lines": [line] });
+    let id = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
     let path = format!("{base}/invoices/{id}");
+    ceo.ok("POST", &format!("{path}/issue"), None).await;
+    let (status, err) = ceo
+        .call("POST", &format!("{path}/payments"), Some(json!({"date":"2026-03-29","amount":"1050","method":"30"})))
+        .await;
+    assert_eq!((status.as_u16(), err["fields"]["date"].as_str()), (422, Some("advance_required")), "{err}");
     ceo.ok("POST", &format!("{path}/payments"), Some(json!({"date":"2026-03-31","amount":"1050","method":"30"}))).await;
     let statement = |to: &str| format!("{base}/customers/{buyer}/statement?from=2026-03-01&to={to}");
+    // Booked on its date of supply, as 1100 holds it: paid the next day, nothing is open on 31 March either. (A receipt
+    // recorded before an older invoice was booked shows as an advance: `statements` unit tests.)
     let march = ceo.ok("GET", &statement("2026-03-31"), None).await;
     let a = &march["accounts"][0];
-    assert_eq!(a["closing"], "-1050.00");
-    assert_eq!(a["items"][0]["kind"], "advance");
-    assert_eq!(a["items"][0]["date"], "2026-03-31");
-    assert_eq!(dec(&a["items"][0]["open"]), dec(&a["closing"]));
-    assert_eq!(dec(&a["aging"][0]), dec(&a["closing"]));
+    assert_eq!((a["closing"].as_str(), &a["items"]), (Some("0.00"), &json!([])), "{march}");
+    assert_eq!(a["aging"].as_array().unwrap().iter().map(dec).sum::<rust_decimal::Decimal>(), dec(&a["closing"]));
     let aged = ceo.ok("GET", &format!("{base}/ledger/reports/aged-receivables?as_of=2026-03-31"), None).await;
     assert_eq!(dec(&aged["reconciliation"]["difference"]), rust_decimal::Decimal::ZERO);
     let april = ceo.ok("GET", &statement("2026-04-02"), None).await;

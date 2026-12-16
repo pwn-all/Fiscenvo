@@ -193,6 +193,8 @@ pub const TOOLS: &[Tool] = &[
                     "customer_id": { "type": "string" },
                     "kind": { "type": "string", "enum": ["invoice", "self_billed"], "description": "default invoice" },
                     "margin_scheme": { "type": "boolean" },
+                    "ecommerce": { "type": "boolean" },
+                    "delivery_emirate": { "type": "string", "enum": crate::validate::EMIRATES },
                     "principal_id": { "type": "string" },
                     "issue_date": { "type": "string", "description": "YYYY-MM-DD, default today" },
                     "currency": { "type": "string", "description": "default AED" },
@@ -223,6 +225,7 @@ pub const TOOLS: &[Tool] = &[
                     "paid_at": { "type": "string", "description": "YYYY-MM-DD the money left (today or before); default the expense date" },
                     "due_date": { "type": "string", "description": "YYYY-MM-DD: a bill to pay later, owed until a payment is recorded" },
                     "received_on": { "type": "string", "description": "YYYY-MM-DD the tax invoice was received, when later than its date" },
+                    "supply_date": { "type": "string", "description": "YYYY-MM-DD date of supply or customs clearance, when different from the invoice date" },
                     "payment_method": { "type": "string", "enum": expenses::PAYMENT_METHODS },
                     "service_start": { "type": "string", "description": "YYYY-MM-DD, first day the cost covers" },
                     "service_end": { "type": "string", "description": "YYYY-MM-DD, last day the cost covers" },
@@ -235,6 +238,7 @@ pub const TOOLS: &[Tool] = &[
                     "debit_note": { "type": "boolean", "description": "a supplier debit note (an extra invoice raising an earlier one)" },
                     "original_document": { "type": "string", "description": "the supplier invoice a credit or debit note adjusts" },
                     "permit_no": { "type": "string", "description": "customs declaration number, for import_goods" },
+                    "import_value": { "type": "string", "description": "VAT base for import_goods including freight, insurance, duties and import Excise in document currency, defaults to net_amount" },
                     "customs": { "type": "string", "enum": expenses::CUSTOMS, "description": "import_goods only: reverse_charge (registered importer, VAT in the return), paid_at_customs, suspended (customs warehouse, temporary admission, transit, designated zone: no VAT yet)" },
                     "customs_release": { "type": "boolean", "description": "import_goods released from a suspension or designated zone: books only the import VAT, the goods were booked on arrival" },
                     "attribution": { "type": "string", "enum": expenses::ATTRIBUTIONS, "description": "what the input tax is used for when the company also makes exempt supplies: taxable (default), exempt, residual (both)" },
@@ -464,7 +468,7 @@ fn line_schema() -> Value {
 fn invoice_draft(input: &Value, vat: bool, today: &str) -> InvoiceInput {
     let self_billed = s(input, "kind").as_deref() == Some("self_billed");
     let margin = input["margin_scheme"].as_bool() == Some(true) || s(input, "margin_scheme").as_deref() == Some("true");
-    InvoiceInput {
+    let mut draft = InvoiceInput {
         kind: if self_billed { "self_billed" } else { "invoice" }.into(),
         // A credit transfer (a self-billed invoice pays the IBAN of the supplier's profile, ibr-192-ae).
         payment_means: "30".into(),
@@ -477,7 +481,13 @@ fn invoice_draft(input: &Value, vat: bool, today: &str) -> InvoiceInput {
         notes: s(input, "notes"),
         lines: input["lines"].as_array().into_iter().flatten().map(|l| draft_line(l, vat)).collect(),
         ..Default::default()
+    };
+    if !self_billed && (input["ecommerce"] == true || input["ecommerce"] == "true") {
+        draft.set_flag(crate::pint_ae::FLAG_ECOMMERCE, true);
+        draft.delivery = s(input, "delivery_emirate")
+            .map(|emirate| invoices::Delivery { emirate: Some(emirate), ..Default::default() });
     }
+    draft
 }
 
 fn draft_line(l: &Value, vat: bool) -> invoices::Line {
@@ -951,6 +961,14 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let path = Path((ctx.id, inv.id));
                 match name {
                     "issue_invoice" => {
+                        // A channel without recipient data must leave a qualifying domestic order for review.
+                        if inv.doc.input.flag(crate::pint_ae::FLAG_ECOMMERCE)
+                            && inv.doc.input.lines.iter().any(|l| matches!(l.tax_category.as_str(), "S" | "N"))
+                            && crate::filings::delivery(&inv).is_none()
+                            && crate::filings::tax_date(&inv).is_some_and(crate::filings::ecommerce_dates(st,ctx).await?)
+                        {
+                            return Err(AppError::field("delivery.emirate", "required"));
+                        }
                         let req = invoices::IssueIn {
                             updated_at: s(&input, "updated_at").or_else(|| Some(rfc3339(inv.updated_at))),
                             ..Default::default()
@@ -1819,6 +1837,16 @@ pub async fn purge(db: &sqlx::PgPool) -> AppResult<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sales_channel_drafts_keep_the_delivery_emirate() {
+        let doc =
+            super::invoice_draft(&serde_json::json!({"ecommerce":true,"delivery_emirate":"SHJ"}), true, "2026-03-15");
+        assert!(doc.flag(crate::pint_ae::FLAG_ECOMMERCE));
+        let destination = serde_json::to_value(doc.delivery).unwrap();
+        assert_eq!(destination["emirate"], "SHJ");
+        assert!(destination["address"].is_null());
+    }
+
     #[test]
     fn a_call_that_keeps_failing_stops_the_turn() {
         let mut r = super::Repeats::default();

@@ -696,6 +696,27 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
     let nw = sx - M - 24.0;
     let mut notes: Vec<(String, f32, bool, Rgb)> = Vec::new();
     let mut add = |text: String, size: f32, bold: bool, color: Rgb| notes.push((text, size, bold, color));
+    if let Some(cn) = i.credit_note.as_ref().filter(|_| i.credit()) {
+        let numbers = cn.original_number.iter().chain(cn.references.iter().map(|r| &r.number));
+        for (number, v) in numbers.zip(&cn.values) {
+            add(format!("{} · {number} (AED)", bi("Supply", "التوريد")), 7.5, true, MUTED);
+            for (label, amount) in [
+                (bi("Previous value", "القيمة السابقة"), v.before_aed),
+                (bi("Corrected value", "القيمة المصححة"), v.corrected_aed),
+                (bi("Difference", "الفرق"), v.before_aed - v.corrected_aed),
+            ] {
+                add(format!("{label}  {}", grouped(amount)), 8.5, false, INK);
+            }
+            if !margin {
+                add(
+                    format!("{}  {}", bi("VAT on difference", "الضريبة على الفرق"), grouped(v.vat_aed)),
+                    8.5,
+                    false,
+                    INK,
+                );
+            }
+        }
+    }
     // Executive Regulation Art. 59(1)(l): the recipient accounts for the tax on reverse-charge lines.
     let tax_document = ["invoice", "credit_note", "self_billed"].contains(&d.kind.as_str());
     for (en, ar) in crate::pint_ae::reverse_charge_statements(&i.lines).into_iter().filter(|_| tax_document) {
@@ -2799,6 +2820,18 @@ mod tests {
             (credit("381"), credit("81")),
             (("Tax Credit Note", "إشعار دائن ضريبي"), ("Credit Note", "إشعار دائن"))
         );
+        // Reprints include the previous adjusted value, even on a long multi-page credit.
+        let mut printed = Doc { kind: "credit_note".into(), type_code: Some("381".into()), ..doc.clone() };
+        printed.input.kind = "credit_note".into();
+        printed.input.credit_note =
+            Some(crate::invoices::CreditNoteRef { original_number: Some("INV-1".into()), ..Default::default() });
+        let old = render(&printed).unwrap();
+        printed.input.credit_note.as_mut().unwrap().values.push(crate::invoices::CreditValue {
+            before_aed: Decimal::from(800),
+            corrected_aed: Decimal::from(700),
+            vat_aed: Decimal::from(5),
+        });
+        assert!(render(&printed).unwrap() != old);
         let mut debit = doc.clone();
         debit.input.debit_note = Some(crate::invoices::CreditNoteRef::default());
         assert_eq!(title(&debit).0, "Tax Invoice · Debit Note");

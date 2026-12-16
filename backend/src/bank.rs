@@ -206,8 +206,12 @@ fn is_income(code: &str, custom: &[ledger::CustomAccount]) -> bool {
 #[derive(Clone, Debug)]
 pub struct Income {
     pub id: Uuid,
+    pub known_on: Date,
     pub part: u32,
     pub date: Date,
+    /// Signed amount of just this part in the bank account currency (FAF Appendix 5).
+    pub amount: Decimal,
+    pub currency: String,
     pub aed: Decimal,
     pub treatment: String,
     pub counterparty: String,
@@ -240,16 +244,19 @@ pub async fn income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Income>> {
         let total = round2(t.data.amount.abs() * t.rate(a));
         let aed = parts_aed(&parts.iter().map(|p| p.1).collect::<Vec<_>>(), t.rate(a), total);
         let mut n = 0;
-        for ((code, _, vat), aed) in parts.iter().zip(aed) {
+        for ((code, amount, vat), aed) in parts.iter().zip(aed) {
             if !is_income(code, &custom) {
                 continue;
             }
             n += 1;
             out.push(Income {
                 id: t.id,
+                known_on: t.updated_at.to_offset(time::macros::offset!(+4)).date(),
                 part: n,
                 date: t.date,
                 aed: if t.data.amount < Decimal::ZERO { -aed } else { aed },
+                amount: if t.data.amount < Decimal::ZERO { -*amount } else { *amount },
+                currency: a.currency.clone(),
                 treatment: vat.unwrap_or("exempt").to_string(),
                 counterparty: t.data.counterparty.clone().unwrap_or_default(),
                 reference: t.data.reference.clone().unwrap_or_default(),
@@ -2049,15 +2056,27 @@ pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) ->
 
 /// A line categorised to `account` (a tax payable account: `tax_account`), its amount in AED, signed (money in
 /// positive); `422 bank_tx_id: invalid` for any other line.
-pub(crate) async fn tax_line(st: &AppState, ctx: &CompanyCtx, id: Uuid, account: &str) -> AppResult<Decimal> {
-    let t = match load_tx(st, ctx, id).await {
-        Err(AppError::Api { code: "not_found", .. }) => return Err(AppError::field("bank_tx_id", "invalid")),
-        other => other?,
-    };
-    if t.data.account.as_deref() != Some(account) {
+pub(crate) async fn tax_line(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    account: &str,
+) -> AppResult<Decimal> {
+    let row = sqlx::query(
+        "SELECT t.id, t.account_id, t.import_id, t.date, t.data, t.provisional, t.updated_at, a.data AS account_data \
+         FROM bank_transactions t JOIN bank_accounts a ON a.id=t.account_id AND a.company_id=t.company_id \
+         WHERE t.id=$1 AND t.company_id=$2 AND t.voided_at IS NULL AND t.status='categorised' FOR UPDATE OF t",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::field("bank_tx_id", "invalid"))?;
+    let t = decode_tx(ctx, &row)?;
+    if t.data.status() != "categorised" || !t.data.splits.is_empty() || t.data.account.as_deref() != Some(account) {
         return Err(AppError::field("bank_tx_id", "invalid"));
     }
-    let a = load_account(st, ctx, t.account_id).await?;
+    let a = open_doc(&ctx.dek, "bank_accounts", t.account_id, row.get::<Vec<u8>, _>("account_data").as_slice())?;
     Ok(round2(t.data.amount * t.rate(&a)))
 }
 
@@ -3763,6 +3782,7 @@ async fn record_links(
             rate: (a.currency != AED).then(|| a.rate()),
             cheque: None,
             reverse_settlement: false,
+            cash_funded: false,
             cleared: None,
             voucher: None,
         };

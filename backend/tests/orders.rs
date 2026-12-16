@@ -690,6 +690,7 @@ async fn deliveries_undo_bill_and_portal_follow_what_left() {
     let so = confirmed(&mut b).await;
     let both = json!({ "lines": [{ "line": 0, "quantity": "5" }, { "line": 0, "quantity": "5" }], "date": day(3), "deliver": true });
     let dn = id(&b.ok("POST", &format!("{base}/sales-orders/{so}/deliver"), Some(both)).await);
+    bill["supply_date"] = json!(day(3));
     bill["lines"] = json!([paper_line(&so, "4", json!(paper))]);
     let inv = id(&b.ok("POST", &format!("{base}/invoices"), Some(bill.clone())).await);
     b.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
@@ -707,6 +708,7 @@ async fn deliveries_undo_bill_and_portal_follow_what_left() {
     let five = |d: i64| json!({ "lines": [{ "line": 0, "quantity": "5" }], "date": day(d), "deliver": true });
     let dn1 = id(&b.ok("POST", &format!("{o2}/deliver"), Some(five(5))).await);
     let dn2 = id(&b.ok("POST", &format!("{o2}/deliver"), Some(five(2))).await);
+    bill["supply_date"] = json!(day(5));
     bill["lines"] = json!([paper_line(&so2, "5", json!(paper))]);
     let inv2 = id(&b.ok("POST", &format!("{base}/invoices"), Some(bill.clone())).await);
     b.ok("POST", &format!("{base}/invoices/{inv2}/issue"), None).await;
@@ -1173,4 +1175,33 @@ async fn certificates_check_every_line_and_share_the_retention_cap() {
     let row = report["rows"].as_array().unwrap().iter().find(|r| r["order_id"] == so["id"]).unwrap().clone();
     assert_eq!(dec(&row["retention_held"]), Decimal::from(40), "{report}");
     assert_eq!(dec(&report["total_aed"]), Decimal::from(40));
+}
+
+#[tokio::test]
+async fn each_delivery_keeps_its_supply_date_when_billed_later() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    let mut body = order_body(&oasis, &paper);
+    body["lines"].as_array_mut().unwrap().truncate(1);
+    let order = b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await;
+    let o = format!("{base}/sales-orders/{}", order["id"].as_str().unwrap());
+    b.ok("POST", &format!("{o}/status"), Some(json!({"status":"confirmed"}))).await;
+    let dates = [(today() - Duration::days(35), "4"), (today() - Duration::days(1), "6")];
+    for (day, q) in dates {
+        b.ok(
+            "POST",
+            &format!("{o}/deliver"),
+            Some(json!({"date":day.to_string(), "deliver":true,
+            "lines":[{"line":0,"quantity":q}]})),
+        )
+        .await;
+    }
+    for (day, q) in dates {
+        let doc = b.ok("POST", &format!("{o}/invoice"), None).await;
+        let url = format!("{base}/invoices/{}", doc["invoice_id"].as_str().unwrap());
+        let draft = b.ok("GET", &url, None).await;
+        assert_eq!(draft["supply_date"], day.to_string());
+        assert_eq!(draft["lines"][0]["quantity"], q);
+        b.ok("POST", &format!("{url}/issue"), None).await;
+    }
 }

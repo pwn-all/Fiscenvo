@@ -784,6 +784,10 @@ pub(crate) fn payment_account(p: &crate::invoices::Payment) -> &str {
 /// When the net revenue of an invoice is earned, if not simply on the day its entry is booked (`booked_on`): over its
 /// service period, or on an earlier date of supply, unless that falls in the entry's month anyway.
 fn revenue_schedule(s: &Stored, booked: Date, net: Decimal) -> Option<Vec<(Date, Decimal)>> {
+    // IFRS 15.88: the change in price belongs to the adjustment period.
+    if s.doc.period_is_reference {
+        return None;
+    }
     let i = &s.doc.input;
     let date = |x: &Option<String>| x.as_deref().and_then(v::parse_date);
     if let (Some(start), Some(end)) = (date(&i.period_start), date(&i.period_end)) {
@@ -1620,8 +1624,12 @@ impl Cost {
 /// Keep each account's (and dimension's, B115) total for the ledger schedules and each tag's share for Corporate Tax,
 /// in line order.
 fn part_costs(d: &crate::expenses::ExpenseData) -> Vec<Cost> {
+    costs_of(d, &d.parts())
+}
+
+fn costs_of(d: &crate::expenses::ExpenseData, parts: &[crate::expenses::ExpenseData]) -> Vec<Cost> {
     let mut out: Vec<Cost> = Vec::new();
-    for p in d.parts() {
+    for p in parts {
         let t = p.totals();
         let goods = if p.customs_release { Decimal::ZERO } else { t.net_aed };
         let cost = goods + t.vat_aed - t.recoverable_vat_aed - t.residual_vat_aed;
@@ -1771,15 +1779,45 @@ fn bill_payment_entries(e: &StoredExpense, m: &BillMoney, memo: &str, currency: 
 }
 
 pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
-    expense_postings_since(e, basis, None)
+    expense_with_suspension(e, basis, acct::VAT_SUSPENDED, None)
 }
 
-fn expense_postings_since(e: &StoredExpense, basis: Basis, rules_from: Option<Date>) -> Vec<Posting> {
+/// `rules_from`: earlier postings keep the rules in force when their books or returns were closed (migration 0540).
+fn expense_with_suspension(e: &StoredExpense, basis: Basis, suspended: &str, rules_from: Option<Date>) -> Vec<Posting> {
+    let mut postings = purchase_postings(e, basis, rules_from);
+    // Arts. 25, 48, 55. Book the full liability on import and release it from suspense instead
+    // of crediting output again when the purchase is recognised (on cash books, as it is paid).
+    if e.imported.is_none()
+        && let Some(day) = e.data.earlier_liability()
+    {
+        let amount: Decimal = e.data.parts().iter().filter(|p| p.self_assessed()).map(|p| p.totals().vat_aed).sum();
+        if !amount.is_zero() {
+            for p in &mut postings {
+                for l in p.lines.iter_mut().filter(|l| l.account == acct::VAT_OUTPUT) {
+                    l.account = suspended.into();
+                }
+            }
+            postings.push(entry(
+                day,
+                INPUT_VAT,
+                e.id,
+                e.data.document_number.as_deref().unwrap_or(""),
+                "Reverse charge before input recovery",
+                vec![signed(suspended, amount), signed(acct::VAT_OUTPUT, -amount)],
+            ));
+        }
+    }
+    postings
+}
+
+fn purchase_postings(e: &StoredExpense, basis: Basis, rules_from: Option<Date>) -> Vec<Posting> {
     if e.data.credit_note {
         // A supplier credit note: the entries of the same purchase, debits and credits swapped.
         let purchase = StoredExpense {
             id: e.id,
-            data: crate::expenses::ExpenseData { credit_note: false, ..e.data.clone() },
+            // The credit already states the recoverable share to reverse. Cash received back
+            // from a supplier is not fresh cash consideration paid for a purchase.
+            data: crate::expenses::ExpenseData { credit_note: false, part: true, ..e.data.clone() },
             attachment_type: None,
             approval: None,
             ever_booked: true,
@@ -1790,7 +1828,7 @@ fn expense_postings_since(e: &StoredExpense, basis: Basis, rules_from: Option<Da
             updated_at: e.updated_at,
             deferral: None,
         };
-        return expense_postings_since(&purchase, basis, rules_from).into_iter().map(flipped).collect();
+        return purchase_postings(&purchase, basis, rules_from).into_iter().map(flipped).collect();
     }
     let d = &e.data;
     let reference = d.document_number.clone().unwrap_or_default();
@@ -1843,7 +1881,7 @@ fn expense_postings_since(e: &StoredExpense, basis: Basis, rules_from: Option<Da
     let mut lines = vec![PostLine::debit(acct::VAT_INPUT, input), PostLine::credit(acct::VAT_OUTPUT, self_assessed)];
     if basis == Basis::Cash {
         if bill {
-            return cash_bill(e, costs, input, self_assessed, to_pay, &bill_values(e, to_pay, rules_from), &memo);
+            return cash_bill(e, self_assessed, to_pay, &bill_values(e, to_pay, rules_from), &memo);
         }
         // Everything, capital purchases included, is a cost of the day it is paid.
         lines.extend(costs.iter().flat_map(Cost::full));
@@ -1905,39 +1943,57 @@ fn expense_postings_since(e: &StoredExpense, basis: Basis, rules_from: Option<Da
 /// rounding leaves goes to the largest cost, and the payment that settles the bill takes what is left of each.
 fn cash_bill(
     e: &StoredExpense,
-    costs: Vec<Cost>,
-    input: Decimal,
     self_assessed: Decimal,
     to_pay: Decimal,
     values: &[AmountsAed],
     memo: &str,
 ) -> Vec<Posting> {
-    let reference = e.data.document_number.as_deref().unwrap_or_default();
-    let largest = (0..costs.len()).max_by_key(|&i| costs[i].total.abs()).unwrap_or(0);
-    let mut parts = costs;
-    parts.push(Cost::new(acct::VAT_INPUT.into(), Dims::new(), input));
-    parts.push(Cost::new(acct::VAT_OUTPUT.into(), Dims::new(), -self_assessed));
-    let mut booked = vec![Decimal::ZERO; parts.len()];
+    let d = &e.data;
+    let reference = d.document_number.as_deref().unwrap_or_default();
+    let mut booked = std::collections::BTreeMap::new();
     let mut paid = Decimal::ZERO;
     let mut out = Vec::new();
     for BillMoney { day, aed, account, money, cleared, .. } in bill_cash_money(e, values) {
         paid += aed;
-        let mut shares: Vec<Decimal> = parts
+        // A payment may take the supply through the cash limit in either direction.
+        // Compare cumulative targets by cost group and tax tag so a change catches
+        // up the share paid earlier without changing any earlier payment's posting.
+        let lines_at = d.parts_at(Some(day));
+        let input = lines_at
             .iter()
-            .zip(&booked)
-            .map(|(c, done)| (if paid >= to_pay { c.total } else { round2(c.total * paid / to_pay) }) - done)
-            .collect();
-        let rest = aed - shares.iter().sum::<Decimal>();
+            .map(|p| {
+                let t = p.totals();
+                t.recoverable_vat_aed + t.residual_vat_aed
+            })
+            .sum();
+        let mut parts = costs_of(d, &lines_at);
+        if d.lease_id.is_some() {
+            for c in &mut parts {
+                c.account = expense_account("rent").into();
+            }
+        }
+        let largest = (0..parts.len()).max_by_key(|&i| parts[i].total.abs()).unwrap_or(0);
+        parts.push(Cost::new(acct::VAT_INPUT.into(), Dims::new(), input));
+        parts.push(Cost::new(acct::VAT_OUTPUT.into(), Dims::new(), -self_assessed));
+        let mut shares: Vec<Decimal> =
+            parts.iter().map(|c| if paid >= to_pay { c.total } else { round2(c.total * paid / to_pay) }).collect();
+        let rest = paid - shares.iter().sum::<Decimal>();
         shares[largest] += rest;
-        let mut lines: Vec<PostLine> =
-            parts.iter().zip(&shares).flat_map(|(c, x)| c.lines(*x, paid - aed, paid, to_pay)).collect();
+        let mut lines = Vec::new();
+        for (i, (c, share)) in parts.iter().zip(shares).enumerate() {
+            for mut line in c.lines(share, Decimal::ZERO, paid, to_pay) {
+                let target = line.debit - line.credit;
+                let before = booked.insert((i, line.deductibility.clone()), target).unwrap_or_default();
+                let delta = target - before;
+                line.debit = delta.max(Decimal::ZERO);
+                line.credit = (-delta).max(Decimal::ZERO);
+                lines.push(line);
+            }
+        }
         let mut payment = PostLine::credit(&account, money);
         payment.bank_line = cleared.map(|(_, _, line)| line);
         lines.push(payment);
         lines.push(signed(acct::FX_DIFFERENCES, money - aed));
-        for (b, x) in booked.iter_mut().zip(&shares) {
-            *b += x;
-        }
         out.push(entry(day, "expense", e.id, reference, memo, lines));
     }
     out
@@ -2258,6 +2314,28 @@ fn disposals(assets: &[Asset]) -> Vec<(Date, Decimal)> {
     assets.iter().filter(|a| a.sale.is_none()).filter_map(|a| Some((a.disposed?, a.proceeds))).collect()
 }
 
+/// Only the purchase lines establish use. A header can carry the first line's
+/// attribution for display even when the asset has multiple distinct uses.
+fn capital_use(d: &crate::expenses::ExpenseData) -> &str {
+    let (mut taxable, mut exempt) = (false, false);
+    for p in d.parts_at(None) {
+        if p.claimable_vat_aed().is_zero() {
+            continue;
+        }
+        match p.attribution.as_str() {
+            "residual" => return "residual",
+            "exempt" => exempt = true,
+            _ => taxable = true,
+        }
+    }
+    match (taxable, exempt) {
+        (true, true) => "mixed",
+        (true, false) => "taxable",
+        (false, true) => "exempt",
+        _ => &d.attribution,
+    }
+}
+
 /// The register's assets under the capital assets scheme, W and Year 1's use taken from their purchase unless entered.
 fn capital(assets: &[Asset], expenses: &[StoredExpense]) -> Vec<crate::recovery::CapitalAsset> {
     assets
@@ -2269,11 +2347,9 @@ fn capital(assets: &[Asset], expenses: &[StoredExpense]) -> Vec<crate::recovery:
                 id: a.id,
                 name: a.name.clone(),
                 first_use: opt_day(&scheme.first_use).unwrap_or(a.acquired),
-                input_tax: scheme
-                    .input_tax
-                    .or_else(|| purchase.map(|e| e.data.claimable_vat_aed()))
-                    .unwrap_or_default(),
-                attribution: purchase.map(|e| e.data.attribution.clone()),
+                input_tax: scheme.input_tax.unwrap_or_default(),
+                purchase: purchase.map(|e| Box::new(e.data.clone())),
+                attribution: purchase.map(|e| capital_use(&e.data).to_owned()),
                 disposed: a.disposed,
                 returned: a
                     .returned_sale()
@@ -2330,6 +2406,7 @@ async fn ensure_recovery_unlocked(
     let entries = |register: &[Asset]| -> BTreeMap<(Date, String), usize> {
         let (disposals, capital) = (disposals(register), capital(register, expenses));
         let docs = |capital| crate::recovery::Docs {
+            assigned: None,
             invoices: invoices.iter().collect(),
             expenses,
             disposals: &disposals,
@@ -2337,7 +2414,7 @@ async fn ensure_recovery_unlocked(
             income: &income,
         };
         let mut out = BTreeMap::new();
-        for p in crate::recovery::postings(&s, &cal, &docs(&capital), crate::filings::today()) {
+        for p in crate::recovery::postings(&s, &cal, &docs(&capital), (st.filing_day)()) {
             *out.entry((p.date, format!("{:?}", p.lines))).or_insert(0) += 1;
         }
         // A year used for both is the group's percentage, of every member's purchases: compared by its use, as the
@@ -2797,6 +2874,7 @@ pub(crate) async fn rules_from(st: &AppState, ctx: &CompanyCtx) -> AppResult<Opt
 pub struct Sources {
     /// Earlier postings keep the rules in force when their books or returns were closed.
     rules_from: Option<Date>,
+    filing_day: Date,
     residual: crate::recovery::Residual,
     /// `residual` is a VAT group return's (`InGroup`).
     group: bool,
@@ -2856,6 +2934,7 @@ pub(crate) async fn sources_in_group(
     module.extend(leases::postings(st, ctx, &custom).await?.into_iter().map(|p| (Some(Basis::Accrual), p)));
     let mut src = Sources {
         rules_from: rules_from(st, ctx).await?,
+        filing_day: (st.filing_day)(),
         residual: Default::default(),
         group: false,
         closed_capital_vat,
@@ -2930,6 +3009,7 @@ async fn residual_of(
 ) -> AppResult<crate::recovery::Residual> {
     let sales = disposals(&assets(stored, expenses));
     let docs = crate::recovery::Docs {
+        assigned: None,
         invoices: invoices.iter().filter(|i| crate::filings::in_returns(i)).collect(),
         expenses,
         disposals: &sales,
@@ -2945,6 +3025,7 @@ fn register(src: &Sources) -> Vec<Asset> {
     let Some((cal, s, income)) = src.recovery.as_deref() else { return list };
     let sales = disposals(&list);
     let docs = crate::recovery::Docs {
+        assigned: None,
         invoices: src.invoices.iter().collect(),
         expenses: &src.expenses,
         disposals: &sales,
@@ -2986,7 +3067,7 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
         src.invoices.iter().flat_map(|s| invoice_postings_since(s, basis, src.rules_from)).collect();
     let suspended = role_code(&src.custom, acct::VAT_SUSPENDED).unwrap_or_else(|| acct::VAT_SUSPENDED.into());
     let with_vat = |e: &StoredExpense| {
-        let mut p = expense_postings_since(e, basis, src.rules_from);
+        let mut p = expense_with_suspension(e, basis, &suspended, src.rules_from);
         if basis == Basis::Accrual {
             p.extend(input_vat_postings_with(e, &suspended, src.residual.of(e.id), src.rules_from));
         }
@@ -3028,6 +3109,7 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
         let (disposals, capital) = (disposals(&register), capital(&register, &src.expenses));
         let invoices = src.invoices.iter().collect();
         let docs = crate::recovery::Docs {
+            assigned: Some(&src.residual),
             invoices,
             expenses: &src.expenses,
             disposals: &disposals,
@@ -3038,7 +3120,7 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
             s,
             cal,
             &docs,
-            crate::filings::today(),
+            src.filing_day,
             match basis {
                 Basis::Accrual => crate::recovery::PostingBasis::Accrual(&capitalised),
                 Basis::Cash => crate::recovery::PostingBasis::Cash(src.rules_from.unwrap_or(Date::MIN)),
@@ -4743,7 +4825,7 @@ async fn update_asset(
         a.terms.class = None;
         a.terms.class_id = None;
         let acquired = e.data.tax_point().ok_or_else(AppError::not_found)?;
-        validate_asset(&a, &chart, Some((acquired, expense_cost(e), e.data.attribution.as_str())))?;
+        validate_asset(&a, &chart, Some((acquired, expense_cost(e), capital_use(&e.data))))?;
         ensure_scrapped(&a, overlay)?;
         let row = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7);
         (row, Some(id), expense_asset(e, Some(&a)))
@@ -5308,6 +5390,8 @@ mod tests {
             attributes: Vec::new(),
             origin_country: None,
             margin_sources: Vec::new(),
+            margin_cost: None,
+            margin_credit: Vec::new(),
             retention: false,
             retention_of: None,
             retention_rate: None,
@@ -6554,6 +6638,7 @@ mod tests {
     fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {
         Sources {
             rules_from: None,
+            filing_day: crate::filings::today(),
             residual: Default::default(),
             group: false,
             closed_capital_vat: BTreeMap::new(),

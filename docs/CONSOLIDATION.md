@@ -69,7 +69,8 @@ units still held (IAS 2.9, 33–34). For example, writing a purchase of AED 100 
 the group AED 80 records a group loss of AED 80. The Tax Group's
 computation and accounting schedule use the same eliminations for income, cost of revenue and closing stock (CT Law
 Art. 42(1), MD 301/2024 Art. 6(2), IFRS 10.B86(c), IAS 2.34); there the released margin counts for the member that
-sold the goods inside the group, and goods that member sold before the Tax Group formed defer nothing. Example (scenario test
+sold the goods inside the group, and goods sold before both were members (before the Tax Group formed, or before a
+later subsidiary's `joined_on`) defer nothing. Example (scenario test
 `intercompany_margin_follows_the_billed_receipt_until_resale`): goods costing AED 80 sold to the other member for
 AED 100 carry at AED 80 in the group's stock and no profit; when the buyer resells them outside the group, the group's
 profit includes the AED 20 in that period. Not traced: receipts beyond the purchase's net amount, returns, and goods
@@ -122,6 +123,9 @@ keeps it, and a change of members must leave it valid (else 422 on `companies.<i
 carries `revision`, the version stored: `PUT` with it is refused (`409 group_changed`) once the group changed since
 (a Tax Group return marked filed in another tab); without it, only one changed while the request ran is
 ([API.md](API.md#revisions)).
+Add a later subsidiary through the Tax Group update. Include the company ID in both `joined_on`
+and `ownership`. The date governs Corporate Tax membership. Consolidation reports continue to use
+the current list of companies.
 
 ```ts
 type GroupIn = { name: string; companies: string[]; year_end_month?: number; revision?: string }; // 2–20 companies

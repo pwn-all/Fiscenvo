@@ -1535,6 +1535,7 @@ mod tests {
     fn emaratax_lines_add_up_to_profit_before_tax() {
         let src = Sources {
             rules_from: None,
+            filing_day: crate::filings::today(),
             residual: Default::default(),
             group: false,
             closed_capital_vat: BTreeMap::new(),

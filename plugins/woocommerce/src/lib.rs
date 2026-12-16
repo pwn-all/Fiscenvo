@@ -26,7 +26,7 @@ const PER_PAGE: u32 = 50;
 const PAGES: u32 = 15;
 /// Only what the booking reads: no names, emails, phones or addresses besides the delivery country.
 const FIELDS: &str = "id,number,status,currency,date_created_gmt,date_modified_gmt,date_paid_gmt,total,\
-                      shipping.country,line_items,shipping_lines,fee_lines,tax_lines,refunds";
+                      shipping.country,shipping.state,line_items,shipping_lines,fee_lines,tax_lines,refunds";
 const USER_AGENT: &str = "Fiscenvo-WooCommerce-plugin/1.0";
 
 /// `https://shop.example.com` (or a WordPress in a folder, `https://example.com/shop`) from what a person
@@ -216,7 +216,8 @@ fn parse(o: &Value) -> Result<Order, String> {
         })
         .collect();
     let export = o["shipping"]["country"].as_str().is_some_and(|c| !c.is_empty() && c != "AE");
-    Ok(Order { id, label, created, date, action, export, lines, paid, follow_ups })
+    let delivery_emirate = o["shipping"]["state"].as_str().filter(|_| !export).and_then(fiscenvo_sales::emirate);
+    Ok(Order { id, label, created, date, action, export, delivery_emirate, lines, paid, follow_ups })
 }
 
 /// The orders of one answer, or why there are none.
@@ -415,7 +416,10 @@ mod tests {
         ] {
             assert!(query.split('&').any(|p| p == part), "{part} in {query}");
         }
-        assert!(query.contains("_fields=id,number,status,currency,") && query.contains("shipping.country,line_items"));
+        assert!(
+            query.contains("_fields=id,number,status,currency,")
+                && query.contains("shipping.country,shipping.state,line_items")
+        );
         assert!(!query.contains("billing"), "no buyer details are read");
         assert_eq!(second_before("2026-12-06T08:00:00").as_deref(), Some("2026-12-06T07:59:59"));
         assert_eq!(second_before("2026-12-06T10:00:00Z").as_deref(), Some("2026-12-06T09:59:59"));
@@ -440,7 +444,10 @@ mod tests {
 
     #[test]
     fn parses_an_order_with_a_coupon_delivery_a_fee_and_refunds() {
-        let o = parse(&orders(PAGE_1)[0]).unwrap();
+        let mut order = orders(PAGE_1).remove(0);
+        order["shipping"]["state"] = json!("Ras Al Khaimah");
+        let o = parse(&order).unwrap();
+        assert_eq!(o.delivery_emirate, Some("RAK"));
         assert_eq!((o.id.as_str(), o.label.as_str()), ("1001", "WooCommerce order #1001"));
         assert_eq!(o.created, "2026-12-05T21:30:00Z");
         // Paid at 21:31 GMT: the next day in Dubai.

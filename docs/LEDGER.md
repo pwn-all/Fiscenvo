@@ -152,7 +152,8 @@ expense not created, edited or deleted, while any of them lies in a closed perio
 [Amendments](#amendments)). A credit or debit note drafted from an invoice does not copy its service period
 (only a summary invoice's, which PINT AE requires it to state, ibr-138-ae): a change of price is revenue of
 the period it is made in (IFRS 15.88), so the note posts on its own date and never reaches back into the
-invoice's months, which may be filed.
+invoice's months, which may be filed. The original summary period remains on a new credit or debit note
+as a reference only. Existing issued notes keep their original revenue schedules.
 
 ### Expense payments
 

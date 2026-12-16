@@ -247,6 +247,7 @@ test('expense helpers: VAT suggestion, recoverable share, sums', () => {
 	assert.equal(suggestVat('1000', 'standard'), '50.00');
 	assert.equal(suggestVat('10.10', 'reverse_charge'), '0.51'); // 0.505 → 0.51
 	assert.equal(suggestVat('1000', 'import_goods'), '50.00');
+	assert.equal(suggestVat('400', 'import_goods', 'reverse_charge', 'AED', '900'), '45.00');
 	assert.equal(suggestVat('1000', 'exempt'), '0.00');
 	assert.equal(suggestVat('1000', 'import_goods', 'paid_at_customs'), '50.00');
 	assert.equal(suggestVat('1000', 'import_goods', 'suspended'), '0.00');
@@ -290,6 +291,17 @@ test('header auto-mapping and value normalisation', () => {
 	assert.equal(emirateCode('Ras Al Khaimah'), 'RAK');
 	assert.equal(flag('AE'), '\u{1F1E6}\u{1F1EA}');
 	assert.deepEqual(countryOptions('en').slice(0, 6).map((o) => o.code), ['AE', 'SA', 'QA', 'KW', 'BH', 'OM']);
+});
+
+test('purchase CSV maps the customs base independently of supplier cost', () => {
+	const map = autoMap(['date','supplier_name','supplier_country','net_amount','vat_amount','treatment','customs','import_value','permit_no','supply_date'], 'expenses');
+	const row = mapExpense(['2026-04-02','Parts Ltd','CN','400','45','import_goods','reverse_charge','900','101-26-1234567','31/03/2026'], map, 'DMY');
+	assert.deepEqual([row.net_amount, row.import_value, row.vat_amount], ['400.00', '900.00', '45.00']);
+	assert.deepEqual([row.supplier_country, row.treatment, row.customs, row.permit_no, row.supply_date], ['CN', 'import_goods', 'reverse_charge', '101-26-1234567', '2026-03-31']);
+	const payable = mapExpense(['400','45','900','import_goods','reverse_charge'], { total: 0, vat: 1, import_value: 2, treatment: 3, customs: 4 }, 'DMY');
+	assert.equal(payable.net_amount, '400.00');
+	const missing = mapExpense(['400','400','reverse_charge'], { total: 0, net: 1, treatment: 2 }, 'DMY');
+	assert.equal(missing.vat_amount, '');
 });
 
 test('row mapping: customers and expenses', () => {
@@ -1214,6 +1226,16 @@ test('noon transaction totals without a payment row are not payouts', () => {
 	const out = mapSettlement(csv, settlementMapping(csv.headers, 'noon_transactions'), 'noon_transactions');
 	assert.equal(out.rows.length, 4);
 	assert.deepEqual(out.payouts, []);
+});
+
+test('marketplace summaries keep destinations separate before netting', () => {
+	const csv = parseCsv(
+		'Transaction Date,Order Number,Transaction Type,Emirate,Net Proceeds\n' +
+			'2027-03-01,,Order,Sharjah,105.00\n' +
+			'2027-03-01,,Order,AE-DU,210.00\n'
+	);
+	const out = mapSettlement(csv, settlementMapping(csv.headers, 'noon_transactions'), 'noon_transactions');
+	assert.deepEqual(out.rows.map((r) => [r.emirate, r.amount]), [['SHJ', '105.00'], ['DXB', '210.00']]);
 });
 
 test('settlement mapping: types, fee signs, payout rows, currencies and dates', () => {

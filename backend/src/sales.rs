@@ -863,6 +863,9 @@ pub(crate) fn for_customer(mut json: Value) -> Value {
     for line in o.get_mut("lines").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut)
     {
         line.remove("purchase_price");
+        line.remove("margin_cost");
+        line.remove("margin_credit");
+        line.remove("margin_sources");
     }
     if let Some(t) = o.get_mut("totals").and_then(Value::as_object_mut) {
         t.remove("margin_vat");
@@ -1898,7 +1901,7 @@ async fn checked_recurring(
     d.template.credit_note = None;
     d.template.issue_date = d.start_date.clone();
     d.template.due_date = None;
-    d.template.supply_date = None;
+    d.template.supply_date = d.template.flag(crate::pint_ae::FLAG_SUMMARY).then(|| d.start_date.clone());
     d.template.stock_release_date = None;
     if let Some(d) = d.template.delivery.as_mut() {
         d.date = None;
@@ -2699,6 +2702,9 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
                 input.adjustments.extend_from_slice(sub.adjustments_on(date));
             }
             input.issue_date = date.to_string();
+            if input.flag(crate::pint_ae::FLAG_SUMMARY) {
+                input.supply_date = Some(date.to_string());
+            }
             // Facts of one supply never repeat: a scrap buyer's declarations, a customs declaration, a tax-free tag.
             (input.rc_declared_on, input.customs_declaration, input.tax_free_tag) = (None, None, None);
             input.issue_date_reason = None; // why one document kept another date

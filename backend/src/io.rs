@@ -316,6 +316,10 @@ async fn export_csv(
                         "net_aed",
                         "recoverable_vat_aed",
                         "total_aed",
+                        "supply_date",
+                        "customs",
+                        "permit_no",
+                        "import_value",
                     ],
                     &extra,
                 ),
@@ -340,6 +344,10 @@ async fn export_csv(
                             json!(t.net_aed),
                             json!(t.recoverable_vat_aed),
                             json!(t.total_aed),
+                            json!(d.supply_date),
+                            json!((d.treatment == "import_goods").then_some(&d.customs)),
+                            json!(d.permit_no),
+                            json!(d.import_value),
                         ],
                         more,
                     ]
@@ -653,6 +661,10 @@ fn waiting(row: &Value) -> bool {
 }
 
 fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Date)> {
+    read_expense(row, filed, false)
+}
+
+fn read_expense(row: Value, filed: &[(Date, Date)], restoring: bool) -> AppResult<(ExpenseData, Date)> {
     let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
     // A restored bill keeps the payments that moved money (links to other records do not survive their new ids), as
     // `add_payment` takes them: a money method, a reference of 100 characters at most, a bank account's code or cash;
@@ -689,7 +701,13 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
     // A supplier's bad-debt notice is recorded on the bill afterwards (`POST …/bad-debt-notice` checks it), never read.
     (d.payments, d.bad_debt_notice) = (Some(kept), None);
     d.plan_as_bill(crate::invoices::today());
+    let single_date = restoring && d.supply_date.is_none();
     d.normalize();
+    // Before purchases had a separate liability date, their VAT was posted
+    // on the claim date. A document merge must not split that historical entry.
+    if single_date {
+        d.supply_date = None;
+    }
     let date = d.validate()?;
     let paid_total = d.paid().iter().try_fold(rust_decimal::Decimal::ZERO, |a, p| a.checked_add(p.amount));
     if paid_total.is_none_or(|sum| sum > d.gross()) {
@@ -702,11 +720,12 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
 }
 
 /// What a row of a purchase file says about its line (`expenses::PurchaseLine`).
-const LINE_KEYS: [&str; 11] = [
+const LINE_KEYS: [&str; 12] = [
     "description",
     "category",
     "account",
     "net_amount",
+    "import_value",
     "vat_amount",
     "treatment",
     "customs",
@@ -823,7 +842,8 @@ async fn insert_expenses(
     rows: &[(ExpenseData, Date, Option<String>)],
     submitted_by: Option<Uuid>,
     tx: &mut sqlx::PgConnection,
-) -> AppResult<()> {
+) -> AppResult<Vec<Uuid>> {
+    let mut ids = Vec::with_capacity(rows.len());
     let profiles = crate::suppliers::profiles_in(&mut *tx, ctx).await?;
     // Linked to the profile its supplier has here, as a bill entered by hand (an id in the file is not taken).
     let mut linked = rows
@@ -842,7 +862,7 @@ async fn insert_expenses(
         let d = &d;
         let id = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO expenses (id, company_id, date, data, approval, submitted_by) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO expenses (id, company_id, date, data, approval, submitted_by, liability_on) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id)
         .bind(ctx.id)
@@ -850,11 +870,13 @@ async fn insert_expenses(
         .bind(seal_doc(&ctx.dek, "expenses", id, d))
         .bind(approval)
         .bind(submitted_by)
+        .bind(d.earlier_liability())
         .execute(&mut *tx)
         .await?;
         crate::review::consider_in(&mut *tx, ctx, "expense", id, Some("import")).await?;
+        ids.push(id);
     }
-    Ok(())
+    Ok(ids)
 }
 
 async fn import_customers(
@@ -1219,19 +1241,28 @@ async fn import_backup(
             if status == "draft" && doc.input.customer_id.is_none() {
                 return Err(AppError::field("customer_id", "invalid"));
             }
-            invoices::normalize(&mut doc.input);
+            invoices::normalize_document(&mut doc.input, status == "issued");
             // An issued document keeps its buyer frozen in `doc.customer`: its customer may have been deleted
             // since (deleted customers are not in the file), so it comes back without one.
             let detached = status == "issued" && doc.customer.is_some() && doc.input.customer_id.is_none();
             match invoices::validate(&doc.input) {
-                Err(AppError::Validation(f)) if detached => {
-                    let rest: Vec<_> =
-                        f.into_iter().filter(|(k, c)| (k.as_str(), *c) != ("customer_id", "required")).collect();
+                Err(AppError::Validation(f)) if status == "issued" => {
+                    // Older summaries without a supply date keep their posting. A draft
+                    // must supply the date before it can be issued.
+                    let rest: Vec<_> = f
+                        .into_iter()
+                        .filter(|(k, code)| {
+                            *code != "required" || !(k == "supply_date" || (detached && k == "customer_id"))
+                        })
+                        .collect();
                     if !rest.is_empty() {
                         return Err(AppError::Validation(rest));
                     }
                 }
                 r => r?,
+            }
+            if status == "issued" {
+                invoices::credits::restored_values(&doc)?;
             }
             // The cheque register is not in this file (the full backup has it): a cheque's payments come back as the money
             // it brought, a bank payment on the day it cleared; held, bounced or returned, nothing.
@@ -1324,25 +1355,31 @@ async fn import_backup(
                 r.invoice_id = r.invoice_id.map(remap);
             }
         }
+        for part in doc.input.lines.iter_mut().flat_map(|l| &mut l.margin_credit) {
+            part.sale = remap(part.sale);
+        }
     }
 
     // Expenses: every row of the file is restored as it was, the same supplier document on two dates (a confirmed
     // duplicate) included. A row is skipped only for a purchase already here with the same key (pending and
     // rejected ones too), each matched once, so restoring a file twice adds nothing.
-    let mut here: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut here: HashMap<(String, String, String), Vec<Uuid>> = HashMap::new();
     // A reversed purchase here is out of the books: a row of the file is not it.
     for e in expenses::load_range_all(&st, &ctx, None, None).await?.into_iter().filter(|e| e.data.reversal.is_none()) {
-        *here.entry(expense_key(&e.data)).or_default() += 1;
+        here.entry(expense_key(&e.data)).or_default().push(e.id);
     }
+    let mut source_ids = HashMap::new();
+    let mut new_sources = Vec::new();
     let mut new_expenses = Vec::new();
     for (i, row) in raw_expenses.into_iter().enumerate() {
+        let old_id = row["id"].as_str().and_then(|id| id.parse::<Uuid>().ok());
         if row["imported_cutover"].is_string() {
             report.error("expenses", i, AppError::field("imported_cutover", "not_restorable"));
             continue;
         }
         // Pending and rejected expenses stay out of the books, as in the backup.
         let approval = row["approval"].as_str().filter(|a| ["pending", "rejected"].contains(a)).map(str::to_string);
-        let (mut d, date) = match expense_row(row, &filed) {
+        let (mut d, date) = match read_expense(row, &filed, true) {
             Err(e) => {
                 report.error("expenses", i, e);
                 continue;
@@ -1357,18 +1394,35 @@ async fn import_backup(
             report.skipped += 1;
             continue;
         }
-        match here.get_mut(&expense_key(&d)).filter(|n| **n > 0) {
-            Some(n) => {
-                *n -= 1;
-                report.skipped += 1;
+        if let Some(id) = here.get_mut(&expense_key(&d)).and_then(Vec::pop) {
+            if let Some(old) = old_id {
+                source_ids.insert(old, id);
             }
-            None => new_expenses.push((d, date, approval)),
+            report.skipped += 1;
+        } else {
+            new_sources.push(old_id);
+            new_expenses.push((d, date, approval));
         }
     }
 
     if let Some(mut tx) = write {
         let profile = ctx.profile(&st.db).await?;
         insert_customers(&st, &ctx, &new_customers, &mut tx).await?;
+        // The submitter is not in the backup: any admin may decide on restored pending expenses.
+        let inserted = insert_expenses(&ctx, &new_expenses, None, &mut tx).await?;
+        for (old, id) in new_sources.into_iter().zip(inserted) {
+            if let Some(old) = old {
+                source_ids.insert(old, id);
+            }
+        }
+        // Keep a margin sale attached to its purchase, including a bill already here.
+        for line in new_invoices.iter_mut().flat_map(|(_, _, _, _, doc, _)| &mut doc.input.lines) {
+            for source in &mut line.margin_sources {
+                if let Some(new) = source_ids.get(source) {
+                    *source = *new;
+                }
+            }
+        }
         for (id, kind, status, number, doc, source) in &new_invoices {
             crate::review::consider_in(&mut tx, &ctx, "invoice", *id, Some("import")).await?;
             sqlx::query(
@@ -1384,8 +1438,6 @@ async fn import_backup(
             .execute(&mut *tx)
             .await?;
         }
-        // The submitter is not in the backup: any admin may decide on restored pending expenses.
-        insert_expenses(&ctx, &new_expenses, None, &mut tx).await?;
         advance_sequences(&mut tx, ctx.id, &profile, new_invoices.iter().filter_map(|(_, _, _, n, ..)| n.as_deref()))
             .await?;
         tx.commit().await?;
@@ -1625,6 +1677,22 @@ mod tests {
         let mut d: ExpenseData = serde_json::from_value(grouped[0].1.clone()).unwrap();
         d.normalize();
         assert_eq!((d.net_amount.to_string(), d.lines.len()), ("1500".to_string(), 2));
+    }
+
+    #[test]
+    fn grouped_imports_keep_each_customs_value_separate_from_cost() {
+        let line = |name, cost, base| {
+            json!({
+                "date":"2026-03-31", "supplier_name":"Gulf Supplies", "document_number":"B-1",
+                "description":name, "net_amount":cost, "import_value":base, "vat_amount":"0",
+                "treatment":"import_goods", "customs":"reverse_charge"
+            })
+        };
+        let rows = group_lines(vec![line("Cans", "400", "900"), line("Bottles", "300", "400")]);
+        let mut d: ExpenseData = serde_json::from_value(rows[0].1.clone()).unwrap();
+        d.normalize();
+        assert_eq!(d.vat_base_aed(), rust_decimal::Decimal::from(1300));
+        assert_eq!(d.gross(), rust_decimal::Decimal::from(700));
     }
 
     #[test]

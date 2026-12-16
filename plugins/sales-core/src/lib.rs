@@ -192,6 +192,22 @@ pub struct FollowUp {
     pub amount: Option<i64>,
 }
 
+/// UAE delivery regions as returned by the storefronts (name, ISO subdivision or emirate code).
+pub fn emirate(region: &str) -> Option<&'static str> {
+    let code = region.trim().to_ascii_uppercase();
+    let code = code.strip_prefix("AE-").unwrap_or(&code);
+    match code {
+        "AZ" | "AUH" | "ABU DHABI" | "أبوظبي" | "أبو ظبي" => Some("AUH"),
+        "DU" | "DXB" | "DUBAI" | "دبي" => Some("DXB"),
+        "SH" | "SHJ" | "SHARJAH" | "الشارقة" => Some("SHJ"),
+        "AJ" | "AJM" | "AJMAN" | "عجمان" => Some("AJM"),
+        "UQ" | "UAQ" | "UMM AL QUWAIN" | "UMM AL QAIWAIN" | "أم القيوين" => Some("UAQ"),
+        "RK" | "RAK" | "RAS AL KHAIMAH" | "رأس الخيمة" => Some("RAK"),
+        "FU" | "FUJ" | "FUJAIRAH" | "الفجيرة" => Some("FUJ"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Order {
     /// The platform's id (the key of the processed-order map).
@@ -205,6 +221,7 @@ pub struct Order {
     pub action: Action,
     /// Delivered outside the UAE: untaxed lines are zero-rated exports.
     pub export: bool,
+    pub delivery_emirate: Option<&'static str>,
     pub lines: Vec<Sale>,
     /// Fils the buyer paid in all (what the draft must total).
     pub paid: i64,
@@ -503,6 +520,7 @@ impl Book {
                 Action::Book => {
                     let input = json!({
                         "customer_id": customer, "issue_date": o.date, "currency": "AED",
+                        "ecommerce": true, "delivery_emirate": o.delivery_emirate,
                         "notes": format!("{} (id {}).", o.label, o.id), "lines": draft_lines(o, cfg)?,
                     });
                     t.writes += 1;
@@ -787,6 +805,7 @@ mod tests {
             date: "2026-12-05".into(),
             action: Action::Book,
             export: false,
+            delivery_emirate: emirate("AE-SH"),
             lines,
             paid,
             follow_ups: vec![],
@@ -893,6 +912,8 @@ mod tests {
         assert_eq!(ops(&host), ["create_invoice_draft"]);
         let draft = &host.writes[0].1;
         assert_eq!((draft["customer_id"].as_str(), draft["issue_date"].as_str()), (Some("c-1"), Some("2026-12-05")));
+        assert_eq!(draft["ecommerce"], true);
+        assert_eq!(draft["delivery_emirate"], "SHJ");
         assert_eq!(draft["lines"][0]["unit_price"], "100.0000");
         assert_eq!(
             host.saved.as_ref().unwrap().orders["1001"],

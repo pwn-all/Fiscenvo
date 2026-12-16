@@ -207,7 +207,7 @@ async fn fake_claude() -> (String, Arc<Mutex<Vec<Value>>>) {
 }
 
 async fn issue(b: &mut Browser, base: &str, customer: &Value) -> Value {
-    let body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+    let body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-11-30", "currency": "AED", "payment_means": "30",
                        "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
     let d = b.ok("POST", &format!("{base}/invoices"), Some(body)).await;
     b.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await
@@ -285,14 +285,22 @@ async fn payments_and_agent() {
         let (_, _, link) = st.requests.iter().find(|r| r.0 == "/v1/payment_links").unwrap();
         assert!(link.contains("restrictions%5Bcompleted_sessions%5D%5Blimit%5D=1"), "{link}");
     }
-    // The customer pays on Stripe; the next sync records it.
+    // A provider receipt dated before the sale needs an advance. Staff must see
+    // why sync did not apply it, even when the polling request runs in the background.
     stripe.lock().unwrap().paid.push(json!({
         "id": "cs_1", "payment_link": "plink_1", "payment_status": "paid", "amount_total": 105000,
-        "payment_intent": "pi_1", "created": 1_796_000_000
+        "payment_intent": "pi_1", "created": 1_795_913_600
     }));
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 0);
+    let early = ceo.ok("GET", &format!("{base}/invoices/{inv_id}"), None).await;
+    assert!(early["online_payment"]["last_error"].as_str().is_some_and(|s| s.contains("advance")));
+    assert_eq!(early["totals"]["due"], "1050.00");
+    // A subsequent check with the correct charge date can record the payment once.
+    stripe.lock().unwrap().paid[0]["created"] = json!(1_796_000_000);
     assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 1);
     let paid = ceo.ok("GET", &format!("{base}/invoices/{inv_id}"), None).await;
     assert_eq!(paid["payment_status"], "paid");
+    assert!(paid["online_payment"]["last_error"].is_null());
     assert_eq!(paid["payments"][0]["online"], true);
     assert_eq!(paid["payments"][0]["method"], "54");
     assert_eq!(paid["payments"][0]["reference"], "pi_1");

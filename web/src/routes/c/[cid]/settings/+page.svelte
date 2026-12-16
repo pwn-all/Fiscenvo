@@ -9,6 +9,7 @@
 	import { dateTime, today } from '#lib/format.ts';
 	import { clean, isDate, length } from '#lib/validators.ts';
 	import { type Company, type CompanyProfile, type FilingProvider, type Session, type TaxSettings } from '#lib/types.ts';
+	import { filingInstalled, type FilingPlugin } from '#lib/plugins.ts';
 	import Field from '#lib/components/Field.svelte';
 	import StepLegal from '#lib/components/StepLegal.svelte';
 	import StepTax from '#lib/components/StepTax.svelte';
@@ -127,29 +128,29 @@
 	const changingYear = $derived(tax?.configured && Number(tax.ct_year_end_month) !== yearEnd);
 
 	let fprov = $state<FilingProvider | null>(null);
+	let integrators = $state<FilingPlugin[]>([]);
 	let fprovEndpoint = $state('');
 	let fprovKey = $state('');
 	let fprovErrs = $state<Record<string, string>>({});
 	// Filing plugins granted `tax.file` (docs/PLUGINS.md), and one chosen before that cannot file now, as its id.
-	let filingPlugins = $state<{ install: string; name: string }[]>([]);
 	const fprovPlugins = $derived([
-		...filingPlugins.map((p) => ({ value: `plugin:${p.install}` as const, label: t('fprov.plugin', { name: p.name }) })),
-		...(fprov?.provider.startsWith('plugin:') && !filingPlugins.some((p) => `plugin:${p.install}` === fprov?.provider) ? [{ value: fprov.provider, label: fprov.provider }] : [])
+		...integrators.map((p) => ({ value: `plugin:${p.install}` as const, label: t('fprov.plugin', { name: p.name }) })),
+		...(fprov?.provider.startsWith('plugin:') && !filingInstalled(fprov.provider, integrators) ? [{ value: fprov.provider, label: fprov.provider }] : [])
 	]);
 
 	let taxFailed = $state('');
 	async function loadTax() {
 		taxFailed = '';
 		try {
-			[tax, fprov] = await Promise.all([
+			[tax, fprov, integrators] = await Promise.all([
 				get<TaxSettings>(`/api/companies/${cid}/tax-settings`),
-				get<FilingProvider>(`/api/companies/${cid}/filing-provider`)
+				get<FilingProvider>(`/api/companies/${cid}/filing-provider`),
+				get<FilingPlugin[]>(`/api/companies/${cid}/plugins/providers?kind=filing`).catch(() => [])
 			]);
 			yearEnd = Number(tax.ct_year_end_month);
 			transitionStart = transitionEnd = '';
 			if (!tax.vat_first_period_start) tax.vat_first_period_start = `${today().slice(0, 4)}-01-01`;
 			fprovEndpoint = fprov.endpoint_url ?? '';
-			get<{ install: string; name: string }[]>(`/api/companies/${cid}/plugins/providers?kind=filing`).then((p) => (filingPlugins = p), () => {});
 		} catch (e) {
 			taxFailed = errorText(e);
 		}
@@ -194,7 +195,7 @@
 			fprov = await put<FilingProvider>(`/api/companies/${cid}/filing-provider`, {
 				provider: fprov.provider,
 				endpoint_url: fprov.provider === 'http' ? fprovEndpoint.trim() : undefined,
-				api_key: fprovKey ? fprovKey : undefined
+				api_key: fprov.provider === 'http' && fprovKey ? fprovKey : undefined
 			});
 			fprovKey = '';
 			toast(t('ts.provider_saved'));
@@ -432,6 +433,9 @@
 								<label class="check"><input type="radio" name="fprov" value={p.value} bind:group={fprov.provider} /><span>{p.label}</span></label>
 							{/each}
 						</fieldset>
+						{#if manageTax && fprov.provider.startsWith('plugin:') && !filingInstalled(fprov.provider, integrators)}
+							<p class="alert warn">{t('plg.filing_unavailable')}</p>
+						{/if}
 						{#if fprov.provider === 'http'}
 							<div class="grid c2">
 								<Field id="fprov-endpoint" label={t('einv.endpoint')} type="url" bind:value={fprovEndpoint} dir="ltr" placeholder="https://" hint={residency.mode === 'ae' ? t('res.endpoint_hint') : undefined} error={fprovErrs.endpoint_url} disabled={!manageTax} />
@@ -650,6 +654,9 @@
 		border-radius: var(--radius);
 		background: color-mix(in srgb, var(--bg) 85%, transparent);
 		backdrop-filter: blur(8px);
+	}
+	:global(body:has(.fab)) .save-bar {
+		padding-inline-end: 72px;
 	}
 	@media (min-width: 640px) {
 		.save-bar {

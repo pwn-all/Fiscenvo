@@ -1,6 +1,7 @@
 // Strings for plugins (Settings → Plugins, the consent dialog, plugin buttons and widgets). `ar` must cover every
 // key of `en`. Permission descriptions follow the catalogue in docs/PLUGINS.md.
 export const en = {
+	'plg.filing_unavailable': 'The filing plugin is unavailable. Check its permissions in Settings or choose another integrator.',
 	'plg.tab': 'Plugins',
 	'plg.intro': 'Plugins add payment providers, sales channels, reports and buttons. A plugin can only do what you allow here, but what you allow it does with your data: install plugins from publishers you trust.',
 	'plg.add': 'Add plugin',
@@ -217,6 +218,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'plg.filing_unavailable': 'The filing plugin is unavailable. Check its permissions in Settings or choose another integrator.',
 	'plg.tab': 'الإضافات',
 	'plg.intro': 'تضيف الإضافات مزوّدي دفع وقنوات بيع وتقارير وأزرارًا. لا تستطيع الإضافة أن تفعل إلا ما تسمح به هنا، لكن ما تسمح به تفعله ببياناتك: ثبّت الإضافات من ناشرين تثق بهم.',
 	'plg.add': 'إضافة إضافة',

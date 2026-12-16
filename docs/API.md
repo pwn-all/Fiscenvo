@@ -17,7 +17,7 @@ Each module documents its own endpoints and behaviour:
 | Custom reports and scheduled management packs | [REPORTS.md](REPORTS.md) (`/custom-reports`, `/custom-reports/:id/run`, `/custom-reports/:id/export?format=csv\|xlsx\|pdf`, `/report-packs`, `/report-packs/:id/email`) |
 | Group consolidation (account-level `/api/groups`), intercompany reconciliation and purchase drafts | [CONSOLIDATION.md](CONSOLIDATION.md) (`GET /api/groups/:id/intercompany?as_of=`, `POST /api/groups/:id/intercompany/:invoice_id/mirror`); VAT groups: [below](#vat-groups) |
 | Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`PUT /filings/ct/:start` requires `ct.foreign_tax` by source for foreign credits, `GET/PUT /api/companies/:cid/ct-profile` with `exemption`, `bank_or_insurer`, `listed` (shares on a Recognised Stock Exchange: no continuity test, Art. 39(3), and no Market Value limit for Connected Persons, Art. 36(6)), `regulated` (under the regulatory oversight of a competent authority in the UAE: no Market Value limit, Art. 36(6)(b)), `interest_accounts`, `qfzp_activities`, `mne_group_revenue`, `realisation` (first-period choice, later changes including `withdrawn` require `approved_ref` and an open period, 409 `election_irrevocable`); `PUT /ct-profile/participations`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, basis_change_approved, loss_continuity, turnover, qfzp_conditions, foreign_tax, participation_income, ip_assets, audited, audit_opinion, auditor, qfzp_opex, qfzp_capex, rd }` and the adjustments `interest_specific` and `exempt_income_costs`, and show `ct.basis_change` (opening adjustment, 409 `ct_basis_approval_required` on approval without confirmation), `ct.interest`, `ct.interest_cap` (Schedule 19), `ct.foreign_credits`, `ct.participations`, `ct.realisation`, `ct.loss_transfers`, `ct.qfzp_schedule`, `ct.tp_documentation`, `ct.rd` (the R&D tax credit on projects marked `rd: { council_ref, approved_on }`; `ct.rd.accepted_late`: the FTA accepted a claim made after the due date, [CORPORATE-TAX.md](CORPORATE-TAX.md#rd-tax-credit)) and `ct.loss_continuity: {holds, register, listed}`: what Art. 39 continuity (for R&D credits, MD 24/2026 Art. 5) was taken as, and whether the shareholder register decided it while `loss_continuity` is unanswered; `ct.ct_result.continuity_cut`: the end of the latest earlier Tax Period the register fails from, the losses and R&D credits that arose then or before are lost). A loss transfer and a Small Business Relief election are mutually exclusive (409 `loss_transfer_under_sbr`). Approval rechecks both returns (409 `loss_transfer_changed`) |
-| Tax Groups, transfer pricing disclosure, Qualifying Free Zone Persons | [CORPORATE-TAX.md](CORPORATE-TAX.md#api) (`PUT /ct-profile/related-parties`, `PUT /ct-profile/qfzp-rules`, `PUT /filings/ct/:start` with optional [Free Zone adjustments](CORPORATE-TAX.md#qualifying-free-zone-persons) (signed `qfzp_non_qualifying_income` before interest limitation and losses, `qfzp_interest_expense`, `qfzp_interest_income`, `qfzp_depreciation`), `GET/PUT /filings/ct/:start/classification` (with `tp_values`), `GET /filings/ct/:start/transfer-pricing`, `GET /filings/ct/:start/local-file`, `GET /filings/ct/:start/qfzp-evidence`, `PUT/DELETE /api/groups/:id/tax-group`, `GET /api/groups/:id/corporate-tax`, `POST/DELETE /api/groups/:id/corporate-tax/filed`, `POST /api/groups/:id/corporate-tax/disclosures`, `GET/PUT /api/groups/:id/loss-transfers`) Member lines show `attributable_income` after allocating the interest limitation, `net_interest` before carry and `interest_excluded` for banks and insurers. |
+| Tax Groups, transfer pricing disclosure, Qualifying Free Zone Persons | [CORPORATE-TAX.md](CORPORATE-TAX.md#api) (`PUT /ct-profile/related-parties`, `PUT /ct-profile/qfzp-rules`, `PUT /filings/ct/:start` with optional [Free Zone adjustments](CORPORATE-TAX.md#qualifying-free-zone-persons) (signed `qfzp_non_qualifying_income` before interest limitation and losses, `qfzp_interest_expense`, `qfzp_interest_income`, `qfzp_depreciation`), `GET/PUT /filings/ct/:start/classification` (with `tp_values`), `GET /filings/ct/:start/transfer-pricing`, `GET /filings/ct/:start/local-file`, `GET /filings/ct/:start/qfzp-evidence`, `PUT/DELETE /api/groups/:id/tax-group` (to admit another subsidiary, include the new company's ID in both `joined_on` with its FTA-approved first day and `ownership` with its percentage in the same PUT), `GET /api/groups/:id/corporate-tax`, `POST/DELETE /api/groups/:id/corporate-tax/filed`, `POST /api/groups/:id/corporate-tax/disclosures`, `GET/PUT /api/groups/:id/loss-transfers`) Member lines show `attributable_income` after allocating the interest limitation, `net_interest` before carry and `interest_excluded` for banks and insurers. |
 | Items and inventory: locations and bins, transfers, stock counts, reorder points, stock valuation, batches and serials, expiry, kits and assembly, landed costs, per-location costing | [ITEMS.md](ITEMS.md) (`/items`, `/stock`, `/stock/locations`, `/stock/settings`, `/stock/options`, `/stock/transfers`, `/stock/counts`, `/stock/reorder`, `/stock/reorder/orders`, `/stock/valuation?date=&location=&format=csv\|xlsx\|pdf`, `/items/:id/movements?location=&format=`, `/stock/lots`, `/stock/lots/trace`, `/stock/fefo`, `/stock/lookup`, `/stock/expiry`, `/stock/assemblies`, `/stock/assemblies/:id/cancel`, `/stock/landed-costs`, `/stock/landed-costs/expenses`, `/stock/landed-costs/:id/cancel`, `/stock/receipts`) |
 | Point of sale: register sessions, sales (`session_id`, `client_id`, price preview, other currencies, offline VAT details), refunds (split cards, loyalty points for AED sales), card terminals, loyalty points, price lists, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/loyalty?customer=`, `/pos/items`, `/pos/scan`, `/pos/customers`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,void,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`, `/pos/terminals`, `/pos/terminal/{sale,status,cancel,refund}`) |
 | Projects, time tracking and timesheets (entry `updated_at`, explicit `reprice`, invoice `entry_versions`, purchase allocations and `409 project_work_changed` on restore or issue) | [PROJECTS.md](PROJECTS.md#api) |
@@ -31,7 +31,7 @@ Each module documents its own endpoints and behaviour:
 | Price lists: percent off or on the catalogue, item prices by quantity, validity, per customer and register | [ITEMS.md](ITEMS.md#price-lists) (`/price-lists`, `/price-lists/:id`, `GET /items/:id/price?customer=&quantity=&date=`; `Customer.price_list_id`) |
 | Cash-flow forecast (13 weeks or 6 months), what-if items and scenarios, low-balance alert | [REPORTS.md](REPORTS.md#cash-flow-forecast) (`GET /ledger/reports/cash-forecast?weeks=&months=&delay=&scenario=&format=`, `/ledger/forecast-items`, `/ledger/forecast-items/:id`, `GET/PUT /ledger/forecast-settings`; pack statement `cash_forecast`) |
 | Retention and progress billing (payment certificates, variations, retention released or written off, subcontractors' retention) | [SALES-ORDERS.md](SALES-ORDERS.md#progress-billing-certificates) (`POST /sales-orders/:id/invoice` with `percent` or `lines`, `POST /sales-orders/:id/variation`, `POST /invoices/:id/retention/{release,write-off}`, `DELETE /invoices/:id/retention/:event`, `GET /reports/retention`, `GET /sales-orders/report?view=progress`; bills: `POST /expenses/:id/retention`, `POST /expenses/:id/retention/release`, [PURCHASING.md](PURCHASING.md#retention)) |
-| Sales orders, delivery notes (proof of delivery, 14-day VAT invoice deadline), deposits (tax invoices for advances) | [SALES-ORDERS.md](SALES-ORDERS.md#api) (`/sales-orders`, `/sales-orders/:id/{status,deliver,invoice,deposit,pdf,share,email,sales}`, `/sales-orders/report?view=open\|backlog\|uninvoiced&format=`, `/quotes/:id/order`, `/delivery-notes`, `/delivery-notes/:id/{deliver,cancel,proof,invoice,pdf,share,email,sales}`) |
+| Sales orders, delivery notes (one invoice per delivery day, proof of delivery, 14-day VAT invoice deadline), deposits (tax invoices for advances) | [SALES-ORDERS.md](SALES-ORDERS.md#api) (`/sales-orders`, `/sales-orders/:id/{status,deliver,invoice,deposit,pdf,share,email,sales}`, `/sales-orders/report?view=open\|backlog\|uninvoiced&format=`, `/quotes/:id/order`, `/delivery-notes`, `/delivery-notes/:id/{deliver,cancel,proof,invoice,pdf,share,email,sales}`) |
 | Customer portal (`/customers/:id/portal`, `/customers/:id/portal/email`; public `/api/portal/:id`, `/api/portal/:id/files/:doc`, `/api/portal/:id/quotes/:quote`) | [PORTAL.md](PORTAL.md#api) |
 | Getting paid: statements of customers and suppliers, ageing tied to 1100 and 2000, credit limits and holds, WhatsApp sends, reminder pauses (levels: [SALES.md](SALES.md#payment-reminders)) | [STATEMENTS.md](STATEMENTS.md#api) (`/customers/:id/statement?format=`, `/customers/:id/statement/email`, `/suppliers/:id/statement`, `/statements/email`, `/ledger/reports/aged-receivables`, `/ledger/reports/aged-payables`, `/invoices/:id/whatsapp`, `/quotes/:id/whatsapp`, `/sales-orders/:id/whatsapp`, `/delivery-notes/:id/whatsapp`, `/customers/:id/portal/whatsapp`, `PUT /invoices/:id/reminders`; sales settings `statements` and `credit`) |
 | Open invoices and bills at a cut-over from a spreadsheet (owner or admin, session only) | [MIGRATION.md](MIGRATION.md#open-items-from-a-spreadsheet) (`POST /opening-items/preview`, `POST /opening-items/import`) |
@@ -494,6 +494,7 @@ type CompanyProfile = {
   passport_country?: string;       // ISO alpha-2, required when legal_id_type == "PAS"
   licence_expiry?: string;         // date
   vat_registered: boolean;
+  vat_expected_on?: string;       // first grounds for anticipating taxable supplies above AED 375,000 in 30 days, up to UAE today
   trn?: string;                    // 15 digits, ^1\d{12}03$ — required when vat_registered
   tin?: string;                    // 10 digits ^1\d{9}$ — defaults to the first 10 digits of ct_trn, else of trn
                                    // (not for a VAT group member: 422 tin: required without one of its own)
@@ -655,6 +656,7 @@ suggestions the reason `virtual_account`.
 type Delivery = {                  // deliver-to (IBG-13)
   party_name?: string;             // IBT-070, required with party_id
   party_id?: string;               // the recipient's TRN or TIN ("Delivery to Party ID")
+  emirate?: Emirate;               // destination for online consumer orders without a full address (VATP033)
   address?: Address;               // validated like any address (422 delivery.address.<field>)
   date?: string;                   // actual delivery date (IBT-072)
 };
@@ -739,8 +741,8 @@ type Invoice = {
   type_code: string | null;       // 380, 480, 381, 81 or (self-billed) 389 and 261 — assigned on issue
   customer_id: string;
   customer: Customer | null;      // snapshot frozen on issue; live record for drafts
-  issue_date: string; due_date?: string; supply_date?: string; // supply_date must be before issue_date; dropped
-                                  // on credit and debit notes, which count in the period of their own date
+  issue_date: string; due_date?: string; supply_date?: string; // supply_date must be on or before issue_date; dropped
+                                  // on credit and debit notes. Use debit_note.event_date for discovery.
   stock_release_date?: string;    // warehouse dispatch day, frozen on issue for stock and Excise.
                                   // Defaults to delivery.date, supply_date, then issue_date.
   currency: string;               // ISO 4217, default "AED"
@@ -749,7 +751,7 @@ type Invoice = {
   transaction_flags: string;      // BTAE-02, 8 chars of 0/1, default "00000000"
   purchase_order?: string; buyer_reference?: string;
   period_start?: string; period_end?: string;            // required for summary invoices (flag 4), within one calendar
-                                  // month (422 period_end: not_same_month); with billing_frequency
+                                  // month (422 period_end: not_same_month). Summary invoices need supply_date in this period.
   billing_frequency?: "DLY" | "WKY" | "Q15" | "MTH" | "Q45" | "Q60" | "QTR" | "YRL" | "HYR" | "OTH"; // IBT-008 of a
                                   // continuous supply: needs the period; OTH needs notes (422 notes: required)
   contract?: { reference: string; value?: string }; // IBT-012 and BTAE-05 (up to 100 characters; the value in the
@@ -766,7 +768,7 @@ type Invoice = {
                                   // supplies), cash, cheque, banker's draft, credit transfer, direct debit, credit
                                   // card, debit card, online payment service; "42" and "48" of drafts saved before
                                   // become "30" and "54", other codes 422 payment_means: invalid
-  delivery?: Delivery;            // deliver-to: required on issue for e-commerce (flag 7) and for an export (flag 8)
+  delivery?: Delivery;            // deliver-to: full address required on e-invoices for e-commerce (flag 7) and for an export (flag 8)
                                   // to a buyer with a UAE address (422 delivery.address.street: required); kept by
                                   // its credit notes
   beneficiary?: { name?: string; id: string }; // free-zone beneficiary (BTAE-01) when not the buyer; dropped without
@@ -776,6 +778,8 @@ type Invoice = {
   credit_note?: { original_invoice_id?: string; original_number?: string; original_issue_date?: string;
                   reason_code: "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E" | "VD";
                   reason?: string;
+                  previous_aed?: string; // external originals only, supply value after earlier credits, excluding VAT
+                  values?: {before_aed: string; corrected_aed: string; vat_aed: string}[]; // read-only, original first
                   event_date?: string };  // credit notes: the day of the event it records (Art. 61(1)), not after
                                   // issue_date (422 credit_note.event_date: out_of_range); it is due 14 days later
   einvoice_excluded?: "sovereign" | "airline_ticket" | "airline_ancillary" | "airway_bill" | "financial_services"
@@ -783,7 +787,7 @@ type Invoice = {
                                   // found on issue (E-INVOICING.md "Excluded transactions"): 422
                                   // einvoice_excluded: invalid | expired
   debit_note?: { original_invoice_id?: string; original_number: string; original_issue_date: string;
-                 reason_code: "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.E"; reason?: string };
+                 reason_code: "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.E"; reason?: string; event_date?: string };
                                   // only on kind "invoice": a debit note (see below); supply_date is dropped
   lines: Line[];
   notes?: string; terms?: string;
@@ -881,7 +885,9 @@ A **debit note** raises an issued invoice. PINT AE has no debit-note document (i
 only 380 and 480 for invoices), and the VAT Decree-Law asks for an additional tax invoice when the tax
 goes up (Art. 62(1)), so a debit note is an invoice (`kind: "invoice"`, invoice numbering, 380/480)
 with `debit_note` naming the original (`BillingReference`). Its reasons are the Art. 61(1) cases that
-raise the tax: `B`, `C` or `E`. Its VAT falls in the period of its own date, so `supply_date` is ignored.
+raise the tax: `B`, `C` or `E`. Set `debit_note.event_date` to the day the increase was identified
+(defaults to the note's issue date). It must fall between the original and additional invoices' issue dates,
+inclusive. VAT falls in that period (Art. 62(1)). The original `supply_date` is ignored.
 See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 
 | Method | Path | Body | Response |
@@ -894,7 +900,7 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | POST | `/api/companies/:cid/invoices/:id/issue` | `{updated_at?, credit_override_reason?}` (optional body) | Send the reviewed draft’s `updated_at` on confirmation. A changed draft returns `409 invoice_changed` before approval or issue. Without a revision, the request uses the current draft. Returns `Invoice` (422 lists PINT AE problems); `202` with the draft and its `approval` when the company's rules make it wait for approval ([PURCHASING.md](PURCHASING.md#approvals)): no number is used until an admin approves it (`POST …/approve`, which issues it; an owner's or admin's `credit_override_reason` is kept with the request and used if approving needs it). Past the customer's credit limit or on hold with credit control on: `409 credit_limit_exceeded` / `409 credit_hold`, or issued with `credit_check` (warn mode, or an owner's or admin's `credit_override_reason`, 3–500 characters; others `403`): [STATEMENTS.md](STATEMENTS.md#credit-control). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice, which must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`; ignored on an invoice). A debit note's `original_invoice_id` must be an issued invoice of the same customer too (`422 debit_note.original_invoice_id: invalid`); nothing is applied. A note correcting a sale the customer raised under self-billing while its agreement covers such notes: `409 self_billed_by_buyer` (the customer issues them) |
 | POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice, without its service period unless it is a summary invoice, which must state one: the note's revenue is of its own date, [LEDGER.md](LEDGER.md#revenue-and-expense-schedules); the assistant and plugins use `create_credit_note_draft`, which can also take lines and a reason and only sales invoices; `…/debit-note` the same). From an issued self-billed invoice: a self-billed credit note draft (`kind: "self_billed"` with `credit_note`, below; purchases access). `409 conflict` from a draft or a credit note |
 | POST | `/api/companies/:cid/invoices/:id/debit-note` | – | `201 Invoice` (draft debit note from an issued invoice: its customer, currency, rate and lines, reason `DL8.61.1.C`; cut the lines down to the increase, then issue it). `409 conflict` unless the source is an issued invoice |
-| POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?, account?, rate?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`). `account`: where the money went, one of `GET /invoices/deposit-accounts` (`422 account: invalid`; docs/BANK.md "Recorded receipts"). `rate`: AED per unit of a foreign-currency document's currency when paid (default: the day's rate of the company's provider, else the document's; `422 rate: invalid` on an AED document, `rate: out_of_range \| invalid_decimal` above 100,000 or with more than six decimals); the difference from the document's rate is a realised exchange difference (docs/LEDGER.md "Exchange differences") |
+| POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?, account?, rate?}` | `Invoice` (a payment on an invoice, `422 date: advance_required` for a receipt before its tax point; a refund on a credit note; up to `due`). `account`: where the money went, one of `GET /invoices/deposit-accounts` (`422 account: invalid`; docs/BANK.md "Recorded receipts"). `rate`: AED per unit of a foreign-currency document's currency when paid (default: the day's rate of the company's provider, else the document's; `422 rate: invalid` on an AED document, `rate: out_of_range \| invalid_decimal` above 100,000 or with more than six decimals); the difference from the document's rate is a realised exchange difference (docs/LEDGER.md "Exchange differences") |
 | GET | `/api/companies/:cid/invoices/deposit-accounts` | – | `[{ code, name }]`: the accounts a payment can be recorded into: bank and payment-provider accounts (not cards, not archived), 1000 Cash, the undeposited funds account (1170, or the company's code of that role) |
 | POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer and currency, no money moves. At another exchange rate the invoice books the difference on `date` (docs/LEDGER.md "Exchange differences"). The defaults are the corrected invoice, the most both allow and today. A date before either document's issue date returns `422 date: out_of_range`. `422 date: before_cutover` when either document was brought over at a migration cut-over on or after `date` |
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents). `409 payment_linked` when a bank line recorded, moved or deposited the payment. [Undo the bank match](BANK.md#recorded-receipts) first. `409 online_payment` for a payment or refund the payment provider reported (`online: true`): that money moved, and a sync would record it again; refund it instead. `409 opening_settlement` when it is dated on or before the cut-over of either document. `409 overpayment_refunded` when what would be left paid beyond the invoice's total no longer covers its overpayment refunds (refunded or pending, [Online payments](#online-payments-stripe)): that money was given back, so the invoice would show paid while the customer owes it; the same refuses undoing (as a whole: nothing of the match is undone) or replacing a bank match's payment. `409 pos_payment` for a payment taken at the till (a POS sale or refund): the register's records hold it too, so it is corrected with a POS refund |
@@ -934,7 +940,10 @@ attachments?, embed_pdf?, issue_date_reason?`.
 - `credit_note.references`: the other issued invoices a credit note also credits, `[{ invoice_id }]` (up to 50;
   number and date taken from the invoices); `422 credit_note.references.N.invoice_id: required | invalid |
   duplicate`, `credit_note.references: invalid` with asset or advance lines. Issuing settles the original first,
-  then these in order.
+  then these in order. The credit must fit the remaining taxable amounts, VAT and returned quantities across
+  all references (`409 credit_exceeds_original`); an invoice's limits include what its debit notes added, a fixed
+  asset line comes back by value (not by quantity), and a note out of scope between VAT group members takes back the
+  original's value in whatever category it was issued. All references and applications must have the same principal. A write-off blocks a credit until reversed or recovered.
 - `issue_date_reason`: why an e-invoice is dated another day than it is issued (up to 500). From the company's
   mandatory e-invoicing go-live an e-invoice dated another day without it is `422 issue_date: must_be_today`
   ([E-INVOICING.md](E-INVOICING.md#issue-date)).
@@ -946,10 +955,11 @@ invoices a final invoice references), `prepaid` (what was paid when it was issue
 `totals` adds `allowance_total`, `charge_total`, `adjustments: [{ amount, base }]`, `on_behalf`, `on_behalf_aed`;
 the invoice list's summaries `raised_by_buyer`.
 
-Issuing a domestic reverse-charge (`AE`) line needs the buyer's declarations covering its goods on or before the date of
+Issuing a domestic reverse-charge (`AE`) line needs the buyer's declarations covering its goods before the date of
 supply (metal scrap: `rc_declared_on`) and its TRN verified by then: `422 lines.N.tax_category: rc_conditions_unmet`,
 `customer.trn_verified_on: required`, unless the company's tax setting `rc_declarations` is `warn`. A supply by or to a
-party in a designated zone sets transaction flag 1 on issue.
+party in a designated zone sets transaction flag 1 on issue. Changing an existing customer TRN clears registration
+verification, the linked evidence reference and declarations, and updates a TIN derived from the old TRN.
 
 Issuing also refuses a summary, deemed-supply or margin-scheme document that is wholly exempt or out of scope
 (`422 transaction_flags: not_for_out_of_scope`, ibr-157-ae), a buyer on a predefined endpoint identified only by a
@@ -1253,7 +1263,7 @@ payments"; at most five years, `422 to: out_of_range`, `format: invalid`):
           currency: string; value_aed: string; vat_aed: string; recovered_vat_aed: string;
           cash_aed: string;                 // the value paid, or to be paid, in cash
           paid: string;                     // the evidence as text (the files' column)
-          how: { payments: { date, method, amount, reference?, account? }[]; open: string; intended: string | null }
+          how: { payments: { date, method, amount, reference?, account?, cash_funded }[]; open: string; intended: string | null }
              | { method: string; in_cash: boolean; paid_at: string | null; account: string | null };
           status: "" | "cash" | "part_cash" | "over_limit" }[];
   totals: { value_aed: string; cash_aed: string; blocked_vat_aed: string };
@@ -1268,13 +1278,14 @@ out_of_range` when `to` is before `from`)
   rows: { category: TaxCategory; rate: string | null; taxable_aed: string; tax_aed: string; documents: number }[];
   totals: { taxable_aed: string; tax_aed: string };
   boxes: { box1_standard: { taxable: string; vat: string };   // all emirates together
-           box1_by_emirate: { emirate: Emirate; taxable: string; vat: string }[]; // as boxes 1a–1g split it
+           box1_by_emirate: { emirate: Emirate; taxable: string; vat: string }[]; // includes qualifying e-commerce by delivery emirate for each VAT period
            box4_zero: string; box5_exempt: string; out_of_scope: string; reverse_charge: string } }
 ```
 
 `GET /api/companies/:cid/reports/vat-registers/:kind?from&to&format` (tax area with a view of sales and purchases):
 the VAT registers ([TAX-FILING.md](TAX-FILING.md#registers)), `kind` one of `bad_debts`, `exports`, `margin` (the
-profit margin scheme's stock book up to `to`) or `tax_free`; dates default to this year. JSON `{kind, from, to,
+profit margin scheme's stock book through `to`, including returns and price reductions. `quantity` is blank
+for a purchase not yet linked to a sale) or `tax_free`; dates default to this year. JSON `{kind, from, to,
 columns: string[], rows: string[][]}`, or with `format` `csv`, `xlsx` or `pdf` a download (audited `report.exported`).
 `404` for another kind, `422 from \| to: invalid_date`.
 
@@ -1388,7 +1399,9 @@ type BillPayment = {            // set by the server; in the bill's currency
 };
 
 type ExpenseInput = {
-  date: string;                 // tax invoice date (decides the VAT period)
+  date: string;                 // tax invoice date
+  supply_date?: string;         // date of supply or customs clearance for reverse charge, defaults to date;
+                                // after `date` only for reverse charge and imports (Decree-Law Art. 25)
   supplier_name: string;        // required
   supplier_trn?: string;        // ^1\d{12}03$; needed to recover standard-rated VAT
   supplier_country: string;     // ISO alpha-2, default "AE"
@@ -1410,6 +1423,7 @@ type ExpenseInput = {
   credit_note?: boolean;        // a supplier credit note: amounts as printed, every total counts negative
   debit_note?: boolean;         // a supplier debit note (an extra invoice raising an earlier one); not with credit_note
   original_document?: string;   // the supplier invoice a credit or debit note adjusts (≤ 100); dropped otherwise
+  import_value?: string;        // import_goods, also per line. Art. 35 VAT base in document currency, defaults to net_amount
   permit_no?: string;           // customs declaration (import permit) number, ≤ 20, import_goods only: FAF PermitNo
   // import_goods only (TAX-FILING.md "Imported goods"): "reverse_charge" (default, boxes 6 and 10),
   // "paid_at_customs" (box 9, VAT paid with the goods), "suspended" (customs suspension or designated zone: VAT 0)
@@ -1418,6 +1432,7 @@ type ExpenseInput = {
   // what the input tax is used for (TAX-FILING.md "Partial exemption"): "taxable" (default), "exempt"
   // (not recovered, part of the cost), "residual" (recovered at the VAT period's percentage)
   attribution?: "taxable" | "exempt" | "residual";
+  // Verification thresholds combine purchases with the same supplier_trn across profiles (Decision 13/2026 Art. 6).
   // the supplier profile a bill is paid to (SUPPLIERS.md): on create, one of this supplier's (else 422
   // supplier_id: invalid); left out, the one profile that fits. Edits keep it, or link again when they change the
   // supplier; an admin changes it with PUT /expenses/:id/supplier
@@ -1630,12 +1645,17 @@ when year ends or actual use are sent before the VAT calendar is set. Kept in th
 Filing integrator (encrypted; api_key write-only), `GET/PUT /api/companies/:cid/filing-provider`:
 `{ provider: "manual" | "http" | "plugin:<install id>", endpoint_url?, api_key?, has_api_key }`.
 `manual` = export and file on EmaraTax yourself. `http` = bridge to an FTA-approved tax integrator (see
-`docs/TAX-FILING.md`). `plugin:<install id>` = a filing plugin granted `tax.file` ([PLUGINS.md](PLUGINS.md); Settings
-lists those of `GET …/plugins/providers?kind=filing`):
-*Submit* calls its `filing_submit`; opening a `submitted` return asks its `filing_status`. A plugin's answer is
+`docs/TAX-FILING.md`). `plugin:<install id>` = a filing plugin granted `tax.file` ([PLUGINS.md](PLUGINS.md)):
+select the installed provider in Settings → Tax filing, which lists those of `GET …/plugins/providers?kind=filing`. A
+second submission in progress for the same taxpayer, return type and period returns `409 submission_in_progress`.
+*Submit* calls `filing_submit` with the return export and the approval's stable `idempotency_key`; opening a `submitted` return asks its `filing_status`. A plugin's answer is
 shown (`integrator_answer`) and applied only when an owner or admin confirms it (`mark-filed`).
 A plugin submission keeps its lookup ID in `filing.reference` and its immediate confirmation in
 `filing.plugin_answer`. A failed lookup falls back to this answer. The lookup ID cannot substitute for an FTA reference.
+Submitting a different approval or changed books fails before dispatch with `409 filing_changed`
+or `409 changed_since_approval`. If the books change while an HTTP integrator is confirming the
+filing, its receipt remains available as `integrator_answer` on the `submitted` return. Review the
+figures before confirming the actual filing on EmaraTax with `mark-filed`.
 
 ## VAT groups
 
@@ -1795,6 +1815,7 @@ type Filing = {
     // Partial exemption, only for a company that apportions input tax (TAX-FILING.md): the period's method
     // ("standard" | "specified" | "alternative", reference), basis ("input_tax" | "supplies"), input_tax
     // { taxable, exempt, residual, residual_box10 }, supplies { taxable, total, capital_assets } | null, percent,
+    // capital_assets shows excluded proceeds. Register-only disposals do not reduce taxable or total.
     // computed, recoverable, recoverable_box10, and annual: the yearly correction in box 9's adjustment column
     // ({ year_start, year_end, basis, input_tax, supplies, percent, computed, recovered, recoverable, adjustment,
     // actual_use: { method, percent, recoverable, threshold, adjustment } | null }) | null, capital_assets: the capital
@@ -1809,6 +1830,7 @@ type Filing = {
     // purchases. Includes residual VAT at the original period's percentage (TAX-FILING.md "Unpaid bills and cash payments").
     input_vat?: { box9: string; box10: string; cash_blocked_vat: string;
                   changes: { expense_id: string; date: string; reason: string; box9: string; box10: string }[] };
+    // Corrections and disclosure rows on VAT boxes 1a–1g take online?: boolean (default false).
     // Within an e-commerce reporting window (TAX-FILING.md "E-commerce supplies by emirate"): each emirate's two rows,
     // the box being their sum; adjustments are entered as "1c_online" (≤ 0) and "1c" (the other supplies' row).
     emirate_split?: { box: string /* "1c_online" | "1c_other" … */; label: string; amount: string; vat: string;
@@ -1869,7 +1891,8 @@ still owing is `due`, then `overdue`); a VAT group member's own return of a peri
 the FTA set) carries `reporting_start` and `reporting_end`, the days it reports, in `GET /filings`, the filing and its
 export's `period` (the period's first day stays its address); and the overview a `registration` block:
 `{registered, from, to, supplies, expenses, upcoming, status: "required" | "expected" | "voluntary" |
-"deregistration_due" | null, since?, apply_by?}` (members reaching sales and purchases; [TAX-FILING.md](TAX-FILING.md#registration-thresholds)).
+"deregistration_due" | null, since?, apply_by?}` (`since` keeps the earliest registration trigger even after supplies fall out of the 30-day forecast.
+Includes net zero-rated bank income for the past and expected supplies tests, for members reaching sales and purchases; [TAX-FILING.md](TAX-FILING.md#registration-thresholds)).
 
 | Method | Path | Body | Who | Effect |
 | ------ | ---- | ---- | --- | ------ |
@@ -1880,8 +1903,8 @@ export's `period` (the period's first day stays its address); and the overview a
 | POST | `…/:kind/:start/ai-review` | – | accountant+ | runs the AI reviewer, stores `ai_review` (not on a `filed` return: `409 conflict`) |
 | POST | `…/:kind/:start/approve` | `{revision?}` | admin+ | with `revision` (the screen reviewed), `409 filing_changed` once the return or its figures changed since (an invoice issued in the period meanwhile); the snapshot is the figures it named; every checklist item confirmed (`409 checklist_incomplete`, also for an item a check adds) → freezes a snapshot, status `approved`; `409 voluntary_disclosure_required` while a check `correction_needs_voluntary_disclosure`, `correction_no_tax_difference`, `excise_correction_needs_voluntary_disclosure` or `ct_correction_needs_voluntary_disclosure` is raised. Audited `filing.approved` in the same transaction |
 | POST | `…/:kind/:start/reopen` | `{revision?}` | admin+ | back to `open` (not after `filed`); a `submitted` return's integrator reference is kept in the audit entry `filing.reopened` (`submission`) |
-| POST | `…/:kind/:start/submit` | `{revision?}` | admin+ | `approved` (with `revision`, the approval the screen showed: `409 filing_changed` before anything is sent once reopened or approved again) → sends to the integrator (`http` or a filing plugin) → `submitted`/`filed` (a plugin's `filed` stays `submitted` until confirmed with `mark-filed`), keeping `filing.figures_sha256`; `manual` → `409`; Corporate Tax: `409 rd_claim_late` after the due date, as `mark-filed` (nothing is sent) |
-| POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?, accept_changes?, revision?}` | admin+ | `approved`/`submitted` → `filed` (with `revision`, the approval the screen showed: `409 filing_changed` once reopened or approved again); locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock"). VAT and Excise: holds the company row and counts the filing, so a write into the period that began before is refused (`409 period_locked`); when the books changed after approval, `409 changed_since_approval` unless `accept_changes: true` (the approved figures were filed; audited `filing.filed` with `accepted_changes`); `409 filing_changed` when the approved figures are not those an integrator was sent (`filing.figures_sha256`); Corporate Tax: `409 rd_claim_late` when `filed_at` is after the due date and the approved figures claim an R&D tax credit the FTA has not accepted late (`ct.rd.accepted_late`; CD 215/2025 Art. 9(3)). Confirms a filing plugin's `filed` answer |
+| POST | `…/:kind/:start/submit` | `{revision?}` | admin+ | After the reporting period ends (`409 period_not_ended`). `approved` (with `revision`, the approval the screen showed: `409 filing_changed` before anything is sent once reopened or approved again) → sends to the integrator (`http` or a filing plugin) → `submitted`/`filed` (a plugin's `filed` stays `submitted` until confirmed with `mark-filed`), keeping `filing.figures_sha256`; `manual` → `409`; Corporate Tax: `409 rd_claim_late` after the due date, as `mark-filed` (nothing is sent) |
+| POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?, accept_changes?, revision?}` | admin+ | After the reporting period ends (`409 period_not_ended`). The filing date must be after its last day and no later than today in the UAE (`422 filed_at: out_of_range`). `approved`/`submitted` → `filed` (with `revision`, the approval the screen showed: `409 filing_changed` once reopened or approved again); locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock"). VAT and Excise: holds the company row and counts the filing, so a write into the period that began before is refused (`409 period_locked`); when the books changed after approval, `409 changed_since_approval` unless `accept_changes: true` (the approved figures were filed; audited `filing.filed` with `accepted_changes`); `409 filing_changed` when the approved figures are not those an integrator was sent (`filing.figures_sha256`); Corporate Tax: `409 rd_claim_late` when `filed_at` is after the due date and the approved figures claim an R&D tax credit the FTA has not accepted late (`ct.rd.accepted_late`; CD 215/2025 Art. 9(3)). Confirms a filing plugin's `filed` answer |
 | POST | `…/:kind/:start/archive` | – | admin+ | a filed VAT or Excise return's audit file, seal, return files and complete audit trail (numbered CSV parts for large trails) kept again in Files → Tax archive (versions); answers the archive (`409 not_filed`) |
 | GET | `/api/companies/:cid/filings/archive` | – | all (Tax) | `{folder_id, retention_years, periods: [{folder_id, name, files: FileItem[]}]}`; `null` before anything was archived and for a member the folder is closed to (owners and admins only: it holds the audit trail) |
 | POST | `/api/companies/:cid/filings/vat/:start/emaratax-template` | `{file}` (data URL of the blank VAT 201 offline template downloaded from EmaraTax, at most 2 MB decoded) | accountant+ | an approved, submitted or filed return (`409 not_approved`): the template filled from the approved figures, `VAT201-<TRN>-<start>-<end>.xlsx` ([TAX-FILING.md](TAX-FILING.md#emaratax-offline-template)); only its input cells, the refund and profit margin scheme answers and `fullCalcOnLoad` change. Kept in Files → Tax archive with the return (a new version each time) and audited `filing.template_filled` (`kind`, `period_start`, `file_id`). `422 file: invalid \| too_large \| template_unrecognised` (not the template, a layout it does not know, a VBA project, or a part name that unpacks outside its folder or over another part), `409 template_out_of_range` (a figure beyond the template's ±99,999,999,999.99, or a positive box 1 adjustment) |
@@ -1913,11 +1936,13 @@ What filed returns and submitted disclosures assessed, payments, penalties, cred
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/tax-account` | – | all (Tax) | `TaxAccount` |
-| POST | `/api/companies/:cid/tax-account/entries` | `{entry, kind, on_date, amount, reference?, period_start?, disclosure_id?, refund_id?, origin_end?, bank_tx_id?}` | owner, admin | `201 TaxAccount` |
-| DELETE | `/api/companies/:cid/tax-account/entries/:id` | – | owner, admin | `TaxAccount`; `409 assessed` (filing wrote it), `bank_linked` (reset the bank line), `refund_answered` (remove its decision and payments first) |
+| POST | `/api/companies/:cid/tax-account/entries` | `{entry, kind, on_date, amount, reference?, period_start?, disclosure_id?, refund_id?, origin_end?, arose_on?, authority_decision?, bank_tx_id?}` | owner, admin | `201 TaxAccount` |
+| DELETE | `/api/companies/:cid/tax-account/entries/:id` | – | owner, admin | `TaxAccount`; `409 assessed` (filing wrote it), `bank_linked` (reset the bank line), `refund_answered` (remove its decision and payments first, including entries posted concurrently) |
 
 `entry`: `payment` and `penalty` (on a return filed here, `period_start`, or a submitted disclosure, `disclosure_id`:
-`422 period_start | disclosure_id: not_filed`), `opening` (a credit from before the app; `origin_end` required),
+`422 period_start | disclosure_id: not_filed`), `opening` (a credit from before the app, `origin_end` required).
+For an opening credit that arose late, supply `arose_on` no later than `on_date`. It is required for
+`authority_decision: true`. Keep the decision or evidence for the application deadline. Other entries include
 `offset` (credit the FTA used outside the app) and `refund_requested` (`422 amount: above_available_credit`),
 `refund_decided` (`refund_id`, the approved amount, 0 for a refusal; `409 already_decided`, `422 amount:
 above_requested | below_paid`: less than its payments already recorded), `refund_paid` (`refund_id`; `422 amount:
@@ -1925,11 +1950,14 @@ above_approved`: above what was approved, or requested while undecided); a refun
 what was approved (undecided: requested) is paid, `decided` or `submitted` before. `kind`: `vat`, `excise`, `ct`.
 `on_date` not after today; `amount` 0.01 to 10¹² (0 allowed for a decision); `reference` at most 60 characters. A
 `payment` (money out) or `refund_paid` (money in) may name the bank line it was, categorised to 2100, 2150 or 2600 for
-that tax, of the same amount in AED (`422 bank_tx_id: invalid | amount_mismatch`, `409 already_linked`). Categorising
+that tax, of the same amount in AED. A reset or change to the categorisation is checked under the bank line
+lock (`422 bank_tx_id: invalid | amount_mismatch`, `409 already_linked`). Categorising
 a money-out line to one of those accounts with `tax_period` (`POST /bank/transactions/:id/categorise {account,
 tax_period}`, the return's first day) records its payment in the same transaction (`422 tax_period: invalid |
 not_filed`); resetting or categorising the line again removes it. Audited `tax_account.entry_added` and
-`tax_account.entry_removed` (ids only).
+`tax_account.entry_removed` (ids only). Draws must be fully covered on their own dates
+(`422 amount: above_available_credit`). An edit or deletion that would leave another entry
+without enough credit is refused with `409 credit_in_use`.
 
 ```ts
 type TaxAccount = {
@@ -1941,15 +1969,17 @@ type TaxAccount = {
                  settled_on: string | null; state: "paid" | "unpaid" | "overdue" }[];
   lots: { id: string; kind: string; source: "return" | "disclosure" | "opening" | "overpayment";
           period_start: string | null; origin_end: string; amount: string; offset: string; refunded: string;
-          remaining: string; lapsed: string; expires_on: string;   // five years after origin_end
+          remaining: string; lapsed: string; expires_on: string; refund_by: string;   // offsets and applications respectively
           state: "available" | "expiring" | "lapsed" | "used" }[];
   refunds: { id: string; kind: string; amount: string; submitted_on: string; reference: string | null;
              decided_on: string | null; approved: string | null; paid: string; paid_on: string | null;
              status: "submitted" | "decided" | "paid" }[];
   entries: { id: string; kind: string; period_start: string | null; disclosure_id: string | null; entry: string;
-             amount: string; on_date: string; due_on: string | null; origin_end: string | null; refund_id: string | null;
+             amount: string; on_date: string; due_on: string | null; origin_end: string | null; arose_on: string | null;
+             authority_decision: boolean; refund_id: string | null;
              reference: string | null; bank_tx_id: string | null }[];
-  available: { vat: string; excise: string; ct: string };   // credit usable today
+  available: { vat: string; excise: string; ct: string };   // credit usable today for offsets
+  refundable: { vat: string; excise: string; ct: string };   // includes any refund-only amount
   outstanding: { vat: string; excise: string; ct: string };
 };
 ```
@@ -1962,12 +1992,12 @@ reference are sealed, the dates plaintext.
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/disclosures` | – | all (Tax) | `Disclosure[]`, newest first |
-| GET, POST | `/api/companies/:cid/filings/:kind/:start/disclosures` | `{rows, reason, aware_on, audit_notified?, assessment_on?, notes?, book_to?}` (a Corporate Tax row's `box` is `taxable_income`, `revenue`, or `losses_received` with a negative amount and the transferor's `company`: the Tax Losses received from it that its disclosure took back, `422 rows.N.amount: out_of_range` above nil or beyond what is left of that transfer, `422 rows.N.company: required \| invalid` without it, for a company that transferred nothing, or on another box; `assessment_on`: the day the tax assessment after an audit notice was received, `422 assessment_on: invalid_date \| out_of_range` without `audit_notified` or after today) | POST accountant+ | the return's `Disclosure[]`. Excise corrections recalculate `carried_forward` and reject a negative final box 7 (`422 rows.N.vat: out_of_range`), including at submission. `201 Disclosure` (`409 not_filed` for a return not filed here); its `penalty.provisional` is `true` while a disclosure under the 2021 rule after an audit notice has no `assessment_on` |
-| GET | `/api/companies/:cid/disclosures/:id[?submitted_on=YYYY-MM-DD]` | – | all (Tax) | `Disclosure`; with `submitted_on`, one not submitted yet shows the `penalty` as recording its submission on that day would (`422 submitted_on` as `submit`) (Corporate Tax: `rd_overused: [{period_start, amount}]`, later filed returns that used R&D credit it takes away; `transfers_reduced: [{company, name, trn, filed, corrected}]`, receivers of a Tax Loss transfer it shrinks) |
+| GET, POST | `/api/companies/:cid/filings/:kind/:start/disclosures` | `{rows, reason, aware_on, refund_id?, audit_notified?, assessment_on?, notes?, book_to?}` (a Corporate Tax row's `box` is `taxable_income`, `revenue`, or `losses_received` with a negative amount and the transferor's `company`: the Tax Losses received from it that its disclosure took back, `422 rows.N.amount: out_of_range` above nil or beyond what is left of that transfer, `422 rows.N.company: required \| invalid` without it, for a company that transferred nothing, or on another box; `assessment_on`: the day the tax assessment after an audit notice was received, `422 assessment_on: invalid_date \| out_of_range` without `audit_notified` or after today) | POST accountant+ | the return's `Disclosure[]`. Excise corrections recalculate `carried_forward` and reject a negative final box 7 (`422 rows.N.vat: out_of_range`), including at submission. `201 Disclosure` (`409 not_filed` for a return not filed here); its `penalty.provisional` is `true` while a disclosure under the 2021 rule after an audit notice has no `assessment_on` |
+| GET | `/api/companies/:cid/disclosures/:id[?submitted_on=YYYY-MM-DD]` | – | all (Tax) | `Disclosure`; with `submitted_on`, one not submitted yet shows the `penalty` as recording its submission on that day would (`422 submitted_on` as `submit`) (`period_start` identifies the filed return. `reporting_start` and `reporting_end` are the actual days it reported, including split VAT group periods. `route: time_barred` has no deadline. `last_submission` is the last qualifying day, null while open-ended. `refunds` lists linked applications to choose from if an overclaim occurred. Corporate Tax: `rd_overused: [{period_start, amount}]`, later filed returns that used R&D credit it takes away; `transfers_reduced: [{company, name, trn, filed, corrected}]`, receivers of a Tax Loss transfer it shrinks) |
 | PUT | `/api/companies/:cid/disclosures/:id` | as POST, and `revision?` | accountant+ | `Disclosure` (an approved one goes back to draft; `409 submitted`; with `revision`, `409 disclosure_changed` once changed since) |
 | DELETE | `/api/companies/:cid/disclosures/:id` | – | accountant+ | `204` (`409 submitted`) |
 | POST | `/api/companies/:cid/disclosures/:id/approve` | `{revision?}` | admin+ | draft → `approved`, keeping the figures approved (before, after, difference, route, `rd_overused`, `transfers_reduced`); an approved one is approved again only once its figures changed since (`changed_since_approval`; else `409 conflict`). With `revision`, `409 disclosure_changed` once it or its figures changed since the screen |
-| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on, revision?}` | admin+ | Finalises the disclosure and records the tax difference in the FTA account. `409 disclosure_changed` when its figures are not those approved (another disclosure of the return submitted first moved them: approve it again), and with `revision` when it was changed (approved again) or its figures moved since the screen (checked under the lock every change waits for). `422 rows.N.amount: out_of_range` when a disclosure submitted since left less of a transfer received than a `losses_received` row takes off. A change to Corporate Tax can be submitted even when credits keep the payable at zero, or when only its losses (used, created, carried forward, transferred or received) or its R&D credit carried forward or clawed back change. Errors include `422 reference`, `422 submitted_on` (invalid date, before `aware_on` or after today), `409 period_locked`, `409 no_difference`, `409 already_corrected` if a later return including a draft already corrects that period and box, and `409 disclosure_order` when dated before a disclosure of the same return already submitted (on the same day, one recorded later). |
+| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on, revision?}` | admin+ | Finalises the disclosure (`409 disclosure_time_barred` outside the five-year or permitted refund window) and records the tax difference in the FTA account. `409 disclosure_changed` when its figures are not those approved (another disclosure of the return submitted first moved them: approve it again), and with `revision` when it was changed (approved again) or its figures moved since the screen (checked under the lock every change waits for). `422 rows.N.amount: out_of_range` when a disclosure submitted since left less of a transfer received than a `losses_received` row takes off. A change to Corporate Tax can be submitted even when credits keep the payable at zero, or when only its losses (used, created, carried forward, transferred or received) or its R&D credit carried forward or clawed back change. Errors include `422 reference`, `422 submitted_on` (invalid date, before `aware_on` or after today), `409 period_locked`, `409 no_difference`, `409 already_corrected` if a later return including a draft already corrects that period and box, and `409 disclosure_order` when dated before a disclosure of the same return already submitted (on the same day, one recorded later). |
 | POST | `/api/companies/:cid/disclosures/:id/assessment` | `{assessment_on, revision?}` | admin+ | A submitted VAT or Excise disclosure of before 14 April 2026 after an audit notice whose penalty is still `provisional`: the day the FTA's tax assessment was received (on or after the submission, not after today: `422 assessment_on: invalid_date \| out_of_range`; else `409 conflict`; recorded once: of two recorded at once, the second gets `409 disclosure_changed`). The penalty then runs to it; the estimate stays booked on the submission day, the rest is booked today (`409 period_locked` when today is closed). Audited `disclosure.assessed` |
 | GET | `/api/companies/:cid/disclosures/:id/export?format=json\|csv\|xlsx\|pdf` | – | all (Tax) | sealed file |
 
@@ -1985,7 +2015,7 @@ type Disclosure = {
   status: "draft" | "approved" | "submitted"; aware_on: string;
   deadline: string;                 // 20 Business Days after aware_on
   submitted_on: string | null; payment_due: string | null;   // 20 Business Days after the submission
-  rows: { box: string; amount: string; vat: string; note: string }[]; reason: string; audit_notified: boolean;
+  rows: { box: string; online?: boolean; amount: string; vat: string; note: string }[]; reason: string; audit_notified: boolean;
   notes: string | null; book_to: string | null; reference: string | null; approved: { by: string; at: string } | null;
   revision: string;                 // the version and figures shown, sent back with a change (Revisions)
   changed_since_approval: boolean;  // approved, but its figures changed since: approved again before submitting
@@ -2157,10 +2187,10 @@ type DocumentItem = {
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
 | POST | `/api/companies/:cid/export` | `{password}` | admin+ | Legacy JSON export (`format: "fiscenvo/backup"`, `version: 1`), superseded by the [full backup](#full-backup) and no longer offered in the app: profile, tax settings, customers, invoices (with snapshots), expenses and the other modules' documents; no files. Session only |
-| GET | `/api/companies/:cid/export/customers.csv` \| `invoices.csv` \| `expenses.csv` | – | accountant+ | CSV download (UTF-8 with BOM for Excel) |
+| GET | `/api/companies/:cid/export/customers.csv` \| `invoices.csv` \| `expenses.csv` | – | accountant+ | CSV download (UTF-8 with BOM for Excel). Purchases include `supply_date`, `customs`, `permit_no` and a single-line bill's separate `import_value`. One summary row per document. Use full backup to retain individual lines. |
 | POST | `/api/companies/:cid/import/customers` | `{rows: CustomerInput[], dry_run?: boolean}` | accountant+ | `ImportResult` |
 | POST | `/api/companies/:cid/import/expenses` | `{rows: ExpenseInput[], dry_run?: boolean, allow_duplicates?: number[]}` | accountant+ | `ImportResult`. A row whose supplier document is already recorded (pending and rejected purchases too) or is on an earlier row of the file, on any date (the rule of [manual entry](#expenses-purchases-input-vat)), is listed in `duplicates` and not created unless its index is in `allow_duplicates` (the user confirmed it is another document). The check and the insert run under the lock manual entry takes, so a purchase typed in at the same moment is seen by one or the other. With expense approvals on, rows follow the same rule as a manual entry: they may be created `pending` (out of the books until approved) |
-| POST | `/api/companies/:cid/import/backup` | `{backup: object, dry_run?: boolean}` | admin+ | Restores a JSON backup made by an earlier version (`version: 1`): `ImportResult` (customers, invoices, expenses), merged with duplicates skipped. Drafts require their source UUID in `id`, which is matched even after issue. Every expense of the file is restored as it was (two purchases with the same supplier document on different dates both come back); one is skipped only for an expense already in the company with the same supplier, number and date (without a number: the same amounts and description), each matched once, so restoring a file twice adds nothing. Pending and rejected expenses stay so; applied credit and credit notes keep pointing at their (restored or already present) documents. A dispatch of Excise goods in a filed Excise period is refused (`stock_release_date: period_locked`), even when the invoice date is open. An issued document whose customer was deleted (deleted customers are not in the file) comes back with its frozen buyer and no customer link. Refused rows: a kind that differs from the document's (`kind: invalid`), payments on a draft or malformed (`payments: invalid`) or dated in a filed VAT period (`payments: period_locked`). Session only |
+| POST | `/api/companies/:cid/import/backup` | `{backup: object, dry_run?: boolean}` | admin+ | Restores a JSON backup made by an earlier version (`version: 1`): `ImportResult` (customers, invoices, expenses), merged with duplicates skipped. Drafts require their source UUID in `id`, which is matched even after issue. Every expense of the file is restored as it was (two purchases with the same supplier document on different dates both come back); one is skipped only for an expense already in the company with the same supplier, number and date (without a number: the same amounts and description), each matched once, so restoring a file twice adds nothing. Pending and rejected expenses stay so; applied credit and credit notes keep pointing at their (restored or already present) documents. Issued documents keep their recorded VAT dates, credit-note values and allocations to margin lots. A restored margin sale links to its restored or matched purchase. A dispatch of Excise goods in a filed Excise period is refused (`stock_release_date: period_locked`), even when the invoice date is open. An issued document whose customer was deleted (deleted customers are not in the file) comes back with its frozen buyer and no customer link. Refused rows: a kind that differs from the document's (`kind: invalid`), payments on a draft or malformed (`payments: invalid`) or dated in a filed VAT period (`payments: period_locked`). Session only |
 
 ```ts
 type ImportResult = {
@@ -2395,7 +2425,10 @@ longer checked: it is written to the audit log as `payments.link_unreadable` for
 Each Stripe payment is recorded once, by its payment intent id, dated (UAE time) when its charge was made
 (the session's creation when Stripe gives no charge). An active link Stripe cannot read fails the
 sync (and a new link), after what the other links reported was recorded; why a check failed is kept as
-`online_payment.last_error` and shown to staff until a check succeeds. Stripe counts BHD, JOD, KWD, OMR and TND in
+`online_payment.last_error` and shown to staff until a check succeeds. A receipt before the tax point
+also leaves an explanation here. Sync checks the original charge date before applying a closed-period
+posting date, keeps the link for reconciliation and still records valid payments from other links.
+Stripe counts BHD, JOD, KWD, OMR and TND in
 thousandths and those amounts are converted accordingly (stored at the invoice's two decimals); zero-decimal
 currencies (JPY, KRW…) are refused (`409 currency_unsupported`). A Stripe payment above what is still due
 (a link paid after a manual payment) is recorded — the money is in the bank — and the excess shows as
@@ -2405,7 +2438,7 @@ payment plugin's link is synced through its `payment_status` and each payment it
 provider and its reference (two providers may use the same reference; a payment without a provider, such
 as a manual one, is the same receipt only with the same reference and amount), never more than is due (a larger one is written to the
 audit log as `payments.overpayment_skipped`; a date before the invoice's issue date, after today or on or
-before an import cut-over, as for a manual payment, as `payments.misdated_skipped`). A `paid` answer that
+before an import cut-over is logged as `payments.misdated_skipped`). A `paid` answer that
 cannot be recorded as it is (no or another currency, a bad amount, date or reference) leaves the link
 unchecked, so a new link fails with `424 payment_error` until it is fixed. Each link, active or replaced, is checked
 with the provider that made it; a payment plugin or Stripe switched off does not block a new link (its links

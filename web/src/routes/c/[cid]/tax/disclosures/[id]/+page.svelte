@@ -12,7 +12,7 @@
 	import { uaeToday } from '#lib/dates.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import type { Account } from '#lib/ledger.ts';
-	import type { Disclosure, DisclosureRow } from '#lib/types.ts';
+	import type { Disclosure, DisclosureRow, Filing } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -24,11 +24,13 @@
 	let kind = $state(asked === 'excise' || asked === 'ct' ? asked : 'vat');
 	let start = $state(page.url.searchParams.get('start') ?? '');
 	let d = $state<Disclosure | null>(null);
+	let filed = $state<Filing | null>(null);
+	const period = $derived(d ?? filed);
 	let error = $state('');
 	let errors = $state<Record<string, string>>({});
 	let busy = $state('');
 	let accounts = $state<Account[]>([]);
-	let form = $state({ rows: [] as DisclosureRow[], reason: '', aware_on: uaeToday(), audit_notified: false, assessment_on: '', notes: '', book_to: '7900' });
+	let form = $state({ rows: [] as DisclosureRow[], reason: '', refund_id: '', aware_on: uaeToday(), audit_notified: false, assessment_on: '', notes: '', book_to: '7900' });
 	let submitOpen = $state(false);
 	let sub = $state({ reference: '', submitted_on: uaeToday() });
 
@@ -58,11 +60,11 @@
 	const linesOf = (f: Record<string, unknown> | null | undefined) => (f?.loss_transfers as { lines?: LossLine[] } | undefined)?.lines ?? [];
 	const lineName = (l: LossLine) => l.name ?? l.trn ?? l.company;
 	// A new disclosure has no figures yet: the transfers are the filed return's.
-	let filed = $state<Record<string, unknown> | null>(null);
-	const donors = $derived(linesOf(d?.before ?? filed).filter((l) => l.direction === 'in'));
+	const donors = $derived(linesOf(d?.before ?? (filed?.ct as Record<string, unknown> | undefined)).filter((l) => l.direction === 'in'));
+	const mayRecord = $derived(d && (!d.last_submission || d.last_submission >= d.aware_on));
 	const editable = $derived(canWrite() && !d?.unsupported && (isNew || (!!d && d.status !== 'submitted')));
 	/** The form as a disclosure holds it. */
-	const formOf = (x: Disclosure) => ({ rows: x.rows.map((r) => ({ ...r })), reason: x.reason, aware_on: x.aware_on, audit_notified: x.audit_notified, assessment_on: x.assessment_on ?? '', notes: x.notes ?? '', book_to: x.book_to ?? '' });
+	const formOf = (x: Disclosure) => ({ rows: x.rows.map((r) => ({ ...r })), reason: x.reason, refund_id: x.refund_id ?? '', aware_on: x.aware_on, audit_notified: x.audit_notified, assessment_on: x.assessment_on ?? '', notes: x.notes ?? '', book_to: x.book_to ?? '' });
 	// The day the FTA's assessment was received after an audit notice: the 2021 rule's monthly penalty runs to it
 	// (disclosures.rs `penalty`), so VAT and Excise only.
 	const assessable = $derived(form.audit_notified && kind !== 'ct');
@@ -74,12 +76,13 @@
 		untrack(async () => {
 			error = '';
 			d = null;
+			filed = null;
 			try {
 				accounts = await get<Account[]>(`/api/companies/${c}/ledger/accounts`).catch(() => []);
 				if (i === 'new') {
 					form.book_to = kind === 'ct' ? '8000' : '7900';
 					form.rows = [{ box: BOXES[kind][0], amount: '', vat: '', note: '' }];
-					if (kind === 'ct') filed = await get<{ ct?: Record<string, unknown> }>(`/api/companies/${c}/filings/ct/${start}`).then((f) => f.ct ?? null, () => null);
+					filed = await get<Filing>(`/api/companies/${c}/filings/${kind}/${encodeURIComponent(start)}`);
 					return;
 				}
 				d = await get<Disclosure>(`/api/companies/${c}/disclosures/${i}`);
@@ -106,6 +109,7 @@
 		rows: form.rows.map((r) => ({ ...r, amount: dec(r.amount), vat: kind === 'ct' ? '0' : dec(r.vat), note: r.note.trim(), company: r.box === 'losses_received' ? r.company || undefined : undefined })),
 		reason: form.reason,
 		aware_on: form.aware_on,
+		refund_id: form.refund_id || undefined,
 		audit_notified: form.audit_notified,
 		assessment_on: assessable ? form.assessment_on || undefined : undefined,
 		notes: form.notes.trim() || undefined,
@@ -253,7 +257,7 @@
 		<div class="stack tight">
 			<a class="small" href="/c/{cid}/tax?tab=disclosures"><span class="back-arrow">←</span> {t('vd.title')}</a>
 			<h1>{isNew ? t('vd.new_title') : t('fa.disclosure')}</h1>
-			{#if start}<p class="muted small">{t('vd.of', { kind: kindLabel(kind), from: date(start), to: date(d?.period_end ?? start) })}</p>{/if}
+			{#if period}<p class="muted small">{t('vd.of', { kind: kindLabel(kind), from: date(period.reporting_start ?? period.period_start), to: date(period.reporting_end ?? period.period_end) })}</p>{/if}
 		</div>
 		{#if d}<span class="badge {d.status === 'submitted' ? 'ok' : d.status === 'approved' ? 'info' : ''}">{tc('vd.st', d.status)}</span>{/if}
 	</div>
@@ -266,7 +270,7 @@
 		<div class="stack loose">
 			{#if d}
 				<section class="card stack">
-					<div class="alert {d.route === 'required' ? 'warn' : 'info'}" role="status">{t(`vd.route.${d.route}`)}</div>
+					<div class="alert {d.route === 'required' || d.route === 'time_barred' ? 'warn' : 'info'}" role="status">{t(`vd.route.${d.route}`)}</div>
 					{#if d.changed_since_approval}<div class="alert warn" role="status">{t('vd.changed_since_approval')}</div>{/if}
 					{#if d.rd_overused?.length}
 						<div class="alert warn" role="status">{t('vd.rd_overused', { periods: d.rd_overused.map((x) => `${date(x.period_start)} (${money(x.amount)})`).join(', ') })}</div>
@@ -289,7 +293,7 @@
 							<dd>{date(d.submitted_on ?? '')} · <span dir="ltr">{d.reference}</span></dd>
 							<dt>{t('vd.payment_due')}</dt>
 							<dd>{date(d.payment_due ?? '')} · {d.paid ? t('vd.paid') : t('vd.unpaid', { amount: money(d.outstanding ?? d.difference) })}</dd>
-						{:else}
+						{:else if d.deadline}
 							<dt>{t('vd.deadline')}</dt>
 							<dd>{date(d.deadline)}</dd>
 						{/if}
@@ -359,11 +363,14 @@
 				</div>
 				{#each form.rows as r, i (i)}
 					<div class="grid {kind === 'ct' ? 'c2 ct' : 'c3'} row-item">
-						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={r.box} options={BOXES[kind].map((b) => ({ value: b, label: boxLabel(b) }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
+						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={() => r.box, (v) => { r.box = v; if (!/^1[a-g]$/.test(v)) r.online = undefined; }} options={BOXES[kind].map((b) => ({ value: b, label: boxLabel(b) }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
 						<Field id="vd-amount-{i}" label={t('vd.amount')} bind:value={r.amount} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.amount`]} />
 						{#if kind !== 'ct'}<Field id="vd-tax-{i}" label={t('vd.tax')} bind:value={r.vat} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.vat`]} />{/if}
 						{#if kind === 'ct' && r.box === 'losses_received'}
 							<div class="span3"><Field id="vd-from-{i}" label={t('ctx.lt_from_label')} bind:value={r.company} options={donors.map((l) => ({ value: l.company, label: lineName(l) }))} placeholder={donors.length ? '—' : t('ctx.lt_none')} disabled={!editable} error={errors[`rows.${i}.company`]} /></div>
+						{/if}
+						{#if kind === 'vat' && /^1[a-g]$/.test(r.box)}
+							<label class="check span3"><input type="checkbox" bind:checked={r.online} disabled={!editable} /><span>{t('vc.online')}</span></label>
 						{/if}
 						<div class="span3"><Field id="vd-note-{i}" label={t('vd.note')} bind:value={r.note} optional maxlength={300} readonly={!editable} error={errors[`rows.${i}.note`]} /></div>
 						{#if editable && form.rows.length > 1}
@@ -381,6 +388,12 @@
 					<Field id="vd-aware" label={t('vd.aware_on')} type="date" bind:value={form.aware_on} readonly={!editable} error={errors.aware_on} />
 					<Field id="vd-book" label={t('vd.book_to')} bind:value={form.book_to} options={bookOptions} disabled={!editable} hint={t('vd.book_hint')} error={errors.book_to} />
 				</div>
+				{#if d?.refunds?.length}
+					<Field id="vd-refund" label={t('vd.overclaim')} optional disabled={!editable} bind:value={form.refund_id}
+						options={[{ value: '', label: '—' }, ...d.refunds.map((r) => ({
+							value: r.id, label: [date(r.on_date), r.reference || r.id.slice(-8), r.decided_on ? t('vd.decision', { day: date(r.decided_on) }) : ''].filter(Boolean).join(' · ')
+						}))]} hint={t('vd.refund_hint')} />
+				{/if}
 				<label class="check"><input type="checkbox" bind:checked={form.audit_notified} disabled={!editable} /><span>{t('vd.audit')}</span></label>
 				<p class="small muted">{t('vd.audit_hint')}</p>
 				{#if assessable}
@@ -400,8 +413,8 @@
 					<button class="btn {d?.status === 'draft' && isAdmin() ? '' : 'primary'}" onclick={() => save()} disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('vd.save')}</button>
 				{/if}
 				<!-- Approved, then its figures changed (another disclosure of the return submitted first): approved again. -->
-				{#if isAdmin() && !d?.unsupported && (d?.status === 'draft' || d?.changed_since_approval)}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
-				{#if isAdmin() && !d?.unsupported && d?.status === 'approved' && !d.changed_since_approval}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }} disabled={unsaved} aria-describedby={unsaved ? 'vd-unsaved' : undefined}>{t('vd.submit')}</button>{/if}
+				{#if isAdmin() && !d?.unsupported && (d?.status === 'draft' || d?.changed_since_approval) && mayRecord}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
+				{#if isAdmin() && !d?.unsupported && d?.status === 'approved' && !d.changed_since_approval && mayRecord}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }} disabled={unsaved} aria-describedby={unsaved ? 'vd-unsaved' : undefined}>{t('vd.submit')}</button>{/if}
 			</div>
 			{#if isAdmin() && !d?.unsupported && d?.status === 'approved' && unsaved}<p id="vd-unsaved" class="small muted unsaved">{t('vd.submit_unsaved')}</p>{/if}
 		</div>
@@ -412,7 +425,10 @@
 	<div class="stack">
 		{#if errors.submit}<div class="alert danger" role="alert">{errors.submit}</div>{/if}
 		<Field id="vd-ref" label={t('vd.reference')} bind:value={sub.reference} maxlength={60} dir="ltr" error={errors.reference} />
-		<Field id="vd-on" label={t('vd.submitted_on')} type="date" bind:value={sub.submitted_on} max={uaeToday()} error={errors.submitted_on} />
+		{#if d?.last_submission && d.last_submission < uaeToday()}
+			<p class="alert warn">{t('vd.recorded_limit', { day: date(d.last_submission) })}</p>
+		{/if}
+		<Field min={d?.aware_on} max={d?.last_submission && d.last_submission < uaeToday() ? d.last_submission : uaeToday()} id="vd-on" label={t('vd.submitted_on')} type="date" bind:value={sub.submitted_on} error={errors.submitted_on} />
 		{#if preview?.on === sub.submitted_on}
 			<div class="stack tight" role="status">
 				<span class="label">{t('vd.penalty_on', { date: date(preview.on) })}</span>

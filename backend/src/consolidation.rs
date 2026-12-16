@@ -124,15 +124,7 @@ async fn validate(st: &AppState, auth: &Auth, req: GroupIn, tax_group: Option<Ta
     e.text("name", &name, 1, 100);
     let mut companies = req.companies;
     companies.dedup();
-    if !(2..=20).contains(&companies.len()) || companies.iter().enumerate().any(|(i, c)| companies[..i].contains(c)) {
-        e.add("companies", "two_to_twenty");
-    }
-    for (i, id) in companies.iter().enumerate() {
-        match CompanyCtx::load(st, auth.clone(), *id).await {
-            Ok(ctx) if ctx.role >= Role::Accountant && ctx.reaches(crate::access::Area::Accounting, false) => {}
-            _ => e.add(format!("companies.{i}"), "accountant_required"),
-        }
-    }
+    validate_companies(st, auth, &companies, &mut e).await;
     let year_end_month = req.year_end_month.unwrap_or(12);
     if !(1..=12).contains(&year_end_month) {
         e.add("year_end_month", "out_of_range");
@@ -143,6 +135,19 @@ async fn validate(st: &AppState, auth: &Auth, req: GroupIn, tax_group: Option<Ta
     }
     e.finish()?;
     Ok(GroupData { name, companies, year_end_month, tax_group })
+}
+
+pub(crate) async fn validate_companies(st: &AppState, auth: &Auth, companies: &[Uuid], e: &mut Errors) {
+    if !(2..=20).contains(&companies.len()) || companies.iter().enumerate().any(|(i, c)| companies[..i].contains(c)) {
+        e.add("companies", "two_to_twenty");
+        return;
+    }
+    for (i, id) in companies.iter().enumerate() {
+        match CompanyCtx::load(st, auth.clone(), *id).await {
+            Ok(ctx) if ctx.role >= Role::Accountant && ctx.reaches(crate::access::Area::Accounting, false) => {}
+            _ => e.add(format!("companies.{i}"), "accountant_required"),
+        }
+    }
 }
 
 pub(crate) async fn store(st: &AppState, auth: &Auth, id: Uuid, g: &GroupData) -> AppResult<()> {
@@ -954,14 +959,15 @@ impl Stock {
 
 /// A billed receipt and the entry clearing it are one internal purchase. Eliminate their
 /// payable and cost lines on the dates actually posted, including when a bill arrives later.
-/// Defer profit in the units still held by the buyer (IFRS 10.B86(c)). `since`: a Tax Group's
-/// start (MD 301/2024 Art. 6(2)); the group statements pass `None`.
+/// Defer profit in the units still held by the buyer (IFRS 10.B86(c)). `since`: each member's first day in a Tax
+/// Group, its start or a later subsidiary's joining day (MD 301/2024 Art. 6(2); CT Law Art. 40(9)); the group
+/// statements pass `None`s.
 pub(crate) async fn eliminations(
     st: &AppState,
     members: &[(&CompanyCtx, &Books)],
     trns: &[Option<String>],
     basis: Basis,
-    since: Option<Date>,
+    since: &[Option<Date>],
     to: Date,
 ) -> AppResult<Eliminations> {
     use crate::items::EventKind;
@@ -973,8 +979,8 @@ pub(crate) async fn eliminations(
         return Ok(out);
     }
     let mut stock = Vec::with_capacity(members.len());
-    for ((ctx, books), ic) in members.iter().zip(&mut out.links) {
-        stock.push(Stock::load(st, ctx, books, ic, since, to).await?);
+    for (((ctx, books), ic), since) in members.iter().zip(&mut out.links).zip(since) {
+        stock.push(Stock::load(st, ctx, books, ic, *since, to).await?);
     }
     for (i, buyer) in stock.iter().enumerate() {
         if buyer.bills.is_empty() {
@@ -994,8 +1000,11 @@ pub(crate) async fn eliminations(
             };
             let Some(mut sold) = stock[j].sold.get(&s.id).cloned() else { continue };
             let net = e.data.totals().net_aed;
+            // Goods received before both were members were bought from a third party.
             let receipt = |a: &crate::items::Applied| {
-                a.kind == EventKind::Receipt && buyer.bills.get(&a.source_id) == Some(&e.id)
+                a.kind == EventKind::Receipt
+                    && buyer.bills.get(&a.source_id) == Some(&e.id)
+                    && since[i].max(since[j]).is_none_or(|d| a.date >= d)
             };
             let receipts: Decimal = buyer
                 .values
@@ -1055,7 +1064,7 @@ async fn report(
     let members = load_members(&st, &auth, gid, &g, &kind, basis).await?;
     let trns: Vec<Option<String>> = members.iter().map(|m| m.trn.clone()).collect();
     let books: Vec<_> = members.iter().map(|m| (&m.ctx, &m.books)).collect();
-    let adjustments = eliminations(&st, &books, &trns, basis, None, to).await?;
+    let adjustments = eliminations(&st, &books, &trns, basis, &vec![None; books.len()], to).await?;
     let sides: Vec<Side> = members
         .iter()
         .zip(&adjustments.links)

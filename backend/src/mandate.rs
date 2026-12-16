@@ -398,6 +398,9 @@ fn base_date(s: &Stored) -> Option<Date> {
     if input.credit() {
         return Some(input.credit_note.as_ref().and_then(|c| day(&c.event_date)).unwrap_or(issue));
     }
+    if s.doc.period_is_reference {
+        return Some(day(&s.doc.debit_tax_date).unwrap_or(issue));
+    }
     let summary = input.flag(pint_ae::FLAG_SUMMARY);
     Some(day(&input.supply_date).or_else(|| day(&input.period_end).filter(|_| summary)).unwrap_or(issue))
 }
@@ -414,7 +417,7 @@ pub fn deadline(s: &Stored, h: &Holidays) -> Option<Date> {
     let tax_document = !matches!(s.doc.type_code.as_deref(), Some("480" | "81"));
     let registrant = s.kind == "self_billed" || s.doc.seller.as_ref().is_some_and(|p| p.vat_registered);
     if registrant && tax_document {
-        let summary = !s.doc.input.credit() && s.doc.input.flag(pint_ae::FLAG_SUMMARY);
+        let summary = !s.doc.input.credit() && !s.doc.period_is_reference && s.doc.input.flag(pint_ae::FLAG_SUMMARY);
         return Some(if summary { month_end(base) } else { base } + Duration::days(14));
     }
     let paid = s.doc.payments.iter().filter(|p| p.applied_with.is_none()).filter_map(|p| v::parse_date(&p.date)).min();
@@ -1023,23 +1026,11 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let mut sent = 0;
     for (code, due) in deadlines(&p, &s, today) {
         let Some(stage) = stage(due, today) else { continue };
-        let fresh = sqlx::query(
-            "INSERT INTO reminder_log (company_id, kind, period_start, stage) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-        )
-        .bind(ctx.id)
-        .bind(code)
-        .bind(due)
-        .bind(stage)
-        .execute(&st.db)
-        .await?
-        .rows_affected()
-            == 1;
-        if !fresh {
-            continue;
-        }
         let link = format!("{}/c/{}/settings?tab=einvoicing", st.cfg.public_url, ctx.id);
         let (subject, body) = crate::mail::einvoicing_deadline(code, &due.to_string(), &link);
-        crate::mail::send_later(st, crate::tax_account::admins(&st.db, ctx.id).await?, subject, body);
+        if !crate::mail::send_tax_reminder(st, ctx.id, code, due, stage, false, (subject, body)).await? {
+            continue;
+        }
         ctx.audit(&st.db, "einvoicing.reminder_sent", json!({ "kind": code, "date": due.to_string(), "stage": stage }))
             .await;
         sent += 1;

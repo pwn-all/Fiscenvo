@@ -1,6 +1,8 @@
 //! Invoices and credit notes: drafts, issuing (numbering + immutable snapshot), payments,
 //! e-invoice submission, the dashboard and the VAT return helper.
 
+pub(crate) mod credits;
+
 use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
@@ -50,6 +52,17 @@ pub fn self_billing_series(prefix: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
+
+/// The original goods, consideration and tax a margin credit reverses, frozen on issue.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct MarginPart {
+    pub sale: Uuid,
+    pub index: usize,
+    pub amount: Decimal,
+    pub qty: Decimal,
+    pub vat: Decimal,
+    pub vat_aed: Decimal,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
@@ -117,6 +130,11 @@ pub struct Line {
     /// input tax was not recovered (Executive Regulation Art. 29(5)); their cost is the purchase price.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub margin_sources: Vec<Uuid>,
+    /// Total allocated cost in document currency, before rounding a unit price for display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_cost: Option<Decimal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub margin_credit: Vec<MarginPart>,
     /// Retention left off this tax invoice (B151, `Retention::vat` "on_release"): quantity −1, what is withheld as the
     /// price, in one tax category. Set by the app from the invoice's `retention` (`normalize`); work certified all the
     /// same, so the ledger books it in retention receivable (1105), not as less revenue.
@@ -169,10 +187,14 @@ pub struct CreditNoteRef {
     pub original_invoice_id: Option<Uuid>,
     pub original_number: Option<String>,
     pub original_issue_date: Option<String>,
+    /// For an invoice issued elsewhere, its AED supply value after earlier credits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_aed: Option<Decimal>,
     pub reason_code: String,
     pub reason: Option<String>,
     /// A credit note: the day of the event it records (the supply cancelled, the price reduced, the goods returned:
-    /// Decree-Law Art. 61(1)), from which it is due within 14 days (Art. 62(2)); `None`: its own date.
+    /// Decree-Law Art. 61(1)), from which it is due within 14 days (Art. 62(2)). A debit note: the day
+    /// the increase was identified (Art. 62(1)). Defaults to the note's own date.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_date: Option<String>,
     /// A credit note for several invoices (MoF e-invoicing guidelines §12.2(3)): the other invoices it also credits,
@@ -180,6 +202,18 @@ pub struct CreditNoteRef {
     /// credit settles them in order (docs/E-INVOICING.md "One credit note for several invoices").
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<InvoiceRef>,
+    /// Per invoice, original first. Only set at issue, after previous credits are accounted for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<CreditValue>,
+}
+
+/// Executive Regulation Art. 60(1)(e). The tax is what's shown to the customer, excluding
+/// the supplier's own profit margin VAT.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CreditValue {
+    pub before_aed: Decimal,
+    pub corrected_aed: Decimal,
+    pub vat_aed: Decimal,
 }
 
 /// An earlier invoice a document names (IBG-03 "Preceding invoice reference"): its id here, its number and date.
@@ -229,6 +263,9 @@ pub struct Delivery {
     pub party_id: Option<String>,
     /// IBG-15: like every PINT AE address, with a street, a city and an emirate or region.
     pub address: Option<crate::company::Address>,
+    /// Delivery emirate for consumer orders or summaries without a full address (VATP033).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emirate: Option<String>,
     /// Actual delivery date (IBT-072).
     pub date: Option<String>,
 }
@@ -238,6 +275,9 @@ impl Delivery {
         self.party_id = self.party_id.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
         if let Some(a) = &mut self.address {
             a.normalize();
+            self.emirate = None;
+        } else {
+            self.emirate = self.emirate.take().map(|e| e.trim().to_ascii_uppercase()).filter(|e| !e.is_empty());
         }
     }
 
@@ -250,6 +290,9 @@ impl Delivery {
         }
         if let Some(a) = &self.address {
             a.validate(e, &format!("{p}address."));
+        }
+        if self.emirate.as_deref().is_some_and(|em| !v::EMIRATES.contains(&em)) {
+            e.add(format!("{p}emirate"), "invalid");
         }
         opt_date(e, &format!("{p}date"), &self.date);
     }
@@ -606,6 +649,11 @@ impl InvoiceInput {
     pub fn agent(&self) -> bool {
         self.flag(pint_ae::FLAG_AGENT)
     }
+    /// Art. 9(1): only the principal reports a disclosed agent's supplies.
+    fn same_principal(&self, other: &Self) -> bool {
+        self.agent() == other.agent() && self.principal_id == other.principal_id
+    }
+
     /// A deemed supply (flag 2, Decree-Law Art. 11): goods or services given away or put to private use.
     pub fn deemed(&self) -> bool {
         self.flag(pint_ae::FLAG_DEEMED)
@@ -624,7 +672,7 @@ impl InvoiceInput {
         }
     }
 
-    fn set_flag(&mut self, i: usize, on: bool) {
+    pub(crate) fn set_flag(&mut self, i: usize, on: bool) {
         let f = &mut self.transaction_flags;
         // Before validation the string may be anything: only a well-formed position is touched.
         if f.len() == 8 && f.is_ascii() {
@@ -912,6 +960,13 @@ pub struct InvoiceDoc {
     /// issued before keep their entry on the issue date (`ledger::document_postings`), so closed books never move.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub booked_on_supply: bool,
+    /// The original summary period on a note identifies the supplies only.
+    /// Keep the schedules of notes issued before this distinction was stored.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub period_is_reference: bool,
+    /// Set on issue only. Earlier debit notes keep their original tax point, even if they had an unused event date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debit_tax_date: Option<String>,
     /// Set on issue: the tax invoices for the advances its deduction lines take back (`Line::deposit_id`), which its
     /// e-invoice references (MoF e-invoicing guidelines App. 5 §17.1, §12.2(9)).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1029,6 +1084,10 @@ pub struct WriteOff {
     pub notified_on: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice_file_id: Option<Uuid>,
+    /// Remaining consideration (document currency) and VAT (AED) after credits when written off.
+    /// Older claims keep the VAT fraction of the original invoice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_credits: Option<(Decimal, Decimal)>,
     /// The company's bad-debts account (role 6950, `ledger::role_code`), computed when written off.
     pub account: String,
 }
@@ -1071,6 +1130,13 @@ pub fn goods_move(kind: &str, input: &InvoiceInput) -> bool {
 }
 
 impl InvoiceDoc {
+    fn freeze_posting_dates(&mut self) {
+        self.booked_on_supply = true;
+        self.debit_tax_date = self.input.debit_note.as_ref().and_then(|n| n.event_date.clone());
+        self.period_is_reference =
+            self.input.flag(pint_ae::FLAG_SUMMARY) && (self.input.credit() || self.input.debit_note.is_some());
+    }
+
     pub fn fx(&self) -> Decimal {
         if self.input.currency == "AED" { Decimal::ONE } else { self.input.exchange_rate.unwrap_or(Decimal::ONE) }
     }
@@ -1199,7 +1265,11 @@ impl InvoiceDoc {
             (self.fx(), calc::compute_doc(&self.input.lines, &self.input.adjustments, &self.payments, self.fx()));
         let vat = if self.input.agent() { Decimal::ZERO } else { t.tax_total_aed + t.margin_vat_aed };
         let gross = t.tax_inclusive_aed;
-        let share = |aed: Decimal| if gross.is_zero() { Decimal::ZERO } else { round2(aed * vat / gross) };
+        let share = |remaining: Option<(Decimal, Decimal)>, amount: Decimal, aed: Decimal| {
+            let (amount, gross, tax) = remaining.map_or((aed, gross, vat), |(g, v)| (amount.min(g), g, v));
+            if gross.is_zero() { Decimal::ZERO } else { round2(amount * tax / gross) }
+        };
+        let mut basis = None;
         let day = |d: &str| v::parse_date(d).unwrap_or(Date::MIN);
         // A release first on its day, then a write-off, then a payment.
         let releases = self.retention_events.iter().enumerate().filter(|(_, e)| e.kind == "release");
@@ -1211,17 +1281,20 @@ impl InvoiceDoc {
         let (mut open, mut relieved, mut relieved_aed) = (t.tax_inclusive - withheld, Decimal::ZERO, Decimal::ZERO);
         let mut account = String::new();
         for (date, kind, i) in moves {
-            let before = share(relieved_aed);
+            let before = share(basis, relieved, relieved_aed);
             if kind == 0 {
                 open += self.retention_events[i].amount;
                 continue;
             }
             if kind == 1 {
                 let w = &self.write_offs[i];
+                if relieved.is_zero() {
+                    basis = w.after_credits;
+                }
                 out.consistent &= w.amount <= open;
                 (open, relieved, account) = (open - w.amount, relieved + w.amount, w.account.clone());
                 relieved_aed += round2(w.amount * fx);
-                let vat = share(relieved_aed) - before;
+                let vat = share(basis, relieved, relieved_aed) - before;
                 out.events.push(BadDebt {
                     date,
                     written_off: true,
@@ -1244,7 +1317,7 @@ impl InvoiceDoc {
             // Recovered in full: what is left of the relief, so nothing stays behind in receivables or 2100.
             let aed = if relieved.is_zero() { relieved_aed } else { round2(back * fx) };
             relieved_aed -= aed;
-            let vat = before - share(relieved_aed);
+            let vat = before - share(basis, relieved, relieved_aed);
             out.events.push(BadDebt {
                 date,
                 written_off: false,
@@ -1396,7 +1469,7 @@ impl Stored {
             "number": self.number, "issue_date": self.doc.input.issue_date, "due_date": self.doc.input.due_date,
             "currency": self.doc.input.currency, "customer_id": self.doc.input.customer_id, "customer_name": customer_name, "total": t.tax_inclusive, "due": t.due,
             "total_aed": t.tax_inclusive_aed, "einvoice_status": self.doc.einvoice.status, "overdue": self.overdue(&t, today),
-            "einvoice_env": self.doc.einvoice.env(), "b2c": self.doc.b2c,
+            "einvoice_env": self.doc.einvoice.env(), "b2c": self.doc.b2c, "principal_id": self.doc.input.principal_id,
             "einvoice_due": self.doc.einvoice_due, "einvoice_excluded": self.doc.excluded(),
             "einvoice_late": due_unsent(&self.doc).is_some_and(|d| d < today),
             "imported_cutover": self.imported.map(|d| d.to_string()), "debit_note": self.doc.input.debit_note.is_some(),
@@ -1693,6 +1766,12 @@ pub fn payment_fields(input: &mut InvoiceInput) {
 }
 
 pub fn normalize(input: &mut InvoiceInput) {
+    normalize_document(input, false);
+}
+
+/// A legacy document merge also normalizes the portable fields. Only issued
+/// documents can keep the frozen amounts checked by `credits::restored_values`.
+pub(crate) fn normalize_document(input: &mut InvoiceInput, issued: bool) {
     input.currency = input.currency.to_ascii_uppercase();
     if input.kind != "invoice" {
         input.debit_note = None;
@@ -1740,7 +1819,7 @@ pub fn normalize(input: &mut InvoiceInput) {
     if input.debit_note.is_some() || input.credit() {
         // The additional tax is due in the period the increase is identified (Art. 62(1)), and a credit note's tax
         // reduces output tax in the period of the adjustment it records (Art. 63; FTA guide VATG001 section 12.4):
-        // the note's own date, never the original date of supply.
+        // neither reuses the original date of supply.
         input.supply_date = None;
     }
     input.emirate = input.emirate.take().map(|e| e.trim().to_ascii_uppercase()).filter(|e| !e.is_empty());
@@ -1788,6 +1867,14 @@ pub fn normalize(input: &mut InvoiceInput) {
         (input.attachments, input.embed_pdf) = (Vec::new(), false);
     }
     let credit = input.credit();
+    for note in [&mut input.credit_note, &mut input.debit_note].into_iter().flatten() {
+        if !issued {
+            note.values.clear();
+        }
+        if !credit || note.original_invoice_id.is_some() {
+            note.previous_aed = None;
+        }
+    }
     if let Some(c) = &mut input.credit_note {
         if !credit || input.kind == "self_billed" {
             c.references.clear(); // only a sales credit note credits several invoices
@@ -1821,6 +1908,10 @@ pub fn normalize(input: &mut InvoiceInput) {
         // A credit note takes nothing back from the stock book: the purchase stays the sale's.
         if l.tax_category != calc::MARGIN || input.kind != "invoice" || input.debit_note.is_some() {
             l.margin_sources.clear();
+        }
+        if !issued {
+            l.margin_cost = None;
+            l.margin_credit.clear();
         }
         l.margin_sources.sort();
         l.margin_sources.dedup();
@@ -1927,6 +2018,17 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     let start = opt_date(&mut e, "period_start", &input.period_start);
     let end = opt_date(&mut e, "period_end", &input.period_end);
     if input.transaction_flags.as_bytes().get(3) == Some(&b'1') {
+        // A summary may be issued in the next month, but VAT still belongs to the supplies
+        // (Decree-Law Art. 25, Executive Regulation Art. 59(6), 59(13)(b)). Notes adjust separately.
+        if !input.credit() && input.debit_note.is_none() {
+            match input.supply_date.as_deref().and_then(v::parse_date) {
+                None if input.supply_date.is_none() => e.add("supply_date", "required"),
+                Some(day) if start.is_some_and(|s| day < s) || end.is_some_and(|en| day > en) => {
+                    e.add("supply_date", "out_of_range");
+                }
+                _ => {}
+            }
+        }
         // Summary invoices must state the period they cover (ibr-138-ae).
         if start.is_none() {
             e.add("period_start", "required");
@@ -1988,6 +2090,20 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
                     }
                 }
                 opt_date(&mut e, "credit_note.original_issue_date", &cn.original_issue_date);
+                // A number typed for an invoice issued elsewhere; one booked here gives its own, whole (a buyer's
+                // number can be longer: `received_sale`).
+                if cn.original_invoice_id.is_none() {
+                    e.opt_text("credit_note.original_number", &cn.original_number, 100);
+                }
+                if let Some(value) = cn.previous_aed {
+                    e.decimal(
+                        "credit_note.previous_aed",
+                        value,
+                        Decimal::ZERO,
+                        Decimal::from(1_000_000_000_000_000_000u64),
+                        2,
+                    );
+                }
                 e.opt_text("credit_note.reason", &cn.reason, 500);
                 // The event comes before the note that records it.
                 if let (Some(event), Some(issue)) = (opt_date(&mut e, "credit_note.event_date", &cn.event_date), issue)
@@ -2011,6 +2127,12 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             d => {
                 opt_date(&mut e, "debit_note.original_issue_date", d);
             }
+        }
+        if let Some(day) = opt_date(&mut e, "debit_note.event_date", &dn.event_date)
+            && (issue.is_some_and(|d| d < day)
+                || dn.original_issue_date.as_deref().and_then(v::parse_date).is_some_and(|d| day < d))
+        {
+            e.add("debit_note.event_date", "out_of_range");
         }
         e.opt_text("debit_note.original_number", &dn.original_number, 100);
         e.opt_text("debit_note.reason", &dn.reason, 500);
@@ -2513,9 +2635,8 @@ async fn linked_original(
     issuing: bool,
 ) -> AppResult<Option<Stored>> {
     let credit = input.credit();
-    let note = if credit { &mut input.credit_note } else { &mut input.debit_note };
-    let Some(note) = note else { return Ok(None) };
-    let Some(id) = note.original_invoice_id else { return Ok(None) };
+    let note = if credit { &input.credit_note } else { &input.debit_note };
+    let Some(id) = note.as_ref().and_then(|n| n.original_invoice_id) else { return Ok(None) };
     let self_billed = input.kind == "self_billed";
     let kind = if self_billed { "self_billed" } else { "invoice" };
     match fetch(st, ctx, id, self_billed).await {
@@ -2523,10 +2644,15 @@ async fn linked_original(
             if o.issued()
                 && o.kind == kind
                 && !o.doc.input.credit()
-                && o.doc.input.customer_id == input.customer_id =>
+                && o.doc.input.customer_id == input.customer_id
+                && o.doc.input.same_principal(input) =>
         {
+            let note = if credit { &mut input.credit_note } else { &mut input.debit_note };
+            let note = note.as_mut().expect("note checked");
             note.original_number = o.original_number();
             note.original_issue_date = Some(o.doc.input.issue_date.clone());
+            // An invoice in the books gives its value itself (`previous_aed` is for one issued elsewhere).
+            note.previous_aed = None;
             Ok(Some(o))
         }
         Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {
@@ -2550,7 +2676,12 @@ pub(crate) async fn vat_rate(
     if input.credit() {
         return Ok(None);
     }
-    let date = input.supply_date.clone().unwrap_or_else(|| input.issue_date.clone());
+    let date = input
+        .debit_note
+        .as_ref()
+        .and_then(|n| n.event_date.clone())
+        .or_else(|| input.supply_date.clone())
+        .unwrap_or_else(|| input.issue_date.clone());
     crate::fx::vat_rate(st, ctx, &input.currency, &date, &mut input.exchange_rate).await
 }
 
@@ -2803,6 +2934,9 @@ pub(crate) async fn issue_loaded(
     if approval.as_ref().is_some_and(|a| a.record_id != id || a.doc.version != rfc3339(s.updated_at)) {
         return Err(changed());
     }
+    if s.doc.input.flag(pint_ae::FLAG_SUMMARY) || s.doc.input.debit_note.is_some() {
+        validate(&s.doc.input)?; // also drafts saved before the date checks
+    }
     need_assets(ctx, &s.doc.input)?;
     let mut seller = ctx.profile(&st.db).await?;
     let mut customer = customers::load(
@@ -2836,6 +2970,9 @@ pub(crate) async fn issue_loaded(
     // A self-billed credit note corrects a self-billed invoice of the same supplier, and books against its purchase.
     let credit = s.doc.input.credit();
     let self_billed = s.kind == "self_billed";
+    if credit {
+        credits::resolve_number(st, ctx, &mut s.doc.input).await?;
+    }
     let linked = linked_original(st, ctx, &mut s.doc.input, true).await?;
     let original = linked.as_ref().map(|o| o.id);
     let mut inherited_b2c = None;
@@ -2844,6 +2981,11 @@ pub(crate) async fn issue_loaded(
     let mut corrected = None;
     let mut bill = None;
     if let Some(o) = linked {
+        if let Some(day) = s.doc.input.debit_note.as_ref().and_then(|n| n.event_date.as_deref())
+            && day < o.doc.input.issue_date.as_str()
+        {
+            return Err(AppError::field("debit_note.event_date", "out_of_range"));
+        }
         // A sale our customer self-bills: while its agreement covers them, the customer issues the notes correcting it
         // too (Executive Regulation Art. 59(9), 60(4)-(5): one we issued would be no tax invoice or tax credit note).
         if o.doc.raised_by_buyer.is_some()
@@ -2886,7 +3028,7 @@ pub(crate) async fn issue_loaded(
     // Booked as its VAT only (a deemed supply), set before the dates it posts on are checked. A note books as the
     // invoice it corrects was booked: one issued before this rule keeps its sale and receivable, so does its note.
     s.doc.deemed = inherited_deemed.unwrap_or_else(|| s.doc.input.deemed());
-    s.doc.booked_on_supply = true;
+    s.doc.freeze_posting_dates();
     s.doc.asset_only_net = true;
     s.doc.allocate_adjustments = !s.doc.input.adjustments.is_empty();
     s.doc.export_evidence_required = true;
@@ -2980,15 +3122,15 @@ pub(crate) async fn issue_loaded(
         s.doc.input.contract = crate::contracts::for_invoice(st, ctx, s.id, &s.doc.input.currency).await?;
     }
     s.doc.supplier_bank = supplier_bank(st, ctx, &s).await?;
-    // The purchase price of margin-scheme lines linked to their purchases (Executive Regulation Art. 29(5)).
-    crate::vat_records::margin_prices(st, ctx, &mut s).await?;
-    pint_ae::check(&s.doc)?;
     crate::vat_records::tax_free_check(st, ctx, &s).await?;
     rc_refused(st, ctx, &s).await?;
     s.doc.moves_goods = Some(goods_move(&s.kind, &s.doc.input));
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
     crate::projects::check_sources(&mut tx, ctx, id).await?;
+    // Price and reserve each linked purchase under its row lock until issue commits (Executive Regulation Art. 29(5)).
+    crate::vat_records::margin_prices(&mut tx, ctx, &mut s).await?;
+    pint_ae::check(&s.doc)?;
     // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
     // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
     // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.
@@ -3000,8 +3142,6 @@ pub(crate) async fn issue_loaded(
         s.doc.credit_check =
             crate::statements::credit_check(st, ctx, &mut tx, customer, unpaid, order, credit_override_reason).await?;
     }
-    // One purchase backs one margin-scheme sale (its stock book line).
-    crate::vat_records::margin_unique(st, ctx, &mut tx, &s).await?;
     // A fixed asset it sells leaves the register with it (or comes back with a credit note).
     if s.doc.input.lines.iter().any(|l| l.asset_id.is_some()) {
         crate::ledger::sell_assets(st, ctx, &mut tx, &s, original).await?;
@@ -3009,6 +3149,7 @@ pub(crate) async fn issue_loaded(
     // Ordered quantities and advances it bills: within what is delivered and not yet deducted (orders lock).
     crate::orders::check_invoice(st, ctx, &mut tx, &mut s).await?;
     // Retention it releases: within what is held (those invoices locked); where its retention waits (B151).
+    credits::check(&mut tx, ctx, &mut s).await?;
     crate::retention::check_invoice(st, ctx, &mut tx, &mut s).await?;
     // The tax invoices of the advances it deducts, which its e-invoice references (MoF guidelines App. 5 §17.1).
     s.doc.advances.clear();
@@ -3045,9 +3186,9 @@ pub(crate) async fn issue_loaded(
         if let Some(d) = v::parse_date(stock_day(&s)) {
             crate::excise::ensure_open(st, ctx, d, &ids).await?;
         }
-        crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?;
         // Which batches and serials leave (or come back), and what a kit issues: frozen on the document.
         crate::lots::resolve_invoice(st, ctx, &mut tx, &mut s).await?;
+        crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?;
     } else {
         s.doc.input.stock_release_date = None;
     }
@@ -3288,10 +3429,12 @@ async fn credit_references(
             || o.doc.input.debit_note.is_some()
             || o.doc.input.deposit
             || o.doc.input.customer_id != s.doc.input.customer_id
+            || !o.doc.input.same_principal(&s.doc.input)
             || o.doc.input.currency != s.doc.input.currency
             || o.doc.fx() != s.doc.fx()
             || Some(o.doc.b2c) != b2c
             || Some(o.doc.deemed) != deemed
+            || o.doc.intra_group != s.doc.intra_group
             || excluded != *exclusion
             || o.doc.bad_debts().unrecovered > Decimal::ZERO
             || o.imported.is_some()
@@ -3351,7 +3494,7 @@ async fn rc_refused(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()
 }
 
 /// What a reverse-charge supply supplied on `date` still lacks to be one (docs/TAX-FILING.md "Domestic reverse
-/// charge"), as field errors: the buyer's written declarations received on or before the date of supply (metal scrap:
+/// charge"), as field errors: the buyer's written declarations received before the date of supply (metal scrap:
 /// those of this supply, VATP047) and its registration verified by then with the FTA's tool (Cabinet Decisions
 /// 127/2024 and 153/2025 Art. 2(3)). A note changes no supply: nothing.
 pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>) -> Vec<(String, &'static str)> {
@@ -3362,15 +3505,15 @@ pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>
     let current =
         current.filter(|c| buyer.is_some_and(|b| b.id == c.id && b.data.trn.is_some() && b.data.trn == c.data.trn));
     let evidence = || buyer.into_iter().chain(current).map(|c| &c.data);
-    let by = |d: Option<&str>| d.and_then(v::parse_date).is_some_and(|d| d <= date);
+    let before = |d: Option<&str>| d.and_then(v::parse_date).is_some_and(|d| d < date);
     let mut out: Vec<(String, &'static str)> = reverse()
         .filter(|(_, l)| match l.rc_goods_type.as_deref().unwrap_or_default() {
-            RC_SCRAP => !by(doc.input.rc_declared_on.as_deref()),
+            RC_SCRAP => !before(doc.input.rc_declared_on.as_deref()),
             goods => !evidence().any(|b| b.rc_declarations.iter().any(|d| d.covers(goods, date))),
         })
         .map(|(i, _)| (format!("lines.{i}.tax_category"), "rc_conditions_unmet"))
         .collect();
-    if !evidence().any(|b| by(b.trn_verified_on.as_deref())) {
+    if !evidence().any(|b| before(b.trn_verified_on.as_deref())) {
         out.push(("customer.trn_verified_on".into(), "required"));
     }
     out
@@ -3551,7 +3694,7 @@ pub async fn received_sale(
         (Some(t), _) => t.clone(),
         (_, i) => i.clone().unwrap_or_default(),
     };
-    let doc = InvoiceDoc {
+    let mut doc = InvoiceDoc {
         input,
         uuid: p.uuid.as_deref().and_then(|u| u.parse().ok()),
         type_code,
@@ -3559,13 +3702,13 @@ pub async fn received_sale(
         seller: Some(Box::new(seller)),
         created_by: Some(ctx.auth.user_id),
         issued_at: Some(rfc3339(OffsetDateTime::now_utc())),
-        booked_on_supply: true,
         export_evidence_required: true,
         moves_goods: Some(false),
         raised_by_buyer: Some(RaisedByBuyer { number: p.number.clone(), inbound_id }),
         intra_group,
         ..Default::default()
     };
+    doc.freeze_posting_dates();
     let t = doc.totals();
     if (round2(t.tax_inclusive), round2(t.tax_total)) != (round2(p.tax_inclusive), round2(p.tax)) {
         return Err(AppError::conflict(
@@ -3602,9 +3745,7 @@ pub async fn received_sale(
 
 /// Stores a sale from `received_sale` in the caller's transaction; its number refuses the same document twice.
 pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
-    if let Some(id) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
-        ensure_creditable(&load_in(tx, ctx, id).await?, &s.doc.input)?;
-    }
+    credits::check(tx, ctx, s).await?;
     let sealed = crate::chain::seal(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
     let r = sqlx::query(
         "INSERT INTO invoices (id, company_id, kind, status, number, data, einvoice_status) \
@@ -3718,6 +3859,7 @@ async fn book_self_billed(
             rate: None,
             cheque: None,
             reverse_settlement: false,
+            cash_funded: false,
             cleared: None,
             voucher: None,
         };
@@ -3848,11 +3990,13 @@ pub fn note_input(
     let reference = CreditNoteRef {
         original_invoice_id: Some(orig.id),
         original_number: orig.original_number(),
+        previous_aed: None,
         original_issue_date: Some(o.issue_date.clone()),
         reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
         reason,
         event_date: None,
         references: Vec::new(),
+        values: Vec::new(),
     };
     let (credit_note, debit_note) = if debit { (None, Some(reference)) } else { (Some(reference), None) };
     // The change of price is revenue of the note's own date (IFRS 15.88), not of the invoice's service period,
@@ -3953,6 +4097,18 @@ pub async fn record_payment_replacing(
     record_payment_to(st, ctx, s, req, replacing).await
 }
 
+/// A receipt before the sale is a separate tax point to the extent paid (VAT Arts. 25, 26,
+/// ER Art. 19; MD 243/2025 Art. 1). The issued document and its transmission deadline are fixed.
+pub(crate) fn check_receipt_date(s: &Stored, day: Date) -> AppResult<()> {
+    if s.imported.is_some_and(|cut| day <= cut) {
+        return Err(AppError::field("date", "before_cutover"));
+    }
+    if !s.doc.input.credit() && crate::filings::tax_date(s).is_some_and(|supply| day < supply) {
+        return Err(AppError::field("date", "advance_required"));
+    }
+    Ok(())
+}
+
 async fn record_payment_to(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -3978,12 +4134,8 @@ async fn record_payment_to(
     // back what was written off as a bad debt.
     let due = s.doc.totals().due - crate::payments::held_by_refunds(st, ctx, &s).await? + s.doc.bad_debts().unrecovered;
     let mut e = Errors::default();
-    match v::parse_date(&req.date) {
-        None => e.add("date", "invalid_date"),
-        // Brought over at a cut-over: the opening journal holds everything up to it, so an earlier
-        // payment would change the balance without ever reaching the books.
-        Some(d) if s.imported.is_some_and(|c| d <= c) => e.add("date", "before_cutover"),
-        Some(_) => {}
+    if v::parse_date(&req.date).is_none() {
+        e.add("date", "invalid_date");
     }
     if req.amount <= Decimal::ZERO || req.amount > due {
         e.add("amount", "out_of_range");
@@ -4009,6 +4161,7 @@ async fn record_payment_to(
     let mut rate = req.rate;
     if let Some(d) = v::parse_date(&req.date) {
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // payments post on their date
+        check_receipt_date(&s, d)?;
         // Unsaid, a foreign-currency payment is worth the day's rate of the company's provider (IAS 21.21-22; the
         // Central Bank's unless it chose another, docs/FX-RATES.md): not a tax document's rate.
         if rate.is_none() && currency != "AED" {
@@ -4135,7 +4288,12 @@ async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, 
         .ok_or_else(|| AppError::field("invoice_id", "required"))?;
     let mut inv = load(st, ctx, target).await.map_err(|_| AppError::field("invoice_id", "invalid"))?;
     let (a, b) = (&inv.doc.input, &cn.doc.input);
-    if !inv.issued() || inv.kind != "invoice" || a.currency != b.currency || a.customer_id != b.customer_id {
+    if !inv.issued()
+        || inv.kind != "invoice"
+        || a.currency != b.currency
+        || a.customer_id != b.customer_id
+        || !a.same_principal(b)
+    {
         return Err(AppError::field("invoice_id", "invalid"));
     }
     let held = crate::payments::held_by_refunds(st, ctx, &cn).await?;
@@ -4528,7 +4686,8 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
     let categories = calc::CATEGORIES.into_iter().chain([calc::MARGIN]);
     let mut rows: Vec<(String, Option<Decimal>, Decimal, Decimal, u32)> =
         categories.map(|c| (c.to_string(), calc::display_rate(c), zero, zero, 0)).collect();
-    // Box 1 by the emirate of the establishment that made the supply, as the return splits it.
+    // A summary may span the start or end of the destination reporting window.
+    let split = crate::filings::ecommerce_dates(&st, &ctx).await?;
     let mut box1: std::collections::BTreeMap<String, (Decimal, Decimal)> = Default::default();
     // The documents of the VAT return (VAT 201), by their tax point: the date of supply when given.
     for s in load_all(&st, &ctx).await?.iter().filter(|s| s.issued() && crate::filings::in_returns(s)) {
@@ -4547,9 +4706,8 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
                 (row.2, row.3, row.4) = (row.2 + base, row.3 + vat, row.4 + 1);
             }
             if b.category == "S" || b.category == calc::MARGIN {
-                let emirate =
-                    s.doc.input.emirate.clone().or_else(|| profile.address.emirate.clone()).unwrap_or_default();
-                let e = box1.entry(emirate).or_insert((zero, zero));
+                let emirate = crate::filings::reporting_emirate(s, profile.address.emirate.as_deref(), split(date));
+                let e = box1.entry(emirate.to_string()).or_insert((zero, zero));
                 (e.0, e.1) = (e.0 + base, e.1 + vat);
             }
         }

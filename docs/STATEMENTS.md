@@ -21,11 +21,13 @@ Approved purchases only; reversed ones are out of the books and out of the state
 Per currency (never converted), a statement shows:
 
 - **Activity** (`type=activity`): the balance brought forward (every line before `from`), the period's lines with a
-  running balance, the closing balance.
+  running balance, the closing balance. An invoice or credit note is dated the day 1100 books it (its date of supply).
 - **Open items** (`type=open`): the documents still open at the end of `to` with what each still asks: its total less
   every payment and credit applied by then and what was written off (less recovered). They add up to the closing
-  balance (credit applied counts on both of its documents here, on neither in the activity). Receipts before an
-  invoice's issue date appear as an advance until that date, net of completed refunds. Applying a credit requires
+  balance (credit applied counts on both of its documents here, on neither in the activity). An invoice is open from
+  the day it is booked, its date of supply (as in 1100); receipts recorded before that day (on invoices issued before
+  the rule that a receipt before the supply goes through an advance) appear as an advance until then, net of completed
+  refunds. Applying a credit requires
   both documents to have been issued by the application date. Automatic settlement uses the later issue date.
 - On both: the **ageing** of what is open by due date (not yet due, 1–30, 31–60, 61–90, over 90 days). A credit note
   and an advance are never past due.

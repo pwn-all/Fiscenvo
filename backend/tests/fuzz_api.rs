@@ -159,7 +159,11 @@ fn purchase_rows() -> Value {
     json!([
         row("GS-1", "1000", "50", "standard"),
         row("GS-1", "500", "0", "exempt"),
-        row("GS-2", "10", "0.5", "standard")
+        row("GS-2", "10", "0.5", "standard"),
+        { "date": "2026-11-20", "supply_date": "2026-10-31", "supplier_name": "Muscat Juices", "supplier_country": "OM",
+          "document_number": "IMP-31", "description": "Lime juice", "currency": "AED", "category": "cost_of_sales",
+          "net_amount": "400", "import_value": "900", "vat_amount": "45", "treatment": "import_goods",
+          "customs": "reverse_charge", "permit_no": "DXB1031" }
     ])
 }
 
@@ -315,6 +319,14 @@ async fn fuzz_api_imports() {
         // A bill exported a row per line (grouped into one purchase with lines) and a one-line purchase.
         ("purchases", format!("{base}/import/expenses"), json!({ "dry_run": true, "rows": purchase_rows() })),
         ("einvoice bulk", format!("{base}/einvoices/submit"), json!({ "ids": [inv] })),
+        (
+            "external credit note",
+            format!("{base}/invoices"),
+            json!({ "kind": "credit_note", "customer_id": buyer, "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+                "credit_note": { "original_number": "EXT-103", "original_issue_date": "2026-11-20", "previous_aed": "800",
+                                "reason_code": "DL8.61.1.C", "event_date": "2026-11-30" },
+                "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] }),
+        ),
         // Discounts and charges on the whole document, attachments and the issue date's reason (E-INVOICING.md).
         (
             "invoice adjustments",

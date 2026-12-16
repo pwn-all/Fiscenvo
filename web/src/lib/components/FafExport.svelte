@@ -6,12 +6,23 @@
 	import { money, today } from '#lib/format.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+	import VatAccountsCard from './VatAccountsCard.svelte';
+	import type { Filing } from '#lib/types.ts';
 
 	type Part = { lines: number; ok: boolean } & Record<string, string | number | boolean>;
 	type Problem = { line: number; field: string; error: string };
 	type FileCheck = { ok: boolean; problems: number; errors: Problem[] };
 	// `file`: the VAT FAF read back against Appendix 5; `stock`: the Excise FAF's Stock File.
-	type Summary = { supplies: Part; purchases: Part; ledger: Part; file?: FileCheck; stock?: Part; ok: boolean; warnings: string[] };
+	type Summary = {
+		supplies: Part;
+		purchases: Part;
+		ledger: Part;
+		file?: FileCheck;
+		stock?: Part;
+		vat_accounts?: Filing['vat_accounts'];
+		ok: boolean;
+		warnings: string[];
+	};
 
 	// `excise`: the company is registered for excise and can also export the Excise Tax FAF (Appendix 6).
 	let { cid, excise = false }: { cid: string; excise?: boolean } = $props();
@@ -32,53 +43,62 @@
 
 	const query = $derived(`?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
 
-	async function check() {
+	// Changing company, file type or dates invalidates both the visible result and in-flight work.
+	let generation = 0;
+	$effect(() => {
+		void cid;
+		void path;
+		void query;
+		summary = null;
+		seal = null;
+		busy = false;
+		return () => { generation++; };
+	});
+
+	async function request<T>(url: string, accept: (v: T) => void) {
+		const current = ++generation;
 		busy = true;
 		try {
-			summary = await get<Summary>(`/api/companies/${cid}/${path}/check${query}`);
+			const result = await get<T>(url);
+			if (generation === current) accept(result);
 		} catch (e) {
-			toastError(e);
+			if (generation === current) toastError(e);
 		} finally {
-			busy = false;
+			if (generation === current) busy = false;
 		}
 	}
 
-	async function download() {
-		busy = true;
-		try {
-			const res = await get<{ name: string; content: string; summary: Summary; seal: string }>(`/api/companies/${cid}/${path}${query}`);
+	function check() {
+		return request<Summary>(`/api/companies/${cid}/${path}/check${query}`, (res) => { summary = res; });
+	}
+
+	type FileDownload = { name: string; content: string; seal: string };
+	function save(res: FileDownload) {
+		downloadBlob(new Blob([res.content], { type: 'text/csv;charset=utf-8' }), res.name);
+		seal = { name: `${res.name}.seal`, text: res.seal };
+	}
+
+	function download() {
+		return request<FileDownload & { summary: Summary }>(`/api/companies/${cid}/${path}${query}`, (res) => {
 			summary = res.summary;
-			downloadBlob(new Blob([res.content], { type: 'text/csv;charset=utf-8' }), res.name);
-			seal = { name: `${res.name}.seal`, text: res.seal };
-		} catch (e) {
-			toastError(e);
-		} finally {
-			busy = false;
-		}
+			save(res);
+		});
 	}
 
-	// The companion file (docs/FAF.md "Master files and cross-reference"): parties, products and where each listing
-	// row comes from. The FAF itself stays as Appendix 5 lays it out.
-	async function companion() {
-		busy = true;
-		try {
-			const res = await get<{ name: string; content: string; seal: string; summary: { file: FileCheck } }>(`/api/companies/${cid}/faf/master-files${query}`);
-			downloadBlob(new Blob([res.content], { type: 'text/csv;charset=utf-8' }), res.name);
-			seal = { name: `${res.name}.seal`, text: res.seal };
+	function companion() {
+		return request<FileDownload & { summary: { file: FileCheck } }>(`/api/companies/${cid}/faf/master-files${query}`, (res) => {
+			save(res);
 			if (!res.summary.file.ok) toastError(new Error(t('faf.invalid')));
-		} catch (e) {
-			toastError(e);
-		} finally {
-			busy = false;
-		}
+		});
 	}
 
+	const reconciles = $derived(summary?.ok && summary.vat_accounts?.ok !== false);
 	const rows = $derived(
-		summary && tax === 'excise'
+		summary?.stock && tax === 'excise'
 			? [
 					{ key: 'purchases', part: summary.purchases, figures: [['faf.excise_in_file', summary.purchases.excise], ['faf.return_excise', summary.purchases.return_excise]] },
 					{ key: 'supplies', part: summary.supplies, figures: [['faf.excise_in_file', summary.supplies.excise], ['faf.return_excise', summary.supplies.return_excise]] },
-					{ key: 'stock', part: summary.stock!, figures: [] },
+					{ key: 'stock', part: summary.stock, figures: [] },
 					{ key: 'ledger', part: summary.ledger, figures: [['faf.debit', summary.ledger.debit], ['faf.credit', summary.ledger.credit]] }
 				]
 			: summary
@@ -128,7 +148,7 @@
 			{#if summary.file && !summary.file.ok}
 				<div class="alert danger" role="alert">{t('faf.invalid')}</div>
 			{:else}
-				<div class="alert {summary.ok ? 'ok' : 'warn'}">{summary.ok ? (tax === 'excise' ? t('faf.reconciles_excise') : t('faf.reconciles')) : t('faf.mismatch')}</div>
+				<div class="alert {reconciles ? 'ok' : 'warn'}">{reconciles ? (tax === 'excise' ? t('faf.reconciles_excise') : t('faf.reconciles')) : t('faf.mismatch')}</div>
 			{/if}
 			<ul class="parts">
 				{#each rows as r (r.key)}
@@ -165,6 +185,10 @@
 		</div>
 	{/if}
 </section>
+
+{#if tax === 'vat' && summary?.vat_accounts}
+	<VatAccountsCard accounts={summary.vat_accounts} />
+{/if}
 
 <style>
 	.end-items {

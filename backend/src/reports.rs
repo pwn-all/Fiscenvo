@@ -1069,12 +1069,12 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                 for x in e.data.parts() {
                     let tot = x.totals();
                     out.push(rec([
-                        ("date", day(&x.date)),
+                        ("date", x.tax_point().map_or(Cell::Empty, Cell::Date)),
                         ("side", t("input")),
                         ("number", opt(&x.document_number)),
                         ("party", t(&x.supplier_name)),
                         ("category", t(&x.treatment)),
-                        ("taxable_aed", n(tot.net_aed)),
+                        ("taxable_aed", n(x.vat_base_aed())),
                         ("vat_aed", n(tot.vat_aed)),
                         ("recoverable_vat_aed", n(tot.recoverable_vat_aed)),
                     ]));

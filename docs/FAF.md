@@ -8,7 +8,8 @@ registered for excise can also download the [Excise Tax FAF](#excise-tax-faf).
 Go to **Tax → FTA Audit File (FAF)**, choose the period, and **Check**. When the summary reconciles,
 **Download** the file. Owners, admins and accountants can export; viewers cannot. Each download is
 recorded in the audit log as `faf.exported`, with the period and whether the file reconciled.
-Checking without downloading is not recorded.
+Checking without downloading is not recorded. Changing the company, file type or dates discards
+the previous check and seal. A pending response for the old selection will not start a download.
 
 ## Sources
 
@@ -72,12 +73,15 @@ VATFCY.
 - A supplier credit note is negative; a supplier debit note (an extra invoice that raises an earlier
   one) is positive, like any purchase.
 
-The rows are the expenses the VAT return uses. The recoverable VAT (boxes 9 and 10 of the return) is
+A reverse-charge line appears once, on the liability side in the period of supply. Its input tax contributes
+to the reconciliation in the period of recovery, which may be later (VAT Decree-Law Arts. 25, 48 and 55). The recoverable VAT (boxes 9 and 10 of the return) is
 part of the check, but it is not a FAF column: VATValueAED is the VAT on the document, including
 VAT that cannot be recovered. The Requirements Document has no field for the recoverable part or for
-partial exemption (test case 1, item 14), so the file is unchanged: the check adds the residual input
-tax the period's percentage recovers ([TAX-FILING.md](TAX-FILING.md#partial-exemption)) to the VAT the
-documents recover themselves, and the ledger table carries the `vat_recovery` entries (7260).
+partial exemption (test case 1, item 14), so the file is unchanged. For a range covering several VAT returns
+the check totals the recoverable VAT in each period's boxes. A partial period uses the percentage and
+rounding allocations of its full return for the purchases in the file. The check compares that amount with the VAT recovered
+directly on documents plus the individual residual allocations used in the books
+([TAX-FILING.md](TAX-FILING.md#partial-exemption)). The ledger table carries the `vat_recovery` entries (7260).
 
 ### 3. Supply listing
 
@@ -100,7 +104,8 @@ SupplyValueAED, VATValueAED, TaxCode, Country, FCYCode, SupplyFCY, VATFCY.
   the return's adjustment column, which the listing does not carry ([TAX-FILING.md](TAX-FILING.md#bad-debt-relief)).
 - A debit note is an invoice (an additional tax invoice, see [E-INVOICING.md](E-INVOICING.md#debit-notes)),
   so its lines are positive, under its own number and date.
-- Each line's AED amounts are its share of its tax category's total on the document. The VAT return
+- Each line shares in its category totals independently in AED and the document currency.
+  The allocation also covers discounts, charges and credit notes. The VAT return
   rounds per category, so the lines add up exactly to the return: the rounding difference is spread a
   cent at a time over the largest lines, and never turns a line's sign (four AED 0.10 lines with AED
   0.02 VAT on the document show 0.01, 0.01, 0.00, 0.00, not a negative line).
@@ -157,11 +162,14 @@ The check and the download return the same summary:
 | Part | Reconciles when |
 | ---- | --------------- |
 | Supplies | The standard-rated, zero-rated and exempt net values in the file equal the return's boxes 1a–1g, 4 and 5, and the standard-rated VAT equals the VAT in boxes 1a–1g. |
-| Purchases | The recoverable VAT on the listed purchases, plus the residual input tax the period's partial exemption percentage recovers, equals boxes 9 and 10 of the return. |
+| Purchases | The purchases’ direct input tax at the recovery date, plus the residual input tax the period's partial exemption percentage recovers, equals boxes 9 and 10 of the return. |
 | Reverse charge | The VAT of the purchase rows coded `RC` and of the corrections of boxes 3 and 6 equals the VAT of boxes 3 and 6 (`reverse_charge: { listed, return, ok }`). |
 | Ledger | Debits equal credits, and every account's closing balance in the file equals the trial balance at the end of the period. |
 | VAT accounts | What the books credit to 2100 and debit to 1300 in the period against boxes 12 and 13, split into figures entered in the returns, timing and the unexplained rest (`vat_accounts`; [TAX-FILING.md → Reconciliation with the books](TAX-FILING.md#reconciliation-with-the-books)). Shown; the file's `ok` does not depend on it. |
 | File | The generated file, read back, follows Appendix 5: the start and end markers in order, the number of fields of every row, each value's data type (String[n] lengths, `DD-MM-YYYY` dates, Decimal[14,2] amounts, Long counts) and footer totals and counts that add up to the rows. |
+
+The page shows the VAT accounts on the company's accounting basis. It flags an unexplained difference
+even when all the file totals agree. The API reports this comparison separately in `vat_accounts.ok`.
 
 The return figures are computed live for the period, from the same documents as the VAT return
 page and the corrections of earlier returns reported in the returns whose last day is in the dates, before any
@@ -214,6 +222,8 @@ the document's own currency are in the purchase and supply listings (`FCYCode`, 
 `VATFCY`), where Appendix 5 has them; its general ledger table has none (amounts in AED, `GLTCurrency`), so neither
 file adds them there. A
 correction of an earlier return has no document, party or product; income booked from a bank line has no party.
+For a foreign bank account each income part carries the account currency, its signed original
+amount and the AED amount posted. Reversals reduce both columns.
 
 ### Seal
 
@@ -326,13 +336,13 @@ Five tables, in this order:
    | Field | Value |
    | ----- | ----- |
    | WarehouseID | The FTA zone number of a designated zone, else the location's code or name |
-   | ProductCode | SKU, else the item id |
+   | ProductCode | SKU up to 20 characters. A longer SKU uses its first seven characters and a stable item ID suffix. Without an SKU the prefix is `item`. If two codes still coincide after CSV formatting, give the items distinct short SKUs before exporting. |
    | ExciseRate | The rate on the movement date: percent for ad valorem goods, AED per litre for sweetened drinks |
    | TransactionType | Opening balance, Import, Production, Purchase, Transfer in/out, Bin move, Sale, Return, Incorporated into other excise goods, Consumed in designated zone, Loss, Destroyed, Stock adjustment (excise goods are never assembled, so assembly rows do not occur) |
    | MovementDetails | Quantity, the location's balance after it, the document reference |
    | TransferID | The FTA's reference recorded on the transfer (`fta_reference`), else our transfer number (`TR-…`, also in MovementDetails) |
    | TransactionDate | The movement date |
-   | TaxPaymentDate | For a movement that made excise due: the payment date recorded when its excise return was marked filed; else `31-12-9999` |
+   | TaxPaymentDate | The current FTA account settlement date of the return that taxed the movement, or `31-12-9999` when unpaid. Both transfer lines use the release period on dispatch. Only returns predating the account use their recorded filing payment date. |
    | StockDutyStatus | `Duty suspended` in a designated zone, `Duty paid` elsewhere |
    | StockAdjustment | The reason of an adjustment (write-off, loss, destruction) |
    | GoodsLocation | The location's name and address |

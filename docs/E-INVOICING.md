@@ -591,7 +591,9 @@ supply of a continuous supply is still the earliest of its invoice, payment or d
 **Summary tax invoice** (flag 4): it covers the supplies to one person in one calendar month (the PINT AE
 transaction-type list, Executive Regulation Art. 59(6)) and is issued within 14 days after that month (Art.
 59(13)(b)); a period that crosses a month is refused (`422 period_end: not_same_month`): 1 January to 5 February
-is two invoices.
+is two invoices. Enter the actual date of supply within that period, including when it equals the issue day.
+VAT, the ledger and the audit file use that date (Decree-Law Art. 25). Separate supplies that fall in
+different reporting periods or require different tax points.
 
 ## Retention in e-invoices
 
@@ -626,12 +628,19 @@ document states a moment that never existed; a sale a till made without the netw
 "References to these multiple electronic Tax Invoices can be provided in one electronic Tax Credit Note" (MoF
 guidelines §12.2(3)). A credit note names its original invoice and, in `credit_note.references`, the other issued
 invoices it also credits (the editor's *Also credits* list: the customer's other issued invoices in the currency).
-Each must be an issued invoice of the same buyer, currency and rate, booked and e-invoiced as the original (a
+Each must be an issued invoice of the same buyer, principal, currency and rate, booked and e-invoiced as the original (a
 consumer's, a deemed supply, an excluded transaction alike), not an advance, not written off; otherwise `422
 credit_note.references.N.invoice_id: invalid`. Their numbers and dates are taken from the invoices. Not with lines
 returning a fixed asset or an advance (they correct their one invoice). The XML has a `BillingReference` each;
 the PDF lists them under *Original invoices*. On issue the credit settles the original first, then the others in
 order, while credit is left.
+
+When issuing a credit note, the invoice ID determines the number and date printed on the note.
+If a request supplies just the number and date, an issued invoice of that customer with that number
+still counts as a local reference. For a tax invoice issued elsewhere, enter `credit_note.previous_aed`,
+the supply value in AED after all earlier corrections and before VAT. This amount must cover the
+current reduction. The issued note keeps both values and the VAT on their difference (Executive
+Regulation Art. 60(1)(e)). Check outside records for earlier credits against an external invoice.
 
 ## Batch numbers
 
@@ -704,8 +713,8 @@ notes", so Fiscenvo's debit note is exactly that additional tax invoice:
 - it prints as **Tax Invoice · Debit Note** / فاتورة ضريبية · إشعار مدين (the words "Tax Invoice" stay,
   Executive Regulation Art. 59(1)(a)), with the original invoice and the reason, *Simplified Tax
   Invoice · Debit Note* for a consumer and *Debit Note* / إشعار مدين when it carries no VAT;
-- its tax date is its own issue date (`supply_date` is dropped), so it lands in the return of the
-  period it is issued in, in the same boxes as any sale; it is a receivable of its own in the ledger
+- its tax date is when the increase was identified (`debit_note.event_date`, defaulting to issue).
+  It lands in that period's return, in the same boxes as any sale. It is a receivable of its own in the ledger
   (`AR`) and a positive line in the FAF supply listing;
 - it can only reference an issued invoice of the same customer (`422
   debit_note.original_invoice_id: invalid`).

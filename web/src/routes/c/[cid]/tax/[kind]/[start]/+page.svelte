@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { filingInstalled, type FilingPlugin } from '#lib/plugins.ts';
 	import { page } from '$app/state';
 	import { ApiError, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
@@ -52,6 +53,8 @@
 	const base = $derived(`/api/companies/${cid}/filings/${kind}/${start}`);
 
 	let f = $state<Filing | null>(null);
+	let periodEnd = $derived(f?.reporting_end ?? f?.period_end ?? '');
+	let periodOpen = $derived(periodEnd >= uaeToday());
 	let error = $state('');
 	let busy = $state<string | false>(false);
 	// EX203D rows of an excise return (box 5).
@@ -74,6 +77,8 @@
 	let tourist = $state(false);
 	let aiEnabled = $state(false);
 	let provider = $state<FilingProvider['provider']>('manual');
+	let integrators = $state<FilingPlugin[]>([]);
+	const canSubmit = $derived(provider === 'http' || filingInstalled(provider, integrators));
 
 	let confirming = $state<string | null>(null);
 	let confirmNote = $state('');
@@ -146,6 +151,8 @@
 		const path = base;
 		untrack(async () => {
 			f = null;
+			provider = 'manual';
+			integrators = [];
 			error = '';
 			try {
 				apply(await get<Filing>(path));
@@ -154,7 +161,15 @@
 			}
 			// Optional context: hide AI / integrator actions when these can't be read.
 			get<AiSettings>(`/api/companies/${cid}/ai`).then((s) => (aiEnabled = s.ai_enabled && s.provider !== 'none'), () => {});
-			get<FilingProvider>(`/api/companies/${cid}/filing-provider`).then((s) => (provider = s.provider), () => {});
+			if (isAdmin()) get<FilingProvider>(`/api/companies/${cid}/filing-provider`).then(async (s) => {
+				const choices = s.provider.startsWith('plugin:')
+					? await get<FilingPlugin[]>(`/api/companies/${cid}/plugins/providers?kind=filing`).catch(() => [])
+					: [];
+				if (path === base) {
+					integrators = choices;
+					provider = s.provider;
+				}
+			}, () => {});
 			get<TaxSettings>(`/api/companies/${cid}/tax-settings`).then((s) => (tourist = !!s.tourist_refund_scheme), () => {});
 		});
 	});
@@ -365,6 +380,7 @@
 		filedErrors = {};
 		if (!filed.reference.trim()) filedErrors.reference = 'required';
 		if (!isDate(filed.filed_at)) filedErrors.filed_at = 'invalid_date';
+		else if (filed.filed_at <= periodEnd || filed.filed_at > uaeToday()) filedErrors.filed_at = 'out_of_range';
 		if (filed.paid_at && !isDate(filed.paid_at)) filedErrors.paid_at = 'invalid_date';
 		if (Object.keys(filedErrors).length) return;
 		const done = await act(
@@ -474,7 +490,7 @@
 					<span class="small muted">{answer.status === 'filed' ? t('ig.answer_hint') : t('ig.answer_reopen')}</span>
 					{#if isAdmin() && answer.status === 'filed'}
 						<div>
-							<button class="btn sm primary" type="button" onclick={() => { filed.reference = answer.reference ?? ''; filed.filed_at = uaeToday(); filedOpen = true; }} disabled={!!busy}>
+							<button class="btn sm primary" type="button" onclick={() => { filed.reference = answer.reference ?? ''; filed.filed_at = uaeToday(); filedOpen = true; }} disabled={!!busy || periodOpen}>
 								<Icon name="check" size={16} />{t('ig.answer_confirm')}
 							</button>
 						</div>
@@ -778,13 +794,13 @@
 							<Icon name="check" size={18} />{t('fw.approve')}
 						</button>
 					{/if}
-					{#if isAdmin() && f.status === 'approved' && provider !== 'manual'}
-						<button class="btn primary" onclick={submit} disabled={!!busy}>
+					{#if isAdmin() && f.status === 'approved' && canSubmit}
+						<button class="btn primary" onclick={submit} disabled={!!busy || f.changed_since_approval || periodOpen}>
 							<Icon name="send" size={18} />{t('fw.submit')}
 						</button>
 					{/if}
 					{#if isAdmin() && (f.status === 'approved' || f.status === 'submitted')}
-						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => { filedErrors = {}; filedOpen = true; }} disabled={!!busy}>{t('fw.mark_filed')}</button>
+						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => { filedErrors = {}; filedOpen = true; }} disabled={!!busy || periodOpen}>{t('fw.mark_filed')}</button>
 					{/if}
 					{#if isAdmin() && (f.status === 'in_review' || f.status === 'approved' || f.status === 'submitted')}
 						<button class="btn ghost" onclick={reopen} disabled={!!busy}>{t('fw.reopen')}</button>
@@ -799,10 +815,16 @@
 						<button class="btn ghost" onclick={() => exportAs('pdf')}><Icon name="download" size={18} />PDF</button>
 					{/if}
 				</div>
+				{#if isAdmin() && periodOpen && (f.status === 'approved' || f.status === 'submitted')}
+					<p class="muted">{t('fw.period_open', { date: date(periodEnd) })}</p>
+				{/if}
 				{#if isAdmin() && (f.status === 'open' || f.status === 'in_review') && !allConfirmed}
 					<p class="hint" id="approve-hint">{t('fw.approve_hint')}</p>
 				{/if}
-				{#if f.status === 'approved' && provider === 'manual'}<p class="small muted">{t('fw.manual_hint')}</p>{/if}
+				{#if f.status === 'approved' && provider.startsWith('plugin:') && !canSubmit}
+					<p class="alert warn">{t('plg.filing_unavailable')}</p>
+				{/if}
+				{#if f.status === 'approved' && provider === 'manual' && !periodOpen}<p class="small muted">{t('fw.manual_hint')}</p>{/if}
 			</section>
 		</div>
 	{/if}

@@ -360,7 +360,8 @@ async fn prorated(
                 currency: t.currency.clone(),
                 exchange_rate: t.exchange_rate,
                 transaction_flags: t.transaction_flags.clone(),
-                // As for note_input, keep a period only for a summary invoice.
+                // A summary keeps the original supply's date and covered period.
+                supply_date: orig.doc.input.supply_date.clone().filter(|_| t.flag(crate::pint_ae::FLAG_SUMMARY)),
                 period_start: orig
                     .doc
                     .input

@@ -3,7 +3,7 @@
 	// declarations behind them, as they are filed on EmaraTax.
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, num } from '#lib/format.ts';
-	import { onMount } from 'svelte';
+	import { toastError } from '#lib/state.svelte.ts';
 	import { get } from '#lib/api.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
@@ -20,13 +20,18 @@
 	}: { cid: string; start: string; stockpile: Stockpile[]; ex: ExciseFigures; editable: boolean; adj: Record<string, string>; adjErrors: Record<string, string> } = $props();
 
 	let goods = $state<{ value: string; label: string }[]>([]);
-	onMount(() => {
-		// Stock-tracked excise goods only: the schedule reads their stock history.
-		if (editable)
-			get<{ id: string; name: string; excise?: object | null; track_stock?: boolean }[]>(`/api/companies/${cid}/items`).then(
-				(rows) => (goods = rows.filter((x) => x.excise && x.track_stock).map((x) => ({ value: x.id, label: x.name }))),
-				() => {}
-			);
+	$effect(() => {
+		goods = [];
+		if (!editable) return;
+		// Reopening an approved return keeps this component mounted.
+		let active = true;
+		get<{ id: string; name: string; excise?: object | null; track_stock?: boolean }[]>(`/api/companies/${cid}/items`).then(
+			(rows) => {
+				if (active) goods = rows.filter((x) => x.excise && x.track_stock).map((x) => ({ value: x.id, label: x.name }));
+			},
+			(error) => { if (active) toastError(error); }
+		);
+		return () => { active = false; };
 	});
 	function addStockpile() {
 		adj['5'] = adj['5_value'] = '0';

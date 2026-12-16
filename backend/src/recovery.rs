@@ -537,6 +537,8 @@ impl std::ops::AddAssign for Supplies {
 /// skipped, as in the return), capital assets sold as `(date, proceeds)`, and the assets under the capital assets
 /// scheme. A return passes the expenses of the tax years it computes only (`filings::vat_inputs`).
 pub struct Docs<'a> {
+    /// Allocations of original returns, including frozen percentages and pooled purchases.
+    pub(crate) assigned: Option<&'a Residual>,
     pub invoices: Vec<&'a Stored>,
     pub expenses: &'a [StoredExpense],
     pub disposals: &'a [(Date, Decimal)],
@@ -626,7 +628,7 @@ impl CapitalScheme {
         }
         match self.initial_percent {
             Some(x) => e.decimal("capital_scheme.initial_percent", x, Decimal::ZERO, Decimal::ONE_HUNDRED, 0),
-            None if !matches!(purchase, Some("taxable" | "exempt")) => {
+            None if !matches!(purchase, Some("taxable" | "exempt" | "mixed")) => {
                 e.add("capital_scheme.initial_percent", "required")
             }
             None => {}
@@ -655,8 +657,10 @@ pub struct CapitalAsset {
     pub name: String,
     pub scheme: CapitalScheme,
     pub first_use: Date,
-    /// W.
+    /// W for an asset added by hand or transferred from another owner.
     pub input_tax: Decimal,
+    /// The register also needs purchases outside the current return's reporting window.
+    pub(crate) purchase: Option<Box<crate::expenses::ExpenseData>>,
     /// The capitalised purchase's use (`ATTRIBUTIONS`), for an asset from one.
     pub attribution: Option<String>,
     pub disposed: Option<Date>,
@@ -680,16 +684,20 @@ impl Docs<'_> {
     }
 
     pub fn input_tax(&self, start: Date, end: Date) -> InputTax {
+        Self::attributed(self.expenses(start, end).flat_map(|e| e.data.parts()))
+    }
+
+    fn attributed(parts: impl IntoIterator<Item = crate::expenses::ExpenseData>) -> InputTax {
         let mut out = InputTax::default();
         // Line by line: each line of a bill has its own attribution.
-        for d in self.expenses(start, end).flat_map(|e| e.data.parts()) {
+        for d in parts {
             let (d, t) = (&d, d.totals());
             match d.attribution.as_str() {
                 "exempt" => out.exempt += d.claimable_vat_aed(),
                 // Only residual input tax is apportioned (Art. 55(6)(c)): a purchase without any (zero-rated, out of
                 // scope, margin goods) keeps its value out of box 9, as under "taxable".
                 "residual" if !t.residual_vat_aed.is_zero() => {
-                    let net = round2(t.net_aed * d.recoverable_percent / Decimal::ONE_HUNDRED);
+                    let net = round2(d.vat_base_aed() * d.recoverable_percent / Decimal::ONE_HUNDRED);
                     out.residual += t.residual_vat_aed;
                     out.net += net;
                     if d.self_assessed() {
@@ -703,8 +711,6 @@ impl Docs<'_> {
         out
     }
 
-    // shortcut: a disposal recorded in the register before sales went on invoices is taken as a taxable supply; add a
-    // choice in the register if customers need it.
     pub fn supplies(&self, start: Date, end: Date) -> Supplies {
         let mut out = Supplies::default();
         // Art. 55(7) as amended: the supplies of the return (an agent's sales are its principal's, Decree-Law
@@ -759,11 +765,10 @@ impl Docs<'_> {
                 _ => {}
             }
         }
-        // Disposals recorded in the register (`ledger::disposals`: not the ones sold on an invoice).
-        let recorded: Decimal = self.disposals.iter().filter(|(d, _)| start <= *d && *d <= end).map(|x| x.1).sum();
-        let capital = recorded.min(out.taxable.max(Decimal::ZERO));
-        out.capital_assets += recorded;
-        (out.taxable, out.total) = (out.taxable - capital, out.total - capital);
+        // Register-only disposals never entered these sales. Show their excluded value once, including
+        // transfers of a business (Decree-Law Art. 7(2)), without deducting it from unrelated supplies.
+        out.capital_assets +=
+            self.disposals.iter().filter(|(d, _)| start <= *d && *d <= end).map(|x| x.1).sum::<Decimal>();
         out
     }
 }
@@ -985,14 +990,23 @@ impl Annual {
     }
 }
 
-/// The VAT periods of `[start, end]`.
+/// The VAT periods of `[start, end]`. Keep any partial first and last days in the requested range.
+pub(crate) fn sections(cal: &Calendar, start: Date, end: Date) -> impl Iterator<Item = (Date, Date)> {
+    periods(cal, start, end).into_iter().map(move |p| (p.start.max(start), p.end.min(end)))
+}
+
+/// Returns have one apportionment. Audit files and packs can cover several returns.
+pub(crate) fn for_range(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date) -> Vec<Figures> {
+    sections(cal, start, end).filter_map(|(a, b)| for_return(s, cal, docs, a, b)).collect()
+}
+
 fn periods(cal: &Calendar, start: Date, end: Date) -> Vec<filings::Period> {
     let mut out = Vec::new();
     let mut cursor = start;
     while cursor <= end {
         let p = filings::vat_period(cal, cursor);
         out.push(p);
-        let Some(next) = p.end.next_day() else { break };
+        let Some(next) = p.end.next_day().filter(|d| *d > cursor) else { break };
         cursor = next;
     }
     out
@@ -1002,6 +1016,38 @@ fn periods(cal: &Calendar, start: Date, end: Date) -> Vec<filings::Period> {
 /// alternative method are left out: the approved method governs their wash-up too (VATGIT1 2.4: a special method "will
 /// be applied for each tax period ... as well as for the annual wash-up adjustment"), and with one approved percentage
 /// there is nothing to wash up; being based on actual use, it needs no actual-use adjustment either.
+fn first_claim(e: &StoredExpense) -> Option<Date> {
+    if e.data.cash_blocked() { e.data.cash_released_on() } else { e.data.tax_point() }
+}
+
+/// A cash-blocked bill was left out of the original period. Its release is in the
+/// adjustment column. Count it once for the wash-up, with the amount actually
+/// allocated at the original rate, including where a group filed that return.
+fn cash_releases(s: &Settings, cal: &Calendar, docs: &Docs, y: (Date, Date)) -> Vec<(Uuid, InputTax, Decimal)> {
+    let mut out = Vec::new();
+    for e in docs.expenses.iter().filter(|e| e.imported.is_none()) {
+        let Some(day) = e.data.cash_released_on().filter(|d| y.0 <= *d && *d <= y.1) else { continue };
+        if e.data.blocked_at(Some(y.1))
+            || s.special_for(day).is_some_and(|x| x.kind == "alternative")
+            || docs.assigned.is_some_and(|a| a.legacy.contains(&e.id))
+        {
+            continue;
+        }
+        let input = Docs::attributed(e.data.parts_at(Some(day)));
+        let recovered = if let Some((a, b)) = docs.assigned.and_then(|r| r.recovered.get(&e.id)) {
+            *a + *b
+        } else if let Some(tp) = e.data.tax_point().filter(|_| !input.residual.is_zero()) {
+            let p = filings::vat_period(cal, tp);
+            let percent = period(s, cal, docs, p.start, p.end).percent;
+            e.data.residual_by_box().into_iter().map(|x| round2(x * percent / Decimal::ONE_HUNDRED)).sum()
+        } else {
+            Decimal::ZERO
+        };
+        out.push((e.id, input, recovered));
+    }
+    out
+}
+
 fn year(s: &Settings, cal: &Calendar, docs: &Docs, (year_start, year_end): (Date, Date)) -> Annual {
     let supplies_basis = year_start > supplies_basis_after();
     let (mut it, mut sup, mut recovered) = (InputTax::default(), Supplies::default(), Decimal::ZERO);
@@ -1014,6 +1060,10 @@ fn year(s: &Settings, cal: &Calendar, docs: &Docs, (year_start, year_end): (Date
         it += a.input_tax;
         sup += a.supplies.unwrap_or_default();
         recovered += a.recoverable;
+    }
+    for (_, input, claimed) in cash_releases(s, cal, docs, (year_start, year_end)) {
+        it += input;
+        recovered += claimed;
     }
     let percent = standard_percent(supplies_basis, &it, &sup);
     let recoverable = round2(it.residual * percent.unwrap_or_default() / Decimal::ONE_HUNDRED);
@@ -1092,6 +1142,12 @@ fn purchase_shares(s: &Settings, cal: &Calendar, docs: &Docs, y: (Date, Date), w
         allocate(&list, a.percent, Decimal::NEGATIVE_ONE, &mut shares);
         year.extend(list);
     }
+    for (id, input, claimed) in cash_releases(s, cal, docs, y) {
+        if !input.residual.is_zero() {
+            year.push((id, input.residual));
+            *shares.entry(id).or_default() -= claimed;
+        }
+    }
     year.sort();
     let percent = match &w.actual_use {
         Some(a) if !a.adjustment.is_zero() => a.percent.unwrap_or_default(),
@@ -1112,7 +1168,11 @@ fn deferred_shares(
     w: &Annual,
 ) -> Vec<(Uuid, Option<Date>, Decimal)> {
     let on = reported_on(s, cal, y.1);
-    let held: Vec<&StoredExpense> = docs.expenses(y.0, y.1).filter(|e| held_on(e, on)).collect();
+    let held: Vec<&StoredExpense> = docs
+        .expenses
+        .iter()
+        .filter(|e| e.imported.is_none() && in_range(first_claim(e), y.0, y.1) && held_on(e, on))
+        .collect();
     if held.is_empty() {
         return Vec::new();
     }
@@ -1120,8 +1180,9 @@ fn deferred_shares(
     // Only the input tax the supplier charged waits for its checks: the reverse charge's part of the share is the
     // buyer's own (`verification::Assessment::vat`), as in the purchase's own deferral.
     let supplier = |e: &StoredExpense, share: Decimal| {
-        let standard: Decimal = e.data.parts().iter().filter(|d| d.treatment == "standard").map(residual_of_line).sum();
-        let all = residual_of(e);
+        let parts = e.data.parts_at(first_claim(e));
+        let standard: Decimal = parts.iter().filter(|d| d.treatment == "standard").map(residual_of_line).sum();
+        let all: Decimal = parts.iter().map(residual_of_line).sum();
         if standard == all { share } else { round2(share * standard / all) }
     };
     held.iter()
@@ -1141,7 +1202,7 @@ fn released_shares(
 ) -> Vec<(Uuid, Date, Decimal, Date)> {
     let released = |e: &&StoredExpense| e.deferral.and_then(|w| w.until).is_some_and(|u| start <= u && u <= end);
     let years: BTreeSet<(Date, Date)> =
-        docs.expenses.iter().filter(released).filter_map(|e| e.data.tax_point()).map(|d| tax_year(s, cal, d)).collect();
+        docs.expenses.iter().filter(released).filter_map(first_claim).map(|d| tax_year(s, cal, d)).collect();
     let mut out = Vec::new();
     for y in years.into_iter().filter(|y| !s.group_year(*y)) {
         let Some(w) = annual(s, cal, docs, y) else { continue };
@@ -1277,12 +1338,22 @@ pub fn capital_adjustments(
         };
         let n = a.scheme.intervals();
         let mut y = tax_year(s, cal, a.first_use);
-        // A purchase used for both records X (validated); one used for one kind of supply recovered 100% or nothing.
-        let x = a.scheme.initial_percent.unwrap_or(if a.attribution.as_deref() == Some("taxable") {
-            Decimal::ONE_HUNDRED
-        } else {
-            Decimal::ZERO
-        });
+        // W and X use the final Year 1 position. Ignore later payments. A residual
+        // use records its final percentage after the wash-up. Explicit register
+        // values, including those carried over in a transfer, always take priority.
+        let mut w = a.input_tax;
+        let mut initial =
+            if a.attribution.as_deref() == Some("taxable") { Decimal::ONE_HUNDRED } else { Decimal::ZERO };
+        if let Some(p) = &a.purchase {
+            let parts = p.parts_at(Some(y.1));
+            let eligible: Decimal = parts.iter().map(|d| d.claimable_vat_aed()).sum();
+            w = a.scheme.input_tax.unwrap_or(eligible);
+            if !eligible.is_zero() {
+                let recovered: Decimal = parts.iter().map(|d| d.totals().recoverable_vat_aed).sum();
+                initial = recovered * Decimal::ONE_HUNDRED / eligible;
+            }
+        }
+        let x = a.scheme.initial_percent.unwrap_or(initial);
         let mut used = a.attribution.clone().unwrap_or_else(|| {
             (if x == Decimal::ONE_HUNDRED {
                 "taxable"
@@ -1359,10 +1430,11 @@ pub fn capital_adjustments(
                 }
                 let q = match how {
                     "taxable" => Decimal::ONE_HUNDRED,
+                    "mixed" => x, // same combination of directly taxable and exempt uses
                     "residual" => year_percent(s, cal, docs, interval),
                     _ => Decimal::ZERO, // exempt, or not in the course of business
                 };
-                let adjustment = round2(a.input_tax * (q - x) / Decimal::from(100 * n));
+                let adjustment = round2(w * (q - x) / Decimal::from(100 * n));
                 out.push((
                     on,
                     CapitalAdjustment {
@@ -1372,7 +1444,7 @@ pub fn capital_adjustments(
                         intervals: n,
                         year_start: interval.0.to_string(),
                         year_end: interval.1.to_string(),
-                        input_tax: a.input_tax,
+                        input_tax: w,
                         initial_percent: x,
                         percent: q,
                         after_disposal,
@@ -1476,7 +1548,12 @@ pub(crate) fn postings_net_of_assets(
         points.iter().map(|d| period_part(s, cal, *d)).map(|p| (p.start, p.end)).collect();
     // By the purchases' own days: a year that starts within a period (a day the FTA set for leaving a group) is not the
     // period's first day's.
-    let years: BTreeSet<(Date, Date)> = points.iter().map(|d| tax_year(s, cal, *d)).collect();
+    let released = docs
+        .expenses
+        .iter()
+        .filter(|e| e.imported.is_none() && e.data.residual_by_box() != [Decimal::ZERO; 2])
+        .filter_map(|e| e.data.cash_released_on());
+    let years: BTreeSet<(Date, Date)> = points.iter().copied().chain(released).map(|d| tax_year(s, cal, d)).collect();
     let mut out = Vec::new();
     // The return keeps its full allocation (ER Art. 55). Cash books only hold input VAT as paid
     // (MD 114/2023 Art. 1), so each cost can move out of 1300 no earlier than its payment.
@@ -1741,7 +1818,8 @@ mod tests {
                 e.data.treatment = "reverse_charge".into();
             }
         }
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
+        let docs =
+            Docs { assigned: None, invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let approved = BTreeMap::from([(day("2026-06-30"), d("50"))]);
         let amounts = residual_bills(&Settings::default(), &cal, &docs, &approved).recovered;
         assert_eq!(amounts.values().map(|v| v.0).sum::<Decimal>(), d("0.01"));
@@ -1762,7 +1840,8 @@ mod tests {
         let paid = expense("2027-01-11", "50", "residual");
         assert!(blocked.data.cash_blocked() && !paid.data.cash_blocked());
         let expenses = [blocked.clone(), paid.clone()];
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
+        let docs =
+            Docs { assigned: None, invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let r = residual_bills(&Settings::default(), &cal, &docs, &BTreeMap::from([(day("2027-03-31"), d("50"))]));
         assert_eq!((r.of(blocked.id), r.of(paid.id)), ((d("3000"), d("0")), (d("25"), d("0"))));
         assert_eq!(docs.input_tax(day("2027-01-01"), day("2027-03-31")).residual, d("50"), "the blocked one is out");
@@ -1792,7 +1871,8 @@ mod tests {
                 [expense(day, a, "taxable"), expense(day, b, "exempt"), expense(day, r, "residual")]
             })
             .collect();
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
+        let docs =
+            Docs { assigned: None, invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let s = Settings { exempt_supplies: true, ..Default::default() };
         let got: Vec<(Decimal, Decimal)> = ["2026-04-01", "2026-07-01", "2026-10-01", "2027-01-01"]
             .iter()
@@ -1868,7 +1948,8 @@ mod tests {
             expense("2026-04-10", "300", "taxable"),
             expense("2026-04-12", "100", "exempt"),
         ];
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
+        let docs =
+            Docs { assigned: None, invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let s = Settings::default();
         let march = period(&s, &cal, &docs, day("2026-03-01"), day("2026-03-31"));
         assert_eq!((march.computed, march.percent, march.recoverable), (false, d("0"), d("0.00")));
@@ -1884,7 +1965,7 @@ mod tests {
             period(
                 &Settings::default(),
                 &q,
-                &Docs { invoices: vec![], expenses: &[], disposals: &[], capital: &[], income: &[] },
+                &Docs { assigned: None, invoices: vec![], expenses: &[], disposals: &[], capital: &[], income: &[] },
                 day(start),
                 day(start) + Duration::days(80),
             )
@@ -1923,6 +2004,8 @@ mod tests {
             attributes: Vec::new(),
             origin_country: None,
             margin_sources: Vec::new(),
+            margin_cost: None,
+            margin_credit: Vec::new(),
             retention: false,
             retention_of: None,
             retention_rate: None,
@@ -1960,17 +2043,27 @@ mod tests {
             // A used car sold for 21,000 bought for 10,500: box 1 takes 21,000 less 500 VAT on the margin.
             sale("2028-05-13", "N", "21000", "00100000", Some("10500")),
         ];
-        let docs = Docs { invoices: sales.iter().collect(), expenses: &[], disposals: &[], capital: &[], income: &[] };
+        let docs = Docs {
+            assigned: None,
+            invoices: sales.iter().collect(),
+            expenses: &[],
+            disposals: &[],
+            capital: &[],
+            income: &[],
+        };
         let sup = docs.supplies(day("2028-05-01"), day("2028-05-31"));
         assert_eq!((sup.taxable, sup.total), (d("26500.00"), d("30500.00")));
         assert_eq!(whole_percent(sup.taxable, sup.total), Some(d("87")));
         // Income booked from bank lines counts as its box does: exempt interest (5), zero-rated (4), out of scope.
         let line = |amount: &str, treatment: &str| crate::bank::Income {
             id: uuid::Uuid::nil(),
+            known_on: day("2028-05-20"),
             part: 1,
             einvoice_reason: None,
             date: day("2028-05-20"),
             aed: d(amount),
+            amount: d(amount),
+            currency: "AED".into(),
             treatment: treatment.into(),
             counterparty: String::new(),
             reference: String::new(),
@@ -1991,7 +2084,8 @@ mod tests {
         margin.data.treatment = "margin_goods".into();
         margin.data.net_amount = d("100000");
         let expenses = [zero, margin, expense("2026-05-10", "50", "residual"), expense("2026-05-10", "50", "taxable")];
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
+        let docs =
+            Docs { assigned: None, invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let it = docs.input_tax(day("2026-05-01"), day("2026-05-31"));
         assert_eq!((it.residual, it.net), (d("50.00"), d("1000.00")), "only the purchase with VAT");
     }
@@ -2010,7 +2104,8 @@ mod tests {
             expense("2026-08-10", "600", "taxable"),
             expense("2026-08-10", "400", "exempt"),
         ];
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
+        let docs =
+            Docs { assigned: None, invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let s = Settings { exempt_supplies: true, ..Default::default() };
         let w = annual(&s, &cal, &docs, (day("2026-04-01"), day("2027-03-31"))).expect("a wash-up");
         assert_eq!((w.input_tax.residual, w.recovered, w.adjustment), (d("0.00"), d("-200.00"), d("200.00")));
@@ -2046,7 +2141,7 @@ mod tests {
     }
 
     fn docs_of<'a>(invoices: &'a [Stored], expenses: &'a [StoredExpense], capital: &'a [CapitalAsset]) -> Docs<'a> {
-        Docs { invoices: invoices.iter().collect(), expenses, disposals: &[], capital, income: &[] }
+        Docs { assigned: None, invoices: invoices.iter().collect(), expenses, disposals: &[], capital, income: &[] }
     }
 
     /// VATGIT1 2.4 "Actual use adjustment", continuing Company A: the outputs-based method gives 40M / (40M + 360M) =
@@ -2281,6 +2376,7 @@ mod tests {
             scheme,
             first_use: day(first_use),
             input_tax: d(w),
+            purchase: None,
             attribution: attribution.map(Into::into),
             disposed: None,
             returned: None,

@@ -1,0 +1,496 @@
+//! Cumulative limits on a credit note, independent of how its balance is later settled.
+//! Arts. 61–64: a cancellation and bad-debt relief cannot both reverse the same output tax.
+use super::*;
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+enum Limit {
+    Net(String),
+    Tax,
+    VatAed(String),
+    Goods(Option<Uuid>, Option<String>, String),
+    Release(Uuid),
+}
+
+#[derive(Default)]
+struct Balance {
+    available: HashMap<Limit, Decimal>,
+    fx: Decimal,
+    unapplied: Decimal,
+}
+
+impl Balance {
+    fn of(s: &Stored) -> Self {
+        let t = s.doc.totals();
+        let mut available = HashMap::new();
+        for b in t.breakdown {
+            available.insert(Limit::Net(b.category), b.taxable);
+        }
+        available.insert(Limit::Tax, t.tax_total);
+        available.insert(Limit::VatAed("S".into()), t.tax_total_aed);
+        available.insert(Limit::VatAed(calc::MARGIN.into()), t.margin_vat_aed);
+        for (l, lt) in s.doc.input.lines.iter().zip(t.lines) {
+            if let Some(from) = l.retention_of {
+                *available.entry(Limit::Release(from)).or_default() += lt.net;
+            }
+            // A fixed asset sold comes back by value, once credits reach its proceeds (`ledger::sell_assets`).
+            if crate::excise::moves_goods(s)
+                && l.quantity > Decimal::ZERO
+                && l.asset_id.is_none()
+                && (l.item_id.is_some() || l.item_type != "S")
+            {
+                let code = if l.item_id.is_none() { l.hs_code.clone() } else { None };
+                *available.entry(Limit::Goods(l.item_id, code, l.unit_code.clone())).or_default() += l.quantity;
+            }
+        }
+        Balance { available, fx: s.doc.fx(), unapplied: Decimal::ZERO }
+    }
+}
+
+/// Remaining value of the supply, not the unpaid balance, with what its debit notes added. Payment does not change it.
+fn supply(balances: &Balances, id: &Uuid, debits: &Debits) -> (Decimal, Decimal) {
+    let (mut aed, mut vat) = (Decimal::ZERO, Decimal::ZERO);
+    for b in with_debits(id, debits).filter_map(|id| balances.get(&id)) {
+        let net: Decimal = b.available.iter().filter(|(k, _)| matches!(k, Limit::Net(_))).map(|(_, v)| *v).sum();
+        aed += round2(net * b.fx);
+        vat += b.available.get(&Limit::VatAed("S".into())).copied().unwrap_or_default();
+    }
+    (aed, vat)
+}
+
+/// Invoice → the debit notes raising its consideration (Decree-Law Arts. 61-62): a credit of the supply may take that
+/// back too, after the invoice itself.
+type Debits = HashMap<Uuid, Vec<Uuid>>;
+
+fn debit_notes(docs: &[Stored]) -> Debits {
+    let mut out = Debits::new();
+    for d in docs.iter().filter(|d| d.issued() && d.kind == "invoice") {
+        if let Some(original) = d.doc.input.debit_note.as_ref().and_then(|n| n.original_invoice_id) {
+            out.entry(original).or_default().push(d.id);
+        }
+    }
+    out
+}
+
+fn with_debits<'a>(id: &Uuid, debits: &'a Debits) -> impl Iterator<Item = Uuid> + 'a {
+    std::iter::once(*id).chain(debits.get(id).into_iter().flatten().copied())
+}
+
+/// Naming a local invoice without its ID must still check its credit and bad-debt limits.
+/// A buyer-issued invoice has the buyer's number on the document, not our internal suffix.
+pub(super) async fn resolve_number(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> AppResult<()> {
+    let Some(c) = input.credit_note.as_mut().filter(|c| c.original_invoice_id.is_none()) else { return Ok(()) };
+    let Some(n) = c.original_number.as_deref() else { return Ok(()) };
+    let docs = load_kinds(&st.db, ctx, input.kind == "self_billed").await?;
+    c.original_invoice_id = docs
+        .iter()
+        .find(|o| {
+            o.issued()
+                && !o.doc.input.credit()
+                && o.doc.input.customer_id == input.customer_id
+                && o.original_number().as_deref() == Some(n.trim())
+        })
+        .map(|o| o.id);
+    Ok(())
+}
+
+/// Bound the frozen amounts in a portable document before restoring them.
+pub(crate) fn restored_values(doc: &InvoiceDoc) -> AppResult<()> {
+    let i = &doc.input;
+    let money = |v: Decimal| v >= Decimal::ZERO && v.scale() <= 2;
+    if let Some(c) = i.credit_note.as_ref().filter(|c| !c.values.is_empty())
+        && (!i.credit()
+            || c.values.len() != 1 + c.references.len()
+            || c.values.iter().any(|v| {
+                !money(v.before_aed) || !money(v.corrected_aed) || !money(v.vat_aed) || v.corrected_aed > v.before_aed
+            }))
+    {
+        return Err(AppError::field("credit_note.values", "invalid"));
+    }
+    for (index, l) in i.lines.iter().enumerate() {
+        if let Some(cost) = l.margin_cost
+            && (!i.margin() || i.credit() || !money(cost) || cost > Decimal::from(1_000_000_000_000_000_000u64))
+        {
+            return Err(AppError::field(format!("lines.{index}.margin_cost"), "invalid"));
+        }
+        if l.margin_credit.is_empty() {
+            continue;
+        }
+        let invalid = || AppError::field(format!("lines.{index}.margin_credit"), "invalid");
+        let Some(c) = i.credit_note.as_ref().filter(|_| i.credit() && i.margin()) else { return Err(invalid()) };
+        let mut units = Decimal::ZERO;
+        let mut net = Decimal::ZERO;
+        let max = round2(l.quantity * l.unit_price);
+        for p in &l.margin_credit {
+            if (Some(p.sale) != c.original_invoice_id && !c.references.iter().any(|r| r.invoice_id == Some(p.sale)))
+                || p.index >= 500
+                || !money(p.amount)
+                || p.amount > max
+                || p.qty < Decimal::ZERO
+                || p.qty > l.quantity
+                || p.qty.scale() > 4
+                || !money(p.vat)
+                || p.vat > p.amount
+                || !money(p.vat_aed)
+                || p.vat_aed > round2(p.amount * doc.fx()) + Decimal::new(1, 2)
+            {
+                return Err(invalid());
+            }
+            units += p.qty;
+            net += p.amount;
+        }
+        let expected = if goods_move(&i.kind, i) { l.quantity } else { Decimal::ZERO };
+        if units != expected || net != max - round2(max * l.discount_percent.unwrap_or_default() / Decimal::ONE_HUNDRED)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn external_value(s: &mut Stored) -> AppResult<()> {
+    let Some(c) = s.doc.input.credit_note.as_ref() else { return Ok(()) };
+    if !s.doc.input.credit()
+        || s.doc.raised_by_buyer.is_some()
+        || c.original_number.is_none()
+        || s.doc.type_code.as_deref() == Some("81")
+    {
+        return Ok(());
+    }
+    let previous = c.previous_aed.ok_or_else(|| AppError::field("credit_note.previous_aed", "required"))?;
+    let t = s.doc.totals();
+    let corrected = previous - round2(t.tax_exclusive * s.doc.fx());
+    if corrected < Decimal::ZERO {
+        return Err(AppError::field("credit_note.previous_aed", "out_of_range"));
+    }
+    if let Some(c) = &mut s.doc.input.credit_note {
+        c.values = vec![CreditValue {
+            before_aed: round2(previous),
+            corrected_aed: round2(corrected),
+            vat_aed: t.tax_total_aed,
+        }];
+    }
+    Ok(())
+}
+
+pub(crate) fn references(s: &Stored) -> Vec<Uuid> {
+    let Some(c) = s.doc.input.credit_note.as_ref().filter(|_| s.doc.input.credit()) else { return Vec::new() };
+    c.original_invoice_id.into_iter().chain(c.references.iter().filter_map(|r| r.invoice_id)).collect()
+}
+
+type Balances = HashMap<Uuid, Balance>;
+
+/// Take each category and each returned item in reference order, the original first. Amounts are
+/// in each original's currency except the AED VAT cap. Existing notes keep their effect even if
+/// an old over-credit exhausted one of the limits.
+fn allocate(note: &Stored, balances: &mut Balances, debits: &Debits) -> bool {
+    let ids: Vec<Uuid> = references(note).iter().flat_map(|id| with_debits(id, debits)).collect();
+    let mut request = Balance::of(note);
+    let margin: Vec<_> = note.doc.input.lines.iter().flat_map(|l| &l.margin_credit).collect();
+    for id in ids {
+        let Some(sale) = balances.get_mut(&id) else { continue };
+        let mut gross = Decimal::ZERO;
+        for (key, left) in &mut request.available {
+            // A note out of scope only because both parties are VAT group members (Decree-Law Art. 14(4)) takes back
+            // the original's value in whatever category the original was issued.
+            let targets: Vec<Limit> = match key {
+                Limit::Net(_) if note.doc.intra_group => {
+                    sale.available.keys().filter(|k| matches!(k, Limit::Net(_))).cloned().collect()
+                }
+                _ => vec![key.clone()],
+            };
+            for target in &targets {
+                let Some(room) = sale.available.get_mut(target) else { continue };
+                if *left <= Decimal::ZERO || *room <= Decimal::ZERO {
+                    continue;
+                }
+                let money = matches!(key, Limit::Net(_) | Limit::Tax);
+                let convert = money && sale.fx != request.fx;
+                let asked = if convert { round2(*left * request.fx / sale.fx) } else { *left };
+                let cap = if margin.is_empty() {
+                    asked
+                } else {
+                    let by_sale = margin.iter().filter(|p| p.sale == id);
+                    match key {
+                        Limit::Net(_) => by_sale.map(|p| p.amount).sum(),
+                        Limit::VatAed(_) => by_sale.map(|p| p.vat_aed).sum(),
+                        _ => asked,
+                    }
+                };
+                let taken = asked.min(*room).min(cap);
+                *room -= taken;
+                if money {
+                    gross += taken;
+                }
+                *left = if convert { round2((asked - taken) * sale.fx / request.fx) } else { *left - taken };
+            }
+        }
+        let applied: Decimal = note.doc.payments.iter().filter(|p| p.applied_with == Some(id)).map(|p| p.amount).sum();
+        sale.unapplied += (gross - applied).max(Decimal::ZERO);
+    }
+    request.available.values().all(|v| *v <= Decimal::ZERO)
+}
+
+/// Rebuild from immutable issued documents. An application, refund or undo never frees a supply
+/// for another credit. Ignore drafts, and do not rewrite historical credits.
+fn history(docs: &[Stored], customer: Option<Uuid>, debits: &Debits) -> Balances {
+    let issued = docs.iter().filter(|s| s.issued() && s.doc.input.customer_id == customer);
+    let mut balances = issued.clone().filter(|s| !s.doc.input.credit()).map(|s| (s.id, Balance::of(s))).collect();
+    let mut notes: Vec<_> = issued.filter(|s| s.doc.input.credit()).collect();
+    notes.sort_by_key(|s| (&s.doc.issued_at, s.created_at, s.id));
+    for note in notes {
+        allocate(note, &mut balances, debits);
+    }
+    balances
+}
+
+/// One original margin line. Reducing the price leaves the purchase cost in place.
+/// Returning goods also removes the share of the cost belonging to the returned units.
+struct MarginLine<'a> {
+    sale: Uuid,
+    index: usize,
+    line: &'a Line,
+    price: Decimal,
+    units: Decimal,
+    cost: Decimal,
+}
+
+impl MarginLine<'_> {
+    fn vat(&self) -> Decimal {
+        let cost = round2(self.cost * (self.units / self.line.quantity));
+        calc::margin_vat(self.price, Decimal::ONE, Some(cost))
+    }
+}
+
+fn margin_lines<'a>(docs: impl Iterator<Item = &'a Stored>) -> Vec<MarginLine<'a>> {
+    let mut lines = Vec::new();
+    for s in docs.filter(|s| s.issued() && s.doc.input.margin() && !s.doc.input.credit()) {
+        for (index, (line, lt)) in s.doc.input.lines.iter().zip(s.doc.totals().lines).enumerate() {
+            if line.quantity > Decimal::ZERO {
+                lines.push(MarginLine {
+                    sale: s.id,
+                    index,
+                    line,
+                    price: lt.net,
+                    units: line.quantity,
+                    cost: line
+                        .margin_cost
+                        .unwrap_or_else(|| round2(line.quantity * line.purchase_price.unwrap_or_default())),
+                });
+            }
+        }
+    }
+    lines
+}
+
+/// References are consumed in the same order as consideration. Prefer the actual item,
+/// then its description and position. A single-line invoice can have a renamed adjustment.
+fn margin_delta(s: &Stored, lines: &mut [MarginLine<'_>]) -> Option<Vec<Vec<MarginPart>>> {
+    let ids = references(s);
+    let returned = goods_move(&s.kind, &s.doc.input);
+    let fx = s.doc.fx();
+    let mut credits = Vec::new();
+    for (i, (l, lt)) in s.doc.input.lines.iter().zip(s.doc.totals().lines).enumerate() {
+        let mut parts = Vec::new();
+        let mut net = lt.net;
+        let mut units = if returned { l.quantity } else { Decimal::ZERO };
+        for id in &ids {
+            let mut candidates: Vec<_> =
+                lines.iter_mut().filter(|m| m.sale == *id && m.line.item_id == l.item_id).collect();
+            let single = candidates.len() == 1;
+            candidates.retain(|m| single || l.item_id.is_some() || m.line.description == l.description);
+            candidates.sort_by_key(|m| (m.line.description != l.description, m.index != i, m.index));
+            for m in candidates {
+                if m.units.is_zero() || (returned && units.is_zero()) || (!returned && net.is_zero()) {
+                    continue;
+                }
+                let qty = units.min(m.units);
+                let amount = if returned && qty < units { round2(net * (qty / units)) } else { net }.min(m.price);
+                let before = m.vat();
+                m.units -= qty;
+                m.price -= amount;
+                let after = m.vat();
+                let vat = before - after;
+                if vat < Decimal::ZERO {
+                    return None;
+                }
+                net -= amount;
+                units -= qty;
+                parts.push(MarginPart {
+                    sale: *id,
+                    index: m.index,
+                    amount,
+                    qty,
+                    vat,
+                    vat_aed: round2(before * fx) - round2(after * fx),
+                });
+            }
+        }
+        if net > Decimal::ZERO || units > Decimal::ZERO {
+            return None;
+        }
+        credits.push(parts);
+    }
+    Some(credits)
+}
+
+/// A new note keeps its exact allocations. Reconstruct older ones from the
+/// original goods and consideration without changing the note itself.
+fn replay_margin(n: &Stored, lines: &mut [MarginLine<'_>]) -> Vec<MarginPart> {
+    let parts: Vec<_> = n.doc.input.lines.iter().flat_map(|l| &l.margin_credit).cloned().collect();
+    if parts.is_empty() {
+        return margin_delta(n, lines).unwrap_or_default().into_iter().flatten().collect();
+    }
+    for p in &parts {
+        if let Some(m) = lines.iter_mut().find(|m| m.sale == p.sale && m.index == p.index) {
+            m.price -= p.amount;
+            m.units -= p.qty;
+        }
+    }
+    parts
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct MarginChange {
+    pub qty: Decimal,
+    pub price_aed: Decimal,
+    pub vat_aed: Decimal,
+}
+
+/// Through the reporting date: all credits reduce the price, only cancelled
+/// supplies and returns put units back on hand.
+pub(crate) fn margin_changes(docs: &[Stored], to: time::Date) -> HashMap<(Uuid, usize), MarginChange> {
+    let mut changes = HashMap::new();
+    let mut notes: Vec<_> = docs
+        .iter()
+        .filter(|s| {
+            s.issued()
+                && s.kind == "credit_note"
+                && s.doc.input.margin()
+                && crate::filings::tax_date(s).is_some_and(|d| d <= to)
+        })
+        .collect();
+    if notes.is_empty() {
+        return changes;
+    }
+    notes.sort_by_key(|s| (&s.doc.issued_at, s.created_at, s.id));
+    let mut lines = margin_lines(docs.iter());
+    for note in notes {
+        for p in replay_margin(note, &mut lines) {
+            let change = changes.entry((p.sale, p.index)).or_insert_with(MarginChange::default);
+            change.qty += p.qty;
+            change.price_aed += round2(p.amount * note.doc.fx());
+            change.vat_aed += p.vat_aed;
+        }
+    }
+    changes
+}
+
+/// Apply earlier credits to the corresponding supplies. Keep the tax of existing credits
+/// unchanged, including notes written before the allocation was saved.
+fn price_margin_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
+    let mut lines = margin_lines(docs.iter().filter(|n| n.doc.input.customer_id == s.doc.input.customer_id));
+    let mut prior: Vec<_> = docs
+        .iter()
+        .filter(|n| {
+            n.issued()
+                && n.doc.input.credit()
+                && n.doc.input.customer_id == s.doc.input.customer_id
+                && n.doc.input.margin()
+        })
+        .collect();
+    prior.sort_by_key(|n| (&n.doc.issued_at, n.created_at, n.id));
+    for n in prior {
+        replay_margin(n, &mut lines);
+    }
+    let parts = margin_delta(s, &mut lines).ok_or_else(|| {
+        AppError::conflict(
+            "credit_exceeds_original",
+            "Check the credited item, its price and the units still held by the buyer",
+        )
+    })?;
+    for (l, parts) in s.doc.input.lines.iter_mut().zip(parts) {
+        l.margin_credit = parts;
+    }
+    Ok(())
+}
+
+/// Called in the issuing transaction for ordinary, self-billed and buyer-issued notes.
+pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+    let ids = references(s);
+    if ids.is_empty() {
+        external_value(s)?;
+        return if s.kind == "credit_note" { crate::retention::check_credit(s, &[]) } else { Ok(()) };
+    }
+    crate::orders::lock_invoices(tx, ctx, &ids).await?;
+    let mut docs = load_kinds(&mut *tx, ctx, s.kind == "self_billed").await?;
+    // Their debit notes are credited with them: locked too, and read again under the lock.
+    let more: Vec<Uuid> = {
+        let debits = debit_notes(&docs);
+        ids.iter().filter_map(|id| debits.get(id)).flatten().filter(|d| !ids.contains(d)).copied().collect()
+    };
+    if !more.is_empty() {
+        crate::orders::lock_invoices(tx, ctx, &more).await?;
+        docs = load_kinds(&mut *tx, ctx, s.kind == "self_billed").await?;
+    }
+    for &id in &ids {
+        let original = docs.iter().find(|o| o.id == id && o.issued()).ok_or_else(AppError::not_found)?;
+        if !original.doc.input.same_principal(&s.doc.input) {
+            return Err(AppError::field("credit_note.original_invoice_id", "invalid"));
+        }
+        ensure_creditable(original, &s.doc.input)?;
+    }
+    if s.kind == "credit_note" {
+        crate::retention::check_credit(s, &docs)?;
+    }
+    if s.doc.input.margin() {
+        price_margin_credit(s, &docs)?;
+    }
+    let debits = debit_notes(&docs);
+    let mut balances = history(&docs, s.doc.input.customer_id, &debits);
+    let before: Vec<_> = ids.iter().map(|id| supply(&balances, id, &debits)).collect();
+    if !allocate(s, &mut balances, &debits) {
+        return Err(AppError::conflict(
+            "credit_exceeds_original",
+            "The credit exceeds the remaining amount, VAT or quantity of the referenced invoices",
+        ));
+    }
+    // Freeze the adjusted values under the same row locks as the credit limit. Reprinting this
+    // note must not deduct a later one (Executive Regulation Art. 60(1)(e)).
+    if let Some(note) = &mut s.doc.input.credit_note {
+        note.values = ids
+            .iter()
+            .zip(before)
+            .map(|(id, (before_aed, tax))| {
+                let (corrected_aed, remaining) = supply(&balances, id, &debits);
+                CreditValue { before_aed, corrected_aed, vat_aed: tax - remaining }
+            })
+            .collect();
+    }
+    Ok(())
+}
+
+pub(crate) struct Consideration {
+    pub open: Decimal,
+    pub gross: Decimal,
+    pub vat_aed: Decimal,
+}
+
+pub(crate) async fn consideration(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    s: &Stored,
+) -> AppResult<Consideration> {
+    let docs = load_kinds(db, ctx, false).await?;
+    let b =
+        history(&docs, s.doc.input.customer_id, &debit_notes(&docs)).remove(&s.id).ok_or_else(AppError::not_found)?;
+    let mut gross = Decimal::ZERO;
+    let mut vat_aed = Decimal::ZERO;
+    for (key, amount) in b.available {
+        match key {
+            Limit::Net(_) | Limit::Tax => gross += amount,
+            Limit::VatAed(_) => vat_aed += amount,
+            _ => {}
+        }
+    }
+    Ok(Consideration { open: (s.doc.totals().due - b.unapplied).max(Decimal::ZERO), gross, vat_aed })
+}

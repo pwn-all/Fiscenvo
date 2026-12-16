@@ -733,11 +733,18 @@ Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
 #### Profit margin scheme, disclosed agent and self-billing
 
 - **Profit margin scheme** (second-hand goods, antiques, collectors' items). In the invoice editor tick
-  **Profit margin scheme**, enter the **purchase price per unit** on each line, and tick the
-  confirmation of the conditions once you have checked them. The buyer sees the total only, with a note
-  that VAT was charged on the margin; the app books the VAT on your margin and puts it in box 1. Record
-  the goods you buy for the scheme as expenses with the treatment **Goods for the margin scheme**. When the
+  **Profit margin scheme** and confirm the conditions after checking them. Record the goods you buy
+  as purchases with the treatment **Goods for the margin scheme**. Link each line to the purchase of
+  the goods and any eligible fees. If several lines share a lot, Fiscenvo divides its cost by the
+  units sold and calculates VAT when you issue the sale. Record a separate purchase for each lot
+  sold on a separate invoice. Without a linked purchase, enter **Purchase price per unit**.
+  The buyer sees the total and the margin scheme notice. Fiscenvo books the VAT in box 1. When the
   return page says so, answer **Yes** to the return's profit margin scheme question.
+  In **VAT registers**, choose the margin stock book and set the end date. A partial return puts
+  the returned quantity back on hand and leaves the rest sold. Price credits reduce the reported
+  price and VAT without bringing units back. Only the remaining positive margin can be taxed. After sale,
+  keep the original purchases and record corrections as notes. A complete return makes the lot available
+  for resale.
 - **Disclosed agent.** When you sell in the name and on behalf of someone else (for example as an
   insurance broker), tick **Billing as a disclosed agent** and choose the principal (a customer with a
   TRN). The invoice carries your details and the principal's TRN. The sale is not your revenue and is
@@ -801,6 +808,9 @@ A lease entered by mistake can be deleted while no rent purchase is linked to it
   this invoice's PDF too** if your buyer wants it. They travel inside the e-invoice as they were when you issued it.
 - **One credit note for several invoices.** In a credit note, **Also credits** lists the customer's other issued
   invoices: tick those the credit note corrects too. The credit settles the original invoice first, then the others.
+  Keep your sales separate from each principal's sales. Enter only the remaining amounts and quantities.
+  A previous credit still counts if you undo its application.
+  Bad-debt relief uses the VAT left after these credits.
 - **The issue date.** Once e-invoicing is mandatory for you, an e-invoice is dated the day you issue it. If a draft
   carries another date, **Issue** offers **Date it today** (the old date becomes the date of supply, so the VAT
   period does not change) or, for an invoice you issued on paper while the system was down, keeping the date with
@@ -810,7 +820,9 @@ A lease entered by mistake can be deleted while no rent purchase is linked to it
   per batch.
 - **A sale paid at the till** to a business: the e-invoice says it is paid, with nothing left due.
 - **Summary and continuous supplies.** A summary tax invoice covers one calendar month (its period cannot cross
-  into the next month) and is due 14 days after that month. On a continuous supply (rent, a retainer, a
+  into the next month) and is due 14 days after that month. Enter the date of supply within the covered
+  period so VAT falls in that month. Use separate invoices for different tax periods. A later credit or
+  debit note retains the summary period for reference and adjusts revenue on the note's own posting date. On a continuous supply (rent, a retainer, a
   maintenance contract) you may state the period it bills, the **Billing frequency** and the **Contract reference**
   and value; a recurring invoice of a continuous supply fills in the period and frequency on each run, and an
   invoice linked to a customer contract in CRM takes its title and value when issued. With **Other** as the
@@ -874,6 +886,10 @@ To correct or cancel an issued invoice:
 
 4. Issue the credit note.
 
+Fiscenvo takes the original number, date and previous value from the invoice. For a tax invoice
+issued elsewhere, enter its value in AED after earlier credits, excluding VAT. The printed note shows
+the previous value, the corrected value, the difference and the VAT on that difference.
+
 When issued, the credit note is applied at once to what is still due on the original invoice. Credit
 left over can be used with **Apply to invoice** (another open invoice of the same customer, currency
 and exchange rate) or paid back with **Record refund**. Credit notes reduce the VAT return in the
@@ -886,9 +902,16 @@ changes, or too little VAT was charged), open the invoice and choose **Create de
 copies the invoice into a draft: keep only the increase on its lines, choose the reason (B, C or E
 above) and explain it, then issue it. A debit note is the additional tax invoice of VAT Decree-Law
 Art. 62(1): it is numbered in the invoice series, prints as **Tax Invoice · Debit Note** with the
-original invoice and the reason, and counts in the VAT return of the period of its own date.
+original invoice and the reason. Enter the date you identified the increase if earlier than issue.
+The increase goes in that period's VAT return.
 
 ### 4.6 Payments
+
+Record payments received before supply as [advances](../SALES-ORDERS.md#deposits-tax-invoices-for-advances)
+on the day of receipt. Only the amount received is taxed then. Deduct the advance on the final invoice.
+If that invoice has already been issued, correct it before matching an earlier receipt. When a payment
+provider reports an earlier charge, the invoice shows the reason it could not be matched. Check the
+charge date with the provider before recording the advance.
 
 1. Open an issued invoice and choose **Record payment**.
 2. Enter the date, amount, method and reference. The amount cannot be more than what is due.
@@ -1022,6 +1045,10 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
 ### 4.9 Online store orders (Shopify, WooCommerce)
 
 Sales channel plugins turn paid orders into draft invoices once each and refunds into draft credit notes.
+Online orders carry the e-commerce flag. Shopify and WooCommerce bring in the UAE delivery emirate where
+available. If destination reporting applies and the emirate is missing (including Amazon orders), review the
+draft, enter **Delivery emirate** or a full delivery address, then issue. For marketplace settlements map the
+delivery emirate column. Each month’s sales and refunds are grouped by destination.
 WooCommerce: install the package, name your store's site in the permission dialog, then enter the store URL, a
 read-only REST API key and the customer to bill in the plugin's settings
 ([woocommerce.md](../plugins/woocommerce.md)).
@@ -1041,8 +1068,8 @@ read-only REST API key and the customer to bill in the plugin's settings
    stock at that location on that date, a kit as its components. The note shows and prints which batches and
    serial numbers left. Record the **proof of delivery**: who received the goods, when, and a photo or a
    signature drawn on the screen. A delivery note is not a tax invoice.
-4. **Invoice delivered** drafts the invoice of the delivered goods and the services, with the delivery as
-   its date of supply, less the advance still to deduct. Check it and issue it. Its goods do not leave stock
+4. **Invoice delivered** drafts the invoice of the earliest delivery still to bill and the services, less
+   the remaining advance. Check it and issue it, then repeat for each later delivery day. Its goods do not leave stock
    again; it names the batches and serial numbers that left, and a credit note for returned goods takes the
    same ones back.
 
@@ -1259,6 +1286,7 @@ admins.
 when you first deal with it and every 12 months, and to check each supply, before deducting its input tax; a
 supply under AED 10,000 excluding VAT needs no checks unless the supplier's supplies exceed AED 100,000 over 12
 months, and above AED 375,000 the supplier check also needs a bank's confirmation and a review of public sources.
+Replacing a supplier profile keeps turnover for the same TRN. Record fresh checks on the new profile.
 
 1. On the supplier's page, under **Supplier checks**, choose **Record a check** and answer the five steps
    (identity, place of business, risks, bank and public sources, review). Then attach the documents you checked
@@ -1367,7 +1395,10 @@ are missing.
 the same name when either has no TRN) is already recorded, Fiscenvo asks before saving: **Already
 recorded?** Choose **Record anyway** only if it is a different document, for example when a supplier
 restarted its numbering in a new year. The same check applies to receipts saved from **Documents**, to
-received e-invoices and to purchases imported from a CSV file (**Settings → Import / Export**): **Check**
+received e-invoices and to purchases imported from a CSV file (**Settings → Import / Export**).
+For imported goods, map the supplier's net and the import VAT base separately. Include the
+customs treatment, permit, supply date and VAT. Enter zero explicitly if no reverse-charge tax is due.
+**Check**
 lists such rows under **Possible duplicates**, with the date of the purchase already recorded or the
 earlier line of the file, and only the rows you tick are imported.
 
@@ -1431,8 +1462,9 @@ total before approving. If a claim changes, reopen it to check the resubmission.
    `PO-00001` and up.
 2. Send the order to the supplier by email (with a PDF), or mark it as sent.
 3. When goods arrive, record what was received. Stock items go into stock.
-4. When the supplier's bill arrives, bill the order. Fiscenvo creates the purchase (expense). A
-   foreign supplier is booked as reverse charge.
+4. When the supplier's bill arrives, bill the order. For an overseas supplier, check each taxable line.
+   Catalogue goods default to a customs import, services and uncatalogued lines to box 3. Select the actual
+   customs treatment, enter the permit and clearance date and check the import value (5.7).
 
 A purchase order does not affect VAT or Corporate Tax until it is billed. Only drafts can be edited.
 When recording a partial delivery or bill, check the remaining quantities. The form accepts four decimal places.
@@ -1487,7 +1519,13 @@ Record the remaining payment on the purchase when you pay the supplier. Apply a 
 
 ### 5.7 Imported goods and customs
 
-For **Imported goods (customs)**, choose how the **Import VAT** is met:
+For a reverse-charge purchase, enter **Supply or customs clearance date** when it differs from the invoice date.
+The return declares the VAT then, even if you receive the documents or claim the input tax in a later period.
+
+For **Imported goods (customs)** enter the supplier price as the net. When the customs declaration shows
+a different VAT base, enter **Import value for VAT** in the document currency. Include insurance, freight,
+customs fees and Excise paid at import. Check the VAT amount against the declaration and record separate
+charges only once. Choose how you pay the **Import VAT**.
 
 | Choice | Use it when | VAT return |
 | ------ | ----------- | ---------- |
@@ -1581,7 +1619,10 @@ recovers no input VAT, and cash supplies are limited to AED 1,000,000 in twelve 
 **Paid in cash** on an employee's receipt; the purchase then says when its VAT is not recoverable. **Tax → Cash
 payments** lists the purchases of any dates with how each was paid (bank lines, payment batches, cash), the twelve
 months' cash total against AED 1,000,000, and downloads as CSV, XLSX or PDF for the FTA
-([TAX-FILING.md](../TAX-FILING.md#cash-payments)).
+([TAX-FILING.md](../TAX-FILING.md#cash-payments)). Use the supply date even if the supplier sent the bill
+later. The report shows payments and VAT recovery through its end date. A cash advance keeps its payment
+method when applied and an unpaid retention keeps the bill’s intended method. If you pay by bank instead,
+the VAT released enters the return on the payment date.
 
 **Suppliers on e-invoicing.** On a supplier's page, **Sends e-invoices from** is the day it issues e-invoices. The VAT
 return then lists its purchases typed in instead of converted from the e-invoice received: input VAT needs the
@@ -1795,7 +1836,7 @@ The amounts go into the box's Amount and VAT columns, as the FTA's returns guide
 
 - more than AED 10,000 of extra payable tax: a voluntary disclosure within 20 business days, not this return;
 - more than AED 10,000 less payable tax: not this return either; a voluntary disclosure is the way to claim it;
-- supplies moved between emirates, or zero-rated or exempt supplies corrected, with no tax difference: a voluntary
+- supplies moved between different emirate boxes (1a–1g, after adding up changes to each box), or zero-rated or exempt supplies corrected, with no tax difference: a voluntary
   disclosure too (FTA Decision 8/2024);
 - a lower tax of AED 10,000 or less: this return takes it, a voluntary disclosure is optional (information);
 - found while an earlier return was not due yet: it belongs in that return.
@@ -1836,7 +1877,7 @@ Fiscenvo checks the period's data and lists what it finds:
 | Corrections that need a voluntary disclosure, or found late | See **Corrections of earlier returns** (6.3). |
 | Bills whose input VAT this return takes back or recovers | Information: unpaid six months after their due date, written off by the supplier, paid later or paid in cash above the limit (5.8). The amounts are in box 9's adjustment column (box 10 has none) and in **Unpaid bills and cash payments**. |
 | Input VAT not recovered: paid in cash above AED 100,000 | Check how the purchase was paid; if it was paid by bank, record that payment (5.8). |
-| Cash supplies of 12 months above AED 1,000,000, paid partly in cash, or cash purchases that look split | Ask your adviser: the law does not say how these count, so Fiscenvo recovers the VAT and warns. Above AED 1,000,000 the return can be approved only once **Cash supplies over AED 1,000,000 in 12 months reviewed** is confirmed in the team checklist, with the adviser's decision as the note. |
+| Cash supplies of 12 months above AED 1,000,000, paid partly in cash, or cash purchases that look split | Ask your adviser: the law does not say how these count, so Fiscenvo recovers the VAT and warns. An earlier bill paid in cash can trigger review in the payment period. Above AED 1,000,000 the return can be approved only once **Cash supplies over AED 1,000,000 in 12 months reviewed** is confirmed in the team checklist, with the adviser's decision as the note. |
 | Input VAT without the tax invoice on file, typed in instead of the e-invoice received, or a reverse charge or import without its documents | Attach the supplier's invoice (and the customs declaration number for imports), or convert the e-invoice received. |
 
 ### 6.5 Review and approval
@@ -1907,7 +1948,9 @@ your auditor the public key from **Settings → Preferences → Signing key for 
 hosted service also prove who made them; a signature of your own installation proves the file is unchanged since
 it was exported.
 3. In Fiscenvo, choose **Mark as filed** (owner or admin). Enter the **FTA reference number**, the
-   date filed and, if paid, the date paid. If the books changed after approval, Fiscenvo refuses unless you
+   date filed and, if paid, the date paid. You can prepare a return early. Submit it or mark it filed after the
+   reporting period ends. The filing date must follow that period and be no later than today in the UAE.
+   If the books changed after approval, Fiscenvo refuses unless you
    tick that the approved figures were filed on EmaraTax; the changes then go into a later return. While a
    return is being marked filed, nothing new can be recorded in its period.
 
@@ -1962,11 +2005,16 @@ filing before the period locks. When it reports the return rejected, reopen the 
 
 **Tax → FTA account** lists every filed return and disclosure with what it owes, your **credits** (a return
 with a negative payable, an overpayment, a credit from before Fiscenvo) and your **refund applications**. The FTA
-uses a credit against later tax and penalties, oldest first; a credit not used or refunded within five years from
-the end of its period lapses, and you get an email 90 and 30 days before. Choose **Record** (owner or admin) for a
+uses a credit against tax and penalties, oldest first. If you request a refund in VAT201 Box 15,
+the account reserves only the balance after these offsets. The usual limit is five years from the end of the period.
+For a balance still held by the FTA that expired before or during 2026, apply for a refund or use the credit
+by 31 December 2026. A credit arising in the last 90 days or later can have a longer refund deadline. For
+a balance brought forward, enter the date the credit actually arose and indicate any FTA decision.
+The account shows a separate refund date when it differs and emails you 90 and 30 days before expiry. Choose **Record** (owner or admin) for a
 payment, a penalty the FTA charged, a credit from before Fiscenvo, a credit the FTA used elsewhere, or a refund
 applied for, decided or received. For a refund application, **Largest input tax** on the return exports the
-purchases with the most input tax.
+purchases with the most input tax. Each offset or refund needs available credit on its own date. If an
+entry is wrong, correct dependent refunds and offsets before removing their source.
 
 Every step is in the audit log: `filing.updated`, `filing.review_requested`, `filing.checklist`,
 `filing.approved`, `filing.reopened`, `filing.exported`, `filing.template_filled`, `filing.submitted` and
@@ -2013,8 +2061,9 @@ when its use changes.
 1. Record it as a capital purchase (or add it in **Accounting → Fixed assets**), then open it in the fixed asset
    register and tick **Under the VAT capital assets scheme**. The register suggests it when the cost and life
    qualify. Tick **A building** for 10 years.
-2. For a purchase, the VAT on the asset and the percentage recovered in the first year come from the purchase. For
-   an asset added by hand, enter both.
+2. Fiscenvo combines the VAT on all lines of the asset purchase and includes eligible bank payments
+   made in its first year. A building used equally for taxable and exempt supplies by input VAT starts
+   with 50% recovery. For an asset added by hand, enter both the input VAT and the first-year percentage.
 3. When the asset's use changes (for example a commercial building let as housing from year 3), add a **change of
    use** from that year.
 4. If you sell or dispose of it before the end, say how the sale is taxed: the remaining years count as that use,
@@ -2062,7 +2111,8 @@ them or uses them in production are reverse charged: you show no VAT, report the
 the VAT. This only applies when, before the date of supply, the buyer gave you its written declarations and you checked
 its TRN with the FTA's TRN verification tool. On the customer, under **VAT rules**, record **Tax registration number
 verified on** and the **Reverse charge declarations received** (the goods, the date, until when); attach the signed
-copies to the customer in Files. Metal scrap is declared for each supply: the invoice asks for the date its declarations
+copies to the customer in Files. The dates must be earlier than the supply day. When you change a customer’s
+TRN, save it and record fresh verification and declarations for that registration. Metal scrap is declared for each supply: the invoice asks for the date its declarations
 were received. Without them Fiscenvo refuses to issue the line (charge 5% instead), unless **Settings → Tax → Reverse
 charge sales without declarations** is set to flag them in the VAT return. Record the declarations you give your own
 suppliers on the supplier.
@@ -2098,7 +2148,13 @@ country of origin for the e-invoice.
 
 An error of a filed return that changes its tax by more than AED 10,000 (or moves supplies between emirates, or
 misreports zero-rated or exempt supplies) goes to the FTA as a voluntary disclosure within 20 business days of
-finding it. On the filed return choose **Prepare a voluntary disclosure**:
+finding it. The five-year limit runs from the end of the period reported, including the days a VAT
+group member reported separately. If the time has passed, check the original filing and any refund
+application before proceeding. The exception for an overclaimed refund requires an eligible application
+on which the FTA has yet to decide. Select the application on the saved draft and check the new deadline.
+If you are recording a disclosure already submitted, use its actual submission date.
+
+On the filed return choose **Prepare a voluntary disclosure**.
 
 1. Add a row for each box, with what it changes by (the net amount and its VAT; Excise: value and tax; Corporate
    Tax: income before the interest limit and loss relief), say why the return was wrong and when you found the error.
@@ -2146,12 +2202,18 @@ not charged the R&D credit a later return already lacked because of an earlier d
 
 Tax → **Disclosures** lists them all.
 
+When recovery uses the ratio of taxable to total supplies, fixed asset sales are excluded. A disposal recorded
+only in the register appears among the excluded amounts and leaves your other supplies unchanged.
+
 ### 6.14 VAT registration thresholds and deferred input VAT
 
-The **Tax** page compares your taxable supplies of the last 12 months with the VAT thresholds: above AED 375,000 a
+The **Tax** page compares your taxable supplies of the last 12 months, including zero-rated bank income less refunds,
+with the VAT thresholds: above AED 375,000 a
 company not registered must apply within 30 days, above AED 187,500 it may register voluntarily, and a registered
-company below AED 187,500 for 12 months applies to deregister within 20 business days. A notice and one email tell
-you when.
+company below AED 187,500 for 12 months applies to deregister within 20 business days. The forecast
+counts sales recorded for the next 30 days, including draft invoices. If a commitment such as a signed contract
+established the expectation earlier, record the date in the company's tax details. The registration deadline
+runs from the first trigger, even once the sale date passes.
 
 **Settings → Tax → Keep input VAT out of box 9 until the supplier and the supply are verified** (off by default)
 makes the VAT return wait for the supplier and supply checks of FTA Decision 13/2026: the input VAT of a purchase
@@ -2221,7 +2283,9 @@ seller's margin out of profit until the goods are resold outside the group.
 open **Settings → Tax & filing → Input VAT recovery** and, in the first step, add that year: the date it was passed,
 the amount and the Qualifying Registrant confirmation. For the next two years your e-commerce invoices are reported
 in the emirate of the delivery address, and each emirate's box shows e-commerce and other supplies separately. Check
-**E-commerce invoices without a UAE delivery emirate** before you approve.
+**E-commerce invoices without a UAE delivery emirate** before you approve. The VAT summary also uses the delivery
+emirate for sales in these reporting periods. For a correction or voluntary disclosure in boxes 1a to 1g, tick
+**E-commerce supply** for online sales. Enter in-store sales separately.
 
 **Stockpiling (EX203D) and sugar reports.** When an excise rate rises, open that month's excise return, add each
 product you held under **Stockpiling (EX203D)** with the excise tax already paid per unit, any units to exclude and
@@ -2368,7 +2432,14 @@ What the computation includes:
   taken back and a change of the group's setup are made only on the group as your screen shows it: changed meanwhile
   (in another tab, or the books moved the year's figures), the group and the year are shown again to check first. If a member's own
   return from before it joined is corrected by a disclosure, the group page says what it now brings in: update its
-  pre-grouping losses in the group's setup. **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
+  pre-grouping losses in the group's setup.
+
+  **Adding a subsidiary.** In the Tax Group setup, choose a company you own, enter the qualifying ownership
+  percentage and the first day of its FTA-approved membership. Include its unused pre-grouping losses.
+  Save these changes together. The new subsidiary enters the calculation from that period onward. Its
+  income cannot absorb the Tax Group’s earlier losses. Previously filed returns keep their original members.
+
+  **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
   common ownership, both returns open, at most what the first has left after its own use): both returns show it,
   and the receiver uses it after its own losses within 75% of its taxable income.
 
@@ -2446,12 +2517,18 @@ admin gets a complete file.
 
 1. Open **Tax → FTA Audit File (FAF)**.
 2. Choose the period: **From** and **To**. The period can be up to five years long.
-3. Choose **Check**. Fiscenvo builds the file and shows the validation summary. Nothing is downloaded
-   or recorded yet.
+3. Choose **Check**. Fiscenvo builds the file and shows the validation summary. A VAT file spanning
+   several returns uses each period’s recovery percentage. A partial period uses the percentage of its full
+   return. Changing the file type or dates clears the previous result.
 4. Read the summary and the warnings (8.4 and 8.5). Fix what needs fixing and check again.
 5. Choose **Download FAF**. The file is named `<TRN>_FAF_<from>_<to>.csv`.
 6. Choose **Download the seal (.seal)** and keep that small file with the FAF. The FAF stays exactly in the
    FTA's format; **Tax → Check a return file**, given both files, tells whether the FAF was changed.
+
+For goods that need digital tax stamps, link a range to the receipt it covered. Record its actual
+application day and track the batches through dispatch, receipt and sale. Selling the same released
+units uses no additional stamps. Separate units need their own coverage. To correct stockpiled goods
+on an approved Excise return, reopen the return and select the goods from the catalogue.
 
 A company registered for excise also has an **Excise Tax** tab in the same card. It produces the
 Excise FAF (Appendix 6 of the FTA document) the same way; see [FAF.md](../FAF.md#excise-tax-faf). The file is

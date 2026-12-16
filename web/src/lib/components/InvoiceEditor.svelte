@@ -14,6 +14,7 @@
 		DEBIT_REASONS,
 		CURRENCIES,
 		EINVOICE_EXCLUSIONS,
+		EMIRATES,
 		EXEMPTION_CODES,
 		INCOTERMS,
 		ITEM_TYPES,
@@ -304,7 +305,7 @@
 		try {
 			const list = await get<InvoiceSummary[]>(`/api/companies/${cid}/invoices?kind=invoice`);
 			others = list
-				.filter((x) => x.status === 'issued' && !x.debit_note && x.customer_id === inv.customer_id && x.currency === inv.currency && x.id !== inv.credit_note?.original_invoice_id)
+				.filter((x) => x.status === 'issued' && !x.debit_note && x.customer_id === inv.customer_id && x.currency === inv.currency && (x.principal_id || null) === (inv.principal_id || null) && x.id !== inv.credit_note?.original_invoice_id)
 				.map((x) => ({ id: x.id, number: x.number, issue_date: x.issue_date, total: x.total }));
 		} catch {
 			// The original invoice alone.
@@ -426,10 +427,11 @@
 	const supplied = $derived(inv.supply_date || inv.issue_date);
 	const rcMissing = (l: Line) =>
 		l.tax_category === 'AE' &&
-		l.rc_goods_type !== 'DL8.48.8.3' &&
-		!(buyer?.rc_declarations ?? []).some((d) => d.goods_types.includes(l.rc_goods_type ?? '') && d.received_on <= supplied && (!d.valid_until || supplied <= d.valid_until));
+		(l.rc_goods_type === 'DL8.48.8.3'
+			? !inv.rc_declared_on || inv.rc_declared_on >= supplied
+			: !(buyer?.rc_declarations ?? []).some((d) => d.goods_types.includes(l.rc_goods_type ?? '') && d.received_on < supplied && (!d.valid_until || supplied <= d.valid_until)));
 	const scrap = $derived(inv.lines.some((l) => l.tax_category === 'AE' && l.rc_goods_type === 'DL8.48.8.3'));
-	const unverified = $derived(inv.lines.some((l) => l.tax_category === 'AE') && !(buyer?.trn_verified_on && buyer.trn_verified_on <= supplied));
+	const unverified = $derived(inv.lines.some((l) => l.tax_category === 'AE') && !(buyer?.trn_verified_on && buyer.trn_verified_on < supplied));
 	const exporting = $derived(!selfBilled && (flags[7] || (!!buyer && buyer.address.country !== 'AE')));
 	const generalFlags = $derived(
 		TX_FLAGS.map((f, i) => ({ f, i })).filter(({ i }) => (selfBilled ? i === 3 || i === 4 : i !== MARGIN && i !== AGENT && i !== DEEMED))
@@ -527,8 +529,12 @@
 			customer_id: inv.customer_id ? null : 'required',
 			issue_date: isDate(inv.issue_date) ? null : 'invalid_date',
 			due_date: inv.due_date && !isDate(inv.due_date) ? 'invalid_date' : null,
-			supply_date:
-				inv.supply_date && (!isDate(inv.supply_date) || inv.supply_date >= inv.issue_date) ? 'invalid_date' : null,
+			supply_date: !inv.supply_date
+				? flags[3] && mode !== 'template' && !isDebit && !isCredit ? 'required' : null
+				: !isDate(inv.supply_date) || inv.supply_date > inv.issue_date
+					? 'invalid_date'
+					: flags[3] && ((inv.period_start && inv.supply_date < inv.period_start) || (inv.period_end && inv.supply_date > inv.period_end))
+						? 'out_of_range' : null,
 			currency: /^[A-Z]{3}$/.test(inv.currency) ? null : 'invalid',
 			exchange_rate: inv.currency !== 'AED' ? decimal(inv.exchange_rate, 6) : null,
 			period_start: (flags[3] || inv.billing_frequency) && !inv.period_start && mode !== 'template' ? 'required' : null,
@@ -549,6 +555,8 @@
 				inv.credit_note.reason_code !== 'VD' && !inv.credit_note.original_number?.trim() ? 'required' : null;
 		}
 		if (isDebit && inv.debit_note) {
+			const day = inv.debit_note.event_date;
+			e['debit_note.event_date'] = day && (!isDate(day) || day > inv.issue_date || day < (inv.debit_note.original_issue_date ?? '')) ? 'out_of_range' : null;
 			e['debit_note.original_number'] = inv.debit_note.original_number?.trim() ? null : 'required';
 			e['debit_note.original_issue_date'] = isDate(inv.debit_note.original_issue_date ?? '') ? null : 'invalid_date';
 		}
@@ -605,6 +613,7 @@
 			credit_note: isCredit && inv.credit_note
 				? {
 						...inv.credit_note,
+						previous_aed: inv.credit_note.original_invoice_id ? undefined : opt(decimalInput(inv.credit_note.previous_aed ?? '')),
 						original_number: opt(inv.credit_note.original_number),
 						original_issue_date: opt(inv.credit_note.original_issue_date),
 						reason: opt(inv.credit_note.reason),
@@ -613,7 +622,7 @@
 					}
 				: undefined,
 			debit_note: isDebit && inv.debit_note
-				? { ...inv.debit_note, original_number: opt(inv.debit_note.original_number), original_issue_date: opt(inv.debit_note.original_issue_date), reason: opt(inv.debit_note.reason) }
+				? { ...inv.debit_note, event_date: opt(inv.debit_note.event_date), original_number: opt(inv.debit_note.original_number), original_issue_date: opt(inv.debit_note.original_issue_date), reason: opt(inv.debit_note.reason) }
 				: undefined,
 			// A credit or debit note counts in the period of its own date (Decree-Law Art. 62(1), 63).
 			supply_date: isDebit || isCredit ? undefined : opt(inv.supply_date),
@@ -678,10 +687,11 @@
 			party_name: opt(d.party_name),
 			party_id: opt(d.party_id),
 			address: d.address ? normalizeAddress(d.address) : undefined,
+			emirate: !d.address && flags[6] ? d.emirate : undefined,
 			// A template's invoices are delivered on their own days.
 			date: mode === 'template' ? undefined : opt(d.date)
 		};
-		return out.party_name || out.party_id || out.address || out.date ? out : undefined;
+		return out.party_name || out.party_id || out.address || out.emirate || out.date ? out : undefined;
 	}
 
 	async function save(e: SubmitEvent) {
@@ -758,8 +768,8 @@
 				{#if !isCredit && mode !== 'template' && !flags[DEEMED]}
 					<Field id="inv-due" label={mode === 'quote' ? t('sq.valid_until') : mode === 'order' ? t('so.deliver_by') : t('ed.due_date')} type="date" bind:value={inv.due_date} error={errors.due_date} oninput={() => (dueAuto = false)} />
 				{/if}
-				{#if mode === 'invoice' && !isDebit && !isCredit}
-					<Field id="inv-supply" label={t('ed.supply_date')} type="date" bind:value={inv.supply_date} optional hint={t('ed.supply_hint')} error={errors.supply_date} />
+				{#if (mode === 'invoice' || (mode !== 'template' && flags[3])) && !isDebit && !isCredit}
+					<Field id="inv-supply" label={t('ed.supply_date')} type="date" bind:value={inv.supply_date} optional={!flags[3]} hint={flags[3] ? t('cs.summary_supply') : t('ed.supply_hint')} error={errors.supply_date} />
 				{/if}
 				<Field id="inv-currency" label={t('ed.currency')} bind:value={inv.currency} options={currencyOpts} error={errors.currency} />
 				{#if inv.currency !== 'AED'}
@@ -871,7 +881,7 @@
 						dir="ltr"
 						error={errors['credit_note.original_number']}
 					/>
-					<Field id="cn-date" label={t('cn.original_date')} type="date" bind:value={inv.credit_note.original_issue_date} readonly={!!inv.credit_note.original_invoice_id} optional error={errors['credit_note.original_issue_date']} />
+					<Field id="cn-date" label={t('cn.original_date')} type="date" bind:value={inv.credit_note.original_issue_date} readonly={!!inv.credit_note.original_invoice_id} optional={inv.credit_note.reason_code === 'VD'} error={errors['credit_note.original_issue_date']} />
 				</div>
 				<div class="grid c2">
 					<Field
@@ -883,6 +893,16 @@
 						hint={t('mnd.event_hint')}
 						error={errors['credit_note.event_date']}
 					/>
+					{#if !inv.credit_note.original_invoice_id && (inv.credit_note.reason_code !== 'VD' || inv.credit_note.original_number?.trim())}
+						<Field
+							id="cn-previous"
+							label={t('cn.previous_aed')}
+							bind:value={inv.credit_note.previous_aed}
+							inputmode="decimal"
+							hint={t('cn.previous_hint')}
+							error={errors['credit_note.previous_aed']}
+						/>
+					{/if}
 					<Field id="cn-text" label={t('cn.reason')} bind:value={inv.credit_note.reason} optional />
 				</div>
 				{#if others !== null && inv.credit_note.reason_code !== 'VD'}
@@ -916,6 +936,7 @@
 					<Field id="dn-number" label={t('dn.original_number')} bind:value={inv.debit_note.original_number} readonly={!!inv.debit_note.original_invoice_id} dir="ltr" error={errors['debit_note.original_number']} />
 					<Field id="dn-date" label={t('dn.original_date')} type="date" bind:value={inv.debit_note.original_issue_date} readonly={!!inv.debit_note.original_invoice_id} error={errors['debit_note.original_issue_date']} />
 				</div>
+				<Field id="dn-event" label={t('dn.discovery')} type="date" bind:value={inv.debit_note.event_date} optional hint={t('dn.discovery_hint')} error={errors['debit_note.event_date']} />
 				<Field id="dn-text" label={t('dn.reason')} bind:value={inv.debit_note.reason} optional />
 			</section>
 		{/if}
@@ -1003,7 +1024,7 @@
 							{#if line.tax_category === 'N'}
 								<div class="field">
 									<label for="l{i}-cost">{t('mg.purchase_price')}</label>
-									<input id="l{i}-cost" bind:value={line.purchase_price} inputmode="decimal" dir="ltr" placeholder="0.00" title={t('mg.purchase_hint')} aria-invalid={!!lineErr(i, 'purchase_price')} />
+									<input id="l{i}-cost" readonly={isCredit} bind:value={line.purchase_price} inputmode="decimal" dir="ltr" placeholder="0.00" title={t('mg.purchase_hint')} aria-invalid={!!lineErr(i, 'purchase_price')} />
 									{#if lineErr(i, 'purchase_price')}<span class="err">{tc('v', lineErr(i, 'purchase_price'))}</span>{/if}
 								</div>
 							{:else}
@@ -1350,6 +1371,12 @@
 						<p class="hint">{t('dv.hint')}</p>
 						<div class="grid c2">
 							<Field id="inv-dl" label={t('dv.choose')} bind:value={deliveryChoice} options={deliveryOpts} oninput={chooseDelivery} error={needsDelivery && !inv.delivery?.address ? errors['delivery.address.street'] : undefined} />
+							{#if flags[6] && consumerBuyer && !inv.delivery?.address}
+								<Field id="inv-dl-emirate" label={t('mkt.col.emirate')} optional
+									options={EMIRATES.map((e) => ({ value: e, label: tc('emirate', e) }))}
+									bind:value={() => inv.delivery?.emirate, (v) => (inv.delivery = { ...inv.delivery, emirate: v || undefined })}
+									error={errors['delivery.emirate']} />
+							{/if}
 							{#if inv.delivery && mode !== 'template'}
 								<Field id="inv-dl-date" label={t('dv.date')} type="date" bind:value={inv.delivery.date} optional error={errors['delivery.date']} />
 							{/if}
@@ -1385,7 +1412,7 @@
 		<div class="card totals stack tight" aria-live="polite">
 			{#if flags[MARGIN]}
 				<!-- The buyer sees only the total (Executive Regulation Art. 29(7)); the VAT on the margin is ours to pay. -->
-				<div class="row between small"><span class="muted">{t('mg.vat')}</span><span class="num">{money(totals.margin_vat, inv.currency)}</span></div>
+				<div class="row between small"><span class="muted">{t('mg.vat')}</span><span class="num">{isCredit || inv.lines.some((l) => l.margin_sources?.length) ? t('mg.on_issue') : money(totals.margin_vat, inv.currency)}</span></div>
 				<hr class="divider detail" style="margin: 4px 0" />
 				<div class="row between total"><span>{t('p.total_margin')}</span><span class="num">{money(totals.tax_inclusive, inv.currency)}</span></div>
 			{:else}
@@ -1419,7 +1446,7 @@
 				{/if}
 			{/if}
 			{#if inv.currency !== 'AED'}
-				<div class="row between small"><span class="muted">{t('tot.aed_vat')}</span><span class="num">{money(flags[MARGIN] ? totals.margin_vat_aed : totals.tax_total_aed)}</span></div>
+				<div class="row between small"><span class="muted">{t('tot.aed_vat')}</span><span class="num">{flags[MARGIN] && (isCredit || inv.lines.some((l) => l.margin_sources?.length)) ? t('mg.on_issue') : money(flags[MARGIN] ? totals.margin_vat_aed : totals.tax_total_aed)}</span></div>
 				<div class="row between small"><span class="muted">{t('tot.aed_total')}</span><span class="num">{money(totals.tax_inclusive_aed)}</span></div>
 			{/if}
 			<button type="submit" class="btn primary block" style="margin-top: 8px" disabled={busy}>{busy ? t('common.loading') : mode === 'quote' ? t('sq.save') : mode === 'order' ? t('so.save') : mode === 'template' ? t('common.save') : t('ed.save_draft')}</button>

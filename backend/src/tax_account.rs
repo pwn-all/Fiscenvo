@@ -1,11 +1,11 @@
 //! The company's account with the FTA (docs/TAX-FILING.md "FTA account"): what each filed return and each submitted
 //! voluntary disclosure assessed, the payments, the penalties the FTA charged, and the credits (excess recoverable tax)
-//! with the five years they can be used in.
+//! with their offset and refund deadlines.
 //!
 //! - A return or disclosure with tax payable is a liability due on its due date; one with a negative payable is a
 //!   credit. The FTA offsets credits against payable tax and penalties (Decree-Law 8/2017 Art. 74(2); Tax Procedures
 //!   Law Art. 9(3)), oldest credit first; what is neither refunded nor used within five years from the end of the
-//!   period it arose in lapses (Art. 74(3) as amended by Federal Decree-Law 16/2025, from 1 January 2026).
+//!   period it arose in normally lapses (Art. 74(3)), subject to the Tax Procedures Law exceptions below.
 //! - Late payment: 14% a year, charged monthly on the tax still unsettled, from the day after the due date and on the
 //!   same date of each month after it, a month without that date on the 1st of the next (Cabinet Decision 40/2017 Table 1
 //!   item 9 as amended by Cabinet Decision 129/2025 from 14 April 2026, with Cabinet Decision 49/2021; Corporate Tax:
@@ -54,10 +54,13 @@ fn monthly_rule_from(kind: &str) -> Date {
     if kind == "ct" { day(2023, Month::August, 1) } else { RULE_2026 }
 }
 
-/// The last day a credit that arose in the period ending `origin_end` can be used or refunded: five years on (Art.
-/// 74(3)); a period ending 29 February runs to 28 February.
+/// Normal offset deadline (VAT Art. 74(3)). A period ending 29 February runs to 28 February.
 pub fn expiry(origin_end: Date) -> Date {
-    let y = origin_end.year() + 5;
+    years_after(origin_end, 5)
+}
+
+fn years_after(origin_end: Date, years: i32) -> Date {
+    let y = origin_end.year() + years;
     Date::from_calendar_date(y, origin_end.month(), origin_end.day())
         .or_else(|_| Date::from_calendar_date(y, origin_end.month(), origin_end.month().length(y)))
         .unwrap_or(Date::MAX) // a date past the calendar (a crafted backup): never lapses
@@ -130,10 +133,13 @@ pub struct Entry {
     pub refund_id: Option<Uuid>,
     pub reference: Option<String>,
     pub bank_tx_id: Option<Uuid>,
+    #[serde(serialize_with = "ymd_opt")]
+    pub arose_on: Option<Date>,
+    pub authority_decision: bool,
 }
 
 const COLUMNS: &str = "id, kind, period_start, disclosure_id, entry, amount::text AS amount, on_date, due_on, origin_end, \
-                       refund_id, reference, bank_tx_id";
+                       refund_id, reference, bank_tx_id, arose_on, authority_decision";
 
 fn decode(r: &sqlx::postgres::PgRow) -> Entry {
     Entry {
@@ -149,6 +155,8 @@ fn decode(r: &sqlx::postgres::PgRow) -> Entry {
         refund_id: r.get("refund_id"),
         reference: r.get("reference"),
         bank_tx_id: r.get("bank_tx_id"),
+        arose_on: r.get("arose_on"),
+        authority_decision: r.get::<Option<bool>, _>("authority_decision").unwrap_or(false),
     }
 }
 
@@ -213,6 +221,8 @@ pub struct Lot {
     pub lapsed: Decimal,
     #[serde(serialize_with = "ymd")]
     pub expires_on: Date,
+    #[serde(serialize_with = "ymd")]
+    pub refund_by: Date,
     /// `available`, `expiring` (within 90 days), `lapsed` or `used`.
     pub state: &'static str,
     #[serde(skip)]
@@ -240,6 +250,19 @@ pub struct Refund {
     taken: Vec<(usize, Decimal)>,
 }
 
+impl Refund {
+    /// Tax Procedures Law Art. 46(6). The Art. 3(1) transitional application for a
+    /// lapsed credit has its own two-year cap (Federal Decree-Law 17/2025 Art. 3(2)).
+    pub(crate) fn disclosure_until(&self, end: Date) -> Date {
+        let until = self.decided_on.or(self.paid_on).and_then(Date::previous_day).unwrap_or(Date::MAX);
+        if (TRANSITION_START..=TRANSITION_END).contains(&self.submitted_on) && expiry(end) < self.submitted_on {
+            until.min(years_after(self.submitted_on, 2))
+        } else {
+            until
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Account {
     pub obligations: Vec<Obligation>,
@@ -258,10 +281,76 @@ fn ymd_opt<S: serde::Serializer>(d: &Option<Date>, s: S) -> Result<S::Ok, S::Err
     }
 }
 
+const TRANSITION_START: Date = time::macros::date!(2026 - 01 - 01);
+const TRANSITION_END: Date = time::macros::date!(2026 - 12 - 31);
+
+impl Lot {
+    fn new(e: &Entry, source: &'static str, amount: Decimal, origin_end: Date) -> Self {
+        // FDL 17/2025 Art. 3 extends both uses through 2026. A late credit under
+        // Tax Procedures Law Art. 38(3)-(4) extends the refund application only.
+        let normal = expiry(origin_end);
+        let expires_on = normal.max(TRANSITION_END);
+        // Recording a balance brought forward today does not restart its clock.
+        let arose = if source == "opening" { e.arose_on.unwrap_or(origin_end) } else { e.on_date };
+        let refund_by = if (normal - arose).whole_days() < 90 {
+            let extended = if e.authority_decision {
+                years_after(arose, 1)
+            } else {
+                arose.saturating_add(time::Duration::days(90))
+            };
+            expires_on.max(extended)
+        } else {
+            expires_on
+        };
+        Self {
+            id: e.id,
+            kind: e.kind.clone(),
+            source,
+            period_start: e.period_start,
+            origin_end,
+            amount,
+            offset: Decimal::ZERO,
+            refunded: Decimal::ZERO,
+            remaining: amount,
+            lapsed: Decimal::ZERO,
+            expires_on,
+            refund_by,
+            state: "available",
+            created: e.on_date,
+        }
+    }
+
+    fn eligible(&self, on: Date, refund: bool) -> bool {
+        let until = if on < TRANSITION_START {
+            expiry(self.origin_end)
+        } else if refund {
+            self.refund_by
+        } else {
+            self.expires_on
+        };
+        self.created <= on && on <= until
+    }
+}
+
 impl Account {
+    /// The application actually drew on this period's credit (including an opening balance).
+    pub(crate) fn refunds_for<'a>(&'a self, kind: &'a str, start: Date, end: Date) -> impl Iterator<Item = &'a Refund> {
+        self.refunds.iter().filter(move |r| {
+            r.kind == kind
+                && r.taken.iter().any(|(i, x)| {
+                    let lot = &self.lots[*i];
+                    *x > Decimal::ZERO && (lot.period_start == Some(start) || lot.origin_end == end)
+                })
+        })
+    }
+
     /// Credit of `kind` that can still be used on `on`.
     pub fn available(&self, kind: &str, on: Date) -> Decimal {
-        self.lots.iter().filter(|l| l.kind == kind && l.created <= on && on <= l.expires_on).map(|l| l.remaining).sum()
+        self.lots.iter().filter(|l| l.kind == kind && l.eligible(on, false)).map(|l| l.remaining).sum()
+    }
+
+    pub fn refundable(&self, kind: &str, on: Date) -> Decimal {
+        self.lots.iter().filter(|l| l.kind == kind && l.eligible(on, true)).map(|l| l.remaining).sum()
     }
 
     pub fn obligation(&self, kind: &str, period_start: Date) -> Option<&Obligation> {
@@ -272,7 +361,14 @@ impl Account {
 }
 
 /// Takes up to `want` from the credits of `kind` usable on `on`, oldest first: what each gave.
-fn take(lots: &mut [Lot], kind: &str, on: Date, mut want: Decimal) -> Vec<(usize, Decimal)> {
+fn take(
+    lots: &mut [Lot],
+    kind: &str,
+    on: Date,
+    mut want: Decimal,
+    refund: bool,
+    period: Option<Date>,
+) -> Vec<(usize, Decimal)> {
     let mut order: Vec<usize> = (0..lots.len()).collect();
     order.sort_by_key(|i| (lots[*i].origin_end, lots[*i].created, *i));
     let mut out = Vec::new();
@@ -281,7 +377,12 @@ fn take(lots: &mut [Lot], kind: &str, on: Date, mut want: Decimal) -> Vec<(usize
         if want <= Decimal::ZERO {
             break;
         }
-        if l.kind != kind || l.created > on || on > l.expires_on || l.remaining <= Decimal::ZERO {
+        if l.kind != kind || !l.eligible(on, refund) || l.remaining <= Decimal::ZERO {
+            continue;
+        }
+        // VAT201 Box 15 asks about this period's excess. A separate VAT311
+        // application without a period continues to draw the oldest credit.
+        if refund && period.is_some() && (l.source != "return" || l.period_start != period) {
             continue;
         }
         let x = l.remaining.min(want);
@@ -294,6 +395,13 @@ fn take(lots: &mut [Lot], kind: &str, on: Date, mut want: Decimal) -> Vec<(usize
 
 /// The account as the entries make it on `today`.
 pub fn compute(entries: &[Entry], today: Date) -> Account {
+    replay(entries, today).0
+}
+
+/// Replay every draw at its own date. Record the shortfall by entry so an edit
+/// can repair older inconsistent records without creating another shortfall.
+fn replay(entries: &[Entry], today: Date) -> (Account, BTreeMap<Uuid, Decimal>) {
+    let mut shortfalls = BTreeMap::new();
     let mut acc = Account::default();
     let mut index: HashMap<Uuid, usize> = HashMap::new();
     // Process by day; on one day credits and liabilities arise first, then the FTA offsets, then what people recorded.
@@ -301,8 +409,9 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
         "assessed" | "opening" => 0,
         "penalty" => 1,
         "payment" => 2,
-        "offset" | "refund_requested" => 3,
-        _ => 4,
+        // Preserve the entry order of same-day requests, decisions and
+        // offsets: a refusal releases credit only for subsequent draws.
+        _ => 3,
     };
     // A payment or a penalty dated before its return was marked filed here (paid first, or filed on EmaraTax before
     // it was recorded) counts from that filing, when the return is in the account; its own date still dates the
@@ -317,21 +426,6 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
     };
     let mut sorted: Vec<(Date, &Entry)> = entries.iter().map(|e| (day(e), e)).collect();
     sorted.sort_by_key(|(on, e)| (*on, rank(e)));
-    let new_lot = |e: &Entry, source: &'static str, amount: Decimal, origin_end: Date| Lot {
-        id: e.id,
-        kind: e.kind.clone(),
-        source,
-        period_start: e.period_start,
-        origin_end,
-        amount,
-        offset: Decimal::ZERO,
-        refunded: Decimal::ZERO,
-        remaining: amount,
-        lapsed: Decimal::ZERO,
-        expires_on: expiry(origin_end),
-        state: "available",
-        created: e.on_date,
-    };
     let owner = |acc: &Account, e: &Entry| {
         acc.obligations.iter().position(|o| {
             o.kind == e.kind
@@ -342,6 +436,11 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
         })
     };
     for (n, &(on, e)) in sorted.iter().enumerate() {
+        // VAT Art. 74(2)-(3): the FTA applies available credit to existing
+        // liabilities before an external offset or refund can reserve it.
+        if matches!(e.entry.as_str(), "offset" | "refund_requested") {
+            settle(&mut acc, on);
+        }
         let origin = e.origin_end.unwrap_or(e.on_date);
         match e.entry.as_str() {
             "assessed" if e.amount > Decimal::ZERO => acc.obligations.push(Obligation {
@@ -384,10 +483,10 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
                     settlements: Vec::new(),
                 });
                 if e.amount < Decimal::ZERO {
-                    acc.lots.push(new_lot(e, source, -e.amount, origin));
+                    acc.lots.push(Lot::new(e, source, -e.amount, origin));
                 }
             }
-            "opening" => acc.lots.push(new_lot(e, "opening", e.amount, origin)),
+            "opening" => acc.lots.push(Lot::new(e, "opening", e.amount, origin)),
             "penalty" => {
                 if let Some(i) = owner(&acc, e) {
                     acc.obligations[i].penalties += e.amount;
@@ -404,38 +503,45 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
                     // Tax paid above what is payable is excess recoverable tax (Art. 74(1)(b)).
                     if over > Decimal::ZERO {
                         let end = o.period_end;
-                        acc.lots.push(new_lot(e, "overpayment", over, end));
+                        acc.lots.push(Lot::new(e, "overpayment", over, end));
                     }
                 }
             }
-            "offset" => {
-                for (i, x) in take(&mut acc.lots, &e.kind, e.on_date, e.amount) {
-                    acc.lots[i].offset += x;
+            "offset" | "refund_requested" => {
+                let refund = e.entry == "refund_requested";
+                let taken = take(&mut acc.lots, &e.kind, e.on_date, e.amount, refund, e.period_start);
+                let covered: Decimal = taken.iter().map(|(_, x)| x).sum();
+                if covered < e.amount {
+                    shortfalls.insert(e.id, e.amount - covered);
                 }
-            }
-            "refund_requested" => {
-                let taken = take(&mut acc.lots, &e.kind, e.on_date, e.amount);
-                for (i, x) in &taken {
-                    acc.lots[*i].refunded += *x;
+                if !refund {
+                    for (i, x) in taken {
+                        acc.lots[i].offset += x;
+                    }
+                } else {
+                    for (i, x) in &taken {
+                        acc.lots[*i].refunded += *x;
+                    }
+                    index.insert(e.id, acc.refunds.len());
+                    acc.refunds.push(Refund {
+                        id: e.id,
+                        kind: e.kind.clone(),
+                        amount: e.amount,
+                        submitted_on: e.on_date,
+                        reference: e.reference.clone(),
+                        decided_on: None,
+                        approved: None,
+                        paid: Decimal::ZERO,
+                        paid_on: None,
+                        status: "submitted",
+                        taken,
+                    });
                 }
-                index.insert(e.id, acc.refunds.len());
-                acc.refunds.push(Refund {
-                    id: e.id,
-                    kind: e.kind.clone(),
-                    amount: e.amount,
-                    submitted_on: e.on_date,
-                    reference: e.reference.clone(),
-                    decided_on: None,
-                    approved: None,
-                    paid: Decimal::ZERO,
-                    paid_on: None,
-                    status: "submitted",
-                    taken,
-                });
             }
             "refund_decided" => {
                 let Some(r) = e.refund_id.and_then(|id| index.get(&id)).copied() else { continue };
-                let refused = (acc.refunds[r].amount - e.amount).max(Decimal::ZERO);
+                let reserved: Decimal = acc.refunds[r].taken.iter().map(|(_, x)| x).sum();
+                let refused = (reserved - e.amount).max(Decimal::ZERO);
                 (acc.refunds[r].decided_on, acc.refunds[r].approved) = (Some(e.on_date), Some(e.amount));
                 // What the FTA refused stays a credit on its own clock, from the last credit taken back.
                 let mut back = refused;
@@ -453,7 +559,7 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
             }
             _ => {}
         }
-        // The FTA offsets what is usable against what is owed, oldest liability first, once the day's entries are in.
+        // Also settle days without draws and credits restored by a refusal.
         if sorted.get(n + 1).is_none_or(|next| next.0 != on) {
             settle(&mut acc, on);
         }
@@ -487,15 +593,35 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
     for l in &mut acc.lots {
         (l.lapsed, l.state) = if l.remaining.is_zero() {
             (Decimal::ZERO, "used")
-        } else if today > l.expires_on {
+        } else if today > l.refund_by {
             (l.remaining, "lapsed")
-        } else if (l.expires_on - today).whole_days() <= 90 {
+        } else if (l.refund_by - today).whole_days() <= 90 {
             (Decimal::ZERO, "expiring")
         } else {
             (Decimal::ZERO, "available")
         };
     }
-    acc
+    (acc, shortfalls)
+}
+
+/// Even a backdated settlement or deletion can spend a later reservation. Validate
+/// the actual order stored by PostgreSQL before the transaction can commit.
+async fn check_draws(tx: &mut sqlx::PgConnection, company: Uuid, before: &[Entry], new_draw: bool) -> AppResult<()> {
+    if !new_draw && !before.iter().any(|e| matches!(e.entry.as_str(), "offset" | "refund_requested")) {
+        return Ok(());
+    }
+    let today = filings::today();
+    let gaps = replay(&load_tx(tx, company).await?, today).1;
+    if !gaps.is_empty() {
+        let old = replay(before, today).1;
+        if gaps.iter().any(|(id, gap)| *gap > old.get(id).copied().unwrap_or_default()) {
+            if new_draw {
+                return Err(AppError::field("amount", "above_available_credit"));
+            }
+            return Err(AppError::conflict("credit_in_use", "A refund or offset already needs this credit"));
+        }
+    }
+    Ok(())
 }
 
 /// The FTA's offsets on `on`: usable credits against liabilities of the same tax, the oldest due first.
@@ -505,7 +631,7 @@ fn settle(acc: &mut Account, on: Date) {
     owed.sort_by_key(|i| (acc.obligations[*i].due, *i));
     for i in owed {
         let (kind, want) = (acc.obligations[i].kind.clone(), acc.obligations[i].outstanding);
-        let taken = take(&mut acc.lots, &kind, on, want);
+        let taken = take(&mut acc.lots, &kind, on, want, false, None);
         for (lot, x) in taken {
             acc.lots[lot].offset += x;
             let o = &mut acc.obligations[i];
@@ -534,10 +660,13 @@ pub async fn assess_return(
     paid_on: Option<Date>,
     refund: bool,
 ) -> AppResult<()> {
+    lock_account(tx, ctx.id).await?;
     let id = Uuid::now_v7();
     let written = sqlx::query(
         "INSERT INTO tax_account_entries (id, company_id, kind, period_start, entry, amount, on_date, due_on, origin_end, created_by) \
-         VALUES ($1, $2, $3, $4, 'assessed', $5::numeric, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
+         VALUES ($1, $2, $3, $4, 'assessed', $5::numeric, $6, $7, \
+         COALESCE((SELECT reported_until FROM filings WHERE company_id=$2 AND kind=$3 AND period_start=$4), $8), $9) \
+         ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(ctx.id)
@@ -554,7 +683,7 @@ pub async fn assess_return(
     if written == 0 {
         return Ok(());
     }
-    let entries = load_tx(tx, ctx.id).await?;
+    let mut entries = load_tx(tx, ctx.id).await?;
     let acc = compute(&entries, filings::today());
     // A payment date still to come is no payment yet.
     if let (Some(on), Some(o)) = (paid_on.filter(|d| *d <= filings::today()), acc.obligation(kind, p.start)) {
@@ -562,12 +691,30 @@ pub async fn assess_return(
             insert(tx, ctx, &NewEntry::payment(kind, Some(p.start), None, o.outstanding, on)).await?;
         }
     }
-    // Box 15 "request a refund": the return asks for the credit it shows.
+    // Box 15 can reserve at most this return's excess left after offsets
+    // on filing day. Later liabilities must not reduce an earlier application.
     if refund && payable < Decimal::ZERO {
-        let mut e = NewEntry::payment(kind, Some(p.start), None, -round2(payable), filed_on);
-        e.entry = "refund_requested";
-        insert(tx, ctx, &e).await?;
+        let end = entries.partition_point(|e| e.on_date <= filed_on);
+        let at_filing = compute(&entries[..end], filed_on);
+        if let Some(lot) =
+            at_filing.lots.iter().find(|l| l.id == id && l.eligible(filed_on, true) && l.remaining > Decimal::ZERO)
+        {
+            let mut e = NewEntry::payment(kind, Some(p.start), None, lot.remaining, filed_on);
+            e.entry = "refund_requested";
+            insert(tx, ctx, &e).await?;
+        }
     }
+    entries.retain(|e| e.id != id);
+    check_draws(tx, ctx.id, &entries, false).await
+}
+
+/// The account is replayed as a whole. Serialize writers before any eligibility
+/// check, including deletes and writes from the bank, returns and disclosures.
+async fn lock_account(tx: &mut sqlx::PgConnection, company: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tax-account:{company}"))
+        .execute(&mut *tx)
+        .await?;
     Ok(())
 }
 
@@ -593,6 +740,8 @@ pub(crate) struct NewEntry<'a> {
     pub refund_id: Option<Uuid>,
     pub reference: Option<String>,
     pub bank_tx_id: Option<Uuid>,
+    pub arose_on: Option<Date>,
+    pub authority_decision: bool,
 }
 
 impl<'a> NewEntry<'a> {
@@ -615,15 +764,29 @@ impl<'a> NewEntry<'a> {
             refund_id: None,
             reference: None,
             bank_tx_id: None,
+            arose_on: None,
+            authority_decision: false,
         }
     }
 }
 
-pub(crate) async fn insert(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &NewEntry<'_>) -> AppResult<Uuid> {
+pub(crate) async fn assess_disclosure(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    e: &NewEntry<'_>,
+) -> AppResult<()> {
+    lock_account(tx, ctx.id).await?;
+    let before = load_tx(tx, ctx.id).await?;
+    insert(tx, ctx, e).await?;
+    check_draws(tx, ctx.id, &before, false).await
+}
+
+async fn insert(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &NewEntry<'_>) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO tax_account_entries (id, company_id, kind, period_start, disclosure_id, entry, amount, on_date, due_on, \
-         origin_end, refund_id, reference, bank_tx_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9, $10, $11, $12, $13, $14)",
+         origin_end, refund_id, reference, bank_tx_id, created_by, arose_on, authority_decision) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
     )
     .bind(id)
     .bind(ctx.id)
@@ -639,6 +802,8 @@ pub(crate) async fn insert(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &Ne
     .bind(&e.reference)
     .bind(e.bank_tx_id)
     .bind(ctx.auth.user_id)
+    .bind(e.arose_on)
+    .bind(e.authority_decision)
     .execute(&mut *tx)
     .await?;
     Ok(id)
@@ -662,12 +827,24 @@ pub(crate) async fn link_bank_line(
     line: Uuid,
     payment: Option<(&str, Date, Decimal, Date)>,
 ) -> AppResult<()> {
+    lock_account(tx, ctx.id).await?;
+    let linked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 AND bank_tx_id = $2)",
+    )
+    .bind(ctx.id)
+    .bind(line)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !linked && payment.is_none() {
+        return Ok(());
+    }
+    let before = load_tx(tx, ctx.id).await?;
     sqlx::query("DELETE FROM tax_account_entries WHERE company_id = $1 AND bank_tx_id = $2")
         .bind(ctx.id)
         .bind(line)
         .execute(&mut *tx)
         .await?;
-    let Some((kind, start, amount, on)) = payment else { return Ok(()) };
+    let Some((kind, start, amount, on)) = payment else { return check_draws(tx, ctx.id, &before, false).await };
     let tracked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
          AND entry = 'assessed' AND disclosure_id IS NULL)",
@@ -683,7 +860,7 @@ pub(crate) async fn link_bank_line(
     let mut e = NewEntry::payment(kind, Some(start), None, amount, on);
     e.bank_tx_id = Some(line);
     insert(tx, ctx, &e).await?;
-    Ok(())
+    check_draws(tx, ctx.id, &before, false).await
 }
 
 // ---------------------------------------------------------------------------
@@ -704,13 +881,14 @@ pub async fn account_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let today = filings::today();
     let acc = compute(&entries, today);
     let available: BTreeMap<&str, Decimal> = KINDS.iter().map(|k| (*k, acc.available(k, today))).collect();
+    let refundable: BTreeMap<&str, Decimal> = KINDS.iter().map(|k| (*k, acc.refundable(k, today))).collect();
     let outstanding: BTreeMap<&str, Decimal> = KINDS
         .iter()
         .map(|k| (*k, acc.obligations.iter().filter(|o| o.kind == *k).map(|o| o.outstanding).sum()))
         .collect();
     Ok(json!({
         "obligations": acc.obligations, "lots": acc.lots, "refunds": acc.refunds,
-        "entries": entries, "available": available, "outstanding": outstanding,
+        "entries": entries, "available": available, "refundable": refundable, "outstanding": outstanding,
     }))
 }
 
@@ -731,6 +909,8 @@ struct EntryIn {
     reference: Option<String>,
     /// `opening`: the last day of the period the credit arose in.
     origin_end: Option<String>,
+    arose_on: Option<String>,
+    authority_decision: bool,
     /// `payment` (money out) or `refund_paid` (money in): the bank line, categorised to the tax's payable account.
     bank_tx_id: Option<Uuid>,
 }
@@ -775,12 +955,18 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
     e.finish()?;
     let on = on.expect("validated");
     let mut tx = ctx.begin(&st.db).await?;
-    // One entry at a time per company: what is checked below (the credit available, a refund's decision) is read under
-    // the lock and written before it is released.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("tax-account:{}", ctx.id))
-        .execute(&mut *tx)
-        .await?;
+    // Same order as bank reset and categorisation: lock the line first,
+    // then the FTA account. Keep both until the payment is committed.
+    if let Some(line) = req.bank_tx_id {
+        if !matches!(req.entry.as_str(), "payment" | "refund_paid") {
+            return Err(AppError::field("bank_tx_id", "invalid"));
+        }
+        let amount = crate::bank::tax_line(&mut tx, &ctx, line, payable_account(&req.kind)).await?;
+        if (amount > Decimal::ZERO) != (req.entry == "refund_paid") || amount.abs() != round2(req.amount) {
+            return Err(AppError::field("bank_tx_id", "amount_mismatch"));
+        }
+    }
+    lock_account(&mut tx, ctx.id).await?;
     let entries = load_tx(&mut tx, ctx.id).await?;
     let acc = compute(&entries, on);
     let kind = req.kind.as_str();
@@ -821,13 +1007,19 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
             let Some(end) = origin.filter(|d| *d <= today) else {
                 return Err(AppError::field("origin_end", "required"));
             };
+            if let Some(arose) = req.arose_on.as_deref() {
+                let arose = v::parse_date(arose).ok_or_else(|| AppError::field("arose_on", "invalid_date"))?;
+                if arose > on {
+                    return Err(AppError::field("arose_on", "out_of_range"));
+                }
+                new.arose_on = Some(arose);
+            } else if req.authority_decision {
+                return Err(AppError::field("arose_on", "required"));
+            }
+            new.authority_decision = req.authority_decision;
             (new.origin_end, new.period_start) = (Some(end), start);
         }
-        "offset" | "refund_requested" => {
-            if req.amount > acc.available(kind, on) {
-                return Err(AppError::field("amount", "above_available_credit"));
-            }
-        }
+        "offset" | "refund_requested" => {} // check_draws replays the full sequence after inserting.
         _ => {
             let Some(r) = acc.refunds.iter().find(|r| Some(r.id) == req.refund_id && r.kind == kind) else {
                 return Err(AppError::field("refund_id", "invalid"));
@@ -853,14 +1045,6 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
         }
     }
     if let Some(line) = req.bank_tx_id {
-        let money_in = new.entry == "refund_paid";
-        if !matches!(new.entry, "payment" | "refund_paid") {
-            return Err(AppError::field("bank_tx_id", "invalid"));
-        }
-        let amount = crate::bank::tax_line(&st, &ctx, line, payable_account(kind)).await?;
-        if (amount > Decimal::ZERO) != money_in || amount.abs() != round2(req.amount) {
-            return Err(AppError::field("bank_tx_id", "amount_mismatch"));
-        }
         let linked: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE bank_tx_id = $1)")
                 .bind(line)
@@ -872,6 +1056,7 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
         new.bank_tx_id = Some(line);
     }
     let id = insert(&mut tx, &ctx, &new).await?;
+    check_draws(&mut tx, ctx.id, &entries, matches!(new.entry, "offset" | "refund_requested")).await?;
     ctx.audit_tx(
         &mut tx,
         "tax_account.entry_added",
@@ -892,6 +1077,7 @@ async fn remove(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let mut tx = ctx.begin(&st.db).await?;
+    lock_account(&mut tx, ctx.id).await?;
     let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
         "SELECT entry, bank_tx_id FROM tax_account_entries WHERE id = $1 AND company_id = $2 FOR UPDATE",
     )
@@ -913,11 +1099,13 @@ async fn remove(
     if answered {
         return Err(AppError::conflict("refund_answered", "Remove the refund's decision and payments first"));
     }
+    let before = load_tx(&mut tx, ctx.id).await?;
     sqlx::query("DELETE FROM tax_account_entries WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .execute(&mut *tx)
         .await?;
+    check_draws(&mut tx, ctx.id, &before, false).await?;
     ctx.audit_tx(&mut tx, "tax_account.entry_removed", json!({ "entry_id": id, "entry": entry })).await?;
     tx.commit().await?;
     Ok(Json(account_json(&st, &ctx).await?))
@@ -1015,8 +1203,8 @@ pub fn notices(acc: &Account, cid: Uuid, today: Date) -> Vec<Value> {
         );
     }
     for l in acc.lots.iter().filter(|l| l.state == "expiring") {
-        let days = (l.expires_on - today).whole_days();
-        out.push(json!({ "code": "tax_credit_lapses", "kind": l.kind, "date": l.expires_on.to_string(), "n": days,
+        let days = (l.refund_by - today).whole_days();
+        out.push(json!({ "code": "tax_credit_lapses", "kind": l.kind, "date": l.refund_by.to_string(), "n": days,
                          "tone": if days <= 30 { "danger" } else { "warn" }, "href": href,
                          "key": format!("tax_credit_lapses:{}", l.id), "period_end": l.origin_end.to_string() }));
     }
@@ -1054,7 +1242,7 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
             ));
         }
         for l in &acc.lots {
-            let days = (l.expires_on - today).whole_days();
+            let days = (l.refund_by - today).whole_days();
             let Some(stage) = [30, 90].into_iter().find(|t| (0..=*t).contains(&days)) else { continue };
             if l.state != "expiring" {
                 continue;
@@ -1064,26 +1252,24 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
                 key,
                 l.origin_end,
                 format!("lapse_{stage}:{}", l.id),
-                mail::credit_lapses(&l.kind, l.origin_end, l.expires_on, l.remaining),
+                mail::credit_lapses(&l.kind, l.origin_end, l.refund_by, l.remaining),
             ));
         }
         for (kind, start, stage, (subject, body)) in due {
-            let fresh = sqlx::query(
-                "INSERT INTO reminder_log (company_id, kind, period_start, stage) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            let link = format!("{}/c/{cid}/tax?tab=account", st.cfg.public_url);
+            if !mail::send_tax_reminder(
+                st,
+                cid,
+                &kind,
+                start,
+                &stage,
+                false,
+                (subject, format!("{body}\n{link}{}", mail::FOOTER)),
             )
-            .bind(cid)
-            .bind(&kind)
-            .bind(start)
-            .bind(&stage)
-            .execute(&st.db)
             .await?
-            .rows_affected()
-                == 1;
-            if !fresh {
+            {
                 continue;
             }
-            let link = format!("{}/c/{cid}/tax?tab=account", st.cfg.public_url);
-            mail::send_later(st, admins(&st.db, cid).await?, subject, format!("{body}\n{link}{}", mail::FOOTER));
             crate::audit(
                 &st.db,
                 Some(cid),
@@ -1097,16 +1283,6 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         }
     }
     Ok(sent)
-}
-
-/// Owners and admins: the people who pay the FTA and record what it decided.
-pub async fn admins(db: &PgPool, company: Uuid) -> AppResult<Vec<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND m.role IN ('owner', 'admin')",
-    )
-    .bind(company)
-    .fetch_all(db)
-    .await?)
 }
 
 /// The state of a filed return for the tax calendar: `None` when the return is not in the account (filed before it
@@ -1138,6 +1314,8 @@ mod tests {
             refund_id: None,
             reference: None,
             bank_tx_id: None,
+            arose_on: None,
+            authority_decision: false,
         }
     }
 

@@ -139,6 +139,7 @@ export type CompanyProfile = {
 	passport_country?: string;
 	licence_expiry?: string;
 	vat_registered: boolean;
+	vat_expected_on?: string;
 	trn?: string;
 	tin?: string;
 	ct_trn?: string;
@@ -290,7 +291,7 @@ export type PaymentTerms = { days: number; end_of_month: boolean };
 export type EinvoicingStatus = 'on_peppol' | 'not_onboarded' | 'not_subject';
 export const EINVOICING_STATUSES: EinvoicingStatus[] = ['on_peppol', 'not_onboarded', 'not_subject'];
 /** Deliver-to (IBG-13): who and where the goods go, and when they were delivered. */
-export type Delivery = { party_name?: string; party_id?: string; address?: Address; date?: string };
+export type Delivery = { emirate?: Emirate; party_name?: string; party_id?: string; address?: Address; date?: string };
 
 export type Line = {
 	description: string;
@@ -444,6 +445,7 @@ export type EinvoiceRecord = {
 
 export type CreditNoteInfo = {
 	original_invoice_id?: string;
+	previous_aed?: string;
 	original_number?: string;
 	original_issue_date?: string;
 	reason_code: CreditReason;
@@ -642,6 +644,7 @@ export type InvoiceSummary = {
 	einvoice_excluded?: string | null;
 	imported_cutover?: string | null;
 	overdue: boolean;
+	principal_id?: string | null;
 	debit_note?: boolean;
 	/** Our sale a customer raised for us under self-billing (never sent from here). */
 	raised_by_buyer?: boolean;
@@ -786,6 +789,7 @@ export type PurchaseLine = {
 	net_amount: string;
 	vat_amount: string;
 	treatment: ExpenseTreatment;
+	import_value?: string;
 	customs?: (typeof IMPORT_CUSTOMS)[number];
 	recoverable_percent: string;
 	attribution?: (typeof EXPENSE_ATTRIBUTIONS)[number];
@@ -849,6 +853,7 @@ export type ExpenseInput = {
 	permit_no?: string;
 	attribution?: (typeof EXPENSE_ATTRIBUTIONS)[number];
 	/** Imported goods only. */
+	import_value?: string;
 	customs?: (typeof IMPORT_CUSTOMS)[number];
 	/** Imported goods released from a customs suspension: books only the VAT. */
 	customs_release?: boolean;
@@ -865,6 +870,8 @@ export type ExpenseInput = {
 	employee_benefit?: EmployeeBenefit | null;
 	/** The day the tax invoice was received, when later than its date: input tax is recovered from then. */
 	received_on?: string | null;
+	/** Day of supply or customs clearance, when earlier than receipt. */
+	supply_date?: string | null;
 	/** A later day whose VAT return claims the input tax (the period after; later is flagged). */
 	vat_date?: string | null;
 	/** A bill to pay later: owed until payments settle it. */
@@ -1076,6 +1083,7 @@ export type CreditLot = {
 	remaining: string;
 	lapsed: string;
 	expires_on: string;
+	refund_by?: string;
 	state: 'available' | 'expiring' | 'lapsed' | 'used';
 };
 export type TaxRefund = {
@@ -1108,14 +1116,17 @@ export type TaxAccount = {
 	refunds: TaxRefund[];
 	entries: TaxEntry[];
 	available: Record<TaxKind, string>;
+	refundable?: Record<TaxKind, string>;
 	outstanding: Record<TaxKind, string>;
 };
 
 /** A voluntary disclosure (B095). */
 /** `company`: a Corporate Tax `losses_received` row's transferor (its line of return schedule 17.2). */
-export type DisclosureRow = { box: string; amount: string; vat: string; note: string; company?: string };
+export type DisclosureRow = { box: string; online?: boolean; amount: string; vat: string; note: string; company?: string };
 export type Disclosure = {
 	unsupported?: boolean;
+	reporting_start?: string;
+	reporting_end?: string;
 	id: string;
 	kind: TaxKind;
 	period_start: string;
@@ -1123,7 +1134,10 @@ export type Disclosure = {
 	return_due: string;
 	status: 'draft' | 'approved' | 'submitted';
 	aware_on: string;
-	deadline: string;
+	deadline: string | null;
+	last_submission: string | null;
+	refund_id: string | null;
+	refunds: { id: string; on_date: string; reference: string | null; decided_on: string | null }[];
 	submitted_on: string | null;
 	payment_due: string | null;
 	rows: DisclosureRow[];
@@ -1140,7 +1154,7 @@ export type Disclosure = {
 	before: Record<string, unknown>;
 	after: Record<string, unknown>;
 	difference: string;
-	route: 'required' | 'optional' | 'next_return';
+	route: 'required' | 'optional' | 'next_return' | 'time_barred';
 	/** `provisional`: the 2021 rule after an audit notice, estimated to the submission until the assessment day is known. */
 	penalty: { months: number; rate: string; rule: '2026' | '2021'; audit: boolean; amount: string; provisional: boolean };
 	/** The day the FTA's tax assessment was received after the audit notice (the 2021 rule's months run to it). */
@@ -1217,7 +1231,7 @@ export const CT_ADJUSTMENTS = [
 ] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
 
-export type VatCorrection = { period: string; box: string; amount: string; vat: string; note: string; found_on?: string };
+export type VatCorrection = { period: string; box: string; online?: boolean; amount: string; vat: string; note: string; found_on?: string };
 export type BoxFigure = { amount: string; vat: string };
 /** Box 7: a net amount and its VAT, with the customs declaration and the reason. */
 export type ImportAdjustment = BoxFigure & { reference?: string | null; note: string };

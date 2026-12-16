@@ -542,7 +542,15 @@ async fn build_for(
 
     // 2. Purchase listing: one line per purchase document line (RD Appendix 5 `LineNo`), by invoice date: the
     // supplier's date, whichever return claims it (`received_on`). An advance to a supplier is no purchase.
-    let mut expenses: Vec<_> = snap.expenses.iter().filter(|e| e.data.category != "supplier_advance").collect();
+    // List an RC line once, in the period of the import. Reconcile its input VAT on the recovery date.
+    let due: HashSet<_> = snap.liabilities.iter().map(|e| e.id).collect();
+    let claimed: HashSet<_> = snap.expenses.iter().map(|e| e.id).collect();
+    let mut expenses: Vec<_> = snap
+        .expenses
+        .iter()
+        .filter(|e| e.data.category != "supplier_advance")
+        .chain(snap.liabilities.iter().filter(|e| !claimed.contains(&e.id)))
+        .collect();
     expenses.sort_by(|a, b| (&a.data.date, &a.data.document_number).cmp(&(&b.data.date, &b.data.document_number)));
     let (mut p_net, mut p_vat, mut p_recoverable) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
     // The reverse charge listed (RC rows and corrections of boxes 3 and 6), against boxes 3 and 6.
@@ -552,6 +560,13 @@ async fn build_for(
     out += "PurcDataStart\r\n";
     for e in &expenses {
         for (n, d) in e.data.parts().iter().enumerate() {
+            if claimed.contains(&e.id) {
+                p_recoverable += d.totals().recoverable_vat_aed;
+            }
+            let listing = if d.self_assessed() { &due } else { &claimed };
+            if !listing.contains(&e.id) {
+                continue;
+            }
             listed.push(Listed {
                 listing: "PURC",
                 number: text(d.document_number.as_deref().unwrap_or(""), 50),
@@ -563,7 +578,7 @@ async fn build_for(
             let foreign = d.currency != "AED";
             let sign = if d.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
             (p_net, p_vat) = (p_net + t.net_aed, p_vat + t.vat_aed);
-            (p_recoverable, p_count) = (p_recoverable + t.recoverable_vat_aed, p_count + 1);
+            p_count += 1;
             if purchase_code(d) == "RC" {
                 rc_vat += t.vat_aed;
             }
@@ -635,7 +650,11 @@ async fn build_for(
             None => (t.lines[i].net_aed, t.lines[i].tax_aed),
             Some(k) => (round2(adjustment(k).0 * fx), round2(adjustment(k).1 * fx)),
         };
-        let mut cells: BTreeMap<usize, (Decimal, Decimal)> = BTreeMap::new();
+        let original = |i: usize| match i.checked_sub(n) {
+            None => (t.lines[i].net, t.lines[i].tax),
+            Some(k) => adjustment(k),
+        };
+        let mut cells = BTreeMap::new();
         for (category, idx) in &by_category {
             let (taxable, tax) = t
                 .breakdown
@@ -644,14 +663,15 @@ async fn build_for(
                 .fold((Decimal::ZERO, Decimal::ZERO), |(a, b), x| (a + x.taxable, b + x.tax));
             let nets = allocate(round2(taxable * fx), &idx.iter().map(|&i| estimate(i).0).collect::<Vec<_>>());
             let vats = allocate(round2(tax * fx), &idx.iter().map(|&i| estimate(i).1).collect::<Vec<_>>());
+            let fcy_nets = allocate(taxable, &idx.iter().map(|&i| original(i).0).collect::<Vec<_>>());
+            let fcy_vats = allocate(tax, &idx.iter().map(|&i| original(i).1).collect::<Vec<_>>());
             for (k, &i) in idx.iter().enumerate() {
-                cells.insert(i, (sign * nets[k], sign * vats[k]));
+                cells.insert(i, (sign * nets[k], sign * vats[k], sign * fcy_nets[k], sign * fcy_vats[k]));
             }
         }
         let mut extra: Vec<(Listed, String)> = Vec::new();
         for (k, a) in doc.input.adjustments.iter().enumerate() {
-            let (net, vat) = cells.get(&(n + k)).copied().unwrap_or_default();
-            let (fcy_net, fcy_vat) = adjustment(k);
+            let (net, vat, fcy_net, fcy_vat) = cells.get(&(n + k)).copied().unwrap_or_default();
             (s_net, s_vat, s_count) = (s_net + net, s_vat + vat, s_count + 1);
             if ["S", "Z", "E"].contains(&a.tax_category.as_str()) {
                 reported_net += net;
@@ -676,14 +696,13 @@ async fn build_for(
                     supply_code(&a.tax_category).into(),
                     String::new(),
                     if foreign { text(&doc.input.currency, 3) } else { "XXX".into() },
-                    money(if foreign { sign * fcy_net } else { Decimal::ZERO }),
-                    money(if foreign { sign * fcy_vat } else { Decimal::ZERO }),
+                    money(if foreign { fcy_net } else { Decimal::ZERO }),
+                    money(if foreign { fcy_vat } else { Decimal::ZERO }),
                 ]),
             ));
         }
         for (i, l) in doc.input.lines.iter().enumerate() {
-            let (mut net, mut vat) = cells.get(&i).copied().unwrap_or_default();
-            let (mut fcy_net, mut fcy_vat) = (sign * t.lines[i].net, sign * t.lines[i].tax);
+            let (mut net, mut vat, mut fcy_net, mut fcy_vat) = cells.get(&i).copied().unwrap_or_default();
             // The VAT on a margin-scheme line is on its margin, as in box 1 (selling price less that VAT).
             if l.tax_category == crate::calc::MARGIN {
                 (net, vat) = (net - sign * t.lines[i].margin_vat_aed, sign * t.lines[i].margin_vat_aed);
@@ -731,6 +750,7 @@ async fn build_for(
             reported_net += i.aed;
         }
         (s_net, s_count) = (s_net + i.aed, s_count + 1);
+        let foreign = i.currency != "AED";
         let id = i.id.to_string();
         let number = text(if i.reference.is_empty() { &id } else { &i.reference }, 50);
         listed.push(Listed { listing: "SUPP", number, line: i.part as usize, source: Some(i.id), invoice_line: None });
@@ -745,8 +765,8 @@ async fn build_for(
             money(Decimal::ZERO),
             code.into(),
             String::new(),
-            "XXX".into(),
-            money(Decimal::ZERO),
+            if foreign { text(&i.currency, 3) } else { "XXX".into() },
+            money(if foreign { i.amount } else { Decimal::ZERO }),
             money(Decimal::ZERO),
         ]);
     }
@@ -805,10 +825,13 @@ async fn build_for(
     let return_net = box_sum(&|b| output_box(b) || b == "4" || b == "5", "amount");
     let return_vat = box_sum(&output_box, "vat");
     let return_recoverable = box_sum(&|b| b == "9" || b == "10", "vat");
-    // Residual input tax is recovered per period, not per document (docs/TAX-FILING.md "Partial exemption").
-    let residual_recovered: Decimal =
-        snap.figures["recovery"]["recoverable"].as_str().and_then(|x| x.parse().ok()).unwrap_or_default();
-    p_recoverable += residual_recovered;
+    // Independently total the allocations the books use. The return side sums
+    // the boxes of each period. A cash-blocked bill's later release is an adjustment.
+    for e in snap.expenses.iter().filter(|e| !e.data.cash_blocked()) {
+        if let Some((a, b)) = snap.residual.recovered.get(&e.id) {
+            p_recoverable += *a + *b;
+        }
+    }
     let mut warnings = Vec::new();
     if payroll_hidden(st, ctx).await? {
         warnings.push("payroll_not_included");
@@ -834,7 +857,7 @@ async fn build_for(
     let basis = ledger::settings(st, ctx).await?.basis;
     let entered =
         filings::entered(&snap.figures, &corrections, basis, snap.members_adjustment, accrual_expenses.as_ref());
-    let vat_accounts = filings::vat_accounts((&accrual, &postings), (from, to), &ids, &snap.figures, entered);
+    let vat_accounts = filings::vat_accounts((&accrual, &postings, basis), (from, to), &ids, &snap.figures, entered);
     let file_errors = verify(&out);
     let file_ok = file_errors.is_empty();
     let supplies_ok = round2(reported_net) == round2(return_net) && round2(reported_vat) == round2(return_vat);
@@ -1089,7 +1112,8 @@ async fn master_files(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Que
             gl.entry(id).or_default().push(format!("T{:06}", n + 1));
         }
     }
-    let expenses: HashMap<Uuid, &crate::expenses::StoredExpense> = snap.expenses.iter().map(|e| (e.id, e)).collect();
+    let expenses: HashMap<Uuid, &crate::expenses::StoredExpense> =
+        snap.expenses.iter().chain(&snap.liabilities).map(|e| (e.id, e)).collect();
     let invoices: HashMap<Uuid, &invoices::Stored> = snap.invoices.iter().map(|s| (s.id, s)).collect();
     // Master rows by id (each party and product once), and each listing row's party and product.
     let (mut suppliers, mut customers, mut products) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
@@ -1432,14 +1456,40 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     // (Appendix 2 "Open stock balances when Excise law implemented"), in the periods holding those days.
     let registered = b.profile.registered_from.as_deref().and_then(v::parse_date);
     let paid = filings::paid_periods(st, ctx, "excise").await?;
-    let paid_on = |d: Date| paid.iter().find(|(s, e, _)| *s <= d && d <= *e).map(|(_, _, p)| *p);
+    // A transfer is one release on dispatch (Excise DL Art. 10, ER Art. 12).
+    // Both stock lines report its settlement, even if arrival was in a later period.
+    let payments: HashMap<_, _> = events
+        .iter()
+        .filter(|e| e.tax > Decimal::ZERO)
+        .filter_map(|e| {
+            let (_, _, day) = paid.iter().find(|(start, end, _)| *start <= e.date && e.date <= *end)?;
+            Some(((e.source_id, e.item_id), *day))
+        })
+        .collect();
     let mut sorted: Vec<&items::Item> = catalogue.iter().collect();
     sorted.sort_by(|a, b| a.data.name.cmp(&b.data.name));
     let (mut sf_count, mut stock_ok) = (0usize, true);
     out += "SFStart\r\n";
+    let mut products = HashSet::new();
     for item in sorted {
         let (Some(val), Some(x)) = (vals.get(&item.id), item.data.excise.as_ref()) else { continue };
-        let product = text(item.data.sku.as_deref().unwrap_or(&item.id.simple().to_string()), 20);
+        // Appendix 6 Stock File: a 20-character code at SKU level. Keep short SKUs;
+        // use the random end of the item id for long ones, independently of the period.
+        let sku = text(item.data.sku.as_deref().unwrap_or(""), 64);
+        let product = if sku.is_empty() || sku.chars().count() > 20 {
+            let prefix = if sku.is_empty() { "item" } else { &sku };
+            format!("{}-{:012x}", text(prefix, 7), item.id.as_u128() & 0xffff_ffff_ffff)
+        } else {
+            sku
+        };
+        // Exact duplicates, CSV sanitisation and even a generated code matching a real SKU
+        // must never merge two products into one opening balance.
+        if !products.insert(product.clone()) {
+            return Err(AppError::conflict(
+                "excise_product_code_collision",
+                "Give each excise product a distinct SKU of up to 20 characters for the stock file",
+            ));
+        }
         for l in &b.locations {
             let here: Vec<&items::Applied> =
                 val.history.iter().filter(|a| a.location_id == l.id && a.quantity != Decimal::ZERO).collect();
@@ -1490,8 +1540,6 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
                     out += &line(kind, details, "", day, None, "");
                 }
                 let tag = tags.get(&a.source_id).and_then(|m| m.excise.as_deref());
-                let taxed =
-                    events.iter().any(|e| e.source_id == a.source_id && e.item_id == item.id && e.tax > Decimal::ZERO);
                 let adjustment = if a.kind == items::EventKind::Adjustment {
                     tags.get(&a.source_id).and_then(|m| m.reason.clone()).unwrap_or_default()
                 } else {
@@ -1509,7 +1557,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
                     details,
                     numbers.get(&a.source_id).copied().unwrap_or(""),
                     a.date,
-                    if taxed { paid_on(a.date) } else { None },
+                    payments.get(&(a.source_id, item.id)).copied(),
                     &adjustment,
                 );
             }

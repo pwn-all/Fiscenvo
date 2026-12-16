@@ -2125,7 +2125,7 @@ async fn supplier_checks_before_input_tax() {
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let app = app(common::later_filings(AppState::new(db.clone(), test_config(url))));
     let (mut ceo, base, _) = bills_company(&app, "verify").await;
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
@@ -2258,7 +2258,7 @@ async fn supplier_checks_before_input_tax() {
     assert_eq!(flagged(&ret), expected, "{}", ret["checks"]);
     assert_eq!(ret["unverified_input_tax"], "525.00");
     assert_eq!(ret["changed_since_approval"], false, "recording checks is no change to the books");
-    let filed = json!({ "reference": "VAT-2026-Q4", "filed_at": today().to_string() });
+    let filed = json!({ "reference": "VAT-2026-Q4", "filed_at": "2027-01-01" });
     assert_eq!(ceo.ok("POST", &format!("{q4}/mark-filed"), Some(filed)).await["status"], "filed");
     // A check of 1 October 2026 covers purchases up to 30 September 2027, then the supplier needs another.
     let last_day = buy(&mut ceo, "Echo Trading", "100000000005003", "2027-09-30", "12000").await;

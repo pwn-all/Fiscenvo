@@ -61,6 +61,9 @@ export type ActionResult = { message?: string; link?: string; table?: Table };
 export type WidgetData = number | string | string[] | Table | { value: number | string; caption?: string };
 export type Widget = { install: string; plugin: string; widget: string; title: Label | string; data: WidgetData };
 export type Provider = { install: string; plugin: string; name: string; currencies: string[] };
+export type FilingPlugin = Omit<Provider, 'currencies'>;
+export const filingInstalled = (provider: string, plugins: FilingPlugin[]) =>
+	plugins.some((p) => `plugin:${p.install}` === provider);
 
 /** Catalogue groups in the order of docs/PLUGINS.md; unknown groups go last. */
 export const GROUPS = ['customers', 'sales', 'purchases', 'money', 'bank', 'accounting', 'tax', 'payroll', 'files', 'crm', 'messages', 'ai', 'automation', 'data', 'internet', 'interface', 'secrets'];

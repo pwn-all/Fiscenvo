@@ -115,6 +115,8 @@ signature is needed.
 
 - Amazon.ae (`A2VIGQ35RCS4UG`) only, in AED; one seller account per install.
 - Returns and refunds after delivery are not followed up (see above).
+- Amazon orders carry the e-commerce flag. The plugin cannot see the delivery emirate. When destination
+  reporting applies, automatic issue leaves a domestic standard-rated order in draft for you to enter it.
 - Every item is goods with one HS code; exports are not told apart (that needs the buyer's address, a
   restricted role).
 - The invoice date is the order's placing date, not its shipping date.
