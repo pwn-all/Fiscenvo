@@ -11,6 +11,29 @@ use fiscenvo::{AppState, app};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
+#[test]
+fn self_assessment_keeps_tax_apart_from_the_card_charge() {
+    use fiscenvo::claims::Receipt;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let read = |kind: &str, doc: &str| {
+        serde_json::from_value::<Receipt>(json!({"date":"2026-11-12","supplier_name":"Consultant",
+                "supplier_country":"GB","category":"software","currency":"USD","exchange_rate":"3.75",
+                "tax_exchange_rate":"3.6725","amount":"100","treatment":kind,"vat_document":doc}))
+        .unwrap()
+    };
+    for treatment in ["reverse_charge", "import_goods"] {
+        let r = read(treatment, "full");
+        let e = r.expense("EC-1", "Omar", true);
+        assert!(e.self_assessed());
+        assert_eq!(r.total_aed(), d("375"));
+        assert_eq!((e.totals().total_aed, e.totals().recoverable_vat_aed), (d("367.25"), d("18.36")));
+        assert!(!r.recoverable(false));
+        assert!(!Receipt { category: "entertainment".into(), ..r.clone() }.recoverable(true));
+        let unsupported = read(treatment, "none").expense("EC-1", "Omar", true).totals();
+        assert_eq!((unsupported.vat_aed, unsupported.recoverable_vat_aed), (d("18.36"), d("0")));
+    }
+}
+
 fn num(v: &Value) -> Decimal {
     v.as_str().map(|s| s.parse().unwrap()).unwrap_or_default()
 }

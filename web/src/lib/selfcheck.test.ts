@@ -743,6 +743,8 @@ test('expense claim: a scanned receipt becomes the total paid and a guessed tax 
 	assert.equal(fromScan({ supplier_name: 'Taxi', net_amount: '50' }).amount, '50.00');
 	assert.equal(fromScan({}).amount, undefined);
 	const abroad = fromScan({ supplier_name: 'SaaS Inc', net_amount: '100.00', vat_amount: '5.00', currency: 'USD', treatment: 'reverse_charge' });
+	assert.equal(abroad.treatment, 'reverse_charge');
+	assert.equal(fromScan({ treatment: 'import_goods', net_amount: '100' }).treatment, 'import_goods');
 	assert.deepEqual([abroad.amount, abroad.vat_amount, abroad.vat_document], ['100.00', '0.00', 'none'], 'self-assessed VAT is not what was paid');
 });
 

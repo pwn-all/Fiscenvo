@@ -1369,6 +1369,12 @@ always, admins above the amount, the owner never). Then:
 The **Documents** tab lists what waits, with **Approve** and **Reject** (a reason is required), and the bills held by
 their order's matching (5.5).
 
+**Expense claims.** Enter the amount paid to the supplier on each receipt. For standard-rated
+services imported by a VAT-registered business and taxable in the UAE, choose **Reverse charge
+on services**. The company accounts for 5% separately. Select recovery only if the company has
+kept the required documents and the purchase qualifies. Check the treatment and the employee's
+total before approving. If a claim changes, reopen it to check the resubmission.
+
 ### 5.5 Purchase orders
 
 1. Open **Purchases → Purchase orders** and choose **New purchase order**. Orders are numbered

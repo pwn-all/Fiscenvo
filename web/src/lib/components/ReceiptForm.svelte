@@ -5,6 +5,7 @@
 	import { ApiError, get, getBlob, post, put } from '#lib/api.ts';
 	import { errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { suggestVat } from '#lib/calc.ts';
 	import { today } from '#lib/format.ts';
 	import { clean, isDate, isDecimal, length, optTrn } from '#lib/validators.ts';
 	import { CURRENCIES, EXPENSE_CATEGORIES, type EmployeeBenefit } from '#lib/types.ts';
@@ -51,6 +52,7 @@
 		tax_exchange_rate: receipt?.tax_exchange_rate ?? '',
 		amount: receipt?.amount ?? '',
 		vat_amount: receipt?.vat_amount ?? '',
+		treatment: receipt?.treatment ?? '',
 		vat_document: receipt?.vat_document ?? 'none',
 		project_id: receipt?.project_id ?? '',
 		notes: receipt?.notes ?? ''
@@ -114,6 +116,7 @@
 	let moreOpen = $state(moreAtStart());
 	function apply(suggestion: Record<string, unknown>) {
 		const s = fromScan(suggestion);
+		x.treatment = s.treatment ?? '';
 		for (const [k, v] of Object.entries(s)) if (v) (x as Record<string, string>)[k] = v;
 		filled = Object.keys(s);
 		if (s.supplier_trn || (s.currency && s.currency !== 'AED')) moreOpen = true;
@@ -150,9 +153,9 @@
 			supplier_name: length(x.supplier_name, 1, 200),
 			supplier_trn: optTrn(x.supplier_trn.trim()),
 			amount: isDecimal(x.amount, 2) && Number(x.amount) > 0 ? null : 'invalid_decimal',
-			vat_amount: !x.vat_amount.trim() || (isDecimal(x.vat_amount, 2) && Number(x.vat_amount) <= Number(x.amount)) ? null : 'out_of_range',
+			vat_amount: !!x.treatment || !x.vat_amount.trim() || (isDecimal(x.vat_amount, 2) && Number(x.vat_amount) <= Number(x.amount)) ? null : 'out_of_range',
 			exchange_rate: x.currency !== 'AED' && !(isDecimal(x.exchange_rate, 6) && Number(x.exchange_rate) > 0) ? 'invalid_decimal' : null,
-			tax_exchange_rate: taxRate && x.tax_exchange_rate.trim() && !(isDecimal(x.tax_exchange_rate, 6) && Number(x.tax_exchange_rate) > 0) ? 'invalid_decimal' : null,
+			tax_exchange_rate: taxRate && (x.treatment || x.tax_exchange_rate.trim()) && !(isDecimal(x.tax_exchange_rate, 6) && Number(x.tax_exchange_rate) > 0) ? 'invalid_decimal' : null,
 			notes: length(x.notes, 0, 500, false)
 		});
 		if (Object.keys(errors).length) return;
@@ -163,7 +166,8 @@
 			document_number: opt(x.document_number),
 			exchange_rate: x.currency === 'AED' ? null : x.exchange_rate.trim(),
 			tax_exchange_rate: taxRate ? x.tax_exchange_rate.trim() || null : null,
-			vat_amount: x.vat_amount.trim() || '0',
+			treatment: (x.treatment || null) as ReceiptInput['treatment'],
+			vat_amount: x.treatment ? '0' : x.vat_amount.trim() || '0',
 			vat_document: x.vat_document as ReceiptInput['vat_document'],
 			project_id: x.project_id || null,
 			notes: opt(x.notes),
@@ -185,13 +189,23 @@
 		}
 	}
 
-	const docs = $derived(VAT_DOCUMENTS.map((d) => ({ value: d, label: t(`ecl.doc.${d}`), hint: t(`ecl.doc.${d}_hint`) })));
+	const treatments = $derived((['', 'reverse_charge', 'import_goods'] as const).map((value) => ({ value, label: t(`ecl.treatment.${value || 'receipt'}`) })));
+	const docs = $derived(x.treatment ? [
+		{ value: 'full', label: t(x.treatment === 'import_goods' ? 'ecl.evidence.import_goods' : 'ecl.evidence.full'), hint: t('ecl.evidence.hint') },
+		{ value: 'none', label: t('ecl.evidence.none') }
+	] : VAT_DOCUMENTS.map((d) => ({ value: d, label: t(`ecl.doc.${d}`), hint: t(`ecl.doc.${d}_hint`) })));
+	function chooseTreatment(value: string) {
+		if (x.treatment === value) return;
+		x.treatment = value;
+		x.vat_document = 'none';
+		if (value) moreOpen = true;
+	}
 	// An advance to a supplier is no expense an employee paid.
 	const categories = $derived(EXPENSE_CATEGORIES.filter((c) => c !== 'supplier_advance').map((c) => ({ value: c, label: tc('cat', c) })));
 	const currencies = CURRENCIES.map((c) => ({ value: c, label: c }));
 	const hl = (k: string) => filled.includes(k);
 	// Only a full tax invoice in another currency states an AED tax at its own rate (Art. 59(1)(k)).
-	const taxRate = $derived(x.currency !== 'AED' && x.vat_document === 'full');
+	const taxRate = $derived(x.currency !== 'AED' && (!!x.treatment || x.vat_document === 'full'));
 	const preview = $derived(pending?.type.startsWith('image/') ? pending.dataUrl : receipt?.file_type?.startsWith('image/') ? existingUrl : null);
 </script>
 
@@ -223,10 +237,20 @@
 		<div class="grid c2">
 			<div class:ai={hl('supplier_name')}><Field id="rc-merchant" label={t('ecl.r.merchant')} bind:value={x.supplier_name} error={errors.supplier_name} /></div>
 			<div class:ai={hl('date')}><Field id="rc-date" label={t('ecl.r.date')} type="date" bind:value={x.date} error={errors.date} /></div>
+			<div class="span2" class:ai={hl('treatment')}>
+				<Picker id="rc-treatment" label={t('ecl.treatment')} value={x.treatment} options={treatments} onchange={chooseTreatment} error={errors.treatment} disabled={readOnly} />
+			</div>
 			<div class:ai={hl('amount')}><Field id="rc-amount" label={t('ecl.r.amount')} bind:value={x.amount} inputmode="decimal" dir="ltr" error={errors.amount} /></div>
-			<div class:ai={hl('vat_amount')}><Field id="rc-vat" label={t('ecl.r.vat')} bind:value={x.vat_amount} inputmode="decimal" dir="ltr" hint={t('ecl.r.vat_hint')} error={errors.vat_amount} /></div>
+			{#if x.treatment}
+				<div class="small muted">
+					{t('ecl.self_vat', { vat: suggestVat(x.amount, x.treatment), cur: x.currency })}
+					{#if x.treatment === 'import_goods'}{t('ecl.goods_hint')}{/if}
+				</div>
+			{:else}
+				<div class:ai={hl('vat_amount')}><Field id="rc-vat" label={t('ecl.r.vat')} bind:value={x.vat_amount} inputmode="decimal" dir="ltr" hint={t('ecl.r.vat_hint')} error={errors.vat_amount} /></div>
+			{/if}
 			<div class="span2" class:ai={hl('vat_document')}>
-				<Picker id="rc-doc" label={t('ecl.r.document')} bind:value={x.vat_document} options={docs} disabled={readOnly} />
+				<Picker id="rc-doc" label={t('ecl.r.document')} bind:value={x.vat_document} options={docs} disabled={readOnly} error={errors.vat_document} />
 			</div>
 			<div class:ai={hl('category')}><Field id="rc-category" label={t('ecl.r.category')} bind:value={x.category} options={categories} error={errors.category} /></div>
 			{#if projects.length || x.project_id}
@@ -257,7 +281,7 @@
 				{#if x.currency !== 'AED'}
 					<Field id="rc-rate" label={t('ecl.r.rate')} bind:value={x.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ecl.r.rate_hint', { cur: x.currency })} error={errors.exchange_rate} />
 					{#if taxRate}
-						<Field id="rc-tax-rate" label={t('ecl.r.tax_rate')} bind:value={x.tax_exchange_rate} optional inputmode="decimal" dir="ltr" hint={t('ecl.r.tax_rate_hint')} error={errors.tax_exchange_rate} />
+						<Field id="rc-tax-rate" label={t(x.treatment ? 'ecl.tax_rate' : 'ecl.r.tax_rate')} bind:value={x.tax_exchange_rate} optional={!x.treatment} inputmode="decimal" dir="ltr" hint={x.treatment ? undefined : t('ecl.r.tax_rate_hint')} error={errors.tax_exchange_rate} />
 					{/if}
 				{/if}
 			</div>

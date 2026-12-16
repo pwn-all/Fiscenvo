@@ -71,6 +71,48 @@ async fn claim_exchange_difference_cannot_enter_a_closed_day() {
     assert_eq!(u.get(&path).await["status"], "submitted");
 }
 
+#[tokio::test]
+async fn reverse_charged_claim_keeps_the_receipt_total_and_both_vat_boxes() {
+    let Some(mut co) = Co::start("Fatima", profile("Falcon Services LLC", "فالكون للخدمات", TRN_LOGISTICS)).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    u.put(
+        &format!("{base}/tax-settings"),
+        json!({"vat_period_months":1,"vat_first_period_start":"2026-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let claim = u.post(&format!("{base}/claims"), json!({})).await;
+    let path = format!("{base}/claims/{}", id(&claim));
+    let receipt = json!({"date":"2026-11-12","supplier_name":"Consultant","supplier_country":"GB",
+        "category":"software","currency":"AED","amount":"1000","vat_amount":"0","vat_document":"full",
+        "treatment":"reverse_charge","document_number":"INV-1"});
+    let receipts = format!("{path}/receipts");
+    for (field, value) in [("treatment", "unknown"), ("vat_document", "simplified"), ("vat_amount", "5")] {
+        let mut bad = receipt.clone();
+        bad[field] = json!(value);
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &receipts, Some(bad)).await;
+        assert!(err["fields"][field].is_string());
+    }
+    let mut usd = receipt.clone();
+    usd["currency"] = json!("USD");
+    usd["exchange_rate"] = json!("3.75");
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &receipts, Some(usd)).await;
+    assert_eq!(err["fields"]["tax_exchange_rate"], "required");
+    u.post(&receipts, receipt).await;
+    let c = u.post(&format!("{path}/submit"), json!({})).await;
+    let approved = u.post(&format!("{path}/approve"), json!({"updated_at":c["updated_at"]})).await;
+    assert_eq!(d(&approved["total_aed"]), dec("1000"));
+    let t = check_books(u, &base, "2026-11-30", "Claim with imported services", Expect::default()).await;
+    assert_eq!(t.get("2210"), dec("-1000"));
+    let f = check_vat(u, &base, "2026-11-01", "2026-11-30", "Claim with imported services").await;
+    for b in ["3", "10"] {
+        assert_eq!((vat_box(&f, b).0, vat_box(&f, b).1), (dec("1000"), dec("50")));
+    }
+}
+
 fn line(desc: &str, qty: &str, price: &str, tax: &str) -> Value {
     let mut l = json!({ "description": desc, "item_type": "S", "quantity": qty, "unit_code": "C62", "unit_price": price,
                         "tax_category": tax });

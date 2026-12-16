@@ -80,6 +80,9 @@ pub struct Receipt {
     pub vat_amount: Decimal,
     /// One of `VAT_DOCUMENTS`.
     pub vat_document: String,
+    /// Explicit standard-rate self-assessment. Ordinary receipts keep their original treatment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub treatment: Option<String>,
     pub project_id: Option<Uuid>,
     /// What it was for.
     pub notes: Option<String>,
@@ -110,6 +113,7 @@ impl Default for Receipt {
             amount: Decimal::ZERO,
             vat_amount: Decimal::ZERO,
             vat_document: "none".into(),
+            treatment: None,
             project_id: None,
             notes: None,
             employee_benefit: None,
@@ -174,8 +178,29 @@ impl Receipt {
         if !VAT_DOCUMENTS.contains(&self.vat_document.as_str()) {
             e.add("vat_document", "invalid");
         }
+        if let Some(treatment) = &self.treatment {
+            if !matches!(treatment.as_str(), "reverse_charge" | "import_goods") {
+                e.add("treatment", "invalid");
+            }
+            if self.currency != "AED" && self.tax_exchange_rate.is_none() {
+                e.add("tax_exchange_rate", "required");
+            }
+            if !self.vat_amount.is_zero() {
+                e.add("vat_amount", "out_of_range");
+            }
+            if self.vat_document == "simplified" {
+                e.add("vat_document", "invalid");
+            }
+        }
         e.opt_text("notes", &self.notes, 500);
         e.finish()
+    }
+
+    fn check_registration(&self, registered: bool) -> AppResult<()> {
+        if self.treatment.is_some() && !registered {
+            return Err(AppError::field("treatment", "vat_registration_required"));
+        }
+        Ok(())
     }
 
     fn fx(&self) -> Decimal {
@@ -198,19 +223,26 @@ impl Receipt {
             let (b, on) = (self.employee_benefit.clone().unwrap_or_default(), v::parse_date(&self.date));
             on.is_some_and(|on| b.assess(on, None).is_ok())
         };
+        // VAT Decree-Law Art. 55(1)(a)(2)–(3): the retained import documents or service invoice
+        // support recovery, even when the foreign supplier has no UAE TRN.
+        let evidence = if self.treatment.is_some() {
+            self.vat_document == "full" && (self.currency == "AED" || self.tax_exchange_rate.is_some())
+        } else {
+            self.vat_amount > Decimal::ZERO
+                && self.supplier_country == "AE"
+                && self.supplier_trn.is_some()
+                && match self.vat_document.as_str() {
+                    "full" => self.currency == "AED" || self.tax_exchange_rate.is_some(),
+                    "simplified" => self.currency == "AED" && self.amount <= Decimal::from(SIMPLIFIED_MAX_AED),
+                    _ => false,
+                }
+        };
         registered
-            && self.vat_amount > Decimal::ZERO
-            && self.supplier_country == "AE"
-            && self.supplier_trn.is_some()
+            && evidence
             && match self.category.as_str() {
                 "entertainment" | "vehicles" => false,
                 "employee_benefits" => benefit_ok(),
                 _ => true,
-            }
-            && match self.vat_document.as_str() {
-                "full" => self.currency == "AED" || self.tax_exchange_rate.is_some(),
-                "simplified" => self.currency == "AED" && self.amount <= Decimal::from(SIMPLIFIED_MAX_AED),
-                _ => false,
             }
     }
 
@@ -218,9 +250,14 @@ impl Receipt {
     /// to them (2210) until reimbursed. VAT that cannot be recovered is part of the cost; a foreign
     /// seller's VAT is never UAE VAT, so it stays in the amount.
     pub fn expense(&self, number: &str, claimant: &str, registered: bool) -> ExpenseData {
-        let uae_vat = self.supplier_country == "AE" && self.vat_amount > Decimal::ZERO;
-        let (net, vat) =
-            if uae_vat { (self.amount - self.vat_amount, self.vat_amount) } else { (self.amount, Decimal::ZERO) };
+        let (net, vat, treatment) = if let Some(kind) = &self.treatment {
+            // Decree-Law Arts. 3, 30 and 48: the registrant accounts for this tax separately.
+            (self.amount, round2(self.amount * Decimal::new(5, 2)), kind.as_str())
+        } else if self.supplier_country == "AE" && self.vat_amount > Decimal::ZERO {
+            (self.amount - self.vat_amount, self.vat_amount, "standard")
+        } else {
+            (self.amount, Decimal::ZERO, "out_of_scope")
+        };
         let purpose = self.notes.as_deref().unwrap_or(&self.supplier_name);
         ExpenseData {
             date: self.date.clone(),
@@ -235,7 +272,7 @@ impl Receipt {
             exchange_rate: self.tax_exchange_rate.or(self.exchange_rate),
             net_amount: net,
             vat_amount: vat,
-            treatment: if uae_vat { "standard" } else { "out_of_scope" }.into(),
+            treatment: treatment.into(),
             recoverable_percent: if self.recoverable(registered) { Decimal::ONE_HUNDRED } else { Decimal::ZERO },
             notes: Some(format!("Expense claim {number} by {claimant}")),
             payment_method: Some("employee".into()),
@@ -596,6 +633,9 @@ struct ReceiptIn {
 async fn checked_receipt(st: &AppState, ctx: &CompanyCtx, mut r: Receipt) -> AppResult<Receipt> {
     r.normalize();
     r.validate()?;
+    if r.treatment.is_some() {
+        r.check_registration(registered(st, ctx).await?)?;
+    }
     // Active values only; none is required of the claimant (the purchase booked on approval checks them again).
     let mut e = Errors::default();
     crate::dimensions::check(&crate::dimensions::load(st, ctx).await?, &r.dims, "dims", None, &mut e);
@@ -832,6 +872,7 @@ async fn approve(
     let claimant = c.claimant_name.clone().unwrap_or_default();
     let mut booked = Vec::new();
     for r in &c.receipts {
+        r.data.check_registration(registered)?;
         let mut data = r.data.expense(&c.number, &claimant, registered);
         data.normalize();
         let date = data.validate()?;

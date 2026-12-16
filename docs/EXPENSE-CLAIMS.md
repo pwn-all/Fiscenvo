@@ -58,7 +58,7 @@ encrypted, with the receipt.
 | Kind of receipt (`vat_document`) | `full`, `simplified` or `none`; see [Input VAT](#input-vat) |
 | Category, project, notes ("what was it for?") | Optional, except the category |
 | Merchant TRN, receipt number, country, currency and exchange rate | Optional. Foreign currency needs the rate the card was charged at (`exchange_rate`): the employee is reimbursed at it |
-| Exchange rate on the tax invoice (`tax_exchange_rate`) | For a full tax invoice in another currency only: the rate the invoice states for its VAT in AED |
+| Exchange rate for VAT (`tax_exchange_rate`) | For a full tax invoice in another currency, enter the rate used for AED tax. For foreign-currency reverse charge, supply the UAE Central Bank rate on the supply date |
 | Paid in cash (`paid_in_cash`) | Banknotes, coins or any payment no bank can trace. The booked expense carries it: a supply of more than AED 100,000 paid in cash recovers no input VAT, and cash supplies count towards AED 1,000,000 in 12 months (MD 256/2026; [TAX-FILING.md](TAX-FILING.md#cash-payments)) |
 
 **Reading the receipt.** The receipt reader of the expense form and the document inbox does this:
@@ -69,12 +69,27 @@ encrypted, with the receipt.
   switched AI on (`POST /claims/extract`).
 
 The values read are suggestions, highlighted for the claimant to check. A receipt that shows the
-seller's TRN and VAT is assumed to be a simplified tax invoice. A foreign receipt (reverse charge or import)
-is claimed at what was paid, without VAT: that VAT is self-assessed, never paid to the seller.
+seller's TRN and VAT is assumed to be a simplified tax invoice. A scan marked for reverse charge carries that choice over for confirmation. The employee receives only the amount paid to the supplier.
+
+## Imported services and goods
+
+A UAE VAT registrant buying a taxable service from abroad for its business may have to account
+for VAT itself (VAT Decree-Law Arts. 30 and 48). Choose **Reverse charge on services** when the
+place of supply is the UAE and the standard rate applies. Check the place of supply first. A hotel
+stay abroad, for example, is an ordinary foreign receipt. For imported goods, use **Goods imported
+under reverse charge** only if VAT is deferred and the customs taxable amount equals what the
+employee paid. Use Purchases for separate customs adjustments or VAT paid at customs.
+
+The company accounts for 5% separately. For AED 1,000 in services the employee is owed AED 1,000
+and Box 3 includes AED 50 of output tax. Confirm that the company retains the supplier's invoice
+(and import documents for goods) and that the purchase qualifies in full to recover the tax in
+Box 10 (Arts. 54 and 55(1)(a)(2)–(3)). Otherwise the output tax still applies, with no automatic
+recovery. Category restrictions below still apply. An accountant can adjust partial recovery on
+the booked expense.
 
 ## Input VAT
 
-An approved receipt becomes an expense. Its VAT is recoverable input tax only when **all** of these hold.
+An approved receipt becomes an expense. VAT charged by the seller is recoverable only when **all** of these hold.
 Otherwise the VAT is part of the cost.
 
 1. The company is VAT registered (company profile).
@@ -228,6 +243,8 @@ All under `/api/companies/:cid/claims`. A claim not visible to the member answer
 type ReceiptInput = {
   date: string; supplier_name: string; supplier_trn?: string; supplier_country: string; // default "AE"
   document_number?: string; category: ExpenseCategory; currency: string; exchange_rate?: string; tax_exchange_rate?: string;
+  treatment?: "reverse_charge" | "import_goods" | null; // self-assessed, otherwise omit
+  // Self-assessment requires vat_amount = "0" and vat_document = "full" (evidence retained) or "none".
   amount: string;        // total paid, VAT included, > 0
   vat_amount: string;    // 0..amount
   vat_document: "full" | "simplified" | "none";
