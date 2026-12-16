@@ -712,7 +712,14 @@ test('i18n modules: no key redefines a core key or another module\'s', async () 
 	assert.deepEqual(clashes, []);
 });
 
-import { statement as portalStatement, type Entry } from './portal.ts';
+import { balances, statement as portalStatement, type Entry } from './portal.ts';
+
+test('portal balances keep overpayments as credit until refunded', () => {
+	const entry = (kind: Entry['kind'], amount: string, currency = 'AED'): Entry => ({ date: '2026-03-01', kind, number: 'X', currency, amount });
+	const entries = [entry('invoice', '500'), entry('payment', '-600'), entry('invoice', '50'), entry('invoice', '25', 'USD')];
+	assert.deepEqual(balances(entries), [{ currency: 'AED', amount: '-50.00' }, { currency: 'USD', amount: '25.00' }]);
+	assert.equal(balances([...entries, entry('refund', '100')])[0].amount, '50.00');
+});
 
 test('portal statement: opening before the period, running balance, closing, per currency', () => {
 	const e = (date: string, kind: Entry['kind'], amount: string, currency = 'AED'): Entry => ({ date, kind, number: 'X', currency, amount });

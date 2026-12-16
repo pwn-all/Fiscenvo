@@ -8,7 +8,7 @@
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
 	import { safeUrl } from '#lib/validators.ts';
-	import { answer, link, openPortal, pdfOf, PortalError, statement, type Link, type Portal, type PortalDoc, type PortalQuote } from '#lib/portal.ts';
+	import { answer, balances, link, openPortal, pdfOf, PortalError, statement, type Link, type Portal, type PortalDoc, type PortalQuote } from '#lib/portal.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import LangSwitch from '#lib/components/LangSwitch.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -38,20 +38,13 @@
 	const answered = (q: PortalQuote) => portal?.answers.find((a) => a.quote_id === q.id)?.decision;
 	const quoteState = (q: PortalQuote) => answered(q) ?? q.status;
 	const openQuotes = $derived(p ? p.quotes.filter((q) => quoteState(q) === 'sent').length : 0);
-	// What is still owed per currency: open invoices less the credit left on credit notes.
-	const owed = $derived(
-		p
-			? [...new Set(p.documents.map((d) => d.currency))].sort().map((c) => {
-					const docs = p.documents.filter((d) => d.currency === c);
-					return { currency: c, amount: sumAmounts(docs.map((d) => (d.kind === 'credit_note' ? `-${d.due}` : d.due))) };
-				})
-			: []
-	);
-	const overdue = $derived(p ? p.documents.filter((d) => d.overdue).length : 0);
+	const owed = $derived(balances(p?.statement ?? []));
+	const balance = (d: PortalDoc) => owed.find((o) => o.currency === d.currency)?.amount ?? '0.00';
+	const overdue = $derived(p ? p.documents.filter((d) => d.overdue && Number(balance(d)) > 0).length : 0);
 	const statements = $derived(p ? statement(p.statement, from, to) : []);
 	// The statement's figures without their currency, which its column heads name: both columns fit a phone.
 	const fig = (v: string) => Number(v).toLocaleString(intlLocale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-	const payable = (d: PortalDoc) => d.kind === 'invoice' && !!d.pay_url && Number(d.due) > 0;
+	const payable = (d: PortalDoc) => d.kind === 'invoice' && !!d.pay_url && Number(d.due) > 0 && !sumAmounts([balance(d), `-${d.due}`]).startsWith('-');
 
 	function badge(d: PortalDoc): [string, string] {
 		if (d.kind === 'credit_note') return [Number(d.due) > 0 ? 'info' : '', t(Number(d.due) > 0 ? 'portal.credit_left' : 'portal.settled')];
