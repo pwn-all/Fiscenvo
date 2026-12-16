@@ -1644,6 +1644,29 @@ fn bill_cash_money(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
     out
 }
 
+/// Cash timing of a purchase's share of a VAT adjustment. Use the same cleared payments,
+/// running fractions and final rounding as the original input VAT in `cash_bill`.
+pub(crate) fn cash_vat_shares(e: &StoredExpense, amount: Decimal) -> Vec<(Date, Decimal)> {
+    let gross = e.data.totals().total_aed.abs();
+    if !e.is_bill() || gross.is_zero() {
+        let day = if e.data.payment_method.as_deref() == Some("employee") {
+            e.data.paid_at.as_deref().and_then(v::parse_date)
+        } else {
+            e.data.paid_date()
+        };
+        return day.into_iter().map(|d| (d, amount)).collect();
+    }
+    let (mut paid, mut booked) = (Decimal::ZERO, Decimal::ZERO);
+    bill_cash_money(e, gross)
+        .into_iter()
+        .map(|m| {
+            paid += m.aed;
+            let through = if paid >= gross { amount } else { round2(amount * paid / gross) };
+            (m.day, through - std::mem::replace(&mut booked, through))
+        })
+        .collect()
+}
+
 /// A bill's payment entry (Dr payables, Cr the account it left), a returned cheque's the other way round, and for a
 /// cheque the bank paid, its clearing on that day (Dr the issued cheques' account, Cr the bank).
 fn bill_payment_entries(e: &StoredExpense, m: &BillMoney, memo: &str, currency: &str) -> Vec<Posting> {
@@ -2899,7 +2922,10 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
             cal,
             &docs,
             crate::filings::today(),
-            &capitalised,
+            match basis {
+                Basis::Accrual => crate::recovery::PostingBasis::Accrual(&capitalised),
+                Basis::Cash => crate::recovery::PostingBasis::Cash(src.rules_from.unwrap_or(Date::MIN)),
+            },
             &src.residual,
             src.group,
         ));

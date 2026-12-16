@@ -200,6 +200,9 @@ the years left after a sale ([TAX-FILING.md](TAX-FILING.md#capital-assets-scheme
 These entries (source `vat_recovery`, SourceType `General Journal` in the FAF) are derived from the
 purchases, invoices and VAT calendar like every other posting, on both bases, and use the same figures as
 the VAT return; without a VAT calendar they are not made and residual VAT stays in 1300.
+On the cash basis each purchase's share of the adjustment moves only as it is paid, on the later
+of the adjustment date and the payment date. A cheque counts when cleared. The VAT return keeps
+the allocation for the original VAT period (Executive Regulation Art. 55).
 
 ## Exchange differences
 

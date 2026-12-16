@@ -1397,7 +1397,13 @@ pub fn for_return(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: D
 /// to 7260 (a cost); once a tax year has ended, its wash-up and actual-use adjustments, and the capital assets scheme
 /// adjustments, on the day they are reported on (`reported_on`).
 pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<Posting> {
-    postings_net_of_assets(s, cal, docs, today, &Default::default(), &Default::default(), false)
+    postings_net_of_assets(s, cal, docs, today, PostingBasis::Accrual(&BTreeMap::new()), &Default::default(), false)
+}
+
+pub(crate) enum PostingBasis<'a> {
+    Accrual(&'a BTreeMap<Date, Decimal>),
+    /// Apply payment timing from this date, keeping any previously closed periods unchanged.
+    Cash(Date),
 }
 
 /// Accrual books already credited 1300 with the capital purchases' share at acquisition (IAS 16.16(a)). `residual`
@@ -1410,7 +1416,7 @@ pub(crate) fn postings_net_of_assets(
     cal: &Calendar,
     docs: &Docs,
     today: Date,
-    capitalised: &std::collections::BTreeMap<Date, Decimal>,
+    basis: PostingBasis<'_>,
     residual: &Residual,
     group: bool,
 ) -> Vec<Posting> {
@@ -1440,18 +1446,49 @@ pub(crate) fn postings_net_of_assets(
     // period's first day's.
     let years: BTreeSet<(Date, Date)> = points.iter().map(|d| tax_year(s, cal, *d)).collect();
     let mut out = Vec::new();
+    // The return keeps its full allocation (ER Art. 55). Cash books only hold input VAT as paid
+    // (MD 114/2023 Art. 1), so each cost can move out of 1300 no earlier than its payment.
+    let cash = |day: Date| matches!(basis, PostingBasis::Cash(from) if day >= from);
+    let purchases: BTreeMap<_, _> = docs.expenses.iter().map(|e| (e.id, e)).collect();
+    let mut timed = BTreeMap::<(Date, String), Decimal>::new();
+    let mut allocate = |id: Uuid, on: Date, memo: &str, amount: Decimal| {
+        if amount.is_zero() {
+            return;
+        }
+        if cash(on)
+            && let Some(e) = purchases.get(&id)
+        {
+            for (day, part) in crate::ledger::cash_vat_shares(e, amount) {
+                *timed.entry((day.max(on), memo.to_owned())).or_default() += part;
+            }
+        } else {
+            *timed.entry((on, memo.to_owned())).or_default() += amount;
+        }
+    };
     for start in starts {
         let p = filings::vat_period(cal, start);
         let a = period(s, cal, docs, p.start, p.end);
         let ours = group || docs.expenses(p.start, p.end).any(|e| residual.pooled.contains(&e.id));
         let pooled = ours.then(|| residual.not_recovered(docs.expenses(p.start, p.end))).flatten();
-        let lost = pooled.unwrap_or_else(|| a.not_recoverable()) - capitalised.get(&p.end).copied().unwrap_or_default();
-        if !lost.is_zero() {
-            let memo = match pooled {
-                Some(_) => "Residual input VAT not recovered (VAT group)".to_string(),
-                None => format!("Residual input VAT not recovered ({}%)", a.percent),
-            };
-            out.push(entry(p.end, memo, lost));
+        let memo = match pooled {
+            Some(_) => "Residual input VAT not recovered (VAT group)".to_string(),
+            None => format!("Residual input VAT not recovered ({}%)", a.percent),
+        };
+        if cash(p.end) {
+            for e in docs.expenses(p.start, p.end) {
+                // Includes the exact running rounding and the approved group allocation, when present.
+                if let Some(lost) = residual.not_recovered(std::iter::once(e)) {
+                    allocate(e.id, p.end, &memo, lost);
+                }
+            }
+        } else {
+            let mut lost = pooled.unwrap_or_else(|| a.not_recoverable());
+            if let PostingBasis::Accrual(capitalised) = basis {
+                lost -= capitalised.get(&p.end).copied().unwrap_or_default();
+            }
+            if !lost.is_zero() {
+                out.push(entry(p.end, memo, lost));
+            }
         }
     }
     // A year whose wash-up a VAT group's approved return reports (its day is in the group's periods, `windows`) is the
@@ -1468,38 +1505,53 @@ pub(crate) fn postings_net_of_assets(
             continue;
         }
         let Some(w) = annual(s, cal, docs, y) else { continue };
-        if !w.adjustment.is_zero() {
-            out.push(entry(on, format!("Input VAT annual adjustment, tax year to {}", y.1), -w.adjustment));
-        }
-        if let Some(a) = w.actual_use.as_ref().filter(|a| !a.adjustment.is_zero()) {
-            out.push(entry(on, format!("Input VAT actual-use adjustment, tax year to {}", y.1), -a.adjustment));
+        let annual_memo = format!("Input VAT annual adjustment, tax year to {}", y.1);
+        if cash(on) {
+            for (id, share) in purchase_shares(s, cal, docs, y, &w) {
+                allocate(id, on, &annual_memo, -share);
+            }
+        } else {
+            if !w.adjustment.is_zero() {
+                out.push(entry(on, annual_memo, -w.adjustment));
+            }
+            if let Some(a) = w.actual_use.as_ref().filter(|a| !a.adjustment.is_zero()) {
+                out.push(entry(on, format!("Input VAT actual-use adjustment, tax year to {}", y.1), -a.adjustment));
+            }
         }
         // The shares deferred until verified, back to the cost until their purchases are released.
-        for (_, until, amount) in deferred_shares(s, cal, docs, y, &w) {
-            out.push(entry(
-                on,
-                format!("Input VAT annual adjustment deferred until verified, tax year to {}", y.1),
-                amount,
-            ));
+        for (id, until, amount) in deferred_shares(s, cal, docs, y, &w) {
+            let memo = format!("Input VAT annual adjustment deferred until verified, tax year to {}", y.1);
+            if cash(on) {
+                allocate(id, on, &memo, amount);
+            } else {
+                out.push(entry(on, memo, amount));
+            }
             if let Some(day) = until.filter(|d| *d <= today) {
                 let memo = format!("Input VAT annual adjustment released on verification, tax year to {}", y.1);
-                out.push(entry(day, memo, -amount));
+                if cash(day) {
+                    allocate(id, day, &memo, -amount);
+                } else {
+                    out.push(entry(day, memo, -amount));
+                }
             }
         }
     }
     for (on, c) in capital_adjustments(s, cal, docs, |on| on <= today && !pooled(on)) {
         if !c.adjustment.is_zero() {
             let memo = format!("Capital assets scheme, {}: year {} of {}", c.name, c.year, c.intervals);
-            out.push(entry(on, memo, -c.adjustment));
+            if cash(on) {
+                allocate(c.asset_id, on, &memo, -c.adjustment);
+            } else {
+                out.push(entry(on, memo, -c.adjustment));
+            }
         }
     }
     let mine: BTreeSet<Uuid> = docs.expenses.iter().map(|e| e.id).chain(docs.capital.iter().map(|c| c.id)).collect();
-    let mut shares: BTreeMap<(Date, &str), Decimal> = BTreeMap::new();
     for a in residual.adjustments.iter().filter(|a| a.on <= today && mine.contains(&a.id)) {
-        *shares.entry((a.on, a.memo.as_str())).or_default() += a.amount;
+        allocate(a.id, a.on, &a.memo, -a.amount);
     }
-    for ((on, memo), amount) in shares.into_iter().filter(|x| !x.1.is_zero()) {
-        out.push(entry(on, memo.to_string(), -amount));
+    for ((on, memo), amount) in timed.into_iter().filter(|x| !x.1.is_zero()) {
+        out.push(entry(on, memo, amount));
     }
     out
 }
@@ -2626,7 +2678,15 @@ mod tests {
         let (start, end) = (day("2027-04-01"), day("2027-06-30"));
         let shared = group_adjustments(&Settings { as_group: true, ..s.clone() }, &q, &docs, start, end);
         let annual = |r: &Residual| -> Vec<(Date, Decimal)> {
-            let books = postings_net_of_assets(&s, &q, &docs, day("2027-12-31"), &Default::default(), r, false);
+            let books = postings_net_of_assets(
+                &s,
+                &q,
+                &docs,
+                day("2027-12-31"),
+                PostingBasis::Accrual(&BTreeMap::new()),
+                r,
+                false,
+            );
             let input = |p: &Posting| -> Decimal {
                 p.lines.iter().filter(|l| l.account == acct::VAT_INPUT).map(|l| l.debit - l.credit).sum()
             };
@@ -2661,7 +2721,7 @@ mod tests {
             &q,
             &docs,
             day("2027-12-31"),
-            &Default::default(),
+            PostingBasis::Accrual(&BTreeMap::new()),
             &Residual::default(),
             false,
         );
@@ -2710,7 +2770,7 @@ mod tests {
             &q,
             &docs_of(&[], &mine, std::slice::from_ref(&tower)),
             day("2027-12-31"),
-            &Default::default(),
+            PostingBasis::Accrual(&BTreeMap::new()),
             &r,
             false,
         );
