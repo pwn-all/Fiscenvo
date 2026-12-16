@@ -124,7 +124,7 @@ export const SYNONYMS = {
 		rate: ['exchangerate', 'rate', 'fxrate'],
 		total: ['total', 'invoicetotal', 'billtotal', 'amount', 'totalamount', 'gross'],
 		open: ['balance', 'balancedue', 'amountdue', 'open', 'openamount', 'outstanding', 'outstandingamount', 'due_amount', 'dueamount'],
-		credit: ['type', 'documenttype', 'credit', 'iscredit']
+		credit: ['iscredit', 'iscreditnote', 'creditnote', 'documenttype', 'type', 'credit']
 	}
 } as const;
 
@@ -701,7 +701,7 @@ export type OpeningRow = {
 	rate?: string;
 	total?: string;
 	open: string;
-	credit: boolean;
+	credit: boolean | null;
 };
 
 export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat): OpeningRow {
@@ -710,7 +710,8 @@ export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat): Open
 	const balance = get('open') || get('total');
 	const open = amount(balance) ?? (balance ? INVALID_CELL : '');
 	const total = amount(get('total'));
-	const credit = /credit|^cn$|return/i.test(get('credit')) || open.startsWith('-');
+	const kind = documentKind(get('credit'));
+	const credit = kind === null ? null : kind === 'credit' || open.startsWith('-');
 	const abs = (x: string | null) => (x && x.startsWith('-') ? x.slice(1) : (x ?? undefined));
 	return {
 		number: get('number'),

@@ -1161,7 +1161,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   on that date (section 2 of [MIGRATION.md](../MIGRATION.md#open-items-from-a-spreadsheet)): they stay out of VAT
   returns and e-invoicing and later payments clear them. For an imported purchase you can change the
   notes or due date. Use an adjusting entry to correct its opening amount and reconcile it to the
-  original supplier statement.
+  original supplier statement. Map a credit flag such as **IsCredit** or the type of document.
+  **TRUE**, **Yes** and **1** mean credit. Check that the credit badge appears on those rows.
 
 ---
 

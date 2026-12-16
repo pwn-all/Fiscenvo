@@ -58,9 +58,14 @@
 	}
 
 	async function send(path: 'preview' | 'import') {
-		busy = true;
 		error = '';
-		rowErrors = [];
+		rowErrors = rows.flatMap((row, i): [string, string][] =>
+			row.credit === null
+				? [[t('ob.row_field', { line: file?.rows[i]?.line ?? i + 2, field: t('ob.field.credit') }), 'invalid']]
+				: []
+		);
+		if (rowErrors.length) return;
+		busy = true;
 		try {
 			const r = await post<Report>(`/api/companies/${cid}/opening-items/${path}`, { cutover, kind, rows });
 			if (path === 'preview') {
@@ -157,7 +162,7 @@
 				<tbody>
 					{#each rows.slice(0, 8) as r, i (i)}
 						<tr>
-							<td class="mono">{r.number}{#if r.credit} <span class="badge">{t('ob.credit')}</span>{/if}</td>
+							<td class="mono">{r.number}{#if r.credit === null} <span class="badge warn">{t('v.invalid')}</span>{:else if r.credit} <span class="badge">{t('ob.credit')}</span>{/if}</td>
 							<td dir="auto">{r.contact}</td>
 							<td>{r.date}</td>
 							<td>{r.due_date ?? ''}</td>

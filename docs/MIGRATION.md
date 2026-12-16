@@ -84,6 +84,11 @@ the cut-over, from the old app's aged receivables or payables export (CSV or XLS
 due date, customer or supplier, TRN, currency, exchange rate, total, what is still open, a type column for credit
 notes). Step by step: what and when, the file, the columns, then a check before the import.
 
+Map a credit flag such as `IsCredit` or a document type. `TRUE`, `Yes`, `1`, `Credit Note`, `CN`,
+`Credit Memo` and `Return` all reduce the balance. `FALSE`, `No`, `0`, `Invoice`, `Bill` and a blank
+cell leave a positive amount as debt. A negative open amount also denotes a credit. The preview
+flags unrecognised values by line so you can correct the file or choose the right column.
+
 They behave exactly as the documents a move brings over (above): issued with their numbers and `imported_cutover`,
 posting nothing (the opening journal holds them), out of VAT returns and e-invoicing; statements, ageing, reminders and
 the portal show them, and payments after the cut-over clear them (Dr bank, Cr 1100; Dr 2000, Cr bank). An invoice is one

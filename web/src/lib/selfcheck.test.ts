@@ -1984,6 +1984,20 @@ test('WhatsApp: the wa.me link carries the +971 number, the share link and one a
 	assert.equal(groupedAmount('-1234567.8'), '-1,234,567.80');
 });
 
+test('opening credits recognise explicit flags and document types', () => {
+	const map = autoMap(['Balance Due', 'IsCredit'], 'opening');
+	const mapped = (flag: string, open = '1,000.00') => mapOpening([open, flag], map, 'YMD');
+	for (const flag of ['TRUE', 'yes', 'Y', '1', 'Credit Note', 'CN', 'Vendor Credit', 'credit_memo', 'Return']) {
+		assert.equal(mapped(flag).credit, true, flag);
+		assert.equal(mapped(flag).open, '1000.00');
+	}
+	for (const flag of ['0', 'FALSE', 'No', 'n', 'invoice', 'Bill', 'Debit Note', '']) assert.equal(mapped(flag).credit, false, flag);
+	assert.equal(mapped('', '(1,000.00)').credit, true);
+	assert.equal(mapped('Not a credit note').credit, null);
+	assert.equal(mapped('unknown').credit, null);
+	assert.equal(autoMap(['Type', 'IsCredit'], 'opening').credit, 1);
+});
+
 test('ageing buckets and open items from a spreadsheet', () => {
 	assert.deepEqual([0, -3, 1, 30, 31, 60, 61, 90, 91].map((d) => bucketOf(d, [30, 60, 90])), [0, 0, 1, 1, 2, 2, 3, 3, 4]);
 	const m = autoMap(['Invoice Number', 'Invoice Date', 'Due Date', 'Customer Name', 'Currency', 'Total', 'Balance Due', 'Type'], 'opening');
