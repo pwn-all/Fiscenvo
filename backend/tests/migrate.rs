@@ -95,6 +95,8 @@ async fn fake(uri: Uri) -> axum::Json<Value> {
                 x2,
                 inv("x3", "INV-0003", "2026-02-01", 525, 0, "PAID", "ACCREC", "c-oasis"),
                 inv("x4", "INV-0004", "2026-07-05", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis"),
+                inv("x5", "INV-0005", "2026-06-02", 1000, 1000, "SUBMITTED", "ACCREC", "c-oasis"),
+                inv("x6", "INV-0006", "2026-06-02", 1000, 1000, "UNKNOWN", "ACCPAY", "c-gulf"),
                 inv("b1", "B-77", "2026-06-01", 1050, 1050, "AUTHORISED", "ACCPAY", "c-gulf")
             ]})
         }
@@ -368,6 +370,7 @@ async fn moving_from_other_apps() {
     let report = &ready["report"];
     let counts = &report["counts"];
     assert_eq!(report["organisation"], "Falcon (Xero)");
+    assert_eq!(counts["skipped"], 2, "only posted statuses can enter the books");
     assert_eq!(
         (
             counts["invoices"]["count"].as_u64(),
@@ -485,6 +488,7 @@ async fn moving_from_other_apps() {
     );
     assert_eq!(inv("INV-0003"), Value::Null, "settled documents go to the archive");
     assert_eq!(inv("INV-0004"), Value::Null, "nothing after the cut-over");
+    assert_eq!(inv("INV-0005"), Value::Null, "awaiting approval");
     let second = inv("INV-0002")["id"].as_str().unwrap().to_string();
     let (status, err) = ceo.call("POST", &format!("{base}/invoices/{second}/submit"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("imported")));

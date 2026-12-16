@@ -111,7 +111,10 @@ future. Enter everything up to that day in the old app first; after it, enter ne
 For **Zoho Books** the cut-over is always today: its lists report today's balances without settlement
 dates, so an earlier day cannot be reconstructed (`must_be_today`). Xero and QuickBooks can move as of
 an earlier day: payments, applied credits and allocations dated after it are added back to each open
-document's balance. Tally works from the vouchers in the export.
+document's balance. Xero [invoices](https://developer.xero.com/documentation/api/accounting/invoices)
+and [credits](https://developer.xero.com/documentation/api/accounting/creditnotes) must have
+`AUTHORISED` or `PAID` status. Documents awaiting approval (`SUBMITTED`) and unknown statuses
+are skipped. Tally works from the vouchers in the export.
 
 ## Security
 

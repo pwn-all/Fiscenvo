@@ -1038,7 +1038,7 @@ async fn zoho(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                 status,
                 ..Default::default()
             };
-            if open_at(&doc, cutover) {
+            if open_at(&m.source, &doc, cutover) {
                 // Lines only for documents that come over live (the archive keeps the header).
                 let detail = get_json(st, &format!("{api}/{path}/{}?organization_id={org_id}", doc.id), &h).await?;
                 let one = detail
@@ -1138,15 +1138,20 @@ fn xero_date(v: &Value) -> Option<Date> {
     v::parse_date(&s.chars().take(10).collect::<String>())
 }
 
-/// Open at the cut-over: dated on or before it, still due, not void or draft.
-fn open_at(d: &SrcDoc, cutover: Date) -> bool {
-    counted(d, cutover) && d.balance > Decimal::ZERO
+/// Open at the cut-over: posted by that day and still due.
+fn open_at(source: &str, d: &SrcDoc, cutover: Date) -> bool {
+    counted(source, d, cutover) && d.balance > Decimal::ZERO
 }
 
-fn counted(d: &SrcDoc, cutover: Date) -> bool {
-    let status = d.status.to_lowercase();
-    v::parse_date(&d.date).is_some_and(|x| x <= cutover)
-        && !["void", "voided", "draft", "deleted"].contains(&status.as_str())
+fn counted(source: &str, d: &SrcDoc, cutover: Date) -> bool {
+    let status = d.status.trim().to_ascii_lowercase();
+    // SUBMITTED still awaits approval in Xero. Check at planning time too for
+    // moves fetched before approval rules changed.
+    let posted = match source {
+        "xero" => matches!(status.as_str(), "authorised" | "paid"),
+        _ => !matches!(status.as_str(), "void" | "voided" | "draft" | "deleted"),
+    };
+    posted && v::parse_date(&d.date).is_some_and(|x| x <= cutover)
 }
 
 // ---------------------------------------------------------------------------
@@ -2025,7 +2030,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         chart.push(ledger::Account::new(CLEARING.into(), clearing.name.clone(), clearing.kind, true, None));
         new_accounts.push(clearing);
     }
-    let open_documents = b.documents.iter().any(|d| open_at(d, cutover));
+    let open_documents = b.documents.iter().any(|d| open_at(source, d, cutover));
     let no_balances =
         b.problems.iter().any(|p| p == "trial_balance_unavailable") || (lines.is_empty() && open_documents);
     if no_balances && !done.contains_key(&opening_key) {
@@ -2090,7 +2095,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
     let used_contacts: HashSet<&str> = b
         .documents
         .iter()
-        .filter(|d| ["invoice", "credit_note"].contains(&d.kind.as_str()) && open_at(d, cutover))
+        .filter(|d| ["invoice", "credit_note"].contains(&d.kind.as_str()) && open_at(source, d, cutover))
         .map(|d| d.contact.as_str())
         .collect();
     for c in b.contacts.iter().filter(|c| c.customer || used_contacts.contains(c.id.as_str())) {
@@ -2185,13 +2190,13 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             after += 1;
             continue;
         }
-        if !counted(d, cutover) {
+        if !counted(source, d, cutover) {
             skipped += 1;
             continue;
         }
         let fx = if d.currency == "AED" { Decimal::ONE } else { d.rate.unwrap_or(Decimal::ONE) };
         // The checks compare the source with itself, so documents brought over on an earlier pass count too.
-        if open_at(d, cutover) {
+        if open_at(source, d, cutover) {
             let amount = (d.balance * fx).round_dp(2);
             match d.kind.as_str() {
                 "invoice" => ar_docs += amount,
@@ -2200,7 +2205,10 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 _ => ap_docs -= amount,
             }
         }
-        let key = (if open_at(d, cutover) { d.kind.clone() } else { "archive".into() }, format!("{}:{}", d.kind, d.id));
+        let key = (
+            if open_at(source, d, cutover) { d.kind.clone() } else { "archive".into() },
+            format!("{}:{}", d.kind, d.id),
+        );
         if done.contains_key(&key) {
             already += 1;
             continue;
@@ -2208,7 +2216,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         for l in &d.lines {
             taxes_seen.entry(l.tax.clone()).or_insert(l.rate);
         }
-        if !open_at(d, cutover) {
+        if !open_at(source, d, cutover) {
             let id = Uuid::now_v7();
             let data = json!({
                 "source": source, "kind": d.kind, "number": d.number, "date": d.date, "due_date": d.due_date,
