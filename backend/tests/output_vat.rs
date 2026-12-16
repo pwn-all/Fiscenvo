@@ -1173,3 +1173,23 @@ async fn combined_margin_sale_is_apportioned_once_in_the_stock_book() {
         assert_eq!((&r[3], &r[6], &r[7]), (&json!("10500.00"), &json!("15750.00"), &json!("250.00")));
     }
 }
+
+#[tokio::test]
+async fn faf_foreign_line_vat_adds_to_the_category_total() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut sale = invoice(&buyer, "2026-03-10", json!([line("A", "S", "10.10", "S"), line("B", "S", "10.10", "S")]));
+    sale["currency"] = json!("USD");
+    sale["exchange_rate"] = json!("3.6725");
+    let sold = issued(&mut b, &base, sale).await;
+    assert_eq!(sold["totals"]["tax_total"], "1.01");
+    let faf = b.ok("GET", &format!("{base}/faf?from=2026-01-01&to=2026-03-31"), None).await;
+    let tax: Vec<_> = faf["content"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains(",USD,"))
+        .filter_map(|l| l.split(',').nth(12))
+        .collect();
+    assert_eq!(tax, ["0.51", "0.50"]);
+}

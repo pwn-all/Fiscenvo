@@ -650,7 +650,11 @@ async fn build_for(
             None => (t.lines[i].net_aed, t.lines[i].tax_aed),
             Some(k) => (round2(adjustment(k).0 * fx), round2(adjustment(k).1 * fx)),
         };
-        let mut cells: BTreeMap<usize, (Decimal, Decimal)> = BTreeMap::new();
+        let original = |i: usize| match i.checked_sub(n) {
+            None => (t.lines[i].net, t.lines[i].tax),
+            Some(k) => adjustment(k),
+        };
+        let mut cells = BTreeMap::new();
         for (category, idx) in &by_category {
             let (taxable, tax) = t
                 .breakdown
@@ -659,14 +663,15 @@ async fn build_for(
                 .fold((Decimal::ZERO, Decimal::ZERO), |(a, b), x| (a + x.taxable, b + x.tax));
             let nets = allocate(round2(taxable * fx), &idx.iter().map(|&i| estimate(i).0).collect::<Vec<_>>());
             let vats = allocate(round2(tax * fx), &idx.iter().map(|&i| estimate(i).1).collect::<Vec<_>>());
+            let fcy_nets = allocate(taxable, &idx.iter().map(|&i| original(i).0).collect::<Vec<_>>());
+            let fcy_vats = allocate(tax, &idx.iter().map(|&i| original(i).1).collect::<Vec<_>>());
             for (k, &i) in idx.iter().enumerate() {
-                cells.insert(i, (sign * nets[k], sign * vats[k]));
+                cells.insert(i, (sign * nets[k], sign * vats[k], sign * fcy_nets[k], sign * fcy_vats[k]));
             }
         }
         let mut extra: Vec<(Listed, String)> = Vec::new();
         for (k, a) in doc.input.adjustments.iter().enumerate() {
-            let (net, vat) = cells.get(&(n + k)).copied().unwrap_or_default();
-            let (fcy_net, fcy_vat) = adjustment(k);
+            let (net, vat, fcy_net, fcy_vat) = cells.get(&(n + k)).copied().unwrap_or_default();
             (s_net, s_vat, s_count) = (s_net + net, s_vat + vat, s_count + 1);
             if ["S", "Z", "E"].contains(&a.tax_category.as_str()) {
                 reported_net += net;
@@ -691,14 +696,13 @@ async fn build_for(
                     supply_code(&a.tax_category).into(),
                     String::new(),
                     if foreign { text(&doc.input.currency, 3) } else { "XXX".into() },
-                    money(if foreign { sign * fcy_net } else { Decimal::ZERO }),
-                    money(if foreign { sign * fcy_vat } else { Decimal::ZERO }),
+                    money(if foreign { fcy_net } else { Decimal::ZERO }),
+                    money(if foreign { fcy_vat } else { Decimal::ZERO }),
                 ]),
             ));
         }
         for (i, l) in doc.input.lines.iter().enumerate() {
-            let (mut net, mut vat) = cells.get(&i).copied().unwrap_or_default();
-            let (mut fcy_net, mut fcy_vat) = (sign * t.lines[i].net, sign * t.lines[i].tax);
+            let (mut net, mut vat, mut fcy_net, mut fcy_vat) = cells.get(&i).copied().unwrap_or_default();
             // The VAT on a margin-scheme line is on its margin, as in box 1 (selling price less that VAT).
             if l.tax_category == crate::calc::MARGIN {
                 (net, vat) = (net - sign * t.lines[i].margin_vat_aed, sign * t.lines[i].margin_vat_aed);

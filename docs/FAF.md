@@ -102,7 +102,8 @@ SupplyValueAED, VATValueAED, TaxCode, Country, FCYCode, SupplyFCY, VATFCY.
   the return's adjustment column, which the listing does not carry ([TAX-FILING.md](TAX-FILING.md#bad-debt-relief)).
 - A debit note is an invoice (an additional tax invoice, see [E-INVOICING.md](E-INVOICING.md#debit-notes)),
   so its lines are positive, under its own number and date.
-- Each line's AED amounts are its share of its tax category's total on the document. The VAT return
+- Each line shares in its category totals independently in AED and the document currency.
+  The allocation also covers discounts, charges and credit notes. The VAT return
   rounds per category, so the lines add up exactly to the return: the rounding difference is spread a
   cent at a time over the largest lines, and never turns a line's sign (four AED 0.10 lines with AED
   0.02 VAT on the document show 0.01, 0.01, 0.00, 0.00, not a negative line).
