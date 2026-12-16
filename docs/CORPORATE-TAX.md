@@ -79,8 +79,16 @@ accounting basis**:
 - **Choosing and switching the basis.**
   - The basis is chosen in each return (CTGTXR1 §4.1.4).
   - Above AED 3m of cash revenue, the accrual basis is required.
-  - Moving from cash to accrual needs FTA approval (CTL Art. 20(6)).
-  - No transition rules are published, so the app prevents counting the same cost twice.
+  - Confirm FTA approval for a voluntary switch from cash to accrual (CTL Art. 20(6)). Above the cash
+    ceiling, absent approval to stay on cash, accrual is mandatory (CTGACS1 §4.2.5).
+  - The return leaves accounting profit as booked. On the first day of a change to accrual, it adds the
+    cumulative difference between accrual and cash profits from earlier taxable periods, after automatic
+    expense add-backs. This includes receivables, payables, deferrals and prepayments. A change to cash
+    uses the opposite sign. Each change enters line 18 once, before interest and losses.
+  - This is a reconciliation of the books, not a prescribed allocation method. Check it against the terms
+    of the approval, especially where there are manual adjustments or opening balances predating these
+    books. New approvals preserve each year's difference. For older approvals that lack this detail,
+    the app reconstructs the difference from the books without changing the approved result.
 - **Limits.**
   - Costs must be wholly and exclusively for the business (Art. 28).
   - The general anti-abuse rule (Art. 50) names deferral of tax as a tax advantage. Timing payments to
@@ -97,6 +105,7 @@ Worked example. AED 120,000 rent for January–December 2027 is paid by bank tra
 | -------- | ----- | -------- | -------- | ----- |
 | Profit before rent AED 900k each year | Accrual | 47,250 | 36,450 | 83,700 |
 | | Cash | 36,450 | 47,250 | 83,700 (timing only) |
+| | Cash then accrual (AED 120,000 opening adjustment) | 36,450 | 47,250 | 83,700 |
 | Profit AED 400k in 2026, 900k in 2027 | Accrual | 2,250 | 36,450 | 38,700 |
 | | Cash | 0 | 47,250 | 47,250 (the 375k band of 2026 is wasted) |
 

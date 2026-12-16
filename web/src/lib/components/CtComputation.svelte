@@ -87,6 +87,12 @@
 			{#if (inputs.basis ?? 'accrual') === 'cash' && overLimit}
 				<label class="check"><input type="checkbox" bind:checked={inputs.cash_basis_approved} disabled={!editable} onchange={onchange} /><span>{t('ct.cash_approved')}</span></label>
 			{/if}
+			{#if ct.basis_change}
+				<p class="small">{t('ct.basis_change_hint', { basis: tc('ct.basis', ct.basis_change.from) })}</p>
+				{#if ct.basis_change.approval_required}
+					<label class="check"><input type="checkbox" bind:checked={inputs.basis_change_approved} disabled={!editable} onchange={onchange} /><span>{t('ct.basis_change_approved')}</span></label>
+				{/if}
+			{/if}
 			{#if ct.basis !== (inputs.basis ?? 'accrual')}<div class="alert warn">{t('ct.basis_forced')}</div>{/if}
 		</div>
 
@@ -145,6 +151,7 @@
 		{/if}
 
 		<dl class="ct">
+			{#if ct.basis_change}<dt>{t('ct.basis_change')}</dt><dd class="num">{money(ct.basis_change.adjustment)}</dd>{/if}
 			<dt>{t('ct.total_add_backs')}</dt><dd class="num">+ {money(ct.add_backs.total)}</dd>
 			{#if Number(ct.exempt_income)}<dt>{tc('ct.adj', 'exempt_income')}</dt><dd class="num">− {money(ct.exempt_income)}</dd>{/if}
 			{#if Number(ct.participations?.exempt ?? 0)}<dt>{t('ctx.part_exempt_total')}</dt><dd class="num">− {money(ct.participations!.exempt)}</dd>{/if}

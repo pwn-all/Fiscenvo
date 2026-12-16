@@ -2454,6 +2454,7 @@ fn qfzp_postings(profile: &corporate_tax::Profile, books: &ledger::Books) -> [Ve
 /// What the Tax Periods before `before` carry into it (`ct_replay`), oldest first.
 struct Replay {
     earlier: Vec<Period>,
+    basis: corporate_tax::BasisHistory,
     losses: Vec<corporate_tax::LossBlock>,
     prior: Vec<corporate_tax::PriorPeriod>,
     interest: Vec<corporate_tax::InterestBlock>,
@@ -2501,6 +2502,7 @@ async fn ct_replay(
     earlier.reverse();
     let mut losses = Vec::new();
     let mut previous = None;
+    let mut basis = corporate_tax::BasisHistory::default();
     let mut prior = profile.history.clone();
     let mut interest: Vec<corporate_tax::InterestBlock> = Vec::new();
     let mut rd = corporate_tax::RdCarry::default();
@@ -2540,6 +2542,7 @@ async fn ct_replay(
                     prior.clone(),
                     interest.clone(),
                 );
+                basis.apply(&mut input);
                 if let Some(keep) =
                     register_continuity(st, ctx, s, &past.data.ct, oldest_loss(&input), input.end).await?
                 {
@@ -2580,6 +2583,7 @@ async fn ct_replay(
         // it. The oldest one replayed hands on its own snapshot: what it carried in is not replayed.
         rd = if filed && i > 0 { corporate_tax::rd_through(&result, &rd, q.end) } else { result.rd_after.clone() };
         if result.taxable_person {
+            basis.bring_forward(&result, books, q.start, q.end);
             // So do the losses it used and transferred (Art. 37(4)).
             losses = if filed && i > 0 {
                 let (through, fits) = corporate_tax::losses_through(&result, &losses, q.end);
@@ -2608,7 +2612,7 @@ async fn ct_replay(
         }
     }
     bring_losses_forward(&mut losses, profile, previous, before);
-    Ok(Replay { earlier, losses, prior, interest, rd, failed, losses_changed, interest_changed })
+    Ok(Replay { earlier, basis, losses, prior, interest, rd, failed, losses_changed, interest_changed })
 }
 
 async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> AppResult<(Value, Vec<Check>)> {
@@ -2628,7 +2632,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // Submitted disclosures supersede the computation for carry-forward only. Approved and
     // filed returns continue to display exactly what was approved.
     let corrected = ct_disclosed(st, ctx, None).await?;
-    let Replay { earlier, losses, prior, interest, rd, mut failed, losses_changed, interest_changed } =
+    let Replay { earlier, basis, losses, prior, interest, rd, mut failed, losses_changed, interest_changed } =
         Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
             .await?;
 
@@ -2687,6 +2691,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         prior,
         interest,
     );
+    basis.apply(&mut input);
     // A filed or approved return is not rewritten (it keeps its snapshot).
     let mut from_register = false;
     // A return that says the losses continue while the register shows more than 50% changed hands: the answer
@@ -2751,6 +2756,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     check(&mut checks, "ct_filed_return_losses_changed", "warning", losses_changed);
     check(&mut checks, "ct_filed_return_interest_changed", "warning", interest_changed);
+    if r.basis_change.is_some_and(|c| c.approval_required) && !f.data.ct.basis_change_approved {
+        check(&mut checks, "ct_basis_approval_required", "error", vec!["basis_change_approved".into()]);
+    }
     for w in &r.warnings {
         let severity = if ["sbr_available", "period_before_ct", "natural_person_below_threshold", "exemption_pending"]
             .contains(&w.as_str())
@@ -2935,6 +2943,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         "ct_result": r,
     });
     // Only when there are some: returns approved before keep their figures as they were.
+    if let Some(change) = r.basis_change {
+        figures["basis_change"] = json!(change);
+    }
     if !errors.is_empty() {
         figures["prior_period_errors"] = json!({ "total": round2(errors_total), "periods": errors });
     }
@@ -3907,6 +3918,8 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
             ("/ct_result", "continuity_failed"),
             ("/ct_result", "interest_inputs"),
             ("/ct_result", "qualifying_income"),
+            ("/ct_result", "timing_difference"),
+            ("/ct_result", "basis_change"),
             ("/qfzp", "qualifying_income"),
         ] {
             if approved.pointer(path).is_some_and(|s| s.get(key).is_none())
@@ -5543,6 +5556,12 @@ pub async fn approve(
         None
     };
     let (live, checks, inp) = figures(&st, &ctx, &f).await?;
+    if checks.iter().any(|c| c.code == "ct_basis_approval_required") {
+        return Err(AppError::conflict(
+            "ct_basis_approval_required",
+            "Confirm FTA approval of the voluntary change from cash to accrual accounting.",
+        ));
+    }
     if !transfers.is_empty() && !enough_to_give(&f, &live) {
         return Err(transfer_changed());
     }

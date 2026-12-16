@@ -260,7 +260,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     and tourist tax-free tags; all in **VAT registers** ([details](docs/TAX-FILING.md#bad-debt-relief)).
 - A **Corporate Tax computation** built on the ledger ([rules and sources](docs/CORPORATE-TAX.md)):
   - Accrual or cash basis per return. Prepayments are deducted over the period they cover (accrual) or when
-    paid (cash, revenue up to AED 3M).
+    paid (cash, revenue up to AED 3M). A change of basis reconciles amounts already counted and still pending.
   - Add-backs derived from expense tags: client entertainment 50% (staff 100% deductible), fines,
     donations, private use, connected persons.
   - A loss pool replayed across Tax Periods: mandatory use, 75% cap, ownership-continuity test.

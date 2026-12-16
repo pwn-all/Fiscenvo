@@ -2096,3 +2096,61 @@ async fn realisation_requires_an_eligible_first_period_or_approval() {
     assert_eq!(b.ok("GET", &current, None).await["ct"]["income_before_losses"], "100000.00");
     assert_eq!(b.ok("GET", &next, None).await["ct"]["income_before_losses"], "0.00");
 }
+
+#[tokio::test]
+async fn changing_basis_only_deducts_prepaid_rent_once() {
+    let Some(mut b) = owner("ct-basis").await else { return };
+    let calendar = json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    for day in ["2026-04-15", "2027-04-15"] {
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(journal(day, "1010", "4000", "900000"))).await;
+    }
+    let rent = json!({"date":"2026-12-20","supplier_name":"Landlord","supplier_country":"AE","description":"Rent",
+        "category":"rent","currency":"AED","net_amount":"120000","vat_amount":"0","treatment":"zero",
+        "recoverable_percent":"100","service_start":"2027-01-01","service_end":"2027-12-31"});
+    b.ok("POST", &format!("{base}/expenses"), Some(rent)).await;
+    let first = format!("{base}/filings/ct/2026-01-01");
+    let next = format!("{base}/filings/ct/2027-01-01");
+    let f = b.ok("PUT", &first, Some(json!({"ct":{"basis":"cash"}}))).await;
+    assert_eq!(f["ct"]["tax_due"], "36450.00");
+    file(&mut b, &first, "2027-05-01").await;
+    let f = b.ok("PUT", &next, Some(json!({"ct":{"basis":"accrual","basis_change_approved":true}}))).await;
+    assert_eq!(f["ct"]["accounting_profit"], "780000.00");
+    assert_eq!(f["ct"]["tax_due"], "47250.00");
+    assert_eq!(b.ok("GET", &first, None).await["ct"]["tax_due"], "36450.00");
+}
+
+#[tokio::test]
+async fn basis_change_reconciles_unpaid_items_and_expense_tags_once() {
+    let Some(mut b) = owner("ct-unpaid").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Services LLC", calendar).await;
+    let c = customer(&mut b, &base, "Emirates Buyer").await;
+    sell(&mut b, &base, &c, "2025-05-01", "1000000").await;
+    let cost = |category: &str| {
+        json!({"date":"2025-07-14","supplier_name":"Falcon Logistics","supplier_country":"AE",
+        "description":"Unpaid bill","category":category,"currency":"AED","net_amount":"100000","vat_amount":"0",
+        "treatment":"zero","recoverable_percent":"100","due_date":"2026-03-31"})
+    };
+    for category in ["rent", "entertainment"] {
+        b.ok("POST", &format!("{base}/expenses"), Some(cost(category))).await;
+    }
+    let first = format!("{base}/filings/ct/2025-01-01");
+    let f = b.ok("PUT", &first, Some(json!({"ct":{"basis":"cash"}}))).await;
+    assert_eq!(f["ct"]["tax_due"], "0.00");
+    file(&mut b, &first, "2026-05-01").await;
+    let next = format!("{base}/filings/ct/2026-01-01");
+    let f = b.ok("GET", &next, None).await;
+    // Unpaid receivable less rent and the deductible half of entertainment.
+    assert_eq!(f["ct"]["basis_change"]["adjustment"], "850000.00");
+    assert_eq!(f["ct"]["income_before_losses"], "850000.00");
+    assert_eq!(f["ct"]["tax_due"], "42750.00");
+    assert!(has_check(&f, "ct_basis_approval_required"));
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{next}/confirm"), Some(json!({"item":item}))).await;
+    }
+    assert_eq!(b.call("POST", &format!("{next}/approve"), None).await.0.as_u16(), 409);
+    let f = b.ok("PUT", &next, Some(json!({"ct":{"basis_change_approved":true}}))).await;
+    assert!(!has_check(&f, "ct_basis_approval_required"));
+    assert_eq!(b.ok("GET", &format!("{base}/filings/ct/2027-01-01"), None).await["ct"]["tax_due"], "0.00");
+}

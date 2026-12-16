@@ -75,6 +75,54 @@ pub enum Basis {
     Cash,
 }
 
+/// CT Law Art. 20(6), CTGACS1 §4.2.5. Reconcile what was already recognised
+/// when changing accounting method without altering either set of books.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BasisChange {
+    pub from: Basis,
+    pub adjustment: Decimal,
+    pub approval_required: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct BasisHistory {
+    previous: Option<Basis>,
+    accrual_less_cash: Decimal,
+}
+
+impl BasisHistory {
+    pub fn bring_forward(&mut self, r: &Result, books: &ledger::Books, start: Date, end: Date) {
+        // Old snapshots have no parallel-basis comparison. Derive only their
+        // timing difference and leave their filed income and loss relief alone.
+        let difference = r.timing_difference.unwrap_or_else(|| {
+            let profit = |basis| {
+                let pl = books.profit_and_loss(start, end, basis);
+                pl.profit_before_tax + add_backs(&pl.tax, &BTreeMap::new()).total()
+            };
+            profit(ledger::Basis::Accrual) - profit(ledger::Basis::Cash)
+        });
+        self.accrual_less_cash += difference;
+        self.previous = Some(r.basis);
+    }
+
+    pub fn apply(&self, input: &mut Input) {
+        let basis = compute_basis(input);
+        input.basis_change = self.previous.filter(|b| *b != basis).map(|from| {
+            let amount = if basis == Basis::Accrual { self.accrual_less_cash } else { -self.accrual_less_cash };
+            BasisChange {
+                from,
+                adjustment: round2(if amount.is_zero() { Decimal::ZERO } else { amount }),
+                // Moving above the cash ceiling requires accrual in the absence of an exception.
+                approval_required: from == Basis::Cash
+                    && input
+                        .cash
+                        .as_ref()
+                        .is_some_and(|c| c.revenue <= Decimal::from(CASH_BASIS_LIMIT) || input.cash_basis_approved),
+            }
+        });
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Entity {
@@ -505,6 +553,8 @@ pub struct Input {
     pub basis: Basis,
     /// The FTA approved the cash basis despite revenue above AED 3m.
     pub cash_basis_approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_change: Option<BasisChange>,
     pub accrual: BasisFigures,
     /// Figures on the cash basis, when the books can produce them.
     pub cash: Option<BasisFigures>,
@@ -549,6 +599,11 @@ pub struct Result {
     /// False when no Corporate Tax applies (period before 1 June 2023, natural person under AED 1m).
     pub taxable_person: bool,
     pub basis: Basis,
+    /// This period only, before any opening adjustment. Freeze both methods' timing difference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_difference: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_change: Option<BasisChange>,
     pub revenue: Decimal,
     pub accounting_income: Decimal,
     pub add_backs: Decimal,
@@ -727,6 +782,16 @@ pub(crate) fn compute_period(
         _ => (Basis::Accrual, &inp.accrual),
     };
     out.basis = basis;
+    out.basis_change = inp.basis_change;
+    // Manual add-backs are common to both methods. Expense tags follow each
+    // cost, so a private or non-deductible share is never reconciled twice.
+    out.timing_difference = inp.cash.as_ref().map(|cash| {
+        round2(
+            inp.accrual.accounting_income + inp.accrual.add_backs.total()
+                - cash.accounting_income
+                - cash.add_backs.total(),
+        )
+    });
     if inp.accrual.revenue > Decimal::from(IFRS_FOR_SMES_LIMIT) {
         w.push("full_ifrs_and_audit_required".into());
     }
@@ -743,7 +808,7 @@ pub(crate) fn compute_period(
     let downward = round2(f.tp_downward.max(Decimal::ZERO));
     out.tp_adjustment = round2(f.add_backs.transfer_pricing) - downward;
     let before_interest = round2(
-        out.accounting_income + out.add_backs
+        out.accounting_income + out.add_backs + out.basis_change.map_or(Decimal::ZERO, |c| c.adjustment)
             - out.exempt_income
             - out.other_deductions
             - out.participation_exempt
@@ -1666,6 +1731,9 @@ pub struct Exemption {
 pub struct PeriodInputs {
     pub basis: Option<Basis>,
     pub cash_basis_approved: bool,
+    /// The FTA approved the voluntary change to accrual (Art. 20(6)).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub basis_change_approved: bool,
     /// Art. 39 continuity; assumed true unless the user says otherwise.
     pub loss_continuity: Option<bool>,
     /// Natural persons: business turnover of the calendar year.
@@ -2178,6 +2246,7 @@ pub fn period_input(
         turnover: period.turnover,
         basis,
         cash_basis_approved: period.cash_basis_approved,
+        basis_change: None,
         accrual: accrual_figures,
         cash: Some(figures(&cash)),
         sbr_elected,
@@ -2238,6 +2307,7 @@ mod tests {
             turnover: None,
             basis: Basis::Accrual,
             cash_basis_approved: false,
+            basis_change: None,
             accrual: BasisFigures { revenue: d(revenue), accounting_income: d(accrual_profit), ..Default::default() },
             cash: None,
             sbr_elected: false,

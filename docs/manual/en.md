@@ -2225,6 +2225,9 @@ What the computation includes:
   return less credit than it used names that return: its own disclosure then uses the credit it has now and shows the
   tax to pay. Credits lost to a change of ownership or a repayment stay lost, even when a disclosure of an earlier
   year gives some back;
+- **change of accounting basis**. Check the opening adjustment against prepayments, deferred income,
+  unpaid invoices and unpaid bills. When moving voluntarily from cash to accrual, confirm that the FTA
+  approved the switch. The adjustment enters the first return on the new basis once.
 - **participations** (**Settings → Tax & filing → Participations**): each holding with its share, date and the
   conditions of Art. 23. For periods starting from 2025, the AED 4 million cost test also covers profit
   and liquidation rights. Confirm unrelated companies to skip the asset test. Date each dividend or gain

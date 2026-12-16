@@ -1286,6 +1286,7 @@ export type CtBasis = 'accrual' | 'cash';
 export type CtInputs = {
 	basis?: CtBasis | null;
 	cash_basis_approved?: boolean;
+	basis_change_approved?: boolean;
 	loss_continuity?: boolean | null;
 	turnover?: string | null;
 	/** A Qualifying Free Zone Person's answers for the period (`QFZP_CONDITIONS` → met). */
@@ -1333,6 +1334,7 @@ export type CtFigures = {
 	first_period: boolean;
 	basis: CtBasis;
 	basis_requested: CtBasis;
+	basis_change?: { from: CtBasis; adjustment: string; approval_required: boolean };
 	revenue: string;
 	revenue_accrual: string;
 	revenue_cash: string;

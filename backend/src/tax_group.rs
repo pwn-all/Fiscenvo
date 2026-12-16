@@ -382,6 +382,7 @@ pub fn compute(
         turnover: None,
         basis: corporate_tax::Basis::Accrual,
         cash_basis_approved: false,
+        basis_change: None,
         accrual: figures,
         cash: None,
         sbr_elected: false,
