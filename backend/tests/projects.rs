@@ -234,6 +234,18 @@ async fn split_costs_are_rebilled_once_per_project() {
         assert_eq!(out["project"]["figures"]["draft"], expected);
         assert_eq!(out["project"]["expenses"][0]["invoice_id"], out["invoice_id"]);
         assert_eq!(ceo.call("POST", &url, Some(request.clone())).await.0.as_u16(), 422);
+        if expected == "600.00" {
+            let path = format!("{base}/expenses/{}", expense["id"].as_str().unwrap());
+            let mut edit = ceo.ok("GET", &path, None).await;
+            // Retagging the first line would offer the same 500 again on B.
+            edit["lines"][0]["project_id"] = edit["lines"][1]["project_id"].clone();
+            let (status, err) = ceo.call("PUT", &path, Some(edit.clone())).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(err["error"], "project_cost_billed");
+            edit["lines"][0]["project_id"] = json!(pid);
+            edit["notes"] = json!("Original photos");
+            ceo.ok("PUT", &path, Some(edit)).await;
+        }
     }
 }
 

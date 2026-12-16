@@ -466,16 +466,19 @@ struct Billings {
 }
 
 impl Billings {
+    fn invoice_for(&self, expense: Uuid, project: Uuid, line: i32) -> Option<Uuid> {
+        self.lines
+            .get(&(expense, project, line))
+            .or_else(|| self.legacy.get(&(expense, Some(project))))
+            .or_else(|| self.legacy.get(&(expense, None)))
+            .copied()
+    }
+
     /// Combine one project's lines by billing invoice. The unbilled share can still be selected by expense id.
     fn shares(&self, e: &expenses::StoredExpense, project: Uuid) -> Vec<ExpenseShare> {
         let mut shares: Vec<ExpenseShare> = Vec::new();
         for (line, net) in e.data.project_lines(project) {
-            let invoice_id = self
-                .lines
-                .get(&(e.id, project, line))
-                .or_else(|| self.legacy.get(&(e.id, Some(project))))
-                .or_else(|| self.legacy.get(&(e.id, None)))
-                .copied();
+            let invoice_id = self.invoice_for(e.id, project, line);
             if let Some(share) = shares.iter_mut().find(|s| s.invoice_id == invoice_id) {
                 share.lines.push(line);
                 share.net += net;
@@ -500,15 +503,22 @@ fn legacy_project(ctx: &CompanyCtx, invoice: Uuid, row: &sqlx::postgres::PgRow) 
     Ok(ids.next().filter(|p| ids.all(|id| id == *p)))
 }
 
-async fn billed_expenses(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, except: Option<Uuid>) -> AppResult<Billings> {
+async fn billed_expenses(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    except: Option<Uuid>,
+    only: Option<Uuid>,
+) -> AppResult<Billings> {
     let rows = sqlx::query(
         "SELECT b.expense_id, b.project_id, b.line_numbers, b.invoice_id, \
          CASE WHEN b.project_id IS NULL THEN i.data END AS legacy FROM project_expense_billings b \
          JOIN invoices i ON i.id = b.invoice_id AND i.company_id = b.company_id \
-         WHERE b.company_id = $1 AND i.deleted_at IS NULL AND ($2::uuid IS NULL OR b.invoice_id <> $2)",
+         WHERE b.company_id = $1 AND i.deleted_at IS NULL AND ($2::uuid IS NULL OR b.invoice_id <> $2) \
+         AND ($3::uuid IS NULL OR b.expense_id = $3)",
     )
     .bind(ctx.id)
     .bind(except)
+    .bind(only)
     .fetch_all(db)
     .await?;
     let mut billed = Billings::default();
@@ -527,6 +537,32 @@ async fn billed_expenses(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, except
         }
     }
     Ok(billed)
+}
+
+/// Called with the purchase locked. A retag, reorder or price change must not release
+/// a line already billed to another customer. Unbilled lines and notes stay editable.
+pub(crate) async fn keep_billed_costs(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    purchase: &expenses::StoredExpense,
+    next: &expenses::ExpenseData,
+) -> AppResult<()> {
+    let old = purchase.data.project_allocations();
+    if old.is_empty() {
+        return Ok(());
+    }
+    let now = if next.credit_note || next.customs_release { Vec::new() } else { next.project_allocations() };
+    if old != now {
+        let billed = billed_expenses(tx, ctx, None, Some(purchase.id)).await?;
+        if old.iter().any(|&(p, n, net)| billed.invoice_for(purchase.id, p, n).is_some() && !now.contains(&(p, n, net)))
+        {
+            return Err(AppError::conflict(
+                "project_cost_billed",
+                "A billed purchase line must keep its project, position and amount",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Recheck the original work before a draft can become live or be issued. Take the same locks in
@@ -560,7 +596,7 @@ pub(crate) async fn check_sources(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx,
     }
     let ids: Vec<Uuid> = links.iter().map(|l| l.get("expense_id")).collect();
     let purchases = expenses::lock_for_billing(tx, ctx, &ids).await?;
-    let other = billed_expenses(&mut *tx, ctx, Some(invoice)).await?;
+    let other = billed_expenses(&mut *tx, ctx, Some(invoice), None).await?;
     for (row, id) in links.iter().zip(ids) {
         let expense = purchases.iter().find(|e| e.id == id).ok_or_else(conflict)?;
         if let Some(project) = row.get("project_id") {
@@ -1083,7 +1119,7 @@ impl Book {
                 .into_iter()
                 .filter(|e| !e.data.customs_release)
                 .collect(),
-            billed_expenses: billed_expenses(&st.db, ctx, None).await?,
+            billed_expenses: billed_expenses(&st.db, ctx, None, None).await?,
             invoices: invoices::load_all(st, ctx).await?,
         })
     }
@@ -1224,7 +1260,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     hold_project(&mut tx, ctx, &p).await?;
     hold_entries(&mut tx, ctx, &chosen).await?;
     let all_expenses = expenses::lock_for_billing(&mut tx, ctx, &req.expense_ids).await?;
-    let billed = billed_expenses(&mut *tx, ctx, None).await?;
+    let billed = billed_expenses(&mut *tx, ctx, None, None).await?;
     let mut costs = Vec::new();
     for (i, eid) in req.expense_ids.iter().enumerate() {
         let invalid = || AppError::field("expense_ids", "invalid");
@@ -1932,7 +1968,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     entry_ids: entries.iter().filter(|e| time && e.unbilled()).map(|e| e.id).collect(),
                     entry_versions: entries.iter().filter(|e| time && e.unbilled()).map(|e| (e.id, rfc3339(e.updated_at))).collect(),
                     expense_ids: if flag(&input["include_expenses"]).unwrap_or(false) {
-                        let billed = billed_expenses(&st.db, ctx, None).await?;
+                        let billed = billed_expenses(&st.db, ctx, None, None).await?;
                         expenses::load_range(st, ctx, None, None)
                             .await?
                             .iter()

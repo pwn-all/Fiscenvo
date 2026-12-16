@@ -71,7 +71,9 @@ currency:
   change the net, one service (`C62`) states the minutes and hourly rate in its description. VAT is
   calculated on the resulting net (VAT Executive Regulation Art. 61).
 - one line for the unbilled share of each selected expense in this project, converted from AED at `exchange_rate`
-  for non-AED projects. A split purchase can be billed independently to each project. Older invoices with an
+  for non-AED projects. A split purchase can be billed independently to each project. While the invoice
+  or draft is live, a billed purchase line keeps its position, project and AED net (`409 project_cost_billed`).
+  You can still change unbilled lines and notes. Older invoices with an
   ambiguous project still reserve the full expense. Supplier credit notes lower the project's cost but are not re-billed, nor are releases of
   imported goods from a customs suspension (see Limits);
 - for fixed-fee projects, one line for `fixed_amount`.

@@ -860,14 +860,22 @@ impl ExpenseData {
 
     /// One-based line number and its cost in AED. A purchase without lines is one allocation.
     pub(crate) fn project_lines(&self, project: Uuid) -> Vec<(i32, Decimal)> {
-        if self.category == "supplier_advance" {
+        self.project_allocations()
+            .into_iter()
+            .filter_map(|(id, line, net)| (id == project).then_some((line, net)))
+            .collect()
+    }
+
+    pub(crate) fn project_allocations(&self) -> Vec<(Uuid, i32, Decimal)> {
+        if self.category == "supplier_advance"
+            || (self.project_id.is_none() && self.lines.iter().all(|l| l.project_id.is_none()))
+        {
             return Vec::new();
         }
         self.parts()
             .into_iter()
             .enumerate()
-            .filter(|(_, p)| p.project_id == Some(project))
-            .map(|(i, p)| (i as i32 + 1, p.totals().net_aed))
+            .filter_map(|(i, p)| Some((p.project_id?, i as i32 + 1, p.totals().net_aed)))
             .collect()
     }
 
@@ -2222,6 +2230,7 @@ pub async fn update(
         let kept = data.capitalize && approval.is_none();
         crate::ledger::check_purchase_asset(&mut tx, &ctx, id, kept.then_some(&next)).await?;
     }
+    crate::projects::keep_billed_costs(&mut tx, &ctx, &e, &data).await?;
     let matched = purchasing::rematch(&st, &mut tx, &ctx, &e, &data).await?;
     tx.commit().await?;
     if let Some(doc) = matched {
