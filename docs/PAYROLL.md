@@ -229,6 +229,10 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   no salary days, it deducts the pay of the extra days as `overpayment` (Art. 25(1)(b), Art. 51(7)), up to what the
   settlement pays; `settlement.overpaid_days` keeps their number. AED 6,000 paid for April, last day 15 April:
   6,000 × 15 / 30 = 3,000 comes off the gratuity. Whatever the settlement cannot cover is a debt to claim otherwise.
+  The days earned are those to the last day less the run's unpaid days before it: approved timesheets date theirs,
+  unpaid days typed on the run are counted before the last day and the deduction's note says so (edit it in the draft
+  if they fell after). The run paid 25 of April's 30 days (unpaid 1–5 April), last day 20 April: 15 days earned, 10
+  overpaid, 5,000 × 10 / 25 = 2,000 comes off.
 - In the SIF the entitlements are variable pay, the salary days fixed pay; the file has one EDR line.
 - **Postings** on the last working day: Dr 2300 what the provision held for the employee, Dr (or Cr) 6310 the
   difference with the gratuity owed, Dr 6300 leave, notice and salary pay, Dr 6400 the ticket, Cr 1460 the loans
