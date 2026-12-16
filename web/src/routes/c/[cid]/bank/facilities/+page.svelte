@@ -481,7 +481,7 @@
 				<section class="stack tight">
 					<h3>{t('tr.f_schedule_title')}</h3>
 					<div class="table-wrap">
-						<table class="table small">
+						<table class="table small compact">
 							<thead><tr><th>{t('tr.date')}</th><th class="num">{t('tr.f_principal')}</th><th class="num">{t('tr.f_interest_col')}</th><th></th></tr></thead>
 							<tbody>
 								{#each f.schedule as r, n (n)}
@@ -634,8 +634,7 @@
 		max-height: 280px;
 		overflow: auto;
 	}
-	.table-wrap td,
-	.table-wrap th {
+	.table-wrap td.num {
 		white-space: nowrap;
 	}
 </style>

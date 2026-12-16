@@ -21,7 +21,7 @@
 </script>
 
 <div class="table-wrap">
-	<table class="table stmt">
+	<table class="table stmt" class:compact={s.kind === 'trial_balance'}>
 		{#if head}
 			<thead>
 				<tr><th class="first"></th>{#each s.columns as c, j (j)}<th class="num">{column(c)}</th>{/each}</tr>
@@ -64,6 +64,10 @@
 		.stmt th.first,
 		.stmt td.first {
 			min-inline-size: 8.5rem;
+		}
+		.stmt.compact .first {
+			min-inline-size: 5rem;
+			overflow-wrap: anywhere;
 		}
 	}
 	.group th {

@@ -215,15 +215,16 @@
 
 		{#if ready}
 			<div class="table-wrap preview">
-				<table class="table">
+				<table class="table compact">
 					<thead>
-						<tr><th>{t('bank.col.date')}</th><th>{t('bank.col.description')}</th><th class="num">{t('bank.balance')}</th><th class="num">{t('bank.col.amount')}</th></tr>
+						<tr><th class="date-col">{t('bank.col.date')}</th><th>{t('bank.col.description')}</th><th class="num">{t('bank.balance')}</th><th class="num">{t('bank.col.amount')}</th></tr>
 					</thead>
 					<tbody>
 						{#each preview.lines.slice(0, 100) as l, i (i)}
 							<tr class:dup={l.duplicate}>
-								<td class="nowrap">{date(l.date)}</td>
-								<td>
+								<td class="date-col">{date(l.date)}</td>
+								<td class="description">
+									<time class="inline-date small muted" datetime={l.date}>{date(l.date)}</time>
 									<span>{l.description}</span>
 									{#if l.duplicate}<span class="badge">{t('bank.duplicate')}</span>{/if}
 									{#if l.counterparty || l.reference}<span class="small muted block">{[l.counterparty, l.reference].filter(Boolean).join(' · ')}</span>{/if}
@@ -305,8 +306,22 @@
 	.in {
 		color: var(--ok);
 	}
-	.nowrap {
+	.description {
+		overflow-wrap: anywhere;
+	}
+	.date-col {
 		white-space: nowrap;
+	}
+	.inline-date {
+		display: none;
+	}
+	@media (max-width: 639px) {
+		.date-col {
+			display: none;
+		}
+		.inline-date {
+			display: block;
+		}
 	}
 	.block {
 		display: block;
