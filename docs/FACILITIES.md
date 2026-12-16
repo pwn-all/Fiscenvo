@@ -37,7 +37,8 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   schedule, whether or not the drawdown is matched yet; a loan whose interest would fall in a closed period is refused
   (`409 period_locked`), as is a change of its terms that moves posted interest.
 - **Drawdown** (money in, `part: "drawdown"`): Dr bank, Cr 2610 Bank borrowings; never more than the principal
-  (`422 links: exceeds_facility`). A loan can also **pay a bill directly** (event `bill_paid`, e.g. a vehicle loan paid
+  (`422 links: exceeds_facility`). Cancelled loans reject bank matches (`422 links: closed`), including earlier
+  suggestions. A loan can also **pay a bill directly** (event `bill_paid`, e.g. a vehicle loan paid
   to the dealer). Choose the bill before entering the amount in its currency. Send `amount_currency` with
   `bill_paid`. Omitting it confirms AED. A different currency from the locked bill returns
   `422 amount_currency: other_currency`. The amount stays in the bill currency in the event history,

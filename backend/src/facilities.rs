@@ -700,6 +700,11 @@ pub async fn plan(
 ) -> AppResult<Plan> {
     let invalid = |code: &'static str| AppError::field("links", code);
     let f = load(st, ctx, id).await.map_err(|_| invalid("invalid"))?;
+    // A suggestion can predate cancellation. A fully invoked guarantee may
+    // still need its bank debit, so this check is specific to cancelled loans.
+    if f.kind == "loan" && closed(&f) {
+        return Err(invalid("closed"));
+    }
     let roles = Roles::of(&ledger::settings(st, ctx).await?.accounts)?;
     let money_in = amount > Decimal::ZERO;
     let x = amount.abs();

@@ -237,6 +237,33 @@ async fn loan_draws_cannot_be_undone_before_repayments() {
     assert_eq!(balance(&mut b, &base, "2026-03-01", "2610").await, dec("0"));
 }
 
+#[tokio::test]
+async fn a_cancelled_loan_rejects_a_stale_drawdown() {
+    let Some((_, _, mut b, base, acc)) = setup("cancel-draw").await else { return };
+    let bank = format!("{base}/bank");
+    let loan = b
+        .ok(
+            "POST",
+            &format!("{bank}/facilities"),
+            Some(json!({"kind":"loan","name":"Unused loan","bank":"ADCB","account_id":acc,
+        "amount":"10000","start":"2026-01-01","expiry":"2026-03-01","loan":{"method":"bullet","rate":"5"}})),
+        )
+        .await;
+    let lines = statement(&mut b, &base, &acc, "01/01/2026;Loan;D;;10000.00\n").await;
+    let path = format!("{bank}/transactions/{}", lines["D"]);
+    let suggestions = b.ok("GET", &format!("{path}/suggestions"), None).await;
+    assert!(suggestions.as_array().unwrap().iter().any(|x| x["id"] == loan["id"] && x["part"] == "drawdown"));
+    let events = format!("{bank}/facilities/{}/events", loan["id"].as_str().unwrap());
+    b.ok("POST", &events, Some(json!({"kind":"cancelled","date":"2026-01-01"}))).await;
+    let link = json!({"links":[{"kind":"facility","id":loan["id"],"part":"drawdown"}]});
+    let (s, err) = b.call("POST", &format!("{path}/match"), Some(link.clone())).await;
+    assert_eq!((s, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("closed")));
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2610").await, dec("0"));
+    b.ok("DELETE", &format!("{events}/last"), None).await;
+    b.ok("POST", &format!("{path}/match"), Some(link)).await;
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2610").await, dec("-10000"));
+}
+
 /// B082: a 120,000 annuity at 6% over 12 months; its drawdown and two instalments matched from the statement post the
 /// principal to 2610 and the interest out of what accrued (Dr 7150, Cr 2620, by month and due date); Corporate Tax
 /// reads the interest from 7150.
