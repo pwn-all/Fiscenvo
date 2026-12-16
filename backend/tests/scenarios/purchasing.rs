@@ -318,6 +318,10 @@ async fn immediate_purchase_keeps_the_matched_bank_settlement() {
     let expense = u.post(&format!("{base}/expenses"), input).await;
     let path = format!("{base}/expenses/{}", id(&expense));
     let bank = purchase_debit(u, &base, "105").await;
+    let lease = fiscenvo::try_lock(&co.db, &format!("bank-doc:{}", id(&expense))).await.unwrap().unwrap();
+    let (status, err) = u.call("PUT", &path, Some(expense.clone())).await;
+    lease.release().await;
+    assert_eq!((status, err["error"].as_str()), (axum::http::StatusCode::CONFLICT, Some("expense_changed")));
     u.post(&format!("{bank}/match"), json!({"links":[{"kind":"expense","id":expense["id"]}]})).await;
     let mut edit = u.get(&path).await;
     for changes in [

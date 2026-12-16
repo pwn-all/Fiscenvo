@@ -1494,8 +1494,9 @@ an expense from a bank line or with a manual bank entry, restoring an expense fr
 receipt IDs with `allow_duplicates`). Expenses without a document number are never checked.
 
 **Concurrent edits.** `PUT /expenses/:id` with the `updated_at` the expense was read with is refused with
-`409 expense_changed` when someone changed it since; without it the version the request itself read is
-used.
+`409 expense_changed` if the version has changed. Without `updated_at` the server checks the version it
+read. Another edit or bank match in progress on the same purchase also returns `409 expense_changed` to
+the editor. Reload the purchase before retrying.
 
 Writes whose date falls inside a **closed** period, that is a filed VAT period or on or before the date
 the books are closed up to ([LEDGER.md → Closing the books](LEDGER.md#closing-the-books)), are refused

@@ -3326,9 +3326,14 @@ async fn lock_line(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
         .ok_or_else(|| AppError::conflict("already_reconciled", "This line is being reconciled right now; reload it"))
 }
 
+/// Matches and edits of the same purchase must not both proceed.
+pub(crate) async fn try_claim(st: &AppState, id: Uuid) -> AppResult<Option<crate::Lease>> {
+    crate::try_lock(&st.db, &format!("bank-doc:{id}")).await
+}
+
 /// Holds document (or recorded payment) `id` for one match: another line matched to it at once gets a 409.
 pub(crate) async fn claim(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
-    crate::try_lock(&st.db, &format!("bank-doc:{id}"))
+    try_claim(st, id)
         .await?
         .ok_or_else(|| AppError::conflict("already_reconciled", "This document is being matched right now; reload it"))
 }

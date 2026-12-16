@@ -2077,7 +2077,7 @@ pub async fn update(
     ctx.require(Role::Accountant)?;
     // A bank match claims the same document before it checks the purchase.
     // Once that claim is released its link is visible, even on the default account.
-    let lease = crate::bank::claim(&st, id).await?;
+    let lease = crate::bank::try_claim(&st, id).await?.ok_or_else(changed)?;
     let result = update_claimed(st, ctx, id, body).await;
     lease.release().await;
     result
