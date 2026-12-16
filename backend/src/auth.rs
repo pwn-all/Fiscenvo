@@ -573,6 +573,26 @@ async fn remember_password(tx: &mut sqlx::PgConnection, user: Uuid) -> AppResult
 pub struct ReqMeta {
     pub ip: String,
     pub user_agent: String,
+    /// Local mode, a request made on this computer itself: from a loopback address, to a local host name, through no
+    /// proxy. A tunnel the owner runs (cloudflared, ngrok) connects from loopback too, but sends the public host name
+    /// or adds forwarding headers.
+    pub here: bool,
+}
+
+/// Headers a proxy or tunnel adds on the way.
+const FORWARDING: [&str; 6] =
+    ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip", "true-client-ip"];
+
+fn from_here(parts: &Parts, ip: &str, cfg: &Config) -> bool {
+    let host = match parts.headers.get(header::HOST) {
+        Some(h) => h.to_str().ok().and_then(|h| h.parse::<axum::http::uri::Authority>().ok()),
+        None => parts.uri.authority().cloned(),
+    };
+    cfg.local.is_some()
+        && !cfg.trust_proxy
+        && ip.parse::<IpAddr>().is_ok_and(|a| a.is_loopback())
+        && host.is_some_and(|h| crate::config::is_local(h.host()))
+        && !FORWARDING.iter().any(|h| parts.headers.contains_key(*h))
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for ReqMeta
@@ -583,7 +603,9 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let st = <AppState as axum::extract::FromRef<S>>::from_ref(state);
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-        Ok(Self { ip: client_ip(&parts.headers, peer, &st.cfg), user_agent: user_agent(&parts.headers) })
+        let ip = client_ip(&parts.headers, peer, &st.cfg);
+        let here = from_here(parts, &ip, &st.cfg);
+        Ok(Self { ip, user_agent: user_agent(&parts.headers), here })
     }
 }
 
@@ -845,7 +867,7 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
         // No factor yet: a restricted session that can only enrol one. An account that already holds
         // company keys (created before MFA was mandatory) must first prove its email address too.
         if holds_keys(&st, user.id).await? {
-            email_code(&st, user.id, &user.email, "enrol", req.email_code.as_deref(), &meta.ip).await?;
+            email_code(&st, user.id, &user.email, "enrol", req.email_code.as_deref(), &meta).await?;
         }
         false
     };
@@ -915,7 +937,7 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     // Before the emailed code is spent, so a refused password does not cost a new one.
     ensure_new_password(&st, &user, "new_password", &req.new_password).await?;
     // The recovery key is one factor; a code sent to the account's email is the second.
-    email_code(&st, user.id, &user.email, "recover", req.email_code.as_deref(), &meta.ip).await?;
+    email_code(&st, user.id, &user.email, "recover", req.email_code.as_deref(), &meta).await?;
 
     let salt: [u8; 16] = crypto::random_bytes();
     let keys = derive_keys(&st, &req.new_password, &salt, st.cfg.kdf).await?;
@@ -1392,15 +1414,14 @@ async fn email_code(
     email: &str,
     purpose: &str,
     code: Option<&str>,
-    ip: &str,
+    meta: &ReqMeta,
 ) -> AppResult<()> {
+    let ip = meta.ip.as_str();
     if st.mailer.is_none() {
         // A local install without email, used on its own computer: being at that computer is the second proof, as
-        // it is for the data folder. Behind the owner's proxy every request comes from this computer, so never then.
-        let here = st.cfg.local.is_some()
-            && !st.cfg.trust_proxy
-            && ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
-        if here {
+        // it is for the data folder. Behind the owner's proxy or tunnel every request comes from this computer too,
+        // so never then (`ReqMeta::here`).
+        if meta.here {
             return Ok(());
         }
         return Err(AppError::new(

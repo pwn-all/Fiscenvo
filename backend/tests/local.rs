@@ -202,14 +202,30 @@ async fn local_mode_access_setting() {
     body["email"] = json!(email);
     body["recovery_key"] = created["recovery_key"].clone();
     body["new_password"] = json!("a brand new passphrase");
-    let from = |ip: [u8; 4]| {
+    // As a browser on this computer sends it: from loopback, to localhost, through no proxy.
+    let from = |ip: [u8; 4], host: &str, header: Option<(&'static str, &str)>| {
         let mut req = lost.request("POST", "/api/auth/recover", &body.to_string(), false);
         req.extensions_mut().insert(ConnectInfo(SocketAddr::from((ip, 50_000))));
+        req.headers_mut().remove("x-forwarded-for");
+        req.headers_mut().insert("host", host.parse().unwrap());
+        if let Some((k, v)) = header {
+            req.headers_mut().insert(k, v.parse().unwrap());
+        }
         req
     };
-    let (another, here) = (from([192, 168, 1, 20]), from([127, 0, 0, 1]));
-    let (status, err) = lost.send(another).await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("email_code_unavailable")), "{err}");
+    // Another computer; or a tunnel the owner runs on this one, which connects from loopback but forwards the public
+    // name or adds its headers.
+    let here = from([127, 0, 0, 1], "localhost:23456", None);
+    for req in [
+        from([192, 168, 1, 20], "localhost:23456", None),
+        from([127, 0, 0, 1], "books.example.ae", None),
+        from([127, 0, 0, 1], "localhost:23456", Some(("cf-connecting-ip", "203.0.113.9"))),
+        from([127, 0, 0, 1], "localhost:23456", Some(("x-forwarded-for", "203.0.113.9"))),
+        from([127, 0, 0, 1], "localhost:23456", Some(("forwarded", "for=203.0.113.9"))),
+    ] {
+        let (status, err) = lost.send(req).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("email_code_unavailable")), "{err}");
+    }
     let (status, res) = lost.send(here).await;
     assert_eq!((status, res["user"]["email"].as_str()), (StatusCode::OK, Some(email.as_str())), "{res}");
 
