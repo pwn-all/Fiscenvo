@@ -44,8 +44,10 @@ and issue recheck the entry versions and expense allocations. If released time h
 or been billed elsewhere, or the costs are no longer available, the draft is refused
 (`409 project_work_changed`). Billed entries cannot be edited or deleted.
 
-Expenses gained an optional `project_id`; invoice lines gained an optional `project_id`. Neither is
-validated against the project list: an unknown id is simply never counted.
+The purchase project is the default for its lines. Choose a different project on a line to
+override it or leave the purchase project blank and tag individual lines. To combine lines,
+choose the same project on each. Invoice lines also accept `project_id`. An unknown project id
+is never counted.
 
 ## Roles
 
@@ -131,10 +133,10 @@ All routes are under `/api/companies/:cid`.
 | POST | `/projects` | `ProjectData` | `201 ProjectDetail` |
 | GET | `/projects/:id` | – | `ProjectDetail`: the project, `figures`, `entries` (newest first), `expenses`, `invoices`, `team` |
 | PUT | `/projects/:id` | `ProjectData` | `ProjectDetail` |
-| POST | `/projects/:id/invoice` | `{ entry_ids, expense_ids, fixed_amount?, issue_date?, exchange_rate? }` | `201 { invoice_id, project }` |
+| POST | `/projects/:id/invoice` | `{ entry_ids, entry_versions?, expense_ids, fixed_amount?, issue_date?, exchange_rate? }` | `201 { invoice_id, project }` |
 | GET | `/time-entries?project_id=&from=&to=&mine=true` | – | `TimeEntry[]` (at most 500) |
 | POST | `/time-entries` | `{ project_id, date, minutes, task?, description?, billable?, user_id? }` | `201 TimeEntry` |
-| PUT | `/time-entries/:id` | same | `TimeEntry` |
+| PUT | `/time-entries/:id` | same plus `updated_at?` and `reprice?` | `TimeEntry` |
 | DELETE | `/time-entries/:id` | – | `204` |
 | GET | `/timer` | – | `{ running: TimeEntry \| null }` |
 | POST | `/timer` | `{ project_id, task?, description? }` | `{ running, stopped }` |

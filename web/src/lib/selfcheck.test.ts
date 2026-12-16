@@ -10,7 +10,7 @@ import { expiryState, lotsLeft, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
-import { formatDuration, parseDuration } from './projects.ts';
+import { formatDuration, parseDuration, purchaseProject } from './projects.ts';
 import { memberRow, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
@@ -26,6 +26,17 @@ import { zh } from './i18n/locales/zh.ts';
 import { hi } from './i18n/locales/hi.ts';
 import { es } from './i18n/locales/es.ts';
 import type { Line } from './types.ts';
+
+test('merging a split purchase keeps its project and cannot combine different allocations', () => {
+	const inherited = { project_id: null };
+	const override = { project_id: 'B' };
+	assert.equal(purchaseProject([inherited, inherited], ''), '');
+	assert.equal(purchaseProject([inherited, inherited], 'A'), 'A');
+	assert.equal(purchaseProject([override, override], 'A'), 'B');
+	assert.equal(purchaseProject([inherited, override], 'B'), 'B');
+	assert.equal(purchaseProject([inherited, override], 'A'), null);
+	assert.equal(purchaseProject([inherited, override], ''), null);
+});
 
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p

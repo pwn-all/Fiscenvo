@@ -21,7 +21,7 @@
 		type PurchaseLine,
 		type VatRecoverySettings
 	} from '#lib/types.ts';
-	import type { ProjectList } from '#lib/projects.ts';
+	import { purchaseProject, type ProjectList } from '#lib/projects.ts';
 	import type { BankOverview } from '#lib/bank.ts';
 	import { fitsBill, type Supplier } from '#lib/suppliers.ts';
 	import Field from './Field.svelte';
@@ -154,7 +154,7 @@
 	});
 	let more = $state(initialMore());
 	// Lines of one supplier document (B001): each with its own category, VAT treatment, amounts and account.
-	type LineForm = { key: number; description: string; category: string; treatment: string; customs: PurchaseLine['customs']; net_amount: string; vat_amount: string; recoverable_percent: string; account: string; dims: Record<string, string> };
+	type LineForm = { key: number; description: string; category: string; treatment: string; customs: PurchaseLine['customs']; net_amount: string; vat_amount: string; recoverable_percent: string; account: string; project_id: string; dims: Record<string, string> };
 	let lineKey = 0;
 	const lineForm = (l?: Partial<PurchaseLine>): LineForm => ({
 		key: ++lineKey,
@@ -166,6 +166,7 @@
 		vat_amount: l?.vat_amount ?? '',
 		recoverable_percent: l?.recoverable_percent ?? (BLOCKED_CATEGORIES.includes(l?.category as never) ? '0' : '100'),
 		account: l?.account ?? '',
+		project_id: l?.project_id ?? '',
 		dims: { ...(l?.dims ?? {}) }
 	});
 	// svelte-ignore state_referenced_locally
@@ -179,7 +180,10 @@
 		];
 		split = true;
 	}
+	const mergedProject = $derived(purchaseProject(lines, more.project_id));
 	function oneLine() {
+		if (mergedProject === null) return;
+		more.project_id = mergedProject;
 		const l = lines[0];
 		if (l) Object.assign(x, { category: l.category, treatment: l.treatment, customs: l.customs ?? 'reverse_charge', net_amount: sumAmounts(lines.map((m) => m.net_amount)), vat_amount: sumPurchaseVat(lines.map((m) => m.vat_amount)), recoverable_percent: l.recoverable_percent });
 		split = false;
@@ -285,6 +289,11 @@
 	});
 
 	let projects = $state<{ id: string; name: string; active: boolean }[]>([]);
+	function projectOptions(selected: string, inherit = false) {
+		const choices = projects.filter((p) => p.active || p.id === selected).map((p) => ({ value: p.id, label: p.name }));
+		if (selected && !choices.some((p) => p.value === selected)) choices.push({ value: selected, label: t('pj.saved_project') });
+		return [{ value: '', label: t(inherit && more.project_id ? 'pj.purchase_project' : 'pj.none') }, ...choices];
+	}
 	onMount(() => {
 		get<ProjectList>(`/api/companies/${cid}/projects`).then(
 			(r) => (projects = r.projects.map((p) => ({ id: p.id, name: p.name, active: p.status === 'active' }))),
@@ -407,9 +416,9 @@
 			document_number: length(x.document_number, 0, 100, false),
 			description: length(x.description, 1, 500),
 			exchange_rate: x.currency !== 'AED' && !(isDecimal(x.exchange_rate, 6) && Number(x.exchange_rate) > 0) ? 'invalid_decimal' : null,
-			net_amount: !x.net_amount.trim() ? 'required' : isDecimal(x.net_amount, 2) ? null : 'invalid_decimal',
+			net_amount: split ? null : !x.net_amount.trim() ? 'required' : isDecimal(x.net_amount, 2) ? null : 'invalid_decimal',
 			vat_amount: split || !x.vat_amount.trim() || isDecimal(x.vat_amount, purchaseVatDp(x.currency, x.treatment, x.customs)) ? null : 'invalid_decimal',
-			recoverable_percent: recoveryPercent(x.recoverable_percent, more.payment_method, more.doc === 'credit_note') ? null : 'out_of_range',
+			recoverable_percent: split || recoveryPercent(x.recoverable_percent, more.payment_method, more.doc === 'credit_note') ? null : 'out_of_range',
 			notes: length(x.notes, 0, 2000, false),
 			original_document: more.doc !== 'invoice' ? length(x.original_document, 0, 100, false) : null,
 			permit_no: x.treatment === 'import_goods' ? length(x.permit_no, 0, 20, false) : null,
@@ -458,7 +467,7 @@
 			net_amount: split ? lineNet : x.net_amount.trim(),
 			vat_amount: split ? lineVat : x.vat_amount.trim() || '0',
 			treatment: (split ? lines[0].treatment : x.treatment) as ExpenseInput['treatment'],
-			recoverable_percent: x.recoverable_percent.trim(),
+			recoverable_percent: (split ? lines[0].recoverable_percent : x.recoverable_percent).trim(),
 			lines: split
 				? lines.map((l) => ({
 						description: l.description.trim(),
@@ -469,6 +478,7 @@
 						vat_amount: decimalInput(l.vat_amount).trim() || '0',
 						recoverable_percent: l.recoverable_percent.trim(),
 						account: l.account || null,
+						project_id: l.project_id || null,
 						attribution: x.attribution as PurchaseLine['attribution'],
 						dims: l.dims
 					}))
@@ -663,7 +673,7 @@
 						id="ex-project"
 						label={t('pj.project')}
 						bind:value={more.project_id}
-						options={[{ value: '', label: t('pj.none') }, ...projects.filter((p) => p.active || p.id === more.project_id).map((p) => ({ value: p.id, label: p.name }))]}
+						options={projectOptions(more.project_id)}
 					/>
 				</div>
 			{/if}
@@ -690,8 +700,9 @@
 				<div class="span2 stack tight">
 					<div class="row between wrap">
 						<span class="label">{t('bill.lines')}</span>
-						{#if !frozen}<button type="button" class="btn sm ghost" onclick={oneLine}>{t('bill.one_line')}</button>{/if}
+						{#if !frozen}<button type="button" class="btn sm ghost" disabled={mergedProject === null} onclick={oneLine}>{t('bill.one_line')}</button>{/if}
 					</div>
+					{#if !frozen && mergedProject === null}<span class="hint" dir="auto">{t('pj.merge_projects')}</span>{/if}
 					{#if errors.lines}<span class="err" role="alert">{tc('v', errors.lines)}</span>{/if}
 					{#each lines as l, i (l.key)}
 						<div class="card line stack tight">
@@ -709,6 +720,9 @@
 								<Field id="ex-l{i}-net" disabled={frozen} label={t('exp.net_amount')} bind:value={l.net_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.net_amount`]} />
 								<Field id="ex-l{i}-vat" disabled={frozen} label={t('exp.vat_amount')} bind:value={l.vat_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.vat_amount`]} />
 								<Field id="ex-l{i}-rec" disabled={frozen} label={t('exp.recoverable')} bind:value={l.recoverable_percent} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.recoverable_percent`]} />
+								{#if projects.length || l.project_id || more.project_id}
+									<Field id="ex-l{i}-project" label={t('pj.project')} bind:value={l.project_id} options={projectOptions(l.project_id, true)} />
+								{/if}
 								<DimsPicker {cid} id="ex-l{i}-dims" bind:value={l.dims} required="purchases" disabled={frozen} error={errors[`lines.${i}.dims`]} />
 							</div>
 						</div>

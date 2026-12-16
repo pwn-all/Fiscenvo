@@ -1409,6 +1409,7 @@ type ExpenseInput = {
   // supplier; an admin changes it with PUT /expenses/:id/supplier
   supplier_id?: string;
   account?: string;             // an expense account of the chart instead of the category's (422 account: invalid)
+  project_id?: string;          // lines inherit this project unless they specify their own (PROJECTS.md)
   lines?: PurchaseLine[];       // ≤ 200; the header's amounts become their totals; one line is stored as the header
   employee_benefit?: EmployeeBenefit;
   received_on?: string;         // the tax invoice (credit note) was received: input tax is recovered from then (≥ date)

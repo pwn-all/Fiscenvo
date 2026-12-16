@@ -108,6 +108,12 @@ export function parseDuration(text: string): number | null {
 	return null;
 }
 
+/** A single purchase line can carry one effective project ("" for none). */
+export function purchaseProject(lines: { project_id?: string | null }[], header: string): string | null {
+	const project = lines[0]?.project_id || header;
+	return lines.every((l) => (l.project_id || header) === project) ? project : null;
+}
+
 /** Minutes as h:mm (0:45, 2:30). */
 export function formatDuration(minutes: number): string {
 	return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`;
