@@ -1971,6 +1971,7 @@ type Disclosure = {
 
 Check keys: `bank_unreconciled`, `draft_invoices`, `purchases_pending_approval`, `payroll_not_approved` (blocking);
 `deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `fx_not_revalued`, `returns_not_filed`.
+The last counts each registered VAT period or Excise month ending in the interval once until filed, even before a draft exists. A VAT group filing covering the whole period counts as filed.
 
 ## Certification readiness
 

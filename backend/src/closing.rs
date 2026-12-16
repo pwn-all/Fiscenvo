@@ -173,49 +173,14 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
     let negative = vals.values().filter(|v| v.on_hand < Decimal::ZERO).count();
     let revalued = crate::fx::runs(st, ctx).await?.iter().any(|r| r.date == to);
     let foreign = !books.foreign_currencies(to).is_empty();
-    let unfiled: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM filings WHERE company_id = $1 AND kind IN ('vat', 'excise') AND status <> 'filed' \
-         AND period_end <= $2 AND period_end >= $3",
-    )
-    .bind(c)
-    .bind(to)
-    .bind(from)
-    .fetch_one(&st.db)
-    .await?;
-    let s = crate::filings::settings(&st.db, c).await?;
-    // A VAT period of the dates without a return worked on here counts as not filed too.
-    let mut vat_missing = 0;
-    if let Some(s) = &s {
-        let mut cursor = to;
-        loop {
-            let p = crate::filings::vat_period(s, cursor);
-            if p.end < from {
-                break;
-            }
-            if p.end <= to {
-                let exists: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2) \
-                     OR EXISTS (SELECT 1 FROM vat_group_periods WHERE company_id = $1 AND period_start = $2 \
-                     AND period_end = $3)",
-                )
-                .bind(c)
-                .bind(p.start)
-                .bind(p.end)
-                .fetch_one(&st.db)
-                .await?;
-                vat_missing += usize::from(!exists);
-            }
-            let Some(prev) = p.start.previous_day() else { break };
-            cursor = prev;
-        }
-    }
+    let unfiled = crate::filings::unfiled_returns(st, ctx, from, to).await?;
     let base = format!("/c/{c}");
     list.extend([
         item("deliveries_not_invoiced", deliveries, false, format!("{base}/deliveries")),
         item("clearing_balances", left, false, format!("{base}/accounting?tab=reports")),
         item("negative_stock", negative, false, format!("{base}/items")),
         item("fx_not_revalued", usize::from(foreign && !revalued), false, format!("{base}/accounting?tab=settings")),
-        item("returns_not_filed", unfiled as usize + vat_missing, false, format!("{base}/tax")),
+        item("returns_not_filed", unfiled, false, format!("{base}/tax")),
     ]);
     let on_bank = crate::bank::clearing_on_bank_code(st, ctx).await?;
     let mut check = item("clearing_on_bank_code", on_bank.len(), false, format!("{base}/bank"));

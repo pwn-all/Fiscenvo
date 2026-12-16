@@ -93,6 +93,63 @@ async fn closing_rechecks_purchases_that_commit_while_it_waits() {
     assert!(after["signed"].is_null());
 }
 
+async fn outstanding_returns(b: &mut Browser, base: &str, end: &str) -> u64 {
+    let report = b.ok("GET", &format!("{base}/close/{end}"), None).await;
+    let check = report["checks"].as_array().unwrap().iter().find(|c| c["key"] == "returns_not_filed").unwrap();
+    assert_eq!(check["blocking"], false);
+    check["count"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn closing_counts_unstarted_excise_months_only_once() {
+    let Some((_, mut b, base, _)) = setup(false).await else { return };
+    b.ok(
+        "PUT",
+        &format!("{base}/excise/settings"),
+        Some(json!({
+            "registered":true, "trn":"100234567800003", "registered_from":"2026-01-19", "activities":["importer"]
+        })),
+    )
+    .await;
+    assert_eq!(outstanding_returns(&mut b, &base, "2026-01-30").await, 0);
+    assert_eq!(outstanding_returns(&mut b, &base, "2026-01-31").await, 1);
+    let jan = format!("{base}/filings/excise/2026-01-01");
+    for item in fiscenvo::excise::CHECKLIST {
+        b.ok("POST", &format!("{jan}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{jan}/approve"), None).await;
+    assert_eq!(outstanding_returns(&mut b, &base, "2026-02-28").await, 2);
+    b.ok("POST", &format!("{jan}/mark-filed"), Some(json!({ "reference": "EX-1", "filed_at": "2026-02-12" }))).await;
+    assert_eq!(outstanding_returns(&mut b, &base, "2026-01-31").await, 0);
+    assert_eq!(outstanding_returns(&mut b, &base, "2026-03-31").await, 2);
+}
+
+#[tokio::test]
+async fn closing_counts_vat_between_registration_and_the_final_day() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    b.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({
+            "vat_period_months":3, "vat_first_period_start":"2026-05-17", "vat_first_period_end":"2026-06-30",
+            "vat_final_period_end":"2026-07-21", "ct_year_end_month":12
+        })),
+    )
+    .await;
+    for (end, expected) in [
+        ("2026-03-31", 0),
+        ("2026-06-29", 0),
+        ("2026-06-30", 1),
+        ("2026-07-20", 1),
+        ("2026-07-21", 2),
+        ("2026-12-31", 2),
+    ] {
+        assert_eq!(outstanding_returns(&mut b, &base, end).await, expected, "{end}");
+    }
+    file_vat(&mut b, &base, "2026-05-17", "2026-07-11").await;
+    assert_eq!(outstanding_returns(&mut b, &base, "2026-12-31").await, 1);
+}
+
 #[tokio::test]
 async fn closing_the_books_locks_every_module() {
     let Some((app, mut owner, base, run)) = setup(true).await else { return };

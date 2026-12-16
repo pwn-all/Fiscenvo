@@ -665,7 +665,7 @@ the one after the current close date (the start of the year when the books were 
 | Balances left on 1160 marketplace clearing, 1170 undeposited funds and 3999 migration clearing | no |
 | Items with negative stock at the day | no |
 | Foreign-currency balances and no revaluation run on the day ([Exchange differences](#exchange-differences)) | no |
-| VAT and Excise returns of the period not filed | no |
+| Unfiled VAT periods and Excise months ending in the interval, including those with no draft (VAT ER Art. 62 and Excise ER Art. 17) | no |
 | A payment provider's clearing account on 1010 with the receipts recorded without an account (made before clearing accounts started at 1011; `clearing_on_bank_code` lists them in `accounts`: [BANK.md](BANK.md#payment-providers)) | no |
 
 The company's own **tasks** (`PUT /close/:period_end { tasks }`: title, the member they are for, `open` or `done`;
