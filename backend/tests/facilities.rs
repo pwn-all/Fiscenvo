@@ -114,6 +114,49 @@ async fn loan_repayments_are_matched_in_date_order() {
     assert_eq!(balance(&mut b, &base, "2026-03-31", "2610").await, dec("0"));
 }
 
+#[tokio::test]
+async fn a_trust_receipt_only_finances_what_the_credit_presented() {
+    let Some((_, _, mut b, base, acc)) = setup("trust-limit").await else { return };
+    let facilities = format!("{base}/bank/facilities");
+    let credit = b
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({"kind":"lc","name":"Import","bank":"ADCB","account_id":acc,
+        "currency":"USD","rate":"3.6725","amount":"10000","start":"2026-01-01","expiry":"2026-06-30"})),
+        )
+        .await;
+    let events = format!("{facilities}/{}/events", credit["id"].as_str().unwrap());
+    let bill = |currency: &str, rate: &str| {
+        json!({"date":"2026-01-02","supplier_name":"Parts","description":"Tools",
+        "category":"cost_of_sales","currency":currency,"exchange_rate":rate,"net_amount":"10000","vat_amount":"0",
+        "treatment":"out_of_scope","due_date":"2026-02-02"})
+    };
+    let eur = b.ok("POST", &format!("{base}/expenses"), Some(bill("EUR", "4"))).await;
+    let usd = b.ok("POST", &format!("{base}/expenses"), Some(bill("USD", "3.6725"))).await;
+    let trust = |e: &Value| {
+        json!({"kind":"trust_receipt","date":"2026-01-09","expense_id":e["id"],"expiry":"2026-04-09",
+        "loan":{"rate":"6","day_count":"act/360"}})
+    };
+    for (expense, field_name, expected) in
+        [(&eur, "expense_id", "other_currency"), (&usd, "expense_id", "not_presented")]
+    {
+        let (s, err) = b.call("POST", &events, Some(trust(expense))).await;
+        assert_eq!((s, field(&err, field_name)), (StatusCode::UNPROCESSABLE_ENTITY, Some(expected)));
+    }
+    let documents =
+        |amount: &str| json!({"kind":"documents","date":"2026-01-05","expense_id":usd["id"],"amount":amount});
+    b.ok("POST", &events, Some(documents("9999.99"))).await;
+    let (s, err) = b.call("POST", &events, Some(trust(&usd))).await;
+    assert_eq!((s, field(&err, "amount")), (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_open")));
+    assert_eq!(balance(&mut b, &base, "2026-01-31", "2610").await, dec("0"));
+    assert_eq!(b.ok("GET", &facilities, None).await.as_array().unwrap().len(), 1);
+    b.ok("POST", &events, Some(documents("0.01"))).await;
+    b.ok("POST", &events, Some(trust(&usd))).await;
+    assert_eq!(balance(&mut b, &base, "2026-01-31", "2610").await, dec("-36725"));
+    assert_eq!(balance(&mut b, &base, "2026-01-31", "7300").await, dec("0"));
+}
+
 /// B082: a 120,000 annuity at 6% over 12 months; its drawdown and two instalments matched from the statement post the
 /// principal to 2610 and the interest out of what accrued (Dr 7150, Cr 2620, by month and due date); Corporate Tax
 /// reads the interest from 7150.

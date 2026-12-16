@@ -74,7 +74,9 @@ and 1 March: 2610 holds 100,495.42 at 31 March; 7150 holds 1,637.63 (January 580
    When the bank keeps the margin towards the payment, the line is less than the bill: write the difference off to 1190
    ([BANK.md](BANK.md#find-and-match)).
 5. **Settled by a trust receipt** (`trust_receipt`, with its maturity and `loan: { rate, day_count }`): the bank paid
-   the bill with a loan. A `loan` (bullet, the bill's open amount at the credit's rate) is made and pays the bill from
+   the bill with a loan. Present that bill under the credit by the financing date. Its currency must match the
+   credit and its open balance must fit the amount presented for it. The total presented must still fit the face
+   value. A `loan` (bullet, the bill's open amount at the credit's rate) is made and pays the bill from
    2610: a 90-day trust receipt of USD 100,000 at 3.6725 and 8% act/360 puts 367,250 in 2610; 30 days of September
    accrue 2,448.33 (Dr 7150, Cr 2620); repaid at maturity with 7,345.00 of interest, 2610 and 2620 clear.
 6. **Expired** or **cancelled**: closed; nothing more is drawn and the line is free again. The margin coming back is a
@@ -118,7 +120,7 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 | GET | `` | – | `Facility[]` with figures: loans `schedule` (`paid`), `drawn`, `repaid`, `outstanding`, `current`, `non_current`, `accrued_interest`; lines `utilised`, `available` (AED); credits and guarantees `open_amount`, `drawn`; all `margin_held`, `lines`, `status` |
 | POST / PUT | `[/:id]` | `{ kind, name, bank, reference?, account_id?, line_id?, currency?, rate?, amount, start, expiry?, notes?, loan?: { rate, method, every, day_count, schedule? }, supplier?, purchase_order_id?, direction?, guarantee_kind?, counterparty?, claim_expiry?, link?: { kind, id }, margin_percent?, commission_percent?, commission_months? }` (`kind` fixed once made) | `Facility`; `422` field errors (loans in AED: `currency: invalid`; `loan.schedule: invalid`; `amount: terms_locked` once lines are matched); `409 period_locked` |
 | DELETE | `/:id` | – | `204`; `409 facility_used` while lines, events or other facilities refer to it |
-| POST | `/:id/events` | `{ kind, date, amount?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open \| exceeds_facility`, `expense_id: required \| invalid`, `date: before_cutover`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in a closed period (`409 period_locked`) |
+| POST | `/:id/events` | `{ kind, date, amount?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open \| exceeds_facility`, `expense_id: required \| invalid \| not_presented \| other_currency`, `date: before_cutover`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in a closed period (`409 period_locked`) |
 | DELETE | `/:id/events/last` | – | `Facility` |
 | GET | `/report?date&format` | – | `{ date, header, rows }`, or the file |
 

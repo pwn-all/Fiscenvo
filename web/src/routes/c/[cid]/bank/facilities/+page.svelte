@@ -525,7 +525,7 @@
 									id="fe-bill"
 									label={t('tr.f_bill')}
 									bind:value={ev.expense_id}
-									options={[{ value: '', label: t('common.select') }, ...bills.map((b) => ({ value: b.id, label: `${b.supplier_name} · ${b.document_number ?? date(b.date)} · ${money(b.open_balance ?? '0', b.currency)}` }))]}
+									options={[{ value: '', label: t('common.select') }, ...bills.filter((b) => ev.kind !== 'trust_receipt' || (b.currency === f.currency && f.events.some((e) => e.kind === 'documents' && e.expense_id === b.id && e.date <= ev.date))).map((b) => ({ value: b.id, label: `${b.supplier_name} · ${b.document_number ?? date(b.date)} · ${money(b.open_balance ?? '0', b.currency)}` }))]}
 								/>
 							{/if}
 							{#if ev.kind === 'trust_receipt'}

@@ -1318,8 +1318,30 @@ async fn add_event_held(
                 let e = crate::expenses::load_locked(&mut tx, &ctx, bill, false)
                     .await
                     .map_err(|_| AppError::field("expense_id", "invalid"))?;
+                if e.data.currency != f.data.currency {
+                    return Err(AppError::field("expense_id", "other_currency"));
+                }
+                // A presentation already draws on the face value. Only its bill, by the
+                // financing date, can become a trust receipt under this credit.
+                let presented: Decimal = f
+                    .data
+                    .events
+                    .iter()
+                    .filter(|ev| {
+                        ev.kind == "documents"
+                            && ev.expense_id == Some(bill)
+                            && day(&ev.date).is_some_and(|d| d <= date)
+                    })
+                    .filter_map(|ev| ev.amount)
+                    .sum();
+                if presented.is_zero() {
+                    return Err(AppError::field("expense_id", "not_presented"));
+                }
                 let open = e.open_balance();
-                let principal = round2(open * if e.data.currency == "AED" { Decimal::ONE } else { fx(&f.data) });
+                if open > presented || total(&f.data, "documents") > face(&f.data) {
+                    return Err(AppError::field("amount", "exceeds_open"));
+                }
+                let principal = round2(open * fx(&f.data));
                 let mut data = FacilityData {
                     name: format!("Trust receipt · {}", f.data.reference.as_deref().unwrap_or(&f.data.name)),
                     bank: f.data.bank.clone(),

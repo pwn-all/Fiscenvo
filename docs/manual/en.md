@@ -1587,6 +1587,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
+- To finance a bill with a trust receipt, first present it under the letter of credit. Use a bill in the same currency
+  and make sure its unpaid amount fits the documents presented by the financing date.
 - Match loan repayments in date order. If you missed one, undo later repayments first and match them again in order.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.
