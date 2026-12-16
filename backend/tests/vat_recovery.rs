@@ -1889,6 +1889,25 @@ async fn cash_payments_above_the_limit() {
     assert!(q1["checklist"].as_array().unwrap().iter().all(|c| c["reason"].is_null()), "{}", q1["checklist"]);
 }
 
+/// A bill the cash limit takes at its tax point still has each line's recoverable share checked (0 to 100): paid by
+/// bank later, the line recovers at that share, which may never exceed the VAT charged (Decree-Law Arts. 54-55).
+#[tokio::test]
+async fn a_cash_blocked_bill_still_checks_each_lines_recoverable_share() {
+    let Some((mut b, base)) = setup().await else { return };
+    for percent in ["1000", "-5"] {
+        let line = |net: &str, vat: &str, p: &str| {
+            json!({ "description": "Part", "category": "office", "net_amount": net, "vat_amount": vat,
+                    "treatment": "standard", "recoverable_percent": p, "attribution": "taxable" })
+        };
+        let extra = json!({ "document_number": "M-1", "due_date": "2027-03-31", "intended_payment_method": "cash",
+                            "lines": [line("120000", "6000", percent), line("1", "0.05", "100")] });
+        let (status, err) =
+            b.call("POST", &format!("{base}/expenses"), Some(purchase("2027-02-01", "0", "0", "taxable", extra))).await;
+        let field = err["fields"]["lines.0.recoverable_percent"].as_str();
+        assert_eq!((status, field), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")), "{err}");
+    }
+}
+
 /// B043: an out-of-scope sales line for a supply made outside the UAE that would be taxable here (Decree-Law Art.
 /// 54(1)(b)) counts as a taxable supply in the supplies-based recovery percentage (tax years commencing after 1 October
 /// 2027, Executive Regulation Art. 55(7) as amended); unflagged ones count for nothing, and the input-tax method ignores

@@ -1270,7 +1270,9 @@ impl ExpenseData {
         if self.lines.is_empty() {
             self.validate_line("", &mut e, min, max);
         }
-        let parts = if self.lines.is_empty() { Vec::new() } else { self.parts() };
+        // Before the cash limit, which zeroes every recoverable share at the tax point: a payment by bank later
+        // recovers at the line's own share, so it is checked all the same.
+        let parts = if self.lines.is_empty() { Vec::new() } else { self.split() };
         for (i, (l, part)) in self.lines.iter().zip(&parts).enumerate() {
             let p = format!("lines.{i}.");
             e.text(&format!("{p}description"), &l.description, 1, 500);
