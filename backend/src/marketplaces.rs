@@ -845,6 +845,7 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                             reason: Some(format!("Refunds to {} customers", label(&s.marketplace))),
                             event_date: None,
                             references: Vec::new(),
+                            previous_aed: None,
                             values: Vec::new(),
                         });
                     }

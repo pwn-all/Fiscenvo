@@ -402,6 +402,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'rc.DL8.48.8.3': 'تجارة الخردة المعدنية',
 
 	'cn.section': 'تفاصيل الإشعار الدائن',
+	'cn.previous_aed': 'Previous supply value (AED)',
+	'cn.previous_hint': 'For a tax invoice issued elsewhere, enter the value before VAT after all previous credits.',
 	'cn.original_number': 'رقم الفاتورة الأصلية',
 	'cn.original_date': 'تاريخ الفاتورة الأصلية',
 	'cn.reason_code': 'السبب',

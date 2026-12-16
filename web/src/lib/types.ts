@@ -445,6 +445,7 @@ export type EinvoiceRecord = {
 
 export type CreditNoteInfo = {
 	original_invoice_id?: string;
+	previous_aed?: string;
 	original_number?: string;
 	original_issue_date?: string;
 	reason_code: CreditReason;

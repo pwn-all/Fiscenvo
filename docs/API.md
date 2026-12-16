@@ -771,6 +771,7 @@ type Invoice = {
   credit_note?: { original_invoice_id?: string; original_number?: string; original_issue_date?: string;
                   reason_code: "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E" | "VD";
                   reason?: string;
+                  previous_aed?: string; // external originals only, supply value after earlier credits, excluding VAT
                   values?: {before_aed: string; corrected_aed: string; vat_aed: string}[]; // read-only, original first
                   event_date?: string };  // credit notes: the day of the event it records (Art. 61(1)), not after
                                   // issue_date (422 credit_note.event_date: out_of_range); it is due 14 days later
@@ -779,7 +780,7 @@ type Invoice = {
                                   // found on issue (E-INVOICING.md "Excluded transactions"): 422
                                   // einvoice_excluded: invalid | expired
   debit_note?: { original_invoice_id?: string; original_number: string; original_issue_date: string;
-                 reason_code: "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.E"; reason?: string };
+                 reason_code: "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.E"; reason?: string; event_date?: string };
                                   // only on kind "invoice": a debit note (see below); supply_date is dropped
   lines: Line[];
   notes?: string; terms?: string;

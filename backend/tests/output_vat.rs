@@ -1358,3 +1358,69 @@ async fn an_export_warning_clears_only_when_the_goods_are_fully_taxed() {
         assert_eq!(check(&f, "export_evidence_missing").is_none(), cleared, "{name}");
     }
 }
+
+/// A local note supplied through the API can name its invoice by number. Its
+/// issued copy and any later credit must use the same sale and VAT balance.
+#[tokio::test]
+async fn a_local_credit_cannot_bypass_limits_by_omitting_the_id() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Car", "G", "100", "S")]))).await;
+    let path = format!("{base}/invoices/{}/credit-note", id(&sale));
+    let first = id(&b.ok("POST", &path, None).await);
+    let mut next = b.ok("POST", &path, None).await;
+    let next_path = format!("{base}/invoices/{}", id(&next));
+    next["credit_note"]["original_invoice_id"] = Value::Null;
+    next["credit_note"]["previous_aed"] = json!("100");
+    b.ok("PUT", &next_path, Some(next)).await;
+    b.ok("POST", &format!("{base}/invoices/{first}/issue"), None).await;
+    let (status, err) = b.call("POST", &format!("{next_path}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_original")));
+}
+
+#[tokio::test]
+async fn a_linked_credit_uses_the_same_invoice_for_identification_and_values() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Work", "S", "1000", "S")]))).await;
+    let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sale)), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["credit_note"]["original_number"] = json!("OTHER-9");
+    note["credit_note"]["original_issue_date"] = json!("2026-01-01");
+    note["credit_note"]["previous_aed"] = json!("2300");
+    b.ok("PUT", &path, Some(note)).await;
+    let cn = b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(cn["credit_note"]["original_number"], sale["number"]);
+    assert_eq!(cn["credit_note"]["original_issue_date"], sale["issue_date"]);
+    assert_eq!(cn["credit_note"]["values"][0]["before_aed"], "1000.00");
+}
+
+#[tokio::test]
+async fn a_tax_credit_for_an_external_invoice_needs_its_previous_value() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut note = invoice(&buyer, "2026-01-10", json!([line("Work", "S", "100", "S")]));
+    note["kind"] = json!("credit_note");
+    note["credit_note"] =
+        json!({"original_number":"EXT-103","original_issue_date":"2025-12-10","reason_code":"DL8.61.1.C"});
+    let draft = b.ok("POST", &format!("{base}/invoices"), Some(note)).await;
+    let path = format!("{base}/invoices/{}", id(&draft));
+    let err = b.call("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(
+        (err.0, field(&err, "credit_note.previous_aed").as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let mut note = draft;
+    note["credit_note"]["previous_aed"] = json!("99.99");
+    b.ok("PUT", &path, Some(note)).await;
+    let err = b.call("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(
+        (err.0, field(&err, "credit_note.previous_aed").as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let mut note = b.ok("GET", &path, None).await;
+    note["credit_note"]["previous_aed"] = json!("800");
+    b.ok("PUT", &path, Some(note)).await;
+    let cn = b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(cn["credit_note"]["values"], json!([{"before_aed":"800.00","corrected_aed":"700.00","vat_aed":"5.00"}]));
+}

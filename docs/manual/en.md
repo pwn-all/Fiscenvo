@@ -872,6 +872,10 @@ To correct or cancel an issued invoice:
 
 4. Issue the credit note.
 
+Fiscenvo takes the original number, date and previous value from the invoice. For a tax invoice
+issued elsewhere, enter its value in AED after earlier credits, excluding VAT. The printed note shows
+the previous value, the corrected value, the difference and the VAT on that difference.
+
 When issued, the credit note is applied at once to what is still due on the original invoice. Credit
 left over can be used with **Apply to invoice** (another open invoice of the same customer, currency
 and exchange rate) or paid back with **Record refund**. Credit notes reduce the VAT return in the

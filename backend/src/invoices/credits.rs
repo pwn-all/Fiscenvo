@@ -51,6 +51,53 @@ fn supply(balances: &Balances, id: &Uuid) -> (Decimal, Decimal) {
     (round2(net * b.fx), b.available.get(&Limit::VatAed("S".into())).copied().unwrap_or_default())
 }
 
+pub(super) fn number(s: &Stored) -> Option<&str> {
+    s.doc.raised_by_buyer.as_ref().map(|r| r.number.as_str()).or(s.number.as_deref())
+}
+
+/// Naming a local invoice without its ID must still check its credit and bad-debt limits.
+/// A buyer-issued invoice has the buyer's number on the document, not our internal suffix.
+pub(super) async fn resolve_number(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> AppResult<()> {
+    let Some(c) = input.credit_note.as_mut().filter(|c| c.original_invoice_id.is_none()) else { return Ok(()) };
+    let Some(n) = c.original_number.as_deref() else { return Ok(()) };
+    let docs = load_kinds(&st.db, ctx, input.kind == "self_billed").await?;
+    c.original_invoice_id = docs
+        .iter()
+        .find(|o| {
+            o.issued()
+                && !o.doc.input.credit()
+                && o.doc.input.customer_id == input.customer_id
+                && number(o) == Some(n.trim())
+        })
+        .map(|o| o.id);
+    Ok(())
+}
+
+fn external_value(s: &mut Stored) -> AppResult<()> {
+    let Some(c) = s.doc.input.credit_note.as_ref() else { return Ok(()) };
+    if !s.doc.input.credit()
+        || s.doc.raised_by_buyer.is_some()
+        || c.original_number.is_none()
+        || s.doc.type_code.as_deref() == Some("81")
+    {
+        return Ok(());
+    }
+    let previous = c.previous_aed.ok_or_else(|| AppError::field("credit_note.previous_aed", "required"))?;
+    let t = s.doc.totals();
+    let corrected = previous - round2(t.tax_exclusive * s.doc.fx());
+    if corrected < Decimal::ZERO {
+        return Err(AppError::field("credit_note.previous_aed", "out_of_range"));
+    }
+    if let Some(c) = &mut s.doc.input.credit_note {
+        c.values = vec![CreditValue {
+            before_aed: round2(previous),
+            corrected_aed: round2(corrected),
+            vat_aed: t.tax_total_aed,
+        }];
+    }
+    Ok(())
+}
+
 fn references(s: &Stored) -> Vec<Uuid> {
     let Some(c) = s.doc.input.credit_note.as_ref().filter(|_| s.doc.input.credit()) else { return Vec::new() };
     c.original_invoice_id.into_iter().chain(c.references.iter().filter_map(|r| r.invoice_id)).collect()
@@ -287,6 +334,7 @@ fn price_margin_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
 pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
     let ids = references(s);
     if ids.is_empty() {
+        external_value(s)?;
         return if s.kind == "credit_note" { crate::retention::check_credit(s, &[]) } else { Ok(()) };
     }
     crate::orders::lock_invoices(tx, ctx, &ids).await?;

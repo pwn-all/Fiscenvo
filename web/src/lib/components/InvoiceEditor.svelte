@@ -571,6 +571,7 @@
 			credit_note: isCredit && inv.credit_note
 				? {
 						...inv.credit_note,
+						previous_aed: inv.credit_note.original_invoice_id ? undefined : opt(decimalInput(inv.credit_note.previous_aed ?? '')),
 						original_number: opt(inv.credit_note.original_number),
 						original_issue_date: opt(inv.credit_note.original_issue_date),
 						reason: opt(inv.credit_note.reason),
@@ -813,11 +814,12 @@
 						id="cn-number"
 						label={t('cn.original_number')}
 						bind:value={inv.credit_note.original_number}
+						readonly={!!inv.credit_note.original_invoice_id}
 						optional={inv.credit_note.reason_code === 'VD'}
 						dir="ltr"
 						error={errors['credit_note.original_number']}
 					/>
-					<Field id="cn-date" label={t('cn.original_date')} type="date" bind:value={inv.credit_note.original_issue_date} optional error={errors['credit_note.original_issue_date']} />
+					<Field id="cn-date" label={t('cn.original_date')} type="date" bind:value={inv.credit_note.original_issue_date} readonly={!!inv.credit_note.original_invoice_id} optional={inv.credit_note.reason_code === 'VD'} error={errors['credit_note.original_issue_date']} />
 				</div>
 				<div class="grid c2">
 					<Field
@@ -829,6 +831,16 @@
 						hint={t('mnd.event_hint')}
 						error={errors['credit_note.event_date']}
 					/>
+					{#if !inv.credit_note.original_invoice_id && (inv.credit_note.reason_code !== 'VD' || inv.credit_note.original_number?.trim())}
+						<Field
+							id="cn-previous"
+							label={t('cn.previous_aed')}
+							bind:value={inv.credit_note.previous_aed}
+							inputmode="decimal"
+							hint={t('cn.previous_hint')}
+							error={errors['credit_note.previous_aed']}
+						/>
+					{/if}
 					<Field id="cn-text" label={t('cn.reason')} bind:value={inv.credit_note.reason} optional />
 				</div>
 				{#if others !== null && inv.credit_note.reason_code !== 'VD'}

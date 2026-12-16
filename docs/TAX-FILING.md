@@ -246,7 +246,8 @@ charge](#domestic-reverse-charge)).
 
 A newly issued credit note prints the supply value immediately before and after the credit, the difference
 and the VAT on that difference in AED for each linked invoice (Executive Regulation Art. 60(1)(e)).
-Earlier credits reduce the starting value. Payments have no effect on it. Reprints keep the amounts at issue.
+Earlier credits reduce the starting value. Payments have no effect on it. For a tax invoice issued
+elsewhere, supply its previous adjusted AED value before VAT. Reprints keep the amounts at issue.
 The supplier's own margin VAT stays private.
 
 A tax credit note's tax is "a reduction of the Output Tax for the Registrant" and "a reduction of the Input

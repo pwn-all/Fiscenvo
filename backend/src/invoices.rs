@@ -173,6 +173,9 @@ pub struct CreditNoteRef {
     pub original_invoice_id: Option<Uuid>,
     pub original_number: Option<String>,
     pub original_issue_date: Option<String>,
+    /// For an invoice issued elsewhere, its AED supply value after earlier credits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_aed: Option<Decimal>,
     pub reason_code: String,
     pub reason: Option<String>,
     /// A credit note: the day of the event it records (the supply cancelled, the price reduced, the goods returned:
@@ -1751,6 +1754,9 @@ pub fn normalize(input: &mut InvoiceInput) {
     let credit = input.credit();
     for note in [&mut input.credit_note, &mut input.debit_note].into_iter().flatten() {
         note.values.clear();
+        if !credit || note.original_invoice_id.is_some() {
+            note.previous_aed = None;
+        }
     }
     if let Some(c) = &mut input.credit_note {
         if !credit || input.kind == "self_billed" {
@@ -1964,6 +1970,16 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
                     }
                 }
                 opt_date(&mut e, "credit_note.original_issue_date", &cn.original_issue_date);
+                e.opt_text("credit_note.original_number", &cn.original_number, 100);
+                if let Some(value) = cn.previous_aed {
+                    e.decimal(
+                        "credit_note.previous_aed",
+                        value,
+                        Decimal::ZERO,
+                        Decimal::from(1_000_000_000_000_000_000u64),
+                        2,
+                    );
+                }
                 e.opt_text("credit_note.reason", &cn.reason, 500);
                 // The event comes before the note that records it.
                 if let (Some(event), Some(issue)) = (opt_date(&mut e, "credit_note.event_date", &cn.event_date), issue)
@@ -2718,6 +2734,9 @@ pub(crate) async fn issue_loaded(
     // A self-billed credit note corrects a self-billed invoice of the same supplier, and books against its purchase.
     let credit = s.doc.input.credit();
     let self_billed = s.kind == "self_billed";
+    if credit {
+        credits::resolve_number(st, ctx, &mut s.doc.input).await?;
+    }
     let reference = if credit { &s.doc.input.credit_note } else { &s.doc.input.debit_note };
     let original = reference.as_ref().and_then(|c| c.original_invoice_id);
     let mut inherited_b2c = None;
@@ -2741,6 +2760,11 @@ pub(crate) async fn issue_loaded(
             || !o.doc.input.same_principal(&s.doc.input)
         {
             return Err(invalid());
+        }
+        if let Some(c) = s.doc.input.credit_note.as_mut().filter(|_| credit) {
+            c.original_number = credits::number(&o).map(str::to_owned);
+            c.original_issue_date = Some(o.doc.input.issue_date.clone());
+            c.previous_aed = None;
         }
         if let Some(day) = s.doc.input.debit_note.as_ref().and_then(|n| n.event_date.as_deref())
             && day < o.doc.input.issue_date.as_str()
@@ -3170,7 +3194,7 @@ async fn credit_references(
         {
             return Err(invalid());
         }
-        let number = o.doc.raised_by_buyer.as_ref().map(|r| r.number.clone()).or(o.number.clone()).unwrap_or_default();
+        let number = credits::number(&o).unwrap_or_default().to_owned();
         out.push(InvoiceRef { invoice_id: Some(o.id), number, issue_date: o.doc.input.issue_date.clone() });
     }
     Ok(out)
@@ -3697,7 +3721,8 @@ pub fn note_input(
     let reference = CreditNoteRef {
         original_invoice_id: Some(orig.id),
         // A sale our customer raised names its number, not ours with the buyer's TRN added.
-        original_number: orig.doc.raised_by_buyer.as_ref().map(|r| r.number.clone()).or(orig.number.clone()),
+        original_number: credits::number(orig).map(str::to_owned),
+        previous_aed: None,
         original_issue_date: Some(o.issue_date.clone()),
         reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
         reason,

@@ -621,6 +621,13 @@ returning a fixed asset or an advance (they correct their one invoice). The XML 
 the PDF lists them under *Original invoices*. On issue the credit settles the original first, then the others in
 order, while credit is left.
 
+When issuing a credit note, the invoice ID determines the number and date printed on the note.
+If a request supplies just the number and date, an issued invoice of that customer with that number
+still counts as a local reference. For a tax invoice issued elsewhere, enter `credit_note.previous_aed`,
+the supply value in AED after all earlier corrections and before VAT. This amount must cover the
+current reduction. The issued note keeps both values and the VAT on their difference (Executive
+Regulation Art. 60(1)(e)). Check outside records for earlier credits against an external invoice.
+
 ## Batch numbers
 
 A line's batches (docs/ITEMS.md "Batches, serials and bins", frozen on issue) reach the e-invoice as its batch

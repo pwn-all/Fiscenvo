@@ -312,6 +312,14 @@ async fn fuzz_api_imports() {
         // A bill exported a row per line (grouped into one purchase with lines) and a one-line purchase.
         ("purchases", format!("{base}/import/expenses"), json!({ "dry_run": true, "rows": purchase_rows() })),
         ("einvoice bulk", format!("{base}/einvoices/submit"), json!({ "ids": [inv] })),
+        (
+            "external credit note",
+            format!("{base}/invoices"),
+            json!({ "kind": "credit_note", "customer_id": buyer, "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+                "credit_note": { "original_number": "EXT-103", "original_issue_date": "2026-11-20", "previous_aed": "800",
+                                "reason_code": "DL8.61.1.C", "event_date": "2026-11-30" },
+                "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] }),
+        ),
         // Discounts and charges on the whole document, attachments and the issue date's reason (E-INVOICING.md).
         (
             "invoice adjustments",

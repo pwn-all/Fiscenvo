@@ -400,6 +400,8 @@ export const en = {
 	'rc.DL8.48.8.3': 'Metal scrap',
 
 	'cn.section': 'Credit note details',
+	'cn.previous_aed': 'Previous supply value (AED)',
+	'cn.previous_hint': 'For a tax invoice issued elsewhere, enter the value before VAT after all previous credits.',
 	'cn.original_number': 'Original invoice number',
 	'cn.original_date': 'Original invoice date',
 	'cn.reason_code': 'Reason',
