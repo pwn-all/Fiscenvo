@@ -564,6 +564,17 @@ impl InvoiceInput {
         }
     }
 
+    /// The contract percentage is based on certified work, but only the net
+    /// consideration after discounts and advance deductions can be held.
+    pub(crate) fn check_upfront(&self, t: &Totals) -> AppResult<()> {
+        if self.retention.as_ref().is_some_and(|r| r.vat == "upfront")
+            && self.retention_withheld(t) > t.tax_exclusive - t.on_behalf
+        {
+            return Err(AppError::field("retention.percent", "out_of_range"));
+        }
+        Ok(())
+    }
+
     /// Transaction flag `i` (BTAE-02, `pint_ae::FLAG_*`).
     pub fn flag(&self, i: usize) -> bool {
         self.transaction_flags.as_bytes().get(i) == Some(&b'1')
@@ -2147,7 +2158,11 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             e.text(&format!("credit_note.references.{i}.issue_date"), &r.issue_date, 0, 10);
         }
     }
-    e.finish()
+    e.finish()?;
+    if input.retention.as_ref().is_some_and(|r| r.vat == "upfront") {
+        input.check_upfront(&calc::compute_doc(&input.lines, &input.adjustments, &[], Decimal::ONE))?;
+    }
+    Ok(())
 }
 
 /// Document-level allowances and charges (`calc::Adjustment`): an amount or a percentage, a reason or its code from

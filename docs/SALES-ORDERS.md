@@ -189,6 +189,8 @@ all its invoices together), a release `schedule` (shares by due date, such as ha
 defects-liability period ends) and the VAT treatment:
 
 - **`upfront`**: the tax invoice is billed and taxed in full; the retention is a part of the receivable not yet due.
+  The amount withheld cannot exceed net consideration after allowances and advance deductions, excluding charges
+  collected for others. If it does, reduce the percentage or set a cap (`422 retention.percent: out_of_range`).
   It waits in **1105 Retention receivable** (Dr 1100 for the rest, Dr 1105 for the retention / Cr 4000, Cr 2100),
   is not in the invoice's *due* (reminders, statements, payment links ask for the rest) and is stated in the
   e-invoice's payment terms (IBT-020), which keeps the whole amount. **Release** makes it due on its date

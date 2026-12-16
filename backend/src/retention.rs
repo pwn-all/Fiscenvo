@@ -176,6 +176,7 @@ pub async fn check_invoice(
     s: &mut Stored,
 ) -> AppResult<()> {
     let t = s.doc.totals();
+    s.doc.input.check_upfront(&t)?;
     let lines = &s.doc.input.lines;
     if !s.doc.input.retention_withheld(&t).is_zero() || lines.iter().any(|l| l.retention_of.is_some()) {
         let custom = crate::ledger::settings(st, ctx).await?.accounts;

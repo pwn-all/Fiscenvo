@@ -192,3 +192,23 @@ async fn retention_rounding_never_exceeds_the_contract() {
     let draft = co.owner.get(&co.p(&format!("invoices/{}", released["invoice_id"].as_str().unwrap()))).await;
     assert_eq!(d(&draft["totals"]["tax_exclusive"]), dec("0.02"));
 }
+
+#[tokio::test]
+async fn upfront_retention_cannot_exceed_the_discounted_invoice() {
+    let Some((mut co, mut input)) = contract().await else { return };
+    let path = co.p("invoices");
+    input["lines"][0]["unit_price"] = json!("1000");
+    input["lines"][0]["tax_category"] = json!("Z");
+    input["adjustments"] = json!([{"amount":"100","reason":"Discount","tax_category":"Z"}]);
+    for pct in ["100", "90.01"] {
+        input["retention"] = json!({"percent":pct,"vat":"upfront"});
+        let err =
+            co.owner.fails(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "POST", &path, Some(input.clone())).await;
+        assert_eq!(err["fields"]["retention.percent"], "out_of_range");
+    }
+    input["retention"]["percent"] = json!("90");
+    let draft = co.owner.post(&path, input).await;
+    co.owner.post(&format!("{path}/{}/issue", id(&draft)), json!({})).await;
+    let t = tb(&mut co.owner, &co.base, &today().to_string()).await;
+    assert_eq!((t.get("1105"), t.get("1100")), (dec("900"), Decimal::ZERO));
+}
