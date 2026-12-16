@@ -740,6 +740,25 @@ async fn intercompany_write_off_releases_margin_against_the_loss() {
 }
 
 #[tokio::test]
+async fn intercompany_write_down_is_limited_to_group_cost() {
+    let Some(mut g) = InternalSale::new(&["80"], false, "2026-03-02").await else { return };
+    let path = format!("{}/items/{}/movements", g.buyer, g.items[0]);
+    // The local cost is 100. A write-down to zero loses 80 for the group, and a recovery
+    // above group cost cannot bring back more than the group's original loss (IAS 2.33-34).
+    for (date, change, stock, loss) in
+        [("2026-03-10", "-100", "0", "80"), ("2026-03-15", "70", "70", "10"), ("2026-03-20", "20", "80", "0")]
+    {
+        g.co.owner.post(&path, json!({"date":date,"kind":"value","value":change,"reason":"NRV review"})).await;
+        assert_eq!(g.account(date, "1200").await, dec(stock));
+        assert_eq!(g.account(date, "5100").await, dec(loss));
+        assert_eq!(g.profit("2026-03-01", date).await, -dec(loss));
+    }
+    g.resell(0).await;
+    assert_eq!(g.account("2026-04-30", "1200").await, Decimal::ZERO);
+    assert_eq!(g.profit("2026-04-01", "2026-04-30").await, dec("20"));
+}
+
+#[tokio::test]
 async fn intercompany_resale_releases_only_that_products_margin() {
     let Some(mut g) = InternalSale::new(&["80", "40"], false, "2026-03-02").await else { return };
     g.resell(1).await;

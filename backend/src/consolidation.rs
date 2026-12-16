@@ -724,6 +724,44 @@ impl Eliminations {
         });
     }
 
+    /// Follow the buyer's weighted average once per product, across all its internal receipts.
+    fn stock_changes(&mut self, i: usize, history: &[crate::items::Applied], margins: &HashMap<Uuid, Decimal>) {
+        use crate::items::EventKind;
+        let (mut held, mut loss) = (Decimal::ZERO, Decimal::ZERO);
+        for a in history {
+            if a.kind == EventKind::Receipt {
+                if let Some(&margin) = margins.get(&a.source_id) {
+                    held += margin;
+                    self.margin(i, a.date, -margin, DIFFERENCES);
+                }
+            } else if a.kind == EventKind::Value {
+                // At net realisable value, first absorb the internal profit. On a reversal
+                // restore only the loss on the group's remaining units (IAS 2.9, 33–34).
+                let release = if a.value < Decimal::ZERO { held.min(-a.value) } else { loss.min(a.value) - a.value };
+                loss -= a.value + release;
+                held -= release;
+                self.margin(i, a.date, release, acct::STOCK_ADJUSTMENTS);
+            } else if a.quantity < Decimal::ZERO && !self.links[i].contains_key(&a.source_id) {
+                let account = match a.kind {
+                    EventKind::Sale | EventKind::Delivery => acct::COST_OF_SALES,
+                    EventKind::Adjustment => acct::STOCK_ADJUSTMENTS,
+                    _ => continue,
+                };
+                let share = |balance: Decimal| {
+                    if a.on_hand <= Decimal::ZERO {
+                        balance
+                    } else {
+                        crate::calc::round2(balance * (-a.quantity) / (a.on_hand - a.quantity))
+                    }
+                };
+                loss -= share(loss);
+                let release = share(held);
+                held -= release;
+                self.margin(i, a.date, release, account);
+            }
+        }
+    }
+
     fn apply(&self, m: &mut Matrix, from: Option<Date>, to: Date) {
         for p in self.stock.iter().flatten().filter(|p| p.date <= to && from.is_none_or(|f| p.date >= f)) {
             for l in &p.lines {
@@ -875,6 +913,7 @@ pub(crate) async fn eliminations(
         if buyer.bills.is_empty() {
             continue;
         }
+        let mut margins = HashMap::<Uuid, HashMap<Uuid, Decimal>>::new();
         for e in members[i].1.expenses().iter().filter(|e| !e.data.credit_note) {
             let Some(&(j, false)) = out.links[i].get(&e.id) else { continue };
             let Some(number) = e.data.document_number.as_deref() else { continue };
@@ -910,31 +949,15 @@ pub(crate) async fn eliminations(
             for id in ids {
                 let Some(product) = stock[j].product(&sold, &buyer.products[id]) else { continue };
                 let cost = sold.get_mut(&product).expect("matched product");
-                let mut held = Decimal::ZERO;
-                for a in &buyer.values[id].history {
-                    if receipt(a) {
-                        let Some(part) = cost.take(a.quantity) else { continue };
-                        out.links[i].insert(a.source_id, (j, false));
-                        let margin = a.value - a.variance - part;
-                        held += margin;
-                        out.margin(i, a.date, -margin, DIFFERENCES);
-                    } else if a.quantity < Decimal::ZERO && !held.is_zero() && !out.links[i].contains_key(&a.source_id)
-                    {
-                        let account = match a.kind {
-                            EventKind::Sale | EventKind::Delivery => acct::COST_OF_SALES,
-                            EventKind::Adjustment => acct::STOCK_ADJUSTMENTS,
-                            _ => continue,
-                        };
-                        let release = if a.on_hand <= Decimal::ZERO {
-                            held
-                        } else {
-                            crate::calc::round2(held * (-a.quantity) / (a.on_hand - a.quantity))
-                        };
-                        held -= release;
-                        out.margin(i, a.date, release, account);
-                    }
+                for a in buyer.values[id].history.iter().filter(|a| receipt(a)) {
+                    let Some(part) = cost.take(a.quantity) else { continue };
+                    out.links[i].insert(a.source_id, (j, false));
+                    margins.entry(*id).or_default().insert(a.source_id, a.value - a.variance - part);
                 }
             }
+        }
+        for (id, received) in margins {
+            out.stock_changes(i, &buyer.values[&id].history, &received);
         }
     }
     Ok(out)

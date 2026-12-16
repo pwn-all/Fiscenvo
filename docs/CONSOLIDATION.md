@@ -63,7 +63,10 @@ stock (goods on their way, among the elimination differences) until its receipt.
 goods issued on the invoice or the deliveries it bills, earliest delivery first. For several products, the
 companies need matching SKUs or unique matching product names and units. A bill received later clears the cost
 on its posting date. Each sale or delivery outside the group releases its weighted-average share of that product's
-margin against cost of sales. A write-off releases the same share against stock adjustments. The Tax Group's
+margin against cost of sales. A write-off releases the same share against stock adjustments. A write-down
+to net realisable value first absorbs the deferred profit. A reversal restores only the group's loss on
+units still held (IAS 2.9, 33–34). For example, writing a purchase of AED 100 down to zero when it cost
+the group AED 80 records a group loss of AED 80. The Tax Group's
 computation and accounting schedule use the same eliminations (CT Law Art. 42(1), IFRS 10.B86(c), IAS 2.34).
 Example (scenario test
 `intercompany_margin_follows_the_billed_receipt_until_resale`): goods costing AED 80 sold to the other member for
