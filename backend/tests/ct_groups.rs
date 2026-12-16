@@ -3310,12 +3310,15 @@ async fn a_receivers_correction_reduces_the_transfer_it_names() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
     );
     // The first one submitted: what is left of A's transfer is 100,000, and the third one, prepared before, takes
-    // 200,000 off it: refused when submitted.
+    // 200,000 off it: its figures moved, so it is approved again, and then refused when submitted.
     let sub = json!({ "reference": "VD-25", "submitted_on": "2026-12-01" });
     for path in [&drafts[0], &drafts[2]] {
         ceo.ok("POST", &format!("{path}/approve"), None).await;
     }
     assert_eq!(ceo.ok("POST", &format!("{}/submit", drafts[0]), Some(sub.clone())).await["status"], "submitted");
+    let (status, err) = ceo.call("POST", &format!("{}/submit", drafts[2]), Some(sub.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("disclosure_changed")), "{err}");
+    ceo.ok("POST", &format!("{}/approve", drafts[2]), None).await;
     let (status, err) = ceo.call("POST", &format!("{}/submit", drafts[2]), Some(sub)).await;
     assert_eq!(
         (status, err["fields"]["rows.1.amount"].as_str()),
