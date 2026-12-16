@@ -2714,3 +2714,30 @@ test('a form refused in a modal: its invalid fields listed once each, in page or
 	assert.deepEqual(problemsIn(root([control('totp', { 'aria-label': 'Digit 1 of 6' })])), [{ id: 'totp', label: 'Digit 1 of 6', message: '' }]);
 	assert.deepEqual(problemsIn(root([])), [], 'nothing marked: the summary keeps only its heading');
 });
+
+import { followDevice, resolveTheme, themeChoice, type Theme } from './theme.ts';
+
+test('theme: the device decides until this browser chooses light or dark, and a switch of the device follows live', () => {
+	assert.deepEqual([resolveTheme('auto', true), resolveTheme('auto', false)], ['dark', 'light']);
+	assert.deepEqual([resolveTheme('light', true), resolveTheme('dark', false)], ['light', 'dark'], 'a choice ignores the device');
+	// Nothing stored follows the device; the old key was written on every visit, so only its "light" was a choice.
+	assert.deepEqual([themeChoice(null, null), themeChoice(null, 'dark'), themeChoice(null, 'light')], ['auto', 'auto', 'light']);
+	assert.deepEqual([themeChoice('auto', 'light'), themeChoice('dark', 'light'), themeChoice('bogus', null)], ['auto', 'dark', 'auto']);
+
+	const media = Object.assign(new EventTarget(), { matches: true }) as unknown as MediaQueryList & { matches: boolean };
+	let choice: 'auto' | Theme = 'auto';
+	const painted: Theme[] = [];
+	const stop = followDevice(media, () => choice, (t) => painted.push(t));
+	const flip = (dark: boolean) => {
+		(media as { matches: boolean }).matches = dark;
+		media.dispatchEvent(new Event('change'));
+	};
+	flip(false);
+	assert.deepEqual(painted, ['dark', 'light'], 'painted at once, then when the device turned light');
+	choice = 'dark';
+	flip(false);
+	assert.equal(painted.at(-1), 'dark', 'a chosen theme stays when the device switches');
+	stop();
+	flip(true);
+	assert.equal(painted.length, 3, 'no longer followed once stopped');
+});

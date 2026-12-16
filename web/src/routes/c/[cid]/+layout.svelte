@@ -11,7 +11,8 @@
 	import { en } from '#lib/i18n/dicts.ts';
 	import { lightDismiss } from '#lib/dismiss.ts';
 	import { settingsTabs } from '#lib/settings.ts';
-	import { applyTheme, ui } from '#lib/theme.svelte.ts';
+	import { setTheme, ui } from '#lib/theme.svelte.ts';
+	import { THEME_CHOICES } from '#lib/theme.ts';
 	import { useDirhamSign } from '#lib/format.ts';
 	import type { Company } from '#lib/types.ts';
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
@@ -306,8 +307,6 @@
 		document.querySelectorAll<HTMLElement>('.nav-menu').forEach((m) => m.hidePopover?.());
 	});
 
-	const toggleTheme = () => applyTheme(ui.theme === 'dark' ? 'light' : 'dark');
-
 	// Quick search: the palette (desktop, Ctrl/⌘+K or /) and the field atop the phone's sheet.
 	let finding = $state(false);
 	let sheetQuery = $state('');
@@ -339,10 +338,18 @@
 	{#if logo}<img src={logo} alt="" class="logo" />{:else}<Mark size={36} />{/if}
 {/snippet}
 
-{#snippet themeButton()}
-	<button type="button" class="menu-item" onclick={toggleTheme}>
-		<Icon name={ui.theme === 'dark' ? 'sun' : 'moon'} /><span>{ui.theme === 'dark' ? t('theme.light') : t('theme.dark')}</span>
-	</button>
+<!-- Auto (the device's setting), light or dark: three buttons, the chosen one pressed. -->
+{#snippet themeSwitch(where: string)}
+	<div class="menu-item plain theme" role="group" aria-labelledby="theme-{where}">
+		<Icon name={ui.theme === 'dark' ? 'moon' : 'sun'} /><span class="grow" id="theme-{where}">{t('theme.title')}</span>
+		<span class="seg">
+			{#each THEME_CHOICES as c (c)}
+				<button type="button" aria-pressed={ui.choice === c} aria-label={t(`theme.${c}`)} title={t(`theme.${c}`)} onclick={() => setTheme(c)}>
+					<Icon name={({ auto: 'monitor', light: 'sun', dark: 'moon' } as const)[c]} size={18} />
+				</button>
+			{/each}
+		</span>
+	</div>
 {/snippet}
 
 <div class="shell">
@@ -428,7 +435,7 @@
 		{#if (app.me?.companies.filter((c) => !readOnly(c.role) && c.has_key).length ?? 0) >= 2}
 			<a class="menu-item" href="/c/{cid}/group"><Icon name="chart" />{t('grp.menu')}</a>
 		{/if}
-		{@render themeButton()}
+		{@render themeSwitch('menu')}
 		<div class="menu-item plain"><LangSwitch /></div>
 		<a class="menu-item" href={manualUrl} target="_blank" rel="noopener noreferrer"><Icon name="book" />{t('nav.manual')}</a>
 		<button type="button" class="menu-item" onclick={logout}><Icon name="logout" />{t('nav.logout')}</button>
@@ -521,7 +528,7 @@
 				{#if others.length}<a class="menu-item" href="/c/{cid}/practice"><Icon name="clipboard" />{t('pr.menu')}</a>{/if}
 				<a class="menu-item" href="/onboarding"><Icon name="plus" />{t('nav.create_company')}</a>
 				<div class="menu-item plain"><LangSwitch /></div>
-				{@render themeButton()}
+				{@render themeSwitch('sheet')}
 				<a class="menu-item" href={manualUrl} target="_blank" rel="noopener noreferrer"><Icon name="book" />{t('nav.manual')}</a>
 				<button type="button" class="menu-item" onclick={logout}><Icon name="logout" />{t('nav.logout')}</button>
 				{#if app.me}<p class="small muted me">{app.me.user.name} · {app.me.user.email}</p>{/if}
@@ -820,6 +827,34 @@
 	}
 	.menu-item.plain :global(.btn:hover) {
 		background: var(--surface-2);
+	}
+	.menu-item.theme {
+		padding-inline: 12px;
+	}
+	.seg {
+		display: flex;
+		gap: 2px;
+		padding: 3px;
+		border-radius: 999px;
+		background: var(--surface-2);
+	}
+	.seg button {
+		display: grid;
+		place-items: center;
+		width: 36px;
+		height: 32px;
+		border: 0;
+		border-radius: 999px;
+		background: none;
+		color: var(--muted);
+		cursor: pointer;
+	}
+	.seg button:not([aria-pressed='true']):hover {
+		color: var(--text);
+	}
+	.seg button[aria-pressed='true'] {
+		background: var(--pill);
+		color: var(--pill-text);
 	}
 
 	.main {

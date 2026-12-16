@@ -5,6 +5,17 @@
 		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 		<meta name="theme-color" content="#050302" />
 		<meta name="color-scheme" content="dark light" />
+		<script>
+			// The theme before the first paint, by the rule of src/lib/theme.ts: this browser's choice, else the device's.
+			try {
+				const c = localStorage.getItem('theme_choice') || (localStorage.getItem('theme') === 'light' ? 'light' : 'auto');
+				const t = c === 'light' || c === 'dark' ? c : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+				const bg = t === 'light' ? '#f3f2f0' : '#050302';
+				document.documentElement.dataset.theme = t;
+				document.documentElement.style.background = bg;
+				document.querySelector('meta[name="theme-color"]').setAttribute('content', bg);
+			} catch (e) {}
+		</script>
 		<meta name="description" content="Open-source accounting and UAE e-invoicing (PINT AE)" />
 		<link rel="icon" href="%sveltekit.assets%/icon.svg" type="image/svg+xml" />
 		<link rel="apple-touch-icon" href="%sveltekit.assets%/apple-touch-icon.png" />

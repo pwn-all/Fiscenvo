@@ -737,8 +737,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 
 - A soft, modern PWA: installable, with a bento dashboard (receivable, revenue vs expenses, receivables by
   age, VAT estimate, deadlines, recent activity), pill navigation, and a phone layout with quick actions and a
-  bottom tab bar. Dark by default with a light theme, smooth page transitions and animated figures that turn
-  off when the system asks for reduced motion.
+  bottom tab bar. Light and dark themes that follow the device (or a choice kept per browser), smooth page
+  transitions and animated figures that turn off when the system asks for reduced motion.
 - Full **Arabic RTL** interface and English, switchable at any time; the interface is also in **Russian, Chinese, Hindi and Spanish** (tax-return labels and printed documents stay in English and Arabic, as the FTA uses them).
 - No business data is ever cached on the device.
 

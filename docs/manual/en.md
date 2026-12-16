@@ -228,6 +228,12 @@ A reset or recovery removes your passkeys and authenticator app. Set up two-step
 
 > Screenshot: the Protect your account page with the Passkey and Authenticator app choices
 
+### 2.8 Theme, codes and suggestions
+
+- **Theme.** Fiscenvo follows your device's light or dark setting and switches when the device does. To keep one,
+  open the account menu (your initials) and pick **Match device**, light (sun) or dark (moon), or use **Settings →
+  Preferences → Theme**. The choice is kept in this browser. Printing always uses the light theme.
+
 ---
 
 ## 3. Roles and access

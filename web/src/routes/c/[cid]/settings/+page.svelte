@@ -11,6 +11,8 @@
 	import { type Company, type CompanyProfile, type FilingProvider, type Session, type TaxSettings } from '#lib/types.ts';
 	import { filingInstalled, type FilingPlugin } from '#lib/plugins.ts';
 	import Field from '#lib/components/Field.svelte';
+	import { setTheme, ui } from '#lib/theme.svelte.ts';
+	import { THEME_CHOICES } from '#lib/theme.ts';
 	import StepLegal from '#lib/components/StepLegal.svelte';
 	import StepTax from '#lib/components/StepTax.svelte';
 	import VatGroupGrant from '#lib/components/VatGroupGrant.svelte';
@@ -602,6 +604,15 @@
 					<label class="check" lang={l}>
 						<input type="radio" name="lang" checked={i18n.locale === l} onchange={() => applyLocale(l as Locale)} />
 						<span>{t(`lang.${l}`)}</span>
+					</label>
+				{/each}
+			</fieldset>
+			<fieldset class="stack tight">
+				<legend class="label">{t('theme.title')}</legend>
+				{#each THEME_CHOICES as c (c)}
+					<label class="check">
+						<input type="radio" name="theme" checked={ui.choice === c} onchange={() => setTheme(c)} />
+						<span>{t(`theme.${c}`)}</span>
 					</label>
 				{/each}
 			</fieldset>
