@@ -752,6 +752,23 @@ async fn attendance_integrity() {
     assert_eq!((dina["name"].as_str(), dina["month"].as_str()), (Some("Dina"), Some("2026-10")));
     assert_eq!(omar.call("GET", &format!("{att}/timesheets/approved"), None).await.0, StatusCode::FORBIDDEN);
 
+    // A correction removed from the time calculation keeps the original and corrected punches.
+    let date = "2026-07-05";
+    let recorded = ceo.ok("POST", &format!("{att}/shifts"), Some(shift(date, day(date, "08:00", "16:00", None)))).await;
+    let path = format!("{att}/shifts/{}", id(&recorded));
+    let revised =
+        ceo.ok("PUT", &path, Some(json!({"punches":day(date,"08:00","17:00",None),"reason":"Badge correction"}))).await;
+    let deletion = json!({"punches":[],"reason":"Duplicate timesheet"});
+    ceo.ok("PUT", &path, Some(deletion.clone())).await;
+    let sheet = ceo.ok("GET", &format!("{att}/timesheets/{e_karim}?month=2026-07"), None).await;
+    assert!(sheet["shifts"].as_array().unwrap().iter().all(|s| s["id"] != recorded["id"]));
+    let history = &sheet["deleted_shifts"][0]["history"];
+    assert_eq!(history[1]["before"], recorded["punches"]);
+    assert_eq!(history[1]["reason"], "Badge correction");
+    assert_eq!(history[2]["before"], revised["punches"]);
+    assert_eq!(history[2]["reason"], "Duplicate timesheet");
+    assert_eq!(ceo.call("PUT", &path, Some(deletion)).await.0, StatusCode::NOT_FOUND);
+
     // --- One timesheet, two draft runs, applied at once: one run takes it --------------------------------
     ceo.ok(
         "PUT",

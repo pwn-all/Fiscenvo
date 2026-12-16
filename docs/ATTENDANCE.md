@@ -137,7 +137,9 @@ warns instead of refusing in these cases:
   - **By a manager.** A manager adds, changes or deletes a shift with a reason. A shift without a
     clock-out stays open, so a manager can clock someone in.
   - **Kept and audited.** Every change keeps the previous punches, who made it, when and why with the
-    shift. The audit log records the shift and employee ids only (`attendance.corrected`,
+    shift. A deleted shift no longer counts toward hours, open shifts or pending requests. Managers
+    can expand **Removed shifts** below the monthly timesheet to see its corrections and the reason
+    for deletion. The audit log records the shift and employee ids only (`attendance.corrected`,
     `attendance.request_approved`, …).
 - **No overlapping shifts.** A shift added, corrected, asked for or approved that covers time another
   shift of the employee already covers (that day, or a night shift of the day before or after) is
@@ -366,7 +368,7 @@ months `YYYY-MM`.
 | DELETE | `leave/:id` | Cancels pending or approved leave |
 | GET | `timesheets?month=` | `{ month, closed, employees: [{ employee_id, name, department, totals, status }] }` |
 | GET | `timesheets/approved` | `{ timesheets: [{ id, employee_id, name, month }] }`: the latest 200 approved, newest first (the rule tester's list) |
-| GET | `timesheets/:employee_id?month=` | `{ employee, month, closed, sheet, shifts, leave, balances }` |
+| GET | `timesheets/:employee_id?month=` | `{ employee, month, closed, sheet, shifts, deleted_shifts, leave, balances }` |
 | POST | `timesheets/:employee_id/approve`, `…/reopen` | `{ month }`. `409 period_open`, `unresolved`, `already_approved`, `in_payroll` |
 | GET | `report?from=&to=&format=json\|csv\|xlsx` | See above |
 

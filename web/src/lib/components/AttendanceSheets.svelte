@@ -6,7 +6,7 @@
 	import { get, getBlob, downloadBlob, post, put } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, monthLabel, today } from '#lib/format.ts';
+	import { date, dateTime, monthLabel, today } from '#lib/format.ts';
 	import { hm, punchesFrom, shiftMonth, timesOf, uaeTime, type SheetMonth, type SheetRow, type Shift, type Totals } from '#lib/attendance.ts';
 	import Field from './Field.svelte';
 	import ShiftBreaks from './ShiftBreaks.svelte';
@@ -48,7 +48,7 @@
 	}
 
 	// --- One employee's month --------------------------------------------------------------------
-	type Detail = { employee: { id: string; name: string }; month: string; closed: boolean; sheet: SheetMonth; shifts: Shift[] };
+	type Detail = { employee: { id: string; name: string }; month: string; closed: boolean; sheet: SheetMonth; shifts: Shift[]; deleted_shifts: Shift[] };
 	let detail = $state<Detail | null>(null);
 	let open = $state(false);
 	async function show(id: string) {
@@ -203,6 +203,25 @@
 					</tbody>
 				</table>
 			</div>
+			{#if detail.deleted_shifts?.length}
+				<details class="card soft">
+					<summary>{t('att.deleted_shifts', { n: detail.deleted_shifts.length })}</summary>
+					{#each detail.deleted_shifts as shift (shift.id)}
+						<h3>{date(shift.day)}</h3>
+						<ol class="stack tight">
+							{#each shift.history as change}
+								<li>
+									<strong>{tc('att.change', change.what)}</strong> · {change.by_name} · {dateTime(change.at)}
+									{#if change.reason}<div dir="auto">{change.reason}</div>{/if}
+									{#if change.before.length}
+										<div class="small muted">{t('att.before_change')} <bdi dir="ltr">{change.before.map((p) => uaeTime(p.at)).join(' · ')}</bdi></div>
+									{/if}
+								</li>
+							{/each}
+						</ol>
+					{/each}
+				</details>
+			{/if}
 			{#if writable}
 				<div class="row between">
 					{#if detail.sheet.status === 'approved'}

@@ -231,7 +231,7 @@ struct EditRequest {
 /// A change to a shift's punches, kept with the shift (the audit log holds only its id).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Change {
-    /// `corrected`, `request_approved`, `request_rejected` or `auto_closed`.
+    /// `corrected`, `deleted`, `request_approved`, `request_rejected` or `auto_closed`.
     what: String,
     by: Option<Uuid>,
     by_name: String,
@@ -246,6 +246,7 @@ struct ShiftDoc {
     punches: Vec<Punch>,
     request: Option<EditRequest>,
     history: Vec<Change>,
+    deleted: bool,
 }
 
 struct Shift {
@@ -289,14 +290,14 @@ fn decode_shift(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Shift>
 
 const SHIFT_COLS: &str = "SELECT id, employee_id, day, data FROM attendance_shifts";
 
-/// Shifts starting in `from..=to`, of one employee or of everyone.
+/// Active and removed shifts starting in `from..=to`, of one employee or of everyone.
 async fn load_shifts(
     st: &AppState,
     ctx: &CompanyCtx,
     employee: Option<Uuid>,
     from: Date,
     to: Date,
-) -> AppResult<Vec<Shift>> {
+) -> AppResult<(Vec<Shift>, Vec<Shift>)> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{SHIFT_COLS} WHERE company_id = $1 AND ($2::uuid IS NULL OR employee_id = $2) AND day BETWEEN $3 AND $4 \
          ORDER BY day, created_at"
@@ -307,7 +308,8 @@ async fn load_shifts(
     .bind(to)
     .fetch_all(&st.db)
     .await?;
-    rows.iter().map(|r| decode_shift(ctx, r)).collect()
+    let shifts = rows.iter().map(|r| decode_shift(ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    Ok(shifts.into_iter().partition(|s| !s.doc.deleted))
 }
 
 /// Open shifts or shifts with an edit request waiting, of one employee or of everyone.
@@ -330,7 +332,11 @@ async fn shift_for_update(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: U
         .fetch_optional(conn)
         .await?
         .ok_or_else(AppError::not_found)?;
-    decode_shift(ctx, &r)
+    let shift = decode_shift(ctx, &r)?;
+    if shift.doc.deleted {
+        return Err(AppError::not_found());
+    }
+    Ok(shift)
 }
 
 async fn write_shift(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Shift) -> AppResult<()> {
@@ -344,7 +350,7 @@ async fn write_shift(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Shift)
     .bind(s.employee_id)
     .bind(s.day)
     .bind(s.open())
-    .bind(s.doc.request.is_some())
+    .bind(!s.doc.deleted && s.doc.request.is_some())
     .bind(seal_doc(&ctx.dek, "attendance_shifts", s.id, &s.doc))
     .execute(conn)
     .await;
@@ -668,6 +674,7 @@ impl Month {
 struct Book {
     settings: Settings,
     shifts: Vec<Shift>,
+    deleted_shifts: Vec<Shift>,
     leaves: Vec<Leave>,
     sheets: Vec<Sheet>,
     /// Absent days of every approved month, per employee: only for balances (`with_absences`).
@@ -683,9 +690,11 @@ impl Book {
     /// Everything a month needs, for one employee or everyone.
     async fn load(st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>, first: Date) -> AppResult<Self> {
         let (from, to) = month_bounds(first);
+        let (shifts, deleted_shifts) = load_shifts(st, ctx, employee, from, to).await?;
         Ok(Self {
             settings: load_settings(st, ctx).await?.0,
-            shifts: load_shifts(st, ctx, employee, from, to).await?,
+            shifts,
+            deleted_shifts,
             leaves: load_leave(st, ctx, employee).await?,
             sheets: load_sheets(st, ctx, employee, Some(from)).await?,
             absences: HashMap::new(),
@@ -961,7 +970,7 @@ async fn me_json(st: &AppState, ctx: &CompanyCtx, e: &Employee, first: Date) -> 
     let s = &book.settings;
     let schedule = s.schedule_of(e.id);
     let open = load_flagged(st, ctx, Some(e.id), false).await?.into_iter().next();
-    let today_shifts = load_shifts(st, ctx, Some(e.id), today, today).await?;
+    let (today_shifts, _) = load_shifts(st, ctx, Some(e.id), today, today).await?;
     let leave = leave_by_day(&book.leaves, e, &s.person(e.id));
     let line = lines(s, e, &today_shifts, &leave, today, today, now).pop();
     let running = open.as_ref().filter(|o| !o.forgotten(now));
@@ -1459,7 +1468,7 @@ async fn team_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let today = now.date();
     let (s, _) = load_settings(st, ctx).await?;
     let open = load_flagged(st, ctx, None, false).await?;
-    let shifts = load_shifts(st, ctx, None, today, today).await?;
+    let (shifts, _) = load_shifts(st, ctx, None, today, today).await?;
     let leaves = load_leave(st, ctx, None).await?;
     let staff = employees(st, ctx).await?;
     let names: HashMap<Uuid, &str> = staff.iter().map(|e| (e.id, e.data.name.as_str())).collect();
@@ -1567,11 +1576,10 @@ async fn put_shift(
     ensure_can_decide(&st, &ctx, shift.employee_id).await?;
     ensure_open_months(&mut tx, &ctx, shift.employee_id, shift.day, shift.day).await?;
     if req.punches.is_empty() {
-        sqlx::query("DELETE FROM attendance_shifts WHERE id = $1 AND company_id = $2")
-            .bind(id)
-            .bind(ctx.id)
-            .execute(&mut *tx)
-            .await?;
+        let before = std::mem::take(&mut shift.doc.punches);
+        shift.doc.history.push(change(&ctx, "deleted", Some(reason), before));
+        shift.doc.deleted = true;
+        write_shift(&mut tx, &ctx, &shift).await?;
         tx.commit().await?;
         ctx.audit(&st.db, "attendance.shift_deleted", json!({ "shift_id": id, "employee_id": shift.employee_id }))
             .await;
@@ -1840,6 +1848,7 @@ async fn get_timesheet(
         "employee": { "id": e.id, "name": e.data.name, "department": e.data.department },
         "month": month_key(first), "closed": to < book.now.date(), "sheet": book.month(&e, first).to_json(),
         "shifts": book.shifts.iter().map(|x| x.to_json(book.now)).collect::<Vec<_>>(), "leave": leave,
+        "deleted_shifts": book.deleted_shifts.iter().map(|x| x.to_json(book.now)).collect::<Vec<_>>(),
         "balances": book.balances(&e, to.min(book.now.date())),
     })))
 }
