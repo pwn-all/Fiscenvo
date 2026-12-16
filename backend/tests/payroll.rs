@@ -211,6 +211,16 @@ async fn payroll_wps_and_gratuity() {
     assert_eq!(ravi_g["entitlement"], "16800.00");
     let lena_g = g["employees"].as_array().unwrap().iter().find(|e| e["name"] == "Lena Haddad").unwrap().clone();
     assert_eq!(lena_g["entitlement"], "0.00", "no gratuity before one year");
+    // Someone not on payroll (a partner) earns none, whatever pay was typed for them, and is not listed without
+    // provisions from before.
+    let partner = json!({ "name": "Khalid Partner", "nationality": "LB", "joining_date": "2020-01-01",
+                          "off_payroll": true, "basic": "20000" });
+    let partner = ceo.ok("POST", &format!("{base}/employees"), Some(partner)).await;
+    let with = ceo.ok("GET", &format!("{base}/payroll/gratuity?as_of=2026-12-31"), None).await;
+    assert_eq!(with["total_entitlement"], g["total_entitlement"], "{with}");
+    assert!(with["employees"].as_array().unwrap().iter().all(|e| e["name"] != "Khalid Partner"), "{with}");
+    let gone = ceo.call("DELETE", &format!("{base}/employees/{}", partner["id"].as_str().unwrap()), None).await.0;
+    assert!(gone.is_success(), "{gone}");
 
     // December pay, paid in January: a cost of December on the accrual basis, of January on the cash
     // basis; the gratuity provision is accrual only.

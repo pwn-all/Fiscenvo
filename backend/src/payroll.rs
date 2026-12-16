@@ -1622,14 +1622,15 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
             let (legal, basic) = gratuity_terms(&e.data, until);
             let unpaid = unpaid_days(&runs, e.id, legal);
             // UAE nationals are covered by the pension scheme instead of gratuity (Art. 51(1)); a settled leaver
-            // was paid it; a temporary contract under a year earns none (Executive Regulation Art. 30(2)).
+            // was paid it; a temporary contract under a year earns none (Executive Regulation Art. 30(2)); someone not
+            // on payroll (a partner, a contractor) is no worker the company pays (Art. 51 is a worker's).
             let national = e.data.nationality == "AE";
             let settled = settled(&runs, e.id).filter(|r| r.booked_on() <= as_of).map(|r| r.id);
             let temporary = terms.temporary.contains(&e.id);
             let ratio = terms.ratio(&e.data).unwrap_or(Decimal::ONE);
             let (years, entitlement) = gratuity(basic, joining, legal, unpaid, true, ratio);
             let zero = round2(Decimal::ZERO);
-            let none = national || settled.is_some() || temporary;
+            let none = national || settled.is_some() || temporary || e.data.off_payroll;
             let provision = round2(held.gratuity(e.id));
             let contributions: Decimal = runs
                 .iter()
@@ -1639,6 +1640,14 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
                 .filter_map(|l| l.scheme.as_ref().map(|c| c.amount))
                 .sum();
             let of = |m: &std::collections::HashMap<Uuid, Decimal>| round2(m.get(&e.id).copied().unwrap_or_default());
+            // Listed only for what the books hold from before they left payroll.
+            let held_any = !(provision.is_zero()
+                && contributions.is_zero()
+                && of(&held.leave).is_zero()
+                && of(&held.ticket).is_zero());
+            if e.data.off_payroll && !held_any {
+                return None;
+            }
             Some(json!({
                 "employee_id": e.id, "name": e.data.name, "joining_date": e.data.joining_date, "end_date": e.data.end_date,
                 "basic": e.data.basic, "years": years, "unpaid_leave_days": unpaid, "national": national,
