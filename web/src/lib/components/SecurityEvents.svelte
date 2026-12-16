@@ -10,7 +10,7 @@
 	type Event = { id: number; at: string; action: string; ip: string | null; method: string | null };
 	const SIZE_KEY = 'security_events_page_size';
 	// Events worth a second look are highlighted.
-	const WARN = new Set(['user.new_sign_in', 'user.login_failed', 'user.passkey_failed', 'user.recover_failed', 'session.revoked_suspicious', 'oauth.refresh_reused']);
+	const WARN = new Set(['user.new_sign_in', 'user.login_failed', 'user.totp_replayed', 'user.passkey_failed', 'user.recover_failed', 'session.revoked_suspicious', 'oauth.refresh_reused']);
 
 	let events = $state<Event[] | null>(null);
 	let page = $state(1);

@@ -249,3 +249,56 @@ async fn mfa_is_mandatory() {
         assert!(actions.iter().any(|a| a == want), "missing audit action {want}: {actions:?}");
     }
 }
+
+/// A right authenticator code entered a second time is answered `totp_reused` and always recorded. From the browser
+/// and address that used it first (a retry after a lost answer) nothing more; from another device or address it is a
+/// replay of a password and code someone saw, and the user is alerted.
+#[tokio::test]
+async fn a_replayed_authenticator_code_is_recorded_and_alerted() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let email = format!("replay-{run}@falcon.ae");
+    let mut owner = Browser::new(&app);
+    owner.register("Aisha", &email, PW).await;
+
+    let code = totp_code(&email).await;
+    assert_eq!(login(&mut owner, &email, PW, json!({ "totp": code })).await.0, StatusCode::OK);
+    // The same browser sends it again: a retry.
+    assert_err(login(&mut owner, &email, PW, json!({ "totp": code })).await, StatusCode::UNAUTHORIZED, "totp_reused");
+    // Another device, then the same browser from another address: replays.
+    let mut thief = Browser::new(&app);
+    assert_err(login(&mut thief, &email, PW, json!({ "totp": code })).await, StatusCode::UNAUTHORIZED, "totp_reused");
+    let first_ip = owner.ip.clone();
+    owner.ip = "198.51.100.7".into();
+    assert_err(login(&mut owner, &email, PW, json!({ "totp": code })).await, StatusCode::UNAUTHORIZED, "totp_reused");
+
+    let rows: Vec<(String, Option<String>, String, bool)> = sqlx::query_as(
+        "SELECT a.action, a.ip, a.details::text, a.alert_pending FROM audit_log a JOIN users u ON u.id = a.user_id \
+         WHERE u.email = $1 AND a.action LIKE 'user.totp_re%' ORDER BY a.id",
+    )
+    .bind(&email)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let seen: Vec<(&str, Option<&str>, bool)> = rows.iter().map(|r| (r.0.as_str(), r.1.as_deref(), r.3)).collect();
+    assert_eq!(
+        seen,
+        [
+            ("user.totp_reused", Some(first_ip.as_str()), false),
+            ("user.totp_replayed", Some(thief.ip.as_str()), true),
+            ("user.totp_replayed", Some("198.51.100.7"), true),
+        ]
+    );
+    // Who used it first, and who used it again: device identifiers and addresses only.
+    let details: Vec<Value> = rows.iter().map(|r| serde_json::from_str(&r.2).unwrap()).collect();
+    assert_eq!(details[1]["first_ip"], json!(first_ip), "{}", details[1]);
+    assert_ne!(details[1]["device"], details[1]["first_device"], "{}", details[1]);
+    assert_eq!(details[2]["device"], details[0]["first_device"], "the owner's own device, from another address");
+    assert_eq!(fiscenvo::alerts::find("user.totp_replayed").map(|a| a.to), Some(fiscenvo::alerts::To::User));
+}

@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use common::{Browser, test_config};
 use fiscenvo::local::{Access, LocalConfig, RESTART};
 use fiscenvo::{AppState, app};
-use serde_json::json;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const PW: &str = "correct horse battery staple";
@@ -196,14 +196,15 @@ async fn local_mode_access_setting() {
         assert_eq!(res.status(), StatusCode::OK, "open to the network: everyone may hand the CA on");
     }
 
-    // Without email, the company recovery key works on this computer alone: being at it is the second proof.
+    // Without email, the company recovery key works on this computer alone, with the code Fiscenvo shows in its own
+    // window (and data folder): being at the computer is the second proof.
     let mut lost = Browser::new(&app);
     let mut body = lost.device();
     body["email"] = json!(email);
     body["recovery_key"] = created["recovery_key"].clone();
     body["new_password"] = json!("a brand new passphrase");
     // As a browser on this computer sends it: from loopback, to localhost, through no proxy.
-    let from = |ip: [u8; 4], host: &str, header: Option<(&'static str, &str)>| {
+    let from = |lost: &Browser, body: &Value, ip: [u8; 4], host: &str, header: Option<(&'static str, &str)>| {
         let mut req = lost.request("POST", "/api/auth/recover", &body.to_string(), false);
         req.extensions_mut().insert(ConnectInfo(SocketAddr::from((ip, 50_000))));
         req.headers_mut().remove("x-forwarded-for");
@@ -215,19 +216,36 @@ async fn local_mode_access_setting() {
     };
     // Another computer; or a tunnel the owner runs on this one, which connects from loopback but forwards the public
     // name or adds its headers.
-    let here = from([127, 0, 0, 1], "localhost:23456", None);
+    let here = |lost: &Browser, body: &Value| from(lost, body, [127, 0, 0, 1], "localhost:23456", None);
     for req in [
-        from([192, 168, 1, 20], "localhost:23456", None),
-        from([127, 0, 0, 1], "books.example.ae", None),
-        from([127, 0, 0, 1], "localhost:23456", Some(("cf-connecting-ip", "203.0.113.9"))),
-        from([127, 0, 0, 1], "localhost:23456", Some(("x-forwarded-for", "203.0.113.9"))),
-        from([127, 0, 0, 1], "localhost:23456", Some(("forwarded", "for=203.0.113.9"))),
+        from(&lost, &body, [192, 168, 1, 20], "localhost:23456", None),
+        from(&lost, &body, [127, 0, 0, 1], "books.example.ae", None),
+        from(&lost, &body, [127, 0, 0, 1], "localhost:23456", Some(("cf-connecting-ip", "203.0.113.9"))),
+        from(&lost, &body, [127, 0, 0, 1], "localhost:23456", Some(("x-forwarded-for", "203.0.113.9"))),
+        from(&lost, &body, [127, 0, 0, 1], "localhost:23456", Some(("forwarded", "for=203.0.113.9"))),
     ] {
         let (status, err) = lost.send(req).await;
         assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("email_code_unavailable")), "{err}");
     }
-    let (status, res) = lost.send(here).await;
+    // A raw TCP relay (ngrok tcp, ssh -R) sends exactly what a browser here sends: the code is what it cannot get.
+    assert!(!dir.join(fiscenvo::local::CODE_FILE).exists());
+    let (status, err) = lost.send(here(&lost, &body)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("local_code_required")), "{err}");
+    let shown = std::fs::read_to_string(dir.join(fiscenvo::local::CODE_FILE)).unwrap();
+    let code = shown.split(": ").nth(1).unwrap().get(..6).unwrap().to_string();
+    assert!(shown.contains(&email) && code.bytes().all(|b| b.is_ascii_digit()), "{shown}");
+    assert!(!err.to_string().contains(&code), "never in the answer");
+    body["email_code"] = json!("000000");
+    let (status, err) = lost.send(here(&lost, &body)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("invalid_email_code")), "{err}");
+    body["email_code"] = json!(code);
+    let (status, res) = lost.send(here(&lost, &body)).await;
     assert_eq!((status, res["user"]["email"].as_str()), (StatusCode::OK, Some(email.as_str())), "{res}");
+    let shown: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'user.local_code_shown'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(shown, 1);
 
     db.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE \"{name}\" WITH (FORCE)"))).execute(&shared).await.unwrap();

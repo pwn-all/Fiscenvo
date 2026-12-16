@@ -94,6 +94,23 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The data folder's copy of the last one-time code shown in the window (`show_code`).
+pub const CODE_FILE: &str = "sign-in-code.txt";
+
+/// Shows a one-time code where only someone at this computer sees it, in place of the email a server sends: in
+/// Fiscenvo's own window, and in the data folder for a window that is hidden. It never goes over the network, so a
+/// tunnel to this computer (which a request alone cannot tell from a local browser) does not get it.
+pub fn show_code(dir: &Path, email: &str, purpose: &str, code: &str) {
+    let step = if purpose == "recover" { "account recovery" } else { "adding a sign-in step" };
+    let text = format!(
+        "Fiscenvo code for {email} ({step}): {code}\nValid for 10 minutes. Type it only into Fiscenvo on this computer.\n"
+    );
+    eprintln!("\n{text}");
+    if let Err(e) = write_private(&dir.join(CODE_FILE), text.as_bytes()) {
+        tracing::warn!("local mode: cannot write {CODE_FILE}: {e}");
+    }
+}
+
 /// The saved port while it is free, otherwise a free one from `PORTS` (`None` after 100 busy tries).
 pub fn choose_port(saved: Option<u16>, free: impl Fn(u16) -> bool, mut random: impl FnMut() -> u16) -> Option<u16> {
     saved

@@ -333,18 +333,23 @@ data or keys.
 - **Email codes** are random 6-digit numbers, stored as a SHA-256 hash bound to the user and purpose,
   valid for 10 minutes and 5 attempts; at most 5 are sent per account per hour. Without SMTP, the
   steps that need one return `email_code_unavailable`: an administrator must configure email; there is
-  no single-factor fallback. The one exception is local mode on its own computer (a loopback request to a local
-  host name with no proxy in front and no forwarding headers, so not through a tunnel,
-  [OPERATIONS.md](OPERATIONS.md#who-can-open-it)), where being at the computer is the second
-  proof, as it is for the data folder.
+  no single-factor fallback. Local mode on its own computer (a loopback request to a local host name with no
+  proxy in front and no forwarding headers, [OPERATIONS.md](OPERATIONS.md#who-can-open-it)) shows the code in
+  Fiscenvo's own window and data folder instead of emailing it (`401 local_code_required`): being at the
+  computer is the second proof, as it is for the data folder. The request's address alone proves nothing,
+  since a raw TCP relay to the computer looks the same; the code never goes over the network.
 - **Removing factors.** The last factor cannot be removed (`422 last_factor`): disabling TOTP needs a
   passkey, removing the last passkey needs TOTP. Both lock the user row, so two parallel removals cannot
   both pass the check.
 - **Audit.** `user.login` (with `method` and `mfa`), `user.totp_enabled`, `user.totp_disabled`,
   `user.totp_failed` (a right password with a wrong authenticator code: the password is known, so the user is
-  emailed and sees it in Settings → Security; a right code whose 30 seconds were used already is answered
-  `totp_reused` and raises nothing), `user.passkey_added`, `user.passkey_removed`,
-  `user.email_code_sent`, `user.email_code_failed`, `user.recovered`, `user.recover_failed`.
+  emailed and sees it in Settings → Security), `user.totp_reused` and `user.totp_replayed` (a right code whose
+  30 seconds were used already, answered `totp_reused`: from the browser and address that used it first it is a
+  retry after a lost answer and only recorded; from another device or address it is a replay of a password and
+  code someone saw, and the user is emailed. The details hold both devices' identifiers and the first address;
+  `users.totp_last_device` and `totp_last_ip` keep who used the last code), `user.passkey_added`,
+  `user.passkey_removed`, `user.email_code_sent`, `user.local_code_shown`, `user.email_code_failed`,
+  `user.recovered`, `user.recover_failed`.
 
 ## Passwords
 

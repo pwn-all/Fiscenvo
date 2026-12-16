@@ -1801,11 +1801,13 @@ async fn a_leavers_last_month_is_paid_once() {
     assert_eq!(runs.as_array().unwrap().iter().filter(|r| r["status"] == "approved").count(), 4, "{runs}");
 }
 
-/// A leaver whose month's run paid 25 of April's 30 days (5 unpaid days on 1–5 April, typed on the run) and who left on
-/// 20 April earned 20 − 5 = 15 days: 10 of the 25 paid are overpaid, 5,000 × 10 / 25 = 2,000 comes off the settlement
-/// (Art. 25(1)(b)), the note saying the unpaid days were counted before the last day.
+/// A leaver whose month's run paid 25 of April's 30 days (5 unpaid days typed on the run, so not dated) and who left on
+/// 20 April. Had the unpaid days been 26–30 April, 5 of the 25 paid days are overpaid: 5,000 × 5 / 25 = 1,000. Had they
+/// been 1–5 April, 10 are: 2,000. Only the 1,000 overpaid either way comes off the settlement (Art. 25(1)(b): a
+/// deduction from a leaver's pay needs its basis); the other 1,000 is shown, and the user deducts it by hand when the
+/// days fell before the last day.
 #[tokio::test]
-async fn unpaid_leave_before_the_last_day_is_not_paid_twice() {
+async fn undated_unpaid_days_are_never_deducted_from_a_leaver() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
@@ -1821,19 +1823,31 @@ async fn unpaid_leave_before_the_last_day_is_not_paid_twice() {
     ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
     let maya =
         ceo.ok("POST", &p("employees"), Some(person("Maya", "305", "IN", "2024-01-01", "4000", "2000", None))).await;
+    let omar =
+        ceo.ok("POST", &p("employees"), Some(person("Omar", "306", "IN", "2024-01-01", "4000", "2000", None))).await;
     let april = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-04" }))).await;
     let rid = april["id"].as_str().unwrap();
-    let lines = json!({ "lines": [{ "employee_id": maya["id"], "leave_days": 5 }] });
+    let lines = json!({ "lines": [{ "employee_id": maya["id"], "leave_days": 5 }, { "employee_id": omar["id"], "leave_days": 5 }] });
     let april = ceo.ok("PUT", &p(&format!("payroll/runs/{rid}")), Some(lines)).await;
     assert_eq!(dec(&line_of(&april, &maya).1["fixed_paid"]), Decimal::from(5000), "{april}");
     ceo.approve_payroll(&p(&format!("payroll/runs/{rid}"))).await;
-    let settle =
-        json!({ "employee_id": maya["id"], "last_day": "2026-04-20", "reason": "resignation", "leave_days": "0" });
-    let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle)).await;
-    let item = &ss["lines"][0]["deduction_items"][0];
-    assert_eq!((item["kind"].as_str(), dec(&item["amount"])), (Some("overpayment"), Decimal::from(2000)), "{ss}");
-    assert_eq!(ss["settlement"]["overpaid_days"], 10);
-    assert!(item["note"].as_str().unwrap().contains("5 unpaid days"), "{item}");
+
+    let settle = |e: &Value, deductions: Value| {
+        json!({ "employee_id": e["id"], "last_day": "2026-04-20", "reason": "resignation", "leave_days": "0",
+                "deductions": deductions })
+    };
+    let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&maya, json!([])))).await;
+    let items = ss["lines"][0]["deduction_items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{ss}");
+    assert_eq!((items[0]["kind"].as_str(), dec(&items[0]["amount"])), (Some("overpayment"), Decimal::from(1000)));
+    assert_eq!(ss["settlement"]["overpaid_days"], 5);
+    assert_eq!(dec(&ss["settlement"]["undated_overpayment"]), Decimal::from(1000), "{ss}");
+
+    // The days fell on 1–5 April: the user deducts the rest, 2,000 in all.
+    let rest = json!([{ "kind": "overpayment", "amount": "1000", "note": "Unpaid leave 1–5 April" }]);
+    let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&omar, rest))).await;
+    let total: Decimal = ss["lines"][0]["deduction_items"].as_array().unwrap().iter().map(|d| dec(&d["amount"])).sum();
+    assert_eq!(total, Decimal::from(2000), "{ss}");
 }
 
 /// A temporary contract ending six months in that the worker was kept on past is judged by the service actually given

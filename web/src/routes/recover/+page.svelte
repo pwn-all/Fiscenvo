@@ -18,6 +18,8 @@
 	let errors = $state<Record<string, string>>({});
 	let emailCode = $state('');
 	let needEmailCode = $state(false);
+	/** The code is shown in the Fiscenvo window on this computer (a local install without email), not emailed. */
+	let localCode = $state(false);
 	let codeBoxes = $state<ReturnType<typeof CodeInput>>();
 
 	/** An empty code asks the server for a fresh one (after it expired or ran out of attempts). */
@@ -47,9 +49,10 @@
 			toast(t('auth.recovered'));
 			await afterAuth();
 		} catch (err) {
-			// The recovery key is one factor; the code sent by email is the second.
-			if (err instanceof ApiError && err.error === 'email_code_required') {
+			// The recovery key is one factor; the code sent by email (or shown on this computer) is the second.
+			if (err instanceof ApiError && (err.error === 'email_code_required' || err.error === 'local_code_required')) {
 				needEmailCode = true;
+				localCode = err.error === 'local_code_required';
 				return;
 			}
 			error = errorText(err);
@@ -82,8 +85,8 @@
 		</div>
 		<Field id="repeat" label={t('auth.password_repeat')} type="password" bind:value={repeat} autocomplete="new-password" error={errors.repeat} />
 		{#if needEmailCode}
-			<CodeInput id="email_code" label={t('mfa.email_code')} hint={t('mfa.email_code_hint')} bind:value={emailCode} bind:this={codeBoxes} autofocus />
-			<button type="button" class="btn ghost sm" onclick={resendCode} disabled={busy}>{t('mfa.resend_code')}</button>
+			<CodeInput id="email_code" label={t(localCode ? 'mfa.local_code' : 'mfa.email_code')} hint={t(localCode ? 'mfa.local_code_hint' : 'mfa.email_code_hint')} bind:value={emailCode} bind:this={codeBoxes} autofocus />
+			<button type="button" class="btn ghost sm" onclick={resendCode} disabled={busy}>{t(localCode ? 'mfa.local_code_again' : 'mfa.resend_code')}</button>
 		{/if}
 		<button class="btn primary block" type="submit" disabled={busy || (needEmailCode && emailCode.trim().length < 6)}>{busy ? t('common.loading') : t('auth.recover')}</button>
 	</form>

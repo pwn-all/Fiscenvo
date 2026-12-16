@@ -2737,6 +2737,18 @@ test('a refused field no control shows (a hidden section) is listed by its name 
 	]);
 	assert.deepEqual(hiddenProblems({ basic: 'required' }, shown, message), [], 'shown: not listed twice');
 	assert.deepEqual(hiddenProblems({ iban: 'invalid_iban' }, [], message), [{ id: '', label: 'iban', message: 'Not a valid IBAN' }], 'nothing shown: the summary names it');
+	// The server sends its fields in name order: a hidden field refused for the same reason as a shown one comes first.
+	const name = [{ id: 'emp-name', label: 'Name', message: 'Required' }];
+	assert.deepEqual(
+		hiddenProblems({ 'air_ticket.every_months': 'required', name: 'required' }, name, message),
+		[{ id: '', label: 'air ticket › every months', message: 'Required' }],
+		'the hidden one is listed, the shown one not twice'
+	);
+	// Abbreviated ids still name their field; two refused lines, one shown.
+	const desc = [{ id: 'l1-desc', label: 'Description', message: 'Required' }];
+	assert.deepEqual(hiddenProblems({ 'lines.0.account': 'required', 'lines.1.description': 'required' }, desc, message), [{ id: '', label: 'lines › 0 › account', message: 'Required' }]);
+	// A shown field the server did not refuse (checked in the browser) accounts for nothing.
+	assert.deepEqual(hiddenProblems({ iban: 'invalid_iban' }, [{ id: 'emp-iban', label: 'IBAN', message: 'Required' }], message), [{ id: '', label: 'iban', message: 'Not a valid IBAN' }]);
 });
 
 import { followDevice, resolveTheme, themeChoice, type Theme } from './theme.ts';

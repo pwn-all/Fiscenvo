@@ -113,6 +113,8 @@ export type Settlement = {
 	ticket: string;
 	salary_days: number;
 	salary: string;
+	/** Pay also overpaid if the run's undated unpaid days fell before the last day: shown, never deducted. */
+	undated_overpayment?: string;
 };
 export type SettlementReason = 'resignation' | 'termination' | 'contract_expiry' | 'dismissal' | 'death';
 export type Run = {

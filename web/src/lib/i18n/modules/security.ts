@@ -29,7 +29,10 @@ export const en = {
 	'sev.oauth.refresh_reused': 'Connected app token reused: access revoked',
 	'sev.user.email_code_sent': 'Sign-in code sent by email',
 	'sev.user.email_code_failed': 'Wrong sign-in code from email',
-	'sev.user.totp_failed': 'Right password, wrong authenticator code'
+	'sev.user.totp_failed': 'Right password, wrong authenticator code',
+	'sev.user.totp_reused': 'Authenticator code entered again from the same browser',
+	'sev.user.totp_replayed': 'Used authenticator code entered again from another device or network',
+	'sev.user.local_code_shown': 'Code shown in the Fiscenvo window on this computer'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -62,5 +65,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'sev.oauth.refresh_reused': 'أُعيد استخدام رمز تطبيق متصل: أُلغي الوصول',
 	'sev.user.email_code_sent': 'تم إرسال رمز الدخول بالبريد الإلكتروني',
 	'sev.user.email_code_failed': 'رمز دخول خاطئ من البريد الإلكتروني',
-	'sev.user.totp_failed': 'كلمة المرور صحيحة، رمز المصادقة خاطئ'
+	'sev.user.totp_failed': 'كلمة المرور صحيحة، رمز المصادقة خاطئ',
+	'sev.user.totp_reused': 'تم إدخال رمز المصادقة مرة أخرى من نفس المتصفح',
+	'sev.user.totp_replayed': 'تم إدخال رمز المصادقة المستخدم مرة أخرى من جهاز أو شبكة أخرى',
+	'sev.user.local_code_shown': 'الرمز المعروض في نافذة Fiscenvo على هذا الكمبيوتر'
 };

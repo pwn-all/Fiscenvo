@@ -17,6 +17,8 @@
 	let needTotp = $state(false);
 	let emailCode = $state('');
 	let needEmailCode = $state(false);
+	/** The code is shown in the Fiscenvo window on this computer (a local install without email), not emailed. */
+	let localCode = $state(false);
 	let codeBoxes = $state<ReturnType<typeof CodeInput>>();
 	let busy = $state(false);
 	let error = $state('');
@@ -65,8 +67,9 @@
 		} catch (err) {
 			if (err instanceof ApiError && err.error === 'totp_required') {
 				needTotp = true;
-			} else if (err instanceof ApiError && err.error === 'email_code_required') {
+			} else if (err instanceof ApiError && (err.error === 'email_code_required' || err.error === 'local_code_required')) {
 				needEmailCode = true;
+				localCode = err.error === 'local_code_required';
 			} else {
 				error = errorText(err);
 				if (err instanceof ApiError && ['invalid_totp', 'totp_reused', 'invalid_email_code'].includes(err.error)) codeBoxes?.clear();
@@ -85,8 +88,8 @@
 		{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 
 		{#if needEmailCode}
-			<CodeInput id="email_code" label={t('mfa.email_code')} hint={t('mfa.email_code_hint')} bind:value={emailCode} bind:this={codeBoxes} autofocus />
-			<button type="button" class="btn ghost sm" onclick={resendCode} disabled={busy}>{t('mfa.resend_code')}</button>
+			<CodeInput id="email_code" label={t(localCode ? 'mfa.local_code' : 'mfa.email_code')} hint={t(localCode ? 'mfa.local_code_hint' : 'mfa.email_code_hint')} bind:value={emailCode} bind:this={codeBoxes} autofocus />
+			<button type="button" class="btn ghost sm" onclick={resendCode} disabled={busy}>{t(localCode ? 'mfa.local_code_again' : 'mfa.resend_code')}</button>
 		{:else if !needTotp}
 			<Field id="email" label={t('auth.email')} type="email" bind:value={email} autocomplete="username" inputmode="email" />
 			<div class="stack tight">

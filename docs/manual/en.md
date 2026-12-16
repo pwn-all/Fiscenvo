@@ -222,7 +222,8 @@ If you forget your password:
 - **An owner:** choose **Use a recovery key** instead. Enter the recovery key, a new password and the
   6-digit code Fiscenvo emails to you. Your access to that company is restored at once; other
   companies wait for **Restore access**. When Fiscenvo runs on your own computer without email, open it on that
-  computer (`http://localhost:<port>`): there no emailed code is asked for.
+  computer (`http://localhost:<port>`): the 6-digit code appears in the Fiscenvo window there (and in
+  `sign-in-code.txt` in its data folder) instead of an email.
 
 A reset or recovery removes your passkeys and authenticator app. Set up two-step sign-in again.
 

@@ -574,8 +574,9 @@ pub struct ReqMeta {
     pub ip: String,
     pub user_agent: String,
     /// Local mode, a request made on this computer itself: from a loopback address, to a local host name, through no
-    /// proxy. A tunnel the owner runs (cloudflared, ngrok) connects from loopback too, but sends the public host name
-    /// or adds forwarding headers.
+    /// proxy. An HTTP tunnel the owner runs (cloudflared, ngrok http) connects from loopback too, but sends the public
+    /// host name or adds forwarding headers. A raw TCP relay (ngrok tcp, ssh -R) passes as here, so this alone never
+    /// proves anything.
     pub here: bool,
 }
 
@@ -814,21 +815,67 @@ fn build_totp(secret: &[u8]) -> AppResult<totp_rs::Totp> {
         .map_err(|e| AppError::internal(format!("totp: {e:?}")))
 }
 
-/// Checks a TOTP code and burns its time step so a code works only once: `invalid_totp` for a code that does not
-/// verify, `totp_reused` for a right one whose step was used already (a retry after a lost answer).
-async fn check_totp(st: &AppState, user: Uuid, secret: &[u8], code: &str, last_step: i64) -> AppResult<()> {
+/// Checks a TOTP code and burns its time step so a code works only once, noting who used it (`device`, the browser's
+/// device key): `invalid_totp` for a code that does not verify, `totp_reused` for a
+/// right one whose step was used already (a retry after a lost answer, or a replay).
+async fn check_totp(
+    st: &AppState,
+    user: Uuid,
+    secret: &[u8],
+    code: &str,
+    last_step: i64,
+    device: &[u8],
+    ip: &str,
+) -> AppResult<()> {
     let Some(step) = build_totp(secret)?.check_current(code.trim()).map(|s| s as i64) else {
         return Err(AppError::unauthorized("invalid_totp"));
     };
     let fresh = step > last_step
-        && sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1 AND totp_last_step < $2")
-            .bind(user)
-            .bind(step)
-            .execute(&st.db)
-            .await?
-            .rows_affected()
+        && sqlx::query(
+            "UPDATE users SET totp_last_step = $2, totp_last_device = $3, totp_last_ip = $4 \
+             WHERE id = $1 AND totp_last_step < $2",
+        )
+        .bind(user)
+        .bind(step)
+        .bind(device)
+        .bind(ip)
+        .execute(&st.db)
+        .await?
+        .rows_affected()
             == 1;
     if fresh { Ok(()) } else { Err(AppError::unauthorized("totp_reused")) }
+}
+
+/// The device key the session is bound to (none for an API token).
+async fn session_device(st: &AppState, auth: &Auth) -> AppResult<Vec<u8>> {
+    let key = sqlx::query_scalar("SELECT device_key FROM sessions WHERE id_hash = $1")
+        .bind(&auth.id_hash)
+        .fetch_optional(&st.db)
+        .await?;
+    Ok(key.unwrap_or_default())
+}
+
+/// A right authenticator code entered again at sign-in. The user's own retry (a lost answer, a second click) comes from
+/// the browser and address that used it first and is only recorded; from anywhere else it is a replay of a password and
+/// code someone saw, and the user is told (alerts.rs).
+async fn totp_reused(st: &AppState, user: Uuid, device: &[u8], meta: &ReqMeta) {
+    let first: Option<(Option<Vec<u8>>, Option<String>)> =
+        sqlx::query_as("SELECT totp_last_device, totp_last_ip FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_optional(&st.db)
+            .await
+            .ok()
+            .flatten();
+    let (first_device, first_ip) = first.unwrap_or_default();
+    let same = first_device.as_deref() == Some(device) && first_ip.as_deref() == Some(meta.ip.as_str());
+    let id = |d: &[u8]| (!d.is_empty()).then(|| crypto::hex(&crypto::sha256(d)[..8]));
+    let details = json!({
+        "device": id(device),
+        "first_device": first_device.as_deref().and_then(id),
+        "first_ip": first_ip,
+    });
+    let action = if same { "user.totp_reused" } else { "user.totp_replayed" };
+    audit(&st.db, None, Some(user), action, details, &meta.ip).await;
 }
 
 async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<LoginIn>) -> AppResult<Response> {
@@ -851,11 +898,14 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
             return Err(AppError::new(StatusCode::UNAUTHORIZED, "totp_required", "Enter your authenticator code"));
         };
         let totp_secret = crypto::decrypt(&keys.kek, &totp_aad(user.id), totp_enc)?;
-        if let Err(e) = check_totp(&st, user.id, &totp_secret, code, user.totp_last_step).await {
-            // The password was right, so whoever this is knows it: the user is told (alerts.rs). A right code used
-            // twice is not that.
-            if matches!(e, AppError::Api { code: "invalid_totp", .. }) {
-                audit(&st.db, None, Some(user.id), "user.totp_failed", json!({}), &meta.ip).await;
+        if let Err(e) = check_totp(&st, user.id, &totp_secret, code, user.totp_last_step, &device_key, &meta.ip).await {
+            // The password was right, so whoever this is knows it: the user is told (alerts.rs).
+            match e {
+                AppError::Api { code: "invalid_totp", .. } => {
+                    audit(&st.db, None, Some(user.id), "user.totp_failed", json!({}), &meta.ip).await
+                }
+                AppError::Api { code: "totp_reused", .. } => totp_reused(&st, user.id, &device_key, &meta).await,
+                _ => {}
             }
             return Err(e);
         }
@@ -1290,7 +1340,7 @@ async fn totp_enable(
     let keys = verify_password(&st, Some(&user), &req.password)
         .await?
         .ok_or_else(|| AppError::field("password", "invalid"))?;
-    check_totp(&st, user.id, &secret, &req.code, user.totp_last_step)
+    check_totp(&st, user.id, &secret, &req.code, user.totp_last_step, &session_device(&st, &auth).await?, &meta.ip)
         .await
         .map_err(|_| AppError::field("code", "invalid"))?;
     let mut tx = st.db.begin().await?;
@@ -1330,7 +1380,7 @@ async fn totp_disable(
     let enc =
         user.totp_enc.as_ref().ok_or_else(|| AppError::bad_request("Two-factor authentication is not enabled"))?;
     let secret = crypto::decrypt(&keys.kek, &totp_aad(user.id), enc)?;
-    check_totp(&st, user.id, &secret, &req.code, user.totp_last_step)
+    check_totp(&st, user.id, &secret, &req.code, user.totp_last_step, &session_device(&st, &auth).await?, &meta.ip)
         .await
         .map_err(|_| AppError::field("code", "invalid"))?;
     let mut tx = st.db.begin().await?;
@@ -1408,6 +1458,8 @@ pub(crate) async fn enrolled_factor(st: &AppState, auth: &Auth) -> AppResult<Opt
 /// The second proof for recovery and for enrolling a first factor on an account that holds company
 /// keys: a 6-digit code sent to the account's email. Without `code`, a new one is sent and
 /// `email_code_required` returned. A code expires after 10 minutes or 5 wrong attempts.
+/// A local install without email shows the code in its own window instead (`local::show_code`,
+/// `local_code_required`): being at that computer is the second proof, as it is for the data folder.
 async fn email_code(
     st: &AppState,
     user: Uuid,
@@ -1417,19 +1469,19 @@ async fn email_code(
     meta: &ReqMeta,
 ) -> AppResult<()> {
     let ip = meta.ip.as_str();
-    if st.mailer.is_none() {
-        // A local install without email, used on its own computer: being at that computer is the second proof, as
-        // it is for the data folder. Behind the owner's proxy or tunnel every request comes from this computer too,
-        // so never then (`ReqMeta::here`).
-        if meta.here {
-            return Ok(());
+    let window = match (&st.mailer, &st.cfg.local) {
+        (Some(_), _) => None,
+        // Only a request from this computer itself asks for one (`ReqMeta::here`); a raw TCP relay also looks like
+        // one, which is why the code itself is the proof.
+        (None, Some(dir)) if meta.here => Some(dir),
+        (None, _) => {
+            return Err(AppError::new(
+                StatusCode::FORBIDDEN,
+                "email_code_unavailable",
+                "This step needs a code by email, and this server cannot send email. Ask the administrator to set up email.",
+            ));
         }
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "email_code_unavailable",
-            "This step needs a code by email, and this server cannot send email. Ask the administrator to set up email.",
-        ));
-    }
+    };
     let hash = |code: &str| crypto::sha256(format!("{user}:{purpose}:{code}").as_bytes());
     let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
         st.guard.hit(&format!("email-code:{user}"), 5, 3600).await?;
@@ -1445,6 +1497,15 @@ async fn email_code(
         .bind(hash(&code).as_slice())
         .execute(&st.db)
         .await?;
+        if let Some(dir) = window {
+            crate::local::show_code(dir, email, purpose, &code);
+            audit(&st.db, None, Some(user), "user.local_code_shown", json!({ "purpose": purpose }), ip).await;
+            return Err(AppError::new(
+                StatusCode::UNAUTHORIZED,
+                "local_code_required",
+                "Enter the code shown in the Fiscenvo window on this computer",
+            ));
+        }
         let (subject, body) = crate::mail::email_code(&code);
         crate::mail::send_later(st, vec![email.to_string()], subject, body);
         audit(&st.db, None, Some(user), "user.email_code_sent", json!({ "purpose": purpose }), ip).await;

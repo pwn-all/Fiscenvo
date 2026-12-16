@@ -204,7 +204,13 @@ pub const ALERTS: &[Alert] = &[
         "user.totp_failed",
         To::User,
         "Your password was entered correctly, followed by a wrong authenticator code. If this was not you, change your password now.",
-        "Your password was entered correctly, followed by a wrong authenticator code. If this was not you, change your password now.",
+        "تم إدخال كلمة مرورك بشكل صحيح، ولكن تم إدخال رمز المصادقة الخاطئ بعد ذلك. إذا لم تكن أنت من قام بذلك، فقم بتغيير كلمة مرورك الآن.",
+    ),
+    alert(
+        "user.totp_replayed",
+        To::User,
+        "An authenticator code that had just signed in to your account was entered again, with your password, from another device or network. Someone may have seen both: if this was not you, change your password now.",
+        "تم إدخال رمز المصادقة الذي استخدمته للتو لتسجيل الدخول إلى حسابك مرة أخرى، مع كلمة مرورك، من جهاز أو شبكة أخرى. ربما شاهد شخص ما كلاهما: إذا لم تكن أنت من قام بذلك، فقم بتغيير كلمة مرورك الآن.",
     ),
     alert(
         "user.email_code_failed",
@@ -259,7 +265,7 @@ pub fn find(action: &str) -> Option<&'static Alert> {
 
 /// `failure` for refused or suspicious events, for filtering in a SIEM.
 pub fn outcome(action: &str) -> &'static str {
-    if action.ends_with("failed") || action.ends_with("_reused") || action.ends_with("_suspicious") {
+    if ["failed", "_reused", "_replayed", "_suspicious"].iter().any(|s| action.ends_with(s)) {
         "failure"
     } else {
         "success"
@@ -499,25 +505,18 @@ async fn events(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Va
 mod tests {
     use super::*;
 
-    /// Alerts whose Arabic is still their English text, waiting for the translation pass (DeepL).
-    const AWAITING_ARABIC: &[&str] = &["user.totp_failed"];
-
     #[test]
     fn alert_table_is_consistent() {
         let mut seen = std::collections::HashSet::new();
+        let arabic = |s: &str| s.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
         for a in ALERTS {
             assert!(seen.insert(a.action), "duplicate alert {}", a.action);
             assert!(!a.en.is_empty() && !a.ar.is_empty(), "{} needs both languages", a.action);
-            let untranslated = a.en == a.ar;
-            assert_eq!(
-                untranslated,
-                AWAITING_ARABIC.contains(&a.action),
-                "{}: Arabic, or listed as awaiting it",
-                a.action
-            );
+            assert!(a.en != a.ar && arabic(a.ar) && !arabic(a.en), "{}: English and Arabic text", a.action);
         }
         assert_eq!(outcome("user.login_failed"), "failure");
         assert_eq!(outcome("user.totp_failed"), "failure");
+        assert_eq!(outcome("user.totp_replayed"), "failure");
         assert_eq!(outcome("session.revoked_suspicious"), "failure");
         assert_eq!(outcome("user.login"), "success");
     }
