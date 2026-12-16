@@ -615,8 +615,9 @@ fn secret_comparisons_are_constant_time() {
 // 4. Pathological inputs (no regex engine here: the hand-written parsers must stay near-linear)
 // ---------------------------------------------------------------------------------------------------------
 
-/// Generous for a debug build on a busy machine; a quadratic parser on these sizes takes minutes.
-const BUDGET: Duration = Duration::from_secs(8);
+/// Generous for a debug build on a busy machine (a shared CI runner takes about twice as long as a workstation: 160,000
+/// CSV rows took 8.5 s there and 5 s here); a quadratic parser on these sizes takes minutes.
+const BUDGET: Duration = Duration::from_secs(20);
 
 #[track_caller]
 fn within<T>(what: &str, f: impl FnOnce() -> T) -> T {
