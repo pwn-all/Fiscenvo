@@ -150,6 +150,9 @@ struct OrderDoc {
     /// Confirmed past the customer's credit limit or hold (docs/STATEMENTS.md "Credit control").
     #[serde(skip_serializing_if = "Option::is_none")]
     credit_check: Option<crate::statements::CreditCheck>,
+    /// A later confirmation cannot erase the earlier sealed override or warning.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    prior_credit_checks: Vec<crate::statements::CreditCheck>,
 }
 
 struct Order {
@@ -1636,6 +1639,21 @@ struct StatusIn {
     credit_override_reason: Option<String>,
 }
 
+fn unbilled_aed(o: &Order, docs: &[Stored]) -> Decimal {
+    let billed: Decimal =
+        docs.iter()
+            .filter(|s| s.issued() && s.doc.input.sales_order_id == Some(o.id))
+            .map(|s| {
+                if s.kind == "credit_note" {
+                    -s.doc.totals().tax_inclusive_aed
+                } else {
+                    s.doc.totals().tax_inclusive_aed
+                }
+            })
+            .sum();
+    (o.totals().tax_inclusive_aed - billed).max(Decimal::ZERO)
+}
+
 /// What a customer's confirmed sales orders still hold that no invoice bills yet, in AED (credit control,
 /// `statements::credit_check`); `less`: an invoice about to bill one of them, with its amount.
 pub async fn open_aed(
@@ -1653,19 +1671,8 @@ pub async fn open_aed(
     let docs = invoices::load_all(st, ctx).await?;
     let mut out = Decimal::ZERO;
     for o in mine {
-        let billed: Decimal = docs
-            .iter()
-            .filter(|s| s.issued() && s.doc.input.sales_order_id == Some(o.id))
-            .map(|s| {
-                if s.kind == "credit_note" {
-                    -s.doc.totals().tax_inclusive_aed
-                } else {
-                    s.doc.totals().tax_inclusive_aed
-                }
-            })
-            .sum();
         let billing = less.filter(|l| l.0 == o.id).map_or(Decimal::ZERO, |l| l.1);
-        out += (o.totals().tax_inclusive_aed - billed - billing).max(Decimal::ZERO);
+        out += (unbilled_aed(o, &docs) - billing).max(Decimal::ZERO);
     }
     Ok(out)
 }
@@ -1695,13 +1702,6 @@ pub async fn change_status_with(
         ("draft", "confirmed") => {
             o.doc.confirmed_at = Some(now());
             o.doc.customer = customers::load(&st.db, ctx, o.doc.input.customer_id.unwrap_or_default()).await.ok();
-            // Within the customer's credit limit (docs/STATEMENTS.md "Credit control"): its row stays locked until
-            // this commits, so two orders at once never both use the same room under the limit.
-            if let Some(c) = o.doc.customer.as_ref().map(|c| c.id) {
-                let amount = o.totals().tax_inclusive_aed;
-                o.doc.credit_check =
-                    crate::statements::credit_check(st, ctx, &mut tx, c, amount, None, credit_override_reason).await?;
-            }
         }
         ("confirmed", "closed") => o.doc.closed_at = Some(now()),
         ("closed", "confirmed") => o.doc.closed_at = None,
@@ -1723,11 +1723,23 @@ pub async fn change_status_with(
         }
         _ => return Err(AppError::field("status", "invalid")),
     }
+    // A closed order held no credit. Restore just its unbilled commitment, using the
+    // same customer lock and policy as a first confirmation. Keep its original buyer.
+    if to == "confirmed" {
+        if let Some(previous) = o.doc.credit_check.take() {
+            o.doc.prior_credit_checks.push(previous);
+        }
+        let amount = unbilled_aed(&o, &b.invoices);
+        if let Some(c) = o.doc.input.customer_id.filter(|_| amount > Decimal::ZERO) {
+            o.doc.credit_check =
+                crate::statements::credit_check(st, ctx, &mut tx, c, amount, None, credit_override_reason).await?;
+        }
+    }
     o.status = to.into();
     save_order(&mut tx, ctx, &mut o).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "sales_order.status", json!({ "sales_order_id": id, "status": to })).await;
-    if to == "confirmed" && from == "draft" {
+    if to == "confirmed" {
         crate::statements::audit_check(st, ctx, o.doc.credit_check.as_ref(), o.doc.input.customer_id, id).await;
     }
     if to == "confirmed" && from == "draft" {

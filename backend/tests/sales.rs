@@ -903,6 +903,42 @@ async fn future_collections_do_not_free_credit_today() {
     assert_eq!(ceo.ok("GET", &format!("{base}/customers/{c}"), None).await["credit"]["owed"], "1050.00");
 }
 
+#[tokio::test]
+async fn reopening_checks_only_the_unbilled_order_commitment() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("reopen").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block", "include_orders":true}})))
+        .await;
+    let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    set_customer(&mut ceo, &base, &c, json!({"credit_limit":"1050"})).await;
+    let confirm = async |u: &mut Browser, price: &str| {
+        let o = u.ok("POST",&format!("{base}/sales-orders"),Some(json!({"customer_id":c,"issue_date":day(0),"currency":"AED","payment_means":"30","transaction_flags":"00000000",
+        "lines":[{"description":"Works","item_type":"S","quantity":"1","unit_code":"C62","unit_price":price,"tax_category":"S"}]}))).await;
+        let path = format!("{base}/sales-orders/{}", o["id"].as_str().unwrap());
+        u.ok("POST", &format!("{path}/status"), Some(json!({"status":"confirmed"}))).await;
+        path
+    };
+    let first = confirm(&mut ceo, "800").await;
+    let inv = ceo.ok("POST", &format!("{first}/invoice"), Some(json!({"percent":"50"}))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", inv["invoice_id"].as_str().unwrap()), None).await;
+    let path = format!("{first}/status");
+    let close = json!({"status":"closed"});
+    ceo.ok("POST", &path, Some(close.clone())).await;
+    confirm(&mut ceo, "600").await;
+    let reopen = json!({"status":"confirmed"});
+    let (status, err) = ceo.call("POST", &path, Some(reopen.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_limit_exceeded")));
+    // 420 invoiced + 630 second order + 420 first order still open.
+    set_customer(&mut ceo, &base, &c, json!({"credit_limit":"1470"})).await;
+    ceo.ok("POST", &path, Some(reopen.clone())).await;
+    ceo.ok("POST", &path, Some(close)).await;
+    set_customer(&mut ceo, &base, &c, json!({"credit_hold":true})).await;
+    assert_eq!(ceo.call("POST", &path, Some(reopen)).await.1["error"], "credit_hold");
+    let over =
+        ceo.ok("POST", &path, Some(json!({"status":"confirmed","credit_override_reason":"Bank guarantee"}))).await;
+    assert_eq!(over["credit_check"]["outcome"], "overridden");
+}
+
 /// B073 and B074: credit limits and holds on invoices and sales orders (warn, block, override, two at once), the
 /// recurring invoice they hold back; dunning levels before and after the due date, one letter per customer with the
 /// statement, pauses, escalation to a hold, overlapping runs.

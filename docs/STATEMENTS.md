@@ -97,7 +97,8 @@ does not). Checked on:
   tax invoice for a deposit), a deemed supply or a sale paid as it is issued (a point-of-sale sale takes no credit, even
   from a customer on hold). An invoice that bills a sales order takes its amount off what the order still holds, so the
   order is not counted twice.
-- **Confirming a sales order** (draft → confirmed).
+- **Confirming or reopening a sales order.** Reopening checks just what remains unbilled. If the limit or
+  hold blocks it, an earlier override cannot authorise the new commitment. Earlier checks stay on the order.
 
 The check locks the customer's row in the transaction that issues or confirms, so two documents at once never both use
 the same room under the limit: the second waits, then counts the first. Every time a limit is exceeded the automation
