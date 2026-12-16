@@ -2558,3 +2558,41 @@ async fn a_partial_faf_uses_the_whole_periods_percentage_at_both_ends() {
     assert_eq!(p["ok"], true);
     assert_eq!(faf["vat_accounts"]["ok"], true);
 }
+
+#[tokio::test]
+async fn paying_an_old_bill_in_cash_can_trigger_the_aggregate_review() {
+    let Some((mut b, base)) = setup().await else { return };
+    let early = purchase(
+        "2027-01-02",
+        "50000",
+        "2500",
+        "taxable",
+        json!({"due_date":"2027-04-30","document_number":"B","supplier_name":"Workshop"}),
+    );
+    let bill = post(&mut b, &base, early).await;
+    for n in 1..=10 {
+        let cash = purchase(
+            "2027-03-05",
+            "100000",
+            "5000",
+            "taxable",
+            json!({"document_number":format!("C-{n}"),"payment_method":"cash",
+                   "supplier_name":format!("Supplier {n}"),"supplier_trn":null}),
+        );
+        post(&mut b, &base, cash).await;
+    }
+    let ret = async |b: &mut Browser, start: &str| b.ok("GET", &format!("{base}/filings/vat/{start}"), None).await;
+    let check = "input_tax_cash_over_aggregate";
+    assert!(check_refs(&ret(&mut b, "2027-01-01").await, check).is_none());
+    approve_and_file(&mut b, &base, "2027-01-01").await;
+    let filed = ret(&mut b, "2027-01-01").await;
+    let payment = json!({"date":"2027-04-15","amount":"52500","method":"cash"});
+    b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(payment)).await;
+    let second = ret(&mut b, "2027-04-01").await;
+    assert_eq!(check_refs(&second, check), Some(("error".into(), vec![bill])));
+    assert!(second["checklist"].as_array().unwrap().iter().any(|i| i["item"] == "cash_aggregate_reviewed"));
+    let first = ret(&mut b, "2027-01-01").await;
+    assert_eq!(first["vat"], filed["vat"]);
+    assert!(check_refs(&first, check).is_none());
+    assert!(check_refs(&ret(&mut b, "2027-07-01").await, check).is_none());
+}

@@ -1327,56 +1327,90 @@ impl ExpenseData {
     }
 }
 
-/// Supplies paid, or to be paid, in cash: `(date of supply, supplier, value paid in cash in AED)` of `all`.
-fn cash_supplies(all: &[StoredExpense]) -> Vec<(Date, &ExpenseData, Decimal)> {
-    all.iter()
-        .filter_map(|e| Some((e.data.supply_day()?, &e.data, e.data.cash_value_aed(None))))
-        .filter(|(_, _, cash)| *cash > Decimal::ZERO)
-        .collect()
+#[derive(Default)]
+pub(crate) struct CashReview {
+    pub aggregate: Vec<Uuid>,
+    pub split: Vec<Uuid>,
+    pub partial: Vec<Uuid>,
 }
 
-/// MD 256/2026 Art. 3(2): of `of`, the supplies with input tax whose cash value takes the cash supplies of `all` in the
-/// 12 consecutive months ending on their date (from the day after the same date a year before, the supply itself
-/// included) above `CASH_LIMIT_YEAR`. A blocking warning naming them, never a silent disallowance: the decision says
-/// neither how the months are counted nor which supplies lose recovery (the app's reading pending FTA guidance).
-pub fn cash_over_year(all: &[StoredExpense], of: &[StoredExpense]) -> Vec<Uuid> {
-    let cash = cash_supplies(all);
-    of.iter()
-        .filter(|e| e.data.cash_value_aed(None) > Decimal::ZERO && e.data.claims_input_tax())
-        .filter(|e| {
-            let Some(day) = e.data.supply_day() else { return false };
-            let from = add_months(day, -12);
-            cash.iter().filter(|(d, _, _)| from < *d && *d <= day).map(|x| x.2).sum::<Decimal>() > CASH_LIMIT_YEAR
-        })
-        .map(|e| e.id)
-        .collect()
-}
+/// MD 256/2026 Arts. 3(2), 4(2). Review current supplies and earlier bills
+/// whose cash share increased in this return. The date of supply determines
+/// the twelve-month windows. Payment dates determine when to review them.
+pub(crate) fn cash_review(
+    history: &[StoredExpense],
+    current: &[StoredExpense],
+    period: impl Fn(Uuid) -> (Date, Date),
+) -> CashReview {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    let current: HashSet<_> = current.iter().map(|e| e.id).collect();
+    let mut daily = BTreeMap::<Date, Decimal>::new();
+    let mut cash = Vec::new();
+    for e in history {
+        let d = &e.data;
+        let Some(day) = d.supply_day() else { continue };
+        let (start, end) = period(e.id);
+        // An advance counts on the supply to which it is applied.
+        if day > end || d.category == "supplier_advance" {
+            continue;
+        }
+        let amount = d.cash_value_aed(Some(end));
+        if amount > Decimal::ZERO {
+            *daily.entry(day).or_default() += amount;
+            cash.push((day, e, amount, start));
+        }
+    }
 
-/// MD 256/2026 Art. 4(2) bans splitting a supply, its consideration, invoices or payments to stay under the limit: of
-/// `of`, the supplies under `CASH_LIMIT` paid in cash that, with the same supplier's other cash supplies of `all` dated
-/// 30 days either side, add up to more than it (`cash_split_suspected`, a warning).
-pub fn cash_split(all: &[StoredExpense], of: &[StoredExpense]) -> Vec<Uuid> {
-    let cash = cash_supplies(all);
-    of.iter()
-        .filter(|e| e.data.claims_input_tax())
-        .filter(|e| {
-            let d = &e.data;
-            let (Some(day), mine) = (d.supply_day(), d.cash_value_aed(None)) else { return false };
-            let same = |o: &ExpenseData| match (d.supplier_id, o.supplier_id) {
-                (Some(a), Some(b)) => a == b,
-                _ => crate::suppliers::same(
-                    d.supplier_trn.as_deref(),
-                    &d.supplier_name,
-                    o.supplier_trn.as_deref(),
-                    &o.supplier_name,
-                ),
-            };
-            let near: Vec<Decimal> =
-                cash.iter().filter(|(x, o, _)| (*x - day).whole_days().abs() <= 30 && same(o)).map(|c| c.2).collect();
-            mine > Decimal::ZERO && mine <= CASH_LIMIT && near.len() >= 2 && near.iter().sum::<Decimal>() > CASH_LIMIT
-        })
-        .map(|e| e.id)
-        .collect()
+    // One window per supply day. An older bill may put a *later* window
+    // over the limit even when its own supply day is below the limit.
+    let mut over = BTreeSet::new();
+    let mut total = Decimal::ZERO;
+    let mut first = daily.iter().peekable();
+    for (&day, amount) in &daily {
+        total += amount;
+        let from = add_months(day, -12);
+        while let Some((_, old)) = first.next_if(|(d, _)| **d <= from) {
+            total -= old;
+        }
+        if total > CASH_LIMIT_YEAR {
+            over.insert(day);
+        }
+    }
+    let mut review = CashReview::default();
+    for &(day, e, mine, start) in &cash {
+        let d = &e.data;
+        let earlier = !current.contains(&e.id);
+        if earlier && d.cash_value_aed(start.previous_day()) >= mine || !d.claims_input_tax() {
+            continue;
+        }
+        if over.contains(&day) || earlier && over.range(day..).next().is_some_and(|end| add_months(*end, -12) < day) {
+            review.aggregate.push(e.id);
+        }
+        if mine > CASH_LIMIT {
+            continue;
+        }
+        if d.value_aed() > CASH_LIMIT {
+            review.partial.push(e.id);
+        }
+        let same = |o: &ExpenseData| match (d.supplier_id, o.supplier_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => crate::suppliers::same(
+                d.supplier_trn.as_deref(),
+                &d.supplier_name,
+                o.supplier_trn.as_deref(),
+                &o.supplier_name,
+            ),
+        };
+        let nearby: Decimal = cash
+            .iter()
+            .filter(|(other, bill, _, _)| (*other - day).whole_days().abs() <= 30 && same(&bill.data))
+            .map(|(_, _, amount, _)| amount)
+            .sum();
+        if nearby > CASH_LIMIT {
+            review.split.push(e.id);
+        }
+    }
+    review
 }
 
 /// Lines of one purchase at most.
@@ -4811,6 +4845,9 @@ mod tests {
     /// purchases from one supplier close together above AED 100,000 look split (MD 256/2026 Art. 3(2), 4(2)).
     #[test]
     fn cash_over_twelve_months_and_split_supplies() {
+        let all_time = |_| (time::Date::MIN, time::Date::MAX);
+        let cash_over_year = |all: &[StoredExpense], of: &[StoredExpense]| cash_review(all, of, all_time).aggregate;
+        let cash_split = |all: &[StoredExpense], of: &[StoredExpense]| cash_review(all, of, all_time).split;
         let all: Vec<StoredExpense> =
             (1..=11).map(|m| cash_purchase(&format!("2027-{m:02}-01"), "99000", "A")).collect();
         assert_eq!(cash_over_year(&all, &all), vec![all[10].id], "the eleventh reaches 1,089,000");

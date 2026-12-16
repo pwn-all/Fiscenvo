@@ -368,7 +368,9 @@ recovered; when the value is above it but the cash share is not, the input tax i
 - **Twelve months (Art. 3(2)).** The decision says neither how the months are counted nor which supplies lose recovery
   once AED 1,000,000 is passed, so nothing is disallowed silently: the error `input_tax_cash_over_aggregate` names the
   supplies of the return whose cash value takes the cash supplies of the twelve consecutive months ending on their date
-  of supply (from the day after the same date a year before, the supply itself included) above AED 1,000,000. It blocks
+  of supply (from the day after the same date a year before, the supply itself included) above AED 1,000,000. A later cash payment on an earlier bill also triggers review in the payment
+  period if any twelve-month window including that supply exceeds the limit. The earlier filing stays as filed.
+  The check blocks
   approval until the checklist item *Cash supplies over AED 1,000,000 in 12 months reviewed* is confirmed with the
   adviser's decision as its note (`cash_aggregate_reviewed`, `422 note: required` without one): set the recoverable
   share of the supplies to 0 where the adviser says so, or keep them and record why.
@@ -435,7 +437,7 @@ with box 1 as a whole.
 | `input_tax_released` | Deferred input tax whose checks were completed, recovered in this return (information). |
 | `input_tax_adjusted` | Bills whose input tax this return takes back (unpaid six months after the due date, written off by the supplier, paid in cash above the limit after the tax point) or recovers again (paid): in box 9's adjustment column ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments); information). |
 | `input_tax_cash_over_limit` | Purchases of the period whose value paid, or to be paid, in cash is above AED 100,000: their input tax is not recovered (Executive Regulation Art. 54(3); [Cash payments](#cash-payments); error). |
-| `input_tax_cash_over_aggregate` | Purchases whose cash value takes the cash supplies of the twelve months ending on their date above AED 1,000,000 (MD 256/2026 Art. 3(2)): not disallowed by the app, ask your adviser (error; approval waits for the checklist item `cash_aggregate_reviewed`, confirmed with the reason). |
+| `input_tax_cash_over_aggregate` | Cash purchases taking a twelve-month total above AED 1,000,000, including earlier bills paid in cash this period (MD 256/2026 Art. 3(2)): not disallowed by the app, ask your adviser (error; approval waits for the checklist item `cash_aggregate_reviewed`, confirmed with the reason). |
 | `cash_part_paid` | Paid partly in cash: the value is above AED 100,000, the cash share is not; recovered, the adviser decides (warning). |
 | `cash_split_suspected` | Cash purchases from one supplier within 30 days that add up to more than AED 100,000 (MD 256/2026 Art. 4(2); warning). |
 | `expense_without_tax_invoice`, `expense_without_einvoice`, `expense_reverse_charge_undocumented`, `expense_unreadable` | Input tax without its evidence, or purchases that cannot be read: [Evidence of input tax](#evidence-of-input-tax). |

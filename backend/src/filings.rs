@@ -1759,14 +1759,13 @@ fn vat_figures(
     };
     check(&mut checks, "input_tax_cash_over_limit", "error", of(&|e| !e.data.cash_blocked_vat().is_zero()));
     let named = |ids: Vec<Uuid>| ids.iter().map(Uuid::to_string).collect();
-    check(
-        &mut checks,
-        "input_tax_cash_over_aggregate",
-        "error",
-        named(expenses::cash_over_year(&inp.history, &inp.expenses)),
-    );
-    check(&mut checks, "cash_part_paid", "warning", of(&|e| e.data.cash_part_paid()));
-    check(&mut checks, "cash_split_suspected", "warning", named(expenses::cash_split(&inp.history, &inp.expenses)));
+    let review = expenses::cash_review(&inp.history, &inp.expenses, |id| {
+        let p = inp.history_days.get(&id).unwrap_or(&inp.period);
+        (p.start, p.end)
+    });
+    check(&mut checks, "input_tax_cash_over_aggregate", "error", named(review.aggregate));
+    check(&mut checks, "cash_part_paid", "warning", named(review.partial));
+    check(&mut checks, "cash_split_suspected", "warning", named(review.split));
     // Evidence of input tax (Decree-Law Art. 55(1)): a tax invoice on file, in e-invoice form once the supplier and the
     // company are on the e-invoicing system (Art. 55(1)(c), 65(5)), and for the reverse charge and imports the documents
     // that replaced the self-invoice from 1 January 2026 (Art. 48(1) as replaced by Decree-Law 16/2025).
