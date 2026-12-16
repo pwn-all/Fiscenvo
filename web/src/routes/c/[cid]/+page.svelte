@@ -13,7 +13,6 @@
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import PluginWidgets from '#lib/components/PluginWidgets.svelte';
-	import FinishSetup from '#lib/components/FinishSetup.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let data = $state<Dashboard | null>(null);
@@ -159,8 +158,6 @@
 			{/each}
 		</div>
 	</div>
-
-	{#key cid}<div class="finish-setup"><FinishSetup {cid} /></div>{/key}
 
 	{#if error}
 		<div class="alert danger" role="alert">{error}</div>
@@ -347,9 +344,6 @@
 <style>
 	.head {
 		align-items: flex-end;
-	}
-	.finish-setup:not(:empty) {
-		margin-block-end: var(--s2);
 	}
 	.plugins {
 		margin-block-start: var(--s2);

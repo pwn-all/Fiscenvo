@@ -13,6 +13,7 @@
 	import { settingsTabs } from '#lib/settings.ts';
 	import { setTheme, ui } from '#lib/theme.svelte.ts';
 	import { THEME_CHOICES } from '#lib/theme.ts';
+	import { offerPasskey } from '#lib/passkeys.ts';
 	import { useDirhamSign } from '#lib/format.ts';
 	import type { Company } from '#lib/types.ts';
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
@@ -394,8 +395,9 @@
 		{/each}
 
 		<div class="actions">
-			<!-- Employees and cashiers reach no CRM or company notices: a bell only for their own clock-out reminder. -->
-			{#if status === 'ready' && ((!isEmployee() && !cashier) || clocks)}{#key cid}<Bell {cid} />{/key}{/if}
+			<!-- Employees and cashiers reach no CRM or company notices: a bell only for their own clock-out reminder (or the
+			     passkey suggestion). -->
+			{#if status === 'ready' && ((!isEmployee() && !cashier) || clocks || offerPasskey(app.me?.user))}{#key cid}<Bell {cid} />{/key}{/if}
 			<button type="button" class="avatar" popovertarget="account-menu" aria-label={app.me?.user.name ?? t('nav.account')}>{initials}</button>
 		</div>
 	</header>

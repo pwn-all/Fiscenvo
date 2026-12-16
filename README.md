@@ -801,8 +801,8 @@ Open **http://localhost:8080**, create your account and follow the company wizar
 After the recovery key, the wizard's last step, **Set up services**, lists what a company can connect:
 email (SMTP), the e-invoicing provider (ASP), the AI assistant, online payments (Stripe or a payment
 plugin), phone calls (Twilio), messenger bots, the bank, moving from another accounting app, importing
-customers and team invites. Set each one up right there or skip it. Skipped and unfinished steps stay on
-the dashboard under **Finish setting up** until you hide the card, and every service stays in Settings.
+customers and team invites. Set each one up right there or skip it. Skipped and unfinished steps stay in the
+notification bell under **Finish setting up** until you hide it, and every service stays in Settings.
 Only owners and admins see this checklist.
 
 ### Deployment

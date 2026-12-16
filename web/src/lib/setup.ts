@@ -1,5 +1,5 @@
 // The first-setup checklist (docs/OPERATIONS.md "First setup"): what the "Set up services" phase of the
-// onboarding wizard and the dashboard reminder show. Plain TypeScript so the self-checks can import it.
+// onboarding wizard and the bell's reminder show. Plain TypeScript so the self-checks can import it.
 
 /** In wizard order; backend/src/setup.rs keeps the same list. */
 export const SETUP_STEPS = ['email', 'einvoicing', 'corrections', 'ai', 'payments', 'phone', 'messengers', 'bank', 'fx', 'migrate', 'crm', 'uaepass', 'team'] as const;
@@ -22,5 +22,5 @@ export function nextStep(s: SetupStatus, from: SetupStep): SetupStep | null {
 	return order.find((id) => (s.steps[id] ?? 'todo') === 'todo') ?? null;
 }
 
-/** The dashboard shows "Finish setting up" while something is left and the reminder was not dismissed. */
+/** The bell suggests "Finish setting up" while something is left and the reminder was not dismissed. */
 export const showReminder = (s: SetupStatus | null): boolean => !!s && !s.dismissed && unfinished(s).length > 0;

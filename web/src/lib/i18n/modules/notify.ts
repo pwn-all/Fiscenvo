@@ -2,7 +2,7 @@
 export const en = {
 	'ntf.title': 'Notifications',
 	'ntf.open': 'Notifications',
-	'ntf.open_n': 'Notifications: {n} tasks due',
+	'ntf.open_n': 'Notifications ({n})',
 	'ntf.empty': 'All caught up',
 	'ntf.empty_sub': 'Tasks due today and reminders like licence renewal show up here.',
 	'ntf.browser': 'Browser alerts',
@@ -32,7 +32,7 @@ export const en = {
 export const ar: Record<keyof typeof en, string> = {
 	'ntf.title': 'الإشعارات',
 	'ntf.open': 'الإشعارات',
-	'ntf.open_n': 'الإشعارات: المهام المستحقة {n}',
+	'ntf.open_n': 'الإشعارات ({n})',
 	'ntf.empty': 'لا جديد',
 	'ntf.empty_sub': 'تظهر هنا المهام المستحقة اليوم والتذكيرات مثل تجديد الترخيص.',
 	'ntf.browser': 'تنبيهات المتصفح',

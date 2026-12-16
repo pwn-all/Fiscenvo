@@ -1135,7 +1135,7 @@ currency carry `fx` (the `Quote` their figures used). The assistant and MCP tool
 
 ## First-setup checklist
 
-The "Set up services" step of the onboarding wizard and the dashboard's "Finish setting up" card
+The "Set up services" step of the onboarding wizard and the bell's "Finish setting up" suggestion
 (docs/OPERATIONS.md "First setup"). Owners and admins only (`403` otherwise); API tokens never reach it.
 
 | Method | Path | Body | Response |

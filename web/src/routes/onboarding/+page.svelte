@@ -21,7 +21,7 @@
 
 	const DRAFT = 'wizard_draft';
 	// Steps 1–5 create the company; the last, "Set up services", follows the recovery key (owners and admins,
-	// also reached from the dashboard's "Finish setting up" card as /onboarding?company=…&step=…).
+	// also reached from the bell's "Finish setting up" as /onboarding?company=…; `&step=…` opens one step).
 	const STEPS = ['wiz.step1', 'wiz.step2', 'wiz.step3', 'wiz.step4', 'wiz.step5', 'onb.step'] as const;
 	const setupCid = $derived(page.url.searchParams.get('company'));
 	const focusStep = $derived.by(() => {

@@ -1,5 +1,5 @@
-// Strings for the "Set up services" phase of the onboarding wizard and the dashboard's "Finish setting up"
-// card (docs/OPERATIONS.md "First setup"). `ar` must cover every key of `en`.
+// Strings for the "Set up services" phase of the onboarding wizard and the bell's "Finish setting up"
+// suggestion (docs/OPERATIONS.md "First setup"). `ar` must cover every key of `en`.
 export const en = {
 	'onb.step': 'Services',
 	'onb.title': 'Set up services',
