@@ -3628,14 +3628,22 @@ async fn an_assessment_received_after_the_submission() {
     let early = b.call("POST", &format!("{vd}/assessment"), Some(json!({ "assessment_on": "2026-06-10" }))).await;
     assert_eq!(code(early).0, StatusCode::CONFLICT);
     b.ok("POST", &format!("{vd}/approve"), None).await;
+    // Before it is recorded, the penalty of the submission day typed: today's rule is not the one of 10 April.
+    assert_eq!(b.ok("GET", &vd, None).await["penalty"]["rule"], "2026");
+    let previewed = b.ok("GET", &format!("{vd}?submitted_on=2026-04-10"), None).await;
+    for (day, field) in [("2026-04-05", "out_of_range"), ("2099-01-01", "out_of_range"), ("x", "invalid_date")] {
+        let bad = b.call("GET", &format!("{vd}?submitted_on={day}"), None).await;
+        assert_eq!(refused(bad, "submitted_on").1.as_deref(), Some(field), "{day}");
+    }
     let sent =
         b.ok("POST", &format!("{vd}/submit"), Some(json!({ "reference": "VD-9", "submitted_on": "2026-04-10" }))).await;
-    // Due 28 April: submitted before it, the estimate is the 50% alone.
+    // Due 28 April: submitted before it, the estimate is the 50% alone, as previewed.
     let p = &sent["penalty"];
     assert_eq!(
         (p["rule"].as_str(), p["amount"].as_str(), p["provisional"].as_bool()),
         (Some("2021"), Some("5000.00"), Some(true))
     );
+    assert_eq!(&previewed["penalty"], p);
     for (day, field) in [("2026-04-09", "out_of_range"), ("2099-01-01", "out_of_range"), ("x", "invalid_date")] {
         let bad = b.call("POST", &format!("{vd}/assessment"), Some(json!({ "assessment_on": day }))).await;
         assert_eq!(refused(bad, "assessment_on").1.as_deref(), Some(field), "{day}");

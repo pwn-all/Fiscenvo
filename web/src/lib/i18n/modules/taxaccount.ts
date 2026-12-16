@@ -244,6 +244,7 @@ export const en = {
 	'vd.assessment_hint': 'For a disclosure made before 14 April 2026 after an audit notice: the monthly penalty runs to this day.',
 	'vd.assessment_record': 'Record the assessment',
 	'vd.assessment_record_hint': 'The penalty was estimated to the submission. Once the FTA’s tax assessment is received, record its day: the rest of the penalty is booked today.',
+	'vd.penalty_on': 'Penalty for a submission on {date}',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -375,7 +376,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'vd.penalty': 'غرامة',
 	'vd.penalty_line': '{months} أشهر أو جزء منها بنسبة 1%{audit}: {amount}',
 	'vd.penalty_audit': ' و15%',
-	'vd.penalty_2021': '{rate}النسبة المئوية للفرق، حسب عدد السنوات المنقضية منذ تاريخ الاستحقاق (القاعدة السارية قبل 14 أبريل 2026): {amount}',
+	'vd.penalty_2021': '{rate}% من الفرق، حسب عدد السنوات المنقضية منذ تاريخ الاستحقاق (القاعدة السارية قبل 14 أبريل 2026): {amount}',
 	'vd.penalty_2021_audit': '50% و{months} أشهر أو جزء منها بنسبة 4%، بعد إشعار التدقيق (القاعدة السارية قبل 14 أبريل 2026): {amount}',
 	'vd.payment_due': 'الموعد النهائي لسداد الضريبة بحلول',
 	'vd.route.required': 'يلزم الإفصاح الطوعي.',
@@ -488,4 +489,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'vd.assessment_hint': 'For a disclosure made before 14 April 2026 after an audit notice: the monthly penalty runs to this day.',
 	'vd.assessment_record': 'Record the assessment',
 	'vd.assessment_record_hint': 'The penalty was estimated to the submission. Once the FTA’s tax assessment is received, record its day: the rest of the penalty is booked today.',
+	'vd.penalty_on': 'Penalty for a submission on {date}',
 };

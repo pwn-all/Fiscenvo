@@ -14,25 +14,28 @@
 	type Result = { dimension: { id: string; name: string }; report: string; columns: { value_id: string | null; name: string | null; archived: boolean; report: Report }[]; total: Report };
 	// A balance sheet or trial balance is as of `to` (the server starts its year itself): the hidden `from` is not sent.
 	const path = $derived(`/api/companies/${cid}/ledger/reports/by-dimension?dimension=${dimension}&report=${report}${report === 'pl' ? `&from=${from}` : ''}&to=${to}&as_of=${to}&basis=${basis}`);
-	// The answer, its error and its loading are those of one request: shown only while it is the one the inputs ask now,
-	// so neither another report's nor another date's figures appear under the heading.
+	// The answer, its error and its loading are those of the latest request: shown only while it is the one the inputs
+	// ask now, so neither another report's nor another date's figures appear under the heading, nor an older answer to
+	// the same inputs (asked again after other filters) arriving after a newer one.
 	let result = $state<{ path: string; data: Result | null; error: string } | null>(null);
 	let pending = $state('');
+	let seq = 0;
 	const data = $derived(result?.path === path ? result.data : null);
 	const error = $derived(result?.path === path ? result.error : '');
 	const loading = $derived(pending === path);
 	$effect(() => {
 		const p = path;
+		const n = ++seq;
 		untrack(async () => {
 			if (!/^\d{4}-\d{2}-\d{2}$/.test(to) || (report === 'pl' && !/^\d{4}-\d{2}-\d{2}$/.test(from))) return;
 			pending = p;
 			try {
 				const r = await get<Result>(p);
-				if (p === path) result = { path: p, data: r, error: '' };
+				if (n === seq) result = { path: p, data: r, error: '' };
 			} catch (e) {
-				if (p === path) result = { path: p, data: null, error: errorText(e) };
+				if (n === seq) result = { path: p, data: null, error: errorText(e) };
 			} finally {
-				if (pending === p) pending = '';
+				if (n === seq) pending = '';
 			}
 		});
 	});

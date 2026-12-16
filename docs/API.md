@@ -1602,7 +1602,8 @@ when year ends or actual use are sent before the VAT calendar is set. Kept in th
 Filing integrator (encrypted; api_key write-only), `GET/PUT /api/companies/:cid/filing-provider`:
 `{ provider: "manual" | "http" | "plugin:<install id>", endpoint_url?, api_key?, has_api_key }`.
 `manual` = export and file on EmaraTax yourself. `http` = bridge to an FTA-approved tax integrator (see
-`docs/TAX-FILING.md`). `plugin:<install id>` = a filing plugin granted `tax.file` ([PLUGINS.md](PLUGINS.md)):
+`docs/TAX-FILING.md`). `plugin:<install id>` = a filing plugin granted `tax.file` ([PLUGINS.md](PLUGINS.md); Settings
+lists those of `GET …/plugins/providers?kind=filing`):
 *Submit* calls its `filing_submit`; opening a `submitted` return asks its `filing_status`. A plugin's answer is
 shown (`integrator_answer`) and applied only when an owner or admin confirms it (`mark-filed`).
 A plugin submission keeps its lookup ID in `filing.reference` and its immediate confirmation in
@@ -1923,7 +1924,7 @@ reference are sealed, the dates plaintext.
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/disclosures` | – | all (Tax) | `Disclosure[]`, newest first |
 | GET, POST | `/api/companies/:cid/filings/:kind/:start/disclosures` | `{rows, reason, aware_on, audit_notified?, assessment_on?, notes?, book_to?}` (a Corporate Tax row's `box` is `taxable_income`, or `losses_received` with a negative amount: the Tax Losses received that a transferor's disclosure took back, `422 rows.N.amount: out_of_range` above nil; `assessment_on`: the day the tax assessment after an audit notice was received, `422 assessment_on: invalid_date \| out_of_range` without `audit_notified` or after today) | POST accountant+ | the return's `Disclosure[]`; `201 Disclosure` (`409 not_filed` for a return not filed here); its `penalty.provisional` is `true` while a disclosure under the 2021 rule after an audit notice has no `assessment_on` |
-| GET | `/api/companies/:cid/disclosures/:id` | – | all (Tax) | `Disclosure` (Corporate Tax: `rd_overused: [{period_start, amount}]`, later filed returns that used R&D credit it takes away; `transfers_reduced: [{company, name, trn, filed, corrected}]`, receivers of a Tax Loss transfer it shrinks) |
+| GET | `/api/companies/:cid/disclosures/:id[?submitted_on=YYYY-MM-DD]` | – | all (Tax) | `Disclosure`; with `submitted_on`, one not submitted yet shows the `penalty` as recording its submission on that day would (`422 submitted_on` as `submit`) (Corporate Tax: `rd_overused: [{period_start, amount}]`, later filed returns that used R&D credit it takes away; `transfers_reduced: [{company, name, trn, filed, corrected}]`, receivers of a Tax Loss transfer it shrinks) |
 | PUT | `/api/companies/:cid/disclosures/:id` | as POST | accountant+ | `Disclosure` (an approved one goes back to draft; `409 submitted`) |
 | DELETE | `/api/companies/:cid/disclosures/:id` | – | accountant+ | `204` (`409 submitted`) |
 | POST | `/api/companies/:cid/disclosures/:id/approve` | – | admin+ | draft → `approved` |

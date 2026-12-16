@@ -212,7 +212,8 @@ export const en = {
 	'v.required_missing': 'Tick every required permission.',
 	'v.bad_signature': 'The package signature is broken: it was changed after signing or signed with another key.',
 	'v.not_wasm': 'The package does not contain a WebAssembly module.',
-	'v.manifest_invalid': 'The package manifest cannot be read.'
+	'v.manifest_invalid': 'The package manifest cannot be read.',
+	'fprov.plugin': 'Through the filing plugin {name}'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -419,5 +420,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.required_missing': 'حدّد كل الصلاحيات المطلوبة.',
 	'v.bad_signature': 'توقيع الحزمة غير صالح: عُدّلت بعد التوقيع أو وُقّعت بمفتاح آخر.',
 	'v.not_wasm': 'لا تحتوي الحزمة على وحدة WebAssembly.',
-	'v.manifest_invalid': 'تعذّرت قراءة ملف تعريف الحزمة.'
+	'v.manifest_invalid': 'تعذّرت قراءة ملف تعريف الحزمة.',
+	'fprov.plugin': 'Through the filing plugin {name}'
 };
