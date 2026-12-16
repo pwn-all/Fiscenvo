@@ -82,14 +82,19 @@
 		input.value = '';
 		if (!picked) return;
 		form = settlementForm();
+		const selection = form;
+		file = null;
 		fileError = '';
-		plan = null;
+		remembered = false;
+		changed();
 		try {
 			const parsed = /\.xlsx$/i.test(picked.name) ? await readXlsx(await picked.arrayBuffer()) : parseCsv(await picked.text());
+			if (selection !== form) return;
 			if (!parsed.headers.length || !parsed.rows.length) throw new Error('empty');
 			file = { ...parsed, name: picked.name };
 			applyMapping();
 		} catch (err) {
+			if (selection !== form) return;
 			file = null;
 			fileError = err instanceof Error && err.message === 'empty' ? t('mkt.empty_file') : t('mkt.bad_file');
 		}
@@ -107,7 +112,10 @@
 		next[i] = Number(v);
 		return next.filter((x, n) => x >= 0 || n < i).filter((x) => x >= 0);
 	};
-	const changed = () => (plan = null);
+	function changed() {
+		plan = null;
+		planError = '';
+	}
 
 	// --- Check ---------------------------------------------------------------------------------------
 	function enterCheck() {
@@ -140,19 +148,22 @@
 
 	function explain(e: unknown): string {
 		const fields = Object.entries(fieldErrors(e));
-		return fields.length ? fields.map(([f, code]) => `${f}: ${tc('v', code)}`).join(' · ') : errorText(e);
+		return fields.length
+			? fields.map(([f, code]) => `${f === 'fee_expense_id' ? t('mkt.fee_expense') : f}: ${tc('v', code)}`).join(' · ')
+			: errorText(e);
 	}
 
 	async function check() {
 		const checking = form;
 		const request = body();
+		const current = () => checking === form && JSON.stringify(request) === JSON.stringify(body());
 		busy = true;
 		planError = '';
 		try {
 			const result = await post<SettlementPlan>(`${base}/preview`, request);
-			if (checking === form && JSON.stringify(request) === JSON.stringify(body())) plan = result;
+			if (current()) plan = result;
 		} catch (e) {
-			if (checking !== form) return;
+			if (!current()) return;
 			plan = null;
 			planError = explain(e);
 		} finally {
@@ -317,7 +328,7 @@
 				<button type="button" class="btn sm" onclick={() => ((payouts = [...payouts, { date: today(), amount: '' }]), changed())}><Icon name="plus" size={16} />{t('mkt.add_payout')}</button>
 			</div>
 
-			{#if planError}<div class="alert danger" role="alert">{planError}</div>{/if}
+			{#if planError}<div class="alert danger" role="alert" dir="auto">{planError}</div>{/if}
 			{#if plan}
 				<section class="card plan stack" aria-live="polite">
 					<div class="row between">
