@@ -1177,8 +1177,10 @@ stateDiagram-v2
   is refused (`409 period_locked`) and nothing is booked into the period after the filing began. Under that lock the
   figures are computed again: when the books changed after approval, marking filed is refused
   (`409 changed_since_approval`) unless the approver confirms that the approved figures were filed on EmaraTax
-  (`accept_changes: true`, recorded in the audit trail); the difference then goes into a later return. A return filed
-  through an integrator is recorded as filed as the FTA has it.
+  (`accept_changes: true`, recorded in the audit trail). The difference then goes into a later return.
+- **Submitting through an integrator** checks the current figures and approval revision before sending.
+  Reopen and approve again if the books changed. If they change while the bridge is answering, a filing
+  receipt stays with the submitted return for an administrator to confirm. The period remains open until then.
 - **AI review (optional).** The configured assistant reads the figures, the checks and an anonymised
   document list. Counterparty names and addresses are removed; amounts, dates, treatments and
   descriptions are sent. It returns findings for the accountant. It never approves or files anything,
@@ -1195,7 +1197,7 @@ stateDiagram-v2
   SHA-256 of the approved figures it sent next to the plugin's reference (`filing.figures_sha256`), and the
   confirmation refuses `409 filing_changed` when the approved figures are no longer those. A `rejected` answer is
   shown too: reopen the return to correct it. An HTTP integrator's answer, from the bridge the admin set up, is
-  applied as before.
+  applied automatically only if the approved figures are still current.
 - **Corrections after filing** go into a later period: up to AED 10,000 net difference in a later return
   ([Corrections of earlier returns](#corrections-of-earlier-returns)), above that a [voluntary
   disclosure](#voluntary-disclosures) prepared here. Filed returns cannot be reopened.

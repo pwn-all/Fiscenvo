@@ -756,7 +756,7 @@
 						</button>
 					{/if}
 					{#if isAdmin() && f.status === 'approved' && provider === 'http'}
-						<button class="btn primary" onclick={submit} disabled={!!busy}>
+						<button class="btn primary" onclick={submit} disabled={!!busy || f.changed_since_approval}>
 							<Icon name="send" size={18} />{t('fw.submit')}
 						</button>
 					{/if}

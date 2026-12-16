@@ -3275,8 +3275,28 @@ async fn save(st: &AppState, ctx: &CompanyCtx, f: &mut Ctx) -> AppResult<()> {
 }
 
 /// `save` with its audit entry in the same transaction (approving, submitting, filing: `crate::audit_tx`).
-async fn save_audited(st: &AppState, ctx: &CompanyCtx, f: &mut Ctx, action: &str, details: Value) -> AppResult<()> {
-    let mut tx = begin_for(st, ctx, f).await?;
+async fn save_audited(st: &AppState, ctx: &CompanyCtx, f: &mut Ctx, action: &str, mut details: Value) -> AppResult<()> {
+    let mut tx = if f.status == "filed" && f.kind == "ct" {
+        ctx.begin_exclusive(&st.db).await?
+    } else {
+        begin_for(st, ctx, f).await?
+    };
+    if f.status == "filed" {
+        let (live, _, _) = Box::pin(figures(st, ctx, f)).await?;
+        if f.data.approved.as_ref().is_none_or(|a| changed_since(&f.kind, &a.figures, &live)) {
+            // The bridge already has this approval. Keep the receipt and require
+            // confirmation without closing the period over changed books.
+            tx.rollback().await?;
+            f.status = "submitted".into();
+            if let Some(r) = &mut f.data.filing {
+                r.filed_at = None;
+                r.plugin_answer = Some(json!({"status":"filed","reference":r.reference,"message":r.message}));
+            }
+            details["outcome"] = json!("submitted");
+            details["changed_since_approval"] = json!(true);
+            tx = begin_for(st, ctx, f).await?;
+        }
+    }
     save_in(&mut tx, ctx, f).await?;
     // An integrator answering that the FTA has the return files it as `mark_filed` does: in the FTA account, and its
     // period's files in the tax archive.
@@ -4920,7 +4940,7 @@ async fn read(
 /// filed" (which checks the figures against the approved ones), and reopens a rejected return.
 async fn plugin_status(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> Option<Value> {
     let rec = f.data.filing.as_ref().filter(|_| f.status == "submitted")?;
-    let install = rec.via.strip_prefix("plugin:")?;
+    let Some(install) = rec.via.strip_prefix("plugin:") else { return rec.plugin_answer.clone() };
     let Some(id) = rec.reference.as_deref() else { return rec.plugin_answer.clone() };
     let v = match crate::plugins::filing_status(st, ctx, install, id).await {
         Ok(v) => v,
@@ -5961,6 +5981,45 @@ fn vat_label(b: &str) -> &'static str {
 /// Figures in an EmaraTax-ready structure, plus taxpayer and period metadata.
 async fn export_json(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     let rendered = render(st, ctx, f).await?;
+    export_rendered(st, ctx, f, &rendered).await
+}
+
+/// Validate one approval and its payload while the companies are stable. Release
+/// the locks before any network call. The reply is checked again on receipt.
+async fn submission_payload(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
+    let group = if f.kind == "vat" {
+        crate::vat_group::participants(st, ctx, f.period.start, f.period.end).await?
+    } else {
+        None
+    };
+    let others: Vec<_> = group.iter().flat_map(|(_, m)| m.iter()).map(|c| c.id).filter(|id| *id != ctx.id).collect();
+    let mut tx = ctx.begin_exclusive_with(&st.db, &others).await?;
+    let same: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM filings WHERE company_id=$1 AND kind=$2 AND period_start=$3
+         AND updated_at=$4 AND status='approved')",
+    )
+    .bind(ctx.id)
+    .bind(&f.kind)
+    .bind(f.period.start)
+    .bind(f.read_at)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !same || f.data.approved.is_none() {
+        return Err(AppError::conflict("filing_changed", "Reload the approved return before submitting it"));
+    }
+    let rendered = Box::pin(render(st, ctx, f)).await?;
+    if rendered["changed_since_approval"] == true {
+        return Err(AppError::conflict(
+            "changed_since_approval",
+            "Reopen the return and approve the current figures before submitting",
+        ));
+    }
+    let payload = export_rendered(st, ctx, f, &rendered).await?;
+    tx.commit().await?;
+    Ok(payload)
+}
+
+async fn export_rendered(st: &AppState, ctx: &CompanyCtx, f: &Ctx, rendered: &Value) -> AppResult<Value> {
     let profile = ctx.profile(&st.db).await?;
     let mut figures = rendered[f.kind.as_str()].clone();
     if let Some(boxes) = figures.get_mut("boxes").and_then(Value::as_array_mut) {
@@ -6165,7 +6224,7 @@ async fn submit(
     }
     // Sent today: refused before the integrator has it.
     rd_claim_in_time(&f, today())?;
-    let body = export_json(&st, &ctx, &f).await?;
+    let body = Box::pin(submission_payload(&st, &ctx, &f)).await?;
     let sent = f.data.approved.clone();
     // Per approval: a return reopened and approved again is a new submission, not a retry of the old one.
     let idempotency = match sent.as_ref().and_then(|a| a.submission.as_deref()) {
@@ -6232,8 +6291,10 @@ async fn submit(
         }
     }
     let mut out = render(&st, &ctx, &f).await?;
-    // A plugin's "filed" waits for confirmation: shown at once, as when the return is opened.
-    if let Some(answer) = integrator_answer(&v, &filing).filter(|_| plugin.is_some() && reported == "filed") {
+    // A receipt awaiting confirmation is visible immediately and on the next read.
+    if let Some(answer) =
+        f.data.filing.as_ref().filter(|_| f.status == "submitted").and_then(|r| r.plugin_answer.clone())
+    {
         out["integrator_answer"] = answer;
     }
     Ok(Json(out))
