@@ -270,10 +270,12 @@ async fn zoho_reads_every_page_or_fails() {
     let router = axum::Router::new().fallback(move |uri: Uri| {
         let more = flag.load(Ordering::Relaxed);
         async move {
-            if more && uri.path()=="/zoho-api/books/v3/contacts" {
+            if more && uri.path() == "/zoho-api/books/v3/contacts" {
                 return axum::Json(json!({"contacts":[{"contact_id":"z1"}],"page_context":{"has_more_page":true}}));
             }
-            if uri.path()=="/zoho-api/books/v3/invoices" && uri.query().unwrap_or_default().split('&').any(|kv|kv=="page=1") {
+            if uri.path() == "/zoho-api/books/v3/invoices"
+                && uri.query().unwrap_or_default().split('&').any(|kv| kv == "page=1")
+            {
                 return axum::Json(json!({"invoices":[{"invoice_id":"zi0","invoice_number":"INV-000100","date":"2026-03-01",
                     "customer_id":"zc1","total":100,"balance":0,"status":"paid"}],"page_context":[{"has_more_page":true}]}));
             }
@@ -282,8 +284,7 @@ async fn zoho_reads_every_page_or_fails() {
     });
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut cfg = test_config(url);
-    let app_cfg = || Some(migrate::OAuthApp { client_id: "client".into(), client_secret: "secret".into() });
-    cfg.migrate.zoho = app_cfg();
+    cfg.migrate.zoho = Some(migrate::OAuthApp { client_id: "client".into(), client_secret: "secret".into() });
     cfg.migrate.test_base = Some(fake_url);
     let app = app(AppState::new(db, cfg));
     let mut ceo = Browser::new(&app);
