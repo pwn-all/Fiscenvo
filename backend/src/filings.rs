@@ -1659,18 +1659,17 @@ fn vat_figures(
     // Line by line: one bill can mix standard, exempt and reverse-charge supplies, each in its own box.
     for d in inp.expenses.iter().flat_map(|e| e.data.parts()) {
         let (d, t) = (&d, d.totals());
-        // The input tax this document recovers itself; residual input tax is added below at the period's percentage.
-        let direct =
-            if d.attribution == "taxable" { d.recoverable_percent / Decimal::ONE_HUNDRED } else { Decimal::ZERO };
+        // The input tax this document recovers itself (residual input tax is added below at the period's percentage),
+        // with the full net value of a purchase that recovers any of it: the FTA VAT Returns User Guide, boxes 9 and 10
+        // ("only entitled to recover half … declare 1 million AED in the 'amount' column and 25,000 AED").
+        let net = if t.recoverable_vat_aed.is_zero() { zero() } else { d.vat_base_aed() };
         match (d.treatment.as_str(), d.customs.as_str()) {
             // Import VAT paid at customs is recovered like VAT on a tax invoice: no FTA text names its box; box 9 follows
             // VATP012, where the statement of VAT paid at import is "recovered via Box 9".
             ("standard", _) | ("import_goods", "paid_at_customs") if !t.recoverable_vat_aed.is_zero() => {
-                add("9", round2(d.vat_base_aed() * direct), t.recoverable_vat_aed)
+                add("9", net, t.recoverable_vat_aed)
             }
-            ("reverse_charge", _) | ("import_goods", "reverse_charge") => {
-                add("10", round2(d.vat_base_aed() * direct), t.recoverable_vat_aed);
-            }
+            ("reverse_charge", _) | ("import_goods", "reverse_charge") => add("10", net, t.recoverable_vat_aed),
             // Goods bought to resell under the profit margin scheme: their price in box 9, without VAT, in the
             // period they are bought (VATGPM1 section 6.3).
             ("margin_goods", _) => {
@@ -2046,6 +2045,8 @@ fn vat_figures(
     let mut figures = json!({
         "emirate": profile.address.emirate.as_deref().unwrap_or("DXB"), // the company's; supplies may be elsewhere
         "boxes": boxes.iter().map(|b| json!({ "box": b.box_id, "amount": b.amount, "vat": b.vat, "adjustment": b.adjustment })).collect::<Vec<_>>(),
+        // Boxes 9 and 10 hold the full net value behind the VAT recovered (`changed_since` reads approvals without it).
+        "input_net": "full",
         "payable": due - recoverable,
         "refund_requested": refund && due - recoverable < Decimal::ZERO,
         "documents": {
@@ -4199,6 +4200,20 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
         for v in [&mut live, &mut approved] {
             if let Some(rd) = v.get_mut("rd").and_then(Value::as_object_mut) {
                 rd.remove("projects");
+            }
+        }
+    }
+    // A VAT return approved when boxes 9 and 10 held only the recovered share of the net value keeps those amounts: the
+    // rule changed, not the books.
+    if kind == "vat"
+        && approved.get("input_net").is_none()
+        && live.as_object_mut().and_then(|l| l.remove("input_net")).is_some()
+    {
+        let was =
+            |id: &Value| approved["boxes"].as_array()?.iter().find(|b| b["box"] == *id).map(|b| b["amount"].clone());
+        for b in live["boxes"].as_array_mut().into_iter().flatten().filter(|b| b["box"] == "9" || b["box"] == "10") {
+            if let Some(amount) = was(&b["box"]) {
+                b["amount"] = amount;
             }
         }
     }
@@ -7386,6 +7401,13 @@ mod tests {
         assert!(changed_since("ct", &rd("5.00", "100.00"), &rd("6.00", "100.00")));
         // A VAT return's optional part that appears is a change (`input_vat`, `bad_debt_relief` carry amounts).
         assert!(changed_since("vat", &approved, &json!({ "tax_due": "10.00", "bad_debt_relief": [] })));
+        // Approved before boxes 9 and 10 held the full net value: only their amounts may differ.
+        let boxes = |nine: &str, vat: &str| json!([{ "box": "9", "amount": nine, "vat": vat }, { "box": "10", "amount": nine, "vat": "1", "adjustment": null }]);
+        let old = json!({ "boxes": boxes("50.00", "2.50") });
+        let now = |nine: &str, vat: &str| json!({ "boxes": boxes(nine, vat), "input_net": "full" });
+        assert!(!changed_since("vat", &old, &now("100.00", "2.50")));
+        assert!(changed_since("vat", &old, &now("100.00", "3.00")));
+        assert!(changed_since("vat", &now("50.00", "2.50"), &now("100.00", "2.50")));
     }
 
     /// B168: 300 documents of each kind at most, those the checks flagged first whatever their amount, and the coverage

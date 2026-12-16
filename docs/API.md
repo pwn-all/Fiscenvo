@@ -1824,6 +1824,8 @@ type Filing = {
   vat?: {
     emirate: string;                   // box 1x used for standard-rated sales
     boxes: VatBox[];                   // EmaraTax VAT 201 layout, AED, adjustments applied
+    input_net?: "full";                // boxes 9 and 10 hold the full net value behind the VAT recovered; absent on
+                                       // returns approved before, whose amounts hold the recovered share
     payable: string;                   // box 14 (negative = refundable)
     refund_requested: boolean;         // box 15, only meaningful when payable < 0
     documents: { invoices: number; credit_notes: number; expenses: number };

@@ -318,12 +318,13 @@ async fn services_company_year() {
     assert_eq!((d(&r["percent"]), d(&r["recoverable"])), (dec("80"), dec("800")), "{r}");
     assert_eq!(vat_box(&m, "1b"), (dec("100000"), dec("5000"), dec("0")));
     assert_eq!(vat_box(&m, "5").0, dec("30000"), "exempt rent");
-    assert_eq!(vat_box(&m, "9"), (dec("56000"), dec("2800"), dec("0")), "40,000 + 80% of 20,000; 2,000 + 800");
+    // The amount column holds the full net value behind the VAT recovered (FTA VAT Returns User Guide, box 9).
+    assert_eq!(vat_box(&m, "9"), (dec("60000"), dec("2800"), dec("0")), "40,000 + 20,000; 2,000 + 80% of 1,000");
     let s = check_vat(&mut omar, &base, "2025-09-01", "2025-09-30", "September 2025").await;
     assert_eq!(d(&s["vat"]["recovery"]["percent"]), dec("30"));
     assert_eq!(vat_box(&s, "4").0, dec("550875"), "zero-rated export of services");
     assert_eq!(d(&s["vat"]["recovery"]["recoverable"]), dec("285"), "30% of 950");
-    assert_eq!(vat_box(&s, "9"), (dec("11700"), dec("585"), dec("0")), "6,000 + 30% of 19,000; 300 + 285");
+    assert_eq!(vat_box(&s, "9"), (dec("25000"), dec("585"), dec("0")), "6,000 + 19,000; 300 + 285");
     for (start, reference) in [("2025-03-01", "FTA-VAT-2025-03"), ("2025-09-01", "FTA-VAT-2025-09")] {
         let f = file_vat(&mut co.owner, &base, start, reference, "2025-10-25").await;
         assert_eq!(f["status"], "filed");

@@ -38,7 +38,7 @@ and the period.
 
 **Expected result.** Every item is captured with its treatment and lands in the right box of the VAT 201
 return. Q4 2026 of the evidence set: box 1b 6,500.00 / VAT 325.00; box 3 367.25 / 18.36; box 4
-9,922.50; box 5 60,000.00; box 6 20,900.00 / 1,045.00; box 9 3,000.00 / 150.00; box 10 21,267.25 /
+9,922.50; box 5 60,000.00; box 6 20,900.00 / 1,045.00; box 9 4,400.00 / 150.00; box 10 21,267.25 /
 1,063.36; payable (box 14) 175.00. RPB-2026-41 has a supplier net of 400.00 and import Excise of
 500.00. Its Art. 35 VAT base is 900.00 and its self-assessed VAT is 45.00.
 
@@ -65,7 +65,7 @@ transaction with its tax code), `invoices/*.pdf`.
 **Screens.** 06, 09, 12, 13. **Tests.** `backend/tests/fta_evidence.rs` asserts the boxes above on the
 evidence set. `backend/tests/fta_faf.rs` books a smaller set of the same kinds of transaction and checks it box
 by box and against an expected FAF (Q4 2026 there: box 1b 6,200.00 / 310.00, box 6 20,000.00 / 1,000.00, box 9
-2,900.00 / 145.00, box 10 20,367.25 / 1,018.36; boxes 3, 4 and 5 as above). Also `backend/tests/phase2.rs`. **Manual.** [§4](../manual/en.md#4-sales), [§5](../manual/en.md#5-purchases),
+4,300.00 / 145.00, box 10 20,367.25 / 1,018.36; boxes 3, 4 and 5 as above). Also `backend/tests/phase2.rs`. **Manual.** [§4](../manual/en.md#4-sales), [§5](../manual/en.md#5-purchases),
 [§6](../manual/en.md#6-vat-return-preparation-and-approval).
 
 ## Case 2: Encrypted VAT return file, automatically

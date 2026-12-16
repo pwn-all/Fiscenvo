@@ -697,7 +697,7 @@ impl Docs<'_> {
                 // Only residual input tax is apportioned (Art. 55(6)(c)): a purchase without any (zero-rated, out of
                 // scope, margin goods) keeps its value out of box 9, as under "taxable".
                 "residual" if !t.residual_vat_aed.is_zero() => {
-                    let net = round2(d.vat_base_aed() * d.recoverable_percent / Decimal::ONE_HUNDRED);
+                    let net = d.vat_base_aed();
                     out.residual += t.residual_vat_aed;
                     out.net += net;
                     if d.self_assessed() {
@@ -811,16 +811,13 @@ impl Apportionment {
         self.input_tax.residual - self.recoverable
     }
 
-    /// Box amounts of the recovered residual tax: `(box 9 net, box 9 VAT, box 10 net, box 10 VAT)`.
+    /// Box amounts of the recovered residual tax: `(box 9 net, box 9 VAT, box 10 net, box 10 VAT)`. A box that recovers
+    /// any of it reports the full net value behind it (FTA VAT Returns User Guide, boxes 9 and 10).
     pub fn boxes(&self) -> (Decimal, Decimal, Decimal, Decimal) {
-        let share = |x: Decimal| round2(x * self.percent / Decimal::ONE_HUNDRED);
         let it = &self.input_tax;
-        (
-            share(it.net - it.net_box10),
-            self.recoverable - self.recoverable_box10,
-            share(it.net_box10),
-            self.recoverable_box10,
-        )
+        let vat9 = self.recoverable - self.recoverable_box10;
+        let net = |x: Decimal, vat: Decimal| if vat.is_zero() { round2(Decimal::ZERO) } else { x };
+        (net(it.net - it.net_box10, vat9), vat9, net(it.net_box10, self.recoverable_box10), self.recoverable_box10)
     }
 }
 

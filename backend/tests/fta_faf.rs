@@ -534,7 +534,8 @@ async fn faf_matches_the_fta_test_cases() {
     assert_eq!(get("4").0, "9922.5", "exports, intra-GCC included");
     assert_eq!(get("5").0, "60000", "exempt");
     assert_eq!(get("6"), ("20000", "1000"), "imported goods");
-    assert_eq!(get("9"), ("2900", "145"), "recoverable: 50 + 60% of 150 - 10 + 60% of 25");
+    // The full net value of each purchase that recovers VAT (FTA VAT Returns User Guide, box 9): 1000 + 3000 - 200 + 500.
+    assert_eq!(get("9"), ("4300", "145"), "recoverable: 50 + 60% of 150 - 10 + 60% of 25");
     assert_eq!(get("10"), ("20367.25", "1018.36"));
 
     // --- The file, field by field -----------------------------------------------------------------------
