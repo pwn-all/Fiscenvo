@@ -1636,7 +1636,7 @@ async fn a_sale_issued_between_the_two_reads_counts_once() {
     sqlx::query("UPDATE invoices SET status = 'draft' WHERE id = $1::uuid").bind(&sold).execute(&db).await.unwrap();
     let mut gate = db.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
-    sqlx::query("LOCK TABLE pos_loyalty IN ACCESS EXCLUSIVE MODE").execute(&mut *gate).await.unwrap();
+    common::lock_table(&mut gate, "LOCK TABLE pos_loyalty IN ACCESS EXCLUSIVE MODE").await;
     let mut tab = ceo.clone();
     let reading = tokio::spawn(async move { tab.call("GET", &loyalty, None).await });
     common::wait_behind(&db, holder, 1).await;

@@ -2656,7 +2656,7 @@ async fn a_batch_settled_while_one_of_its_lines_is_undone_stays_sent() {
         .await
         .unwrap();
     let mut items = db.begin().await.unwrap();
-    sqlx::query("LOCK TABLE payment_batch_items IN SHARE MODE").execute(&mut *items).await.unwrap();
+    common::lock_table(&mut items, "LOCK TABLE payment_batch_items IN SHARE MODE").await;
     let (mut tab, reset) = (owner.clone(), format!("{bank}/transactions/{line1}/reset"));
     let resetting = tokio::spawn(async move { tab.call("POST", &reset, None).await });
     common::wait_behind(&db, holder, 1).await;

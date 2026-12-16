@@ -806,7 +806,7 @@ async fn direct_debits_through_the_bank() {
     let (into, pool) = (hold.clone(), db.clone());
     meanwhile(&fake, "/v1/direct_debits/collections/status", async move {
         let mut t = pool.begin().await.unwrap();
-        sqlx::query("LOCK TABLE bank_accounts IN ACCESS EXCLUSIVE MODE").execute(&mut *t).await.unwrap();
+        common::lock_table(&mut t, "LOCK TABLE bank_accounts IN ACCESS EXCLUSIVE MODE").await;
         *into.lock().await = Some(t);
     });
     let (mut a, path) = (acc.clone(), format!("{collections}/{c8}/status"));

@@ -1488,7 +1488,7 @@ async fn simultaneous_payments_share_one_aml_case() {
     let second = path(issue_invoice(&mut owner, &base, inv.clone()).await);
     let mut other = owner.clone();
     let mut tx = db.begin().await.unwrap();
-    sqlx::query("LOCK TABLE aml_cases IN SHARE MODE").execute(&mut *tx).await.unwrap();
+    common::lock_table(&mut tx, "LOCK TABLE aml_cases IN SHARE MODE").await;
     let money = json!({"date":today,"amount":"55000","method":"cash"});
     tokio::join!(owner.ok("POST", &first, Some(money.clone())), other.ok("POST", &second, Some(money)), async {
         common::wait_blocked(&db, 2, "aml").await;

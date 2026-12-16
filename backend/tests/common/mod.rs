@@ -512,6 +512,24 @@ pub async fn wait_behind(db: &sqlx::PgPool, holder: i32, n: i64) {
     panic!("{n} sessions never waited behind {holder}");
 }
 
+/// Runs a `LOCK TABLE` statement without joining a deadlock across tests. The tests share one database, and a
+/// queued table lock blocks every later reader of that table, including another test's request that its own held
+/// transaction waits for. So the lock gives up after a moment and is asked for again.
+pub async fn lock_table(tx: &mut sqlx::PgConnection, lock: &'static str) {
+    for _ in 0..300 {
+        sqlx::query("SAVEPOINT lock_table").execute(&mut *tx).await.unwrap();
+        sqlx::query("SELECT set_config('lock_timeout', '200ms', true)").execute(&mut *tx).await.unwrap();
+        if sqlx::query(lock).execute(&mut *tx).await.is_ok() {
+            sqlx::query("SELECT set_config('lock_timeout', '0', true)").execute(&mut *tx).await.unwrap();
+            sqlx::query("RELEASE SAVEPOINT lock_table").execute(&mut *tx).await.unwrap();
+            return;
+        }
+        sqlx::query("ROLLBACK TO SAVEPOINT lock_table").execute(&mut *tx).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("never got {lock}");
+}
+
 /// Waits until a session waits on a lock in a statement containing one of `needles`.
 pub async fn wait_any_blocked(db: &sqlx::PgPool, needles: &[&str]) {
     for _ in 0..500 {

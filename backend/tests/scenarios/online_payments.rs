@@ -610,7 +610,7 @@ async fn stripe_disputes_follow_their_charges() {
     // The reset is held after reading the invoice for its removal (the till's records locked).
     let mut gate = co.db.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
-    sqlx::query("LOCK TABLE pos_sales IN ACCESS EXCLUSIVE MODE").execute(&mut *gate).await.unwrap();
+    crate::common::lock_table(&mut gate, "LOCK TABLE pos_sales IN ACCESS EXCLUSIVE MODE").await;
     let mut tab = co.owner.b.clone();
     let resetting = tokio::spawn(async move { tab.call("POST", &reset, None).await });
     let mut held = false;

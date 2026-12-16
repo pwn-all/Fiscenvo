@@ -281,7 +281,7 @@ async fn integrity_sees_one_snapshot_during_a_posting() {
     let (mut owner, base, cid, _) = company(&w, "snapshot").await;
     // Commit a journal removal together with its chain entry between the hash and document reads.
     let mut tx = w.db.begin().await.unwrap();
-    sqlx::query("LOCK TABLE journals IN ACCESS EXCLUSIVE MODE").execute(&mut *tx).await.unwrap();
+    common::lock_table(&mut tx, "LOCK TABLE journals IN ACCESS EXCLUSIVE MODE").await;
     let id: Uuid = sqlx::query_scalar("DELETE FROM journals WHERE company_id=$1 RETURNING id")
         .bind(cid)
         .fetch_one(&mut *tx)
