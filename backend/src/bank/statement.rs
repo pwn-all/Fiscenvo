@@ -158,7 +158,15 @@ fn ymd(y: i32, m: u8, d: u8) -> Option<Date> {
 /// Splits a date cell into its three parts, dropping a time of day.
 fn date_parts(raw: &str) -> Option<Vec<String>> {
     let s = raw.trim();
-    let s = s.split('T').next()?;
+    let s = match s.split_once('T') {
+        Some((day, time))
+            if crate::validate::parse_date(day).is_some()
+                && time.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
+        {
+            day
+        }
+        _ => s, // OCT and OCTOBER are month names.
+    };
     let parts: Vec<String> = s
         .split(['-', '/', '.', ' ', ','])
         .filter(|p| !p.is_empty())
@@ -854,6 +862,18 @@ mod tests {
         let p = parse(text, "csv", Some(mapping)).unwrap();
         assert!(p.lines.is_empty());
         assert_eq!(p.errors[0].1, "mapping_required");
+    }
+
+    #[test]
+    fn october_is_not_a_timestamp_separator() {
+        for raw in ["01-OCT-2026", "OCTOBER 01, 2026", "01 Oct 26", "2026-10-01T22:30:45+04:00"] {
+            assert_eq!(date(raw, "dmy"), Some(day(2026, 10, 1)), "{raw}");
+        }
+        assert_eq!(date("2026-10-01TEXT", "dmy"), None);
+        let csv = "Date,Description,Amount\n30-SEP-2026,Fee,-2.00\n01-OCT-2026,Transfer,50\n";
+        let p = parse(csv, "csv", None).unwrap();
+        assert!(p.errors.is_empty());
+        assert_eq!(p.lines[1].date, day(2026, 10, 1));
     }
 
     #[test]
