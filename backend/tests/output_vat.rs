@@ -762,3 +762,28 @@ async fn tax_free_tags_need_the_scheme_and_its_minimum() {
     let sale = owner.ok("POST", &format!("{pos}/sales"), Some(sell("2", "420.00"))).await;
     assert_eq!(sale["document"]["tax_free_tag"], "TFS-0002", "{sale}");
 }
+
+/// A document-level percentage beyond the limit is refused field by field, never computed first (it overflowed into a
+/// server error).
+#[tokio::test]
+async fn an_adjustment_percentage_beyond_the_limit_is_refused() {
+    let Some((_, mut owner, base)) = setup(json!({})).await else { return };
+    let buyer = customer(
+        &mut owner,
+        &base,
+        json!({ "kind": "business", "name": "Oasis LLC", "trn": "100765432100003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } }),
+    )
+    .await;
+    let mut body = invoice(&buyer, "2026-12-01", json!([line("Work", "S", "100", "S")]));
+    body["adjustments"] = json!([
+        { "percent": "-79228162514264337593543950335", "reason": "Discount", "tax_category": "S" },
+        { "amount": "10", "charge": true, "on_behalf": true, "reason_code": "ABK", "tax_category": "O" }
+    ]);
+    let (status, err) = owner.call("POST", &format!("{base}/invoices"), Some(body)).await;
+    assert_eq!(
+        (status, err["fields"]["adjustments.0.percent"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")),
+        "{err}"
+    );
+}
