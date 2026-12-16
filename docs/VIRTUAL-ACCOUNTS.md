@@ -31,7 +31,8 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
   references of its lines are remembered for the matching above. A closing changes the account's status only, so
   references a statement stores meanwhile stay.
 - **Close** records **Being closed** before contacting the bank. New invoices and customer statements stop using the IBAN
-  immediately. A definite refusal of the initial request returns the account to **Active**. After an interruption,
+  immediately. A definite refusal of the initial request returns the account to **Active**, and the next **Close** goes
+  under a new key (`<id>:close:<n>`, n refusals so far): the bank answers a key it refused with that refusal again. After an interruption,
   use **Refresh** to repeat the close with the original bank reference. Issued invoices and matched payments stay
   unchanged. A new account can be opened once the bank confirms closure.
 
@@ -40,7 +41,7 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
 - One live virtual account per customer (being opened, open or being closed).
 - Opening and closing change something at the bank: owners and admins only, in the app or with an API token of the
   `full` scope; the assistant and automation never open or close one. Each request carries an idempotency key (the
-  virtual account's id; closing uses `<id>:close`; a restored backup gives it a new id and keeps the old one as its
+  virtual account's id; closing uses `<id>:close`, after a refused close `<id>:close:<n>`; a restored backup gives it a new id and keeps the old one as its
   key), so a retry is the same request at the bank. When the bank's
   answer is lost, it stays **Being opened**: **Refresh** asks the bank about the same key, and sends the request
   again with that key only when the bank never received it.

@@ -68,6 +68,9 @@ struct VaData {
     /// and keeps the old one here (`backup::apply_rows`).
     #[serde(skip_serializing_if = "String::is_empty")]
     key: String,
+    /// Closings the bank refused: the next one goes under a new key, as the bank answers a key it refused with that
+    /// refusal again.
+    close_refusals: u32,
 }
 
 struct Va {
@@ -586,7 +589,20 @@ async fn refresh(
 async fn close_status(st: &AppState, ctx: &CompanyCtx, va: &mut Va, status: &str) -> AppResult<()> {
     let was = std::mem::replace(&mut va.status, status.to_string());
     let mut tx = ctx.begin(&st.db).await?;
-    save_in(&mut tx, ctx, va, &was, false).await?;
+    let refused = status == "active";
+    if refused {
+        // Counted on the data as stored now, under the row's lock: a statement's references written meanwhile stay.
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM virtual_accounts WHERE id = $1 AND company_id = $2 FOR UPDATE"
+        )))
+        .bind(va.id)
+        .bind(ctx.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        va.data = decode(ctx, &r)?.data;
+        va.data.close_refusals += 1;
+    }
+    save_in(&mut tx, ctx, va, &was, refused).await?;
     if was != status {
         let action = match status {
             "closing" => "virtual_account.closing",
@@ -601,8 +617,11 @@ async fn close_status(st: &AppState, ctx: &CompanyCtx, va: &mut Va, status: &str
 
 async fn send_close(st: &AppState, ctx: &CompanyCtx, va: &mut Va, feed: Uuid) -> AppResult<()> {
     let number = va.data.number.clone().ok_or_else(|| AppError::conflict("virtual_account_pending", "Not open yet"))?;
-    let body = json!({ "action": "close", "account": va.data.account, "id": number,
-                       "idempotency_key": format!("{}:close", va.key()) });
+    let key = match va.data.close_refusals {
+        0 => format!("{}:close", va.key()),
+        n => format!("{}:close:{n}", va.key()),
+    };
+    let body = json!({ "action": "close", "account": va.data.account, "id": number, "idempotency_key": key });
     let lease = bankfeeds::lease(st, feed).await?;
     let result = async {
         let fresh = va.status == "active";
