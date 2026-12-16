@@ -396,8 +396,16 @@ async fn quotes_sharing_email_recurring_and_reminders() {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(ms), ceo.call("POST", &path, None)).await;
         assert_eq!(runs_of(false).await.unwrap(), 0, "no claimed date without its invoice after {ms} ms");
     }
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // cut-off requests roll back
-    ceo.ok("POST", &path, None).await;
+    // A cut-off request rolls back when its connection is dropped, which can take a while on a busy machine; until
+    // then the run skips the template it still holds (SKIP LOCKED). Run again until every date has its invoice.
+    for _ in 0..50 {
+        ceo.ok("POST", &path, None).await;
+        assert_eq!(runs_of(false).await.unwrap(), 0, "no claimed date without its invoice");
+        if runs_of(true).await.unwrap() == 7 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
     assert_eq!(runs_of(true).await.unwrap(), 7, "every weekly date of the last 6 weeks has its invoice");
 
     // Auto-issue and auto-send.
