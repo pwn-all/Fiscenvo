@@ -103,7 +103,9 @@ while no bank line is matched to that loan and no closed period would change.
   coming back is a bank line (`release`). **Invoked** (`invoked`): the margin held that day is used first (Dr 7900
   Other expenses, Cr 1190, on the invocation's date); what the bank pays beyond it is a bank line matched as
   `invocation` (Dr 7900). A margin used so is not held any more (`margin_held`): a release of it is refused
-  (`422 links: exceeds_margin`).
+  (`422 links: exceeds_margin`). Each invocation funds only the balance after margin and previous debits,
+  in AED at the guarantee rate. A debit beyond the unpaid claims on its date returns
+  `422 links: exceeds_invocation`. Undo dependent bank lines before removing a claim (`409 facility_used`).
 - **Received** from a supplier or subcontractor: a memo with its claim expiry (a contingent asset in the report, IAS
   37.89); **claimed** when called; it never posts (the money received is booked from its bank line).
 
@@ -134,7 +136,7 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 
 A bank line is matched to a facility with `POST /bank/transactions/:id/match { links: [{ kind: "facility", id, part }] }`
 (`part`: `drawdown`, `instalment`, `margin`, `release`, `charge`, `invocation`; alone; dirham accounts): `422 links:
-facility_part \| exceeds_facility \| exceeds_margin \| loan_repaid \| not_invoked`. The line is then categorised to the
+facility_part \| exceeds_facility \| exceeds_margin \| exceeds_invocation \| loan_repaid \| not_invoked \| closed \| repayment_order`. The line is then categorised to the
 accounts above (`splits`) with `facility: { id, part }`, or (a charge) matched to the purchase made from it. Undoing the
 line takes it back.
 

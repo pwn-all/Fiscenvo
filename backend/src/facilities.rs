@@ -4,7 +4,7 @@
 //! `plan`): a loan's drawdown and instalments, a margin held or released, the bank's charges. What moves no money is
 //! posted here (`postings`): a loan's interest accrued month by month, a margin used when a guarantee is invoked. A bill
 //! the bank paid with a loan is paid from the borrowings account (`expenses::BillPayment` method `loan`).
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -579,9 +579,20 @@ pub(crate) async fn ensure_reset(
     r: &Ref,
     date: Date,
     matched: time::OffsetDateTime,
+    amount: Decimal,
 ) -> AppResult<()> {
-    let m = moved(st, ctx).await?.remove(&r.id).unwrap_or_default();
+    let mut m = moved(st, ctx).await?.remove(&r.id).unwrap_or_default();
     match r.part.as_str() {
+        "margin" | "release" => {
+            let f = load(st, ctx, r.id).await?;
+            if f.kind == "guarantee" {
+                check_invocation_dates(st, ctx, &f, date).await?;
+                m.lines.push((date, r.part.clone(), -amount));
+                guarantee_limits(&f, &m)
+                    .map_err(|_| AppError::conflict("facility_used", "Undo the dependent bank lines first"))?;
+            }
+            Ok(())
+        }
         "drawdown" => check_draw_undo(&m),
         "instalment" if m.last_repaid.is_some_and(|last| (date, matched) < last) => {
             Err(AppError::conflict("facility_used", "Undo the later loan repayments first"))
@@ -615,9 +626,9 @@ fn closed_on(d: &FacilityData, m: &Moved) -> Option<Date> {
     (m.repaid >= d.amount && !d.amount.is_zero()).then_some(m.last_repaid).flatten().map(|x| x.0)
 }
 
-/// What each invocation of a guarantee took from its margin, by date: the margin its lines held that day less what
+/// Date, margin used and remaining debit of each invocation. The margin is what its lines held that day less what
 /// earlier invocations took (`postings`: Dr 7900, Cr 1190); the bank's line pays the rest (`invocation`).
-fn margin_used(f: &Stored, m: &Moved) -> Vec<(Date, Decimal)> {
+fn invocation_parts(f: &Stored, m: &Moved) -> Vec<(Date, Decimal, Decimal)> {
     let mut invoked: Vec<(Date, Decimal)> =
         f.data.events.iter().filter(|e| e.kind == "invoked").filter_map(|e| Some((day(&e.date)?, e.amount?))).collect();
     invoked.sort_by_key(|x| x.0);
@@ -627,11 +638,49 @@ fn margin_used(f: &Stored, m: &Moved) -> Vec<(Date, Decimal)> {
         // A margin line is money out (placed), a release money in.
         let placed: Decimal =
             m.lines.iter().filter(|(d, p, _)| *d <= date && (p == "margin" || p == "release")).map(|x| -x.2).sum();
-        let used = round2(amount * fx(&f.data)).min(placed - taken).max(Decimal::ZERO);
+        let claim = round2(amount * fx(&f.data));
+        let used = claim.min(placed - taken).max(Decimal::ZERO);
         taken += used;
-        out.push((date, used));
+        out.push((date, used, claim - used));
     }
     out
+}
+
+/// A claim is paid out of the margin first, then by bank debits. Check each
+/// date so neither future claims nor deposits can fund an earlier movement.
+fn guarantee_limits(f: &Stored, m: &Moved) -> Result<(), &'static str> {
+    let mut changes = BTreeMap::<Date, (Decimal, Decimal)>::new();
+    for (date, part, amount) in &m.lines {
+        match part.as_str() {
+            "margin" | "release" => changes.entry(*date).or_default().0 -= amount,
+            "invocation" => changes.entry(*date).or_default().1 += amount,
+            _ => {}
+        }
+    }
+    for (date, used, debit) in invocation_parts(f, m) {
+        let change = changes.entry(date).or_default();
+        change.0 -= used;
+        change.1 += debit;
+    }
+    let (mut held, mut unpaid) = (Decimal::ZERO, Decimal::ZERO);
+    for (margin, claim) in changes.into_values() {
+        held += margin;
+        unpaid += claim;
+        if held < Decimal::ZERO {
+            return Err("exceeds_margin");
+        }
+        if unpaid < Decimal::ZERO {
+            return Err("exceeds_invocation");
+        }
+    }
+    Ok(())
+}
+
+/// Adjusting the margin or an invocation can change a later invocation's posting.
+async fn check_invocation_dates(st: &AppState, ctx: &CompanyCtx, f: &Stored, from: Date) -> AppResult<()> {
+    let dates =
+        f.data.events.iter().filter(|e| e.kind == "invoked").filter_map(|e| day(&e.date)).filter(|&d| d >= from);
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await
 }
 
 /// A positive difference on the margin role means the bank covered part of a bill
@@ -681,7 +730,7 @@ pub(crate) async fn settlement(
 
 /// The margin the bank still holds: placed, less released, less what invocations took (nothing of it comes back).
 fn margin_held(f: &Stored, m: &Moved) -> Decimal {
-    let held = m.margin - margin_used(f, m).iter().map(|x| x.1).sum::<Decimal>();
+    let held = m.margin - invocation_parts(f, m).iter().map(|x| x.1).sum::<Decimal>();
     m.lines.iter().filter(|x| x.1 == "settlement").fold(held, |balance, x| balance - x.2)
 }
 
@@ -718,7 +767,18 @@ pub async fn plan(
     if !fits || currency != "AED" || !PARTS.contains(&part) {
         return Err(invalid("facility_part"));
     }
-    let m = moved(st, ctx).await?.remove(&id).unwrap_or_default();
+    let mut m = moved(st, ctx).await?.remove(&id).unwrap_or_default();
+    if f.kind == "guarantee" && matches!(part, "margin" | "release" | "invocation") {
+        if part == "invocation" {
+            if !has(&f.data, &["invoked"]) {
+                return Err(invalid("not_invoked"));
+            }
+        } else {
+            check_invocation_dates(st, ctx, &f, date).await?;
+        }
+        m.lines.push((date, part.to_string(), amount));
+        guarantee_limits(&f, &m).map_err(invalid)?;
+    }
     let post = |account: &str, amount: Decimal| Split { account: account.into(), amount, ..Default::default() };
     Ok(match part {
         "drawdown" => {
@@ -769,12 +829,7 @@ pub async fn plan(
             }
             Plan::Post(vec![post(&roles.margin, x)])
         }
-        "invocation" => {
-            if !has(&f.data, &["invoked"]) {
-                return Err(invalid("not_invoked"));
-            }
-            Plan::Post(vec![post(acct::OTHER_EXPENSES, x)])
-        }
+        "invocation" => Plan::Post(vec![post(acct::OTHER_EXPENSES, x)]),
         _ => Plan::Charge { supplier: f.data.bank.clone(), treatment: "standard".into() },
     })
 }
@@ -884,7 +939,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         }
         if f.kind == "guarantee" {
             // Each invocation uses what is left of the margin first; the bank's line pays the rest (`invocation`).
-            for (date, used) in margin_used(f, &m).into_iter().filter(|x| !x.1.is_zero()) {
+            for (date, used, _) in invocation_parts(f, &m).into_iter().filter(|x| !x.1.is_zero()) {
                 let lines = vec![
                     PostLine::debit(acct::OTHER_EXPENSES, used),
                     PostLine::credit(&role(acct::MARGIN_DEPOSITS), used),
@@ -1425,6 +1480,11 @@ async fn add_event_held(
     }
     let paid = event.expense_id.zip(event.payment_id);
     f.data.events.push(event);
+    if req.kind == "invoked" {
+        check_invocation_dates(&st, &ctx, &f, date).await?;
+        let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
+        guarantee_limits(&f, &m).map_err(|code| AppError::field("amount", code))?;
+    }
     save(&mut tx, &ctx, &f, false).await?;
     tx.commit().await?;
     if let Some((bill, pid)) = paid {
@@ -1485,6 +1545,10 @@ async fn undo_event_held(
     let last = f.data.events.pop().ok_or_else(|| AppError::conflict("no_events", "Nothing to take back"))?;
     if let Some(d) = day(&last.date).filter(|_| last.kind == "invoked") {
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+        check_invocation_dates(&st, &ctx, &f, d).await?;
+        let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
+        guarantee_limits(&f, &m)
+            .map_err(|_| AppError::conflict("facility_used", "Undo the invocation debits first"))?;
     }
     // Taking back a loan's cancellation brings back the interest it accrued.
     if f.kind == "loan" && last.kind == "cancelled" {

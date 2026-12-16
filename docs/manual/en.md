@@ -1587,6 +1587,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
+- For a guarantee claim, record the invocation and match only what the bank debited after using the margin.
+  Undo those debits before taking back the invocation.
 - When a loan pays a supplier directly, select the bill first. Enter what the supplier receives in the bill's currency.
   The loan balance shows the equivalent draw in AED.
 - To finance a bill with a trust receipt, first present it under the letter of credit. Use a bill in the same currency

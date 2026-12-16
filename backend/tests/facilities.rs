@@ -592,6 +592,32 @@ async fn guarantees_issued_and_received() {
         (balance(&mut ceo, &base, "2026-12-31", "7900").await, balance(&mut ceo, &base, "2026-12-31", "1190").await),
         (dec("15000.00"), dec("0.00"))
     );
+    // Margin and earlier debits have used the whole invocation, even one more fils is too much.
+    let more = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "13/12/2026;BG CLAIM AGAIN;DUP;5000.00;\n13/12/2026;BG CLAIM ROUNDING;CENT;0.01;\n",
+    )
+    .await;
+    for r in ["DUP", "CENT"] {
+        let (s, err) = ceo
+            .call("POST", &format!("{base}/bank/transactions/{}/match", more[r]), Some(json!({"links":links})))
+            .await;
+        assert_eq!((s, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_invocation")));
+    }
+    let (s, err) = ceo.call("DELETE", &format!("{events}/last"), None).await;
+    assert_eq!((s, err["error"].as_str()), (StatusCode::CONFLICT, Some("facility_used")));
+    assert_eq!(balance(&mut ceo, &base, "2026-12-31", "7900").await, dec("15000"));
+    let prior = statement(&mut ceo, &base, &acc, "11/12/2026;BG EXTRA MARGIN;MORE;0.01;\n").await;
+    let (s, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/bank/transactions/{}/match", prior["MORE"]),
+            Some(json!({"links":[{"kind":"facility","id":id,"part":"margin"}]})),
+        )
+        .await;
+    assert_eq!((s, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_invocation")));
     // The claim took the margin: none of it comes back.
     let lines = statement(&mut ceo, &base, &acc, "13/12/2026;BG MARGIN RETURN PG-2201;G5;;10,000.00\n").await;
     let links = json!([{ "kind": "facility", "id": id, "part": "release" }]);

@@ -4130,7 +4130,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
         }
         if let Some(r) = &t.data.facility {
             facility_lease = Some(crate::facilities::hold(st, r.id).await?);
-            crate::facilities::ensure_reset(st, ctx, r, t.date, t.updated_at).await?;
+            crate::facilities::ensure_reset(st, ctx, r, t.date, t.updated_at, t.data.amount).await?;
         }
         let from = t.data.status();
         let mut peer = if let Some(id) = t.data.transfer_peer.take() {
