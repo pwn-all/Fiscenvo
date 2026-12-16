@@ -123,8 +123,13 @@ export function idbStore(): Store {
 				const keys = t.objectStore('queue').getAllKeys();
 				keys.onsuccess = () => {
 					if (keys.result.some((k) => String(k).startsWith(prefix))) return;
-					t.objectStore('meta').put(Date.now(), flag);
-					out = true;
+					const meta = t.objectStore('meta');
+					const current = meta.get(flag);
+					current.onsuccess = () => {
+						if (closingNow(current.result)) return;
+						meta.put(Date.now(), flag);
+						out = true;
+					};
 				};
 				return () => out;
 			})
@@ -183,6 +188,7 @@ export function memoryStore(): Store & { abortNext(): void } {
 		closing: (flag, prefix) =>
 			write(() => {
 				if ([...data.keys()].some((x) => x.startsWith(`queue\u0000${prefix}`))) return false;
+				if (closingNow(data.get(k('meta', flag)))) return false;
 				data.set(k('meta', flag), Date.now());
 				return true;
 			})
@@ -322,7 +328,7 @@ export class Till {
 
 	/** The close did not happen: offline sales may be queued again. */
 	async endClose() {
-		await this.store.del('meta', `closing:${this.session}`);
+		await this.store.update<number | 'closed'>('meta', `closing:${this.session}`, (mark) => mark === 'closed' ? mark : 0);
 	}
 
 	/** Sales waiting, in the register's order. */

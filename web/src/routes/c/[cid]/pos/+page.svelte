@@ -834,7 +834,8 @@
 			counted = closeNote = '';
 			toast(t('pos.closed'));
 		} catch (err) {
-			await till?.endClose();
+			if (err instanceof ApiError && err.error === 'session_closed') await till?.markClosed();
+			else await till?.endClose();
 			closeErrors = fieldErrors(err);
 			if (!Object.keys(closeErrors).length) toastError(err);
 		} finally {

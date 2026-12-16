@@ -950,6 +950,8 @@ test('offline: a register closed in one tab takes no sale from a stale tab, then
 	assert.equal(await tabA.beginClose(), true);
 	await tabA.markClosed();
 	await tabA.shred();
+	assert.equal(await tabB.beginClose(), false, 'a stale close cannot replace the permanent mark');
+	await tabB.endClose();
 	await assert.rejects(tabB.enqueue(1, sale), /closing/, 'the stale tab still holds its key');
 	await assert.rejects((await Till.open(store, 's4')).enqueue(1, sale), /closing/, 'nor a tab opened afterwards');
 	assert.equal(await store.get('meta', 'closing:s4'), 'closed', 'kept for good, not a lapsing time');
