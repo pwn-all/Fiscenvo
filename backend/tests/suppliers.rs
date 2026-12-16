@@ -2102,15 +2102,17 @@ async fn supplier_addresses_offices_and_history() {
         .await
         .unwrap();
     assert!(sealed.len() == 3 && sealed.iter().all(|d| !String::from_utf8_lossy(d).contains("AE0703312345")), "sealed");
+    // Not `alert_pending`: another test's `alerts::deliver_pending` (shared_state) may already have sent and cleared it.
     let alerts: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'supplier.bank_details_changed' AND alert_pending \
-         AND details->>'supplier_id' = $1",
+        "SELECT count(*) FROM audit_log WHERE action = 'supplier.bank_details_changed' AND details->>'supplier_id' = $1",
     )
     .bind(&sid)
     .fetch_one(&db)
     .await
     .unwrap();
     assert_eq!(alerts, 2, "owners and admins are emailed about each change of bank details");
+    let alert = fiscenvo::alerts::find("supplier.bank_details_changed").map(|a| a.to);
+    assert_eq!(alert, Some(fiscenvo::alerts::To::Admins), "an audited change is an alert to owners and admins");
 }
 
 /// B045 (FTA Decision 13/2026): which purchases need checks (Art. 6 exceptions at AED 10,000 and 100,000, the enhanced
