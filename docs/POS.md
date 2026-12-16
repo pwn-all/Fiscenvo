@@ -257,7 +257,9 @@ so nobody sells offline on a signed-out device (sales still queued stay sealed f
   does any change to the cart (items, quantities, discounts, customer, currency): another cart is another sale.
   Card approvals taken for a cart that is cleared are listed as unused, to use or pay back. A
   refund whose recording got no sure answer is sent again exactly as it was (same `client_id`, same terminal
-  approval) before anything else, also after the refund window is reopened: a new preview would count
+  approval) before anything else, also after the refund window is reopened. The receipt lookup and refund
+  fields stay locked while the outcome is uncertain. Reusing the id for another receipt, quantity or
+  tender returns `409 sale_conflict`. A new preview would count
   against the quantities the first one may already have taken. One never sent again is dropped at closing and its number is reused (the last one) or listed as
   void. A sale that fails to issue gives its number and approvals back at once.
 - **Encryption at rest and the threat model.** Everything the till keeps for offline work is AES-256-GCM

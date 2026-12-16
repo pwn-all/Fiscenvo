@@ -610,7 +610,7 @@
 	let refundError = $state('');
 	let refundId = $state<string | null>(null); // the till's id for this refund, the same on every retry
 	// Each card's terminal refund of the refund under way: its id, the same while its amount is (asked again, it answers).
-	let cardOps: Record<string, { id: string; amount: string }> = {};
+	let cardOps = $state<Record<string, { id: string; amount: string }>>({});
 	// Amounts of the server carry at most two decimals.
 	const cents = (v: string) => {
 		const d = parseDec(v) ?? { v: 0n, s: 2 };
@@ -618,6 +618,9 @@
 	};
 	// The last refund recording sent and not answered for sure: sent again as it was (kept across the dialog).
 	let sent = $state<{ sale: string; body: Record<string, unknown> } | null>(null);
+	// Keep every field and the lookup fixed until we know the outcome, including after closing the dialog.
+	const refundPending = $derived(!!sent || Object.keys(cardOps).length > 0);
+	const refundLocked = $derived(busy || refundPending);
 	const recent = $derived((session?.documents ?? []).filter((d) => d.kind === 'invoice').slice(0, 8));
 	const refundLines = $derived(
 		sale ? back.map((qty, i) => ({ line: i, quantity: qty.trim() })).filter((l) => Number(l.quantity) > 0) : []
@@ -636,12 +639,13 @@
 		);
 	$effect(() => {
 		const key = refundKey;
-		if (!key || !refundLines.length) return;
+		if (!key || !refundLines.length || refundLocked) return;
 		const timer = setTimeout(() => untrack(() => askTotal(key).catch(() => {})), 250);
 		return () => clearTimeout(timer);
 	});
 
 	function startRefund() {
+		if (refundPending || busy) return void (refundOpen = true);
 		refundId = null;
 		refundNo = '';
 		sale = null;
@@ -650,12 +654,16 @@
 		refundOpen = true;
 	}
 	async function findSale(id?: string) {
+		if (refundLocked) return;
+		busy = true;
 		refundError = '';
 		try {
 			sale = await get<Receipt>(id ? `${base}/sales/${id}` : `${base}/sales?number=${encodeURIComponent(refundNo.trim())}`);
 			back = sale.document.lines.map(() => '');
 		} catch (e) {
 			refundError = e instanceof ApiError && e.status === 404 ? t('pos.no_receipt') : errorText(e);
+		} finally {
+			busy = false;
 		}
 	}
 	const left = (i: number) => round4(Number(sale!.document.lines[i]!.quantity) - Number(sale!.returned[i] ?? 0));
@@ -666,7 +674,8 @@
 			const saleId = sale!.document.id;
 			// A recording whose answer was lost is sent again exactly as it was (its id, its terminal approval): the
 			// server replays it. A new preview would count against the quantities it may already have taken.
-			let body = sent?.sale === saleId ? sent.body : null;
+			if (sent && sent.sale !== saleId) return;
+			let body = sent?.body ?? null;
 			if (!body) {
 				// Back to the cards on the terminals that took them, each its own share (a sale paid on two cards), when their
 				// plugin refunds; what no terminal pays back goes back by hand.
@@ -684,7 +693,10 @@
 						const prev = cardOps[key];
 						const op = prev && prev.amount === amount ? prev.id : (cardOps[key] = { id: crypto.randomUUID(), amount }).id;
 						const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, card: c.transaction_id, amount }));
-						if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
+						if (tx.status !== 'approved') {
+							delete cardOps[key];
+							return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
+						}
 						back.push({ operation: tx.operation });
 						rest -= share;
 					}
@@ -704,7 +716,7 @@
 			refresh();
 		} catch (e) {
 			refundError = describe(e);
-			if (refused(e)) [refundId, sent] = [null, null]; // nothing was recorded under it
+			if (refused(e) && sent) [refundId, sent] = [null, null];
 		} finally {
 			busy = false;
 		}
@@ -1093,14 +1105,14 @@
 <Modal bind:open={refundOpen} title={t('pos.refund_title')}>
 	<div class="stack loose">
 		<form class="row" onsubmit={(e) => (e.preventDefault(), findSale())}>
-			<input class="grow" bind:value={refundNo} placeholder={t('pos.receipt_number')} aria-label={t('pos.receipt_number')} dir="ltr" autocomplete="off" />
-			<button class="btn" type="submit" disabled={!refundNo.trim()}><Icon name="search" size={16} />{t('pos.find')}</button>
+			<input class="grow" disabled={refundLocked} bind:value={refundNo} placeholder={t('pos.receipt_number')} aria-label={t('pos.receipt_number')} dir="ltr" autocomplete="off" />
+			<button class="btn" type="submit" disabled={refundLocked || !refundNo.trim()}><Icon name="search" size={16} />{t('pos.find')}</button>
 		</form>
 		{#if !sale && recent.length}
 			<div class="stack tight">
 				<span class="label">{t('pos.recent')}</span>
 				<div class="row">
-					{#each recent as d (d.id)}<button class="btn sm" onclick={() => findSale(d.id)}><span class="mono">{d.number}</span> · {money(d.total)}</button>{/each}
+					{#each recent as d (d.id)}<button class="btn sm" disabled={refundLocked} onclick={() => findSale(d.id)}><span class="mono">{d.number}</span> · {money(d.total)}</button>{/each}
 				</div>
 			</div>
 		{/if}
@@ -1113,17 +1125,18 @@
 							<span>{l.name || l.description}</span>
 							<span class="small muted">{t('pos.sold_qty', { n: num(l.quantity) })}{Number(sale.returned[i]) > 0 ? ` · ${t('pos.returned_qty', { n: num(sale.returned[i]!) })}` : ''}</span>
 						</span>
-						<input class="qty" bind:value={back[i]} inputmode="decimal" dir="ltr" placeholder="0" aria-label="{t('pos.return_qty')}: {l.name || l.description}" disabled={Number(left(i)) <= 0} />
-						<button class="btn sm" onclick={() => (back[i] = left(i))} disabled={Number(left(i)) <= 0}>{t('pos.all')}</button>
+						<input class="qty" bind:value={back[i]} inputmode="decimal" dir="ltr" placeholder="0" aria-label="{t('pos.return_qty')}: {l.name || l.description}" disabled={refundLocked || Number(left(i)) <= 0} />
+						<button class="btn sm" onclick={() => (back[i] = left(i))} disabled={refundLocked || Number(left(i)) <= 0}>{t('pos.all')}</button>
 					</div>
 				{/each}
 			</div>
 			<div class="tabs seg" role="tablist" aria-label={t('pos.refund_method')}>
 				{#each refundMethods as m (m)}
-					<button role="tab" aria-selected={refundMethod === m} onclick={() => (refundMethod = m)}>{tc('pos.tender', m)}</button>
+					<button role="tab" disabled={refundLocked} aria-selected={refundMethod === m} onclick={() => (refundMethod = m)}>{tc('pos.tender', m)}</button>
 				{/each}
 			</div>
-			<Field id="refund-reason" label={t('pos.refund_reason')} bind:value={refundReason} optional maxlength={500} />
+			<Field disabled={refundLocked} id="refund-reason" label={t('pos.refund_reason')} bind:value={refundReason} optional maxlength={500} />
+			{#if refundPending && !busy}<p class="hint" role="status">{t('pos.refund_retry')}</p>{/if}
 			<button class="btn primary block big" disabled={busy || !refundLines.length} onclick={doRefund}>{t('pos.refund_total', { amount: money(refundTotal) })}</button>
 		{/if}
 		{#if refundError}<div class="alert danger" role="alert">{refundError}</div>{/if}

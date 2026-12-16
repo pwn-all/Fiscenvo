@@ -107,6 +107,31 @@ async fn offline_receipt_keeps_the_tax_charged_at_the_till() {
     check_books(u, &base, &today().to_string(), "Offline tax snapshot", Expect::default()).await;
 }
 
+#[tokio::test]
+async fn refund_retries_require_the_same_original_and_payload() {
+    let Some((mut co, _, mut order)) = shop().await else { return };
+    let sales = co.p("pos/sales");
+    let u = &mut co.owner;
+    let a = u.post(&sales, order.clone()).await;
+    order["client_id"] = json!(uuid::Uuid::now_v7());
+    let b = u.post(&sales, order).await;
+    let refund = |s: &Value| format!("{sales}/{}/refund", id(&s["document"]));
+    let body = json!({"lines":[{"line":0,"quantity":"1"}],"method":"cash","client_id":uuid::Uuid::now_v7()});
+    let recorded = u.post(&refund(&a), body.clone()).await;
+    let replayed = u.post(&refund(&a), body.clone()).await;
+    assert_eq!(recorded["document"]["id"], replayed["document"]["id"]);
+    let mut changed = body.clone();
+    changed["method"] = json!("card");
+    for (sale, request) in [(&b, body.clone()), (&a, changed)] {
+        let err = u.fails(StatusCode::CONFLICT, "POST", &refund(sale), Some(request)).await;
+        assert_eq!(err["error"], "sale_conflict");
+    }
+    let mut new = body;
+    new["client_id"] = json!(uuid::Uuid::now_v7());
+    let other = u.post(&refund(&b), new).await;
+    assert_ne!(other["document"]["id"], recorded["document"]["id"]);
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];

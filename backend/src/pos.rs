@@ -490,6 +490,9 @@ impl TerminalOp {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct SaleData {
+    /// Request that obtained this id, before terminal references and change were resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_hash: Option<String>,
     /// What reached the document, in its currency: card as given, cash net of change; on a refund, what was
     /// paid back.
     pub tenders: Vec<Tender>,
@@ -1724,6 +1727,10 @@ fn till_sale_id(session: Uuid, client: Uuid) -> Uuid {
     uuid::Builder::from_random_bytes(hash[..16].try_into().expect("16 bytes")).into_uuid()
 }
 
+fn request_hash(body: &impl Serialize) -> String {
+    crate::crypto::hex(&crate::crypto::sha256(&serde_json::to_vec(body).expect("POS requests serialize")))
+}
+
 /// A sale sent again (`id`, see `till_sale_id`): its receipt once issued, its issue resumed when an earlier
 /// attempt stopped after taking its number. `None`: a new sale. An offline sale must come back under the number
 /// it was given (`409 sale_conflict`).
@@ -1733,9 +1740,11 @@ async fn replay(
     session: &Session,
     id: Uuid,
     want: Option<u32>,
+    refund_of: Option<Uuid>,
+    hash: Option<&str>,
 ) -> AppResult<Option<Value>> {
     let row = sqlx::query(
-        "SELECT i.status, p.data FROM invoices i JOIN pos_sales p ON p.invoice_id = i.id \
+        "SELECT i.status, p.refund_of, p.data FROM invoices i JOIN pos_sales p ON p.invoice_id = i.id \
          WHERE i.id = $1 AND i.company_id = $2 AND p.session_id = $3",
     )
     .bind(id)
@@ -1745,6 +1754,11 @@ async fn replay(
     .await?;
     let Some(row) = row else { return Ok(None) };
     let sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, row.get::<Vec<u8>, _>("data").as_slice())?;
+    if row.get::<Option<Uuid>, _>("refund_of") != refund_of
+        || sale.request_hash.as_deref().is_some_and(|h| Some(h) != hash)
+    {
+        return Err(AppError::conflict("sale_conflict", "This id already belongs to a different transaction"));
+    }
     if want.is_some_and(|w| sale.seq != Some(w)) {
         return Err(AppError::conflict("sale_conflict", "This sale was recorded under another receipt number"));
     }
@@ -1845,7 +1859,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
             return Err(AppError::field("preview", "invalid"));
         }
         next_number(&session.data, req.device.as_deref(), None)?;
-    } else if let Some(done) = replay(&st, &ctx, &session, id, want).await? {
+    } else if let Some(done) = replay(&st, &ctx, &session, id, want, None, None).await? {
         return Ok(Json(done).into_response());
     }
     let sold_at = match &req.offline {
@@ -2069,7 +2083,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     if taken {
         // The same sale, sent twice at once: the first one took the lock.
         drop(tx);
-        let done = replay(&st, &ctx, &session, id, want)
+        let done = replay(&st, &ctx, &session, id, want, None, None)
             .await?
             .ok_or_else(|| AppError::conflict("sale_conflict", "Send the sale again"))?;
         return Ok(Json(done).into_response());
@@ -2306,7 +2320,7 @@ async fn till_customers(
     ))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RefundLine {
     /// Index of the line on the sale.
@@ -2316,7 +2330,7 @@ pub struct RefundLine {
     pub lots: Vec<crate::items::LotLine>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RefundIn {
     pub lines: Vec<RefundLine>,
@@ -2387,9 +2401,10 @@ async fn refund(
     let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
     // The same refund sent again (an answer lost, a restart before it was issued) finds its credit note. A
     // preview has no side effects: it never replays (which may issue an interrupted refund) and keeps nothing.
+    let hash = request_hash(&req);
     let cn = req.client_id.filter(|_| !req.preview).map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
     if !req.preview {
-        if let Some(done) = replay(&st, &ctx, &session, cn, None).await? {
+        if let Some(done) = replay(&st, &ctx, &session, cn, None, Some(id), Some(&hash)).await? {
             return Ok(Json(done).into_response());
         }
     }
@@ -2426,7 +2441,7 @@ async fn refund(
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM invoices WHERE id = $1)").bind(cn).fetch_one(&mut *tx).await?;
     if taken {
         drop(tx);
-        let done = replay(&st, &ctx, &session, cn, None).await?;
+        let done = replay(&st, &ctx, &session, cn, None, Some(id), Some(&hash)).await?;
         return Ok(
             Json(done.ok_or_else(|| AppError::conflict("sale_conflict", "Send the refund again"))?).into_response()
         );
@@ -2587,6 +2602,7 @@ async fn refund(
     };
     let sale = SaleData {
         tenders,
+        request_hash: Some(hash),
         returned: taken,
         sold_at: Some(rfc3339(OffsetDateTime::now_utc())),
         points: -take_back.max(Decimal::ZERO),
