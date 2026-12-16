@@ -231,6 +231,54 @@ async fn an_empty_delivery_never_receives_the_order() {
     assert_eq!(stock_value(u, &co.base, "2026-03-02").await, dec("1000"));
 }
 
+async fn purchase_debit(u: &mut User, base: &str, amount: &str) -> String {
+    let a = u.post(&format!("{base}/bank/accounts"), json!({"name":"Operating"})).await;
+    u.post(
+        &format!("{base}/bank/accounts/{}/import", id(&a)),
+        json!({"content":format!("Date,Description,Amount\n2026-03-08,Supply,-{amount}\n")}),
+    )
+    .await;
+    let list = u.get(&format!("{base}/bank/transactions?account_id={}", id(&a))).await;
+    format!("{base}/bank/transactions/{}", id(&list["items"][0]))
+}
+
+#[tokio::test]
+async fn settled_bill_stays_posted_when_an_edit_needs_approval() {
+    let Some(mut co) = Co::start("Fara", profile("Supplies LLC", "التوريدات", "100123456700003")).await else {
+        return;
+    };
+    let mut staff = co.member("Zain", "accountant", None).await;
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    u.put(&format!("{base}/expense-approvals/settings"), json!({"enabled":true})).await;
+    let bill=staff.post(&format!("{base}/expenses"),json!({"date":"2026-03-05","supplier_name":"Supply","description":"Office services",
+        "category":"office","currency":"AED","net_amount":"1000","vat_amount":"50","treatment":"standard","due_date":"2026-03-20"})).await;
+    let path = format!("{base}/expenses/{}", id(&bill));
+    let bank = purchase_debit(u, &base, "1050").await;
+    let link = json!({"links":[{"kind":"expense","id":bill["id"]}]});
+    u.post(&format!("{path}/approve"), json!({})).await;
+    u.post(&format!("{bank}/match"), link).await;
+    let mut edit = staff.get(&path).await;
+    edit["notes"] = json!("Filing note");
+    let err = staff.fails(axum::http::StatusCode::CONFLICT, "PUT", &path, Some(edit)).await;
+    assert_eq!(err["error"], "bill_has_payments");
+    let kept = u.get(&path).await;
+    assert!(kept["approval"].is_null());
+    assert_eq!(kept["payments"].as_array().unwrap().len(), 1);
+    check_books(u, &base, "2026-03-31", "settled and approved", Expect::default()).await;
+    u.post(&format!("{bank}/reset"), json!({})).await;
+    let mut free = staff.get(&path).await;
+    free["notes"] = json!("Ready for review");
+    assert_eq!(staff.put(&path, free).await["approval"], "pending");
+    u.fails(
+        axum::http::StatusCode::CONFLICT,
+        "POST",
+        &format!("{bank}/match"),
+        Some(json!({"links":[{"kind":"expense","id":bill["id"]}]})),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn order_billed_in_parts_with_matching_and_approvals() {
     let Some(mut co) =

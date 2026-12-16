@@ -2064,6 +2064,15 @@ pub async fn update(
     Input(body): Input<ExpenseIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
+    // A bank match claims the same document before it checks the purchase.
+    // Once that claim is released its link is visible, even on the default account.
+    let lease = crate::bank::claim(&st, id).await?;
+    let result = update_claimed(st, ctx, id, body).await;
+    lease.release().await;
+    result
+}
+
+async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn) -> AppResult<Json<Value>> {
     let mut data = body.data;
     data.normalize();
     data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
@@ -2118,7 +2127,7 @@ pub async fn update(
     let claimed = crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, Some(&mut data)).await?;
     // The bank account a reconciliation paid it from stays while the payment does; a cash float is the member's choice.
     let float = data.paid_account.take();
-    let by_line = e.data.paid_account.is_some() && crate::bank::linked_expenses(&st, &ctx).await?.contains(&id);
+    let by_line = crate::bank::linked_expenses(&st, &ctx).await?.contains(&id);
     if !by_line && e.data.paid_account.as_deref().is_none_or(crate::bank::cash_code) {
         paid_from_float(&st, &ctx, &mut data, float).await?;
     } else {
@@ -2161,6 +2170,22 @@ pub async fn update(
     // An expected bill stays expected until it is confirmed (`confirm`).
     let expected = e.approval.as_deref() == Some("expected");
     let resubmit = !claimed && !frozen && !expected && purchasing::approval_needed(&st, &ctx, &data).await?;
+    // Pending purchases are outside the books. Never remove an approved
+    // settlement by returning the only posted version to the review queue.
+    if resubmit && e.booked() {
+        if !e.data.paid().is_empty() {
+            return Err(AppError::conflict(
+                "bill_has_payments",
+                "Undo payments or applied credit before resubmitting this purchase",
+            ));
+        }
+        if by_line {
+            return Err(AppError::conflict(
+                "reconciled",
+                "Reset the matched bank line before resubmitting this purchase",
+            ));
+        }
+    }
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
     crate::ledger::hold_lease(&mut tx, &ctx, &data).await?;

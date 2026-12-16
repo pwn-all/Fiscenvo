@@ -3747,6 +3747,7 @@ async fn match_locked(
             let settle = e.is_bill();
             let mut amount = Decimal::ZERO;
             if settle {
+                expenses::ensure_payable(&e)?;
                 let open = e.open_balance();
                 // Unsaid, a bill matched alone takes what the line paid (a part payment when less); bills matched
                 // together take what is left of each, and the line must pay their total (checked below).
@@ -3917,6 +3918,7 @@ async fn record_links(
             expenses::lock_unbatched(&mut tx, ctx, &[l.id]).await?;
         }
         expenses::change_payments(st, &mut tx, ctx, l.id, false, |b, list| {
+            expenses::ensure_payable_on(b, t.date)?;
             if payment.amount > b.open_balance() {
                 return Err(AppError::field("links", "bill_amount_mismatch")); // paid meanwhile
             }

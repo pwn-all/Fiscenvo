@@ -369,7 +369,9 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
   - Imported expense rows follow the same rule as one entered by hand (no email per row).
   - A VAT or CT return warns with `expense_pending_approval` when pending expenses are dated in its period.
 - **Re-review:** an expense goes back to pending when it is edited by someone whose change would need
-  approval. A rejected expense is resubmitted this way.
+  approval. A rejected expense is resubmitted this way. An edit requiring fresh approval leaves a settled
+  purchase in the books and returns `409 bill_has_payments` or `409 reconciled`. Undo the settlement or
+  reset the match before resubmitting. A bank line cannot pay a purchase awaiting approval.
 - **Locked periods:** approval is refused for an expense dated in a filed (locked) period. Change its date
   first.
 - **Emails:** approvers get an email when an expense is submitted. The submitter gets one when it is
