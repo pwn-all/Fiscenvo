@@ -461,7 +461,7 @@ async fn export_evidence(
 /// Day 60 and day 80 of the 90 an export has to leave (docs/TAX-FILING.md "Exports"): the exports still without
 /// complete evidence on `today`, `(count, earliest deadline, past day 80)`, for the notices.
 pub(crate) fn exports_due(all: &[Stored], today: Date) -> Option<(usize, Date, bool)> {
-    let charged = charged_exports(all.iter());
+    let charged = charged_exports(all.iter(), today);
     let due: Vec<(Date, bool)> = all
         .iter()
         .filter(|s| invoices::goods_export(s) && !charged.contains(&s.id) && !invoices::export_evidenced(s))
@@ -475,11 +475,50 @@ pub(crate) fn exports_due(all: &[Stored], today: Date) -> Option<(usize, Date, b
     Some((due.len(), first, due.iter().any(|d| d.1)))
 }
 
-/// Exports a debit note charges VAT on after all (Art. 30(9)): an issued debit note of standard-rated lines referring
-/// to them.
-pub(crate) fn charged_exports<'a>(all: impl Iterator<Item = &'a Stored>) -> Vec<Uuid> {
-    all.filter(|n| n.issued() && n.doc.input.lines.iter().any(|l| l.tax_category == "S"))
-        .filter_map(|n| n.doc.input.debit_note.as_ref()?.original_invoice_id)
+/// Only VAT on the exported goods satisfies Art. 30(9). A delivery charge or a partial
+/// reclassification leaves the evidence warning open. Several debit notes may cover one supply.
+pub(crate) fn charged_exports<'a>(
+    all: impl Iterator<Item = &'a Stored> + Clone,
+    on: Date,
+) -> std::collections::HashSet<Uuid> {
+    let mut notes: BTreeMap<Uuid, Vec<&Stored>> = BTreeMap::new();
+    for n in all.clone().filter(|n| n.issued() && n.doc.input.debit_note.is_some()) {
+        if let Some(id) = n.doc.input.debit_note.as_ref().and_then(|d| d.original_invoice_id)
+            && crate::filings::tax_date(n).is_some_and(|d| d <= on)
+        {
+            notes.entry(id).or_default().push(n);
+        }
+    }
+    all.filter(|s| invoices::goods_export(s))
+        .filter_map(|sale| {
+            let debits = notes.get(&sale.id)?;
+            let mut remaining = BTreeMap::new();
+            let mut count = |s: &Stored, category: &str, sign: Decimal| {
+                let t = s.doc.totals();
+                let input = &s.doc.input;
+                let pairs = input.lines.iter().zip(&t.lines).filter(|(l, _)| l.tax_category == category);
+                let net: Decimal = pairs.clone().map(|(_, lt)| lt.net).sum();
+                let Some(b) = t.breakdown.iter().find(|b| b.category == category && net > Decimal::ZERO) else {
+                    return;
+                };
+                // Give goods their share of document discounts. Extra charges on a debit
+                // note cannot make up a shortfall in the taxable value of the goods.
+                let base = if sign < Decimal::ZERO { b.taxable.min(net) } else { b.taxable };
+                for (line, lt) in pairs.filter(|(l, _)| l.item_type != "S") {
+                    let manual = line.item_id.is_none().then(|| (line.hs_code.clone(), v::fold(&line.description)));
+                    let key = (line.item_id, manual, line.unit_code.clone());
+                    let (qty, value) = remaining.entry(key).or_insert((Decimal::ZERO, Decimal::ZERO));
+                    *qty += sign * line.quantity;
+                    *value += sign * round2(lt.net * base / net * s.doc.fx());
+                }
+            };
+            count(sale, "Z", Decimal::ONE);
+            for debit in debits {
+                count(debit, "S", -Decimal::ONE);
+            }
+            (!remaining.is_empty() && remaining.values().all(|(q, v)| *q <= Decimal::ZERO && *v <= Decimal::ZERO))
+                .then_some(sale.id)
+        })
         .collect()
 }
 
@@ -800,7 +839,7 @@ async fn register(
             (&["date", "event", "invoice", "customer", "amount_aed", "vat_aed", "notified_on"], rows)
         }
         "exports" => {
-            let charged = charged_exports(all.iter());
+            let charged = charged_exports(all.iter(), today.min(to));
             let mut rows = Vec::new();
             for s in all.iter().filter(|s| invoices::goods_export(s) && within(crate::filings::tax_date(s))) {
                 let ev = s.doc.export_evidence.clone().unwrap_or_default();

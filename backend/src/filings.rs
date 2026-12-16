@@ -1880,7 +1880,7 @@ fn vat_figures(
     // Exports whose goods were not shown to have left by their deadline: taxed at 5% as a supply in the State
     // (Executive Regulation Art. 30(9)), unless a debit note charges it already.
     let on = inp.period.end.min(today());
-    let charged = crate::vat_records::charged_exports(inp.invoices.iter().chain(&inp.others));
+    let charged = crate::vat_records::charged_exports(inp.invoices.iter().chain(&inp.others), on);
     let overdue =
         inp.invoices.iter().chain(&inp.others).filter(|s| invoices::export_overdue(s, on, charged.contains(&s.id)));
     check(&mut checks, "export_evidence_missing", "warning", overdue.map(|s| s.id.to_string()).collect());

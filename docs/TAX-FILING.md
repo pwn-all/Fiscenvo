@@ -675,7 +675,10 @@ and kept in the record's history. Its deadline is the date of supply plus 90 day
 April), or the extension. Evidence counts when it is complete and the goods left by the deadline: goods that left later
 are taxed all the same (30(9)). The bell reminds from day 60 (and more urgently from day 80) while evidence is missing;
 the return flags exports past their deadline (`export_evidence_missing`) until such evidence is recorded or a debit note
-charges the VAT (*Charge 5%* on the invoice drafts one). The same evidence decides the **excise** deduction of exported
+charges the VAT (*Charge 5%* on the invoice drafts one). The standard-rated goods on issued debit notes
+must cover each exported product's quantity and full value by the check date. For goods entered by hand,
+match the description, HS code and unit. Delivery services and other products do not clear the warning.
+The same evidence decides the **excise** deduction of exported
 excise goods ([EXCISE.md](EXCISE.md)). The export's customs declaration, Incoterms rule and the goods' origin can also be
 printed in the e-invoice ([E-INVOICING.md](E-INVOICING.md)).
 

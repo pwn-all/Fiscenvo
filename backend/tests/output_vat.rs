@@ -1326,3 +1326,35 @@ async fn each_credit_prints_the_adjusted_value_of_the_supply() {
         assert_eq!(b.call("GET", &format!("{path}/pdf"), None).await.0, StatusCode::OK);
     }
 }
+
+#[tokio::test]
+async fn an_export_warning_clears_only_when_the_goods_are_fully_taxed() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(
+        &mut b,
+        &base,
+        json!({"trn":null, "legal_id":"1010123456",
+        "address":{"street":"King Fahd Road","city":"Riyadh","region":"Riyadh","country":"SA"}}),
+    )
+    .await;
+    let mut body = invoice(&buyer, "2026-01-01", json!([line("Cars", "G", "100000", "Z")]));
+    body["transaction_flags"] = json!("00000001");
+    body["lines"][0]["quantity"] = json!("2");
+    let sale = id(&issued(&mut b, &base, body).await);
+    let vat = format!("{base}/filings/vat/2026-04-01");
+    for (name, kind, amount, cleared) in [
+        ("Delivery", "S", "100", false),
+        ("Other goods", "G", "200000", false),
+        ("Cars", "G", "100000", false),
+        ("Cars", "G", "100000", true),
+    ] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{sale}/debit-note"), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["issue_date"] = json!("2026-04-02");
+        note["lines"] = json!([line(name, kind, amount, "S")]);
+        b.ok("PUT", &path, Some(note)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+        let f = b.ok("GET", &vat, None).await;
+        assert_eq!(check(&f, "export_evidence_missing").is_none(), cleared, "{name}");
+    }
+}
