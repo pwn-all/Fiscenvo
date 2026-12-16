@@ -515,8 +515,11 @@ keeps them). The transferor first uses its own losses, then the transfer leaves 
 first, then the received ones within what is left of 75% of its taxable income (Art. 38(2)(b)); what it cannot use is
 lost (CTGTXR1 17.3.4; `ct_loss_transfer_unused`). Example (test `losses_transferred_between_companies`): A has
 1,000,000 of losses, B 800,000 of taxable income: 600,000 moves, B's taxable income is 200,000 (tax nil) and A keeps
-400,000. The returns show schedules 17.2 and 17.3 (`ct.loss_transfers`). Not under Small Business Relief
-(`ct_loss_transfer_under_sbr`). A voluntary disclosure of the transferor's filed return that leaves it less to give
+400,000. The returns show schedules 17.2 and 17.3 (`ct.loss_transfers`). Under Small Business Relief neither company can give or receive
+a loss (Art. 21(2)(d)). Remove the transfer before electing relief or withdraw the election before
+setting a transfer (409 `loss_transfer_under_sbr`). Approval rechecks both returns, so the approver
+needs tax read access in the other company. If the amounts or eligibility changed, reconcile both
+returns before approval (409 `loss_transfer_changed`). A voluntary disclosure of the transferor's filed return that leaves it less to give
 shows schedule 17.3 as corrected (the transfers in order, up to what is left) and lists each receiver whose transfer
 shrank (`transfers_reduced`: `{ company, name, trn, filed, corrected }`; test
 `a_disclosure_that_shrinks_a_transferred_loss_reduces_the_transfer`), and is submitted though no tax changes. The

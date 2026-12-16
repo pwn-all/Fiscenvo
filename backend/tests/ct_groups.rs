@@ -3136,3 +3136,43 @@ async fn a_members_scheme_year_in_a_filed_group_return_keeps_its_use() {
         "uses": [{ "year": 2, "attribution": "exempt" }, { "year": 3, "attribution": "taxable" }] });
     b.ok("PUT", &asset, Some(works(later))).await;
 }
+
+#[tokio::test]
+async fn small_business_relief_and_loss_transfers_are_mutually_exclusive() {
+    let Some((mut b, _)) = owner("ct-sbr-transfers").await else { return };
+    let donor = company(&mut b, "Falcon Ventures LLC", "100234234200003").await;
+    let receiver = company(&mut b, "Falcon Services LLC", "100345345300003").await;
+    spend(&mut b, &donor, "2025-03-01", "600000", "Supplier", None).await;
+    let c = customer(&mut b, &receiver, "Oasis LLC", "100999888700003").await;
+    sell(&mut b, &receiver, &c, "2026-03-01", &[("S", "1000000")]).await;
+    let group = b.ok("POST", "/api/groups", Some(json!({"name":"Falcon","companies":[donor,receiver]}))).await;
+    let url = format!("/api/groups/{}/loss-transfers", group["id"].as_str().unwrap());
+    let transfer = |amount: &str| json!({"from":donor,"to":receiver,"period_start":"2026-01-01","amount":amount,"ownership":"100","confirmed":true});
+    let ct = |id: &str| format!("/api/companies/{id}/filings/ct/2026-01-01");
+    let relief = |elect| json!({"sbr_elected":elect});
+    b.ok("PUT", &url, Some(transfer("600000"))).await;
+    for id in [&donor, &receiver] {
+        let (status, error) = b.call("PUT", &ct(id), Some(relief(true))).await;
+        assert_eq!((status.as_u16(), error["error"].as_str()), (409, Some("loss_transfer_under_sbr")));
+    }
+    assert_eq!(b.ok("GET", &ct(&donor), None).await["ct"]["losses"]["carried_forward"], "0.00");
+    assert_eq!(b.ok("GET", &ct(&receiver), None).await["ct"]["tax_due"], "2250.00");
+    b.ok("PUT", &url, Some(transfer("0"))).await;
+    for id in [&donor, &receiver] {
+        b.ok("PUT", &ct(id), Some(relief(true))).await;
+        let (status, error) = b.call("PUT", &url, Some(transfer("600000"))).await;
+        assert_eq!((status.as_u16(), error["error"].as_str()), (409, Some("loss_transfer_under_sbr")));
+        b.ok("PUT", &ct(id), Some(relief(false))).await;
+    }
+    b.ok("PUT", &url, Some(transfer("600000"))).await;
+    let profile = format!("/api/companies/{donor}/ct-profile");
+    b.ok("PUT", &profile, Some(json!({"resident":false}))).await;
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{}/confirm", ct(&receiver)), Some(json!({"item":item}))).await;
+    }
+    let approve = format!("{}/approve", ct(&receiver));
+    let (status, error) = b.call("POST", &approve, None).await;
+    assert_eq!((status.as_u16(), error["error"].as_str()), (409, Some("loss_transfer_changed")));
+    b.ok("PUT", &profile, Some(json!({"resident":true}))).await;
+    b.ok("POST", &approve, None).await;
+}

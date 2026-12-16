@@ -2779,8 +2779,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     check(&mut checks, "ct_participation_not_exempt", "warning", not_exempt);
     let clawbacks = crate::participations::clawbacks(&profile.participations);
     check(&mut checks, "ct_participation_clawback", "warning", clawbacks.iter().map(Uuid::to_string).collect());
-    let barred = profile.qualifying_free_zone || profile.exempt || !profile.resident;
-    if barred && !f.data.ct.loss_transfers.is_empty() {
+    if !can_transfer(&profile) && !f.data.ct.loss_transfers.is_empty() {
         check(&mut checks, "ct_loss_transfer_not_allowed", "error", vec!["loss_transfers".into()]);
     }
     if let Some((q, lines)) = &q {
@@ -5365,6 +5364,9 @@ async fn update(
     }
     f.data.notes = req.notes;
     if let Some(sbr) = req.sbr_elected {
+        if sbr && !f.data.ct.loss_transfers.is_empty() {
+            return Err(transfer_under_sbr());
+        }
         f.data.sbr_elected = sbr;
     }
     if let Some(refund) = req.refund_requested {
@@ -5506,7 +5508,21 @@ pub async fn approve(
     if !missing.is_empty() {
         return Err(AppError::conflict("checklist_incomplete", format!("Not confirmed yet: {missing:?}")));
     }
+    // Both sides must still support the transfer. Keep the two returns and the
+    // underlying books stable through approval, using the same lock order as a transfer.
+    let transfers = &f.data.ct.loss_transfers;
+    let transfer_tx = if kind == "ct" && !transfers.is_empty() {
+        let ids = transfers.iter().map(|t| t.company).collect::<Vec<_>>();
+        let tx = ctx.begin_exclusive_with(&st.db, &ids).await?;
+        check_transfer_partners(&st, &ctx, &f).await?;
+        Some(tx)
+    } else {
+        None
+    };
     let (live, checks, inp) = figures(&st, &ctx, &f).await?;
+    if transfer_tx.is_some() && !enough_to_give(&f, &live) {
+        return Err(transfer_changed());
+    }
     let unreviewed: Vec<&str> =
         review_items(&kind, &checks).into_iter().filter(|i| !f.data.checklist.iter().any(|c| c.item == *i)).collect();
     if !unreviewed.is_empty() {
@@ -5570,7 +5586,15 @@ pub async fn approve(
             ctx.audit_tx(&mut tx, "filing.approved", audit).await?;
             tx.commit().await?;
         }
-        None => save_audited(&st, &ctx, &mut f, "filing.approved", audit).await?,
+        None => {
+            if let Some(mut tx) = transfer_tx {
+                save_in(&mut tx, &ctx, &mut f).await?;
+                ctx.audit_tx(&mut tx, "filing.approved", audit).await?;
+                tx.commit().await?;
+            } else {
+                save_audited(&st, &ctx, &mut f, "filing.approved", audit).await?;
+            }
+        }
     }
     let data = json!({ "object": "filing", "kind": kind, "period_start": start, "status": "approved" });
     crate::webhooks::emit(&st, ctx.id, "filing.approved", data).await;
@@ -5910,6 +5934,72 @@ async fn export_qfzp_evidence(
     Ok(res)
 }
 
+fn transfer_under_sbr() -> AppError {
+    AppError::conflict(
+        "loss_transfer_under_sbr",
+        "Remove the loss transfer or withdraw the Small Business Relief election in both returns.",
+    )
+}
+
+fn transfer_changed() -> AppError {
+    AppError::conflict(
+        "loss_transfer_changed",
+        "The loss transfer is no longer supported by both returns. Check the companies, amounts and period.",
+    )
+}
+
+fn can_transfer(p: &corporate_tax::Profile) -> bool {
+    p.resident && p.entity == corporate_tax::Entity::Juridical && !p.exempt && !p.qualifying_free_zone
+}
+
+fn enough_to_give(f: &Ctx, figures: &Value) -> bool {
+    let asked: Decimal = f.data.ct.loss_transfers.iter().filter(|t| t.direction == "out").map(|t| t.amount).sum();
+    ct_result(figures).is_some_and(|r| r.taxable_person && !r.sbr_applied && r.losses_transferred >= asked)
+}
+
+/// Art. 21(2)(d), 38. Even an old draft must still match its counterpart when approved.
+/// Use the filed computation (including submitted corrections) where one already exists.
+async fn check_transfer_partners(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
+    if f.data.sbr_elected {
+        return Err(transfer_under_sbr());
+    }
+    if !can_transfer(&corporate_tax::load_profile(st, ctx).await?) {
+        return Err(transfer_changed());
+    }
+    for t in &f.data.ct.loss_transfers {
+        let other = CompanyCtx::load(st, ctx.auth.clone(), t.company).await?;
+        other.need(crate::access::Area::Tax, false)?;
+        let p = ct_period(&require_settings(st, &other).await?, f.period.end);
+        if p.end != f.period.end {
+            return Err(transfer_changed());
+        }
+        let peer = load(st, &other, "ct", p).await?;
+        if peer.data.sbr_elected {
+            return Err(transfer_under_sbr());
+        }
+        if !peer
+            .data
+            .ct
+            .loss_transfers
+            .iter()
+            .any(|u| u.company == ctx.id && u.direction != t.direction && u.amount == t.amount)
+        {
+            return Err(transfer_changed());
+        }
+        let valid = if let Some(a) = &peer.data.approved {
+            let corrected = ct_disclosed(st, &other, None).await?;
+            enough_to_give(&peer, corrected.get(&p.start).unwrap_or(&a.figures))
+        } else {
+            can_transfer(&corporate_tax::load_profile(st, &other).await?)
+                && (t.direction == "out" || enough_to_give(&peer, &Box::pin(figures(st, &other, &peer)).await?.0))
+        };
+        if !valid {
+            return Err(transfer_changed());
+        }
+    }
+    Ok(())
+}
+
 /// Writes one transfer of a Tax Loss into both companies' Corporate Tax returns, in one transaction (Art. 38;
 /// `tax_group::put_loss_transfer`): `out` into the transferor's return for `from`, `into` into the receiver's for `to`.
 /// Both returns must be open; an amount of zero takes the transfer back.
@@ -5920,6 +6010,7 @@ pub(crate) async fn set_loss_transfer(
     out: corporate_tax::LossTransfer,
     into: corporate_tax::LossTransfer,
 ) -> AppResult<()> {
+    let mut tx = from.begin_exclusive_with(&st.db, &[to.id]).await?;
     let mut a = load(st, from, "ct", pa).await?;
     let mut b = load(st, to, "ct", pb).await?;
     editable(&a)?;
@@ -5935,14 +6026,18 @@ pub(crate) async fn set_loss_transfer(
     // Only what is left of the transferor's losses after its own use can go (Art. 37(4), 38(2)(c); CTGTXR1 17.3.4):
     // the receiver would otherwise use losses the transferor never gave up. Taking a transfer back is always possible.
     if giving {
-        let asked: Decimal = a.data.ct.loss_transfers.iter().filter(|t| t.direction == "out").map(|t| t.amount).sum();
-        let (live, _, _) = figures(st, from, &a).await?;
-        let given = live["ct_result"]["losses_transferred"].as_str().and_then(|x| x.parse::<Decimal>().ok());
-        if given.unwrap_or_default() < asked {
+        if a.data.sbr_elected || b.data.sbr_elected {
+            return Err(transfer_under_sbr());
+        }
+        if !can_transfer(&corporate_tax::profile_on(&mut *tx, from).await?)
+            || !can_transfer(&corporate_tax::profile_on(&mut *tx, to).await?)
+        {
+            return Err(transfer_changed());
+        }
+        if !enough_to_give(&a, &figures(st, from, &a).await?.0) {
             return Err(AppError::field("amount", "exceeds_available"));
         }
     }
-    let mut tx = begin_for(st, from, &a).await?;
     // The receiver's return is sealed with its own key: the same check `begin` makes for the transferor's.
     let version: i32 = sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1 FOR KEY SHARE")
         .bind(to.id)
