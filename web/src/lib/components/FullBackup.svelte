@@ -254,7 +254,7 @@
 			<button type="button" class="btn" onclick={newExport}>{t('bk.again')}</button>
 		</div>
 	{:else}
-		{#if exportJob?.status === 'failed'}<p class="err" role="alert">{failure(exportJob)}</p>{/if}
+		{#if exportJob?.status === 'failed'}<p class="err" role="alert"><bdi>{failure(exportJob)}</bdi></p>{/if}
 		<div class="grid c2">
 			<Picker id="bk-size" label={t('bk.part_size')} bind:value={partSize} options={sizeOpts} hint={t('bk.part_hint')} />
 			<div class="stack tight">

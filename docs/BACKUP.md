@@ -160,6 +160,10 @@ returns, refuses them).
    beside the record (migration 0316) has the form read out of its sealed record at the next visit of a member;
    until then nothing in that company's trash is purged, so the payer's signed form is never lost.
 
+If a register has recorded tenders and is still issuing the sale or refund, the export stops with
+`pos_pending`. Finish the transaction on its register, then start a new backup. A paid draft cannot
+be transferred safely to another company's register.
+
 For full backups made before bills had separate payments, the restore date in Dubai is the cutoff used by
 migration 0100. A planned transfer due after the purchase and still to come becomes the bill’s due date.
 A transfer due that day stays paid if an account recorded the payment. Earlier payments stay as booked.

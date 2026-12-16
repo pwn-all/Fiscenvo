@@ -711,12 +711,33 @@ async fn full_backup_round_trip() {
     )
     .await;
     ceo.ok("POST", &put("pos/sessions"), Some(json!({ "float": "100", "device": "dev-A" }))).await;
-    ceo.ok(
+    let receipt = ceo.ok(
         "POST",
         &put("pos/sales"),
         Some(json!({ "lines": [{ "item_id": paper, "quantity": "1" }], "payments": [{ "method": "cash", "amount": "26.25" }], "device": "dev-A" })),
     )
     .await;
+    // Between the till's draft commit and issue, payments exist on an unissued document.
+    let sale = receipt["document"]["id"].as_str().unwrap();
+    sqlx::query("UPDATE invoices SET status='draft', number=NULL WHERE id=$1::uuid")
+        .bind(sale)
+        .execute(&db)
+        .await
+        .unwrap();
+    let pending = ceo
+        .ok("POST", &put("backup/export"), Some(json!({"password":PW,"zip_password":ZIP_PW,"part_size_mb":1})))
+        .await;
+    let job = pending["id"].as_str().unwrap();
+    let stopped = wait(&mut ceo, &base, job).await;
+    assert_eq!(stopped["status"], "failed");
+    assert_eq!(stopped["info"]["error"], "pos_pending");
+    ceo.ok("DELETE", &put(&format!("backup/jobs/{job}")), None).await;
+    sqlx::query("UPDATE invoices SET status='issued', number=$2 WHERE id=$1::uuid")
+        .bind(sale)
+        .bind(receipt["document"]["number"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
     ceo.ok(
         "PUT",
         &put("excise/settings"),

@@ -2642,6 +2642,9 @@ providers, mail server, bank feeds, phone, API tokens, webhooks, messenger bots,
 address), the members, public share and portal links, or the audit log, which stays on the server. Each
 backup is recorded in the audit log as `data.exported`.
 
+If a till is still issuing a sale or refund, finish that transaction on the till and start a
+fresh backup. The export stops while a register still has an unissued document.
+
 **CSV exports** (accountant and above): customers, invoices and expenses, readable in Excel.
 
 **Spreadsheet imports.** Check the preview before importing. A cell such as `1.2E+4` means

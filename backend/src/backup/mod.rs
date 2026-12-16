@@ -393,6 +393,18 @@ async fn export(
     let cols = tables::columns(&st.db).await?;
     let profile = ctx.profile(&st.db).await?;
     let mut tx = ctx.snapshot(&st.db).await?;
+    // The till commits its tenders before issue. An interrupted sale or refund must
+    // be resumed on its original register before its ids can change on restore.
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
+         WHERE p.company_id = $1 AND i.status = 'draft')",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if pending {
+        return Err(AppError::conflict("pos_pending", "Finish the pending register sale or refund before backing up"));
+    }
     let schema: i64 =
         sqlx::query_scalar("SELECT COALESCE(max(version), 0) FROM _sqlx_migrations").fetch_one(&mut *tx).await?;
     // What its VAT group's returns gave it, those in effect only: the restored company has no registration to leave a

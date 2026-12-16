@@ -2173,11 +2173,14 @@ type BackupJob = {
     progress?: number; restored?: number;
     // failed
     error?: "wrong_password" | "missing_part" | "entry_altered" | "manifest_altered" | "not_a_backup" | "mixed_backups" | "invalid_record"
-          | "unknown_part" | "newer_version" | "company_not_empty" | "key_rotated" | "too_many_parts" | "interrupted" | "internal";
+          | "unknown_part" | "newer_version" | "company_not_empty" | "key_rotated" | "too_many_parts" | "pos_pending" | "interrupted" | "internal";
     detail?: string;                              // missing part numbers, or the altered or invalid entry's name
   };
 };
 ```
+
+An export job fails with `pos_pending` when the snapshot has a till sale or refund still
+awaiting issue. Finish that transaction at the register and start a new export.
 
 The `empty` check excludes the main stock location generated on first use. Editing it or
 adding another location makes `empty` false, even without stock movements.
