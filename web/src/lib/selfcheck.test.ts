@@ -6,7 +6,7 @@ import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, li
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
-import { expiryState, lotsLeft, trimLots } from './items.ts';
+import { expiryState, lotsLeft, priceRequests, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
@@ -1963,6 +1963,25 @@ test('purchase and deemed supply costs are converted from AED at the document ra
 	assert.equal(catalogueCost('1', 'USD', '0'), '');
 	assert.equal(catalogueCost('1', 'USD', null), '');
 	assert.equal(catalogueCost(undefined, 'AED'), '');
+});
+
+test('a later catalogue price or manual edit supersedes an earlier quantity break', async () => {
+	const requests = priceRequests();
+	const line = { unit_price: '80' };
+	const tier = { price: '80', currency: 'AED', list: { name: 'Trade' } };
+	const fallback = { price: '100', currency: 'AED', list: null };
+	let reply!: (result: typeof tier) => void;
+	requests.update(line, 'AED', new Promise<typeof tier>((resolve) => { reply = resolve; }));
+	requests.update(line, 'AED', Promise.resolve(fallback));
+	await requests.settle();
+	reply(tier);
+	await Promise.resolve();
+	assert.equal(line.unit_price, '100');
+	requests.update(line, 'AED', Promise.resolve(tier));
+	requests.cancel(line);
+	line.unit_price = '77';
+	await requests.settle();
+	assert.equal(line.unit_price, '77');
 });
 
 test('the Dirham sign replaces AED, left of the amount (B158)', () => {
