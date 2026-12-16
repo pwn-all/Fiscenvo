@@ -325,6 +325,11 @@ invoice** in the asset's form opens such an invoice. When the invoice is issued,
 | Register | The asset is disposed of at the invoice's tax date with the line's net (AED) as proceeds (`sale` on the asset). The disposal entry debits 4100 with those proceeds instead of the bank, and books cost (1500), accumulated depreciation (1590) and the gain (4100) or loss (7900) as before: 4100 keeps only the gain |
 | Cash basis | The receipts credit the line's share to 4100 (no sales); the register posts no disposal of its own |
 
+For newly issued invoices, each document allowance or charge is shared by the eligible lines of its own
+VAT category in proportion to their net prices (VAT Decree-Law Art. 39, IFRS 15.81). Amounts collected
+for others are separate. The adjusted asset value determines disposal proceeds and the capital asset
+exclusion from input tax apportionment. Previously issued documents keep their original allocation.
+
 So the income, the bank and the VAT are counted once, and box 1 (or 4) and the FAF supply listing carry the sale.
 The income is booked on the date of supply, the day the disposal takes the asset out (IAS 16.67-71; CT Law Art. 20):
 a van with a net book value of 55,000 delivered on 28 December 2026 and invoiced on 5 January 2027 for 50,000 shows

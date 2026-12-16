@@ -1129,11 +1129,7 @@ fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>) -> Vec<
         .sum::<Decimal>();
     let accrual_revenue = if s.doc.input.deposit && !agent { acct::DEFERRED_REVENUE } else { revenue };
     // Lines selling a fixed asset: other income, which the disposal clears (`asset_postings`), never sales.
-    let asset_net: Decimal = if s.doc.asset_only_net && s.doc.input.lines.iter().all(|l| l.asset_id.is_some()) {
-        net
-    } else {
-        s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some()).map(|(_, lt)| lt.net_aed).sum()
-    };
+    let asset_net = s.doc.asset_net_aed(&t);
     // Charges collected for others (the Tourism Dirham a hotel collects): owed to them in 2050, never revenue
     // (IFRS 15.47; docs/LEDGER.md "Charges collected for others"). An agent's document owes all of it there already.
     let held = if agent { Decimal::ZERO } else { t.on_behalf_aed };
@@ -1334,22 +1330,22 @@ type Schedule = Vec<(Date, Decimal)>;
 /// unless the line names one, B116) and tracking dimensions (B115), each group weighted by its lines' net in AED.
 fn revenue_groups(s: &Stored, t: &crate::calc::Totals) -> Vec<(Group, Decimal)> {
     let mut out: Vec<(Group, Decimal)> = Vec::new();
-    for (l, lt) in s.doc.input.lines.iter().zip(&t.lines) {
+    for (l, value) in s.doc.input.lines.iter().zip(s.doc.line_values_aed(t)) {
         if l.deposit_id.is_some() || l.asset_id.is_some() || l.retention || l.retention_of.is_some() {
             continue;
         }
         let key = (l.account.clone().unwrap_or_else(|| acct::SALES.into()), l.dims.clone());
         match out.iter_mut().find(|(k, _)| *k == key) {
-            Some(x) => x.1 += lt.net_aed,
-            None => out.push((key, lt.net_aed)),
+            Some(x) => x.1 += value,
+            None => out.push((key, value)),
         }
     }
     out
 }
 
 /// `total` (a document's revenue, with its allowances and charges) shared over `groups` by their weights, each share
-/// rounded and the largest weight taking what is left so they add up to it (a document-level discount falls on every
-/// line in proportion, IFRS 15.81). One group, or weights cancelling out: all of it in one, sales without dimensions
+/// rounded and the largest weight taking what is left so they add up to it. One group, or weights cancelling
+/// out: all of it in one, sales without dimensions
 /// when there is none, so a document of earlier days posts as it always did.
 fn apportion(total: Decimal, groups: &[(Group, Decimal)]) -> Vec<(Group, Decimal)> {
     let weight: Decimal = groups.iter().map(|g| g.1).sum();
@@ -4388,7 +4384,15 @@ pub(crate) async fn sell_assets(
     let ids: Vec<_> = s.doc.input.lines.iter().filter_map(|l| l.asset_id).collect();
     lock_assets(tx, ctx, &ids).await?;
     let expenses = expenses::load_ids(st, ctx, &ids).await?;
-    for (i, (l, lt)) in s.doc.input.lines.iter().zip(&t.lines).enumerate() {
+    let mut values = s.doc.line_values_aed(&t);
+    // An asset-only invoice leaves no sales line to absorb the final conversion rounding.
+    if ids.len() == values.len()
+        && let Some(largest) = (0..values.len()).max_by_key(|i| values[*i])
+    {
+        let rest = s.doc.asset_net_aed(&t) - values.iter().sum::<Decimal>();
+        values[largest] += rest;
+    }
+    for (i, (l, value)) in s.doc.input.lines.iter().zip(values).enumerate() {
         let Some(id) = l.asset_id else { continue };
         let invalid = || AppError::field(format!("lines.{i}.asset_id"), "invalid");
         // Read under the row lock: two documents selling the same asset at once do not both pass.
@@ -4435,7 +4439,7 @@ pub(crate) async fn sell_assets(
                 data.sale = Some(AssetSale {
                     invoice_id: s.id,
                     date: date.to_string(),
-                    proceeds: lt.net_aed,
+                    proceeds: value,
                     credited: Decimal::ZERO,
                     returned: None,
                     disposal: how.map(Into::into),
@@ -4448,7 +4452,7 @@ pub(crate) async fn sell_assets(
             _ if sold_by.is_none() || sold_by != original => return Err(invalid()),
             ("credit_note", _) => {
                 let sale = data.sale.as_mut().expect("open sale");
-                sale.credited += lt.net_aed;
+                sale.credited += value;
                 if sale.credited >= sale.proceeds {
                     sale.returned = Some(date.to_string());
                     if let Some(c) = &mut data.capital_scheme {

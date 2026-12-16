@@ -843,6 +843,10 @@ pub struct InvoiceDoc {
     /// New asset-only sales keep currency rounding with disposal income.
     #[serde(default)]
     pub asset_only_net: bool,
+    /// New documents allocate allowances and charges within their tax category. Earlier
+    /// documents keep their posted amounts and the register's original disposal proceeds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allocate_adjustments: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub intra_group: bool,
     /// Set on issue when e-invoicing applies to it: the last day to issue and transmit it (`mandate::deadline`).
@@ -1075,19 +1079,62 @@ impl InvoiceDoc {
         self.input.einvoice_excluded.as_deref().filter(|_| !self.einvoice_voluntary)
     }
 
+    /// Consideration by line for the books and the capital asset exclusion (VAT ER Art. 55(7)).
+    /// Split each category's own adjustments by relative selling price (IFRS 15.81), rounding
+    /// running shares. PINT line amounts stay before document allowances and charges.
+    pub(crate) fn line_values_aed(&self, t: &Totals) -> Vec<Decimal> {
+        let mut values: Vec<_> = t.lines.iter().map(|l| l.net_aed).collect();
+        if !self.allocate_adjustments {
+            return values;
+        }
+        for b in &t.breakdown {
+            let change: Decimal = self
+                .input
+                .adjustments
+                .iter()
+                .zip(&t.adjustments)
+                .filter(|(a, _)| a.tax_category == b.category && !a.on_behalf)
+                .map(|(a, x)| if a.charge { x.amount } else { -x.amount })
+                .sum();
+            if change.is_zero() {
+                continue;
+            }
+            let eligible = self.input.lines.iter().zip(&t.lines).enumerate().filter(|(_, (l, x))| {
+                l.tax_category == b.category
+                    && l.deposit_id.is_none()
+                    && !l.retention
+                    && l.retention_of.is_none()
+                    && x.net > Decimal::ZERO
+            });
+            let total: Decimal = eligible.clone().map(|(_, (_, x))| x.net).sum();
+            let net = round2((total + change) * self.fx());
+            let (mut base, mut allocated) = (Decimal::ZERO, Decimal::ZERO);
+            for (i, (_, x)) in eligible {
+                base += x.net;
+                let through = round2(net * base / total);
+                values[i] = through - allocated;
+                allocated = through;
+            }
+        }
+        values
+    }
+
+    pub(crate) fn asset_net_aed(&self, t: &Totals) -> Decimal {
+        if self.asset_only_net && self.input.lines.iter().all(|l| l.asset_id.is_some()) {
+            let held = if self.allocate_adjustments { t.on_behalf_aed } else { Decimal::ZERO };
+            return t.tax_inclusive_aed - t.tax_total_aed - held;
+        }
+        self.input.lines.iter().zip(self.line_values_aed(t)).filter_map(|(l, value)| l.asset_id.map(|_| value)).sum()
+    }
+
     /// Our revenue in AED as the ledger books it in sales: `booked_aed`'s net without the lines selling a fixed asset,
     /// which other income takes and the disposal clears (`ledger::document_postings`).
     pub fn revenue_aed(&self) -> Decimal {
-        if self.input.agent()
-            || self.deemed
-            || (self.asset_only_net && self.input.lines.iter().all(|l| l.asset_id.is_some()))
-        {
+        if self.input.agent() || self.deemed {
             return round2(Decimal::ZERO);
         }
         let t = self.totals();
-        let assets: Decimal =
-            self.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some()).map(|(_, lt)| lt.net_aed).sum();
-        self.booked_aed().0 - assets
+        self.booked_aed().0 - self.asset_net_aed(&t)
     }
 
     /// The write-offs and the payments that recover them, by date (a write-off before a payment of its day). A payment
@@ -2687,6 +2734,7 @@ pub(crate) async fn issue_loaded(
     s.doc.deemed = inherited_deemed.unwrap_or_else(|| s.doc.input.deemed());
     s.doc.booked_on_supply = true;
     s.doc.asset_only_net = true;
+    s.doc.allocate_adjustments = !s.doc.input.adjustments.is_empty();
     s.doc.export_evidence_required = true;
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).

@@ -708,8 +708,15 @@ impl Docs<'_> {
                 (out.taxable, out.total) = (out.taxable + amount, out.total + amount);
             }
             // A line selling a fixed asset is a supply of a capital asset: left out of both (Art. 55(7)(b)).
-            for (l, lt) in s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some() && counted(l)) {
-                let amount = sign * lt.net_aed;
+            for (l, value) in s
+                .doc
+                .input
+                .lines
+                .iter()
+                .zip(s.doc.line_values_aed(&t))
+                .filter(|(l, _)| l.asset_id.is_some() && counted(l))
+            {
+                let amount = sign * value;
                 (out.capital_assets, out.total) = (out.capital_assets + amount, out.total - amount);
                 if l.tax_category != "E" {
                     out.taxable -= amount;

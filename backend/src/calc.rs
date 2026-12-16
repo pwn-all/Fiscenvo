@@ -49,7 +49,7 @@ pub struct LineTotals {
 /// A document-level allowance (a discount on the whole document, IBG-20) or charge (a surcharge, fee or freight,
 /// IBG-21) in one VAT category (MoF e-invoicing guidelines §12.2(7), (8) and (13); docs/E-INVOICING.md "Discounts
 /// and charges on the whole document"). It changes its category's taxable amount, and so its VAT: VAT is due on the
-/// consideration after the discount (Decree-Law Art. 36).
+/// consideration after the discount (Decree-Law Art. 39).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Adjustment {

@@ -510,3 +510,48 @@ async fn a_lease_settles_only_its_vat_exclusive_payment() {
     let cash = tb_basis(&mut co.owner, &co.base, "2026-12-31", "cash").await;
     assert_eq!((cash.get("6100"), cash.get("2630")), (dec("1050"), dec("0")));
 }
+
+#[tokio::test]
+async fn asset_allowance_stays_in_its_tax_category() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    co.owner
+        .put(
+            &co.p("tax-settings"),
+            json!({"vat_period_months":3, "vat_first_period_start":"2027-01-01","ct_year_end_month":12}),
+        )
+        .await;
+    co.owner.put(&co.p("tax-settings/recovery"), json!({"exempt_supplies":true})).await;
+    let buyer = co
+        .owner
+        .post(
+            &co.p("customers"),
+            json!({"kind":"business","name":"Logistics","legal_name":"Logistics LLC", "trn":TRN_LOGISTICS,
+        "address":{"street":"Khalifa St","city":"Dubai","emirate":"DXB","country":"AE"}}),
+        )
+        .await;
+    let assets = co.p("ledger/fixed-assets");
+    let van = co.owner.post(&assets,json!({"name":"Van", "acquired":"2028-01-01","cost":"8000","residual":"8000","useful_life_months":60,"paid_from":"1010"})).await;
+    let mut vehicle = line("Van", "1", "10000", "S");
+    vehicle["asset_id"] = van["id"].clone();
+    let mut sale = invoice(
+        &buyer,
+        "2028-05-01",
+        "AED",
+        json!([vehicle, line("Maintenance", "1", "2000", "S"), line("Residential rent", "1", "5000", "E")]),
+    );
+    sale["issue_date_reason"] = json!("Paper invoice during an outage");
+    sale["adjustments"] = json!([{"amount":"1200","reason":"Discount","tax_category":"S"}]);
+    issue(&mut co.owner, &co.base, sale).await;
+    // The vehicle takes 1,000 of the discount. Exempt rent is unaffected.
+    let books = tb(&mut co.owner, &co.base, "2028-06-30").await;
+    assert_eq!((books.get("4000"), books.get("4100")), (dec("-6800"), dec("-1000")));
+    assert_eq!(d(&co.owner.get(&assets).await[0]["proceeds"]), dec("9000"));
+    let vat = check_vat(&mut co.owner, &co.base, "2028-04-01", "2028-06-30", "asset allowance").await;
+    let supplies = &vat["vat"]["recovery"]["supplies"];
+    assert_eq!(
+        (d(&supplies["taxable"]), d(&supplies["total"]), d(&supplies["capital_assets"])),
+        (dec("1800"), dec("6800"), dec("9000"))
+    );
+}
