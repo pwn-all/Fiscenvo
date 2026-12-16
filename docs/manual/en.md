@@ -1670,7 +1670,8 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   transfer’s dispatch and arrival in the order they happen so the right cost follows the stock on the same day.
 
 If you use the cash basis, each part payment of a supplier bill clears the same fraction of the stock
-or landed cost. The unpaid share stays in payables.
+or landed cost. The unpaid share stays in payables. When several receipts share a payment, the first
+receipt takes its rounded share and the next takes its share of what remains.
 
 Stock movements, landed costs, assembly orders and their cancellation are refused for dates in a closed period.
 

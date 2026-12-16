@@ -1800,24 +1800,70 @@ fn paid_share(cost: Decimal, paid: Decimal, total: Decimal) -> Decimal {
     if paid >= total { cost } else { round2(cost * paid / total) }
 }
 
-/// The cash-basis share of a receipt or landed cost. Use the same settled
-/// AED, clearing dates and cumulative rounding as the bill itself.
-pub(crate) fn cash_stock(e: &StoredExpense, cost: Decimal) -> Vec<(Date, Decimal)> {
-    let total = e.data.totals().total_aed;
-    if total <= Decimal::ZERO || e.imported.is_some() {
-        return Vec::new();
+/// The cash cost still available to receipts and landed charges in one
+/// account and dimension set. The bill has already rounded its VAT and each
+/// account's share of the payment, including any residual fils.
+pub(crate) struct CashStock {
+    remaining: Decimal,
+    payments: Vec<(Date, Decimal)>,
+}
+
+impl CashStock {
+    pub fn new(e: &StoredExpense, account: &str, dims: &Dims) -> Self {
+        let remaining = part_costs(&e.data)
+            .into_iter()
+            .find(|c| c.account == account && &c.dims == dims)
+            .map_or(Decimal::ZERO, |c| c.total.max(Decimal::ZERO));
+        let payments = expense_postings(e, Basis::Cash)
+            .into_iter()
+            .filter(|p| p.source == "expense")
+            .map(|p| {
+                let amount = p
+                    .lines
+                    .iter()
+                    .filter(|l| l.account == account && &l.dims == dims)
+                    .map(|l| l.debit - l.credit)
+                    .sum();
+                (p.date, amount)
+            })
+            .collect();
+        Self { remaining, payments }
     }
-    let (mut paid, mut booked) = (Decimal::ZERO, Decimal::ZERO);
-    let mut out = Vec::new();
-    for m in bill_cash_money(e, total) {
-        paid += m.aed;
-        let through = paid_share(cost, paid, total);
-        if booked != through {
-            out.push((m.day, through - booked));
-            booked = through;
+
+    pub fn take(&mut self, e: &StoredExpense, cost: Decimal) -> Vec<(Date, Decimal)> {
+        let covered = cost.min(self.remaining);
+        let mut out = self.allocate(covered);
+        if cost > covered {
+            // A supplier price below the order price leaves a purchase price
+            // variance. Recognise that difference with the bill's payments.
+            let total = e.data.totals().total_aed;
+            let payments = bill_cash_money(e, total).into_iter().map(|m| (m.day, m.aed)).collect();
+            out.extend(Self { remaining: total, payments }.allocate(cost - covered));
         }
+        out
     }
-    out
+
+    /// Round cumulatively over instalments, then pass only the unassigned
+    /// part of each instalment to the next receipt (MD 114/2023, Art. 1).
+    fn allocate(&mut self, cost: Decimal) -> Vec<(Date, Decimal)> {
+        let (mut paid, mut booked) = (Decimal::ZERO, Decimal::ZERO);
+        let mut out = Vec::new();
+        if cost.is_zero() {
+            return out;
+        }
+        for (day, left) in &mut self.payments {
+            paid += *left;
+            let through = paid_share(cost, paid, self.remaining);
+            let share = through - booked;
+            if !share.is_zero() {
+                out.push((*day, share));
+                *left -= share;
+                booked = through;
+            }
+        }
+        self.remaining -= cost;
+        out
+    }
 }
 
 /// A bill on the cash basis: each payment recognises the same share of every line's cost, of the input VAT and of

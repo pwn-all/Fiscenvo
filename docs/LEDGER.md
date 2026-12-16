@@ -392,6 +392,8 @@ Deferred revenue and customer advances, where the points earned wait as a liabil
   Odoo applies them to the remaining valuation layers). Later sales, returns, transfers and counts never split
   them again; the capitalised part moves with the average cost. Not in a closed period; cancelling one
   removes exactly what it posted ([ITEMS.md](ITEMS.md#landed-costs)).
+  On cash books, receipts and landed charges draw on the same payment. Each clears its share of the
+  amount actually posted to its cost account and dimensions, including any rounding on the bill.
 - **Debit notes** are additional invoices (VAT Decree-Law Art. 62(1)): a sales debit note posts like
   any invoice on its own date (receivables, sales, output VAT) and a **supplier debit note** like any
   purchase. Both keep a reference to the invoice they raise ([E-INVOICING.md](E-INVOICING.md#debit-notes)).

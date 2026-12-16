@@ -663,9 +663,7 @@ async fn ensure_landed_open(
     date: Date,
 ) -> AppResult<()> {
     items::ensure_after_locked(st, ctx, date).await?;
-    for (_, when, _) in items::clearings(e, date, doc.amount, doc.cash_by_payment) {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, when).await?;
-    }
+    items::ensure_clearing_open(st, ctx, e, date).await?;
     let ids: Vec<Uuid> = doc.lines.iter().map(|l| l.item_id).collect();
     crate::excise::ensure_open(st, ctx, date, &ids).await
 }
@@ -756,10 +754,11 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
 /// it was recorded, 5000 Cost of sales. And per landed cost: the purchase's cost moves out of its expense
 /// account and clears the amount owed (Dr 2000 / Cr the account) when the purchase posts, never before the
 /// landed cost's date (`items::clearings`).
-pub async fn postings(
+pub(crate) async fn postings(
     st: &AppState,
     ctx: &CompanyCtx,
     vals: &HashMap<Uuid, Valuation>,
+    costs: &mut Vec<items::LinkedCost>,
 ) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     let mut out = Vec::new();
     let mut net: BTreeMap<Uuid, Decimal> = BTreeMap::new();
@@ -799,45 +798,20 @@ pub async fn postings(
         }
     }
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(st, ctx, LANDED, None).await?;
-    let posted: Vec<&Stored<LandedDoc>> = landed.iter().filter(|l| l.status == "posted").collect();
-    if posted.is_empty() {
-        return Ok(out);
-    }
-    // Approved purchases still in the books only (as the books read them): a pending or deleted one leaves the cost
-    // owed.
-    let custom = ledger::settings(st, ctx).await?.accounts;
-    let bills: HashMap<Uuid, StoredExpense> = expenses::load_range(st, ctx, None, None)
-        .await?
-        .into_iter()
-        .map(|e| (e.id, ledger::with_role_accounts(e, &custom)))
-        .collect();
-    for l in posted {
-        let (Some(e), Some(date)) = (bills.get(&l.doc.expense_id), v::parse_date(&l.doc.date)) else { continue };
+    for l in landed.into_iter().filter(|l| l.status == "posted") {
+        let Some(date) = v::parse_date(&l.doc.date) else { continue };
         let amount: Decimal = l.doc.lines.iter().map(|x| x.amount).sum();
-        if amount.is_zero() {
-            continue;
-        }
-        let Some(first) = e.data.parts().into_iter().next() else { continue };
-        let (account, dims) = if l.doc.cash_by_payment {
-            (first.cost_account(), first.dims)
-        } else {
-            (e.data.cost_account(), Default::default())
-        };
-        for (basis, when, amount) in items::clearings(e, date, amount, l.doc.cash_by_payment) {
-            out.push((
-                Some(basis),
-                Posting {
-                    date: when,
-                    source: "stock",
-                    source_id: Some(l.id),
-                    reference: l.number.clone(),
-                    memo: format!("Landed cost ({}) cleared", l.doc.charge),
-                    lines: vec![
-                        ledger::signed(acct::PAYABLES, amount),
-                        ledger::signed(&account, -amount).with_dims(&dims),
-                    ],
-                },
-            ));
+        if !amount.is_zero() {
+            costs.push(items::LinkedCost {
+                id: l.id,
+                bill: l.doc.expense_id,
+                date,
+                amount,
+                part: 0,
+                legacy: !l.doc.cash_by_payment,
+                landed_number: Some(l.number),
+                memo: format!("Landed cost ({}) cleared", l.doc.charge),
+            });
         }
     }
     Ok(out)

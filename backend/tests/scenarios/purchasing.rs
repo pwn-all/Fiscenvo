@@ -180,6 +180,66 @@ async fn cash_clears_the_paid_share_of_goods_and_freight() {
 }
 
 #[tokio::test]
+async fn one_fils_is_cleared_once_across_receipts_and_freight() {
+    let Some(mut co) = Co::start("Yara", profile("Cables LLC", "الكابلات", "100123456700003")).await else {
+        return;
+    };
+    let order = stock_order(&mut co, false).await;
+    let mixed = stock_order(&mut co, true).await;
+    let (u, base) = (&mut co.owner, &co.base);
+    let po = u.post(&format!("{order}/receive"), quantity("2026-03-02", "1")).await;
+    u.post(&format!("{order}/receive"), quantity("2026-03-03", "1")).await;
+    let purchase = u.post(&format!("{order}/bill"), quantity("2026-03-04", "2")).await;
+    let bill = &purchase["expense"];
+    let other = u
+        .post(
+            &format!("{base}/expenses"),
+            json!({"date":"2026-03-04","due_date":"2026-03-31",
+        "supplier_name":"Parts","description":"Part and freight","category":"other","currency":"AED",
+        "net_amount":"20","vat_amount":"0","treatment":"out_of_scope"}),
+        )
+        .await;
+    let movements = format!("{base}/items/{}/movements", po["lines"][0]["item_id"].as_str().unwrap());
+    u.post(
+        &movements,
+        json!({"kind":"receipt","date":"2026-03-04","quantity":"1","unit_cost":"10","expense_id":other["id"]}),
+    )
+    .await;
+    u.post(
+        &format!("{base}/stock/landed-costs"),
+        json!({"date":"2026-03-04","expense_id":other["id"],
+        "method":"quantity","charge":"freight","movement_ids":[po["receipts"][0]["movements"][0]]}),
+    )
+    .await;
+    for (date, amount, outstanding) in [("2026-03-05", "1.01", "-37.98"), ("2026-03-06", "18.99", "0")] {
+        for e in [bill, &other] {
+            u.post(
+                &format!("{base}/expenses/{}/payments", id(e)),
+                json!({"date":date,"amount":amount,"method":"bank_transfer"}),
+            )
+            .await;
+        }
+        let t = tb_basis(u, base, date, "cash").await;
+        assert_eq!((t.get("5000"), t.get("7900"), t.get("2000")), (dec("0"), dec("0"), dec(outstanding)));
+    }
+    check_books(u, base, "2026-03-06", "shared clearing", Expect::default()).await;
+    // Two equal costs on different accounts. The last line absorbs the odd fils.
+    u.post(
+        &format!("{mixed}/receive"),
+        json!({"date":"2026-03-07","lines":[{"line":0,"quantity":"1"},{"line":1,"quantity":"10"}]}),
+    )
+    .await;
+    let mix = u.post(&format!("{mixed}/bill"), json!({"date":"2026-03-08"})).await;
+    u.post(
+        &format!("{base}/expenses/{}/payments", id(&mix["expense"])),
+        json!({"date":"2026-03-09","amount":"1.01","method":"bank_transfer"}),
+    )
+    .await;
+    let t = tb_basis(u, base, "2026-03-09", "cash").await;
+    assert_eq!((t.get("5000"), t.get("7900"), t.get("2000")), (dec("0"), dec("0.51"), dec("-99.50")));
+}
+
+#[tokio::test]
 async fn stock_clears_the_purchase_line_that_received_the_goods() {
     let Some(mut co) = Co::start("Hala", profile("Mixed Trading LLC", "ميكس للتجارة", "100123456700003")).await
     else {

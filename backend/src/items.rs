@@ -1488,7 +1488,7 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
             EventKind::Excise => (acct::EXCISE_TAX, "excise", "Excise deducted from cost"),
             EventKind::Stamps => (acct::TAX_STAMPS, "stock", "Tax stamps capitalised"),
             EventKind::Opening => (acct::RETAINED_EARNINGS, "stock", "Opening stock"),
-            // Owed to the supplier until the purchase that bills it reaches the books (`billed_receipts`).
+            // Owed to the supplier until the purchase that bills it reaches the books (`clearings`).
             EventKind::Receipt => (acct::PAYABLES, "stock", "Stock received"),
             EventKind::Value => (acct::STOCK_ADJUSTMENTS, "stock", "Inventory write-down or reversal"),
             EventKind::Adjustment => (acct::STOCK_ADJUSTMENTS, "stock", "Stock adjustment"),
@@ -1536,71 +1536,81 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
     out
 }
 
-/// Receipts billed by a purchase: owed (Cr 2000) from the receipt date; when the purchase posts its cost
-/// (its own date, or the payment date on the cash basis) the receipt's value moves out of that cost and
-/// clears the debt, so no period shows a negative cost and the receipt's period never changes.
-fn billed_receipts(
-    item: &Item,
-    val: &Valuation,
-    links: &HashMap<Uuid, Vec<ReceiptBill>>,
-    bills: &HashMap<Uuid, StoredExpense>,
-) -> Vec<(Option<Basis>, Posting)> {
+/// A receipt or freight allocation whose cost is also on a purchase.
+pub(crate) struct LinkedCost {
+    pub id: Uuid,
+    pub bill: Uuid,
+    pub date: Date,
+    pub amount: Decimal,
+    pub part: usize,
+    pub legacy: bool,
+    pub landed_number: Option<String>,
+    pub memo: String,
+}
+
+/// Clear each cost against the account that booked it, never before the
+/// goods arrived. Earlier dates take their shares first, so adding a later
+/// receipt cannot move an earlier period's rounding.
+fn clearings(mut costs: Vec<LinkedCost>, bills: &HashMap<Uuid, StoredExpense>) -> Vec<(Option<Basis>, Posting)> {
+    costs.sort_by_key(|c| (c.date, c.id));
     let mut out = Vec::new();
-    for a in val.history.iter().filter(|a| a.kind == EventKind::Receipt) {
-        let Some(shares) = links.get(&a.source_id) else { continue };
-        for share in shares {
-            let Some(e) = bills.get(&share.expense_id).filter(|e| !e.data.credit_note) else { continue };
-            let amount = share.amount;
-            if amount <= Decimal::ZERO {
-                continue;
-            }
-            // A service or other stock item may have a different account and dimensions.
-            let parts = e.data.parts();
-            let Some(part) = parts.get(share.part) else { continue };
-            let account = if share.legacy_cash { e.data.cost_account() } else { part.cost_account() };
-            for (basis, date, amount) in clearings(e, a.date, amount, !share.legacy_cash) {
-                out.push((
-                    Some(basis),
-                    Posting {
-                        date,
-                        source: "stock",
-                        source_id: Some(a.source_id),
-                        reference: e.data.document_number.clone().unwrap_or_default(),
-                        memo: format!("Stock received, billed: {}", item.data.name),
-                        lines: vec![
-                            ledger::signed(acct::PAYABLES, amount),
-                            ledger::signed(&account, -amount).with_dims(&part.dims),
-                        ],
-                    },
-                ));
+    let mut cash = HashMap::new();
+    for c in costs {
+        let Some(e) = bills.get(&c.bill).filter(|e| !e.data.credit_note && e.imported.is_none()) else { continue };
+        let Some(part) = e.data.parts().into_iter().nth(c.part) else { continue };
+        let account = if c.legacy { e.data.cost_account() } else { part.cost_account() };
+        let dims = if c.legacy && c.landed_number.is_some() { Default::default() } else { part.dims };
+        let reference = c.landed_number.or_else(|| e.data.document_number.clone()).unwrap_or_default();
+        let mut post = |basis, day: Date, amount| {
+            out.push((
+                Some(basis),
+                Posting {
+                    date: day.max(c.date),
+                    source: "stock",
+                    source_id: Some(c.id),
+                    reference: reference.clone(),
+                    memo: c.memo.clone(),
+                    lines: vec![
+                        ledger::signed(acct::PAYABLES, amount),
+                        ledger::signed(&account, -amount).with_dims(&dims),
+                    ],
+                },
+            ));
+        };
+        for basis in [Basis::Accrual, Basis::Cash] {
+            // Existing links already cleared in full keep their posting (CD 74/2023 Art. 4).
+            if basis == Basis::Cash
+                && (!c.legacy || e.data.stock_by_payment)
+                && e.is_bill()
+                && e.data.totals().total_aed > Decimal::ZERO
+            {
+                let plan = cash
+                    .entry((e.id, account.clone(), dims.clone()))
+                    .or_insert_with(|| ledger::CashStock::new(e, &account, &dims));
+                for (day, amount) in plan.take(e, c.amount) {
+                    post(basis, day, amount);
+                }
+            } else if let Some(p) = ledger::expense_postings(e, basis).into_iter().find(|p| p.source == "expense") {
+                post(basis, p.date, c.amount);
             }
         }
     }
     out
 }
 
-/// Clear when the purchase posts, never before the goods arrive. A bill
-/// recognised in instalments on cash books clears in those same instalments.
-/// Keep earlier links that already posted in full unchanged (CD 74/2023 Art. 4).
-pub(crate) fn clearings(
+/// Check every day on which this purchase could clear a receipt or freight charge.
+pub(crate) async fn ensure_clearing_open(
+    st: &AppState,
+    ctx: &CompanyCtx,
     e: &StoredExpense,
-    receipt: Date,
-    amount: Decimal,
-    by_payment: bool,
-) -> Vec<(Basis, Date, Decimal)> {
-    let mut out = Vec::new();
-    for basis in [Basis::Accrual, Basis::Cash] {
-        if basis == Basis::Cash
-            && (by_payment || e.data.stock_by_payment)
-            && e.is_bill()
-            && e.data.totals().total_aed > Decimal::ZERO
-        {
-            out.extend(ledger::cash_stock(e, amount).into_iter().map(|(d, a)| (basis, d.max(receipt), a)));
-        } else if let Some(p) = ledger::expense_postings(e, basis).into_iter().find(|p| p.source == "expense") {
-            out.push((basis, p.date.max(receipt), amount));
-        }
-    }
-    out
+    date: Date,
+) -> AppResult<()> {
+    let days = [Basis::Accrual, Basis::Cash]
+        .into_iter()
+        .flat_map(|basis| ledger::expense_postings(e, basis))
+        .filter(|p| p.source == "expense")
+        .map(|p| p.date.max(date));
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await
 }
 
 /// Inventory postings for the ledger (see `registry::module_postings`).
@@ -1613,31 +1623,43 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         .flatten()
         .map(|p| (None, p))
         .collect();
-    out.extend(crate::assembly::postings(st, ctx, &vals).await?);
-    let links: HashMap<Uuid, Vec<ReceiptBill>> = if vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked) {
-        load_movements(st, ctx)
+    let mut costs = Vec::new();
+    out.extend(crate::assembly::postings(st, ctx, &vals, &mut costs).await?);
+    if vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked) {
+        let links: HashMap<_, _> = load_movements(st, ctx)
             .await?
             .into_iter()
             .filter(|m| m.data.expense_id.is_some() || !m.data.receipt_bills.is_empty())
             .map(|m| (m.id, m.data.shares()))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    if !links.is_empty() {
-        // Approved purchases still in the books only (as the books read them): a pending or deleted one leaves the
-        // receipt owed.
+            .collect();
+        for i in &items {
+            let Some(v) = vals.get(&i.id) else { continue };
+            for a in v.history.iter().filter(|a| a.kind == EventKind::Receipt) {
+                let Some(shares) = links.get(&a.source_id) else { continue };
+                for share in shares.iter().filter(|s| s.amount > Decimal::ZERO) {
+                    costs.push(LinkedCost {
+                        id: a.source_id,
+                        bill: share.expense_id,
+                        date: a.date,
+                        amount: share.amount,
+                        part: share.part,
+                        legacy: share.legacy_cash,
+                        landed_number: None,
+                        memo: format!("Stock received, billed: {}", i.data.name),
+                    });
+                }
+            }
+        }
+    }
+    if !costs.is_empty() {
+        // A pending or deleted bill leaves its receipts owed.
         let custom = ledger::settings(st, ctx).await?.accounts;
-        let bills: HashMap<Uuid, StoredExpense> = expenses::load_range(st, ctx, None, None)
+        let bills = expenses::load_range(st, ctx, None, None)
             .await?
             .into_iter()
             .map(|e| (e.id, ledger::with_role_accounts(e, &custom)))
             .collect();
-        for i in &items {
-            if let Some(v) = vals.get(&i.id) {
-                out.extend(billed_receipts(i, v, &links, &bills));
-            }
-        }
+        out.extend(clearings(costs, &bills));
     }
     Ok(out)
 }
@@ -1774,9 +1796,7 @@ pub async fn checked_movement(
         let bill = expenses::load_one(st, ctx, eid).await.map_err(|_| AppError::field("expense_id", "invalid"))?;
         // The link adds the clearing entry; it must not land in a filed period either.
         if let Some(d) = v::parse_date(&m.date) {
-            for (_, when, _) in clearings(&bill, d, round2(m.quantity * m.unit_cost.unwrap_or_default()), true) {
-                crate::filings::ensure_unlocked(&st.db, ctx.id, when).await?;
-            }
+            ensure_clearing_open(st, ctx, &bill, d).await?;
         }
     }
     Ok(m)
@@ -2718,7 +2738,7 @@ mod tests {
             accounts,
             vec![
                 (acct::INVENTORY, acct::RETAINED_EARNINGS),
-                (acct::INVENTORY, acct::PAYABLES), // owed until its purchase posts (`billed_receipts`)
+                (acct::INVENTORY, acct::PAYABLES), // owed until its purchase posts (`clearings`)
                 (acct::COST_OF_SALES, acct::INVENTORY),
                 (acct::STOCK_ADJUSTMENTS, acct::INVENTORY),
                 (acct::INVENTORY, acct::STOCK_ADJUSTMENTS),

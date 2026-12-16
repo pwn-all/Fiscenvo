@@ -225,8 +225,11 @@ a purchase in a filed period).
 
 On the cash basis, a payment covering 10% of a supplier bill clears 10% of the linked stock and freight.
 Each payment takes the change in the cumulative share, rounded to fils. The final payment clears the remainder.
+Receipts and landed charges share the amount posted to each purchase account and set of dimensions.
+Earlier stock dates take their shares first. For two equal receipts, a payment of AED 1.01 clears
+AED 0.51 on the first and AED 0.50 on the second. A later receipt cannot change an earlier period's split.
 A cheque counts on bank clearance and undoing a payment removes its share. Existing links already cleared
-in full under the earlier cash method keep that posting. See Ministerial Decision 114/2023 Arts. 1–2 on
+in full under the earlier cash method keep that posting. See [Ministerial Decision 114/2023 Arts. 1–2](https://www.mof.gov.ae/wp-content/uploads/2023/05/Ministerial-Decision-No.-114-of-2023-on-the-Accounting-Standards-and-Methods-for-Corporate-Tax-Purposes.pdf#page=1) on
 cash accounting and eligibility.
 
 A manual receipt linked with `expense_id` and a landed cost share one limit. Both draw on the posted cost
