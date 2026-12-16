@@ -388,6 +388,9 @@ export function renderReceipt(receipt: Receipt, widthDots: number): HTMLCanvasEl
 		p.pair(`${nq.format(Number(l.quantity))} × ${amt(l.unit_price)}${disc} · ${rate(l.tax_category)}`, amt(lineGross(d.totals, i)), small);
 	});
 	p.rule();
+	d.adjustments?.forEach((a, i) => {
+		p.pair(`${a.reason} · ${rate(a.tax_category)}`, `${a.charge ? '+' : '−'}${amt(d.totals.adjustments?.[i]?.amount)}`);
+	});
 	p.pair(L('p.subtotal'), amt(d.totals.tax_exclusive));
 	for (const b of d.totals.breakdown) p.pair(`${L('p.vat')} ${rate(b.category)}`, amt(b.tax));
 	p.pair(`${L('p.total')} ${d.currency}`, amt(d.totals.tax_inclusive), { size: Math.round((p.u * 15) / 12), bold: true });

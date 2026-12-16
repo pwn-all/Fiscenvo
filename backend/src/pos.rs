@@ -2387,12 +2387,14 @@ pub struct RefundIn {
 /// 0.11 twice for a sale of 0.21. Per VAT category: a refund that returns the rest of the category takes
 /// exactly the net that is left (`rest`), and so the VAT that is left; a partial one moves its net by a few
 /// fils at most, toward less, so that the rest still carries the VAT that is left (`tax_rest`). The fils go
-/// on the category's line with the largest net, stated as its net unit price.
+/// on the largest line if its unit precision permits it, otherwise on a separate allowance or charge
+/// in the same VAT category. Keeping the original lines preserves return quantities and lot allocations.
 pub fn allocate_rounding(
     lines: &mut [Line],
     rest: impl Fn(&str) -> (Decimal, Decimal),
     complete: impl Fn(&str) -> bool,
-) {
+) -> Vec<calc::Adjustment> {
+    let mut adjustments = Vec::new();
     let cent = Decimal::new(1, 2);
     let now = calc::compute(lines, &[], Decimal::ONE);
     for b in &now.breakdown {
@@ -2412,12 +2414,20 @@ pub fn allocate_rounding(
         let Some(i) = line.filter(|_| !shift.is_zero()) else { continue };
         let (target, quantity) = (now.lines[i].net + shift, lines[i].quantity);
         let price = (target / quantity).round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
-        // shortcut: a quantity whose 4-decimal net price cannot give the exact net (over 100 units) keeps the
-        // engine's rounding; split such a return if it matters.
         if target > Decimal::ZERO && round2(quantity * price) == target {
             lines[i] = Line { unit_price: price, discount_percent: None, ..lines[i].clone() };
+        } else {
+            adjustments.push(calc::Adjustment {
+                charge: shift > Decimal::ZERO,
+                reason: Some("Refund rounding".into()),
+                amount: Some(shift.abs()),
+                tax_category: cat.into(),
+                exemption_code: lines[i].exemption_code.clone(),
+                ..Default::default()
+            });
         }
     }
+    adjustments
 }
 
 /// Returns goods of a POS sale: a credit note for the returned quantities at the sale's prices and
@@ -2557,8 +2567,9 @@ async fn refund(
             back.get(&j).copied().unwrap_or_default() + now == l.quantity
         })
     };
-    allocate_rounding(&mut lines, rest, complete);
+    let adjustments = allocate_rounding(&mut lines, rest, complete);
     let mut input = invoices::note_input(&orig, false, Some(lines), Some("DL8.61.1.D".into()), req.reason);
+    input.adjustments = adjustments;
     input.payment_means = document_means(req.method != "cash").into();
     // The goods go back where the sale took them from; once that location is archived, to this register's.
     if input.location_id.is_some_and(|l| !locations.iter().any(|x| x.id == l && !x.data.archived)) {
@@ -2566,9 +2577,11 @@ async fn refund(
     }
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
-    let total = calc::compute(&input.lines, &[], Decimal::ONE).tax_inclusive;
+    let total = calc::compute_doc(&input.lines, &input.adjustments, &[], Decimal::ONE).tax_inclusive;
     if req.preview {
-        return Ok(Json(json!({ "total": total, "lines": input.lines })).into_response());
+        return Ok(
+            Json(json!({ "total": total, "lines": input.lines, "adjustments": input.adjustments })).into_response()
+        );
     }
     let card_back = req.terminal.clone().filter(|_| req.method == "card");
     let mut tenders: Vec<Tender> = Vec::new();
@@ -3565,8 +3578,8 @@ mod tests {
                     done.iter()
                         .fold((s.taxable, s.tax), |(n, t), x| (n - x.breakdown[0].taxable, t - x.breakdown[0].tax))
                 };
-                allocate_rounding(&mut lines, rest, |_| k == units);
-                done.push(calc::compute(&lines, &[], Decimal::ONE));
+                let adjustments = allocate_rounding(&mut lines, rest, |_| k == units);
+                done.push(calc::compute_doc(&lines, &adjustments, &[], Decimal::ONE));
             }
             assert_eq!(done.iter().map(|t| t.tax_inclusive).sum::<Decimal>(), sale.tax_inclusive, "{units} × {price}");
             assert_eq!(done.iter().map(|t| t.tax_total).sum::<Decimal>(), sale.tax_total, "{units} × {price}");
@@ -3583,18 +3596,18 @@ mod tests {
             Line { quantity: Decimal::ONE, unit_price: d("0.50"), tax_category: "S".into(), ..Default::default() };
         let sale = calc::compute(&[half.clone(), half.clone()], &[], Decimal::ONE);
         let mut first = vec![half.clone()];
-        allocate_rounding(&mut first, |_| (d("1.00"), d("0.05")), |_| false);
+        assert!(allocate_rounding(&mut first, |_| (d("1.00"), d("0.05")), |_| false).is_empty());
         let first = calc::compute(&first, &[], Decimal::ONE);
         let mut second = vec![half];
         let rest = (d("1.00") - first.breakdown[0].taxable, d("0.05") - first.breakdown[0].tax);
-        allocate_rounding(&mut second, |_| rest, |_| true);
+        assert!(allocate_rounding(&mut second, |_| rest, |_| true).is_empty());
         let second = calc::compute(&second, &[], Decimal::ONE);
         assert_eq!(first.tax_inclusive + second.tax_inclusive, sale.tax_inclusive);
         assert_eq!(first.tax_total + second.tax_total, sale.tax_total);
         // A refund that needs no allocation is left alone.
         let mut lines =
             vec![Line { quantity: Decimal::ONE, unit_price: d("20"), tax_category: "S".into(), ..Default::default() }];
-        allocate_rounding(&mut lines, |_| (d("40"), d("2")), |_| false);
+        assert!(allocate_rounding(&mut lines, |_| (d("40"), d("2")), |_| false).is_empty());
         assert_eq!((lines[0].unit_price, lines[0].discount_percent), (d("20"), None));
     }
 

@@ -102,6 +102,9 @@
 		</div>
 	{/each}
 	<hr />
+	{#each d.adjustments ?? [] as a, i (i)}
+		<div class="rc-row"><span>{a.reason} · {rate(a.tax_category)}</span><span>{a.charge ? '+' : '−'}{amt(d.totals.adjustments?.[i]?.amount)}</span></div>
+	{/each}
 	<div class="rc-row"><span>{@render L('p.subtotal')}</span><span>{amt(d.totals.tax_exclusive)}</span></div>
 	{#each d.totals.breakdown as b (b.category)}
 		<div class="rc-row"><span>{@render L('p.vat')} {rate(b.category)}</span><span>{amt(b.tax)}</span></div>

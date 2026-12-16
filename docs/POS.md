@@ -133,7 +133,9 @@ The limit applies to the **combined discount of each line**. Line and order disc
   pay back 0.11 twice. So, per VAT category, a refund that returns the rest of the category takes exactly the
   net that is left, and with it the VAT that is left; a partial refund moves its net by a few fils at most,
   toward less, so that what is left still carries the VAT that is left (here 0.09, then 0.12). The fils go on
-  the category's line with the largest net, stated as its net unit price. The till asks for the amount first
+  the category's line with the largest net, stated as its net unit price. When a four-decimal unit price
+  cannot express that amount, the receipt shows a separate rounding charge or allowance in the same VAT
+  category. The till asks for the amount first
   (`preview: true` in `RefundIn`) and pays back exactly that, by hand or on a terminal. A preview has no side
   effects: it ignores `client_id`, never replays or issues an interrupted refund, and keeps nothing.
 
@@ -527,7 +529,7 @@ type RefundIn = { lines: { line: number; quantity: string }[]; method: 'cash' | 
   terminal?: { operation: string };   // a card refund approved on a terminal (`/pos/terminal/refund`)
   session_id?: string;                // original refund session
   client_id?: string;                 // the till's id for this refund, the same on every retry
-  preview?: boolean };                // only the refund's lines and total (`{ total, lines }`); nothing kept
+  preview?: boolean };                // only the refund calculation (`{ total, lines, adjustments }`); nothing kept
 type Receipt = {
   document: Invoice & { seller: CompanyProfile };   // the issued document, seller as issued
   session_id: string; refund_of: string | null;

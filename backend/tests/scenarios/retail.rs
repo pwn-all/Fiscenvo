@@ -168,6 +168,32 @@ async fn online_sale_honours_the_receipt_number_reserved_by_the_device() {
     assert_eq!(err["error"], "number_taken");
 }
 
+#[tokio::test]
+async fn split_refunds_return_every_fils_on_large_quantities() {
+    let Some((mut co, _, mut sale)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let item = format!("{base}/items/{}", sale["lines"][0]["item_id"].as_str().unwrap());
+    let mut tiny = u.get(&item).await;
+    tiny["price"] = json!("0.10");
+    u.put(&item, tiny).await;
+    sale["lines"][0]["quantity"] = json!("302");
+    sale["payments"][0]["amount"] = json!("31.71");
+    let sold = u.post(&format!("{base}/pos/sales"), sale).await;
+    let url = format!("{base}/pos/sales/{}/refund", id(&sold["document"]));
+    for (qty, total, tax) in [("1", "0.09", "0"), ("301", "31.62", "1.51")] {
+        let mut r = json!({"preview":true,"method":"cash","lines":[{"line":0,"quantity":qty}]});
+        let preview = u.post(&url, r.clone()).await;
+        assert_eq!(d(&preview["total"]), dec(total));
+        r["preview"] = json!(false);
+        let back = u.post(&url, r).await;
+        assert_eq!(d(&back["tenders"][0]["amount"]), dec(total));
+        assert_eq!(d(&back["document"]["totals"]["tax_total"]), dec(tax));
+    }
+    let t = check_books(u, &base, &today().to_string(), "All units returned", Expect::default()).await;
+    assert_eq!(t.get("4000"), Decimal::ZERO);
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];
