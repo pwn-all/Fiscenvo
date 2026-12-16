@@ -703,6 +703,27 @@ struct Carry {
     changed: Vec<String>,
 }
 
+/// The same linked receipts and releases as the consolidated statements (MD 301/2024 Art. 6(2)).
+async fn stock_adjustments(
+    st: &AppState,
+    l: &Loaded,
+    books: &[Books],
+    postings: &[Vec<Posting>],
+    ic: &[HashMap<Uuid, (usize, bool)>],
+    to: Date,
+) -> AppResult<consolidation::StockElimination> {
+    if books.is_empty() {
+        return Ok(Default::default());
+    }
+    let ms = &l.ms;
+    let stock: Vec<_> = ms
+        .iter()
+        .enumerate()
+        .map(|(i, m)| consolidation::StockMember { id: m.id, books: &books[i], postings: &postings[i] })
+        .collect();
+    consolidation::stock_eliminations(st, &ms[0].ctx.auth, &stock, ic, v::parse_date(&l.tg.effective_from), to).await
+}
+
 /// Replays the group's periods up to `idx`: from the latest filed return before it (what it carried forward, as its last
 /// disclosure left it), or from an earlier filed one a disclosure corrected, so that correction passes through the
 /// returns after it; else from the group's first period, so no loss is dropped however old. A filed return keeps what it
@@ -753,6 +774,7 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
     let trns: Vec<Option<String>> = ms.iter().map(|m| m.trn.clone()).collect();
     let ic: Vec<HashMap<Uuid, (usize, bool)>> =
         books.iter().enumerate().map(|(i, b)| consolidation::intercompany(b, i, &trns)).collect();
+    let stock = stock_adjustments(st, l, &books, &postings, &ic, all[idx].end).await?;
     let sides: Vec<Side> = postings.iter().zip(&ic).map(|(p, ic)| Side { postings: p, intercompany: ic }).collect();
     let kind = |code: &str| books[0].account(code).kind;
     let mut shown = None;
@@ -785,7 +807,10 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             continue;
         }
         let mut inputs = Vec::with_capacity(ms.len());
-        let elim = consolidation::eliminated_pl(&sides, kind, p.start, p.end);
+        let mut elim = consolidation::eliminated_pl(&sides, kind, p.start, p.end);
+        for x in stock.entries(Some(p.start), p.end) {
+            elim[x.member].1 -= x.cost + x.margin;
+        }
         let mut continuity = true;
         for (i, m) in ms.iter().enumerate() {
             let (mut adj, choices) = filings::ct_choices(st, &m.ctx, p.start).await?;
@@ -936,7 +961,7 @@ async fn report(
     // A filed return shows its schedule as filed.
     let schedule = match c.filed.as_ref().and_then(|f| f.schedule.clone()) {
         Some(s) => s,
-        None => group_schedule(&st, ms, &p).await?,
+        None => group_schedule(&st, &l, &p).await?,
     };
     let summary = crate::ct_schedule::summary(&c.result, &AddBacks::default());
     let h = filings::holidays(&st.db, ms[l.parent].id).await?;
@@ -980,29 +1005,49 @@ async fn report(
 /// The group's aggregated accounting schedule (B117; FTA Decision 7/2025 Art. 3): the members' statements line by line,
 /// their pre-tax profits (Art. 3(4)(f)), with the income, costs and balances of their documents with each other taken
 /// out as the consolidation eliminates them (Art. 3(4)(a)); investments and the equity they mirror stay (Art. 3(3)(d)).
-async fn group_schedule(st: &AppState, ms: &[Member], p: &Period) -> AppResult<Value> {
+async fn group_schedule(st: &AppState, l: &Loaded, p: &Period) -> AppResult<Value> {
+    let ms = &l.ms;
+    let from = v::parse_date(&l.tg.effective_from);
     let mut books = Vec::with_capacity(ms.len());
     for m in ms {
         books.push(Books::load(st, &m.ctx).await?);
     }
     let trns: Vec<Option<String>> = ms.iter().map(|m| m.trn.clone()).collect();
+    let postings: Vec<_> = books.iter().map(|b| b.postings(Basis::Accrual)).collect();
+    let ic: Vec<_> = books.iter().enumerate().map(|(i, b)| consolidation::intercompany(b, i, &trns)).collect();
+    let stock = stock_adjustments(st, l, &books, &postings, &ic, p.end).await?;
     let (mut pnl, mut position) = (BTreeMap::new(), BTreeMap::new());
     let mut employees = Decimal::ZERO;
     for (i, (m, b)) in ms.iter().zip(&books).enumerate() {
-        let postings = b.postings(Basis::Accrual);
-        let ic = consolidation::intercompany(b, i, &trns);
+        let postings = &postings[i];
+        let ic = &ic[i];
         let skip = |x: &Posting, l: &crate::ledger::PostLine| {
-            x.source_id.is_some_and(|id| ic.contains_key(&id))
-                && consolidation::eliminated(&l.account, b.account(&l.account).kind)
+            let kind = b.account(&l.account).kind;
+            // Keep historical earnings. An outstanding intra-group balance is still eliminated.
+            let prior_profit = from.is_some_and(|d| x.date < d)
+                && matches!(kind, crate::ledger::AccountType::Income | crate::ledger::AccountType::Expense);
+            !prior_profit
+                && x.source_id.is_some_and(|id| ic.contains_key(&id))
+                && consolidation::eliminated(&l.account, kind)
         };
         let interest = |a: &crate::ledger::Account| corporate_tax::is_interest(a, &m.profile.interest_accounts);
-        for (k, v) in b.emaratax_pnl(&postings, (p.start, p.end), interest, skip) {
+        for (k, v) in b.emaratax_pnl(postings, (p.start, p.end), interest, skip) {
             *pnl.entry(k).or_insert(Decimal::ZERO) += v;
         }
-        for (k, v) in b.by_subtype(&postings, p.end, skip) {
+        for (k, v) in b.by_subtype(postings, p.end, skip) {
             *position.entry(k).or_insert(Decimal::ZERO) += v;
         }
         employees += crate::ct_schedule::employees(st, &m.ctx, p.start, p.end).await?;
+    }
+    // The balance sheet includes every earlier deferral still outstanding.
+    // by_subtype records its balancing difference with the opposite sign to the matrix.
+    for x in stock.entries(None, p.end) {
+        if x.date >= p.start {
+            *pnl.entry("cost_of_revenue".to_owned()).or_default() += x.cost + x.margin;
+        }
+        *position.entry("current").or_default() -= x.margin;
+        *position.entry("retained_earnings").or_default() -= x.cost + x.margin;
+        *position.entry("difference").or_default() += x.cost;
     }
     Ok(crate::ct_schedule::assemble(&pnl, Some(&position), employees))
 }
@@ -1053,7 +1098,7 @@ async fn file_period(
             ));
         }
     }
-    let schedule = Some(group_schedule(&st, &l.ms, &p).await?);
+    let schedule = Some(group_schedule(&st, &l, &p).await?);
     let filing = GroupFiling {
         start: p.start.to_string(),
         end: p.end.to_string(),

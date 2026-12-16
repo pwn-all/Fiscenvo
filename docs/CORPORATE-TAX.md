@@ -644,6 +644,11 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    (50% of entertainment kept, not two rounded totals subtracted). External fines and penalties booked by
    journal, voluntary disclosure or bank line on 7370 stay in the member's add-backs (Art. 33(2)). When only one member
    booked an intercompany document, its side is still removed and the difference is listed for you to reconcile.
+   For [linked inventory receipts](CONSOLIDATION.md), the computation and statements use the same elimination
+   as consolidation (MD301 Art. 6(2)). Goods costing the seller AED 80, invoiced to another member for AED 100,
+   carry at AED 80 while held. The AED 20 margin enters group profit on outside sale, attributed to the seller.
+   Stock acquired before the Tax Group formed keeps its purchase cost. A pre-grouping sale generated
+   no deferred group margin to release on resale.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
    The interest limitation uses only external interest. Banks' and insurers' entire post-elimination profit,
    depreciation and net interest are outside this calculation (MD126 Art. 12(5)). Their profit still counts
