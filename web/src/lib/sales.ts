@@ -29,6 +29,7 @@ export type Frequency = 'weekly' | 'monthly' | 'quarterly' | 'yearly';
 export const FREQUENCIES: Frequency[] = ['weekly', 'monthly', 'quarterly', 'yearly'];
 
 export type RecurringIn = {
+	updated_at?: string;
 	name?: string;
 	template: InvoiceInput;
 	frequency: Frequency;
@@ -46,6 +47,7 @@ export type RecurringIn = {
 };
 
 export type RecurringSummary = {
+	updated_at: string;
 	id: string;
 	name: string;
 	customer_name: string;

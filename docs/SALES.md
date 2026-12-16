@@ -132,7 +132,7 @@ posts nothing.
 ## Recurring invoices
 
 ```ts
-RecurringIn = { name?: string; template: InvoiceInput; frequency: "weekly"|"monthly"|"quarterly"|"yearly";
+RecurringIn = { updated_at?: string; name?: string; template: InvoiceInput; frequency: "weekly"|"monthly"|"quarterly"|"yearly";
   interval: number /* 1–52 */; start_date: string; end_date?: string; max_runs?: number;
   due_days?: number /* default: the customer's payment terms, else the company's (SUPPLIERS.md "Payment terms") */; auto_issue: boolean; auto_send: boolean /* needs auto_issue */;
   send_to: string[]; message?: string; subscription?: { plan: string } /* the log is the app's */ }
@@ -186,7 +186,9 @@ of a month): its start (new), each change of plan and its cancellation.
   - The plan, its pending adjustments and any prorated drafts are saved together, under the schedule's lock.
     A simultaneous repeat of the same price change sees the updated price and adds no second draft or allowance.
 - **Cancel** (`POST /recurring/:id/cancel { date, reason? }`): no run on or after `date` (the schedule ends the day
-  before); the log records the churn.
+  before); the log records the churn. To edit an existing subscription, send the `updated_at` returned
+  by GET and keep `subscription.plan`. A stale edit returns `409 recurring_changed`. Even a fresh edit
+  cannot remove the cancellation or move the last run past it. Existing invoices stay as issued.
 - **Report** (`GET /reports/mrr?from=YYYY-MM&to=YYYY-MM&format=`; *Recurring → Subscriptions*): MRR and ARR at each
   month's end, the active subscriptions, and what moved MRR in the month: new, expansion, contraction, churn. A
   cancellation effective 1 April shows in April.

@@ -1524,6 +1524,39 @@ fn plan_line(price: &str, category: &str) -> Value {
             "unit_price": price, "tax_category": category })
 }
 
+#[tokio::test]
+async fn stale_edits_cannot_restart_a_cancelled_subscription() {
+    let Some((_app, db, _inbox, mut ceo, base, _run)) = company("stopplan").await else { return };
+    let id = subscription(&mut ceo, &base, json!([plan_line("100", "S")]), month_start(1), None).await;
+    let path = format!("{base}/recurring/{id}");
+    let mut stale = ceo.ok("GET", &path, None).await;
+    stale["name"] = json!("New memo");
+    let end = month_start(0);
+    let mut current = ceo.ok("POST", &format!("{path}/cancel"), Some(json!({"date": end.to_string()}))).await;
+    let (status, err) = ceo.call("PUT", &path, Some(stale)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("recurring_changed")));
+
+    current["end_date"] = Value::Null;
+    let saved = ceo.ok("PUT", &path, Some(current)).await;
+    assert_eq!(saved["end_date"], (end - Duration::DAY).to_string());
+    assert_eq!(saved["upcoming"], json!([month_start(1).to_string()]));
+    let mut plain = saved;
+    plain["subscription"] = Value::Null;
+    assert!(!ceo.call("PUT", &path, Some(plain)).await.0.is_success());
+
+    // A next date left over from an older edit is never claimed or invoiced.
+    sqlx::query("UPDATE recurring SET next_run = $2 WHERE id = $1::uuid")
+        .bind(&id)
+        .bind(end)
+        .execute(&db)
+        .await
+        .unwrap();
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let detail = ceo.ok("GET", &path, None).await;
+    assert!(detail["next_run"].is_null());
+    assert_eq!(detail["history"], json!([]));
+}
+
 /// The invoice the run of `day` made.
 async fn run_invoice(ceo: &mut Browser, base: &str, id: &str, day: time::Date) -> Value {
     let detail = ceo.ok("GET", &format!("{base}/recurring/{id}"), None).await;
