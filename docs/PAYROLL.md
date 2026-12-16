@@ -474,7 +474,7 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
 4. **Import.** Employees who are not on the books yet are created only if you tick "Add the new
    employees". The result is a **draft pay run** marked *Imported* (`source: "imported"`). Approve
    it, create the WPS file and mark it as paid exactly as for any other run. The ledger postings are
-   the same.
+   the same, including the gratuity provision of part-time and short temporary staff ([below](#part-time-and-temporary-work)).
 
 Checking the register returns `expected_run` with the month, draft ID and revision. With no draft, the ID
 and revision are null. Repeat that object on import. A new, deleted or edited draft requires a fresh

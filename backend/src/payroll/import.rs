@@ -221,6 +221,8 @@ pub async fn import_register(
     .await?;
     let locked = existing.as_ref().is_some_and(|(_, status, _)| status != "draft");
 
+    // Gratuity follows a part-time share and a short temporary contract as on a run made here (`new_line`).
+    let terms = super::provisions::Terms::load(&st, &ctx).await?;
     let max = Decimal::from(10_000_000);
     let mut lines = Vec::new();
     let mut rows_out = Vec::new();
@@ -369,6 +371,8 @@ pub async fn import_register(
                 start: f.to_string(),
                 end: t.to_string(),
                 employer_costs: r.employer_costs,
+                hours_ratio: terms.ratio(&x.data),
+                temporary: terms.temporary.contains(&x.id),
                 dims: x.data.dims.clone(),
                 ..Default::default()
             });

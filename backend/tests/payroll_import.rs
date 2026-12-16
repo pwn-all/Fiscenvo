@@ -216,3 +216,58 @@ async fn payroll_register_import() {
     let (status, _) = acct.call("PUT", &format!("{base}/payroll/import-presets"), Some(json!({ "presets": [] }))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+/// An imported register books the gratuity provision a run made here would (Executive Regulation Art. 30): Lina works
+/// 24 of 48 hours (basic 6,000, joined 1 January 2024), so November 2026 holds half the full-time 12,254.79: 6,127.40;
+/// Ravi's temporary contract of six months earns none.
+#[tokio::test]
+async fn an_imported_register_provides_for_part_time_and_temporary_staff() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pimp-pt-{run}@falcon.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/payroll/settings"),
+        Some(json!({ "employer_id": "330894", "routing_code": "203526101" })),
+    )
+    .await;
+    let mut lina = employee("Lina Haddad", "12345678901234", "AE070331234567890123456");
+    (lina["joining_date"], lina["basic"], lina["housing"], lina["transport"]) =
+        (json!("2024-01-01"), json!("6000"), json!("0"), json!("0"));
+    lina["hours_per_week"] = json!("24");
+    ceo.ok("POST", &format!("{base}/employees"), Some(lina)).await;
+    let mut ravi = employee("Ravi Kumar", "22345678901234", "9876543210987654");
+    (ravi["joining_date"], ravi["end_date"], ravi["basic"], ravi["housing"], ravi["transport"]) =
+        (json!("2026-06-01"), json!("2026-11-30"), json!("5000"), json!("0"), json!("0"));
+    let ravi = ceo.ok("POST", &format!("{base}/employees"), Some(ravi)).await;
+    let people = format!("{base}/people/{}", ravi["id"].as_str().unwrap());
+    let mut hr = ceo.ok("GET", &people, None).await;
+    (hr["contract_type"], hr["contract_end"]) = (json!("temporary"), json!("2026-11-30"));
+    ceo.ok("PUT", &people, Some(hr)).await;
+    let rows =
+        json!([{ "person_id": "12345678901234", "basic": "6000" }, { "person_id": "22345678901234", "basic": "5000" }]);
+    let imported =
+        ceo.ok("POST", &format!("{base}/payroll/import"), Some(json!({ "month": "2026-11", "rows": rows }))).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{}", imported["run"]["id"].as_str().unwrap())).await;
+    let tb = ceo
+        .ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30&to=2026-11-30&basis=accrual"), None)
+        .await;
+    assert_eq!(account(&tb, "2300").1, "6127.40", "{tb}");
+}
