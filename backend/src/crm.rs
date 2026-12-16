@@ -234,23 +234,44 @@ async fn load_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Deal>
 }
 
 async fn save_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: &DealData, new: bool) -> AppResult<()> {
-    let mut tx = ctx.begin(&st.db).await?;
-    let sealed = seal_doc(&ctx.dek, "crm_deals", id, data);
-    let done = if new {
-        sqlx::query("INSERT INTO crm_deals (id, company_id, data) VALUES ($1, $2, $3)")
-    } else {
-        sqlx::query(
-            "UPDATE crm_deals SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
-        )
+    if !new {
+        // An edit keeps the documents linked meanwhile (only `deal_document` links them).
+        return modify_deal(st, ctx, id, |d| {
+            let (quote_ids, invoice_ids) = (std::mem::take(&mut d.quote_ids), std::mem::take(&mut d.invoice_ids));
+            *d = DealData { quote_ids, invoice_ids, ..data.clone() };
+        })
+        .await;
     }
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO crm_deals (id, company_id, data) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "crm_deals", id, data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Changes the stored deal under its row lock: `f` gets the current data, never a copy read before a concurrent
+/// change, so a slow writer cannot save that change away.
+async fn modify_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid, f: impl FnOnce(&mut DealData)) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let sealed: Vec<u8> = sqlx::query_scalar(
+        "SELECT data FROM crm_deals WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    )
     .bind(id)
     .bind(ctx.id)
-    .bind(sealed)
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::not_found());
-    }
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let mut data: DealData = open_doc(&ctx.dek, "crm_deals", id, &sealed)?;
+    f(&mut data);
+    sqlx::query("UPDATE crm_deals SET data = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(seal_doc(&ctx.dek, "crm_deals", id, &data))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -748,7 +769,7 @@ async fn deal_document(
     Input(req): Input<DocumentIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut d = load_deal(&st, &ctx, id).await?.data;
+    let d = load_deal(&st, &ctx, id).await?.data;
     let customer = d.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
     let today = invoices::today();
     let input = InvoiceInput {
@@ -773,17 +794,16 @@ async fn deal_document(
             let q = sales::insert_quote(&st, &ctx, input).await?;
             let qid: Uuid =
                 q["id"].as_str().and_then(|x| x.parse().ok()).ok_or_else(|| AppError::internal("quote id"))?;
-            d.quote_ids.push(qid);
+            modify_deal(&st, &ctx, id, |d| d.quote_ids.push(qid)).await?;
             json!({ "kind": "quote", "id": qid })
         }
         "invoice" => {
             let (inv, _) = invoices::insert_draft(&st, &ctx, input, false).await?;
-            d.invoice_ids.push(inv.id);
+            modify_deal(&st, &ctx, id, |d| d.invoice_ids.push(inv.id)).await?;
             json!({ "kind": "invoice", "id": inv.id })
         }
         _ => return Err(AppError::field("kind", "invalid")),
     };
-    save_deal(&st, &ctx, id, &d, false).await?;
     ctx.audit(&st.db, "deal.document_created", json!({ "deal_id": id, "kind": req.kind })).await;
     Ok(Json(json!({ "deal": one_deal(&st, &ctx, id).await?, "document": document })))
 }

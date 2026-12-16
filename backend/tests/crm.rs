@@ -256,3 +256,110 @@ async fn pipeline_notes_tasks_and_roles() {
     let mine = ceo.ok("GET", &format!("{base}/trash"), None).await;
     assert!(mine.as_array().unwrap().iter().any(|t| t["id"] == ceo_note.as_str()), "the author's admin still sees it");
 }
+
+/// A company with one customer, its owner signed in: (database, owner, company id, customer id).
+async fn company_with_customer(url: String) -> (sqlx::PgPool, Browser, String, String) {
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let email = format!("crm-race-{run}@falcon.ae");
+    ceo.register("Aisha", &email, PW).await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (db, ceo, cid, customer)
+}
+
+/// A quote or invoice made from a deal while someone else edits the deal: the document is linked, and neither side
+/// saves its stale copy of the deal over the other's change.
+#[tokio::test]
+async fn deal_documents_and_concurrent_edits() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let (db, mut ceo, cid, customer) = company_with_customer(url).await;
+    let base = format!("/api/companies/{cid}");
+    let deal = ceo
+        .ok(
+            "POST",
+            &format!("{base}/crm/deals"),
+            Some(json!({ "title": "Store fit-out", "customer_id": customer, "value": "1000" })),
+        )
+        .await;
+    let deal_id = deal["id"].as_str().unwrap().to_string();
+    let path = format!("{base}/crm/deals/{deal_id}");
+    let document = format!("{path}/document");
+
+    // The quote waits on the company's quote numbering, its copy of the deal still open, while the deal is won.
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1::uuid FOR NO KEY UPDATE")
+        .bind(&cid)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (mut tab, at) = (ceo.clone(), document.clone());
+    let quoting = tokio::spawn(async move { tab.call("POST", &at, Some(json!({ "kind": "quote" }))).await });
+    common::wait_behind(&db, holder, 1).await;
+    ceo.ok("POST", &format!("{path}/stage"), Some(json!({ "stage": "won" }))).await;
+    hold.commit().await.unwrap();
+    assert_eq!(quoting.await.unwrap().0, StatusCode::OK);
+    let now = ceo.ok("GET", &path, None).await;
+    assert_eq!(now["stage_kind"], "won", "the quote does not reopen the deal");
+    assert_eq!(now["quote_ids"].as_array().unwrap().len(), 1);
+
+    // An invoice waits to be linked while an edit of the deal, read before the link, waits to be saved.
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    sqlx::query("SELECT 1 FROM crm_deals WHERE id = $1::uuid FOR UPDATE")
+        .bind(&deal_id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (mut tab, at) = (ceo.clone(), document.clone());
+    let invoicing = tokio::spawn(async move { tab.call("POST", &at, Some(json!({ "kind": "invoice" }))).await });
+    common::wait_behind(&db, holder, 1).await;
+    let edit = json!({ "title": "Store fit-out, phase 1", "customer_id": customer, "value": "1000", "stage": "won" });
+    let (mut tab, at) = (ceo.clone(), path.clone());
+    let editing = tokio::spawn(async move { tab.call("PUT", &at, Some(edit)).await });
+    common::wait_behind(&db, holder, 2).await;
+    hold.commit().await.unwrap();
+    assert_eq!(invoicing.await.unwrap().0, StatusCode::OK);
+    assert_eq!(editing.await.unwrap().0, StatusCode::OK);
+    let now = ceo.ok("GET", &path, None).await;
+    assert_eq!(
+        (
+            now["title"].as_str(),
+            now["invoice_ids"].as_array().unwrap().len(),
+            now["quote_ids"].as_array().unwrap().len()
+        ),
+        (Some("Store fit-out, phase 1"), 1, 1),
+        "the edit keeps the links made meanwhile"
+    );
+}

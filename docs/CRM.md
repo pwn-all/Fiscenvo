@@ -40,7 +40,8 @@ deals are not converted.
 
 A won deal with a customer can become a **quote** or a **draft invoice** in one step
 (`POST /crm/deals/:id/document`): one line with the deal title and value, linked back to the deal.
-Foreign-currency deals need an `exchange_rate` for the invoice. Nothing is issued or sent.
+Foreign-currency deals need an `exchange_rate` for the invoice. The document is linked under the deal's row lock,
+so an edit or a stage change made meanwhile is kept. Nothing is issued or sent.
 
 The board supports drag and drop and the keyboard: focus a card and use the arrow keys to move it to
 the next or previous stage (the arrows follow the reading direction, so in Arabic → moves backwards).
