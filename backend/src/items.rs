@@ -529,6 +529,16 @@ async fn check_rule_locations(st: &AppState, ctx: &CompanyCtx, list: &[ItemData]
 // Stock movements and valuation
 // ---------------------------------------------------------------------------
 
+/// The part of a receipt billed by one purchase. A single delivery can arrive
+/// before or after several invoices. Quantity and AED value belong to this link.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ReceiptBill {
+    pub expense_id: Uuid,
+    pub quantity: Decimal,
+    pub amount: Decimal,
+    pub part: usize,
+}
+
 /// A stored movement (encrypted in `stock_movements.data`). Sales are derived from invoices.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
@@ -544,6 +554,9 @@ pub struct MovementData {
     pub quantity: Decimal,
     /// AED per unit for opening stock and receipts. Adjustments use the current average.
     pub unit_cost: Option<Decimal>,
+    /// Allocated by the purchase order, never supplied by a movement request.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub receipt_bills: Vec<ReceiptBill>,
     /// The purchase this receipt came with (its cost was booked to cost of sales).
     pub expense_id: Option<Uuid>,
     pub reason: Option<String>,
@@ -565,6 +578,23 @@ pub struct MovementData {
 }
 
 impl MovementData {
+    /// Manual and earlier whole-receipt links keep their original valuation.
+    pub(crate) fn shares(&self) -> Vec<ReceiptBill> {
+        if let Some(expense_id) = self.expense_id {
+            return vec![ReceiptBill {
+                expense_id,
+                quantity: self.quantity,
+                amount: round2(self.quantity * self.unit_cost.unwrap_or_default()),
+                part: 0,
+            }];
+        }
+        self.receipt_bills.clone()
+    }
+
+    pub(crate) fn allocated(&self, expense_id: Uuid) -> Decimal {
+        self.shares().iter().filter(|b| b.expense_id == expense_id).map(|b| b.amount).sum()
+    }
+
     fn validate(&mut self) -> AppResult<()> {
         let mut e = Errors::default();
         if !MOVEMENT_KINDS.contains(&self.kind.as_str()) {
@@ -1311,7 +1341,7 @@ async fn valuations_with(
             location,
             source_id: m.id,
             reference: m.data.reason.clone().unwrap_or_default(),
-            expense_linked: m.data.expense_id.is_some(),
+            expense_linked: m.data.expense_id.is_some() || !m.data.receipt_bills.is_empty(),
             receipt: None,
             lots,
             dims: m.data.dims.clone(),
@@ -1471,36 +1501,37 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
 fn billed_receipts(
     item: &Item,
     val: &Valuation,
-    links: &HashMap<Uuid, Uuid>,
+    links: &HashMap<Uuid, Vec<ReceiptBill>>,
     bills: &HashMap<Uuid, StoredExpense>,
 ) -> Vec<(Option<Basis>, Posting)> {
     let mut out = Vec::new();
     for a in val.history.iter().filter(|a| a.kind == EventKind::Receipt) {
-        let amount = a.value - a.variance;
-        let Some(e) = links.get(&a.source_id).and_then(|id| bills.get(id)).filter(|e| !e.data.credit_note) else {
-            continue;
-        };
-        if amount <= Decimal::ZERO {
-            continue;
-        }
-        // Out of the bill's cost where it was booked: its first line's account and dimensions (B115).
-        let dims = e.data.parts().into_iter().next().map(|p| p.dims).unwrap_or_default();
-        for (basis, date) in clearing_dates(e, a.date) {
-            let account = e.data.cost_account();
-            out.push((
-                Some(basis),
-                Posting {
-                    date,
-                    source: "stock",
-                    source_id: Some(a.source_id),
-                    reference: e.data.document_number.clone().unwrap_or_default(),
-                    memo: format!("Stock received, billed: {}", item.data.name),
-                    lines: vec![
-                        PostLine::debit(acct::PAYABLES, amount),
-                        PostLine::credit(&account, amount).with_dims(&dims),
-                    ],
-                },
-            ));
+        let Some(shares) = links.get(&a.source_id) else { continue };
+        for share in shares {
+            let Some(e) = bills.get(&share.expense_id).filter(|e| !e.data.credit_note) else { continue };
+            let amount = share.amount;
+            if amount <= Decimal::ZERO {
+                continue;
+            }
+            // Out of the bill's cost where it was booked: its first line's account and dimensions (B115).
+            let dims = e.data.parts().into_iter().next().map(|p| p.dims).unwrap_or_default();
+            for (basis, date) in clearing_dates(e, a.date) {
+                let account = e.data.cost_account();
+                out.push((
+                    Some(basis),
+                    Posting {
+                        date,
+                        source: "stock",
+                        source_id: Some(a.source_id),
+                        reference: e.data.document_number.clone().unwrap_or_default(),
+                        memo: format!("Stock received, billed: {}", item.data.name),
+                        lines: vec![
+                            PostLine::debit(acct::PAYABLES, amount),
+                            PostLine::credit(&account, amount).with_dims(&dims),
+                        ],
+                    },
+                ));
+            }
         }
     }
     out
@@ -1530,8 +1561,13 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         .map(|p| (None, p))
         .collect();
     out.extend(crate::assembly::postings(st, ctx, &vals).await?);
-    let links: HashMap<Uuid, Uuid> = if vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked) {
-        load_movements(st, ctx).await?.into_iter().filter_map(|m| m.data.expense_id.map(|e| (m.id, e))).collect()
+    let links: HashMap<Uuid, Vec<ReceiptBill>> = if vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked) {
+        load_movements(st, ctx)
+            .await?
+            .into_iter()
+            .filter(|m| m.data.expense_id.is_some() || !m.data.receipt_bills.is_empty())
+            .map(|m| (m.id, m.data.shares()))
+            .collect()
     } else {
         HashMap::new()
     };
@@ -1645,6 +1681,7 @@ pub async fn checked_movement(
     mut m: MovementData,
 ) -> AppResult<MovementData> {
     ctx.require(Role::Accountant)?;
+    m.receipt_bills.clear();
     if !item.data.track_stock {
         return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
     }
@@ -1725,29 +1762,6 @@ pub async fn insert_movement(
         .execute(db)
         .await?;
     Ok(id)
-}
-
-/// Links goods receipts to the purchase that paid for them, so their cost moves from cost of sales
-/// into stock instead of being owed twice (see `postings`).
-pub async fn link_receipts(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid], expense_id: Uuid) -> AppResult<()> {
-    let rows = sqlx::query("SELECT id, data FROM stock_movements WHERE company_id = $1 AND id = ANY($2)")
-        .bind(ctx.id)
-        .bind(ids)
-        .fetch_all(&st.db)
-        .await?;
-    let mut tx = ctx.begin(&st.db).await?;
-    for r in &rows {
-        let id: Uuid = r.get("id");
-        let mut m: MovementData = open_doc(&ctx.dek, "stock_movements", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-        m.expense_id = Some(expense_id);
-        sqlx::query("UPDATE stock_movements SET data = $2 WHERE id = $1")
-            .bind(id)
-            .bind(seal_doc(&ctx.dek, "stock_movements", id, &m))
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

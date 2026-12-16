@@ -54,11 +54,11 @@ the order is billed (turned into a purchase).
     `allow_duplicate: true` after the user confirmed it;
   - the purchase and the billed mark are saved together (also when a supplier e-invoice bills the order):
     a second bill at the same moment gets `409 purchase_order_changed` and records nothing;
-  - the stock receipts are linked to the purchase: on the purchase's date its cost of the received goods
-    clears what the receipts left owed (Dr 2000 / Cr 5000), so stock is not paid for twice and the
-    receipts' own period never changes ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). Each bill clears the
-    receipts no bill cleared yet; goods that arrive after a bill billed them ahead are cleared by that bill;
-  - when the purchase waits for approval, the receipts are linked once it is approved.
+  - on each order line, delivery and bill quantities match in recording order. The stock links are saved in
+    the same transaction as the bill or receipt, including a bill received before delivery. Only the matched
+    units clear the receipt liability, once both documents have reached the books. An invoice awaiting approval
+    reserves its units and leaves the goods owed until approval ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)).
+    Earlier whole-receipt links stay as posted.
 - **Incoming e-invoices:** when a supplier e-invoice matches an open order, the conversion offers to bill
   that order (an invoice only: a supplier credit note bills no order, `422 purchase_order_id: invalid`). A match needs the same supplier (TRN, else name), the same currency, and a net amount within
   1% (at least 1.00) of what is still billable on it (received and not billed, or ordered and not billed when

@@ -1387,7 +1387,8 @@ A purchase order does not affect VAT or Corporate Tax until it is billed. Only d
 
 **Several bills.** A supplier may bill an order in parts. **Bill order** shows each line with what was ordered,
 received and billed, and what this bill charges (the supplier's quantities and prices; set a line to 0 when the bill
-does not cover it). The order is **Partly billed** until every line is billed, and still takes deliveries. When the
+does not cover it). If 100 units arrive and the first bill covers 40, the other 60 remain owed as unbilled stock.
+The order is **Partly billed** until every line is billed, and still takes deliveries. When the
 rest will not come, **Close order**. An order billed in full before its goods arrive still takes them; if some never
 come, **Close order** there too (ask the supplier for a credit note for them). Billed orders are final.
 

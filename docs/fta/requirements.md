@@ -141,7 +141,7 @@ Partly.
 | Company information (as Appendix 1) | Yes | Excise FAF company information, with the excise TRN |
 | Supplier file (name, GL/ID, location, offices, TIN/TRN, reverse charges) | Partly | Captured as in Appendix 1 (the profile's address, emirate and offices); the companion file is written for the VAT FAF only; reverse charge does not apply to excise |
 | Customer file (name, GL/ID, location, TIN/TRN) | Partly | Name and TRN; `Country` on exports |
-| Purchases: invoice no., permit no., date, line, amounts, excise in actual currency and AED | Yes | Excise purchase listing; a receipt linked to a foreign-currency purchase shows its currency, value and excise at the purchase's rate; others `XXX`/`0.00` (FAF.md excise open point 2) |
+| Purchases: invoice no., permit no., date, line, amounts, excise in actual currency and AED | Yes | Excise purchase listing by linked bill line and unbilled remainder. A receipt linked to a foreign-currency purchase shows its currency, value and excise at the purchase's rate; others `XXX`/`0.00` (FAF.md excise open point 2) |
 | Sales: invoice no., date, line, amounts, excise in actual currency and AED | Yes | Supply listing; `SupplyFCY` and `ExciseTaxFCY` at the document's rate |
 | Payments, general ledger | Yes | As for VAT; excise postings have `SourceType` `Excise` |
 | Product file: reference, description, excise tax code | Yes | `ProductCode`, `ProductDescription`, `TaxCode` (`T`, `D`, `S`, `P`) |

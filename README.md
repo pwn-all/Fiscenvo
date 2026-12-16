@@ -199,7 +199,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Purchase orders** emailed to suppliers, partial receipts into stock, and several bills per order, each checked
   line by line against what was ordered or received and the order's prices (two- or three-way matching with
   tolerances); a bill beyond them is held from payment until an admin releases it. Supplier e-invoices are matched
-  to open orders line by line. When the supplier invoices an order in full before delivery, its goods can still be
+  to open orders line by line. Each bill clears only the stock quantities it covers. When the supplier invoices an order in full before delivery, its goods can still be
   received as they arrive ([details](docs/PURCHASING.md)).
 - **Supplier portal**: one encrypted link per supplier to acknowledge or reject its orders, follow its bills
   and payments, read remittance advice and send its invoice (PDF or PINT AE XML) into your purchases inbox for

@@ -8,6 +8,106 @@ use serde_json::json;
 
 use crate::support::*;
 
+async fn stock_order(co: &mut Co, service: bool) -> String {
+    let orders = co.p("purchase-orders");
+    let items = co.p("items");
+    let u = &mut co.owner;
+    let item =
+        u.post(&items, json!({"name":"Part", "item_type":"G","unit_code":"H87","price":"25","track_stock":true})).await;
+    let mut lines = Vec::new();
+    if service {
+        lines.push(
+            json!({"description":"Consulting","quantity":"1","unit_code":"HUR","unit_price":"100","tax_category":"Z"}),
+        );
+    }
+    lines.push(json!({"item_id":item["id"],"description":"Part","quantity":"100","unit_code":"H87","unit_price":"10","tax_category":"Z"}));
+    let po=u.post(&orders,json!({"supplier":{"name":"Hardware Trading","trn":"100222333444003"},"issue_date":"2026-03-01","currency":"AED","lines":lines})).await;
+    let path = format!("{orders}/{}", id(&po));
+    u.post(&format!("{path}/mark-sent"), json!({})).await;
+    path
+}
+
+fn quantity(on: &str, q: &str) -> serde_json::Value {
+    json!({"date":on,"lines":[{"line":0,"quantity":q}]})
+}
+
+#[tokio::test]
+async fn stock_clears_only_the_units_on_each_bill() {
+    let Some(mut co) = Co::start("Ali", profile("Stock Trading LLC", "ستوك للتجارة", "100123456700003")).await
+    else {
+        return;
+    };
+    let order = stock_order(&mut co, false).await;
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let bill = format!("{order}/bill");
+    u.post(&format!("{order}/receive"), quantity("2026-03-02", "100")).await;
+    u.post(&bill, quantity("2026-03-03", "40")).await;
+    let partial = || Expect { unbilled: dec("600"), ..Default::default() };
+    let t = check_books(u, &base, "2026-03-03", "forty billed", partial()).await;
+    assert_eq!((t.get("1200"), t.get("5000"), t.get("2000")), (dec("1000"), dec("0"), dec("-1000")));
+    u.post(&bill, quantity("2026-04-04", "60")).await;
+    assert_eq!(tb(u, &base, "2026-03-31").await.get("5000"), dec("0"));
+    let t = check_books(u, &base, "2026-04-04", "all billed", Expect::default()).await;
+    assert_eq!((t.get("5000"), t.get("2000")), (dec("0"), dec("-1000")));
+}
+
+#[tokio::test]
+async fn two_bills_ahead_of_stock_clear_their_own_receipt_shares() {
+    let Some(mut co) = Co::start("Leila", profile("Early Trading LLC", "إيرلي للتجارة", "100123456700003")).await
+    else {
+        return;
+    };
+    let order = stock_order(&mut co, false).await;
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let bill = format!("{order}/bill");
+    let receive = format!("{order}/receive");
+    u.post(&bill, quantity("2026-03-02", "20")).await;
+    u.post(&bill, quantity("2026-03-03", "30")).await;
+    u.post(&receive, quantity("2026-03-04", "10")).await;
+    assert_eq!(tb(u, &base, "2026-03-04").await.get("5000"), dec("400"));
+    u.post(&receive, quantity("2026-03-05", "90")).await;
+    let t =
+        check_books(u, &base, "2026-03-05", "half billed", Expect { unbilled: dec("500"), ..Default::default() }).await;
+    assert_eq!((t.get("5000"), t.get("2000")), (dec("0"), dec("-1000")));
+    u.post(&bill, quantity("2026-03-06", "50")).await;
+    check_books(u, &base, "2026-03-06", "all billed", Expect::default()).await;
+}
+
+#[tokio::test]
+async fn stock_links_commit_with_the_matching_document() {
+    let Some(mut co) = Co::start("Amin", profile("Parts LLC", "قطع للتجارة", "100123456700003")).await else {
+        return;
+    };
+    for ahead in [false, true] {
+        let order = stock_order(&mut co, false).await;
+        let u = &mut co.owner;
+        let mut bill = quantity("2026-03-04", "100");
+        bill["document_number"] = json!(if ahead { "B-2" } else { "B-1" });
+        let receive = quantity("2026-03-03", "100");
+        if ahead {
+            u.post(&format!("{order}/bill"), bill.clone()).await;
+        }
+        let po = u.post(&format!("{order}/receive"), receive).await;
+        if !ahead {
+            u.post(&format!("{order}/bill"), bill).await;
+        }
+        // PostgreSQL records the writing transaction on each row. Neither row
+        // should become visible while the other is waiting for a second commit.
+        let together: bool = sqlx::query_scalar(
+            "SELECT m.xmin=p.xmin FROM stock_movements m JOIN purchase_orders p
+            ON p.company_id=m.company_id WHERE p.id=$1::uuid AND m.id=$2::uuid",
+        )
+        .bind(id(&po))
+        .bind(po["receipts"][0]["movements"][0].as_str().unwrap())
+        .fetch_one(&co.db)
+        .await
+        .unwrap();
+        assert!(together, "the receipt link and order must commit together, billed ahead={ahead}");
+    }
+}
+
 #[tokio::test]
 async fn order_billed_in_parts_with_matching_and_approvals() {
     let Some(mut co) =

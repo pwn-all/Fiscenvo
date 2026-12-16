@@ -215,7 +215,9 @@ formula; the Inventory account always equals the valuation):
 Every posting balances and takes its side of 1200 from the sign of the change; the 1200 balance equals
 the stock valuation (unit-tested). A receipt's own posting never changes when it is billed later, so a
 receipt in one period and its bill in the next leave no negative cost of sales behind: the goods are
-owed in between. A pending, rejected or deleted purchase leaves the receipt owed. Goods paid for before
+owed in between. A bill covering 40 of 100 received units clears the cost of 40 units. Later bills can clear the
+rest. Each receipt's last share takes its remaining fils (IAS 2 paragraphs 10–11 and 34, Cabinet Decision 74/2023
+Art. 2 on inventory and transaction records). A pending, rejected or deleted purchase leaves the receipt owed. Goods paid for before
 they arrive are reclassified on arrival: a purchase booked in a filed VAT period is settled in the
 receipt's open period, and the filed period never changes. Linking a receipt to a purchase is refused
 (`409 period_locked`) when that settlement would still fall in a filed period (a receipt dated before

@@ -734,8 +734,12 @@ async fn stock_eliminations(
             continue;
         }
         let c = CompanyCtx::load(st, auth.clone(), buyer.id).await?;
-        let links: HashMap<_, _> =
-            items::load_movements(st, &c).await?.into_iter().filter_map(|m| Some((m.id, m.data.expense_id?))).collect();
+        let mut links = HashMap::new();
+        for m in items::load_movements(st, &c).await? {
+            for b in m.data.shares() {
+                *links.entry((m.id, b.expense_id)).or_insert(Decimal::ZERO) += b.amount;
+            }
+        }
         if links.is_empty() {
             continue;
         }
@@ -756,8 +760,8 @@ async fn stock_eliminations(
             let receipts: Decimal = vals
                 .values()
                 .flat_map(|v| &v.history)
-                .filter(|a| links.get(&a.source_id) == Some(&e.id) && a.kind == EventKind::Receipt)
-                .map(|a| a.value - a.variance)
+                .filter(|a| a.kind == EventKind::Receipt)
+                .filter_map(|a| links.get(&(a.source_id, e.id)))
                 .sum();
             // A part received traces its share; the rest is on its way, out of the group's profit and stock (the
             // elimination keeps the seller's cost of it as a difference) until its own receipt.
@@ -785,8 +789,9 @@ async fn stock_eliminations(
                 let val = &vals[id];
                 let mut held = Decimal::ZERO;
                 for a in &val.history {
-                    if a.kind == EventKind::Receipt && links.get(&a.source_id) == Some(&e.id) {
-                        let price = a.value - a.variance;
+                    if a.kind == EventKind::Receipt
+                        && let Some(&price) = links.get(&(a.source_id, e.id))
+                    {
                         remaining -= price;
                         let part =
                             if remaining.is_zero() { unallocated } else { crate::calc::round2(cost * price / net) };

@@ -445,8 +445,8 @@ async fn allocated(st: &AppState, ctx: &CompanyCtx, expense: Uuid, except: Optio
         .filter(|l| l.status == "posted" && l.doc.expense_id == expense && Some(l.id) != except)
         .map(|l| l.doc.amount)
         .sum();
-    for m in items::load_movements(st, ctx).await?.iter().filter(|m| m.data.expense_id == Some(expense)) {
-        sum += round2(m.data.quantity * m.data.unit_cost.unwrap_or_default());
+    for m in items::load_movements(st, ctx).await? {
+        sum += m.data.allocated(expense);
     }
     Ok(sum)
 }
@@ -822,12 +822,7 @@ async fn landed_expenses(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
             .iter()
             .filter(|l| l.status == "posted" && l.doc.expense_id == e.id)
             .map(|l| l.doc.amount)
-            .chain(
-                movements
-                    .iter()
-                    .filter(|m| m.data.expense_id == Some(e.id))
-                    .map(|m| round2(m.data.quantity * m.data.unit_cost.unwrap_or_default())),
-            )
+            .chain(movements.iter().map(|m| m.data.allocated(e.id)))
             .sum();
         out.push(json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
                          "document_number": e.data.document_number, "description": e.data.description,

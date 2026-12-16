@@ -8,7 +8,7 @@
 //! Expense approvals (off by default): when on, expenses entered by accountants, and by admins above
 //! a threshold, wait for an admin or the owner. Until approved they stay out of the VAT return, the
 //! ledger, Corporate Tax and dashboards (`expenses::load_range` returns approved expenses only).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -209,8 +209,7 @@ pub struct Receipt {
     pub movements: Vec<Uuid>,
     pub by: String,
     pub at: String,
-    /// The bill whose purchase clears what these receipts left owed (`link_stock`): the first bill recorded after
-    /// them, or the latest one when they arrive after a bill.
+    /// Earlier whole-receipt link. New bills allocate units on each stock movement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expense_id: Option<Uuid>,
 }
@@ -1070,9 +1069,6 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     for (_, item, m) in &checked {
         movements.push(items::insert_movement(&mut tx, ctx, item.id, m).await?);
     }
-    // Goods billed ahead of their arrival are cleared by the latest bill; the others by the next bill (`claim_bill`).
-    let ahead = po.doc.input.lines.iter().any(|l| l.billed > l.received);
-    let bill = po.expense_id.filter(|_| ahead);
     for r in &wanted {
         po.doc.input.lines[r.line].received += r.quantity;
     }
@@ -1082,17 +1078,12 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
         movements: movements.clone(),
         by: ctx.auth.name.clone(),
         at: now(),
-        expense_id: bill,
+        expense_id: None,
     });
     po.status = po.doc.progress().into();
     save_in(&mut tx, ctx, &mut po).await?;
+    link_stock(&mut tx, ctx, &po, None).await?;
     tx.commit().await?;
-    if let Some(eid) = bill.filter(|_| !movements.is_empty()) {
-        // In the books already: its purchase clears them now (one waiting for approval does once approved).
-        if expenses::load_one(st, ctx, eid).await.is_ok_and(|e| e.approval.is_none()) {
-            items::link_receipts(st, ctx, &movements, eid).await?;
-        }
-    }
     for (mid, (_, item, m)) in movements.iter().zip(&checked) {
         ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": mid, "kind": m.kind }))
             .await;
@@ -1267,14 +1258,14 @@ pub async fn bill_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: BillIn) -> 
     let held = claim_bill(&mut tx, ctx, &mut po, &expense, lines, &[], &matching).await?;
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;
-    billed(st, ctx, &po, &expense, held).await?;
+    billed(st, ctx, &po, &expense, held).await;
     Ok((po, expense))
 }
 
 /// Records on the order what `expense` bills of it (`bill`; `unordered`: the amounts of a supplier invoice's lines
 /// that are on no order line), in the transaction that records the expense: an order billed meanwhile (`409
-/// purchase_order_changed`) rolls the expense back, so no quantity is billed twice. Stock receipts not cleared by a
-/// bill yet are cleared by this one. A bill beyond the matching tolerances is held from payment batches until an admin
+/// purchase_order_changed`) rolls the expense back, so no quantity is billed twice. Only this bill's share of each received
+/// line is linked. A bill beyond the matching tolerances is held from payment batches until an admin
 /// approves it (an approval request of kind `bill`): returns whether it is held.
 pub async fn claim_bill(
     db: &mut sqlx::PgConnection,
@@ -1292,9 +1283,6 @@ pub async fn claim_bill(
     for b in &bill {
         po.doc.input.lines[b.line].billed += b.quantity;
     }
-    for r in po.doc.receipts.iter_mut().filter(|r| r.expense_id.is_none()) {
-        r.expense_id = Some(expense.id);
-    }
     po.doc.bills.push(PoBill {
         expense_id: expense.id,
         date: expense.data.date.clone(),
@@ -1307,6 +1295,7 @@ pub async fn claim_bill(
     po.status = po.doc.progress().into();
     po.expense_id = Some(expense.id);
     save_in(db, ctx, po).await?;
+    link_stock(db, ctx, po, Some(expense.id)).await?;
     if found.is_empty() {
         return Ok(false);
     }
@@ -1322,32 +1311,126 @@ pub async fn claim_bill(
     Ok(true)
 }
 
-/// Once the bill is committed: the stock receipts it clears move onto the purchase once the purchase is in the books
-/// (now, or when approved); approvers hear of a bill held by its matching.
-pub async fn billed(st: &AppState, ctx: &CompanyCtx, po: &Po, expense: &StoredExpense, held: bool) -> AppResult<()> {
-    if expense.approval.is_none() {
-        link_stock(st, ctx, po, expense.id).await?;
-    }
+/// Notify approvers after committing a bill held by its matching.
+pub async fn billed(st: &AppState, ctx: &CompanyCtx, po: &Po, expense: &StoredExpense, held: bool) {
     let details = json!({ "purchase_order_id": po.id, "expense_id": expense.id, "held": held });
     ctx.audit(&st.db, "purchase_order.billed", details).await;
     if held {
         let label = format!("{} · {}", po.number, po.doc.input.supplier.name);
         crate::approvals::notify_submitted(st, ctx, "bill", &label, expense.data.totals().total_aed).await;
     }
-    Ok(())
 }
 
-/// The stock receipts a bill clears (an order billed before several bills: all of them).
-async fn link_stock(st: &AppState, ctx: &CompanyCtx, po: &Po, expense_id: Uuid) -> AppResult<()> {
-    let old = po.doc.bills.is_empty();
-    let ids: Vec<Uuid> = po
-        .doc
-        .receipts
-        .iter()
-        .filter(|r| old || r.expense_id == Some(expense_id))
-        .flat_map(|r| r.movements.iter().copied())
-        .collect();
-    if ids.is_empty() { Ok(()) } else { items::link_receipts(st, ctx, &ids, expense_id).await }
+/// Order quantities are consumed in recording order on each side. The same
+/// intersection is found whether the delivery or the invoice arrived first.
+/// Cumulative rounding assigns every fils of a receipt exactly once.
+fn receipt_shares(
+    queue: &mut VecDeque<(Uuid, usize, Decimal)>,
+    quantity: Decimal,
+    unit_cost: Decimal,
+) -> Vec<items::ReceiptBill> {
+    let (mut used, mut cost) = (Decimal::ZERO, Decimal::ZERO);
+    let mut out = Vec::new();
+    while used < quantity {
+        let Some((id, part, remaining)) = queue.front_mut() else { break };
+        let take = (*remaining).min(quantity - used);
+        used += take;
+        let through = round2(used * unit_cost);
+        out.push(items::ReceiptBill { expense_id: *id, part: *part, quantity: take, amount: through - cost });
+        cost = through;
+        *remaining -= take;
+        if remaining.is_zero() {
+            queue.pop_front();
+        }
+    }
+    out
+}
+
+/// Save new allocations inside the order transaction. A pending bill reserves
+/// its units but clears no cost until it enters the books (items::postings).
+/// With no bill specified only the just-received movements need updating.
+async fn link_stock(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po, bill: Option<Uuid>) -> AppResult<()> {
+    let mut queues = vec![VecDeque::new(); po.doc.input.lines.len()];
+    for b in &po.doc.bills {
+        for (part, line) in b.lines.iter().enumerate() {
+            if line.quantity > Decimal::ZERO {
+                queues[line.line].push_back((b.expense_id, part, line.quantity));
+            }
+        }
+    }
+    if po.doc.bills.is_empty()
+        && let Some(id) = po.expense_id
+    {
+        // Older orders with just one bill predate the per-line invoice list.
+        for (i, l) in po.doc.input.lines.iter().enumerate() {
+            if l.billed > Decimal::ZERO {
+                queues[i].push_back((id, 0, l.billed));
+            }
+        }
+    }
+    let receipts = &po.doc.receipts;
+    let first = if bill.is_some() { 0 } else { receipts.len().saturating_sub(1) };
+    let ids: Vec<_> = receipts[first..].iter().flat_map(|r| r.movements.iter().copied()).collect();
+    if ids.is_empty() || queues.iter().all(VecDeque::is_empty) {
+        return Ok(());
+    }
+    let rows = sqlx::query(
+        "SELECT id, item_id, data FROM stock_movements WHERE company_id=$1 AND id=ANY($2) ORDER BY id FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(&ids)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut stock = BTreeMap::new();
+    for row in rows {
+        let id: Uuid = row.get("id");
+        let data: items::MovementData = open_doc(&ctx.dek, "stock_movements", id, &row.get::<Vec<u8>, _>("data"))?;
+        stock.insert(id, (row.get::<Uuid, _>("item_id"), data));
+    }
+    let changed = || AppError::conflict("purchase_order_changed", "The stock receipt no longer matches this order");
+    for (i, receipt) in receipts.iter().enumerate() {
+        // Only tracked lines have movements, in the order received. Use the
+        // item and position together, including repeated items at different prices.
+        let mut moves = receipt.movements.iter().peekable();
+        for r in &receipt.lines {
+            let item = po.doc.input.lines[r.line].item_id;
+            let movement = moves.peek().and_then(|id| stock.get(*id)).filter(|(id, _)| Some(*id) == item);
+            let unit_cost = movement.and_then(|(_, m)| m.unit_cost).unwrap_or_default();
+            let shares = receipt_shares(&mut queues[r.line], r.quantity, unit_cost);
+            if movement.is_none() {
+                continue;
+            }
+            let mid = *moves.next().expect("checked above");
+            let (_, mut m) = stock.remove(&mid).ok_or_else(changed)?;
+            if m.quantity != r.quantity || m.kind != "receipt" {
+                return Err(changed());
+            }
+            // A whole-receipt link posted in an earlier version stays intact.
+            if m.expense_id.is_some() {
+                continue;
+            }
+            let before = m.receipt_bills.len();
+            for share in shares {
+                if bill.is_none_or(|id| id == share.expense_id)
+                    && !m.receipt_bills.iter().any(|b| b.expense_id == share.expense_id)
+                {
+                    m.receipt_bills.push(share);
+                }
+            }
+            if before != m.receipt_bills.len() {
+                sqlx::query("UPDATE stock_movements SET data=$3 WHERE id=$1 AND company_id=$2")
+                    .bind(mid)
+                    .bind(ctx.id)
+                    .bind(seal_doc(&ctx.dek, "stock_movements", mid, &m))
+                    .execute(&mut *db)
+                    .await?;
+            }
+        }
+        if i >= first && moves.next().is_some() {
+            return Err(changed());
+        }
+    }
+    Ok(())
 }
 
 /// The order with the approval state of each bill held by its matching (`hold`: pending, approved or rejected).
@@ -1710,6 +1793,25 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
     if let Some(o) = &original {
         expenses::reverse_tx(st, ctx, &mut tx, o, o.updated_at, Some(id)).await?;
     }
+    if approve {
+        // Purchases already pending when per-line allocation was introduced
+        // still need their stock links made on approval.
+        let rows = sqlx::query(
+            "SELECT id, number, status, expense_id, data, created_at, updated_at
+            FROM purchase_orders WHERE company_id=$1 AND expense_id IS NOT NULL",
+        )
+        .bind(ctx.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in &rows {
+            let po = decode(ctx, row)?;
+            if po.doc.bills.is_empty() && po.expense_id == Some(id)
+                || po.doc.receipts.iter().any(|r| r.expense_id == Some(id))
+            {
+                link_stock(&mut tx, ctx, &po, Some(id)).await?;
+            }
+        }
+    }
     tx.commit().await?;
     if let Some(o) = &original {
         ctx.audit(&st.db, "expense.reversed", json!({ "expense_id": o.id, "replaced_by": id })).await;
@@ -1722,12 +1824,6 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
     }
     e.approval = approval;
     e.decision = Some(json!(decision));
-    if approve {
-        let bills = |p: &&Po| p.expense_id == Some(id) || p.doc.bills.iter().any(|b| b.expense_id == id);
-        for po in load_all(st, ctx).await?.iter().filter(bills) {
-            link_stock(st, ctx, po, id).await?;
-        }
-    }
     notify_decided(st, ctx, &e, approve, comment.as_deref()).await;
     expenses::to_json_for(st, ctx, &e).await
 }

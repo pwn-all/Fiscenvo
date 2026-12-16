@@ -1529,7 +1529,7 @@ async fn convert(
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;
     if let Some(po) = &po {
-        crate::purchasing::billed(st, ctx, po, &expense, held).await?;
+        crate::purchasing::billed(st, ctx, po, &expense, held).await;
     }
     let overridden = confirm.map(|_| blocked).filter(|b| !b.is_empty());
     let details =

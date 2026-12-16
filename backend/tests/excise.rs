@@ -1045,6 +1045,31 @@ async fn content_minimum_price_and_the_audit_file() {
         content.contains(&format!("Quantity -10 · balance 90 · {}", first["number"].as_str().unwrap())),
         "our number stays in the details"
     );
+    // A single delivery can appear on two different supplier invoices. Its value appears only once in the footer.
+    let po=ceo.ok("POST",&format!("{base}/purchase-orders"),Some(json!({
+        "supplier":{"name":"Device Trading","trn":"100222333444003"},"issue_date":"2026-10-01","currency":"AED",
+        "lines":[{"item_id":device,"description":"Pod device","quantity":"10","unit_code":"H87","unit_price":"100","tax_category":"S"}]
+    }))).await;
+    let order = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{order}/mark-sent"), None).await;
+    ceo.ok(
+        "POST",
+        &format!("{order}/receive"),
+        Some(json!({"date":"2026-10-02","lines":[{"line":0,"quantity":"10"}]})),
+    )
+    .await;
+    for (number, qty) in [("P-A", "4"), ("P-B", "6")] {
+        ceo.ok(
+            "POST",
+            &format!("{order}/bill"),
+            Some(json!({"date":"2026-10-03","document_number":number,"lines":[{"line":0,"quantity":qty}]})),
+        )
+        .await;
+    }
+    let split = ceo.ok("GET", &format!("{base}/faf/excise?from=2026-10-01&to=2026-10-31"), None).await;
+    let rows = split["content"].as_str().unwrap();
+    assert!(rows.contains(",P-A,,1,Pod device,400.00,") && rows.contains(",P-B,,1,Pod device,600.00,"), "{rows}");
+    assert!(rows.contains("PurcDataEnd,1000.00,0.00,2"));
     assert!(content.contains(",SVC-77,IMP-55,1,Pod device,3672.50,500.00,T,USD,1000.00,136.15\r\n"), "{content}");
     // September: the second release has no FTA reference yet; the file still generates, with a warning.
     let sep_faf = format!("{base}/faf/excise?from=2026-09-01&to=2026-09-30");

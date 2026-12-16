@@ -58,7 +58,8 @@ removed.
 buyer sells them on. When the buyer receives them into stock with a receipt linked to its purchase of the seller's
 invoice (same document number, receipts up to the purchase's net amount), the report puts the seller's cost of sales
 back and takes the margin still held in the buyer's stock out of inventory and profit; a purchase received in part
-traces each receipt's share of the seller's cost, and what is not received yet stays out of the group's profit and
+traces each receipt's share of the seller's cost. A receipt split between invoices contributes only its share to
+each invoice's elimination (IFRS 10 B86). Goods awaiting receipt stay out of the group's profit and
 stock (goods on their way, among the elimination differences) until its receipt. Each sale or delivery by the buyer outside the group releases its weighted-average share of that
 margin. Example (scenario test
 `intercompany_margin_follows_the_billed_receipt_until_resale`): goods costing AED 80 sold to the other member for
