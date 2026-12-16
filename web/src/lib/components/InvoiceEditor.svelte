@@ -384,10 +384,11 @@
 	const supplied = $derived(inv.supply_date || inv.issue_date);
 	const rcMissing = (l: Line) =>
 		l.tax_category === 'AE' &&
-		l.rc_goods_type !== 'DL8.48.8.3' &&
-		!(buyer?.rc_declarations ?? []).some((d) => d.goods_types.includes(l.rc_goods_type ?? '') && d.received_on <= supplied && (!d.valid_until || supplied <= d.valid_until));
+		(l.rc_goods_type === 'DL8.48.8.3'
+			? !inv.rc_declared_on || inv.rc_declared_on >= supplied
+			: !(buyer?.rc_declarations ?? []).some((d) => d.goods_types.includes(l.rc_goods_type ?? '') && d.received_on < supplied && (!d.valid_until || supplied <= d.valid_until)));
 	const scrap = $derived(inv.lines.some((l) => l.tax_category === 'AE' && l.rc_goods_type === 'DL8.48.8.3'));
-	const unverified = $derived(inv.lines.some((l) => l.tax_category === 'AE') && !(buyer?.trn_verified_on && buyer.trn_verified_on <= supplied));
+	const unverified = $derived(inv.lines.some((l) => l.tax_category === 'AE') && !(buyer?.trn_verified_on && buyer.trn_verified_on < supplied));
 	const exporting = $derived(!selfBilled && (flags[7] || (!!buyer && buyer.address.country !== 'AE')));
 	const generalFlags = $derived(
 		TX_FLAGS.map((f, i) => ({ f, i })).filter(({ i }) => (selfBilled ? i === 3 || i === 4 : i !== MARGIN && i !== AGENT && i !== DEEMED))

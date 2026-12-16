@@ -373,11 +373,11 @@ async fn domestic_reverse_charge_needs_declarations() {
                                   { "goods_types": ["DL8.48.8.2"], "received_on": "2026-01-20", "valid_until": "2026-12-31" }]);
     c.as_object_mut().unwrap().remove("updated_at");
     owner.ok("PUT", &path, Some(c)).await;
-    // Received the same day as the supply: issued.
-    body["rc_declared_on"] = json!("2026-02-01");
+    // Received before the date of supply.
+    body["rc_declared_on"] = json!("2026-01-31");
     owner.ok("PUT", &format!("{base}/invoices/{scrap}"), Some(body)).await;
     owner.ok("POST", &format!("{base}/invoices/{scrap}/issue"), None).await;
-    // Electronics: covered from 20 January, not on the 15th; a gold declaration does not cover them.
+    // Electronics: covered after 20 January, not on the 15th; a gold declaration does not cover them.
     let phones = |date: &str| invoice(&buyer, date, json!([rc("DL8.48.8.2")]));
     let early = id(&owner.ok("POST", &format!("{base}/invoices"), Some(phones("2026-01-15"))).await);
     let res = owner.call("POST", &format!("{base}/invoices/{early}/issue"), None).await;
@@ -911,4 +911,34 @@ async fn credit_cannot_mix_principals() {
     b.ok("PUT", &path, Some(note)).await;
     let err = b.call("POST", &format!("{path}/issue"), None).await;
     assert_eq!(field(&err, "credit_note.references.0.invoice_id").as_deref(), Some("invalid"));
+}
+
+#[tokio::test]
+async fn reverse_charge_evidence_must_predate_supply_and_match_the_registration() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(
+        &mut b,
+        &base,
+        json!({"trn_verified_on":"2026-02-01",
+        "rc_declarations":[{"goods_types":["DL8.48.8.1"],"received_on":"2026-02-01"}]}),
+    )
+    .await;
+    let mut goods = line("Scrap", "G", "10000", "AE");
+    goods["rc_goods_type"] = json!("DL8.48.8.3");
+    goods["hs_code"] = json!("740400");
+    goods["gtin"] = json!("04012345123456");
+    let mut sale = invoice(&buyer, "2026-02-02", json!([goods]));
+    sale["supply_date"] = json!("2026-02-01");
+    sale["rc_declared_on"] = json!("2026-02-01");
+    let note = id(&b.ok("POST", &format!("{base}/invoices"), Some(sale)).await);
+    let res = b.call("POST", &format!("{base}/invoices/{note}/issue"), None).await;
+    assert_eq!(field(&res, "lines.0.tax_category").as_deref(), Some("rc_conditions_unmet"));
+    assert_eq!(field(&res, "customer.trn_verified_on").as_deref(), Some("required"));
+    let path = format!("{base}/customers/{buyer}");
+    let mut c = b.ok("GET", &path, None).await;
+    c["trn"] = json!("100888666700003");
+    let new = b.ok("PUT", &path, Some(c)).await;
+    assert_eq!(new["tin"], "1008886667");
+    assert!(new["trn_verified_on"].is_null());
+    assert!(new["rc_declarations"].as_array().is_none_or(Vec::is_empty));
 }

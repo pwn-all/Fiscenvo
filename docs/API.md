@@ -941,10 +941,11 @@ invoices a final invoice references), `prepaid` (what was paid when it was issue
 `totals` adds `allowance_total`, `charge_total`, `adjustments: [{ amount, base }]`, `on_behalf`, `on_behalf_aed`;
 the invoice list's summaries `raised_by_buyer`.
 
-Issuing a domestic reverse-charge (`AE`) line needs the buyer's declarations covering its goods on or before the date of
+Issuing a domestic reverse-charge (`AE`) line needs the buyer's declarations covering its goods before the date of
 supply (metal scrap: `rc_declared_on`) and its TRN verified by then: `422 lines.N.tax_category: rc_conditions_unmet`,
 `customer.trn_verified_on: required`, unless the company's tax setting `rc_declarations` is `warn`. A supply by or to a
-party in a designated zone sets transaction flag 1 on issue.
+party in a designated zone sets transaction flag 1 on issue. Changing an existing customer TRN clears registration
+verification, the linked evidence reference and declarations, and updates a TIN derived from the old TRN.
 
 Issuing also refuses a summary, deemed-supply or margin-scheme document that is wholly exempt or out of scope
 (`422 transaction_flags: not_for_out_of_scope`, ibr-157-ae), a buyer on a predefined endpoint identified only by a

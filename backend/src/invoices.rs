@@ -3168,7 +3168,7 @@ async fn rc_refused(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()
 }
 
 /// What a reverse-charge supply supplied on `date` still lacks to be one (docs/TAX-FILING.md "Domestic reverse
-/// charge"), as field errors: the buyer's written declarations received on or before the date of supply (metal scrap:
+/// charge"), as field errors: the buyer's written declarations received before the date of supply (metal scrap:
 /// those of this supply, VATP047) and its registration verified by then with the FTA's tool (Cabinet Decisions
 /// 127/2024 and 153/2025 Art. 2(3)). A note changes no supply: nothing.
 pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>) -> Vec<(String, &'static str)> {
@@ -3179,15 +3179,15 @@ pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>
     let current =
         current.filter(|c| buyer.is_some_and(|b| b.id == c.id && b.data.trn.is_some() && b.data.trn == c.data.trn));
     let evidence = || buyer.into_iter().chain(current).map(|c| &c.data);
-    let by = |d: Option<&str>| d.and_then(v::parse_date).is_some_and(|d| d <= date);
+    let before = |d: Option<&str>| d.and_then(v::parse_date).is_some_and(|d| d < date);
     let mut out: Vec<(String, &'static str)> = reverse()
         .filter(|(_, l)| match l.rc_goods_type.as_deref().unwrap_or_default() {
-            RC_SCRAP => !by(doc.input.rc_declared_on.as_deref()),
+            RC_SCRAP => !before(doc.input.rc_declared_on.as_deref()),
             goods => !evidence().any(|b| b.rc_declarations.iter().any(|d| d.covers(goods, date))),
         })
         .map(|(i, _)| (format!("lines.{i}.tax_category"), "rc_conditions_unmet"))
         .collect();
-    if !evidence().any(|b| by(b.trn_verified_on.as_deref())) {
+    if !evidence().any(|b| before(b.trn_verified_on.as_deref())) {
         out.push(("customer.trn_verified_on".into(), "required"));
     }
     out

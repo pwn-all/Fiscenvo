@@ -1994,7 +1994,8 @@ them or uses them in production are reverse charged: you show no VAT, report the
 the VAT. This only applies when, before the date of supply, the buyer gave you its written declarations and you checked
 its TRN with the FTA's TRN verification tool. On the customer, under **VAT rules**, record **Tax registration number
 verified on** and the **Reverse charge declarations received** (the goods, the date, until when); attach the signed
-copies to the customer in Files. Metal scrap is declared for each supply: the invoice asks for the date its declarations
+copies to the customer in Files. The dates must be earlier than the supply day. When you change a customer’s
+TRN, save it and record fresh verification and declarations for that registration. Metal scrap is declared for each supply: the invoice asks for the date its declarations
 were received. Without them Fiscenvo refuses to issue the line (charge 5% instead), unless **Settings → Tax → Reverse
 charge sales without declarations** is set to flag them in the VAT return. Record the declarations you give your own
 suppliers on the supplier.

@@ -628,11 +628,11 @@ otherwise the supply is standard rated and reported in box 1 (Art. 2(4); VATP047
 
 Metal scrap is declared for **each supply** (VATP047): the invoice records the day its declarations were received
 (`rc_declared_on`); a customer declaration naming metal scrap is refused (`per_supply`). Issuing an `AE` line whose
-goods no declaration dated on or before the date of supply covers, or without a verification by then, is refused
+goods no declaration dated before the date of supply covers, or without a verification by then, is refused
 (`422 lines.N.tax_category: rc_conditions_unmet`, `customer.trn_verified_on: required`), unless the company chose to
 be warned instead (*Settings → Tax*, `rc_declarations: warn`): the return then flags it
 (`domestic_reverse_charge_conditions`). The issued invoice keeps the buyer's declarations as they were when it was
-issued. For missing evidence the live check also consults the same customer with the same TRN. Recording
+issued. For missing evidence the live check also consults the same customer with the same TRN. Changing a registered customer's TRN clears its verification and declarations. Recording
 a declaration later can clear the flag when its actual receipt, validity, goods and verification cover the supply.
 Scrap still needs the individual supply's declaration. Filed snapshots stay unchanged. The declarations the company **gives** its own suppliers are kept on the supplier (`rc_declarations_given`,
 Decree-Law Art. 78(1)(j)); all of them are in the customers export and the backup.
