@@ -703,7 +703,9 @@ if unapplied. A return also removes the original cost of the units coming back. 
 bought for AED 42,000 and sold for AED 52,500, a discount of AED 2,100 reverses AED 100 of the AED 500 VAT.
 
 The **stock book** Art. 29(6)(a) asks for is the register `margin`: every good bought for the scheme with its cost and
-its sale, or on hand, and the sales typed without a link. For goods bought from a person who is not registered, the
+its sale, or on hand, and the sales typed without a link. A combined sale shares its proceeds, VAT and
+incidental costs among the goods in proportion to the allocated purchase costs. Each purchase appears
+once per sale, even when it supplies several lines. Only sales up to the report end date count. For goods bought from a person who is not registered, the
 purchase invoice Art. 29(6)(b) has the buyer issue (its name, address and TRN, the seller's name and address, the date,
 the goods, the consideration and the seller's signature) is printed from the purchase
 (`GET /expenses/:id/margin-purchase-invoice`).

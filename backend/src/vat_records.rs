@@ -897,60 +897,88 @@ async fn register(
 async fn margin_book(st: &AppState, ctx: &CompanyCtx, all: &[Stored], to: Date) -> AppResult<Vec<Vec<String>>> {
     let purchases = crate::expenses::load_range(st, ctx, None, Some(to)).await?;
     let mut rows = Vec::new();
-    let sales: Vec<(&Stored, usize)> = all
-        .iter()
-        .filter(|s| s.issued() && s.kind == "invoice" && s.doc.input.margin())
-        .flat_map(|s| (0..s.doc.input.lines.len()).map(move |i| (s, i)))
-        .collect();
-    let line_vat = |s: &Stored, i: usize| s.doc.totals().lines.get(i).map(|t| t.margin_vat_aed).unwrap_or_default();
-    let price = |s: &Stored, i: usize| s.doc.totals().lines.get(i).map(|t| t.net_aed).unwrap_or_default();
+    let mut goods = BTreeMap::new();
+    let mut costs = BTreeMap::new();
     for p in purchases.iter().filter(|p| p.data.reversal.is_none() && !p.data.credit_note) {
-        if !p.data.parts().iter().all(|x| x.treatment == "margin_goods") {
-            continue;
+        let t = p.data.totals();
+        if p.data.parts().iter().all(|l| l.treatment == "margin_goods") {
+            goods.insert(p.id, p);
+            costs.insert(p.id, t.net_aed);
+        } else {
+            costs.insert(p.id, t.total_aed);
         }
-        let sale = sales.iter().find(|(s, i)| s.doc.input.lines[*i].margin_sources.contains(&p.id));
-        let costs: Decimal = sale
-            .map(|(s, i)| {
-                s.doc.input.lines[*i].margin_sources.iter().filter(|c| **c != p.id).copied().collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|c| purchases.iter().find(|x| x.id == *c))
-            .map(|x| x.data.totals().total_aed)
-            .sum();
-        let mut row = vec![
+    }
+    let mut on_hand = goods.clone();
+    for s in all.iter().filter(|s| {
+        s.issued()
+            && s.kind == "invoice"
+            && s.doc.input.margin()
+            && crate::filings::tax_date(s).is_some_and(|d| d <= to)
+    }) {
+        let sold = crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default();
+        let invoice = s.number.clone().unwrap_or_default();
+        let mut totals: BTreeMap<Uuid, [Decimal; 3]> = BTreeMap::new();
+        let by_line = margin_costs(s, &costs);
+        for ((l, t), portions) in s.doc.input.lines.iter().zip(s.doc.totals().lines).zip(by_line) {
+            if l.margin_sources.is_empty() {
+                let typed = round2(l.quantity * l.purchase_price.unwrap_or_default() * s.doc.fx());
+                rows.push(vec![
+                    String::new(),
+                    String::new(),
+                    l.description.clone(),
+                    typed.to_string(),
+                    sold.clone(),
+                    invoice.clone(),
+                    t.net_aed.to_string(),
+                    t.margin_vat_aed.to_string(),
+                    "typed".into(),
+                ]);
+                continue;
+            }
+            // Only goods appear as rows. Share the fees, proceeds and VAT by purchase cost.
+            let ids: Vec<_> = portions.keys().filter(|id| goods.contains_key(id)).copied().collect();
+            let weights: Vec<_> = ids.iter().map(|id| portions[id]).collect();
+            let fees = portions.iter().filter(|(id, _)| !goods.contains_key(id)).map(|(_, x)| *x).sum();
+            let extra = shares(fees, &weights);
+            let prices = shares(t.net_aed, &weights);
+            let vat = shares(t.margin_vat_aed, &weights);
+            for (i, id) in ids.into_iter().enumerate() {
+                let row = totals.entry(id).or_default();
+                row[0] += weights[i] + extra[i];
+                row[1] += prices[i];
+                row[2] += vat[i];
+            }
+        }
+        for (id, [cost, price, vat]) in totals {
+            let p = &goods[&id].data;
+            on_hand.remove(&id);
+            rows.push(vec![
+                p.date.clone(),
+                p.supplier_name.clone(),
+                p.description.clone(),
+                cost.to_string(),
+                sold.clone(),
+                invoice.clone(),
+                price.to_string(),
+                vat.to_string(),
+                "sold".into(),
+            ]);
+        }
+    }
+    for p in on_hand.values() {
+        rows.push(vec![
             p.data.date.clone(),
             p.data.supplier_name.clone(),
             p.data.description.clone(),
-            (p.data.totals().net_aed + costs).to_string(),
-        ];
-        row.extend(match sale {
-            Some((s, i)) => vec![
-                crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default(),
-                s.number.clone().unwrap_or_default(),
-                price(s, *i).to_string(),
-                line_vat(s, *i).to_string(),
-                "sold".into(),
-            ],
-            None => vec![String::new(), String::new(), String::new(), String::new(), "on_hand".into()],
-        });
-        rows.push(row);
-    }
-    for (s, i) in sales.iter().filter(|(s, i)| s.doc.input.lines[*i].margin_sources.is_empty()) {
-        let l = &s.doc.input.lines[*i];
-        let typed = round2(l.quantity * l.purchase_price.unwrap_or_default() * s.doc.fx());
-        rows.push(vec![
+            p.data.totals().net_aed.to_string(),
             String::new(),
             String::new(),
-            l.description.clone(),
-            typed.to_string(),
-            crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default(),
-            s.number.clone().unwrap_or_default(),
-            price(s, *i).to_string(),
-            line_vat(s, *i).to_string(),
-            "typed".into(),
+            String::new(),
+            String::new(),
+            "on_hand".into(),
         ]);
     }
+    rows.sort();
     Ok(rows)
 }
 

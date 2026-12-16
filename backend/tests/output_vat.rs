@@ -1156,3 +1156,20 @@ async fn a_purchase_used_for_a_margin_sale_cannot_be_rewritten() {
         assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("margin_source_used")));
     }
 }
+
+#[tokio::test]
+async fn combined_margin_sale_is_apportioned_once_in_the_stock_book() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut sources = Vec::new();
+    for name in ["Left piece", "Right piece"] {
+        sources.push(id(&b.ok("POST", &format!("{base}/expenses"), Some(margin_purchase(name, "10500"))).await));
+    }
+    issued(&mut b, &base, margin_sale(&buyer, "31500", json!(sources))).await;
+    let book = b.ok("GET", &format!("{base}/reports/vat-registers/margin?from=2026-01-01&to=2026-12-31"), None).await;
+    let rows = book["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for r in rows {
+        assert_eq!((&r[3], &r[6], &r[7]), (&json!("10500.00"), &json!("15750.00"), &json!("250.00")));
+    }
+}
