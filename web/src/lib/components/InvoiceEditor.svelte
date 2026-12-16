@@ -3,7 +3,8 @@
 	import { goto } from '$app/navigation';
 	import { get, post, put } from '#lib/api.ts';
 	import { computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory } from '#lib/calc.ts';
-	import { addDays, date, money, today } from '#lib/format.ts';
+	import { date, money, today } from '#lib/format.ts';
+	import { invoiceDueDate } from '#lib/dates.ts';
 	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isDate, isDecimal, lineQuantity, type Code } from '#lib/validators.ts';
@@ -95,12 +96,10 @@
 			return copy;
 		}
 		const issue = today();
-		const terms = app.company?.profile.payment_terms_days ?? 30;
 		return {
 			kind,
 			customer_id: new URLSearchParams(location.search).get('customer') ?? '', // dashboard "top customers"
 			issue_date: issue,
-			due_date: kind !== 'credit_note' && mode !== 'order' ? addDays(issue, terms) : undefined, // an order's is "deliver by"
 			currency: 'AED',
 			transaction_flags: '00000000',
 			// A self-billed invoice's transfer pays the IBAN of the supplier's profile (ibr-192-ae).
@@ -127,7 +126,7 @@
 	let error = $state('');
 	let busy = $state(false);
 	let newCustomerOpen = $state(false);
-	let dueAuto = untrack(() => !invoice && mode !== 'order');
+	let dueAuto = $state(untrack(() => mode === 'invoice' ? !invoice?.due_date : mode === 'quote' && !invoice));
 	const selfBilled = $derived(inv.kind === 'self_billed');
 	// A self-billed document with a credit-note reference is a self-billed credit note.
 	const isCredit = $derived(inv.kind === 'credit_note' || (selfBilled && !!inv.credit_note));
@@ -419,8 +418,7 @@
 		if (on) [inv.payment_means, inv.due_date, inv.terms, dueAuto] = ['1', undefined, undefined, false];
 		else {
 			inv.payment_means = '30';
-			dueAuto = true;
-			onIssueDate();
+			dueAuto = mode === 'invoice' || mode === 'quote';
 		}
 	}
 
@@ -461,11 +459,12 @@
 		if (!on) inv.principal_id = undefined;
 	}
 
-	function onIssueDate() {
+	// A quote has a validity date, an order its delivery date. Only invoices follow the customer's terms.
+	$effect(() => {
 		if (dueAuto && !isCredit && !flags[DEEMED] && isDate(inv.issue_date)) {
-			inv.due_date = addDays(inv.issue_date, app.company?.profile.payment_terms_days ?? 30);
+			inv.due_date = invoiceDueDate(inv.issue_date, app.company?.profile.payment_terms_days ?? 30, mode === 'invoice' ? buyer?.payment_terms : null);
 		}
-	}
+	});
 
 	function onCategory(line: Line) {
 		if (line.tax_category !== 'O') line.would_be_taxable = undefined;
@@ -552,7 +551,7 @@
 	function payload(): InvoiceInput {
 		return {
 			...inv,
-			due_date: opt(inv.due_date),
+			due_date: mode === 'invoice' && dueAuto ? undefined : opt(inv.due_date),
 			exchange_rate: inv.currency === 'AED' ? undefined : opt(inv.exchange_rate),
 			purchase_order: opt(inv.purchase_order),
 			buyer_reference: opt(inv.buyer_reference),
@@ -703,7 +702,7 @@
 			{/if}
 
 			<div class="grid c3">
-				<Field id="inv-issue" label={mode === 'template' ? t('rec.start') : t('ed.issue_date')} type="date" bind:value={inv.issue_date} error={errors.issue_date} oninput={onIssueDate} />
+				<Field id="inv-issue" label={mode === 'template' ? t('rec.start') : t('ed.issue_date')} type="date" bind:value={inv.issue_date} error={errors.issue_date} />
 				{#if !isCredit && mode !== 'template' && !flags[DEEMED]}
 					<Field id="inv-due" label={mode === 'quote' ? t('sq.valid_until') : mode === 'order' ? t('so.deliver_by') : t('ed.due_date')} type="date" bind:value={inv.due_date} error={errors.due_date} oninput={() => (dueAuto = false)} />
 				{/if}

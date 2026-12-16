@@ -2076,8 +2076,16 @@ test('return checks open what they list: bank lines, earlier excise months, purc
 });
 
 import { debitCounts, dueTotal, plan, type DdCollection } from './directdebits.ts';
+import * as calendar from './dates.ts';
 import { quarterStart, uaeToday } from './dates.ts';
 import { localParts } from './notify.ts';
+
+test('automatic invoice dates prefer customer terms and respect month end', () => {
+	assert.equal(calendar.invoiceDueDate('2026-01-10', 30, { days: 0, end_of_month: false }), '2026-01-10');
+	assert.equal(calendar.invoiceDueDate('2026-01-10', 30, null), '2026-02-09');
+	assert.equal(calendar.invoiceDueDate('2028-02-02', 30, { days: 0, end_of_month: true }), '2028-02-29');
+	assert.equal(calendar.invoiceDueDate('2026-12-01', 0, { days: 10, end_of_month: true }), '2027-01-10');
+});
 
 test('UAE payment day changes at 20:00 UTC, including year end', () => {
 	assert.equal(uaeToday(new Date('2026-12-31T19:59:59Z')), '2026-12-31');

@@ -560,7 +560,8 @@ versions are kept in the history). Items (`PUT /items/:id`, `409 item_changed`) 
 (`PUT /expenses/:id`, `409 expense_changed`) work the same way.
 
 A customer's `payment_terms: { days: 0..365, end_of_month }` (optional) sets the due date of its invoices when
-they are issued, also on recurring runs without days of their own; without it, the company's `payment_terms_days`
+they are issued, also on recurring runs without days of their own. The invoice editor previews this date and
+leaves it for issue to resolve unless you enter a date yourself. Without customer terms it uses the company's `payment_terms_days`
 ([SUPPLIERS.md](SUPPLIERS.md#payment-terms)).
 
 ```ts

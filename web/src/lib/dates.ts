@@ -1,3 +1,21 @@
+import type { PaymentTerms } from './types.ts';
+
+export function addDays(ymd: string, days: number): string {
+	const d = new Date(ymd + 'T12:00:00Z');
+	d.setUTCDate(d.getUTCDate() + days);
+	return d.toISOString().slice(0, 10);
+}
+
+/** Preview customers::PaymentTerms::due. The server resolves an automatic date again at issue. */
+export function invoiceDueDate(issue: string, companyDays: number, terms?: PaymentTerms | null): string {
+	if (terms?.end_of_month) {
+		const end = new Date(issue + 'T12:00:00Z');
+		end.setUTCMonth(end.getUTCMonth() + 1, 0);
+		issue = end.toISOString().slice(0, 10);
+	}
+	return addDays(issue, terms?.days ?? companyDays);
+}
+
 /** The UAE calendar day (UTC+4), whatever the browser's time zone: the server validates and books every date by it, so
  * every date a form defaults to or is limited by is this day (`format.ts` `today`). */
 export function uaeToday(now = new Date()): string {

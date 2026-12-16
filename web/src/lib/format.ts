@@ -63,13 +63,7 @@ export function monthLabel(ym: string): string {
 }
 
 /** Today as YYYY-MM-DD: the UAE day the server books by, not the browser's (`dates.ts`). */
-export { uaeToday as today } from './dates.ts';
-
-export function addDays(ymd: string, days: number): string {
-	const d = new Date(ymd + 'T12:00:00Z');
-	d.setUTCDate(d.getUTCDate() + days);
-	return d.toISOString().slice(0, 10);
-}
+export { addDays, uaeToday as today } from './dates.ts';
 
 /** Time of day of a moment in the user's time zone ("16:00"). */
 export function clock(value: string): string {
