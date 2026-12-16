@@ -722,8 +722,12 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    it joined changes the losses it brings into the group (`filings::ct_carried_in` to the group's first day), the
    report says so against the amount declared (`pre_grouping_changed`: `{ company, declared, corrected }`): the
    declaration is yours to update (Art. 42(3)).
-   *Judgement:* MD301 Art. 8 wants the member's income at arm's length; the app uses its income as
-   booked.
+   Start attribution at the member's contribution after eliminations (MD301 Arts. 6–8, CTGTGR1
+   §§9.2.1–2, pp. 113–121). An ordinary service eliminated on aggregation provides no income to
+   absorb a pre-grouping loss, even when its standalone transfer-pricing schedule records a higher
+   market value. Pricing adjustments remain for transactions retained on aggregation. Review separately
+   any prior deductible loss requiring a transaction to stay in the accounts, or a market-value adjustment
+   on a later realisation of an asset transferred within the group (CTGTGR1 examples 29–30).
 6. Revenue for the thresholds is the members' aggregate, intra-group sales included (our cautious
    reading of "aggregated Revenue", CTGTGR1 §8.4.1). Small Business Relief is not applied on the group
    page; it says when the relief may be available.

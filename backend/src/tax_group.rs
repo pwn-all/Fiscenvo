@@ -381,7 +381,9 @@ pub(crate) fn attribute_interest(lines: &mut [MemberOut], cap: Option<&corporate
         } else {
             Decimal::ZERO
         };
-        line.attributable_income = Some(round2(line.standalone_income + adjustment));
+        // CTGTGR1 §§9.2.1–2. The same intercompany income, expenses and
+        // related adjustments disappear from attribution as from group profit.
+        line.attributable_income = Some(round2(line.contribution + adjustment));
     }
     lines.iter().map(MemberOut::usable).sum()
 }

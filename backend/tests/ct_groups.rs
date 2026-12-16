@@ -3350,3 +3350,40 @@ async fn renaming_the_group_cannot_undo_a_concurrent_tax_election() {
     assert_eq!(saved["tax_group"]["realisation"]["approved_ref"], "FTA-EX-1");
     assert_eq!(saved["tax_group"]["filed"].as_array().unwrap().len(), 2);
 }
+
+/// CTGTGR1 §§9.2.1–2. The invoiced amount and a proposed arm's-length
+/// adjustment both disappear with a service eliminated on aggregation.
+#[tokio::test]
+async fn eliminated_service_does_not_absorb_a_members_loss() {
+    let Some((mut b, _)) = owner("group-service").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "500000").await;
+    let client = customer(&mut b, &sub, "Falcon Holding LLC", "100123456700003").await;
+    sell(&mut b, &sub, &client, "2025-09-10", &[("S", "100000")]).await;
+    spend(&mut b, &parent, "2025-09-10", "100000", "Falcon Services LLC", Some("100345345300003")).await;
+    book_member(&mut b, &parent, "2025-06-01", "1010", "4000", "1000000").await;
+    let base = format!("/api/companies/{sub}");
+    let tagged = b
+        .ok(
+            "PUT",
+            &format!("{base}/ct-profile/related-parties"),
+            Some(json!({"parties":[{
+                "name":"Falcon Holding LLC","customer_id":client,"country":"AE","related_party":true,"basis":"ownership"
+            }]})),
+        )
+        .await;
+    let party = tagged["related_parties"][0]["id"].as_str().unwrap();
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    b.ok(
+        "PUT",
+        &format!("{ct}/classification"),
+        Some(json!({"tp_values":{
+            format!("{party}:services"):{"method":"cup","market_income":"500000"}
+        }})),
+    )
+    .await;
+    assert_eq!(b.ok("GET", &ct, None).await["ct"]["income_before_losses"], "500000.00");
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["accounting_income"], "1000000.00");
+    assert_eq!(line(&r, &sub, "pre_grouping_used").as_deref(), Some("0.00"));
+    assert_eq!(r["result"]["tax"], "56250.00");
+}
