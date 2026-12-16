@@ -31,7 +31,8 @@ What the app does today:
    `POST {endpoint}/returns` with `Authorization: Bearer <key>` and
    `Idempotency-Key: <company>:<kind>:<period start>:<approval id>` (each approval is its own submission: a return reopened and approved again is sent as new; approvals stored before this key existed keep `<company>:<kind>:<period start>`). The body is the same JSON as the export. The reply
    `{ "id", "status": "submitted" | "filed" | "rejected", "reference", "message" }` updates the filing.
-   The same SSRF protections apply as for e-invoicing endpoints.
+   The same SSRF protections apply as for e-invoicing endpoints. The key is write-only and stays only with the
+   provider and endpoint it was given for: saving another endpoint or provider without a new key drops it.
 3. **Filing plugin.** An owner or admin can select an enabled integrator with the `tax.file` permission
    in *Settings → Tax & filing*. Submit the approved return, then confirm the plugin's filing reference
    against EmaraTax. Disabling the plugin or withdrawing permission removes the submission option.
@@ -221,7 +222,7 @@ filing reference stay encrypted.
 | 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (the default, e.g. deposit interest). |
 | 6 | Imported goods whose VAT you declare in the return (reverse charge). **EmaraTax prefills this from customs.** It shows the imports recorded here, or, once entered (`prefilled["6"]`), customs' figure as the portal shows it, with the recorded one kept beside it (`recorded_6`) and the check `box6_differs_from_customs` listing the imports. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
 | 7 | Adjustments to goods imported: "adjust the net amount field and/or the VAT amount field" where box 6 is incomplete or wrong (FTA VAT Returns User Guide, box 7). A signed net amount and a signed VAT, with the customs declaration and the reason (`box7`). When box 6 shows customs' figure, the recorded imports less it are proposed (`box7_proposed`) for you to accept. The suggestion updates as you edit box 6, even before saving. Returns saved before 14 December 2026 kept box 7 as a VAT figure only and are shown as they were. |
-| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment, private-use vehicles and employee benefits default to 0% recoverable), each line of a purchase with lines in its own box ([PURCHASING.md](PURCHASING.md#lines)), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column, the only input one: your adjustment plus the yearly partial exemption correction, the actual-use adjustment, the [capital assets scheme](#capital-assets-scheme) and the input tax of bills that changed after their tax point, reverse-charge and import bills included ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments)). A purchase whose value paid in cash is above AED 100,000 is not in it ([Cash payments](#cash-payments)). |
+| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment, private-use vehicles and employee benefits default to 0% recoverable; one that recovers any VAT is in the amount column at its full net value, box 10 too), each line of a purchase with lines in its own box ([PURCHASING.md](PURCHASING.md#lines)), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column, the only input one: your adjustment plus the yearly partial exemption correction, the actual-use adjustment, the [capital assets scheme](#capital-assets-scheme) and the input tax of bills that changed after their tax point, reverse-charge and import bills included ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments)). A purchase whose value paid in cash is above AED 100,000 is not in it ([Cash payments](#cash-payments)). |
 | 10 | Recovery of the VAT in boxes 3 and 6, the residual part at the period's percentage. **No adjustment column**: EmaraTax's VAT 201, the online form and its offline template alike, has one for the inputs, box 9's (as the FTA VAT Returns User Guide describes it), so every input tax adjustment goes there and a box 10 adjustment is refused (`422 adjustments.10: use_box_9`; a zero is dropped). A box 10 adjustment a return stored before 14 December 2026 shows in box 9's column; approved and filed returns keep their snapshots. |
 | 12–14 | Totals; box 14 = payable (negative = refundable, then box 15 asks whether to request a refund). |
 
@@ -808,7 +809,11 @@ sees no change: every purchase stays "taxable".
   catches up.
 
 The recovered residual tax goes into box 9 (standard-rated purchases, VAT paid at customs) and box 10 (reverse charge
-and imported goods); the amount column takes the same percentage of the net value. A purchase marked "Both" that
+and imported goods); the amount column holds the full net value behind it, as for a purchase that recovers only a
+share of its own VAT (FTA VAT Returns User Guide, box 10: half of the VAT on 1 million AED recoverable is 1 million in
+the amount column and 25,000 in the VAT column; box 9 asks for "the total net value of the standard rated purchases on
+which you're seeking to recover VAT"). Returns approved or filed before this rule keep the amounts they were approved with, and that difference alone is
+no change since approval. A purchase marked "Both" that
 carries no input tax (zero-rated, out of scope, margin goods) has nothing to apportion and adds nothing.
 
 **The tax year (Art. 55(1)-(5)).** Worked out from the VAT calendar: quarterly periods ending in January, February or

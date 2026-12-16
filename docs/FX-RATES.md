@@ -143,6 +143,7 @@ uses a new rate.
 | Project billing (non-AED project) | CBUAE, the invoice date | `fx_source` on the invoice |
 | Point of sale currencies | CBUAE, today ("Use today's Central Bank rates" in the till settings); each sale still takes the rate of its own day ([POS.md](POS.md#other-currencies)) | – |
 | Bank account in another currency | the company's provider, the opening date | – |
+| Bank line of such an account categorised to an account (income, charges, transfers) | CBUAE, the line's date; the account's rate when none was published in the week up to it | – (kept with the line) |
 | A payment of an invoice, credit note or bill in another currency | the company's provider, the payment's date (or typed; a matched bank line's rate) | `rate` on the payment |
 | Revaluation run | CBUAE, the run's date (or typed) | `rates` and `sources` on the run |
 | Project figures (amount used against the budget) | the company's provider, today | `fx` on the project |

@@ -506,10 +506,13 @@ Only categorised lines (and a match's difference) post from the bank module (mat
 debits the bank account's ledger code (1010, 1011, … one per account) and credits the chosen account,
 money out the other way round. A line on an income account also carries its VAT treatment and lands in box 5
 (exempt, the default: deposit interest), box 4 (zero-rated) or no box (out of scope) of the VAT return
-([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)). Accounts in another currency convert at the account's AED rate, the
-rate of the day the line was categorised: changing the account's rate later converts only lines
-categorised after it (posted lines, filed periods included, keep theirs; a revaluation restates the lines matched or
-categorised and the opening balance from the rates they had, [FX-RATES.md](FX-RATES.md#revaluation)). A transfer
+([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)). A line of an account in another currency converts at the
+Central Bank's rate of the line's date, as an invoice does (IAS 21.21; VAT Decree-Law Art. 69 for the boxes its income
+reaches), frozen when it is categorised; only when no rate was published in the week up to that date does it take the
+account's own AED rate. Lines categorised before this rule keep the rate they were posted at, and changing the
+account's rate later converts only lines that take it from then on (posted lines, filed periods included, keep theirs;
+a revaluation restates the lines matched or categorised and the opening balance from the rates they had,
+[FX-RATES.md](FX-RATES.md#revaluation)). A transfer
 between two own accounts posts once, from the money-out side, when both legs are categorised; when the legs differ in
 AED (two currencies, the bank's spread) the money-in side posts the difference to 7300 FX differences,
 so each account shows what really left and arrived.

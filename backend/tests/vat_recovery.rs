@@ -146,8 +146,9 @@ async fn mixed_company_recovers_residual_input_tax_at_the_period_percentage() {
         ["25", "100", "300", "250", "62.5", "12.5"]
     );
     assert_eq!(vat_box(&f, "6"), ("1000".into(), "50".into(), String::new()));
-    assert_eq!(vat_box(&f, "9"), ("3000".into(), "150".into(), "0".into()), "2000 + 25% of 4000; 100 + 50");
-    assert_eq!(vat_box(&f, "10"), ("250".into(), "12.5".into(), String::new()), "box 10 has no adjustment");
+    // The amount column holds the full net value behind the VAT recovered (FTA VAT Returns User Guide, boxes 9-10).
+    assert_eq!(vat_box(&f, "9"), ("6000".into(), "150".into(), "0".into()), "2000 + 4000; 100 + 25% of 200");
+    assert_eq!(vat_box(&f, "10"), ("1000".into(), "12.5".into(), String::new()), "box 10 has no adjustment");
     assert_eq!(vat_box(&f, "13").1, "162.5");
     assert_eq!(vat_box(&f, "14").1, "-112.5");
     assert!(f["checks"].as_array().unwrap().iter().all(|c| c["code"] != "expense_missing_trn"));
@@ -178,6 +179,43 @@ async fn mixed_company_recovers_residual_input_tax_at_the_period_percentage() {
     let f = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
     assert_eq!(n(&f["vat"]["recovery"]["percent"]), "17", "100 / 600 = 16.67%, rounded");
     assert_eq!(vat_box(&f, "10").1, "8.5");
+}
+
+/// The FTA VAT Returns User Guide's box 10 example: 1,000,000 under the reverse charge with half its VAT recoverable is
+/// 1,000,000 and 50,000 in box 3, and 1,000,000 and 25,000 in box 10. Recovered at the period's 50% or at a 50% share
+/// of its own, and in box 9 too; a purchase that recovers nothing is in neither.
+#[tokio::test]
+async fn partly_recovered_purchases_report_their_full_net_value() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let abroad = |attribution: &str, extra: Value| {
+        let mut e = purchase("2026-02-01", "1000000", "50000", attribution, extra);
+        for (k, v) in [("supplier_name", json!("London Advisers Ltd")), ("supplier_trn", Value::Null)] {
+            e[k] = v;
+        }
+        e["supplier_country"] = json!("GB");
+        e["treatment"] = json!("reverse_charge");
+        e
+    };
+    // Q1: 50 / (50 + 50) = 50% of the residual tax.
+    post(&mut b, &base, purchase("2026-01-05", "1000", "50", "taxable", json!({}))).await;
+    post(&mut b, &base, purchase("2026-01-06", "1000", "50", "exempt", json!({}))).await;
+    post(&mut b, &base, abroad("residual", json!({}))).await;
+    post(&mut b, &base, purchase("2026-02-02", "10000", "500", "residual", json!({}))).await;
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    assert_eq!(n(&q1["vat"]["recovery"]["percent"]), "50", "{}", q1["vat"]["recovery"]);
+    assert_eq!(vat_box(&q1, "3"), ("1000000".into(), "50000".into(), String::new()));
+    assert_eq!(vat_box(&q1, "10"), ("1000000".into(), "25000".into(), String::new()));
+    assert_eq!(vat_box(&q1, "9"), ("11000".into(), "300".into(), "0".into()), "1000 + 10000; 50 + 250");
+    // Q2: a share of its own, and one that recovers nothing.
+    let mut half = abroad("taxable", json!({ "recoverable_percent": "50" }));
+    half["date"] = json!("2026-04-10");
+    post(&mut b, &base, half).await;
+    post(&mut b, &base, purchase("2026-04-11", "2000", "100", "taxable", json!({ "recoverable_percent": "50" }))).await;
+    post(&mut b, &base, purchase("2026-04-12", "3000", "150", "taxable", json!({ "recoverable_percent": "0" }))).await;
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat_box(&q2, "10"), ("1000000".into(), "25000".into(), String::new()));
+    assert_eq!(vat_box(&q2, "9"), ("2000".into(), "50".into(), "0".into()));
 }
 
 #[tokio::test]
@@ -1890,6 +1928,25 @@ async fn cash_payments_above_the_limit() {
     // A return without the check has no such item.
     let q1 = b.ok("GET", &q1, None).await;
     assert!(q1["checklist"].as_array().unwrap().iter().all(|c| c["reason"].is_null()), "{}", q1["checklist"]);
+}
+
+/// A bill the cash limit takes at its tax point still has each line's recoverable share checked (0 to 100): paid by
+/// bank later, the line recovers at that share, which may never exceed the VAT charged (Decree-Law Arts. 54-55).
+#[tokio::test]
+async fn a_cash_blocked_bill_still_checks_each_lines_recoverable_share() {
+    let Some((mut b, base)) = setup().await else { return };
+    for percent in ["1000", "-5"] {
+        let line = |net: &str, vat: &str, p: &str| {
+            json!({ "description": "Part", "category": "office", "net_amount": net, "vat_amount": vat,
+                    "treatment": "standard", "recoverable_percent": p, "attribution": "taxable" })
+        };
+        let extra = json!({ "document_number": "M-1", "due_date": "2027-03-31", "intended_payment_method": "cash",
+                            "lines": [line("120000", "6000", percent), line("1", "0.05", "100")] });
+        let (status, err) =
+            b.call("POST", &format!("{base}/expenses"), Some(purchase("2027-02-01", "0", "0", "taxable", extra))).await;
+        let field = err["fields"]["lines.0.recoverable_percent"].as_str();
+        assert_eq!((status, field), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")), "{err}");
+    }
 }
 
 /// B043: an out-of-scope sales line for a supply made outside the UAE that would be taxable here (Decree-Law Art.

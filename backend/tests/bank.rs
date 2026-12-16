@@ -1895,6 +1895,37 @@ async fn bank_invoice_uses_the_supply_rate_and_the_receipt_keeps_the_bank_rate()
     assert_eq!(balance(&mut owner, &base, day, "1100").await, dec("0"));
 }
 
+/// IAS 21.21 and Decree-Law Art. 69: income booked from a line of an account in another currency converts at the
+/// Central Bank's rate of the line's date, as an invoice does, not at the rate kept on the account (box 4 and the
+/// ledger alike). A day with no published rate in the week before takes the account's rate.
+#[tokio::test]
+async fn foreign_bank_income_converts_at_the_central_bank_rate_of_its_date() {
+    let Some((db, mut b, base, _, _)) = bank_fixture("income-rate").await else { return };
+    let calendar = json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","ct_year_end_month":12});
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let chf = json!({"name":"Franc account","currency":"CHF","exchange_rate":"4"});
+    let account = b.ok("POST", &format!("{base}/bank/accounts"), Some(chf)).await;
+    sqlx::query(
+        "INSERT INTO fx_rates (provider, date, base, currency, rate)
+                 VALUES ('cbuae', '2026-05-15', 'CHF', 'AED', 4.25) ON CONFLICT DO NOTHING",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let id = account["id"].as_str().unwrap();
+    let lines = statement(&mut b, &base, id, "15/05/2026;Export;EX;;100000.00\n20/01/2026;Interest;IN;;10.00\n").await;
+    for (r, vat) in [("EX", "zero"), ("IN", "exempt")] {
+        let path = format!("{base}/bank/transactions/{}/categorise", lines[r]["id"].as_str().unwrap());
+        b.ok("POST", &path, Some(json!({ "account": "4100", "vat": vat }))).await;
+    }
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    let four = q2["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "4").unwrap();
+    assert_eq!(dec(four["amount"].as_str().unwrap()), dec("425000"), "{four}");
+    assert_eq!(balance(&mut b, &base, "2026-05-15", "4100").await, dec("-425040"), "and 10 at the account's 4");
+    let code = account["ledger_code"].as_str().unwrap();
+    assert_eq!(balance(&mut b, &base, "2026-05-15", code).await, dec("425040"));
+}
+
 #[tokio::test]
 async fn camt_cannot_mix_accounts_or_currencies() {
     let Some((_, mut b, base, _, acc)) = bank_fixture("camt-mixed").await else { return };

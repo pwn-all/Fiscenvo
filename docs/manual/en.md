@@ -1046,6 +1046,9 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
   the Central Bank's rate with a **Use** button and a reminder that VAT needs the Central Bank's rate.
 - An issued invoice shows the rate and, when it is the Central Bank's, its publication date. The invoice and
   the expense keep this source in their history.
+- A line of a bank account in another currency that you categorise (income, a bank charge, a transfer) is converted
+  at the Central Bank's rate of the line's date, like an invoice; the account's own rate is used only when the
+  Central Bank published none in the week before.
 - Bank accounts in another currency and project figures use the provider an owner or admin chose in
   **Settings → Services → Exchange rates**: the Central Bank (the default), the European Central Bank, or a
   service that needs your own API key (Open Exchange Rates, ExchangeRate-API, Fixer, currencylayer). Tax
@@ -1877,8 +1880,8 @@ The return follows the EmaraTax VAT 201 layout:
 | 6 | Imported goods declared in the return (5.7). EmaraTax prefills this from customs: enter its figure to see it against the imports you recorded (6.3) |
 | 7 | Adjustments to imports: a net amount and its VAT, with the customs declaration and the reason (6.3) |
 | 8 | Total of outputs |
-| 9 | Standard-rated expenses and import VAT paid at customs, recoverable share; with exempt supplies also the shared costs' recovered part (6.8) |
-| 10 | Recovery of the VAT in boxes 3 and 6 |
+| 9 | Standard-rated expenses and import VAT paid at customs, recoverable share; with exempt supplies also the shared costs' recovered part (6.8). A purchase that recovers only part of its VAT is in the amount column at its full net value |
+| 10 | Recovery of the VAT in boxes 3 and 6, the amount at the full net value as in box 3 or 6 (half of the VAT on AED 1,000,000 recoverable: 1,000,000 and 25,000) |
 | 11 | Total of inputs |
 | 12–14 | Due tax, recoverable tax and payable tax. A negative box 14 is refundable; then choose whether to request a refund |
 
