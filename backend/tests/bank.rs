@@ -2001,6 +2001,35 @@ async fn an_expense_created_from_a_debit_must_pay_that_debit() {
 }
 
 #[tokio::test]
+async fn a_bank_code_with_journal_history_cannot_be_reassigned() {
+    let Some((db, mut b, base, _, _)) = bank_fixture("used-code").await else { return };
+    let accounts = format!("{base}/bank/accounts");
+    let bank = b.ok("POST", &accounts, Some(json!({"name":"A"}))).await;
+    let code = bank["ledger_code"].as_str().unwrap();
+    let journal = json!({"date":"2026-11-30","memo":"Opening balance",
+        "lines":[{"account":code,"debit":"50000"},{"account":"3000","credit":"50000"}]});
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let path = format!("{accounts}/{}", bank["id"].as_str().unwrap());
+    let (s, err) = b.call("DELETE", &path, None).await;
+    assert_eq!((s, err["error"].as_str()), (StatusCode::CONFLICT, Some("lines_kept")));
+    let archived = b.ok("POST", &format!("{path}/archive"), Some(json!({"archived":true}))).await;
+    assert_eq!(archived["archived"], true);
+    let new = b.ok("POST", &accounts, Some(json!({"name":"B"}))).await;
+    assert_ne!(new["ledger_code"], code);
+    assert_eq!(balance(&mut b, &base, "2026-12-01", code).await, dec("50000"));
+    assert_eq!(balance(&mut b, &base, "2026-12-01", new["ledger_code"].as_str().unwrap()).await, dec("0"));
+
+    // An older database can already have an orphaned journal. Its code remains reserved.
+    sqlx::query("DELETE FROM bank_accounts WHERE id = $1::uuid")
+        .bind(bank["id"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let another = b.ok("POST", &accounts, Some(json!({"name":"C"}))).await;
+    assert_ne!(another["ledger_code"], code);
+}
+
+#[tokio::test]
 async fn bank_claims_receipts_before_checking_other_matches() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("claims").await else { return };
     let lines =

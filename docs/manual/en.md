@@ -1548,7 +1548,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   differences before closing. For supported plugins download the payout CSV the day after a settlement, import it
   into clearing and match the payout to the bank.
 - A signed statement blocks imports and removal of manual entries through its date. Ask the owner to reopen it first.
-  Archive accounts with statement history to keep the statements available for audit.
+  Archive accounts with statement or ledger history, even if the balance is zero. This keeps the account code tied to its records.
 - To remove a reconciled payment, undo its bank match first. On imported invoices, both the transfer and the bank line
   must be dated after the cutover. Loyalty points never appear as bank receipts.
 - **Create expense** records a purchase already paid by the selected bank line. For a bill or a purchase requiring

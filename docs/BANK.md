@@ -500,7 +500,10 @@ Each bank account has its own ledger code (1010, 1011, …, skipping codes of cu
 allocated one creation at a time). The codes are part of the chart: manual journals (e.g. an opening
 balance) and fixed assets can use them, they are listed with their balances, and a custom account
 cannot take one (`422 code: taken`).
-Opening balances belong in the opening journal.
+Opening balances belong in the opening journal. Archive an account with ledger activity. Even a reversed
+journal or a zero balance preserves the account and its code (`409 lines_kept`, Cabinet Decision 74/2023
+Arts. 2–3). An account added later skips codes retained by earlier journals or postings. Payments made
+without specifying an account still use the built-in Bank code 1010.
 
 ## Security
 
@@ -531,7 +534,7 @@ All under `/api/companies/:cid/bank`.
 | ------ | ---- | ---- | ------ |
 | GET | `/accounts` | – | `{ accounts: Account[], ledger_accounts: { code, name }[] }` with balances and counts |
 | POST / PUT | `/accounts[/:id]` | `{ name, kind?: "bank" \| "card" \| "clearing", bank?, iban?, bic?, currency?, exchange_rate?, opening_balance?, opening_date?, provider?, fee_vat?, fee_tax_invoice? }` (`kind` only when adding: `422 kind: locked` later). `clearing` (owner or admin): `provider` (`stripe`, `pos`, `plugin:<install>`; one account each, `422 provider: taken`; fixed, `422 provider: locked`), `fee_vat` (`reverse_charge` default for Stripe, `standard`), `opening_date` required (the switch date) | `Account` (with `kind`, `bic`, `provider`, `fee_vat`, `fee_tax_invoice`) |
-| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while payments or reconciliation statements are recorded against it; 409 `payment_batches` while a supplier payment batch pays from it) |
+| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while ledger entries, journal requests, payments or reconciliation statements are recorded against it; 409 `payment_batches` while a supplier payment batch pays from it) |
 | POST | `/accounts/:id/archive` | `{ archived }` | `Account` (admin) |
 | POST | `/accounts/:id/preview` | `{ content, format?, mapping? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
 | POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }` |

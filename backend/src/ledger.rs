@@ -2507,7 +2507,7 @@ pub struct Journal {
 }
 
 /// Every journal, posted or not (`posted_journals`).
-async fn all_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal>> {
+pub(crate) async fn all_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal>> {
     let rows = sqlx::query("SELECT id, data, created_at FROM journals WHERE company_id = $1 ORDER BY created_at")
         .bind(ctx.id)
         .fetch_all(&st.db)
@@ -2615,6 +2615,10 @@ pub(crate) async fn insert_journal_in(
     data: &JournalData,
     reversal: Option<&JournalData>,
 ) -> AppResult<(Uuid, bool)> {
+    // A bank account might have been removed between validation and this transaction's company lock.
+    if data.lines.iter().any(|l| crate::bank::bank_code_ok(&l.account)) {
+        data.validate(&Chart::load(st, ctx).await?)?;
+    }
     // A filed period is closed: corrections are dated in an open one (docs/LEDGER.md "Amendments").
     crate::filings::ensure_unlocked_all(
         &st.db,

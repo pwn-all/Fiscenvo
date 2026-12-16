@@ -742,8 +742,38 @@ pub(crate) fn cash_code(code: &str) -> bool {
     code.len() == 4 && ("1001".."1010").contains(&code)
 }
 
-/// The first code of the account's range that no bank account and no custom ledger account has.
-fn next_code(kind: &str, accounts: &[(Uuid, AccountData)], custom: &[ledger::CustomAccount]) -> Option<String> {
+/// A code belongs to its account for the life of its records (Cabinet Decision 74/2023, Arts. 2–3).
+/// A zero balance is not an unused code. Include journals still awaiting a decision as well.
+async fn used_bank_codes(st: &AppState, ctx: &CompanyCtx, allocating: bool) -> AppResult<HashSet<String>> {
+    let src = Box::pin(ledger::sources(st, ctx)).await?;
+    let mut used = HashSet::new();
+    for basis in [ledger::Basis::Accrual, ledger::Basis::Cash] {
+        for p in ledger::derive(&src, basis) {
+            for l in p.lines {
+                if bank_code_ok(&l.account) {
+                    used.insert(l.account);
+                }
+            }
+        }
+    }
+    // Payments entered without an account already belong to the built-in Bank account. The
+    // first bank can name it, unless its code was explicitly assigned or used in a journal.
+    if allocating && used.contains(acct::BANK) && !code_in_use(st, ctx, acct::BANK).await? {
+        used.remove(acct::BANK);
+    }
+    for j in ledger::all_journals(st, ctx).await? {
+        used.extend(j.data.lines.into_iter().map(|l| l.account).filter(|c| bank_code_ok(c)));
+    }
+    Ok(used)
+}
+
+/// Skip archived accounts, custom ledger codes and history left by accounts deleted in older versions.
+fn next_code(
+    kind: &str,
+    accounts: &[(Uuid, AccountData)],
+    custom: &[ledger::CustomAccount],
+    used: &HashSet<String>,
+) -> Option<String> {
     let range = match kind {
         "card" => 2020..2050,
         "cash" => 1001..1010,
@@ -751,9 +781,9 @@ fn next_code(kind: &str, accounts: &[(Uuid, AccountData)], custom: &[ledger::Cus
         "clearing" => 1011..1100,
         _ => 1010..1100,
     };
-    range
-        .map(|n| n.to_string())
-        .find(|c| !accounts.iter().any(|(_, a)| a.ledger_code == *c) && !custom.iter().any(|x| x.code == *c))
+    range.map(|n| n.to_string()).find(|c| {
+        !used.contains(c) && !accounts.iter().any(|(_, a)| a.ledger_code == *c) && !custom.iter().any(|x| x.code == *c)
+    })
 }
 
 /// Payment providers' clearing accounts made before clearing accounts started at 1011, on 1010 where payments recorded
@@ -1449,7 +1479,8 @@ async fn create_account(
     if a.provider.is_some() && all.iter().any(|(_, o)| o.clearing() && o.provider == a.provider) {
         return Err(AppError::field("provider", "taken"));
     }
-    a.ledger_code = next_code(&a.kind, &all, &custom).ok_or_else(|| {
+    let used = used_bank_codes(&st, &ctx, true).await?;
+    a.ledger_code = next_code(&a.kind, &all, &custom, &used).ok_or_else(|| {
         AppError::conflict("too_many_accounts", "At most 90 bank accounts, 9 cash floats and 30 credit cards")
     })?;
     debug_assert!(bank_code_ok(&a.ledger_code));
@@ -1516,13 +1547,15 @@ async fn delete_account(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Admin)?;
+    // Wait for postings and exclude writes until the history check and deletion commit.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    ledger::lock_chart(&mut tx, &ctx).await?;
     let code = load_account(&st, &ctx, id).await?.ledger_code;
     // Payments recorded into it (a deposit account, a provider's clearing account) keep posting to its code: the code
     // must never go to another account.
     if code_in_use(&st, &ctx, &code).await? {
         return Err(AppError::conflict("lines_kept", "Payments are recorded into this account; archive it instead"));
     }
-    let mut tx = ctx.begin(&st.db).await?;
     // Sign-off holds the exclusive company lock. Keep the supporting records even after reopening
     // (Cabinet Decision 74/2023, Arts. 2–3).
     let history: bool = sqlx::query_scalar(
@@ -1582,6 +1615,9 @@ async fn delete_account(
             "lines_kept",
             "This account has lines kept for record retention; archive it instead",
         ));
+    }
+    if used_bank_codes(&st, &ctx, false).await?.contains(&code) {
+        return Err(AppError::conflict("lines_kept", "Ledger entries use this account. Archive it instead."));
     }
     sqlx::query("DELETE FROM bank_accounts WHERE id = $1 AND company_id = $2")
         .bind(id)
@@ -6139,13 +6175,13 @@ mod tests {
         let card = |code: &str| {
             (Uuid::new_v4(), AccountData { kind: "card".into(), ledger_code: code.into(), ..Default::default() })
         };
-        assert_eq!(next_code("card", &[card("2020")], &[]), Some("2021".into()));
-        assert_eq!(next_code("", &[card("2020")], &[]), Some("1010".into()));
-        assert_eq!(next_code("clearing", &[card("2020")], &[]), Some("1011".into()));
+        assert_eq!(next_code("card", &[card("2020")], &[], &HashSet::new()), Some("2021".into()));
+        assert_eq!(next_code("", &[card("2020")], &[], &HashSet::new()), Some("1010".into()));
+        assert_eq!(next_code("clearing", &[card("2020")], &[], &HashSet::new()), Some("1011".into()));
         // Cash floats (B080): 1001-1009, skipping a company's own account on one of them.
         let own =
             ledger::CustomAccount { code: "1001".into(), name: "Petty cash".into(), kind: ledger::AccountType::Asset };
-        assert_eq!(next_code("cash", &[], std::slice::from_ref(&own)), Some("1002".into()));
+        assert_eq!(next_code("cash", &[], std::slice::from_ref(&own), &HashSet::new()), Some("1002".into()));
         assert!(bank_code_ok("1001") && bank_code_ok("1009") && cash_code("1009") && !cash_code("1010"));
         assert!(!bank_code_ok("1000"), "1000 Cash stays the default cash account");
         // An own account made on 1001 before floats took the range books like any other account.
