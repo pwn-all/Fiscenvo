@@ -3744,3 +3744,60 @@ async fn backdated_draws_must_be_funded_when_they_happen() {
     let credit = id(a["entries"].as_array().unwrap().iter().find(|e| e["entry"] == "opening").unwrap());
     assert_eq!(b.call("DELETE", &format!("{entries}/{credit}"), None).await.0, StatusCode::CONFLICT);
 }
+
+async fn account_writers_queued(db: &sqlx::PgPool, blocker: i32, count: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "WITH waiting AS (SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))
+                 SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                 AND (pid IN (SELECT pid FROM waiting) OR pg_blocking_pids(pid) && ARRAY(SELECT pid FROM waiting))",
+            ).bind(blocker).fetch_one(db).await.unwrap();
+            if waiting >= count { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("writers should wait for the same lock");
+}
+
+#[tokio::test]
+async fn a_request_cannot_be_removed_while_its_payment_is_posting() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let entries = format!("{base}/tax-account/entries");
+    let mut opening = vat_entry("opening", "1000", "2026-04-01");
+    opening["origin_end"] = json!("2026-03-31");
+    b.ok("POST", &entries, Some(opening)).await;
+    let a = b.ok("POST", &entries, Some(vat_entry("refund_requested", "1000", "2026-05-01"))).await;
+    let request = id(&a["refunds"][0]);
+    let mut payment = vat_entry("refund_paid", "1000", "2026-06-01");
+    payment["refund_id"] = json!(request);
+
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let mut held = db.begin().await.unwrap();
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("tax-account:{}", base.rsplit('/').next().unwrap()))
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+    let mut other = b.clone();
+    let post = b.call("POST", &entries, Some(payment));
+    let remove = async {
+        account_writers_queued(&db, blocker, 1).await;
+        other.call("DELETE", &format!("{entries}/{request}"), None).await
+    };
+    let release = async {
+        account_writers_queued(&db, blocker, 2).await;
+        held.commit().await.unwrap()
+    };
+    let ((paid, _), deleted, _) = tokio::join!(post, remove, release);
+    assert_eq!(paid, StatusCode::CREATED);
+    assert_eq!(code(deleted), (StatusCode::CONFLICT, Some("refund_answered".into())));
+    let mut direct = db.begin().await.unwrap();
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE").execute(&mut *direct).await.unwrap();
+    let failure = sqlx::query("DELETE FROM tax_account_entries WHERE id=$1::uuid")
+        .bind(request)
+        .execute(&mut *direct)
+        .await
+        .unwrap_err();
+    assert!(failure.as_database_error().unwrap().is_foreign_key_violation());
+}

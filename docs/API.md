@@ -1880,7 +1880,7 @@ What filed returns and submitted disclosures assessed, payments, penalties, cred
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/tax-account` | – | all (Tax) | `TaxAccount` |
 | POST | `/api/companies/:cid/tax-account/entries` | `{entry, kind, on_date, amount, reference?, period_start?, disclosure_id?, refund_id?, origin_end?, arose_on?, authority_decision?, bank_tx_id?}` | owner, admin | `201 TaxAccount` |
-| DELETE | `/api/companies/:cid/tax-account/entries/:id` | – | owner, admin | `TaxAccount`; `409 assessed` (filing wrote it), `bank_linked` (reset the bank line), `refund_answered` (remove its decision and payments first) |
+| DELETE | `/api/companies/:cid/tax-account/entries/:id` | – | owner, admin | `TaxAccount`; `409 assessed` (filing wrote it), `bank_linked` (reset the bank line), `refund_answered` (remove its decision and payments first, including entries posted concurrently) |
 
 `entry`: `payment` and `penalty` (on a return filed here, `period_start`, or a submitted disclosure, `disclosure_id`:
 `422 period_start | disclosure_id: not_filed`), `opening` (a credit from before the app, `origin_end` required).

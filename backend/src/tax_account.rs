@@ -636,6 +636,7 @@ pub async fn assess_return(
     paid_on: Option<Date>,
     refund: bool,
 ) -> AppResult<()> {
+    lock_account(tx, ctx.id).await?;
     let id = Uuid::now_v7();
     let written = sqlx::query(
         "INSERT INTO tax_account_entries (id, company_id, kind, period_start, entry, amount, on_date, due_on, origin_end, created_by) \
@@ -679,6 +680,16 @@ pub async fn assess_return(
     }
     entries.retain(|e| e.id != id);
     check_draws(tx, ctx.id, &entries, false).await
+}
+
+/// The account is replayed as a whole. Serialize writers before any eligibility
+/// check, including deletes and writes from the bank, returns and disclosures.
+async fn lock_account(tx: &mut sqlx::PgConnection, company: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tax-account:{company}"))
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
 }
 
 async fn load_tx(tx: &mut sqlx::PgConnection, company: Uuid) -> AppResult<Vec<Entry>> {
@@ -738,6 +749,7 @@ pub(crate) async fn assess_disclosure(
     ctx: &CompanyCtx,
     e: &NewEntry<'_>,
 ) -> AppResult<()> {
+    lock_account(tx, ctx.id).await?;
     let before = load_tx(tx, ctx.id).await?;
     insert(tx, ctx, e).await?;
     check_draws(tx, ctx.id, &before, false).await
@@ -789,6 +801,7 @@ pub(crate) async fn link_bank_line(
     line: Uuid,
     payment: Option<(&str, Date, Decimal, Date)>,
 ) -> AppResult<()> {
+    lock_account(tx, ctx.id).await?;
     let linked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 AND bank_tx_id = $2)",
     )
@@ -916,12 +929,7 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
     e.finish()?;
     let on = on.expect("validated");
     let mut tx = ctx.begin(&st.db).await?;
-    // One entry at a time per company: what is checked below (the credit available, a refund's decision) is read under
-    // the lock and written before it is released.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("tax-account:{}", ctx.id))
-        .execute(&mut *tx)
-        .await?;
+    lock_account(&mut tx, ctx.id).await?;
     let entries = load_tx(&mut tx, ctx.id).await?;
     let acc = compute(&entries, on);
     let kind = req.kind.as_str();
@@ -1040,6 +1048,7 @@ async fn remove(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let mut tx = ctx.begin(&st.db).await?;
+    lock_account(&mut tx, ctx.id).await?;
     let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
         "SELECT entry, bank_tx_id FROM tax_account_entries WHERE id = $1 AND company_id = $2 FOR UPDATE",
     )
