@@ -6,7 +6,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
 	import { percentOf, suggestVat } from '#lib/calc.ts';
-	import { clean, isDate, isDecimal, length, optTrn } from '#lib/validators.ts';
+	import { clean, isDate, isDecimal, length, optTrn, recoveryPercent } from '#lib/validators.ts';
 	import {
 		BLOCKED_CATEGORIES,
 		CURRENCIES,
@@ -408,7 +408,7 @@
 			exchange_rate: x.currency !== 'AED' && !(isDecimal(x.exchange_rate, 6) && Number(x.exchange_rate) > 0) ? 'invalid_decimal' : null,
 			net_amount: !x.net_amount.trim() ? 'required' : isDecimal(x.net_amount, 2) ? null : 'invalid_decimal',
 			vat_amount: !x.vat_amount.trim() || isDecimal(x.vat_amount, 2) ? null : 'invalid_decimal',
-			recoverable_percent: isDecimal(x.recoverable_percent, 2) && Number(x.recoverable_percent) <= 100 ? null : 'out_of_range',
+			recoverable_percent: recoveryPercent(x.recoverable_percent, more.payment_method, more.doc === 'credit_note') ? null : 'out_of_range',
 			notes: length(x.notes, 0, 2000, false),
 			original_document: more.doc !== 'invoice' ? length(x.original_document, 0, 100, false) : null,
 			permit_no: x.treatment === 'import_goods' ? length(x.permit_no, 0, 20, false) : null,
@@ -434,7 +434,7 @@
 			out[`lines.${i}.description`] = length(l.description, 1, 500);
 			out[`lines.${i}.net_amount`] = isDecimal(decimalInput(l.net_amount), 2, true) ? null : 'invalid_decimal';
 			out[`lines.${i}.vat_amount`] = !l.vat_amount.trim() || isDecimal(decimalInput(l.vat_amount), 2, true) ? null : 'invalid_decimal';
-			out[`lines.${i}.recoverable_percent`] = isDecimal(l.recoverable_percent, 2) && Number(l.recoverable_percent) <= 100 ? null : 'out_of_range';
+			out[`lines.${i}.recoverable_percent`] = recoveryPercent(l.recoverable_percent, more.payment_method, more.doc === 'credit_note') ? null : 'out_of_range';
 		});
 		if (Number(lineNet) < 0) out.lines = 'out_of_range';
 		return out;

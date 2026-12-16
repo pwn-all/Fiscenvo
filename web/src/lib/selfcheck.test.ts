@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { automaticAdjustment, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
-import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity } from './validators.ts';
+import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
@@ -1073,6 +1073,15 @@ test('marketplace import starts each report without previous evidence or overlap
 	first.overlapOk = true;
 	const next = settlementForm();
 	assert.deepEqual([next.feeInvoice, next.feeExpense, next.overlapOk], ['', '', false]);
+});
+
+test('partial marketplace credits can keep the exact VAT allocation when editing a memo', () => {
+	const pct = '49.999500005';
+	assert.equal(recoveryPercent(pct, 'marketplace', true), true);
+	assert.equal(percentOf('1000.01', pct), '500.00');
+	assert.equal(recoveryPercent(pct, 'marketplace', false), false);
+	assert.equal(recoveryPercent(pct, 'card', true), false);
+	assert.equal(recoveryPercent('100.000000000001', 'marketplace', true), false);
 });
 
 test('Amazon detail and payout inherit the settlement header currency', () => {

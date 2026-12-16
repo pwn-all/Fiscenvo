@@ -465,6 +465,7 @@ async fn save_step(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &Settlement) ->
 
 struct Built {
     data: Settlement,
+    credited: FeeCredits,
     fingerprint: Vec<u8>,
     duplicate: Option<StoredSettlement>,
     overlaps: Vec<StoredSettlement>,
@@ -653,6 +654,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     let supplier = FeeSupplier { name: &supplier_name, trn: supplier_trn.as_deref() };
     let mut recoverable = registered && fee_invoice.is_some() && supplier.trn.is_some();
     let mut percent = None;
+    let mut credited = FeeCredits::default();
     if !sums.fees.is_zero() || !sums.fee_vat.is_zero() {
         let credit = sums.fees < Decimal::ZERO || (sums.fees.is_zero() && sums.fee_vat < Decimal::ZERO);
         let sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
@@ -672,7 +674,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                 let chosen = existing.and_then(|x| x.original).or(req.fee_expense_id);
                 let id = fee_origin(&previous, chosen, &end, net, vat, supplier)?;
                 let expense = expenses::load_one(st, ctx, id).await.map_err(fee_error)?;
-                let p = fee_share(st, ctx, expense, &end, net, vat, supplier).await?;
+                credited = FeeCredits::for_expense(&previous, id);
+                let p = fee_share(st, ctx, expense, &end, (net, vat), supplier, credited).await?;
                 (original, recoverable, percent) = (Some(id), p > Decimal::ZERO, Some(p));
             }
         }
@@ -740,7 +743,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     };
     let overlapping =
         previous.into_iter().filter(|s| overlaps((&s.data.start, &s.data.end), (&data.start, &data.end))).collect();
-    Ok(Built { data, fingerprint, duplicate, overlaps: overlapping, warnings, settings })
+    Ok(Built { data, credited, fingerprint, duplicate, overlaps: overlapping, warnings, settings })
 }
 
 #[derive(Clone, Copy)]
@@ -806,6 +809,34 @@ fn fee_error(e: AppError) -> AppError {
     }
 }
 
+/// Earlier credit steps whose purchase was saved, including interrupted settlements.
+/// Import holds the company's marketplace lease from planning through posting.
+#[derive(Default, Clone, Copy)]
+struct FeeCredits {
+    vat: Decimal,
+    reversed: Decimal,
+}
+
+impl FeeCredits {
+    fn for_expense(previous: &[StoredSettlement], id: Uuid) -> Self {
+        let mut credited = Self::default();
+        for s in previous {
+            for step in &s.data.steps {
+                if step.kind == "expense_credit" && step.original == Some(id) && step.id.is_some() {
+                    let percent = s.data.recoverable_percent.unwrap_or(if s.data.recoverable {
+                        Decimal::ONE_HUNDRED
+                    } else {
+                        Decimal::ZERO
+                    });
+                    credited.vat += step.vat;
+                    credited.reversed += round2(step.vat * percent / Decimal::ONE_HUNDRED);
+                }
+            }
+        }
+        credited
+    }
+}
+
 /// VAT Decree-Law Art. 63(2). Compute the share of the linked tax, including the original period's
 /// residual allocation and any deferral still in force on receipt of the credit.
 async fn fee_share(
@@ -813,9 +844,9 @@ async fn fee_share(
     ctx: &CompanyCtx,
     mut e: expenses::StoredExpense,
     end: &str,
-    net: Decimal,
-    vat: Decimal,
+    (net, vat): (Decimal, Decimal),
     supplier: FeeSupplier<'_>,
+    credited: FeeCredits,
 ) -> AppResult<Decimal> {
     let totals = e.data.totals();
     if !e.booked()
@@ -824,6 +855,7 @@ async fn fee_share(
         || e.data.credit_note
         || e.data.currency != "AED"
         || e.data.date.as_str() > end
+        || vat <= Decimal::ZERO
         || totals.vat_aed < vat
     {
         return Err(AppError::field("fee_expense_id", "invalid"));
@@ -838,10 +870,20 @@ async fn fee_share(
     };
     let changes: Decimal = e.input_vat_changes_with(residual).iter().filter(|c| c.date <= day).map(|c| c.box9).sum();
     let paid = totals.recoverable_vat_aed + residual.0 + changes;
-    if e.data.lines.is_empty() && e.data.attribution == "taxable" && changes.is_zero() && !e.data.cash_blocked() {
-        return Ok(e.data.recoverable_percent);
+    let percent =
+        if e.data.lines.is_empty() && e.data.attribution == "taxable" && changes.is_zero() && !e.data.cash_blocked() {
+            e.data.recoverable_percent
+        } else {
+            round2(paid * Decimal::ONE_HUNDRED / totals.vat_aed).clamp(Decimal::ZERO, Decimal::ONE_HUNDRED)
+        };
+    // Allocate the tax actually recovered on the invoice cumulatively. Rounding each credit's
+    // share separately could reverse a fil twice. Keep the original rate whenever it fits.
+    let cumulative = round2((credited.vat + vat) * paid / totals.vat_aed);
+    let this = (cumulative - credited.reversed).clamp(Decimal::ZERO, vat);
+    if round2(vat * percent / Decimal::ONE_HUNDRED) == this {
+        return Ok(percent);
     }
-    Ok(round2(paid * Decimal::ONE_HUNDRED / totals.vat_aed).clamp(Decimal::ZERO, Decimal::ONE_HUNDRED))
+    Ok((this * Decimal::ONE_HUNDRED / vat).round_dp(12).normalize())
 }
 
 // ---------------------------------------------------------------------------
@@ -914,6 +956,7 @@ async fn run(
     s: &mut Settlement,
     customer: Option<Uuid>,
     resume: bool,
+    credited: FeeCredits,
 ) -> AppResult<()> {
     // An interrupted plan may predate a second invoice for an order, or the explicit reference format.
     let docs = if resume && s.orders_mode { invoices::load_all(st, ctx).await? } else { Vec::new() };
@@ -1029,7 +1072,8 @@ async fn run(
                     let expense = expenses::load_locked(&mut tx, ctx, origin, false).await.map_err(fee_error)?;
                     original_document = expense.data.document_number.clone();
                     let supplier = FeeSupplier { name: &s.supplier_name, trn: s.supplier_trn.as_deref() };
-                    let p = fee_share(st, ctx, expense, &step.date, step.amount, step.vat, supplier).await?;
+                    let p =
+                        fee_share(st, ctx, expense, &step.date, (step.amount, step.vat), supplier, credited).await?;
                     s.recoverable_percent = Some(p);
                     s.recoverable = p > Decimal::ZERO;
                 }
@@ -1239,7 +1283,7 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppRes
             x.original = matched.original;
         }
     }
-    run(st, ctx, id, &mut data, customer, resume).await?;
+    run(st, ctx, id, &mut data, customer, resume, b.credited).await?;
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, ctx, id, &data, "booked").await?;
     tx.commit().await?;

@@ -1224,7 +1224,10 @@ impl ExpenseData {
         {
             e.add(f("vat_amount"), "out_of_range"); // zero-rated, exempt and out-of-scope purchases carry no VAT
         }
-        e.decimal(&f("recoverable_percent"), self.recoverable_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+        // A linked marketplace credit may need a more precise rate to reverse the last
+        // fil of input tax on a large fee (marketplaces::fee_share).
+        let precision = if self.credit_note && self.payment_method.as_deref() == Some("marketplace") { 12 } else { 2 };
+        e.decimal(&f("recoverable_percent"), self.recoverable_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, precision);
         if self.deductibility.as_deref().is_some_and(|d| !DEDUCTIBILITY.contains(&d)) {
             e.add(f("deductibility"), "invalid");
         }

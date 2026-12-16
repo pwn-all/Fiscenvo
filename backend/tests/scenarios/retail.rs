@@ -393,6 +393,30 @@ async fn fee_credit_uses_the_linked_expense_and_its_recovery() {
     let t = check_books(u, &base, "2026-03-31", "Marketplace supplier credit", Expect::default()).await;
     assert_eq!(t.get("1300"), Decimal::ZERO);
 
+    // VAT of 1,000.02 recovered at 50% is 500.01. Both partial credits
+    // have an odd number of fils, so rounding their VAT independently takes back 500.02.
+    let mut charge = fees("2026-03-10", "-20000.40", "-1000.02");
+    charge["fee_invoice"] = json!("NF-3");
+    let booked = u.post(&uri, charge).await;
+    let fee_id = id(&booked["settlement"]["documents"][0]);
+    let fee_path = format!("{base}/expenses/{fee_id}");
+    let mut partial = u.get(&fee_path).await;
+    partial["recoverable_percent"] = json!("50");
+    let partial = u.put(&fee_path, partial).await;
+    assert_eq!(d(&partial["totals"]["recoverable_vat_aed"]), dec("500.01"));
+    for (date, net, vat, reversed) in
+        [("2026-03-11", "0.20", "0.01", "-0.01"), ("2026-03-12", "20000.20", "1000.01", "-500.00")]
+    {
+        let mut note = fees(date, net, vat);
+        note["fee_expense_id"] = json!(fee_id);
+        let saved = u.post(&uri, note).await;
+        let key = id(&saved["settlement"]["documents"][0]);
+        let credit = u.get(&format!("{base}/expenses/{key}")).await;
+        assert_eq!(d(&credit["totals"]["recoverable_vat_aed"]), dec(reversed));
+    }
+    let trial = check_books(u, &base, "2026-03-31", "Split fee credits", Expect::default()).await;
+    assert_eq!(trial.get("1300"), Decimal::ZERO);
+
     // Independent platforms without a TRN can both use the generic importer.
     let mut small = fees("2026-04-04", "-200", "-10");
     small["marketplace"] = json!("other");

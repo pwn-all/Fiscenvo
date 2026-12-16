@@ -151,6 +151,9 @@ marketplace and supplier can be linked automatically. The supplier must agree by
 are recorded, otherwise by name. For a partial credit or more than one match, choose the
 expense explicitly. A credit cannot exceed the remaining charge or VAT, and pending or reversed fees
 cannot support a credit. The supplier credit note carries the original invoice number when known.
+For partial credits, Fiscenvo rounds the cumulative share of the input tax recovered on that invoice
+and deducts the amount already reversed by earlier credits. If necessary the credit's effective
+recovery percentage uses up to 12 decimal places so the remaining tax is exact to the fil.
 The original return and expense remain unchanged.
 
 A report without any VAT on its fees gets a warning: the expense is then *out of scope*,
