@@ -1616,7 +1616,7 @@ pub mod tally {
         let mut settled: HashMap<(String, String), Decimal> = HashMap::new();
         let mut docs = Vec::new();
         for vch in all.iter().filter(|n| n.has_tag_name("VOUCHER")) {
-            if child(*vch, "ISCANCELLED").eq_ignore_ascii_case("yes") {
+            if ["ISCANCELLED", "ISOPTIONAL"].iter().any(|tag| child(*vch, tag).eq_ignore_ascii_case("yes")) {
                 continue;
             }
             let raw_date = child(*vch, "DATE");
@@ -2687,6 +2687,20 @@ mod tests {
     #[test]
     fn url_encoding() {
         assert_eq!(url_encode("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+    }
+
+    #[test]
+    fn optional_tally_vouchers_do_not_post() {
+        let xml = r#"<ENVELOPE>
+            <LEDGER NAME="Rent"><PARENT>Indirect Expenses</PARENT></LEDGER>
+            <LEDGER NAME="Cash"><PARENT>Cash-in-Hand</PARENT></LEDGER>
+            <VOUCHER VCHTYPE="Payment"><DATE>20260501</DATE><ISOPTIONAL>Yes</ISOPTIONAL>
+                <LEDGERENTRIES.LIST><LEDGERNAME>Rent</LEDGERNAME><AMOUNT>-10000</AMOUNT></LEDGERENTRIES.LIST>
+                <LEDGERENTRIES.LIST><LEDGERNAME>Cash</LEDGERNAME><AMOUNT>10000</AMOUNT></LEDGERENTRIES.LIST>
+            </VOUCHER>
+        </ENVELOPE>"#;
+        let b = tally::parse(xml, v::parse_date("2026-06-30").unwrap()).unwrap();
+        assert!(b.balances.is_empty(), "{:?}", b.balances);
     }
 
     #[test]

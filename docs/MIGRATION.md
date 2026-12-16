@@ -199,7 +199,9 @@ by period and run the move once per file, which brings nothing twice).
 - Groups map to account types through Tally's primary groups; ledgers become accounts. Party ledgers
   under Sundry Debtors and Sundry Creditors become contacts, and their balances roll into receivables
   and payables.
-- Opening balances are the ledgers' opening balances plus every voucher up to the cut-over.
+- Opening balances are the ledgers' opening balances plus posted vouchers up to the cut-over.
+  Cancelled and [optional vouchers](https://help.tallysolutions.com/create-optional-voucher/)
+  do not affect balances, documents or settlements.
 - Sales and Credit Note vouchers become invoices and credit notes, Purchase and Debit Note vouchers
   bills and supplier credits.
 - Open amounts come from **bill-wise details** (New Ref against Agst Ref). Without them every document
