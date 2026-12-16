@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { automaticAdjustment, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
+import { automaticAdjustment, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
@@ -89,6 +89,15 @@ test('Bank import only submits the file and mapping that were previewed', () => 
 
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
+});
+
+test('Statement totals compare exact amounts regardless of scale', () => {
+	assert.ok(equalDecimals('100.00', '100'));
+	assert.ok(equalDecimals('-0.00', '0'));
+	assert.ok(equalDecimals('-1.10', '-1.1'));
+	assert.ok(!equalDecimals('100.01', '100'));
+	assert.ok(!equalDecimals('999999999999999.99', '999999999999999.98'));
+	assert.ok(!equalDecimals(null, undefined));
 });
 
 test('Split relief excludes manual adjustments', () => {

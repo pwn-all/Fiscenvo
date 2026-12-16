@@ -4,6 +4,7 @@
 	// opens its general ledger), exchange differences, and aged receivables and payables tied to 1100 and 2000 with the
 	// documents behind each figure. Statements and the general ledger download as PDF, XLSX or CSV.
 	import { untrack } from 'svelte';
+	import { equalDecimals } from '#lib/calc.ts';
 	import { get, getBlob, downloadBlob } from '#lib/api.ts';
 	import { errorText } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -139,11 +140,11 @@
 	const balanced = $derived.by(() => {
 		if (stmt?.kind === 'balance_sheet') {
 			const [a, b] = [amountOf('total_assets'), amountOf('total_equity_and_liabilities')];
-			return a.slice(0, periods).every((x, i) => x === b[i]);
+			return periods > 0 && a.length >= periods && a.slice(0, periods).every((x, i) => equalDecimals(x, b[i]));
 		}
 		if (stmt?.kind === 'trial_balance') {
 			const total = amountOf('total');
-			return total[0] === total[1];
+			return equalDecimals(total[0], total[1]);
 		}
 		return null;
 	});

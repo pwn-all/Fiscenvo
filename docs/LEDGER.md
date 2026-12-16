@@ -689,7 +689,7 @@ IFRS for SMEs (Art. 4).
 | Balance sheet | classified current and non-current (IAS 1.60; IFRS for SMEs 4.4): non-current assets, current assets, total assets; equity with the earnings of earlier years and of this year not yet closed to retained earnings; non-current and current liabilities |
 | Cash flows | the indirect method (IAS 7.18(b); IFRS for SMEs 7.8), [below](#cash-flows) |
 | Changes in equity | share capital, retained earnings and other equity: at the start, the profit for the period, each equity account's movement (contributions, drawings, distributions), at the end; the end equals the balance sheet's equity. No other comprehensive income is booked (IAS 1.106; IFRS for SMEs 6.3) |
-| Trial balance | each account's debit or credit balance at a date |
+| Trial balance | each account's debit or credit balance at a date. The balance check here and in the balance sheet compares exact amounts, ignoring trailing zeros. |
 
 **Columns** (profit and loss, balance sheet, cash flows). One period; or by month, by quarter (counted from the
 financial year's first month) or by financial year inside the range, with a total column (a balance sheet shows the
