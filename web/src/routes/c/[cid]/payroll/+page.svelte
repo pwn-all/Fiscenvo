@@ -848,7 +848,7 @@
 					{#if run.under_85_lawful.length}<p class="small">{t('wps.below_85_lawful', { names: run.under_85_lawful.map(nameOf).join(', ') })}</p>{/if}
 				</div>
 			{/if}
-			{#if dirty}<p class="alert warn small" role="status">{t('prl.unsaved')}</p>{/if}
+			{#if dirty}<p class="alert warn small" role="status" dir="auto">{t('prl.unsaved')}</p>{/if}
 			{#if approvalError}<div class="alert danger" role="alert">{approvalError}</div>{/if}
 			{#if belowMinimum.length}
 				<div class="alert danger stack tight" role="alert">

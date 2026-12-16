@@ -925,7 +925,7 @@
 	{:else if recording}
 		<div class="center">
 			<div class="card narrow stack">
-				<p role="status">{t('pos.sale_retry', { number: recording.entry.receipt.document.number ?? '' })}</p>
+				<p role="status" dir="auto">{t('pos.sale_retry', { number: recording.entry.receipt.document.number ?? '' })}</p>
 				<button class="btn primary" disabled={busy} onclick={() => (payOpen = true)}>{t('pos.pay_title')}</button>
 			</div>
 		</div>
@@ -1132,10 +1132,10 @@
 	<div class="stack loose">
 		<div class="due"><span class="muted">{t('pos.due')}</span><span class="amount">{money(dueNow, cur)}</span></div>
 		{#if quote && !sameAmount(dueNow, totals.tax_inclusive)}
-			<p class="hint" role="status">{t('pos.repriced', { amount: money(totals.tax_inclusive, cur) })}</p>
+			<p class="hint" role="status" dir="auto">{t('pos.repriced', { amount: money(totals.tax_inclusive, cur) })}</p>
 		{/if}
 		{#if recording}
-			<p role="status">{t('pos.sale_retry', { number: recording.entry.receipt.document.number ?? '' })}</p>
+			<p role="status" dir="auto">{t('pos.sale_retry', { number: recording.entry.receipt.document.number ?? '' })}</p>
 		{:else}
 		<div class="grid c2">
 			<Field id="pay-cash" label={t('pos.cash_received')} bind:value={cash} inputmode="decimal" dir="ltr" placeholder="0.00" />
@@ -1234,7 +1234,7 @@
 				{/each}
 			</div>
 			<Field disabled={refundLocked} id="refund-reason" label={t('pos.refund_reason')} bind:value={refundReason} optional maxlength={500} />
-			{#if refundPending && !busy}<p class="hint" role="status">{t('pos.refund_retry')}</p>{/if}
+			{#if refundPending && !busy}<p class="hint" role="status" dir="auto">{t('pos.refund_retry')}</p>{/if}
 			<button class="btn primary block big" disabled={busy || !refundLines.length || !!previewError} onclick={doRefund}>{t('pos.refund_total', { amount: money(refundTotal, sale.document.currency) })}</button>
 		{/if}
 		{#if previewError || refundError}<div class="alert danger" role="alert" dir="auto">{previewError || refundError}</div>{/if}

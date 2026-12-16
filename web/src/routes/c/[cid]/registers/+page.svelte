@@ -160,8 +160,8 @@
 
 	<section class="card stack">
 		<h2>{t('reg.owners')}</h2>
-		{#if owners?.some((owner) => !owner.complete)}<p class="alert warn">{t('reg.incomplete')}</p>{/if}
-		<p class="muted small">{t('reg.summary')}</p>
+		{#if owners?.some((owner) => !owner.complete)}<p class="alert warn" dir="auto">{t('reg.incomplete')}</p>{/if}
+		<p class="muted small" dir="auto">{t('reg.summary')}</p>
 		{#if !owners}
 			<div class="skeleton" style="height: 48px"></div>
 		{:else if !owners.length}

@@ -292,7 +292,7 @@
 			</div>
 			{#if feeCredit}
 				<Picker id="mkt-fee-expense" label={t('mkt.fee_expense')} bind:value={form.feeExpense} options={feeOptions} onchange={changed} />
-				<p class="small muted">{t('mkt.fee_expense_hint')}</p>
+				<p class="small muted" dir="auto">{t('mkt.fee_expense_hint')}</p>
 			{:else}
 				<p class="small muted">{t('mkt.fee_invoice_hint')}</p>
 			{/if}
