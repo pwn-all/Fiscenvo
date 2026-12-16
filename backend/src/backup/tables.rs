@@ -265,6 +265,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "self_billing_credit_seq",
     "excise_half_up_from",
     "excise_paid_from",
+    "ledger_rules_from",
     "bills_open_from",
     "payment_batch_seq",
     "vat_period_months",

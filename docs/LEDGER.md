@@ -104,6 +104,9 @@ default account stays out of that company's chart. Moving them now would move po
 | Availability | Always | Revenue measured on the cash basis up to AED 3,000,000 |
 
 The company setting is the default; every report and `profit_and_loss` can show either basis.
+On the cash basis a chargeback first reduces excess payments held as customer credit. Only the part
+that takes receipts below the amount due reduces sales and VAT. When upgrading, postings through
+the last approved return or books closure retain their previous treatment.
 
 ### Date of supply
 

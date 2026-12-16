@@ -1014,10 +1014,14 @@ pub fn advance_aed(l: &crate::invoices::Line, lt: &crate::calc::LineTotals) -> D
 }
 
 pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
+    invoice_postings_since(s, basis, None)
+}
+
+fn invoice_postings_since(s: &Stored, basis: Basis, rules_from: Option<Date>) -> Vec<Posting> {
     if s.doc.deemed {
         return deemed_postings(s);
     }
-    let mut out = document_postings(s, basis);
+    let mut out = document_postings(s, basis, rules_from);
     out.extend(overpayment_refunds(s, s.imported));
     out.extend(write_off_postings(s, basis));
     out.extend(deposits(s, basis));
@@ -1092,7 +1096,7 @@ fn booked_on(s: &Stored) -> Option<Date> {
     Some(if s.doc.booked_on_supply { crate::filings::tax_date(s).unwrap_or(issue) } else { issue })
 }
 
-fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
+fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>) -> Vec<Posting> {
     if let Some(cutover) = s.imported {
         return imported_invoice_postings(s, cutover);
     }
@@ -1255,7 +1259,8 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
             let fx = s.doc.fx();
             let applied: Decimal =
                 s.doc.payments.iter().filter(|p| p.applied_with.is_some()).map(|p| round2(p.amount * fx)).sum();
-            let mut open = (gross - applied).max(Decimal::ZERO);
+            let limit = (gross - applied).max(Decimal::ZERO);
+            let mut collected = Decimal::ZERO;
             // The earliest receipt is the sale, whatever order the receipts were recorded in (e.g. a Stripe sync).
             let mut receipts: Vec<Money> =
                 payments_aed(s, gross, t.due.is_zero()).into_iter().filter_map(cash_receipt).collect();
@@ -1270,8 +1275,14 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
             let (mut revenue_so_far, mut shared) = (Decimal::ZERO, Vec::<Decimal>::new());
             for m in receipts {
                 let aed = m.aed;
-                let earned = aed.min(open);
-                open -= earned;
+                // A chargeback consumes the customer's excess first. Only the change in receipts
+                // retained against this sale changes its cash revenue (MD 114/2023 Art. 1).
+                collected += aed;
+                let earned = if rules_from.is_some_and(|from| m.date < from) {
+                    aed.min(limit - received)
+                } else {
+                    collected.clamp(Decimal::ZERO, limit) - received
+                };
                 received += earned;
                 let sales = if gross.is_zero() { Decimal::ZERO } else { round2(received * net / gross) - booked };
                 booked += sales;
@@ -2642,6 +2653,8 @@ pub(crate) async fn insert_journal_in(
 
 /// The source data the books are derived from, loaded once for any number of bases.
 pub struct Sources {
+    /// Earlier postings keep the rules in force when their books or returns were closed.
+    rules_from: Option<Date>,
     residual: crate::recovery::Residual,
     /// `residual` is a VAT group return's (`InGroup`).
     group: bool,
@@ -2700,6 +2713,10 @@ pub(crate) async fn sources_in_group(
     let mut module = registry::module_postings(st, ctx).await?;
     module.extend(leases::postings(st, ctx, &custom).await?.into_iter().map(|p| (Some(Basis::Accrual), p)));
     let mut src = Sources {
+        rules_from: sqlx::query_scalar("SELECT ledger_rules_from FROM companies WHERE id=$1")
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?,
         residual: Default::default(),
         group: false,
         closed_capital_vat,
@@ -2825,7 +2842,8 @@ fn register(src: &Sources) -> Vec<Asset> {
 
 /// Every posting on `basis`, sorted by date.
 pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
-    let mut out: Vec<Posting> = src.invoices.iter().flat_map(|s| invoice_postings(s, basis)).collect();
+    let mut out: Vec<Posting> =
+        src.invoices.iter().flat_map(|s| invoice_postings_since(s, basis, src.rules_from)).collect();
     let suspended = role_code(&src.custom, acct::VAT_SUSPENDED).unwrap_or_else(|| acct::VAT_SUSPENDED.into());
     let with_vat = |e: &StoredExpense| {
         let mut p = expense_postings(e, basis);
@@ -6213,6 +6231,7 @@ mod tests {
 
     fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {
         Sources {
+            rules_from: None,
             residual: Default::default(),
             group: false,
             closed_capital_vat: BTreeMap::new(),

@@ -595,7 +595,35 @@ async fn stripe_disputes_follow_their_charges() {
     paid.lock().unwrap().push(json!({ "id": "cs_9", "payment_link": "plink_3", "payment_status": "paid",
         "status": "complete", "amount_total": 10_500, "currency": "aed", "payment_intent": "pi_d",
         "created": at(&ago(12)) + 9 }));
-    assert_eq!(co.owner.post(&co.p("payments/sync"), json!({})).await["recorded"], 1);
+    paid.lock().unwrap().push(json!({ "id": "cs_10", "payment_link": "plink_3", "payment_status": "paid",
+        "status": "complete", "amount_total": 10_500, "currency": "aed", "payment_intent": "pi_e",
+        "created": at(&ago(11)) }));
+    assert_eq!(co.owner.post(&co.p("payments/sync"), json!({})).await["recorded"], 2);
+    // Taking back just the excess leaves the first receipt earned.
+    let before = tb_basis(&mut co.owner, &base, &end, "cash").await;
+    let mut excess = dispute(7, "dispute", -10_500, "pi_e", &ago(1));
+    excess["created"] = json!(time::OffsetDateTime::now_utc().unix_timestamp() - 40);
+    balance.lock().unwrap().push(excess);
+    assert_eq!(co.owner.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 1);
+    let after = tb_basis(&mut co.owner, &base, &end, "cash").await;
+    assert_eq!(after.get("4000"), before.get("4000"));
+    assert_eq!(after.get("2100"), before.get("2100"));
+    assert_eq!(after.get("1100"), before.get("1100") + dec("105"));
+    // An upgrade after today's books were closed leaves that historical cash report unchanged.
+    sqlx::query("UPDATE companies SET ledger_rules_from = $2 WHERE id = $1::text::uuid")
+        .bind(&co.cid)
+        .bind(now.next_day().unwrap())
+        .execute(&co.db)
+        .await
+        .unwrap();
+    assert_eq!(tb_basis(&mut co.owner, &base, &end, "cash").await.get("4000"), before.get("4000") + dec("100"));
+    sqlx::query("UPDATE companies SET ledger_rules_from = $2 WHERE id = $1::text::uuid")
+        .bind(&co.cid)
+        .bind(now)
+        .execute(&co.db)
+        .await
+        .unwrap();
+    assert_eq!(tb_basis(&mut co.owner, &base, &end, "cash").await.get("4000"), before.get("4000"));
     let recent = |n: i64, kind: &str, amount: i64| {
         let mut line = dispute(n, kind, amount, "pi_d", &ago(1));
         line["created"] = json!(time::OffsetDateTime::now_utc().unix_timestamp() - 40 + n);
