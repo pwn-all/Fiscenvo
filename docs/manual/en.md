@@ -625,7 +625,8 @@ invoice and credit note as a PINT AE 1.0.5 XML file and hands it to your Accredi
 reads your revenue from your books for the financial year that ended by 30 October 2026 (2025 for a calendar
 year). If you moved to Fiscenvo later and the books here do not hold that year, enter the revenue from your
 financial statements, the year end and where it comes from. Choose **A Government Entity** or **We sell only
-to consumers** when that is you (then there are no e-invoicing reminders). If you start early, voluntarily
+to consumers** when that is you. Before selling to a business, review your phase and switch out of
+**We sell only to consumers**. If you start early, voluntarily
 or in the Ministry's pilot, enter the date: checks and deadlines start then, penalties only from your
 mandatory date. Record the day you appointed your provider and the day you onboarded through EmaraTax: the
 **Readiness checklist** below shows what is left, and lists customers without a TIN, licence or emirate and

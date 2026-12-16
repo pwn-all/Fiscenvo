@@ -373,6 +373,42 @@ async fn deadlines_the_worklist_and_lateness() {
 }
 
 #[tokio::test]
+async fn a_business_sale_requires_reassessment_of_a_consumer_only_profile() {
+    let Some((db, mut b)) = setup("business").await else { return };
+    let base = company(&mut b, "Falcon", 12).await;
+    let profile = format!("{base}/einvoicing/profile");
+    let retail = json!({"phase":"b2c_only"});
+    b.ok("PUT", &profile, Some(retail.clone())).await;
+    let cid = base.rsplit('/').next().unwrap();
+    let old: Vec<u8> = sqlx::query_scalar("SELECT einvoicing_enc FROM companies WHERE id=$1::uuid")
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let consumer = customer(&mut b, &base, "Aisha", json!({"kind":"individual","trn":null})).await;
+    assert_eq!(issue(&mut b, &base, draft(&consumer, "2028-01-02", None, service("20"))).await["b2c"], true);
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    let mut body = draft(&buyer, "2028-01-03", None, service("100"));
+    body["issue_date_reason"] = json!("Paper invoice issued during an outage");
+    let draft = b.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+    let path = format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap());
+    let (status, err) = b.call("POST", &path, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("business_transaction")));
+    b.ok("PUT", &profile, Some(json!({"phase":"auto"}))).await;
+    assert!(b.ok("POST", &path, None).await["einvoice_due"].is_string());
+    assert_eq!(b.call("PUT", &profile, Some(retail)).await.0, StatusCode::CONFLICT);
+    // A profile saved before the business sale must not hide an existing transmission obligation.
+    sqlx::query("UPDATE companies SET einvoicing_enc=$2 WHERE id=$1::uuid")
+        .bind(cid)
+        .bind(old)
+        .execute(&db)
+        .await
+        .unwrap();
+    let work = b.ok("GET", &format!("{base}/einvoices/worklist"), None).await;
+    assert_eq!(work["counts"]["to_send"], 1);
+}
+
+#[tokio::test]
 async fn excluded_transactions_are_not_sent_unless_chosen() {
     let Some((_db, mut ceo)) = setup("excluded").await else { return };
     let a = company(&mut ceo, "Falcon Trading LLC", 12).await;

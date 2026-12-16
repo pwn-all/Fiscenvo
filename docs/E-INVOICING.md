@@ -68,7 +68,10 @@ company's e-invoicing profile (`GET`/`PUT /api/companies/{cid}/einvoicing/profil
 key). It decides when the checks, deadlines and notices of this page start:
 
 - **Who you are**: a business (phased by Revenue), a Government Entity (1 October 2027), or a business that
-  sells only to consumers (not subject: no e-invoicing notices or checks).
+  sells only to consumers. The last choice applies only while sales are exclusively to consumers
+  (MD 244/2025 Art. 5(2)). Reassess the phase before a business sale from 1 January 2027, or earlier
+  voluntary adoption. Existing business sales from that date prevent the retail-only choice. If an older
+  profile contradicts them, the worklist and VAT checks use the Revenue phase.
 - **Revenue.** Unless entered, the phase follows the income in the books (sales and other income on the
   accrual basis, as financial statements show it: a fixed asset sold counts only its gain) of the financial
   year that had ended by 30 October 2026, the day first-phase persons had to appoint their ASP: a calendar

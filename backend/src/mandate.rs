@@ -159,10 +159,38 @@ impl Profile {
     }
 }
 
-pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
+async fn saved_profile(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
     let enc: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT einvoicing_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
     enc.map(|d| open_doc(&ctx.dek, "companies-einvoicing", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+}
+
+// Exclusively consumer sales (MD 244/2025 Art. 5(2)). A pre-rollout supply does not
+// contradict a later retail-only business. Earlier voluntary adoption counts from its own date.
+fn business_sale(p: &Profile, s: &Stored) -> bool {
+    let first = date!(2027 - 01 - 01);
+    let from = day(&p.voluntary_from).map_or(first, |d| d.min(first));
+    s.kind != "self_billed" && !s.doc.b2c && s.imported.is_none() && filings::tax_date(s).is_some_and(|on| on >= from)
+}
+
+fn reassess() -> AppError {
+    AppError::conflict(
+        "business_transaction",
+        "This company sells to businesses. Review its phase in Settings → E-invoicing before issuing.",
+    )
+}
+
+fn contradicts(p: &Profile, sales: &[Stored]) -> bool {
+    sales.iter().any(|s| s.issued() && business_sale(p, s))
+}
+
+pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
+    let mut p = saved_profile(st, ctx).await?;
+    // A profile saved before a business sale must not hide that sale from the worklist or VAT checks.
+    if p.phase == "b2c_only" && contradicts(&p, &invoices::load_all(st, ctx).await?) {
+        p.phase = "auto".into();
+    }
+    Ok(p)
 }
 
 /// Changes the profile under the company row's lock in the caller's transaction (as the payroll settings): an edit,
@@ -473,7 +501,10 @@ pub async fn on_issue(
     customer: &CustomerData,
     inherited: Option<Option<String>>,
 ) -> AppResult<()> {
-    let p = load(st, ctx).await?;
+    let p = saved_profile(st, ctx).await?;
+    if p.phase == "b2c_only" && business_sale(&p, s) {
+        return Err(reassess());
+    }
     let on = filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
     s.doc.input.einvoice_excluded = match (s.doc.input.einvoice_excluded.clone(), inherited) {
         (Some(reason), _) => Some(check_exclusion(st, ctx, &p, s, &reason, on).await?),
@@ -833,7 +864,16 @@ async fn put_profile(
     ctx.require(Role::Admin)?;
     new.normalize();
     new.validate()?;
-    let mut tx = ctx.begin(&st.db).await?;
+    // Hold off issuance until a retail-only claim has been checked and saved.
+    let mut tx = if new.phase == "b2c_only" {
+        let mut tx = ctx.begin_exclusive(&st.db).await?;
+        if contradicts(&new, &invoices::load_kinds(&mut *tx, &ctx, false).await?) {
+            return Err(reassess());
+        }
+        tx
+    } else {
+        ctx.begin(&st.db).await?
+    };
     let saved = change(&mut tx, &ctx, |p| {
         *p = Profile { changes: std::mem::take(&mut p.changes), ..new };
         Ok(())

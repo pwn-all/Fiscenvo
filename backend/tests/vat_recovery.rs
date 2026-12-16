@@ -43,9 +43,6 @@ async fn setup_keyed() -> Option<(Browser, String, String)> {
     let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
     let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
     owner.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
-    // Outside e-invoicing, so sales of later tax years can be dated as the scenarios need (an e-invoice is dated the
-    // day it is issued from the go-live: docs/E-INVOICING.md "Issue date").
-    owner.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "phase": "b2c_only" }))).await;
     Some((owner, base, made["recovery_key"].as_str().unwrap().to_string()))
 }
 
@@ -435,7 +432,7 @@ async fn supplies_based_percentage_from_tax_years_after_october_2027() {
             "POST",
             &format!("{base}/invoices"),
             Some(
-                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2028-05-10", "currency": "AED",
+                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2028-05-10", "issue_date_reason": "Issued on paper during an outage", "currency": "AED",
                 "payment_means": "30", "transaction_flags": "00000000",
                 "lines": [line("6000", "S"), van_line, line("2000", "E")] }),
             ),
@@ -1893,6 +1890,7 @@ async fn supplies_made_abroad_that_would_be_taxable_here() {
         .await;
     let sell = async |b: &mut Browser, date: &str, lines: Value| {
         let body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": "AED",
+            "issue_date_reason": "Issued on paper during an outage",
             "payment_means": "30", "transaction_flags": "00000000", "lines": lines });
         let id = b.ok("POST", &format!("{base}/invoices"), Some(body)).await["id"].as_str().unwrap().to_string();
         b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await

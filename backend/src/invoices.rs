@@ -2873,6 +2873,9 @@ pub(crate) async fn issue_loaded(
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
     pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
     s.doc.seller = Some(Box::new(seller));
+    // Pin the company row before reading the phase. A concurrent change to retail-only
+    // must either be seen here or see this business sale when checking eligibility.
+    let mut tx = ctx.begin(&st.db).await?;
     // Excluded from e-invoicing or not, its deadlines (docs/E-INVOICING.md "Deadlines").
     crate::mandate::on_issue(st, ctx, &mut s, &customer.data, inherited_exclusion.clone()).await?;
     // An e-invoice's issue date (IBT-002) is the day it is issued: an earlier date of supply goes in `supply_date`
@@ -2928,7 +2931,6 @@ pub(crate) async fn issue_loaded(
     s.doc.moves_goods = Some(goods_move(&s.kind, &s.doc.input));
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
-    let mut tx = ctx.begin(&st.db).await?;
     // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
     // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
     // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.
