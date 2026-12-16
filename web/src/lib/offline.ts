@@ -51,7 +51,7 @@ function startClose(mark: CloseMark | undefined, id: string) {
 
 /**
  * The browser's IndexedDB (database `fiscenvo-pos`). Every call is one transaction and settles only when the
- * transaction does: a write is durable once it resolves, and a transaction that aborts (quota, disk) rejects.
+ * transaction does. Ask for a disk flush before completion. A transaction that aborts (quota, disk) rejects.
  */
 export function idbStore(): Store {
 	const open = () =>
@@ -66,7 +66,7 @@ export function idbStore(): Store {
 		open().then(
 			(db) =>
 				new Promise<T>((resolve, reject) => {
-					const t = db.transaction(stores, mode);
+					const t = db.transaction(stores, mode, mode === 'readwrite' ? { durability: 'strict' } : undefined);
 					const result = body(t);
 					t.oncomplete = () => (db.close(), resolve(result()));
 					t.onabort = () => (db.close(), reject(t.error ?? new DOMException('Transaction aborted', 'AbortError')));
