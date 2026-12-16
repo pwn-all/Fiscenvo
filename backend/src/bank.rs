@@ -1628,8 +1628,9 @@ async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> Ap
         _ => statement::detect(&req.content),
     };
     let mapping = req.mapping.clone().or_else(|| (format == "csv").then(|| a.csv.clone()).flatten());
-    let mut parsed =
-        statement::parse(&req.content, format, mapping).map_err(|_| AppError::field("content", "unreadable"))?;
+    let mut parsed = statement::parse(&req.content, format, mapping).map_err(|e| {
+        AppError::field("content", if e == "mixed_statement" { "mixed_statement" } else { "unreadable" })
+    })?;
     // A remembered mapping that no longer fits (a different layout) falls back to detection.
     if format == "csv" && req.mapping.is_none() && parsed.lines.is_empty() && a.csv.is_some() {
         parsed = statement::parse(&req.content, format, None).map_err(|_| AppError::field("content", "unreadable"))?;
@@ -1651,6 +1652,9 @@ async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> Ap
         }
     }
     if parsed.currency.as_deref().is_some_and(|c| !c.eq_ignore_ascii_case(&a.currency)) {
+        if parsed.format == "camt053" {
+            return Err(AppError::field("content", "other_currency"));
+        }
         warnings.push("other_currency");
     }
     Ok(Prepared { parsed, keys, duplicate, warnings })

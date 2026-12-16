@@ -483,10 +483,27 @@ fn text_at(n: Node<'_, '_>, names: &[&str]) -> Option<String> {
 fn camt053(text: &str) -> Result<Parsed, String> {
     let doc = crate::validate::xml(text).map_err(|e| format!("XML: {e}"))?;
     let mut out = Parsed { format: "camt053", ..Default::default() };
-    let mut balance: Option<Decimal> = None;
-    for stmt in doc.descendants().filter(|n| n.tag_name().name() == "Stmt") {
-        out.account = text_at(stmt, &["Acct", "Id", "IBAN"]).or_else(|| text_at(stmt, &["Acct", "Id", "Othr", "Id"]));
-        out.currency = text_at(stmt, &["Acct", "Ccy"]);
+    for (index, stmt) in doc.descendants().filter(|n| n.tag_name().name() == "Stmt").enumerate() {
+        let account = text_at(stmt, &["Acct", "Id", "IBAN"]).or_else(|| text_at(stmt, &["Acct", "Id", "Othr", "Id"]));
+        let account = account.as_deref().map(crate::validate::compact_upper);
+        // Every entry is booked into one destination account. A later statement must not
+        // change the identity or denomination of earlier entries.
+        if index > 0 && (account.is_none() || out.account != account) {
+            return Err("mixed_statement".into());
+        }
+        out.account = account;
+        let currency = text_at(stmt, &["Acct", "Ccy"]);
+        let amounts = stmt
+            .children()
+            .filter(|n| matches!(n.tag_name().name(), "Bal" | "Ntry"))
+            .filter_map(|n| path(n, &["Amt"])?.attribute("Ccy"));
+        for code in currency.as_deref().into_iter().chain(amounts) {
+            if out.currency.as_deref().is_some_and(|c| !c.eq_ignore_ascii_case(code)) {
+                return Err("mixed_statement".into());
+            }
+            out.currency = Some(code.to_ascii_uppercase());
+        }
+        let mut balance: Option<Decimal> = None;
         for bal in stmt.children().filter(|n| n.tag_name().name() == "Bal") {
             if text_at(bal, &["Tp", "CdOrPrtry", "Cd"]).as_deref() == Some("OPBD") {
                 let sign =

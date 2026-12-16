@@ -1840,6 +1840,31 @@ async fn bank_fixture(who: &str) -> Option<(sqlx::PgPool, Browser, String, Value
 }
 
 #[tokio::test]
+async fn camt_cannot_mix_accounts_or_currencies() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("camt-mixed").await else { return };
+    let path = format!("{base}/bank/accounts/{acc}");
+    let stmt = CAMT.split_once("<Stmt>").unwrap().1.split_once("</Stmt>").unwrap().0;
+    for other in [stmt.replace("AED", "USD"), stmt.replace("AE460260001015333439601", "AE070331234567890123456")] {
+        let xml = CAMT.replace("<Stmt>", &format!("<Stmt>{other}</Stmt><Stmt>"));
+        for op in ["preview", "import"] {
+            let (s, err) = b.call("POST", &format!("{path}/{op}"), Some(json!({"content":xml}))).await;
+            assert_eq!(
+                (s, err["fields"]["content"].as_str()),
+                (StatusCode::UNPROCESSABLE_ENTITY, Some("mixed_statement"))
+            );
+        }
+    }
+    for xml in [CAMT.replace("Ccy=\"AED\"", "Ccy=\"USD\""), CAMT.replace("AED", "USD")] {
+        let (s, _) = b.call("POST", &format!("{path}/import"), Some(json!({"content":xml}))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await["total"], 0);
+    let same = CAMT.replace("</Stmt>", &format!("</Stmt><Stmt>{}</Stmt>", stmt.replace("C1", "C2")));
+    let done = b.ok("POST", &format!("{path}/import"), Some(json!({"content":same}))).await;
+    assert_eq!(done["imported"], 2);
+}
+
+#[tokio::test]
 async fn bank_claims_receipts_before_checking_other_matches() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("claims").await else { return };
     let lines =
