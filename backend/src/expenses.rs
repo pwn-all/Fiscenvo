@@ -2012,6 +2012,15 @@ async fn paid_from_float(
     Ok(())
 }
 
+/// A member entering a new purchase, including from the document inbox. Generated bills
+/// use the same defaults in `check_accounts` without requiring a member to supply missing values.
+pub(crate) async fn validate_entry(st: &AppState, ctx: &CompanyCtx, data: &mut ExpenseData) -> AppResult<Date> {
+    let date = data.validate()?;
+    crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
+    crate::ledger::purchase_dims(st, ctx, data, true).await?;
+    Ok(date)
+}
+
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<ExpenseIn>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
@@ -2021,9 +2030,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     data.payments = Some(Vec::new()); // recorded by `add_payment`, bank lines and payment batches only
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
     paid_from_float(&st, &ctx, &mut data, float).await?;
-    let date = data.validate()?;
-    crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
-    crate::ledger::purchase_dims(&st, &ctx, &mut data, true).await?;
+    let date = validate_entry(&st, &ctx, &mut data).await?;
     let mut e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
     // A purchase paid when bought, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
     if let Some(m) = e.data.payment_method.as_deref() {

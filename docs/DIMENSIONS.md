@@ -26,7 +26,8 @@ Code: `backend/src/dimensions.rs` (definitions, checks, the report filter), the 
 - **Required** on lines of `sales` (invoice and credit note lines), `purchases` (purchase and bill lines),
   `journals` (journal lines on income and expense accounts) or `bank` (bank lines categorised to income or expense
   accounts): a member entering such a line must name a value (`422 lines.N.dims: required`, `dims` for a one-line
-  purchase). Documents the app makes itself (the till, recurring documents, e-invoices received, bills of purchase
+  purchase). This includes purchases saved from **Documents**. The supplier’s defaults apply first and the member
+  must fill any missing required dimensions. Documents the app makes itself (the till, recurring documents, e-invoices received, bills of purchase
   orders, imports, an invoice drafted from a CRM deal or issued from a bank line, the copy that re-issues a corrected
   e-invoice) and bank lines it posts (rules, facility instalments, card disputes) take the defaults and are never
   refused for a missing value.

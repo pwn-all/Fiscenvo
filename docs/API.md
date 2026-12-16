@@ -2101,7 +2101,7 @@ type DocumentItem = {
 | GET | `/api/companies/:cid/documents/:id/file` | – | file bytes |
 | POST | `/api/companies/:cid/documents/:id/parse` | – | `DocumentItem` (AI; `409 ai_not_configured`; on AI failure the item has `status: "failed"` and `error`) |
 | PUT | `/api/companies/:cid/documents/:id/parsed` | `{raw, engine: "ocr" \| "gemini-nano"}` | `DocumentItem`: stores a result read **on the user's device**; `raw` has the same shape as the AI output and is re-validated |
-| POST | `/api/companies/:cid/documents/:id/convert` | `{expense: ExpenseInput}` | `{document, expense}`: creates the expense with this file as its attachment; the expense and the converted mark commit together, so a second conversion gets `409 conflict` and creates nothing |
+| POST | `/api/companies/:cid/documents/:id/convert` | `{expense: ExpenseInput}` | `{document, expense}`: creates the expense and marks the document converted together. Applies the usual purchase defaults and required dimensions (`422 expense.dims` or `expense.lines.N.dims`). A second conversion gets `409 conflict` and creates nothing |
 | DELETE | `/api/companies/:cid/documents/:id` | – | `204` (to trash) |
 
 ## Import and export

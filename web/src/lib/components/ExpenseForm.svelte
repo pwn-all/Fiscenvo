@@ -534,7 +534,8 @@
 			onsaved(saved);
 		} catch (err) {
 			error = errorText(err);
-			errors = fieldErrors(err);
+			// The document inbox wraps this form in an expense object.
+			errors = Object.fromEntries(Object.entries(fieldErrors(err)).map(([key, code]) => [key.replace(/^expense\./, ''), code]));
 		} finally {
 			busy = false;
 		}

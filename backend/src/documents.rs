@@ -364,13 +364,7 @@ async fn convert(
     data.normalize();
     data.payments = Some(Vec::new());
     expenses::plan_bill(&st, &ctx, &mut data, req.expense.pay_later).await?;
-    let date = data.validate().map_err(|e| match e {
-        AppError::Validation(fields) => {
-            AppError::Validation(fields.into_iter().map(|(f, c)| (format!("expense.{f}"), c)).collect())
-        }
-        other => other,
-    })?;
-    crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await.map_err(|e| match e {
+    let date = expenses::validate_entry(&st, &ctx, &mut data).await.map_err(|e| match e {
         AppError::Validation(fields) => {
             AppError::Validation(fields.into_iter().map(|(f, c)| (format!("expense.{f}"), c)).collect())
         }

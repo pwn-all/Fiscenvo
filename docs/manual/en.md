@@ -1308,6 +1308,10 @@ form, lists each version with its fingerprint (SHA-256), who added it and when, 
 opens any of them as it was. With corrections by adjusting entries only on, a booked purchase can get a new file but
 cannot lose its file.
 
+In **Documents**, check the supplier’s file and the proposed purchase side by side. Fill in any required cost
+centre or other dimension missing from the supplier’s defaults before saving. A failed check leaves the scan
+available for correction.
+
 **Documents of several pages.** In **Documents**, **Photograph pages** takes a photo of each page in order; move a
 page up or down or remove it, then **Save as one document**. The pages are kept as one PDF with every page in its
 place, as the FTA requires for electronic copies (FTA Decision 4/2026). The page count shows in the list and on the
