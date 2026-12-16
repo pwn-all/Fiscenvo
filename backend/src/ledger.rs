@@ -823,6 +823,7 @@ fn normal(mut p: Posting) -> Posting {
 /// its own rate (`Payment::rate`; the difference is a realised exchange difference, IAS 21.28), `amount` in the
 /// document's currency, and the bank line that deposited it when it was money in hand.
 struct Money<'a> {
+    id: Uuid,
     date: Date,
     aed: Decimal,
     money: Decimal,
@@ -915,6 +916,7 @@ fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<Money<'_>>
         .filter(|(p, _)| p.applied_with.is_none())
         .filter_map(|(p, (aed, money))| {
             Some(Money {
+                id: p.id,
                 date: v::parse_date(&p.date)?,
                 aed,
                 money,
@@ -996,6 +998,7 @@ fn overpayment_money(s: &Stored, after: Option<Date>) -> impl Iterator<Item = Mo
             let date = v::parse_date(r.date.as_deref()?)?;
             let aed = round2(r.amount * fx);
             Some(Money {
+                id: r.id,
                 date,
                 aed,
                 money: r.rate.map_or(aed, |rate| round2(r.amount * rate)),
@@ -1590,6 +1593,7 @@ fn signed(account: &str, amount: Decimal) -> PostLine {
 /// rate, `amount` in the bill's currency; a cheque of the register (B085) with the day and bank account the bank paid
 /// it from, once it did.
 struct BillMoney {
+    id: Uuid,
     day: Date,
     aed: Decimal,
     account: String,
@@ -1619,6 +1623,7 @@ fn bill_payments_aed(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
         .zip(aed)
         .filter_map(|(p, (a, money))| {
             Some(BillMoney {
+                id: p.id,
                 day: v::parse_date(&p.date)?,
                 aed: a,
                 account: p.ledger_account()?.to_string(),
@@ -2709,8 +2714,6 @@ pub(crate) async fn sources_in_group(
             .collect()
     };
     let runs = crate::fx::runs(st, ctx).await?;
-    // A revaluation run reads the bank accounts' lines; without runs they are not loaded.
-    let fx_accounts = if runs.is_empty() { Vec::new() } else { crate::bank::fx_accounts(st, ctx).await? };
     let mut module = registry::module_postings(st, ctx).await?;
     module.extend(leases::postings(st, ctx, &custom).await?.into_iter().map(|p| (Some(Basis::Accrual), p)));
     let mut src = Sources {
@@ -2718,7 +2721,7 @@ pub(crate) async fn sources_in_group(
         group: false,
         closed_capital_vat,
         runs,
-        fx_accounts,
+        fx_accounts: Vec::new(),
         invoices: invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect(),
         expenses: booked(expenses::load_range(st, ctx, None, None).await?),
         reversed: booked(expenses::load_reversed(st, ctx).await?),
@@ -2739,6 +2742,9 @@ pub(crate) async fn sources_in_group(
         })
         .await?,
     };
+    if !src.runs.is_empty() {
+        src.fx_accounts = crate::bank::fx_accounts(st, ctx, Some(&src)).await?;
+    }
     if let Some((_, _, residual)) = group {
         (src.residual, src.group) = (residual.clone(), true);
     } else if let Some((cal, s, income)) = src.recovery.as_deref() {
@@ -2983,12 +2989,59 @@ struct Open {
     carried: Decimal,
 }
 
+/// Bank movements at the exact AED amounts used in the journal, including the last payment's rounding.
+/// A document can have several payments on the same day. Ordinary purchases are keyed by document alone.
+#[derive(Default)]
+pub(crate) struct BankAmounts {
+    pub payments: HashMap<(Uuid, Option<Uuid>), Decimal>,
+    pub cheques: HashMap<Uuid, Decimal>,
+}
+
+impl Sources {
+    pub(crate) fn bank_amounts(&self) -> BankAmounts {
+        let mut out = BankAmounts::default();
+        for s in &self.invoices {
+            if s.doc.payments.is_empty() {
+                continue;
+            }
+            let t = s.doc.totals();
+            for m in payments_aed(s, t.tax_inclusive_aed, t.due.is_zero()) {
+                let money = if s.kind == "invoice" { m.money } else { -m.money };
+                out.payments.insert((s.id, Some(m.id)), money);
+                if m.cheque
+                    && let Some(d) = m.deposit
+                {
+                    *out.cheques.entry(d.line).or_default() += money;
+                }
+            }
+        }
+        for e in self.expenses.iter().filter(|e| e.booked()) {
+            let sign = if e.data.credit_note { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
+            let t = e.data.totals();
+            if e.is_bill() {
+                let total = if e.imported.is_some() { t.net_aed + t.vat_aed } else { t.total_aed };
+                for m in bill_payments_aed(e, total) {
+                    out.payments.insert((e.id, Some(m.id)), sign * m.money);
+                    if m.cheque
+                        && let Some((_, _, line)) = m.cleared
+                    {
+                        *out.cheques.entry(line).or_default() += sign * m.money;
+                    }
+                }
+            } else {
+                out.payments.insert((e.id, None), sign * t.total_aed);
+            }
+        }
+        out
+    }
+}
+
 /// What a revaluation run on `day` restates (B063), at their document's rate: what invoices and credit notes leave open
 /// in 1100 that day (`statements::invoice_open`: credit applied, payments, refunds and bad debts counted) and the
 /// retention they withhold upfront still held in 1105 (B151), and open bills and supplier credit notes (2000); and the
 /// balances of foreign-currency bank, card and clearing accounts at the rates they were posted at
-/// (`bank::FxAccount::carried`). Deemed supplies hold no receivable.
-fn open_foreign(src: &Sources, day: Date) -> Vec<Open> {
+/// (`bank::FxAccount::at`). Deemed supplies hold no receivable.
+fn open_foreign(src: &Sources, day: Date, posted_bank: bool) -> Vec<Open> {
     let paid_by = |ps: &mut dyn Iterator<Item = (&String, Decimal)>| {
         ps.filter(|(d, _)| v::parse_date(d).is_some_and(|d| d <= day)).map(|x| x.1).sum::<Decimal>()
     };
@@ -3015,7 +3068,7 @@ fn open_foreign(src: &Sources, day: Date) -> Vec<Open> {
         out.push(Open { account: acct::PAYABLES.into(), currency, fcy: open, carried });
     }
     for a in &src.fx_accounts {
-        let (fcy, carried) = (a.balance(day), a.carried(day));
+        let (fcy, carried) = a.at(day, posted_bank);
         out.push(Open { account: a.code.clone(), currency: a.currency.clone(), fcy, carried });
     }
     // A bank account spent to nil at other rates than it was filled at still carries dirhams: restated to nil too.
@@ -3031,7 +3084,7 @@ fn revaluation_postings(src: &Sources) -> Vec<Posting> {
     let mut out = Vec::new();
     for run in &src.runs {
         let mut by: BTreeMap<(String, String), Decimal> = BTreeMap::new();
-        for o in open_foreign(src, run.date) {
+        for o in open_foreign(src, run.date, run.data.posted_bank) {
             if let Some(rate) = run.data.rates.get(&o.currency) {
                 *by.entry((o.currency, o.account)).or_default() += round2(o.fcy * rate) - o.carried;
             }
@@ -3366,13 +3419,13 @@ impl Books {
     pub async fn load_for_revaluation(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
         let mut books = Self::load(st, ctx).await?;
         if books.src.runs.is_empty() {
-            books.src.fx_accounts = crate::bank::fx_accounts(st, ctx).await?;
+            books.src.fx_accounts = crate::bank::fx_accounts(st, ctx, Some(&books.src)).await?;
         }
         Ok(books)
     }
     /// The currencies of the balances a revaluation run on `day` restates (B063).
     pub fn foreign_currencies(&self, day: Date) -> Vec<String> {
-        let mut all: Vec<String> = open_foreign(&self.src, day).into_iter().map(|o| o.currency).collect();
+        let mut all: Vec<String> = open_foreign(&self.src, day, true).into_iter().map(|o| o.currency).collect();
         all.sort();
         all.dedup();
         all

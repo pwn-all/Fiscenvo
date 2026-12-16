@@ -784,39 +784,68 @@ pub(crate) struct FxAccount {
     pub code: String,
     pub currency: String,
     /// Its balance at the end of a day: the opening balance from the opening date plus its lines since, each in its
-    /// currency and in AED as posted (the opening balance at `AccountData::opening_rate`, a line at `Tx::rate`).
+    /// currency and in AED as posted. Legacy runs used the account rate even for matched documents.
     since: Option<Date>,
     opening: (Decimal, Decimal),
-    lines: Vec<(Date, Decimal, Decimal)>,
+    lines: Vec<FxMovement>,
+}
+
+struct FxMovement {
+    day: Date,
+    amount: Decimal,
+    at_account_rate: Decimal,
+    posted: Decimal,
 }
 
 impl FxAccount {
     #[cfg(test)]
     pub fn of(code: &str, currency: &str, opening: (Decimal, Decimal), lines: Vec<(Date, Decimal, Decimal)>) -> Self {
+        let lines = lines
+            .into_iter()
+            .map(|(day, amount, posted)| FxMovement { day, amount, at_account_rate: posted, posted })
+            .collect();
         Self { code: code.into(), currency: currency.into(), since: None, opening, lines }
     }
 
-    fn at(&self, day: Date) -> (Decimal, Decimal) {
+    pub fn at(&self, day: Date, posted_bank: bool) -> (Decimal, Decimal) {
         if self.since.is_some_and(|s| s > day) {
             return (Decimal::ZERO, Decimal::ZERO);
         }
-        let moved = self.lines.iter().filter(|(d, ..)| *d <= day && self.since.is_none_or(|s| *d >= s));
-        moved.fold(self.opening, |(fcy, aed), (_, x, y)| (fcy + x, aed + y))
+        let moved = self.lines.iter().filter(|m| m.day <= day && self.since.is_none_or(|s| m.day >= s));
+        moved.fold(self.opening, |(fcy, aed), m| {
+            (fcy + m.amount, aed + if posted_bank { m.posted } else { m.at_account_rate })
+        })
     }
 
     /// In its currency.
     pub fn balance(&self, day: Date) -> Decimal {
-        self.at(day).0
-    }
-
-    /// The AED it is carried at: what its opening balance and lines were posted at, whatever the account's rate now.
-    pub fn carried(&self, day: Date) -> Decimal {
-        self.at(day).1
+        self.at(day, true).0
     }
 }
 
-pub(crate) async fn fx_accounts(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<FxAccount>> {
+/// A matched document posts its own bank leg. Sum those legs and the separate bank difference,
+/// which alone uses the account rate. An interrupted match can still have no payment id.
+fn matched_aed(t: &Tx, a: &AccountData, amounts: &ledger::BankAmounts) -> Option<Decimal> {
+    let documents: Decimal = t
+        .data
+        .links
+        .iter()
+        .map(|l| match l.kind.as_str() {
+            "payment" | "invoice" | "expense" => amounts.payments.get(&(l.id, l.payment_id)).copied(),
+            "cheque" => amounts.cheques.get(&t.id).copied(),
+            _ => None,
+        })
+        .sum::<Option<Decimal>>()?;
+    Some(documents + t.data.difference.as_ref().map_or(Decimal::ZERO, |d| round2(d.amount * t.rate(a))))
+}
+
+pub(crate) async fn fx_accounts(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    src: Option<&ledger::Sources>,
+) -> AppResult<Vec<FxAccount>> {
     let mut out = Vec::new();
+    let mut amounts = None;
     for (id, a) in load_accounts(st, ctx).await?.into_iter().filter(|(_, a)| a.currency != AED) {
         // Only lines in the books: one not reconciled yet (or ignored) posts nothing, and the receipt it may be is
         // still an open invoice, revalued there.
@@ -824,7 +853,14 @@ pub(crate) async fn fx_accounts(st: &AppState, ctx: &CompanyCtx) -> AppResult<Ve
             .await?
             .into_iter()
             .filter(|t| matches!(t.data.status(), "matched" | "categorised"))
-            .map(|t| (t.date, t.data.amount, round2(t.data.amount * t.rate(&a))))
+            .map(|t| {
+                let at_account_rate = round2(t.data.amount * t.rate(&a));
+                let posted = src
+                    .filter(|_| !t.data.links.is_empty())
+                    .and_then(|s| matched_aed(&t, &a, amounts.get_or_insert_with(|| s.bank_amounts())))
+                    .unwrap_or(at_account_rate);
+                FxMovement { day: t.date, amount: t.data.amount, at_account_rate, posted }
+            })
             .collect();
         let opening = (a.opening_balance, round2(a.opening_balance * a.opening_rate.unwrap_or_else(|| a.rate())));
         out.push(FxAccount {
@@ -1278,7 +1314,7 @@ pub(crate) async fn stripe_comparison(st: &AppState, ctx: &CompanyCtx, day: Opti
     let book = if currency == AED {
         ledger_balances(st, ctx, std::slice::from_ref(&a.ledger_code), date).await?[&a.ledger_code]
     } else {
-        fx_accounts(st, ctx)
+        fx_accounts(st, ctx, None)
             .await?
             .iter()
             .find(|f| f.code == a.ledger_code)

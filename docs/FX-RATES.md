@@ -224,6 +224,8 @@ through the app's own code, and prints the latest USD rate of each. The other te
 - The point of sale's rates are filled in by a button, not refreshed automatically: an admin still saves the
   day's rates (the till refuses a rate older than the day before the sale).
 - Employee expense claims keep the card statement's rate and the receipt's tax rate as typed.
-- A revaluation carries a bank account's lines at the account's rate when they were categorised or matched: a line
-  matched to a payment recorded by hand at another rate counts at the account's. Payments made in a currency other
-  than both the document's and the account's are matched by hand.
+- Under IAS 21.23(a), a new revaluation restates the foreign bank balance at the closing rate. It compares
+  that value with the AED actually posted, including each matched payment or purchase and any separate
+  difference. A manual receipt retains its own settlement rate. Earlier runs retain the previous account-rate
+  calculation. To correct one in an open period, undo it and run it again.
+- Payments in a third currency are matched by hand.

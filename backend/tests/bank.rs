@@ -1946,6 +1946,35 @@ async fn a_close_expense_match_requires_an_explicit_difference() {
 }
 
 #[tokio::test]
+async fn a_matched_receipt_is_revalued_from_its_posted_bank_amount() {
+    let Some((_, mut b, base, customer, _)) = bank_fixture("receipt-revalue").await else { return };
+    let accounts = format!("{base}/bank/accounts");
+    let eur = |rate: &str| json!({"name":"Euros","currency":"EUR","exchange_rate":rate});
+    let bank = b.ok("POST", &accounts, Some(eur("3.9"))).await;
+    let code = bank["ledger_code"].as_str().unwrap();
+    let account = bank["id"].as_str().unwrap();
+    let body = json!({"kind":"invoice","customer_id":customer["id"],"issue_date":"2026-11-01","currency":"EUR",
+        "exchange_rate":"4","payment_means":"30","transaction_flags":"00000000",
+        "lines":[{"description":"Work","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"1000","tax_category":"S"}]});
+    let draft = b.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+    let inv = format!("{base}/invoices/{}", draft["id"].as_str().unwrap());
+    b.ok("POST", &format!("{inv}/issue"), None).await;
+    let pay = json!({"date":"2026-11-20","amount":"1050","method":"30","rate":"4"});
+    let paid = b.ok("POST", &format!("{inv}/payments"), Some(pay)).await;
+    let lines = statement(&mut b, &base, account, "20/11/2026;Wire;F;;1050;\n").await;
+    let path = format!("{base}/bank/transactions/{}/match", lines["F"]["id"].as_str().unwrap());
+    let links = json!({"links":[{"kind":"payment","id":draft["id"],"payment_id":paid["payments"][0]["id"]}]});
+    b.ok("POST", &path, Some(links)).await;
+    assert_eq!(balance(&mut b, &base, "2026-11-30", code).await, dec("4200"));
+    let runs = format!("{base}/ledger/fx-revaluations");
+    let run = b.ok("POST", &runs, Some(json!({"date":"2026-11-30","rates":{"EUR":"4.1"}}))).await;
+    assert_eq!(run["effect"]["EUR"], "105.00");
+    b.ok("PUT", &format!("{accounts}/{account}"), Some(eur("3.8"))).await;
+    assert_eq!(balance(&mut b, &base, "2026-11-30", code).await, dec("4305"));
+    assert_eq!(balance(&mut b, &base, "2026-12-01", code).await, dec("4200"));
+}
+
+#[tokio::test]
 async fn bank_claims_receipts_before_checking_other_matches() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("claims").await else { return };
     let lines =

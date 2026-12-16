@@ -998,6 +998,8 @@ async fn test_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct RunData {
+    /// Older runs keep their original carrying basis, including in filed periods.
+    pub posted_bank: bool,
     pub rates: BTreeMap<String, Decimal>,
     pub sources: BTreeMap<String, Option<Source>>,
     pub by: Option<Uuid>,
@@ -1069,7 +1071,7 @@ async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     crate::ledger::role_code_for(&custom, crate::ledger::acct::FX_UNREALISED)?;
     let books = Box::pin(crate::ledger::Books::load_for_revaluation(&st, &ctx)).await?;
-    let mut data = RunData { by: Some(ctx.auth.user_id), ..Default::default() };
+    let mut data = RunData { posted_bank: true, by: Some(ctx.auth.user_id), ..Default::default() };
     let mut e = Errors::default();
     for currency in books.foreign_currencies(date) {
         let given = req.rates.get(&currency).copied();
