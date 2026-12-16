@@ -8,7 +8,7 @@ mod common;
 
 use axum::http::StatusCode;
 use base64::Engine;
-use common::{Browser, fake_smtp, test_config, verify_email, wait_mail};
+use common::{Browser, edit_sealed, fake_smtp, test_config, verify_email, wait_mail};
 use fiscenvo::{AppState, app, crypto};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -2386,42 +2386,6 @@ async fn historical_match_does_not_pay_new_batch() {
     assert_eq!(ceo.ok("GET", &format!("{base}/expenses/{first}"), None).await["open_balance"], "60.00");
     pay_line(&mut ceo, &first, "-60").await;
     assert_eq!(ceo.ok("GET", &format!("{batches}/{partial}"), None).await["status"], "paid");
-}
-
-/// Rewrites one sealed row (`table`, `id`) as an older version of the app wrote it, with the company key its recovery
-/// key opens.
-async fn edit_sealed(
-    db: &sqlx::PgPool,
-    base: &str,
-    recovery: &str,
-    table: &str,
-    id: &str,
-    edit: impl FnOnce(&mut Value),
-) {
-    let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
-    let wrapped: Vec<u8> = sqlx::query_scalar("SELECT recovery_wrapped_dek FROM companies WHERE id = $1")
-        .bind(cid)
-        .fetch_one(db)
-        .await
-        .unwrap();
-    let raw = crypto::parse_recovery_key(recovery).unwrap();
-    let dek =
-        crypto::open_sealed_key(&crypto::recovery_secret(&raw), &fiscenvo::company::recovery_aad(cid, 1), &wrapped)
-            .unwrap();
-    let id: uuid::Uuid = id.parse().unwrap();
-    let sealed: Vec<u8> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT data FROM {table} WHERE id = $1")))
-        .bind(id)
-        .fetch_one(db)
-        .await
-        .unwrap();
-    let mut data: Value = fiscenvo::company::open_doc(&dek, table, id, &sealed).unwrap();
-    edit(&mut data);
-    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET data = $2 WHERE id = $1")))
-        .bind(id)
-        .bind(fiscenvo::company::seal_doc(&dek, table, id, &data))
-        .execute(db)
-        .await
-        .unwrap();
 }
 
 /// A batch whose first bill a line paid under the public release (before bills had payments: the link has no payment

@@ -136,7 +136,8 @@ posts nothing.
 - A printed purchase voucher protects the payment direction, supplier, document, date, method, currency,
   amount and balance after payment. A conflicting edit returns `409 voucher_locked`. Reverse and replace
   an immediate purchase, or remove the numbered bill payment before correcting it. Cancelling a payment
-  retires the number and a replacement gets a new one. An employee claim can be printed after reimbursement.
+  retires the number and a replacement gets a new one. A voucher an employee claim got before employee outlays
+  stopped getting one is retired when its reimbursement is undone or redated.
 - **JSON.** `?format=json` gives what the PDF prints.
 - **Portal.** The customer portal lists the receipt vouchers issued for the customer's payments, with their PDFs.
 

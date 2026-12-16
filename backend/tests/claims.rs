@@ -6,7 +6,7 @@ mod common;
 
 use axum::http::StatusCode;
 use base64::Engine;
-use common::{Browser, fake_smtp, test_config, verify_email, wait_mail};
+use common::{Browser, edit_sealed, fake_smtp, test_config, verify_email, wait_mail};
 use fiscenvo::{AppState, app};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -673,4 +673,88 @@ async fn booked_claim_expense_keeps_what_is_owed() {
     let paid = acc.ok("GET", &path, None).await;
     assert_eq!(paid["paid_at"], "2026-12-05");
     assert_eq!(num(&paid["totals"]["recoverable_vat_aed"]), Decimal::from(5));
+}
+
+/// A reimbursement whose purchase got a payment voucher before employee outlays stopped getting one (docs/SALES.md
+/// "Vouchers"): undoing it retires the number, as removing a payment does, and the books are as before. A purchase's
+/// own payment keeps its voucher locked against the same undo of a bank match.
+#[tokio::test]
+async fn undone_reimbursement_retires_an_earlier_voucher() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@voucher.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let recovery = made["recovery_key"].as_str().unwrap().to_string();
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let c = ceo.ok("POST", &format!("{base}/claims"), Some(json!({}))).await;
+    let r = receipt("Office Mart", "105", "5", Some("100111222333003"), "simplified", "office");
+    ceo.ok("POST", &format!("{base}/claims/{}/receipts", id(&c)), Some(r)).await;
+    let c = ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
+    let claimed = id(&ceo.ok("GET", &format!("{base}/expenses"), None).await[0]);
+    let bought = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({"date":"2026-11-01","supplier_name":"Depot","description":"Paper","category":"office",
+                "currency":"AED","net_amount":"100","vat_amount":"0","treatment":"out_of_scope",
+                "payment_method":"bank_transfer","paid_at":"2026-11-10"})),
+        )
+        .await;
+    let account = ceo
+        .ok("POST", &format!("{base}/bank/accounts"), Some(json!({"name":"Current","opening_balance":"50000"})))
+        .await;
+    let csv = "Date;Description;Reference;Debit;Credit\n05/11/2026;DEPOT;T1;100.00;\n05/12/2026;TRANSFER;T2;105.00;\n";
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", id(&account)),
+        Some(json!({"content":csv,"filename":"dec"})),
+    )
+    .await;
+    let lines = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={}", id(&account)), None).await;
+    let line = |r: &str| id(lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == r).unwrap());
+    let tx = |l: &str, action: &str| format!("{base}/bank/transactions/{}/{action}", line(l));
+    let books = async |u: &mut Browser| {
+        let tb = format!("{base}/ledger/reports/trial-balance?as_of=2026-12-31");
+        (u.ok("GET", &tb, None).await, u.ok("GET", &format!("{tb}&basis=cash"), None).await)
+    };
+    let owed = books(&mut ceo).await;
+
+    let link = json!({"links":[{"kind":"claim","id":c["id"]}]});
+    ceo.ok("POST", &tx("T2", "match"), Some(link)).await;
+    let path = format!("{base}/expenses/{claimed}");
+    assert_eq!(ceo.ok("GET", &path, None).await["paid_at"], "2026-12-05");
+    // Numbered when it was still printed for an employee's outlay.
+    edit_sealed(&db, &base, &recovery, "expenses", &claimed, |d| d["voucher"] = json!("PV-00001")).await;
+    sqlx::query("UPDATE companies SET payment_voucher_seq = 1 WHERE id = $1::uuid")
+        .bind(made["company"]["id"].as_str())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(ceo.ok("GET", &path, None).await["voucher"], "PV-00001");
+    ceo.ok("POST", &tx("T2", "reset"), None).await;
+    let undone = ceo.ok("GET", &path, None).await;
+    assert_eq!((undone["paid_at"].as_str(), undone["voucher"].as_str()), (None, None), "{undone}");
+    assert_eq!(ceo.ok("GET", &format!("{base}/claims/{}", id(&c)), None).await["status"], "approved");
+    assert_eq!(books(&mut ceo).await, owed, "the books are back to the claim owed");
+
+    // A bank line that paid a purchase earlier than recorded moved its payment; its voucher now proves that payment.
+    let link = json!({"links":[{"kind":"expense","id":bought["id"]}]});
+    ceo.ok("POST", &tx("T1", "match"), Some(link)).await;
+    let path = format!("{base}/expenses/{}", id(&bought));
+    let voucher = ceo.ok("GET", &format!("{path}/voucher?format=json"), None).await;
+    assert_eq!((voucher["number"].as_str(), voucher["date"].as_str()), (Some("PV-00002"), Some("2026-11-05")));
+    let (status, err) = ceo.call("POST", &tx("T1", "reset"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("voucher_locked")), "{err}");
+    let kept = ceo.ok("GET", &path, None).await;
+    assert_eq!((kept["paid_at"].as_str(), kept["voucher"].as_str()), (Some("2026-11-05"), Some("PV-00002")));
 }
