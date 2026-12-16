@@ -452,6 +452,12 @@ value or weight (`weight` on the item, kg per unit; `422 movement_ids.<i>: no_we
 the costs of purchase include import duties, transport, handling and other costs directly attributable to
 bringing the goods to their present location; taxes the entity recovers are not part of them.
 
+New allocations of freight and disassembly costs give each receipt or component its whole fils first.
+The largest fractional remainders receive one more fils each until the full cost is allocated. Ties
+follow line order. New switches to per-location averages use the same rule to split stock value
+when no location is short. Earlier documents and existing switches to per-location averages keep their original
+rounding when stock history is replayed.
+
 - Only what the purchase booked **as cost** can be added: its expense account's debits (the net, plus VAT that
   cannot be recovered under partial exemption). Recoverable VAT, import VAT paid at customs or reverse charged
   included, is in 1300 Input VAT and never part of it. What other landed costs and the stock receipts the purchase

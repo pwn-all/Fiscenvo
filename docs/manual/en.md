@@ -1650,7 +1650,8 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   same cell first, reopen the sheet, check the quantity together and enter the agreed count.
 - **Landed costs.** Record the freight, duty, insurance or clearing bill as a purchase as usual. Then, under
   **Inventory → Landed costs**, choose the purchase, the receipts it relates to and how to share it (by quantity,
-  value or weight), check the preview and save. On its date the cost moves from the purchase into the stock
+  value or weight), check the preview and save. The largest fractional shares of a fils receive any
+  remaining fils, in line order for ties. On its date the cost moves from the purchase into the stock
   value of the received goods still held; the share of those already sold goes to cost of sales. Recoverable
   VAT, import VAT included, is never added. Manual receipts and landed costs share the available cost in the
   first line's account and dimensions. An edit must still cover every linked receipt and landed cost.

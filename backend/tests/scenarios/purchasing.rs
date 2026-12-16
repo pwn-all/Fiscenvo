@@ -109,6 +109,34 @@ async fn stock_links_commit_with_the_matching_document() {
 }
 
 #[tokio::test]
+async fn freight_of_three_fils_is_shared_across_six_receipts() {
+    let Some(mut co) = Co::start("Dina", profile("Freight LLC", "الشحن", "100123456700003")).await else { return };
+    let order = stock_order(&mut co, false).await;
+    let (u, base) = (&mut co.owner, &co.base);
+    for _ in 0..6 {
+        u.post(&format!("{order}/receive"), quantity("2026-03-02", "1")).await;
+    }
+    u.post(&format!("{order}/bill"), quantity("2026-03-03", "6")).await;
+    let freight=u.post(&format!("{base}/expenses"),json!({"date":"2026-03-03","supplier_name":"Freight Co",
+        "description":"Freight","category":"other","currency":"AED","net_amount":"0.03","vat_amount":"0","treatment":"out_of_scope"})).await;
+    let receipts = u.get(&format!("{base}/stock/receipts")).await;
+    let ids: Vec<_> = receipts["receipts"].as_array().unwrap().iter().map(|x| &x["movement_id"]).collect();
+    assert_eq!(ids.len(), 6);
+    let landed = u
+        .post(
+            &format!("{base}/stock/landed-costs"),
+            json!({"date":"2026-03-03","expense_id":freight["id"],
+        "charge":"freight","method":"quantity","movement_ids":ids}),
+        )
+        .await;
+    let values: Vec<_> = landed["lines"].as_array().unwrap().iter().map(|x| d(&x["amount"])).collect();
+    assert!(values.iter().all(|x| *x >= Decimal::ZERO), "{values:?}");
+    assert_eq!(values.iter().sum::<Decimal>(), dec("0.03"));
+    let t = check_books(u, base, "2026-03-03", "landed freight", Expect::default()).await;
+    assert_eq!(t.get("1200"), dec("60.03"));
+}
+
+#[tokio::test]
 async fn cash_clears_the_paid_share_of_goods_and_freight() {
     let Some(mut co) = Co::start("Dina", profile("Freight LLC", "الشحن للتجارة", "100123456700003")).await
     else {

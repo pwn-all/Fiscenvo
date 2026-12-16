@@ -714,6 +714,12 @@ impl EventKind {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LandedReceipt {
+    pub id: Uuid,
+    pub largest_remainder: bool,
+}
+
 /// One change of quantity, stored or derived. `quantity` is signed: + in, − out.
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -728,7 +734,7 @@ pub struct Event {
     /// Which batches, serials and bins the units are (quantities positive); the rest has none.
     pub lots: Vec<LotLine>,
     /// A landed cost: the receipt (its movement id) whose units it belongs to.
-    pub receipt: Option<Uuid>,
+    pub receipt: Option<LandedReceipt>,
     /// The tracking dimension values of its cost (B115): a sale's are its invoice line's, a movement's its own.
     pub dims: crate::dimensions::Dims,
 }
@@ -894,7 +900,16 @@ pub fn value(events: Vec<Event>, start_average: Decimal) -> Valuation {
     value_with(events, start_average, None)
 }
 
-pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_from: Option<Date>) -> Valuation {
+pub fn value_with(events: Vec<Event>, start_average: Decimal, per_location_from: Option<Date>) -> Valuation {
+    value_pools(events, start_average, per_location_from, true)
+}
+
+fn value_pools(
+    mut events: Vec<Event>,
+    start_average: Decimal,
+    per_location_from: Option<Date>,
+    largest_remainder: bool,
+) -> Valuation {
     events.sort_by_key(|e| (e.date, e.kind as u8, e.source_id));
     let company = Uuid::nil();
     let mut pools: BTreeMap<Uuid, Pool> =
@@ -908,12 +923,12 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
     let mut lot_info: BTreeMap<String, LotInfo> = BTreeMap::new();
     let mut history = Vec::with_capacity(events.len());
     // The receipts landed costs belong to, and which of their units are where (`Fifo`).
-    let watched: BTreeSet<Uuid> = events.iter().filter_map(|e| e.receipt).collect();
+    let watched: BTreeSet<Uuid> = events.iter().filter_map(|e| e.receipt.map(|r| r.id)).collect();
     let mut fifo = Fifo::default();
     for e in events {
         if !split && per_location_from.is_some_and(|d| e.date >= d) {
             split = true;
-            pools = split_pool(pools.remove(&company).unwrap_or_default(), &locations, &transit);
+            pools = split_pool(pools.remove(&company).unwrap_or_default(), &locations, &transit, largest_remainder);
         }
         // A location (or transfer) without a pool yet starts at the company's current average.
         let company_avg = |pools: &BTreeMap<Uuid, Pool>| {
@@ -973,7 +988,7 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
                 let amount = e.unit_cost.unwrap_or_default();
                 let shares: Vec<(Uuid, Decimal)> = match e.receipt {
                     None => vec![(key, round2(amount))],
-                    Some(r) => {
+                    Some(LandedReceipt { id: r, largest_remainder }) => {
                         let received: Decimal = history
                             .iter()
                             .filter(|a: &&Applied| a.kind == EventKind::Receipt && a.source_id == r)
@@ -985,7 +1000,7 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
                         let part =
                             if received > Decimal::ZERO { round2(amount * kept / received) } else { Decimal::ZERO };
                         let places = at.iter().map(|(p, _)| if split { *p } else { company });
-                        places.zip(crate::assembly::shares(part, &weights)).collect()
+                        places.zip(crate::assembly::pool_shares(part, &weights, largest_remainder)).collect()
                     }
                 };
                 let mut change = Decimal::ZERO;
@@ -1236,9 +1251,13 @@ impl Fifo {
 }
 
 /// The company pool split into one per location and per transfer in transit when averages start being kept
-/// per location: each part quantity × the company average, the rounding rest to the largest part, so the
-/// stock value does not change on the switch.
-fn split_pool(c: Pool, locations: &BTreeMap<Uuid, Decimal>, transit: &BTreeMap<Uuid, Decimal>) -> BTreeMap<Uuid, Pool> {
+/// per location. Keep the company value unchanged, spreading any rounding over the locations.
+fn split_pool(
+    c: Pool,
+    locations: &BTreeMap<Uuid, Decimal>,
+    transit: &BTreeMap<Uuid, Decimal>,
+    largest_remainder: bool,
+) -> BTreeMap<Uuid, Pool> {
     let mut out: BTreeMap<Uuid, Pool> = locations
         .iter()
         .chain(transit.iter())
@@ -1246,9 +1265,16 @@ fn split_pool(c: Pool, locations: &BTreeMap<Uuid, Decimal>, transit: &BTreeMap<U
         .map(|(k, q)| (*k, Pool { qty: *q, val: round2(*q * c.avg), avg: c.avg, written_down: Decimal::ZERO }))
         .collect();
     let weights: Vec<_> = out.values().map(|p| p.qty.max(Decimal::ZERO)).collect();
-    for (p, loss) in out.values_mut().zip(crate::assembly::shares(c.written_down, &weights)) {
+    for (p, loss) in out.values_mut().zip(crate::assembly::pool_shares(c.written_down, &weights, largest_remainder)) {
         p.written_down = loss;
     }
+    if largest_remainder && !out.is_empty() && out.values().all(|p| p.qty > Decimal::ZERO) {
+        for (pool, value) in out.values_mut().zip(crate::assembly::shares(c.val, &weights)) {
+            pool.val = value;
+        }
+        return out;
+    }
+    // A shortage is valued at the company's average, even if it offsets stock at another location.
     let rest = c.val - out.values().map(|p| p.val).sum::<Decimal>();
     if !rest.is_zero() {
         match out.values_mut().max_by_key(|p| p.qty.abs()) {
@@ -1315,8 +1341,8 @@ async fn valuations_with(
     }
     // Everything recorded before locations existed is at the main location.
     let main = inventory::main_location(&inventory::load_locations(st, ctx).await?);
-    let per_location_from =
-        inventory::settings(st, ctx).await?.location_costing_from.as_deref().and_then(v::parse_date);
+    let options = inventory::settings(st, ctx).await?;
+    let per_location_from = options.location_costing_from.as_deref().and_then(v::parse_date);
     let mut push = |item: Uuid, e: Event| {
         if let Some(list) = events.get_mut(&item).filter(|_| until.is_none_or(|u| e.date <= u)) {
             list.push(e);
@@ -1400,7 +1426,17 @@ async fn valuations_with(
     }
     Ok(events
         .into_iter()
-        .map(|(id, ev)| (id, value_with(ev, tracked[&id].data.cost.unwrap_or_default(), per_location_from)))
+        .map(|(id, ev)| {
+            (
+                id,
+                value_pools(
+                    ev,
+                    tracked[&id].data.cost.unwrap_or_default(),
+                    per_location_from,
+                    options.largest_remainder,
+                ),
+            )
+        })
         .collect())
 }
 
@@ -2735,6 +2771,23 @@ mod tests {
     }
 
     #[test]
+    fn small_pool_values_stay_nonnegative_when_split_between_locations() {
+        let mut events = Vec::new();
+        for n in 1..=6 {
+            let mut receipt = ev(1, EventKind::Receipt, "1", Some(if n <= 3 { "0.01" } else { "0" }));
+            receipt.location = Uuid::from_u128(n);
+            events.push(receipt);
+        }
+        let mut after = ev(2, EventKind::Move, "0", None);
+        after.location = events[0].location;
+        let switch = after.date;
+        events.push(after);
+        let v = value_with(events, Decimal::ZERO, Some(switch));
+        assert_eq!(v.value, d("0.03"));
+        assert!(v.pools.values().all(|p| p.val >= Decimal::ZERO && p.val <= d("0.01")));
+    }
+
+    #[test]
     fn per_location_averages_from_their_date_and_landed_costs_join_the_stock_value() {
         let (a, b, empty) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let at = |mut e: Event, l: Uuid| {
@@ -2797,7 +2850,7 @@ mod tests {
             posts.iter().flat_map(|p| &p.lines).filter(|l| l.account == account).map(|l| l.debit - l.credit).sum()
         };
         let landed = |day: u8, amount: &str, r: &Event| Event {
-            receipt: Some(r.source_id),
+            receipt: Some(LandedReceipt { id: r.source_id, largest_remainder: true }),
             ..ev(day, EventKind::Landed, "0", Some(amount))
         };
         // 10 received at 10, 9 sold, 100 more received, then 100 of freight on the first 10: the unit still held
@@ -2864,8 +2917,10 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        let landed =
-            |day: u8, r: &Event| Event { receipt: Some(r.source_id), ..ev(day, EventKind::Landed, "0", Some("100")) };
+        let landed = |day: u8, r: &Event| Event {
+            receipt: Some(LandedReceipt { id: r.source_id, largest_remainder: true }),
+            ..ev(day, EventKind::Landed, "0", Some("100"))
+        };
         // (part of the freight in stock, 1200 = valuation, total cost of sales)
         let split = |events: Vec<Event>, from: Option<u8>| {
             let from = from.map(|d| Date::from_calendar_date(2026, time::Month::March, d).unwrap());

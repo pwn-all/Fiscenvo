@@ -157,6 +157,8 @@ pub struct Settings {
     /// From this date each location keeps its own average cost (`items::value_with`); before it, one average
     /// for the company. Set through `/stock/options`.
     pub location_costing_from: Option<String>,
+    /// How stock values and existing write-downs were shared when the company switched to location costing.
+    pub largest_remainder: bool,
     /// Batches expiring within this many days are flagged (default 30).
     pub expiry_warning_days: Option<i64>,
 }
@@ -357,6 +359,7 @@ async fn put_settings(
     // The options keep their own endpoint (`put_options`): read them under the row lock and keep them.
     let old = locked_settings(&mut tx, &ctx).await?;
     (s.location_costing_from, s.expiry_warning_days) = (old.location_costing_from, old.expiry_warning_days);
+    s.largest_remainder = old.largest_remainder;
     store_settings(&mut tx, &ctx, &s).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock.settings_updated", json!({ "members": s.member_locations.len() })).await;
@@ -426,6 +429,9 @@ async fn put_options(
         }
     }
     let changed = s.location_costing_from != from;
+    if changed {
+        s.largest_remainder = true;
+    }
     (s.location_costing_from, s.expiry_warning_days) = (from, Some(days));
     store_settings(&mut tx, &ctx, &s).await?;
     tx.commit().await?;

@@ -152,8 +152,44 @@ fn assembly_json(a: &Stored<AssemblyDoc>) -> Value {
     out
 }
 
-/// Shares of `amount` by `weights` (2 decimals), the rounding rest to the largest weight, so they add up.
+/// Allocate whole fils by largest remainder. Equal remainders keep receipt order. Multiplying
+/// first preserves fractional weights where it fits, but two large legal costs can exceed Decimal.
 pub fn shares(amount: Decimal, weights: &[Decimal]) -> Vec<Decimal> {
+    let total: Decimal = weights.iter().sum();
+    if total.is_zero() {
+        return vec![Decimal::ZERO; weights.len()];
+    }
+    let mut out = Vec::with_capacity(weights.len());
+    let mut order = Vec::with_capacity(weights.len());
+    for (i, &weight) in weights.iter().enumerate() {
+        let share = amount.checked_mul(weight).map_or_else(|| amount * (weight / total), |product| product / total);
+        let whole = round2(share.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero));
+        out.push(whole);
+        if !weight.is_zero() {
+            order.push((i, (share - whole).abs()));
+        }
+    }
+    let mut left = amount - out.iter().sum::<Decimal>();
+    if !left.is_zero() {
+        order.sort_by_key(|(_, fraction)| std::cmp::Reverse(*fraction));
+        let fils = Decimal::new(if left < Decimal::ZERO { -1 } else { 1 }, 2);
+        for (i, _) in order {
+            out[i] += fils;
+            left -= fils;
+            if left.is_zero() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Posted charges store the allocation by receipt. Older location pools must also replay their
+/// original rounding when splitting one receipt between locations or switching to separate averages.
+pub(crate) fn pool_shares(amount: Decimal, weights: &[Decimal], largest_remainder: bool) -> Vec<Decimal> {
+    if largest_remainder {
+        return shares(amount, weights);
+    }
     let total: Decimal = weights.iter().sum();
     if total.is_zero() {
         return weights.iter().map(|_| Decimal::ZERO).collect();
@@ -368,6 +404,8 @@ pub struct LandedDoc {
     pub amount: Decimal,
     pub date: String,
     pub lines: Vec<LandedLine>,
+    /// Keep the allocation rule with the sealed charge so earlier location values stay fixed.
+    pub largest_remainder: bool,
     pub notes: Option<String>,
     pub created_by: Option<String>,
 }
@@ -579,6 +617,7 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
         amount,
         date: date.to_string(),
         lines,
+        largest_remainder: true,
         notes,
         created_by: Some(ctx.auth.name.clone()),
     };
@@ -691,7 +730,7 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
                 source_id: l.id,
                 reference: l.number.clone(),
                 expense_linked: false,
-                receipt: Some(x.movement_id),
+                receipt: Some(items::LandedReceipt { id: x.movement_id, largest_remainder: l.doc.largest_remainder }),
                 dims: Default::default(),
                 lots: Vec::new(),
             };
@@ -937,6 +976,18 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn small_freight_charges_never_make_a_share_negative() {
+        let equal = shares(d("5"), &[Decimal::ONE; 200]);
+        assert_eq!(equal.iter().sum::<Decimal>(), d("5"));
+        assert_eq!(equal.iter().filter(|x| **x == d("0.03")).count(), 100);
+        assert!(equal.iter().all(|n| [d("0.02"), d("0.03")].contains(n)));
+        let small = shares(d("0.01"), &[d("0"), d("1"), d("1"), d("1")]);
+        assert_eq!(small, vec![d("0"), d("0.01"), d("0"), d("0")]);
+        let large = shares(d("1000000000000"), &[d("1000000000000000000"); 3]);
+        assert_eq!(large.iter().sum::<Decimal>(), d("1000000000000"));
     }
 
     #[test]
