@@ -7,6 +7,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import AuthShell from '#lib/components/AuthShell.svelte';
 	import Field from '#lib/components/Field.svelte';
+	import CodeInput from '#lib/components/CodeInput.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import { passkeyErrorText, passkeysAvailable, signInWithPasskey } from '#lib/passkeys.ts';
 
@@ -16,6 +17,7 @@
 	let needTotp = $state(false);
 	let emailCode = $state('');
 	let needEmailCode = $state(false);
+	let codeBoxes = $state<ReturnType<typeof CodeInput>>();
 	let busy = $state(false);
 	let error = $state('');
 	const reason = page.url.searchParams.get('reason');
@@ -67,8 +69,7 @@
 				needEmailCode = true;
 			} else {
 				error = errorText(err);
-				if (err instanceof ApiError && err.error === 'invalid_totp') totp = '';
-				if (err instanceof ApiError && err.error === 'invalid_email_code') emailCode = '';
+				if (err instanceof ApiError && (err.error === 'invalid_totp' || err.error === 'invalid_email_code')) codeBoxes?.clear();
 			}
 		} finally {
 			busy = false;
@@ -84,16 +85,7 @@
 		{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 
 		{#if needEmailCode}
-			<Field
-				id="email_code"
-				label={t('mfa.email_code')}
-				hint={t('mfa.email_code_hint')}
-				bind:value={emailCode}
-				autocomplete="one-time-code"
-				inputmode="numeric"
-				maxlength={6}
-				dir="ltr"
-			/>
+			<CodeInput id="email_code" label={t('mfa.email_code')} hint={t('mfa.email_code_hint')} bind:value={emailCode} bind:this={codeBoxes} autofocus />
 			<button type="button" class="btn ghost sm" onclick={resendCode} disabled={busy}>{t('mfa.resend_code')}</button>
 		{:else if !needTotp}
 			<Field id="email" label={t('auth.email')} type="email" bind:value={email} autocomplete="username" inputmode="email" />
@@ -105,16 +97,7 @@
 				</span>
 			</div>
 		{:else}
-			<Field
-				id="totp"
-				label={t('auth.totp')}
-				hint={t('auth.totp_hint')}
-				bind:value={totp}
-				autocomplete="one-time-code"
-				inputmode="numeric"
-				maxlength={6}
-				dir="ltr"
-			/>
+			<CodeInput id="totp" label={t('auth.totp')} hint={t('auth.totp_hint')} bind:value={totp} bind:this={codeBoxes} autofocus />
 		{/if}
 
 		<button

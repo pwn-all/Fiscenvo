@@ -39,7 +39,9 @@ export const en = {
 	'team.pw_body': 'Use it after a suspected compromise. They are signed out everywhere now. At their next sign-in they must choose a new password before anything else. Their API tokens and connectors lose access to this company for good. It is recorded in the audit log.',
 	'team.pw_required': 'They must change their password at their next sign-in',
 	'team.pw_pending': 'Password change pending',
-	'err.password_change_required': 'Change your password first.'
+	'err.password_change_required': 'Change your password first.',
+	// Each box of a 6-digit code, for screen readers (the group has the field's label).
+	'otp.digit': 'Digit {n} of {total}'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -82,5 +84,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'team.pw_body': 'استخدمها بعد الاشتباه في حدوث اختراق. يتم تسجيل خروجهم من جميع الأماكن الآن. وعند تسجيل دخولهم التالي، يجب عليهم اختيار كلمة مرور جديدة قبل أي شيء آخر. وتفقد رموز API الخاصة بهم وموصلاتهم حق الوصول إلى هذه الشركة نهائيًا. ويتم تسجيل ذلك في سجل التدقيق.',
 	'team.pw_required': 'يجب عليهم تغيير كلمة المرور عند تسجيل الدخول التالي',
 	'team.pw_pending': 'تغيير كلمة المرور معلّق',
-	'err.password_change_required': 'قم بتغيير كلمة مرورك أولاً.'
+	'err.password_change_required': 'قم بتغيير كلمة مرورك أولاً.',
+	'otp.digit': 'Digit {n} of {total}'
 };

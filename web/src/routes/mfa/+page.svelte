@@ -9,6 +9,7 @@
 	import { addPasskey, passkeyErrorText, passkeysAvailable } from '#lib/passkeys.ts';
 	import AuthShell from '#lib/components/AuthShell.svelte';
 	import Field from '#lib/components/Field.svelte';
+	import CodeInput from '#lib/components/CodeInput.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
 	type Setup = { secret: string; otpauth_url: string; qr_svg: string };
@@ -19,6 +20,7 @@
 	let password = $state('');
 	let code = $state('');
 	let setup = $state<Setup | null>(null);
+	let codeBoxes = $state<ReturnType<typeof CodeInput>>();
 	const canPasskey = passkeysAvailable();
 	const user = $derived(app.me?.user);
 	// A user who already has a factor must sign in with it; this page only enrols a first one.
@@ -80,7 +82,7 @@
 		} catch (err) {
 			errs = fieldErrors(err);
 			if (!Object.keys(errs).length) error = errorText(err);
-			if (errs.code) code = '';
+			if (errs.code) codeBoxes?.clear();
 		} finally {
 			busy = false;
 		}
@@ -134,16 +136,7 @@
 							<code class="secret" dir="ltr">{grouped}</code>
 							<a class="small" href={setup.otpauth_url}>{t('mfa.totp_open')}</a>
 						</div>
-						<Field
-							id="mfa-code"
-							label={t('auth.totp')}
-							bind:value={code}
-							inputmode="numeric"
-							autocomplete="one-time-code"
-							maxlength={6}
-							dir="ltr"
-							error={errs.code}
-						/>
+						<CodeInput id="mfa-code" label={t('auth.totp')} bind:value={code} bind:this={codeBoxes} error={errs.code} />
 						<button class="btn primary block" type="submit" disabled={busy || !password || code.trim().length < 6}>
 							{busy ? t('common.loading') : t('mfa.totp_confirm')}
 						</button>

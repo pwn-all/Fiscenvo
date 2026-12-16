@@ -11,6 +11,7 @@
 	import { type Company, type CompanyProfile, type FilingProvider, type Session, type TaxSettings } from '#lib/types.ts';
 	import { filingInstalled, type FilingPlugin } from '#lib/plugins.ts';
 	import Field from '#lib/components/Field.svelte';
+	import CodeInput from '#lib/components/CodeInput.svelte';
 	import { setTheme, ui } from '#lib/theme.svelte.ts';
 	import { THEME_CHOICES } from '#lib/theme.ts';
 	import StepLegal from '#lib/components/StepLegal.svelte';
@@ -215,6 +216,8 @@
 	let totpSetup = $state<{ secret: string; otpauth_url: string } | null>(null);
 	let totpCode = $state('');
 	let totpPassword = $state('');
+	let totpErr = $state<string | null>(null);
+	let totpBoxes = $state<ReturnType<typeof CodeInput>>();
 	let sessions = $state<Session[] | null>(null);
 	const SESSIONS_SIZE_KEY = 'sessions_page_size';
 	let sessionsPage = $state(1);
@@ -254,6 +257,7 @@
 	async function toggleTotp(e: SubmitEvent) {
 		e.preventDefault();
 		const enabled = app.me?.user.totp_enabled;
+		totpErr = null;
 		try {
 			if (enabled) await post('/api/auth/totp/disable', { code: totpCode.trim(), password: totpPassword });
 			else await post('/api/auth/totp/enable', { secret: totpSetup!.secret, code: totpCode.trim(), password: totpPassword });
@@ -263,7 +267,9 @@
 			await loadMe();
 			toast(enabled ? t('sec.totp_disabled') : t('sec.totp_enabled'));
 		} catch (err) {
-			toastError(err);
+			totpErr = fieldErrors(err).code ?? null;
+			if (totpErr) totpBoxes?.clear();
+			else toastError(err);
 		}
 	}
 
@@ -548,7 +554,7 @@
 						{/if}
 						{#if totpIsLast}<p class="small muted">{t('mfa.last_factor_hint')}</p>{/if}
 						<div class="grid c2">
-							<Field id="totp-code" label={t('auth.totp')} bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" maxlength={6} dir="ltr" />
+							<CodeInput id="totp-code" label={t('auth.totp')} bind:value={totpCode} bind:this={totpBoxes} error={totpErr} />
 							<Field id="totp-pw" label={t('auth.password')} type="password" bind:value={totpPassword} autocomplete="current-password" />
 						</div>
 						<div class="row end">

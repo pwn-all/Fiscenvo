@@ -2741,3 +2741,43 @@ test('theme: the device decides until this browser chooses light or dark, and a 
 	flip(true);
 	assert.equal(painted.length, 3, 'no longer followed once stopped');
 });
+
+import { codeDigits, complete, enter, press, CODE_LENGTH } from './otp.ts';
+
+test('code boxes: typing moves on, Backspace moves back, a pasted code fills all six, the sixth digit completes it', () => {
+	const empty = Array<string>(CODE_LENGTH).fill('');
+	// Typing: each digit fills its box and moves to the next; a letter changes nothing.
+	let s = enter(empty, 0, '4');
+	assert.deepEqual([s.boxes.join(''), s.focus], ['4', 1]);
+	assert.deepEqual(enter(s.boxes, 1, 'x'), { boxes: s.boxes, focus: 1 });
+	for (const [i, d] of [...'12345'].entries()) s = enter(s.boxes, i + 1, d);
+	assert.deepEqual([s.boxes.join(''), s.focus], ['412345', 5], 'the last box keeps the focus');
+	assert.ok(complete(s.boxes), 'the sixth digit completes the code (the form submits)');
+	assert.ok(!complete(enter(empty, 0, '41234').boxes), 'five digits do not');
+	// Backspace: clears the box, or the one before when it is empty, and stays on the cleared box.
+	let b = press(s.boxes, 5, 'Backspace')!;
+	assert.deepEqual([b.boxes.join(''), b.focus], ['41234', 5]);
+	b = press(b.boxes, 5, 'Backspace')!;
+	assert.deepEqual([b.boxes.join(''), b.focus], ['4123', 4]);
+	assert.deepEqual(press(empty, 0, 'Backspace'), { boxes: empty, focus: 0 }, 'nothing before the first box');
+	// A cleared middle box stays empty (no shifting), so the code is incomplete until it is filled again.
+	const hole = press(s.boxes, 2, 'Delete')!;
+	assert.deepEqual([hole.boxes, hole.focus], [['4', '1', '', '3', '4', '5'], 2]);
+	assert.ok(!complete(hole.boxes));
+	assert.ok(complete(enter(hole.boxes, 2, '9').boxes));
+	// Paste or the device's one-time code: a whole code fills all six whichever box it lands in; a part fills from there.
+	assert.deepEqual(enter(empty, 3, '123 456'), { boxes: [...'123456'], focus: 5 });
+	assert.deepEqual(enter(empty, 4, '1234567'), { boxes: [...'123456'], focus: 5 }, 'extra digits are dropped');
+	assert.deepEqual(enter(empty, 2, '78'), { boxes: ['', '', '7', '8', '', ''], focus: 4 });
+	assert.deepEqual(enter(empty, 5, '78').boxes, ['', '', '', '', '', '7'], 'a part never spills past the last box');
+	// Arrows, Home and End move; other keys are left to the browser.
+	assert.deepEqual([press(empty, 0, 'ArrowLeft')!.focus, press(empty, 2, 'ArrowLeft')!.focus, press(empty, 5, 'ArrowRight')!.focus, press(empty, 3, 'Home')!.focus, press(empty, 1, 'End')!.focus], [0, 1, 5, 0, 5]);
+	assert.equal(press(empty, 0, '7'), null);
+});
+
+test('code boxes in Arabic: the digits read left to right and an Arabic keypad types the same code', () => {
+	// The group is dir="ltr" in either direction, so ArrowLeft is always the box before (no mirroring by language).
+	assert.equal(press(Array<string>(CODE_LENGTH).fill(''), 3, 'ArrowLeft')!.focus, 2);
+	assert.deepEqual(codeDigits('١٢٣ ٤٥٦'), [...'123456'], 'Arabic-Indic digits become the code the server checks');
+	assert.deepEqual(enter(Array<string>(CODE_LENGTH).fill(''), 0, '٧').boxes[0], '7');
+});
