@@ -3565,6 +3565,7 @@ pub(crate) fn lines_schema() -> Value {
             "tax_category": { "type": "string", "description": "S (5%, default when VAT registered), Z, E, O" },
             "item_type": { "type": "string", "description": "S service (default), G goods, B both" },
             "hs_code": { "type": "string", "description": "customs code, required for goods" },
+            "service_code": { "type": "string", "description": "service accounting code; services need one only when the company's e-invoices follow the legacy PINT AE release" },
             "discount_percent": { "type": "string" }
         }), &["description", "unit_price"])
     })
@@ -3750,6 +3751,7 @@ pub(crate) async fn input_from_tool(st: &AppState, ctx: &CompanyCtx, input: &Val
                 description: text(l, "description").unwrap_or_default(),
                 item_type: text(l, "item_type").unwrap_or_else(|| "S".into()),
                 hs_code: text(l, "hs_code"),
+                service_code: text(l, "service_code"),
                 quantity: dec("quantity")?.unwrap_or(Decimal::ONE),
                 unit_code: text(l, "unit_code").unwrap_or_else(|| "C62".into()),
                 unit_price: dec("unit_price")?.unwrap_or_default(),

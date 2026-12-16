@@ -41,6 +41,8 @@ export type ItemData = {
 	/** Why an exempt item is exempt (Decree-Law Art. 46), carried to invoice lines. */
 	exemption_code?: string;
 	hs_code?: string;
+	/** Service accounting code (PINT AE BTAE-17) of a service, carried to invoice lines. */
+	service_code?: string;
 	cost?: string;
 	track_stock: boolean;
 	reorder_level?: string;

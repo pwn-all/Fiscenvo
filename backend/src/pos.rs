@@ -2099,6 +2099,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
                 name: Some(d.name.clone()),
                 item_type: d.item_type.clone(),
                 hs_code: d.hs_code.clone(),
+                service_code: d.service_code.clone(),
                 quantity: l.quantity,
                 unit_code: d.unit_code.clone(),
                 unit_price: charged,

@@ -746,7 +746,8 @@ fn correctable(e: &EInvoiceState) -> bool {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct CorrectIn {
-    /// The document's lines as they are, with only their name, item type, HS code and GTIN changed.
+    /// The document's lines as they are, with only their name, item type, HS code, service accounting code and GTIN
+    /// changed.
     lines: Option<Vec<Line>>,
     purchase_order: Option<String>,
     buyer_reference: Option<String>,
@@ -758,6 +759,7 @@ fn locked_field(issued: &Line, given: &Line) -> Option<String> {
     let mut g = given.clone();
     (g.name, g.item_type, g.hs_code, g.gtin) =
         (issued.name.clone(), issued.item_type.clone(), issued.hs_code.clone(), issued.gtin.clone());
+    g.service_code = issued.service_code.clone();
     let (a, b) = (json!(issued), json!(g));
     let (a, b) = (a.as_object()?, b.as_object()?);
     a.keys().chain(b.keys()).find(|k| a.get(*k) != b.get(*k)).cloned()
@@ -765,8 +767,9 @@ fn locked_field(issued: &Line, given: &Line) -> Option<String> {
 
 /// Correct and resubmit (MD 243/2025 Art. 6(2)(d) covers errors the buyer received; this is for those it did
 /// not): a refused e-invoice takes the seller's, the buyer's and the principal's details again from their records,
-/// with the e-invoice fields given here, under the same number, date and amounts and a new UUID (BTAE-07), and is
-/// handed over again. The previous version stays in the amendment history and its XML in the archive.
+/// and the company's PINT AE release, with the e-invoice fields given here, under the same number, date and amounts and
+/// a new UUID (BTAE-07), and is handed over again. The previous version stays in the amendment history and its XML in
+/// the archive.
 async fn correct(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -811,6 +814,7 @@ async fn correct_held(
             issued.name = given.name;
             issued.item_type = given.item_type.to_ascii_uppercase();
             issued.hs_code = given.hs_code.map(|h| h.replace(['.', ' '], ""));
+            issued.service_code = given.service_code.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
             issued.gtin = given.gtin;
         }
     }
@@ -834,6 +838,8 @@ async fn correct_held(
     s.doc.seller = Some(Box::new(seller));
     s.doc.customer = Some(customer);
     s.doc.supplier_bank = invoices::supplier_bank(st, ctx, &s).await?;
+    // The release the company now chooses: often why the provider refused it.
+    s.doc.pint_version = Some(crate::mandate::pint_version(st, ctx).await?.into());
     pint_ae::check(&s.doc)?;
     if json!(s.doc.totals()) != json!(before) {
         return Err(AppError::internal(format!("correcting {id} changed its totals")));

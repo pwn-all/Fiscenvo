@@ -636,7 +636,7 @@ in the invoice notes.
 
 UAE e-invoicing is mandatory from 1 January 2027 for businesses with revenue of AED 50 million or more,
 from 1 July 2027 for the others and from 1 October 2027 for government entities. Fiscenvo produces each
-invoice and credit note as a PINT AE 1.0.5 XML file and hands it to your Accredited Service Provider (ASP).
+invoice and credit note as a PINT AE XML file and hands it to your Accredited Service Provider (ASP).
 
 **Your date.** **Settings → E-invoicing → Your e-invoicing obligations** shows your phase and dates. It
 reads your revenue from your books for the financial year that ended by 30 October 2026 (2025 for a calendar
@@ -648,6 +648,24 @@ or in the Ministry's pilot, enter the date: checks and deadlines start then, pen
 mandatory date. Record the day you appointed your provider and the day you onboarded through EmaraTax: the
 **Readiness checklist** below shows what is left, and lists customers without a TIN, licence or emirate and
 goods without an HS code, which e-invoices need.
+
+**PINT AE version.** Fiscenvo writes e-invoices under the current PINT AE release (1.0.5) or, for a provider that
+still validates the previous one, the legacy release (1.0.4). In **Settings → E-invoicing → PINT AE rules version**,
+choose the version your service provider validates (ask it if unsure) and save. Invoices and credit notes you issue
+from then on follow it; issued ones keep the version they were issued under, and their XML stays the same. Under the
+legacy version:
+
+- services, and goods sold with services, need a **Service accounting code**: enter it on the item (lines copy it) or
+  on the invoice line. The readiness checklist lists the services without one;
+- a buyer's licence or registration number needs its type even for a buyer abroad: for a company number abroad choose
+  **Commercial/Trade licence** and enter the registry as the authority;
+- an exempt discount or charge on the whole document needs its reason code;
+- metal scrap under the reverse charge and Taiwan Peppol IDs are not accepted, and a rare line whose amount the old
+  validators round differently is refused before issue: change its quantity or price, or switch back to the current
+  version.
+
+If your provider refuses an e-invoice because it validates the other version, change the setting and choose
+**Correct and resubmit**: the corrected e-invoice follows the version now set.
 
 The dashboard and the bell remind you of the day to appoint your provider (for your phase: AED 50 million or more,
 under AED 50 million, or a Government Entity) until you record it, and of your mandatory date. Owners and admins are
@@ -2757,7 +2775,7 @@ Some of the recorded actions:
 | Team and keys | `member.invited`, `member.revoked`, `member.expired`, `member.regranted`, `member.password_change_required`, `company.key_rotated`, `company.recovery_key_replaced`, `audit.exported`, `audit.amendments_exported`, `integrity.checked`, `auditor.read` |
 | Sales | `invoice.draft_created`, `invoice.issued`, `invoice.payment_removed`, `einvoice.submitted`, `einvoice.voluntary`, `customer.updated` |
 | Purchases | `expense.created`, `expense.updated`, `expense.reversed`, `expense.attachment_updated` (with the old and new file's SHA-256), `expense.supply_checked`, `purchase_order.billed`, `supplier.updated`, `supplier.bank_details_changed`, `supplier.checked`, `supplier.check_updated`, `supplier.checks_exported`, `inbound.fetched`, `inbound.converted` (with the checks overridden) |
-| E-invoicing | `einvoicing.settings_updated`, `einvoicing.profile_updated`, `einvoicing.data_change_updated` |
+| E-invoicing | `einvoicing.settings_updated`, `einvoicing.profile_updated` (also the PINT AE version), `einvoicing.data_change_updated` |
 | Trash | `<record>.trashed`, `<record>.restored`, for example `expense.trashed` |
 | Books | `ledger.journal_created`, `ledger.asset_created`, `ledger.asset_reversed`, `ledger.settings_updated`, `ledger.adjusting_entries_only`, `ledger.books_closed`, `ledger.books_reopened` |
 | Tax | `filing.approved`, `filing.filed`, `filing.reopened`, `faf.exported`, `faf.master_files_exported`, `tax.settings_updated`, `tax.holiday_updated`, `tax.holiday_removed`, `verification.policy_updated` |

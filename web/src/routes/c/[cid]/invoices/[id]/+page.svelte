@@ -523,7 +523,13 @@
 		try {
 			// As the editor sends them: an emptied field is absent, and a service has no HS code.
 			const opt = (v?: string | null) => v?.trim() || undefined;
-			const lines = fix.lines.map((l) => ({ ...l, name: opt(l.name), gtin: opt(l.gtin), hs_code: l.item_type === 'S' ? undefined : opt(l.hs_code) }));
+			const lines = fix.lines.map((l) => ({
+				...l,
+				name: opt(l.name),
+				gtin: opt(l.gtin),
+				hs_code: l.item_type === 'S' ? undefined : opt(l.hs_code),
+				service_code: l.item_type === 'G' ? undefined : opt(l.service_code)
+			}));
 			const body = { lines, purchase_order: fix.purchase_order.trim(), buyer_reference: fix.buyer_reference.trim() };
 			await setInv(await post<Invoice>(`${base}/einvoice/correct`, body));
 			correctOpen = false;
@@ -996,6 +1002,9 @@
 					/>
 					{#if l.item_type !== 'S'}
 						<Field id="fx-hs-{i}" label={t('line.hs_code')} bind:value={l.hs_code} optional dir="ltr" inputmode="numeric" error={fixErrors[`lines.${i}.hs_code`]} />
+					{/if}
+					{#if l.item_type !== 'G'}
+						<Field id="fx-sac-{i}" label={t('pv.service_code')} bind:value={l.service_code} optional dir="ltr" maxlength={50} error={fixErrors[`lines.${i}.service_code`]} />
 					{/if}
 					<Field id="fx-gtin-{i}" label={t('line.gtin')} bind:value={l.gtin} optional dir="ltr" inputmode="numeric" error={fixErrors[`lines.${i}.gtin`]} />
 				</div>

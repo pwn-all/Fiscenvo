@@ -751,6 +751,7 @@ mod tests {
             name: None,
             item_type: item_type.into(),
             hs_code: None,
+            service_code: None,
             quantity: Decimal::ONE,
             unit_code: "C62".into(),
             unit_price: d(price),

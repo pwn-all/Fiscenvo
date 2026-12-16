@@ -1979,6 +1979,7 @@ mod tests {
             name: None,
             item_type: "G".into(),
             hs_code: None,
+            service_code: None,
             quantity: d("1"),
             unit_code: "H87".into(),
             unit_price: d(price),

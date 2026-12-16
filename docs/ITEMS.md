@@ -72,6 +72,8 @@ type ItemData = {
   tax_category: 'S' | 'Z' | 'E' | 'O' | 'AE';
   exemption_code?: string;      // required for E: DL8.46.1–.4 (Decree-Law Art. 46), copied to invoice lines
   hs_code?: string;             // 4–12 digits (dots and spaces are stripped)
+  service_code?: string;        // service accounting code (PINT AE BTAE-17, up to 50) of S and B items, copied to invoice
+                                // lines; needed only under the legacy PINT AE release (E-INVOICING.md "PINT AE versions")
   cost?: string;                // AED per unit: default for receipts, average before the first receipt
   track_stock: boolean;         // goods only
   lead_time_days?: number;     // falls back to the preferred supplier

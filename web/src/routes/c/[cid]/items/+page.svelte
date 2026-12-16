@@ -218,6 +218,7 @@
 				<dt>{t('items.vat')}</dt><dd>{tc('tax', detail.tax_category)}</dd>
 				{#if detail.sku}<dt>{t('items.sku')}</dt><dd class="mono">{detail.sku}</dd>{/if}
 				{#if detail.hs_code}<dt>{t('items.hs_code')}</dt><dd class="mono">{detail.hs_code}</dd>{/if}
+				{#if detail.service_code}<dt>{t('pv.service_code')}</dt><dd class="mono">{detail.service_code}</dd>{/if}
 				{#if detail.description}<dt>{t('items.description')}</dt><dd>{detail.description}</dd>{/if}
 			</dl>
 		{/if}

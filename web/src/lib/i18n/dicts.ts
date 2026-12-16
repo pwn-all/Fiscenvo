@@ -85,6 +85,7 @@ import * as contracts from './modules/contracts.ts';
 import * as pricing from './modules/pricing.ts';
 import * as forecast from './modules/forecast.ts';
 import * as dirham from './modules/dirham.ts';
+import * as pintversions from './modules/pintversions.ts';
 import * as subscriptions from './modules/subscriptions.ts';
 import * as loyalty from './modules/loyalty.ts';
 import * as directdebit from './modules/directdebit.ts';
@@ -182,6 +183,7 @@ export const en = {
 	...pricing.en,
 	...forecast.en,
 	...dirham.en,
+	...pintversions.en,
 	...subscriptions.en,
 	...loyalty.en,
 	...directdebit.en,
@@ -284,6 +286,7 @@ export const ar: Record<Key, string> = {
 	...pricing.ar,
 	...forecast.ar,
 	...dirham.ar,
+	...pintversions.ar,
 	...subscriptions.ar,
 	...loyalty.ar,
 	...directdebit.ar,

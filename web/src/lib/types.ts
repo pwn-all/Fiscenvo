@@ -299,6 +299,8 @@ export type Line = {
 	name?: string;
 	item_type: ItemType;
 	hs_code?: string;
+	/** Service accounting code (PINT AE BTAE-17): required for services only by the legacy PINT AE release. */
+	service_code?: string;
 	quantity: string;
 	unit_code: string;
 	unit_price: string;

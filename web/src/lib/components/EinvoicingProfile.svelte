@@ -34,6 +34,7 @@
 		asp_appointed_on?: string | null;
 		emaratax_onboarded_on?: string | null;
 		participant_confirmed: boolean;
+		pint_rules: 'current' | 'legacy';
 		changes: Change[];
 	};
 	type Scope = {
@@ -51,14 +52,17 @@
 	let scope = $state<Scope | null>(null);
 	let changes = $state<Change[]>([]);
 	let ready = $state<Readiness | null>(null);
-	let form = $state({ phase: 'auto', revenue: '', yearEnd: '', evidence: '', voluntary: '', pilot: false, asp: '', emaratax: '', participant: false });
+	let form = $state({ phase: 'auto', revenue: '', yearEnd: '', evidence: '', voluntary: '', pilot: false, asp: '', emaratax: '', participant: false, pintRules: 'current' });
+	// The PINT AE releases the server supports (`pint_ae::VERSIONS`): { current: '1.0.5', legacy: '1.0.4' }.
+	let versions = $state<Record<string, string>>({});
 	let errs = $state<Record<string, string>>({});
 	let busy = $state('');
 	let told = $state<Record<string, { fta: string; asp: string; evidence: string }>>({});
 
-	function fill(r: { profile: Profile; scope: Scope }) {
+	function fill(r: { profile: Profile; scope: Scope; pint_versions: Record<string, string> }) {
 		const p = r.profile;
 		scope = r.scope;
+		versions = r.pint_versions;
 		changes = p.changes;
 		form = {
 			phase: p.phase,
@@ -69,7 +73,8 @@
 			pilot: p.pilot,
 			asp: p.asp_appointed_on ?? '',
 			emaratax: p.emaratax_onboarded_on ?? '',
-			participant: p.participant_confirmed
+			participant: p.participant_confirmed,
+			pintRules: p.pint_rules
 		};
 		told = Object.fromEntries(p.changes.map((c) => [c.id, { fta: c.fta_confirmed_on ?? '', asp: c.asp_notified_on ?? '', evidence: c.evidence ?? '' }]));
 	}
@@ -77,7 +82,7 @@
 	let failed = $state('');
 	async function load() {
 		try {
-			const [p, r] = await Promise.all([get<{ profile: Profile; scope: Scope }>(`${base}/einvoicing/profile`), get<Readiness>(`${base}/einvoicing/readiness`)]);
+			const [p, r] = await Promise.all([get<{ profile: Profile; scope: Scope; pint_versions: Record<string, string> }>(`${base}/einvoicing/profile`), get<Readiness>(`${base}/einvoicing/readiness`)]);
 			fill(p);
 			ready = r;
 			failed = '';
@@ -103,9 +108,10 @@
 				pilot: !!opt(form.voluntary) && form.pilot,
 				asp_appointed_on: opt(form.asp),
 				emaratax_onboarded_on: opt(form.emaratax),
-				participant_confirmed: form.participant
+				participant_confirmed: form.participant,
+				pint_rules: form.pintRules
 			};
-			fill(await put<{ profile: Profile; scope: Scope }>(`${base}/einvoicing/profile`, body));
+			fill(await put<{ profile: Profile; scope: Scope; pint_versions: Record<string, string> }>(`${base}/einvoicing/profile`, body));
 			errs = {};
 			toast(t('mnd.saved'));
 			ready = await get<Readiness>(`${base}/einvoicing/readiness`);
@@ -133,6 +139,9 @@
 
 	const phases = $derived(
 		(['auto', 'government', 'b2c_only'] as const).map((p) => ({ value: p, label: tc('mnd.phase', p), hint: t(`mnd.phase.${p}_hint`) }))
+	);
+	const releases = $derived(
+		(['current', 'legacy'] as const).map((k) => ({ value: k, label: t(`pv.${k}`, { version: versions[k] ?? '' }), hint: t(`pv.${k}_hint`) }))
 	);
 	const missing = (g: string[]) => g.map((m) => tc('mnd.miss', m)).join(', ');
 	const gaps = $derived(!!ready && (ready.company.length > 0 || ready.customers.length > 0 || ready.items.length > 0));
@@ -194,6 +203,7 @@
 				{/if}
 				<label class="check"><input type="checkbox" bind:checked={form.participant} /><span>{t('mnd.participant_confirmed')}</span></label>
 			</fieldset>
+			<Picker id="mnd-pint" label={t('pv.title')} bind:value={form.pintRules} options={releases} hint={t('pv.intro')} error={errs.pint_rules} disabled={!isAdmin()} />
 			{#if isAdmin()}
 				<div class="row end actions">
 					<button class="btn primary" type="submit" disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('common.save')}</button>

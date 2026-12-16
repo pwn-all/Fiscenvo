@@ -113,7 +113,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 **UAE e-invoicing**
 
 - **PINT AE 1.0.5 / UBL 2.1** XML for invoices and credit notes, checked by the official
-  OpenPeppol Schematron and the OASIS XSD in CI.
+  OpenPeppol Schematron and the OASIS XSD in CI. The previous release, 1.0.4, is kept as **legacy** for providers
+  that still validate it: chosen per company in Settings, each document keeps the release it was issued under
+  ([PINT AE versions](docs/E-INVOICING.md#pint-ae-versions)).
 - A pre-issue compliance check that points at the exact field to fix.
 - An ASP connector: a built-in sandbox, native adapters for A-Cube and Flick Network (accredited ASPs with
   public APIs), plus a [vendor-neutral HTTP bridge](docs/E-INVOICING.md#bridge-protocol-http-provider)

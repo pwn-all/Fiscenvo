@@ -62,6 +62,10 @@ pub struct ItemData {
     /// Why an exempt (`E`) item is exempt: Decree-Law Art. 46 case `DL8.46.1`–`.4`, carried to invoice lines.
     pub exemption_code: Option<String>,
     pub hs_code: Option<String>,
+    /// Service accounting code (PINT AE BTAE-17) for services and goods with services, carried to invoice lines:
+    /// required by PINT AE 1.0.4 only (`pint_ae::VERSIONS`), which published no list of codes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_code: Option<String>,
     /// Purchase cost per unit in AED: the default for receipts and the average before any receipt.
     pub cost: Option<Decimal>,
     pub track_stock: bool,
@@ -241,6 +245,7 @@ impl Default for ItemData {
             tax_category: "S".into(),
             exemption_code: None,
             hs_code: None,
+            service_code: None,
             cost: None,
             track_stock: false,
             lead_time_days: None,
@@ -288,6 +293,7 @@ impl ItemData {
             self.exemption_code = None;
         }
         self.barcode = self.barcode.take().map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        self.service_code = self.service_code.take().map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
         self.tracking = self.tracking.trim().to_ascii_lowercase();
         if self.tracking.is_empty() || !self.track_stock {
             self.tracking = "none".into();
@@ -324,6 +330,7 @@ impl ItemData {
             |h| (4..=12).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_digit()),
             "invalid",
         );
+        e.opt_text("service_code", &self.service_code, 50);
         if let Some(c) = self.cost {
             e.decimal("cost", c, Decimal::ZERO, Decimal::from(MAX), 4);
         }
