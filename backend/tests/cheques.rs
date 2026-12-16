@@ -676,6 +676,45 @@ async fn cheque_allocations_are_checked_before_anything_posts() {
     check_books(u, &base, "2026-12-31", "refused cheques", Expect::default()).await;
 }
 
+#[tokio::test]
+async fn cheque_returns_cannot_predate_the_current_allocation() {
+    let Some((mut co, account, customer, invoice)) = start("Oasis Timing LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let c = u
+        .post(
+            &format!("{base}/cheques"),
+            json!({ "direction": "in", "number":"000204",
+        "bank":"ADCB","contact_id":customer,"amount":"1000","date":"2026-06-05","cheque_date":"2026-06-20" }),
+        )
+        .await;
+    let path = format!("{base}/cheques/{}", id(&c));
+    u.post(&format!("{path}/allocate"), json!({"date":"2026-07-01","links":[{"id":invoice}]})).await;
+    for action in ["bounce", "return", "partial", "clear"] {
+        let back = json!({"date":"2026-06-30","amount":"500","account_id":account});
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{path}/{action}"), Some(back)).await;
+        assert_eq!(err["fields"]["date"], "before_allocation", "{action}");
+    }
+    let lines = statement(&[("2026-06-30", "CLEARING CHQ 000204", "", "1,000.00")]);
+    u.post(&format!("{base}/bank/accounts/{account}/import"), lines).await;
+    let early = line(u, &base, "CLEARING CHQ 000204").await;
+    let tx = format!("{base}/bank/transactions/{early}");
+    let choices = u.get(&format!("{tx}/suggestions")).await;
+    assert!(choices.as_array().unwrap().iter().all(|l| l["kind"] != "cheque"));
+    let links = json!({"links":[{"kind":"cheque","id":c["id"]}]});
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{tx}/match"), Some(links)).await;
+    assert_eq!(err["fields"]["links"], "before_allocation");
+    u.post(&format!("{path}/bounce"), json!({"date":"2026-07-01"})).await;
+    u.post(&format!("{path}/deposit"), json!({"date":"2026-07-03","account_id":account})).await;
+    let err = u
+        .fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{path}/bounce"), Some(json!({"date":"2026-07-02"})))
+        .await;
+    assert_eq!(err["fields"]["date"], "before_allocation");
+    u.post(&format!("{path}/bounce"), json!({"date":"2026-07-03"})).await;
+    assert_eq!(due(u, &base, &invoice).await, "105000.00");
+    assert_eq!(tb(u, &base, "2026-06-30").await.get("1120"), dec("0"));
+}
+
 /// A cheque recorded before anyone knew what it pays (or a security cheque later called on) is allocated afterwards:
 /// it neither clears nor is partly paid before, settles its invoice from the day it is allocated, and once bounced and
 /// replaced it cannot settle the invoice again when presented anew. A returned cheque is not edited; issued cheques
@@ -900,6 +939,65 @@ async fn the_assistant_records_and_lists_cheques() {
     assert_eq!(listed["items"], json!([]));
     let u = &mut co.owner;
     assert_eq!(u.get(&p("cheques")).await["items"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn cheque_book_ranges_are_reserved_once_per_bank_account() {
+    let Some((mut co, account, _, _)) = start("Falcon Leaves LLC").await else { return };
+    let path = co.p("bank/cheque-books");
+    let bank = co.p("bank/accounts");
+    let cheques = co.p("cheques");
+    let u = &mut co.owner;
+    let range = |first: &str, last: &str| json!({"account_id":account,"first":first,"last":last});
+    let first = range("0001", "0100");
+    let mut other = u.b.clone();
+    let (a, b) =
+        tokio::join!(u.b.call("POST", &path, Some(first.clone())), other.call("POST", &path, Some(first.clone())));
+    let (made, denied) = if a.0 == StatusCode::CREATED { (a, b) } else { (b, a) };
+    assert_eq!(made.0, StatusCode::CREATED);
+    assert_eq!((denied.0, denied.1["error"].as_str()), (StatusCode::CONFLICT, Some("cheque_book_overlap")));
+    for (first, last) in [("0", "1"), ("100", "110"), ("3", "4"), ("0", "101")] {
+        u.fails(StatusCode::CONFLICT, "POST", &path, Some(range(first, last))).await;
+    }
+    let next = u.post(&path, range("101", "200")).await;
+    let second = id(&u.post(&bank, json!({"name":"Other"})).await);
+    u.post(&path, json!({"account_id":second,"first":"1","last":"100"})).await;
+    // An overlap already present in an older database cannot issue a second copy.
+    sqlx::query("UPDATE cheque_books SET first_no=1, next_no=1 WHERE id=$1::uuid")
+        .bind(id(&next))
+        .execute(&co.db)
+        .await
+        .unwrap();
+    let issue = |book: &Value| {
+        json!({"direction":"out","party":"Printer","amount":"50","date":"2026-03-01",
+        "cheque_date":"2026-03-10","account_id":account,"book_id":book["id"]})
+    };
+    assert_eq!(u.post(&cheques, issue(&made.1)).await["number"], "0001");
+    assert_eq!(
+        u.fails(StatusCode::CONFLICT, "POST", &cheques, Some(issue(&next))).await["error"],
+        "cheque_book_overlap"
+    );
+}
+
+#[tokio::test]
+async fn a_voided_leaf_in_an_older_book_cannot_be_issued() {
+    let Some((mut co, account, _, _)) = start("Falcon Void LLC").await else { return };
+    let path = co.p("bank/cheque-books");
+    let cheques = co.p("cheques");
+    let u = &mut co.owner;
+    let first = u.post(&path, json!({"account_id":account,"first":"0001","last":"0100"})).await;
+    let second = u.post(&path, json!({"account_id":account,"first":"101","last":"200"})).await;
+    // The second book in an old database also contains leaf 2. Leaf 1 is still unused.
+    sqlx::query("UPDATE cheque_books SET first_no=2, next_no=2 WHERE id=$1::uuid")
+        .bind(id(&second))
+        .execute(&co.db)
+        .await
+        .unwrap();
+    let void = format!("{path}/{}/void", id(&first));
+    u.post(&void, json!({"number":"0002","reason":"Jammed"})).await;
+    let issue = json!({"direction":"out","party":"Printer","amount":"50","date":"2026-03-01",
+        "cheque_date":"2026-03-10","account_id":account,"book_id":second["id"]});
+    assert_eq!(u.fails(StatusCode::CONFLICT, "POST", &cheques, Some(issue)).await["error"], "cheque_book_overlap");
 }
 
 /// A cheque book hands out each leaf once, in order, past the leaves voided ahead; used up, it issues no more.

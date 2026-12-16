@@ -100,7 +100,7 @@ type Item = ItemData & { id; created_at; updated_at;
            lots: { location_id; bin: string | null; lot: string | null; quantity; expiry: string | null }[] } | null };
 type MovementData = { kind: 'opening' | 'receipt' | 'adjustment' | 'move' | 'value'; date: 'YYYY-MM-DD'; quantity: string;
   unit_cost?: string;           // AED, required for opening and receipts
-  expense_id?: string;          // receipts: the purchase it came with
+  expense_id?: string;          // receipt only, limited to the remaining purchase cost
   reason?: string;              // required for adjustments and value changes
   value?: string;               // signed AED change with kind value and quantity 0
   supplier_excise_declaration?: { per_unit: string; file: string; version_id?: string }; // duty-paid receipts and opening stock
@@ -202,7 +202,7 @@ formula; the Inventory account always equals the valuation):
 | ----- | ----- | ------ |
 | Opening stock | 1200 Inventory | 3100 Retained earnings |
 | Receipt (owed to the supplier until billed) | 1200 Inventory | 2000 Payables |
-| Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis, but never before the receipt) | 2000 Payables | the expense's account (5000 for cost of sales) |
+| Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis, but never before the receipt) | 2000 Payables | the matching line's account and dimensions (5000 for cost of sales) |
 | Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Delivery on a delivery note (one posting per note and item, source `delivery`) | 5000 Cost of sales | 1200 Inventory |
@@ -222,11 +222,30 @@ formula; the Inventory account always equals the valuation):
 Every posting balances and takes its side of 1200 from the sign of the change; the 1200 balance equals
 the stock valuation (unit-tested). A receipt's own posting never changes when it is billed later, so a
 receipt in one period and its bill in the next leave no negative cost of sales behind: the goods are
-owed in between. A pending, rejected or deleted purchase leaves the receipt owed. Goods paid for before
+owed in between. A bill covering 40 of 100 received units clears the cost of 40 units. Later bills can clear the
+rest. Each receipt's last share takes its remaining fils (IAS 2 paragraphs 10–11 and 34, Cabinet Decision 74/2023
+Art. 2 on inventory and transaction records). A pending, rejected or deleted purchase leaves the receipt owed. Goods paid for before
 they arrive are reclassified on arrival: a purchase booked in a filed VAT period is settled in the
 receipt's open period, and the filed period never changes. Linking a receipt to a purchase is refused
 (`409 period_locked`) when that settlement would still fall in a filed period (a receipt dated before
 a purchase in a filed period).
+
+On the cash basis, a payment covering 10% of a supplier bill clears 10% of the linked stock and freight.
+Each payment takes the change in the cumulative share, rounded to fils. The final payment clears the remainder.
+Receipts and landed charges share the amount posted to each purchase account and set of dimensions.
+Earlier stock dates take their shares first. For two equal receipts, a payment of AED 1.01 clears
+AED 0.51 on the first and AED 0.50 on the second. A later receipt cannot change an earlier period's split.
+A cheque counts on bank clearance and undoing a payment removes its share. Existing links already cleared
+in full under the earlier cash method keep that posting. See [Ministerial Decision 114/2023 Arts. 1–2](https://www.mof.gov.ae/wp-content/uploads/2023/05/Ministerial-Decision-No.-114-of-2023-on-the-Accounting-Standards-and-Methods-for-Corporate-Tax-Purposes.pdf#page=1) on
+cash accounting and eligibility.
+
+A manual receipt linked with `expense_id` and a landed cost share one limit. Both draw on the posted cost
+in the first purchase line's account and dimensions. The server checks availability under a purchase lock.
+A supplier bill for goods still due on an open purchase order reserves their cost at the order price.
+For example, after receiving 40 of 100 billed units at AED 10, AED 400 covers the receipt and AED 600
+stays reserved. Closing the short delivery releases the AED 600. Only actual receipts post to inventory.
+A receipt over that limit returns `422 expense_id: out_of_range`. A purchase edit that would leave existing
+allocations uncovered returns `409 landed_cost`.
 
 ## Locations
 
@@ -287,7 +306,9 @@ date (not before the sent date). In between they are **in transit**: still the c
 value, at no location. Transfers have no ledger effect. Negative stock is allowed, as for invoices.
 Lines may name batches, serials and source bins (`lots`) and a destination bin (`to_bin`); sending resolves
 and freezes them (named ones must be at the source, `422 lines.<i>.lots.<j>.lot: short | not_in_stock`) and
-the same units arrive. With per-location costing they carry the cost they left with, and a transfer dated in
+the same units arrive. For movements on one date, each send and receipt is valued in the order it was recorded,
+independently of when the draft was made. Existing legs retain their previous order. With per-location costing
+they carry the cost they left with (IAS 2.25, 2.27), and a transfer dated in
 a closed period is refused (`409 period_locked`).
 
 | Method | Path | Role | |
@@ -308,7 +329,10 @@ Inventory against 5100 Stock adjustments. Approval is refused for a date in or b
 the same lock: units found need their batch or serial, a serial once in a unit of one that is held nowhere else
 (`422 lines.<i>.lots…: required | duplicate | invalid`), and a batch or serial counted short must still be there
 afterwards (`422 lines.<i>.lots.0.lot: short | not_in_stock`); units without one stay at their place. Edits of one sheet are saved one at a time, so two
-people counting different shelves never overwrite each other. Admins can send a submitted count back. A count difference is not a supply and carries no VAT; goods
+people counting different shelves never overwrite each other. Save only changed lines. Send the original count
+as `previous_counted` (blank by default) when changing or clearing a quantity. A stale change receives
+`409 count_changed`. Each status action also accepts the `updated_at` of the sheet reviewed and refuses a
+changed sheet. Unsent notes stay in place. Admins can send a submitted count back. A count difference is not a supply and carries no VAT; goods
 given away rather than lost can be a deemed supply (Federal Decree-Law No. 8 of 2017, Art. 11): issue a deemed-supply
 invoice for them, at cost (Art. 37), instead of writing them off; only its VAT is booked
 ([E-INVOICING.md](E-INVOICING.md#deemed-supplies)).
@@ -316,7 +340,7 @@ invoice for them, at cost (Art. 37), instead of writing them off; only its VAT i
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
 | GET / POST | `/stock/counts` | viewer / accountant | Summaries; create `{ location_id, date? (≤ today), item_ids?: [] (empty: full count), notes? }` |
-| GET / PUT | `/stock/counts/:id` | viewer / accountant | The count with `lines[]: { item_id, lot, bin, name, sku, unit_code, tracking, expected, counted, variance, variance_value }` (one line per item, bin and batch or serial) and `variance_value`; a draft takes `{ lines: [{ item_id, lot?, bin?, counted }], notes? }`: a line not on the sheet is added (a batch the counters found; batch and serial items need its `lot`) |
+| GET / PUT | `/stock/counts/:id` | viewer / accountant | The count with `lines[]: { item_id, lot, bin, name, sku, unit_code, tracking, expected, counted, variance, variance_value }` (one line per item, bin and batch or serial) and `variance_value`; a draft takes `{ lines: [{ item_id, lot?, bin?, counted, previous_counted? }], notes? }`: a line not on the sheet is added (a batch the counters found; batch and serial items need its `lot`) |
 | POST | `/stock/counts/:id/submit` · `/cancel` | accountant | Draft → submitted (something counted); draft or submitted → cancelled |
 | POST | `/stock/counts/:id/approve` · `/reject` | admin | Submitted → approved (adjustments recorded) or back to draft |
 | GET | `/stock/counts/:id/sheet?format=csv\|xlsx\|pdf` | viewer | The count sheet: item, SKU, unit, book quantity, counted, difference |
@@ -443,6 +467,12 @@ value or weight (`weight` on the item, kg per unit; `422 movement_ids.<i>: no_we
 the costs of purchase include import duties, transport, handling and other costs directly attributable to
 bringing the goods to their present location; taxes the entity recovers are not part of them.
 
+New allocations of freight and disassembly costs give each receipt or component its whole fils first.
+The largest fractional remainders receive one more fils each until the full cost is allocated. Ties
+follow line order. New switches to per-location averages use the same rule to split stock value
+when no location is short. Earlier documents and existing switches to per-location averages keep their original
+rounding when stock history is replayed.
+
 - Only what the purchase booked **as cost** can be added: its expense account's debits (the net, plus VAT that
   cannot be recovered under partial exemption). Recoverable VAT, import VAT paid at customs or reverse charged
   included, is in 1300 Input VAT and never part of it. What other landed costs and the stock receipts the purchase
@@ -491,7 +521,8 @@ their production and use are excise events, `422 components.<i>.item_id: invalid
 - **Kit** (`track_stock` off): sold as one invoice or POS line, or delivered on a delivery note, it issues its
   components from the line's (or note's) location at their average cost; the cost of sales is theirs. A
   confirmed sales order of kits reserves their components. The components are frozen on the line when the document is
-  issued (a credit note takes back those of the invoice it corrects), so editing a kit never changes a past sale.
+  issued. For a cancellation or goods return (VAT Decree-Law Art. 61(1)(a), (d)), the credit note uses
+  the original invoice's components even if the kit was later edited or its definition removed.
   Kit components carry no batch or serial tracking (their sale names none).
 - **Bill of materials** (`track_stock` on): what an **assembly order** consumes per unit. The order (`AS-00001`)
   takes the components (with their batches or serials) and produces the finished item at the components'

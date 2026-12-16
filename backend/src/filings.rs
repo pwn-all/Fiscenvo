@@ -346,7 +346,7 @@ pub async fn rc_policy(db: &PgPool, company: Uuid) -> AppResult<String> {
 }
 
 /// The "close the books up to" date an owner or admin set, if any.
-pub async fn books_closed_until(db: &PgPool, company: Uuid) -> AppResult<Option<Date>> {
+pub async fn books_closed_until(db: impl sqlx::PgExecutor<'_>, company: Uuid) -> AppResult<Option<Date>> {
     Ok(sqlx::query_scalar("SELECT books_closed_until FROM companies WHERE id = $1")
         .bind(company)
         .fetch_optional(db)
@@ -767,7 +767,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
     }
     let mut expenses = expenses::load_range(st, ctx, Some(p.start), Some(p.end)).await?;
     expenses.retain(|e| e.imported.is_none()); // reported in the previous app's returns
-    let pending = expenses::pending_ids(st, ctx, p.start, p.end).await?;
+    let pending = expenses::pending_ids(&st.db, ctx, p.start, p.end).await?;
     Ok(Inputs { invoices, drafts, expenses, pending, others, bad_debts, bad_debt_candidates, ..Inputs::empty(*p) })
 }
 
@@ -5342,6 +5342,38 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         json!({ "configured": true, "vat": list("vat", 5), "ct": list("ct", 2 + s.ct_transitions.len()), "excise": excise_list, "notices": notices,
                "registration": registration }),
     )
+}
+
+/// The checklist counts returns by period end, whether or not a draft exists. VAT ER Art. 62
+/// and Excise ER Art. 17. A partial group filing leaves the member's own days to report.
+pub(crate) async fn unfiled_returns(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<usize> {
+    let filed: Vec<(String, Date, Date)> = sqlx::query_as(
+        "SELECT kind, period_start, period_end FROM filings WHERE company_id = $1 AND kind IN ('vat', 'excise') \
+         AND status = 'filed' AND period_end BETWEEN $2 AND $3 UNION ALL \
+         SELECT 'vat', period_start, period_end FROM vat_group_periods WHERE company_id = $1 AND period_end BETWEEN $2 AND $3",
+    ).bind(ctx.id).bind(from).bind(to).fetch_all(&st.db).await?;
+    let done: std::collections::HashSet<_> = filed.iter().map(|(kind, a, b)| (kind.as_str(), *a, *b)).collect();
+    let mut missing = 0;
+    let cal = settings(&st.db, ctx.id).await?;
+    if let Some(s) = &cal
+        && (s.vat_final.is_some() || ctx.profile(&st.db).await?.vat_registered)
+    {
+        let mut cursor = s.vat_final.unwrap_or(to).min(to);
+        while cursor >= from && s.registered(cursor) {
+            let p = vat_period(s, cursor);
+            missing += usize::from(p.end <= to && !done.contains(&("vat", p.start, p.end)));
+            cursor = p.start - Duration::days(1);
+        }
+    }
+    let profile = excise::load_profile(st, ctx).await?;
+    let mut cursor = to;
+    let h = cal.map(|s| s.holidays).unwrap_or_default();
+    while cursor >= from && profile.active_on(cursor) {
+        let p = excise::period(cursor, &h);
+        missing += usize::from(p.end <= to && !done.contains(&("excise", p.start, p.end)));
+        cursor = p.start - Duration::days(1);
+    }
+    Ok(missing)
 }
 
 /// The last excise months (the current one first) of a registered company, from its registration on.

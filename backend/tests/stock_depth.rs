@@ -197,7 +197,9 @@ async fn batches_serials_bins_and_expiry() {
         .await;
     let po_url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
     ceo.ok("POST", &format!("{po_url}/mark-sent"), None).await;
-    let r = ceo.call("POST", &format!("{po_url}/receive"), Some(json!({ "date": "2026-11-03" }))).await;
+    let r = ceo
+        .call("POST", &format!("{po_url}/receive"), Some(json!({ "date": "2026-11-03", "receive_all": true })))
+        .await;
     assert_eq!(field(&r, "lines.0.lots"), (StatusCode::UNPROCESSABLE_ENTITY, Some("required".into())));
     let pk = from_today(100);
     ceo.ok(

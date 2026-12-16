@@ -95,7 +95,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Exchange rates** filled in for the document's date: the Central Bank of the UAE's rate on tax documents,
   as VAT law requires (Decree-Law 8/2017 Art. 69), with its source recorded; the ECB, Open Exchange Rates,
   ExchangeRate-API, Fixer or currencylayer for bank accounts and projects ([details](docs/FX-RATES.md)).
-- **Exchange differences**: each payment at the day's rate with the realised gain or loss booked, credit applied
+- **Exchange differences** on payments, including online receipts and refunds, at the settlement day's rate, credit applied
   across rates, period-end revaluation of open invoices, bills and foreign-currency balances reversed the next day, an
   exchange differences report and the general ledger in the document's currency
   ([details](docs/FX-RATES.md#exchange-differences)).
@@ -201,7 +201,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Purchase orders** emailed to suppliers, partial receipts into stock, and several bills per order, each checked
   line by line against what was ordered or received and the order's prices (two- or three-way matching with
   tolerances); a bill beyond them is held from payment until an admin releases it. Supplier e-invoices are matched
-  to open orders line by line. When the supplier invoices an order in full before delivery, its goods can still be
+  to open orders line by line. Each bill clears only the stock quantities it covers. When the supplier invoices an order in full before delivery, its goods can still be
   received as they arrive ([details](docs/PURCHASING.md)).
   Changes to a matched bill can require fresh approval before payment in a batch.
 - **Supplier portal**: one encrypted link per supplier to acknowledge or reject its orders, follow its bills
@@ -229,7 +229,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   the incoming e-invoices, with the sender, an allow-list of senders, and PDFs with active content refused
   ([details](docs/PURCHASING.md#bills-by-email)).
 - **Employee expense claims**: staff photograph out-of-pocket receipts on their phone and submit a claim;
-  an admin or the owner reviews that submission. Input tax recovery requires supporting evidence.
+  an admin or the owner reviews that submission, confirming any repeated supplier document, before approving it or
+  rejects the claim. Input tax recovery requires supporting evidence.
   Receipts can record reverse charge on imported services or goods. Reimbursements stay outside the WPS file
   ([details](docs/EXPENSE-CLAIMS.md)).
 - A **document inbox**: upload photos (straight from the phone camera) or PDFs of receipts and supplier
@@ -345,7 +346,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   valid between dates; quotes, orders, invoices and the till take the customer's price
   ([details](docs/ITEMS.md#price-lists)).
 - **Inventory across warehouses and shops**: stock per location, transfers with goods in transit, stock
-  counts with variances and approval posted to the books, reorder points that turn into purchase orders
+  counts shared between counters with variances posted on approval, reorder points that turn into purchase orders
   to the preferred supplier, and a stock valuation by location as at any date (CSV, XLSX, PDF)
   ([details](docs/ITEMS.md#locations)).
 - **Batches with expiry dates, serial numbers and bins**: first expiry first out, expiry alerts and report,
@@ -364,7 +365,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   dialog or straight to an ESC/POS printer (with the cash drawer), and a **cashier** role that sees no books
   ([details](docs/POS.md)).
 - **Loyalty points** at the till: earned, spent as a tender, expiring and taken back on refunds, their value a
-  liability in deferred revenue; a sale paid on two cards is refunded to each card its own share
+  liability in deferred revenue. Receipts and register reports show points separately. Each card on a split
+  sale gets its own share of a refund
   ([details](docs/POS.md#loyalty-points)).
   Each award keeps its expiry terms. Points can be spent or refunded only in AED.
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
@@ -381,7 +383,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   quotes and orders ([details](docs/SALES.md#vouchers)).
 - **Sales orders, delivery notes and deposits**: quote → order → partial deliveries → partial invoices, stock
   reserved by open orders and moved once at delivery (batches first expiry first out, serial numbers and bins
-  named on the note, kits issued as their components; returns take the same units back), signed proof of
+  named on the note, kits issued as their components, returns restoring each delivery's composition), signed proof of
   delivery (photo or drawn signature),
   the 14-day VAT invoice deadline of delivered goods in the bell and reports (Decree-Law Art. 25, 67), and
   deposits as tax invoices for advances held in customer advances and deducted on the final invoice
@@ -404,7 +406,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   A credit check uses today’s balance and includes the unbilled share when reopening an order.
 - **Direct debits** through the company's bank connection: customers' mandates registered with their banks, and
   invoices collected in one payment or in instalments as often as the mandate allows after the approval rule, sent by an owner or admin
-  after a confirmation that says sandbox or live, never twice; a paid debit is recorded on the invoice, a debit
+  after confirming the specific instalment, amount and sandbox or live mode. A paid debit is recorded on the invoice, a debit
   returned unpaid lets the payment reminders go on ([details](docs/DIRECT-DEBITS.md)).
 - **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running
   on the server, a weekly timesheet, expenses tagged to projects, one-click invoicing of unbilled work
@@ -450,15 +452,15 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   draft purchase in that member's inbox; and the margin on stock sold between members is deferred until the goods are
   resold outside the group ([details](docs/CONSOLIDATION.md)).
 - **Bank** ([details](docs/BANK.md)):
-  - statement import: CSV with mapping, MT940, CAMT.053, OFX, QIF, or live bank feeds through a separately
-    deployed bank bridge ([details](docs/BANK-CONNECTORS.md));
+  - statement import from CSV, MT940, CAMT.053, OFX or QIF. Preview column mappings and amounts before importing.
+    Live bank feeds use a separately deployed bank bridge ([details](docs/BANK-CONNECTORS.md));
   - **Verify with your bank**: a supplier's or an employee's UAE IBAN checked through the bank connection (whether it
     has an account and whose it is), kept as evidence for the supplier checks; a mismatch warns on the supplier's
     purchases and before the WPS file, and never blocks anything
     ([details](docs/BANK-CONNECTORS.md#iban-verification-verify_iban));
   - **virtual accounts**: a customer's own IBAN at your bank, opened on request through the bank bridge, printed on
-    its invoices (e-invoices included) and statements; its payments are matched to its invoices by themselves, and the
-    bank's statement of it is kept as evidence ([details](docs/VIRTUAL-ACCOUNTS.md));
+    its invoices (e-invoices included) and statements; automatic matching checks the customer and leaves conflicting
+    references for manual review. The bank's statement is kept as evidence ([details](docs/VIRTUAL-ACCOUNTS.md));
   - **bank notifications**: when the bank announces a credit or a debit, a new bank line appears before the next
     statement sync; it stays marked until the statement's own line is paired with it by the bank's reference and the
     amount, so nothing is counted twice ([details](docs/BANK-CONNECTORS.md#bank-notifications));
@@ -488,7 +490,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - **reconciliation statements** tying the bank to the ledger (outstanding entries, unmatched lines), signed off and
     locked, as PDF or Excel;
   - **bank facilities** ([details](docs/FACILITIES.md)): loans with amortisation schedules, monthly interest accrual,
-    instalments split from the bank and the current portion; letters of credit with margins, trust receipts paying the
+    repayments split in date order, current principal and direct payments in the bill currency.
+    Letters of credit with margins, trust receipts paying the
     supplier's bill; guarantees issued and received with commission, release and invocation; credit-line use, expiry
     reminders and a commitments report.
 - **Payroll** ([details](docs/PAYROLL.md)):

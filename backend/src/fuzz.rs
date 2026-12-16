@@ -371,7 +371,19 @@ mod bank {
 
     #[test]
     fn fuzz_bank_csv() {
-        fuzz("bank csv", seeds(&[CSV, CSV2]), DICT, nasty_texts(), 3000, target("csv"));
+        fuzz(
+            "bank csv",
+            seeds(&[
+                CSV,
+                CSV2,
+                "Date,Description,Amount\n01-OCT-2026,Rent,-100\n2026-10-01T10:00:00Z,Fee,-2\n",
+                "Date,Description,Amount\n01/12/2026,Fee,−100.00 DR\n02/12/2026,Refund,-100 CR\n",
+            ]),
+            DICT,
+            nasty_texts(),
+            3000,
+            target("csv"),
+        );
     }
 
     #[test]
@@ -381,7 +393,9 @@ mod bank {
 
     #[test]
     fn fuzz_bank_camt053() {
-        fuzz("bank camt053", seeds(&[CAMT]), DICT, nasty_texts(), 3000, target("camt053"));
+        let batch = CAMT.replace("</NtryDtls>", "<TxDtls><Refs><EndToEndId>R2</EndToEndId></Refs></TxDtls></NtryDtls>");
+        let mixed = CAMT.replace("</Stmt>", "</Stmt><Stmt><Acct><Ccy>USD</Ccy></Acct></Stmt>");
+        fuzz("bank camt053", seeds(&[CAMT, &batch, &mixed]), DICT, nasty_texts(), 3000, target("camt053"));
     }
 
     #[test]
@@ -2913,14 +2927,24 @@ fn fuzz_virtual_account_answers() {
     let lines = r#"{"lines":[{"id":"v1","booking_date":"2026-12-01","amount":"315.00","currency":"AED","description":"Transfer","reference":"TT2612010000417"}]}"#;
     const D: &[&[u8]] =
         &[b"\"status\"", b"\"active\"", b"\"not_found\"", b"\"iban\"", b"\"lines\"", b"\"amount\"", b"[", b"{"];
-    fuzz("virtual account answers", seeds(&[account, lines]), D, nasty_texts(), 1500, |b| {
-        let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
-        if let Some(a) = crate::virtual_accounts::answer(&v) {
-            assert!(a.iban.as_deref().is_none_or(crate::validate::is_iban));
-        }
-        assert!(crate::virtual_accounts::statement_lines(&v).len() <= 5000);
-    });
+    fuzz(
+        "virtual account answers",
+        seeds(&[account, lines, r#"{"lines":[],"next_cursor":"more"}"#]),
+        D,
+        nasty_texts(),
+        1500,
+        |b| {
+            let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+            if let Some(a) = crate::virtual_accounts::answer(&v) {
+                assert!(a.iban.as_deref().is_none_or(crate::validate::is_iban));
+            }
+            if let Ok(rows) = crate::virtual_accounts::statement_lines(&v) {
+                assert!(rows.len() <= 5000);
+                assert_eq!(rows.len(), v["lines"].as_array().unwrap().len());
+            }
+        },
+    );
     let many = json!({ "lines": (0..6000).map(|i| json!({ "id": format!("l{i}"), "booking_date": "2026-12-01",
                                                           "amount": "1", "currency": "AED" })).collect::<Vec<_>>() });
-    assert_eq!(crate::virtual_accounts::statement_lines(&many).len(), 5000);
+    assert!(crate::virtual_accounts::statement_lines(&many).is_err());
 }

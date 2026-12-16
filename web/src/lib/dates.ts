@@ -1,11 +1,9 @@
-import type { FilingsOverview, PaymentTerms } from './types.ts';
+import { filingDeadlines, type FilingsOverview, type PaymentTerms } from './types.ts';
 
-/** Filing a return can leave tax outstanding. It stays on the deadline card while the
- * estimate follows only the VAT period the tax calendar marks current. */
-export function dashboardPeriods({ vat, ct }: Pick<FilingsOverview, 'vat' | 'ct'>) {
-	const estimate = vat.find((p) => p.state === 'current');
-	const deadline = [...vat, ...ct].filter((p) => p.state !== 'done').sort((a, b) => a.due_date.localeCompare(b.due_date))[0];
-	return { estimate, deadline };
+/** Filing a return can leave tax outstanding. It stays on the deadline card (the earliest of VAT, Corporate Tax and
+ * Excise) while the estimate follows only the VAT period the tax calendar marks current. */
+export function dashboardPeriods(f: Pick<FilingsOverview, 'vat' | 'ct' | 'excise'>) {
+	return { estimate: f.vat.find((p) => p.state === 'current'), deadline: filingDeadlines(f)[0] };
 }
 
 export function addDays(ymd: string, days: number): string {

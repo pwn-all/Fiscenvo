@@ -281,6 +281,11 @@ async fn fuzz_api_imports() {
                     "lines": [{ "account": "6100", "debit": "100", "credit": "0" }, { "account": "2500", "debit": "0", "credit": "100" }] } }),
         ),
         (
+            "bank signs",
+            format!("{base}/bank/accounts/{account}/preview"),
+            json!({"content":"Date,Description,Amount\n01/12/2026,Fee,−100.00 DR\n02/12/2026,Refund,-100 CR\n"}),
+        ),
+        (
             "bank csv",
             format!("{base}/bank/accounts/{account}/preview"),
             json!({ "content": CSV, "format": "csv", "mapping": mapping }),
@@ -295,6 +300,11 @@ async fn fuzz_api_imports() {
             "bank camt",
             format!("{base}/bank/accounts/{account}/preview"),
             json!({ "content": CAMT, "format": "camt053" }),
+        ),
+        (
+            "bank camt batch",
+            format!("{base}/bank/accounts/{account}/preview"),
+            json!({ "content": CAMT.replace("</Ntry>", "<NtryDtls><TxDtls/><TxDtls/></NtryDtls></Ntry>"), "format": "camt053" }),
         ),
         (
             "payroll",

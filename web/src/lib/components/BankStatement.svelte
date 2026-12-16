@@ -18,6 +18,16 @@
 	// svelte-ignore state_referenced_locally
 	let form = $state({ date: today(), balance: account.statement_balance ?? '' });
 	let preview = $state<Reconciliation | null>(null);
+	let revision = 0;
+	$effect(() => {
+		cid;
+		account.id;
+		form.date;
+		form.balance;
+		revision += 1;
+		preview = null;
+		errors = {};
+	});
 	let saved = $state<Reconciliation[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
@@ -31,7 +41,8 @@
 
 	async function loadSaved(id = account.id) {
 		try {
-			saved = await get<Reconciliation[]>(`${bank}/reconciliations?account_id=${id}`);
+			const rows = await get<Reconciliation[]>(`${bank}/reconciliations?account_id=${id}`);
+			if (account.id === id) saved = rows;
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -39,12 +50,17 @@
 
 	async function check(e?: SubmitEvent) {
 		e?.preventDefault();
+		const requested = revision;
+		preview = null;
 		busy = true;
 		try {
 			const qs = new URLSearchParams({ date: form.date, statement_balance: decimalInput(form.balance) || '0' });
-			preview = await get<Reconciliation>(`${bank}/accounts/${account.id}/reconciliation?${qs}`);
+			const result = await get<Reconciliation>(`${bank}/accounts/${account.id}/reconciliation?${qs}`);
+			if (requested !== revision) return;
+			preview = result;
 			errors = {};
 		} catch (err) {
+			if (requested !== revision) return;
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) toastError(err);
 		} finally {
@@ -53,11 +69,13 @@
 	}
 
 	async function signOff() {
+		if (busy || !preview?.preview_hash || preview.account_id !== account.id || Number(preview.difference) !== 0) return;
+		const { date, statement_balance, preview_hash } = preview;
 		busy = true;
+		preview = null;
 		try {
-			await post(`${bank}/accounts/${account.id}/reconciliations`, { date: form.date, statement_balance: decimalInput(form.balance) });
+			await post(`${bank}/accounts/${account.id}/reconciliations`, { date, statement_balance, preview_hash });
 			toast(t('tr.rec_signed'));
-			preview = null;
 			loadSaved();
 		} catch (err) {
 			errors = fieldErrors(err);
@@ -71,6 +89,7 @@
 		if (!(await ask({ title: t('tr.rec_reopen'), body: t('tr.rec_reopen_body', { date: date(r.date) }), confirm: t('tr.rec_reopen'), danger: true }))) return;
 		try {
 			await post(`${bank}/reconciliations/${r.id}/reopen`);
+			preview = null;
 			toast(t('tr.rec_reopened'));
 			loadSaved();
 		} catch (err) {
@@ -122,7 +141,7 @@
 			{#if preview.start}<span class="small muted">{t('tr.rec_start', { date: date(preview.start) })}</span>{/if}
 			{#if canWrite()}
 				<div class="row end">
-					<button class="btn primary" disabled={busy || Number(preview.difference) !== 0} onclick={signOff}><Icon name="check" size={16} />{t('tr.rec_sign')}</button>
+					<button class="btn primary" disabled={busy || !preview.preview_hash || Number(preview.difference) !== 0} onclick={signOff}><Icon name="check" size={16} />{t('tr.rec_sign')}</button>
 				</div>
 			{/if}
 		</section>

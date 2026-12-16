@@ -157,6 +157,8 @@ pub struct Settings {
     /// From this date each location keeps its own average cost (`items::value_with`); before it, one average
     /// for the company. Set through `/stock/options`.
     pub location_costing_from: Option<String>,
+    /// How stock values and existing write-downs were shared when the company switched to location costing.
+    pub largest_remainder: bool,
     /// Batches expiring within this many days are flagged (default 30).
     pub expiry_warning_days: Option<i64>,
 }
@@ -357,6 +359,7 @@ async fn put_settings(
     // The options keep their own endpoint (`put_options`): read them under the row lock and keep them.
     let old = locked_settings(&mut tx, &ctx).await?;
     (s.location_costing_from, s.expiry_warning_days) = (old.location_costing_from, old.expiry_warning_days);
+    s.largest_remainder = old.largest_remainder;
     store_settings(&mut tx, &ctx, &s).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock.settings_updated", json!({ "members": s.member_locations.len() })).await;
@@ -426,6 +429,9 @@ async fn put_options(
         }
     }
     let changed = s.location_costing_from != from;
+    if changed {
+        s.largest_remainder = true;
+    }
     (s.location_costing_from, s.expiry_warning_days) = (from, Some(days));
     store_settings(&mut tx, &ctx, &s).await?;
     tx.commit().await?;
@@ -561,24 +567,21 @@ pub(crate) async fn save<T: Serialize>(
     table: &str,
     s: &Stored<T>,
     from: &str,
-) -> AppResult<()> {
+) -> AppResult<OffsetDateTime> {
     let sql = format!(
         "UPDATE {table} SET status = $3, data = $4, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6"
+         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6 RETURNING updated_at"
     );
-    let done = sqlx::query(sqlx::AssertSqlSafe(sql))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(s.id)
         .bind(ctx.id)
         .bind(&s.status)
         .bind(seal_doc(&ctx.dek, table, s.id, &s.doc))
         .bind(from)
         .bind(s.updated_at)
-        .execute(db)
-        .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::conflict("status", "It changed meanwhile; reload and try again"));
-    }
-    Ok(())
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::conflict("status", "It changed meanwhile; reload and try again"))
 }
 
 pub(crate) fn not_allowed(status: &str) -> AppError {
@@ -642,6 +645,11 @@ pub struct TransferDoc {
     pub sent_date: Option<String>,
     /// …and reach the destination on this one; in between they are in transit.
     pub received_date: Option<String>,
+    /// Commit order of each leg on its business date. Older transfers replay in draft order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_order: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received_order: Option<i64>,
     pub created_by: Option<String>,
 }
 
@@ -711,10 +719,10 @@ pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     for t in list.iter().filter(|t| t.status == "sent" || t.status == "received") {
         let d = &t.doc;
         let legs = [
-            (d.sent_date.as_deref(), d.input.from_location_id, -Decimal::ONE),
-            (d.received_date.as_deref(), d.input.to_location_id, Decimal::ONE),
+            (d.sent_date.as_deref(), d.input.from_location_id, -Decimal::ONE, d.sent_order),
+            (d.received_date.as_deref(), d.input.to_location_id, Decimal::ONE, d.received_order),
         ];
-        for (date, location, sign) in legs {
+        for (date, location, sign, transfer_order) in legs {
             let Some(date) = date.and_then(v::parse_date) else { continue };
             for l in &d.input.lines {
                 // The units arrive as they left (same batches and serials), into the destination bin.
@@ -725,6 +733,7 @@ pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
                 let e = Event {
                     date,
                     kind: EventKind::Transfer,
+                    transfer_order,
                     quantity: sign * l.quantity,
                     unit_cost: None,
                     location,
@@ -880,6 +889,16 @@ async fn transfer_action(
         crate::lots::resolve(&st, &ctx, &mut tx, t.doc.input.from_location_id, date, wants, false).await?;
         crate::excise::check_stamps(&st, &ctx, &mut tx, t.id, crate::excise::Pending::Transfer(&t.doc)).await?;
     }
+    if matches!(t.status.as_str(), "sent" | "received") {
+        // The next leg waits for this transaction to commit. A later reference edit cannot reorder it.
+        let sequence: i64 = sqlx::query_scalar("UPDATE companies SET stock_transfer_leg_seq = stock_transfer_leg_seq + 1 WHERE id = $1 RETURNING stock_transfer_leg_seq")
+            .bind(ctx.id).fetch_one(&mut *tx).await?;
+        if t.status == "sent" {
+            t.doc.sent_order = Some(sequence);
+        } else {
+            t.doc.received_order = Some(sequence);
+        }
+    }
     save(&mut tx, &ctx, TRANSFERS, &t, &from).await?;
     tx.commit().await?;
     ctx.audit(&st.db, &format!("stock_transfer.{}", t.status), json!({ "transfer_id": id })).await;
@@ -958,6 +977,7 @@ async fn count_json(st: &AppState, ctx: &CompanyCtx, mut c: Stored<CountDoc>) ->
         }
     }
     let mut out = c.to_json();
+    out["updated_at"] = json!(rfc3339(c.updated_at));
     let mut total = Decimal::ZERO;
     for (i, l) in c.doc.lines.iter().enumerate() {
         let item = catalogue.iter().find(|it| it.id == l.item_id);
@@ -1081,6 +1101,8 @@ struct CountedIn {
     lot: Option<String>,
     bin: Option<String>,
     counted: Option<Decimal>,
+    /// An untouched quantity is blank. Clearing a nonblank one must name what the counter saw.
+    previous_counted: Option<Decimal>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1099,13 +1121,15 @@ async fn put_count(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
-    // Edits of one sheet run one at a time, each on the lines the previous one saved.
-    sqlx::query("SELECT 1 FROM stock_counts WHERE id = $1 AND company_id = $2 FOR UPDATE")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&mut *tx)
-        .await?;
-    let mut c: Stored<CountDoc> = load_one(&st, &ctx, COUNTS, id).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM stock_counts WHERE id = $1 AND company_id = $2 FOR UPDATE"
+    )))
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let mut c: Stored<CountDoc> = decode(&ctx, COUNTS, &row)?;
     if c.status != "draft" {
         return Err(not_allowed(&c.status));
     }
@@ -1124,8 +1148,14 @@ async fn put_count(
         }
         let key = (l.item_id, code(&l.bin), code(&l.lot));
         if let Some(line) = c.doc.lines.iter_mut().find(|x| line_key(x) == key) {
+            if line.counted != l.previous_counted && line.counted != l.counted {
+                return Err(count_changed());
+            }
             line.counted = l.counted;
             continue;
+        }
+        if l.previous_counted.is_some() {
+            return Err(count_changed());
         }
         // A batch, serial or bin the books do not show here: counters add what they found.
         let item = catalogue.iter().find(|it| it.id == l.item_id && it.data.track_stock);
@@ -1154,13 +1184,24 @@ async fn put_count(
     if c.doc.lines.len() > 10_000 {
         e.add("lines", "too_many");
     }
-    c.doc.notes = req.notes.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if let Some(notes) = req.notes {
+        c.doc.notes = Some(notes.trim().to_string()).filter(|n| !n.is_empty());
+    }
     e.opt_text("notes", &c.doc.notes, 1000);
     e.finish()?;
-    save(&mut tx, &ctx, COUNTS, &c, "draft").await?;
+    c.updated_at = save(&mut tx, &ctx, COUNTS, &c, "draft").await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock_count.updated", json!({ "count_id": id })).await;
     Ok(Json(count_json(&st, &ctx, c).await?))
+}
+
+fn count_changed() -> AppError {
+    AppError::conflict("count_changed", "Someone changed the count. Reopen the sheet before changing it again")
+}
+
+#[derive(Deserialize, Default)]
+struct CountActionIn {
+    updated_at: Option<String>,
 }
 
 /// submit (draft → submitted), approve and reject (admins: submitted → approved or back to draft),
@@ -1171,9 +1212,13 @@ async fn count_action(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id, action)): Path<(Uuid, Uuid, String)>,
+    v::InputOr(req): v::InputOr<CountActionIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut c: Stored<CountDoc> = load_one(&st, &ctx, COUNTS, id).await?;
+    if req.updated_at.is_some_and(|seen| seen != rfc3339(c.updated_at)) {
+        return Err(count_changed());
+    }
     let from = c.status.clone();
     let mut tx = None;
     match (from.as_str(), action.as_str()) {
@@ -1268,7 +1313,7 @@ async fn count_action(
         Some(t) => t,
         None => ctx.begin(&st.db).await?,
     };
-    save(&mut tx, &ctx, COUNTS, &c, &from).await?;
+    c.updated_at = save(&mut tx, &ctx, COUNTS, &c, &from).await?;
     tx.commit().await?;
     let audit = match action.as_str() {
         "reject" => "stock_count.rejected".to_string(),
@@ -2004,6 +2049,7 @@ mod tests {
             reference: String::new(),
             expense_linked: false,
             lots: vec![],
+            transfer_order: None,
             receipt: None,
             dims: Default::default(),
         };

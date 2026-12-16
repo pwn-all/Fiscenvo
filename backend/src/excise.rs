@@ -1063,9 +1063,10 @@ pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid
                 source_id: e.source_id,
                 reference: e.reference,
                 expense_linked: false,
+                transfer_order: None,
                 // A transfer's own units carry the duty, including while they are in transit (IAS 2.11).
                 receipt: (e.source == "transfer" && b.movements_from.is_none_or(|from| e.date >= from))
-                    .then_some(e.source_id),
+                    .then_some(items::LandedReceipt { id: e.source_id, largest_remainder: true }),
                 dims: Default::default(),
                 lots: Vec::new(),
             };
@@ -1089,6 +1090,7 @@ pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid
             source_id: id,
             reference: r.order_ref.clone().unwrap_or_default(),
             expense_linked: false,
+            transfer_order: None,
             receipt: None,
             dims: Default::default(),
             lots: Vec::new(),

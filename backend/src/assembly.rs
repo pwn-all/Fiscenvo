@@ -152,8 +152,44 @@ fn assembly_json(a: &Stored<AssemblyDoc>) -> Value {
     out
 }
 
-/// Shares of `amount` by `weights` (2 decimals), the rounding rest to the largest weight, so they add up.
+/// Allocate whole fils by largest remainder. Equal remainders keep receipt order. Multiplying
+/// first preserves fractional weights where it fits, but two large legal costs can exceed Decimal.
 pub fn shares(amount: Decimal, weights: &[Decimal]) -> Vec<Decimal> {
+    let total: Decimal = weights.iter().sum();
+    if total.is_zero() {
+        return vec![Decimal::ZERO; weights.len()];
+    }
+    let mut out = Vec::with_capacity(weights.len());
+    let mut order = Vec::with_capacity(weights.len());
+    for (i, &weight) in weights.iter().enumerate() {
+        let share = amount.checked_mul(weight).map_or_else(|| amount * (weight / total), |product| product / total);
+        let whole = round2(share.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero));
+        out.push(whole);
+        if !weight.is_zero() {
+            order.push((i, (share - whole).abs()));
+        }
+    }
+    let mut left = amount - out.iter().sum::<Decimal>();
+    if !left.is_zero() {
+        order.sort_by_key(|(_, fraction)| std::cmp::Reverse(*fraction));
+        let fils = Decimal::new(if left < Decimal::ZERO { -1 } else { 1 }, 2);
+        for (i, _) in order {
+            out[i] += fils;
+            left -= fils;
+            if left.is_zero() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Posted charges store the allocation by receipt. Older location pools must also replay their
+/// original rounding when splitting one receipt between locations or switching to separate averages.
+pub(crate) fn pool_shares(amount: Decimal, weights: &[Decimal], largest_remainder: bool) -> Vec<Decimal> {
+    if largest_remainder {
+        return shares(amount, weights);
+    }
     let total: Decimal = weights.iter().sum();
     if total.is_zero() {
         return weights.iter().map(|_| Decimal::ZERO).collect();
@@ -359,6 +395,8 @@ pub struct LandedLine {
 pub struct LandedDoc {
     /// The purchase that charged it (its booked cost is what is allocated).
     pub expense_id: Uuid,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cash_by_payment: bool,
     /// freight | duty | insurance | clearing | other
     pub charge: String,
     /// quantity | value | weight
@@ -366,6 +404,8 @@ pub struct LandedDoc {
     pub amount: Decimal,
     pub date: String,
     pub lines: Vec<LandedLine>,
+    /// Keep the allocation rule with the sealed charge so earlier location values stay fixed.
+    pub largest_remainder: bool,
     pub notes: Option<String>,
     pub created_by: Option<String>,
 }
@@ -386,27 +426,69 @@ pub struct LandedIn {
     pub preview: bool,
 }
 
-/// What a purchase booked as cost (AED, its expense account's debits: net, plus VAT that cannot be
-/// recovered); recoverable VAT, import VAT included, is in 1300 and never part of it. `None` for purchases
-/// whose cost cannot go to stock (credit notes, capital purchases, pending, rejected or reversed ones).
-pub fn booked_cost(e: &StoredExpense) -> Option<Decimal> {
-    if e.data.credit_note || e.data.capitalize || !e.booked() {
-        return None;
-    }
-    let account = e.data.cost_account();
-    Some(
-        ledger::expense_postings(e, Basis::Accrual)
-            .iter()
-            .flat_map(|p| &p.lines)
-            .filter(|l| l.account == account)
-            .map(|l| l.debit - l.credit)
-            .sum(),
-    )
+/// Cost by ledger account and dimensions. Manual receipts and landed charges
+/// use the first group. Ordered goods use the line billed for those units.
+/// Recoverable VAT is never cost (IAS 2.11).
+#[derive(Default)]
+struct StockCost {
+    cost: Decimal,
+    taken: Decimal,
 }
 
-/// One purchase's landed costs are checked one at a time, against its cost as last saved, held until `conn`'s
+impl StockCost {
+    fn available(&self) -> Decimal {
+        (self.cost - self.taken).max(Decimal::ZERO)
+    }
+}
+
+/// Read order commitments and actual allocations once for the whole purchase list.
+async fn stock_links(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Vec<items::ReceiptBill>>> {
+    let expected = crate::purchasing::expected_stock(st, ctx).await?;
+    let movements = items::load_movements(st, ctx).await?;
+    let mut links = HashMap::<_, Vec<_>>::new();
+    for link in expected.into_iter().chain(movements.into_iter().flat_map(|m| m.data.shares())) {
+        links.entry(link.expense_id).or_default().push(link);
+    }
+    Ok(links)
+}
+
+fn stock_cost(
+    e: &StoredExpense,
+    landed: &[Stored<LandedDoc>],
+    links: &HashMap<Uuid, Vec<items::ReceiptBill>>,
+) -> Option<StockCost> {
+    let parts = e.data.parts();
+    let group = |part: &expenses::ExpenseData| (part.cost_account(), part.dims.clone());
+    let first = group(parts.first()?);
+    let mut groups = BTreeMap::new();
+    if e.booked() && !e.data.credit_note && !e.data.capitalize && e.imported.is_none() {
+        for p in ledger::expense_postings(e, Basis::Accrual).into_iter().filter(|p| p.source == "expense") {
+            for l in p.lines {
+                groups.entry((l.account, l.dims)).or_insert_with(StockCost::default).cost += l.debit - l.credit;
+            }
+        }
+    }
+    let used: Decimal =
+        landed.iter().filter(|l| l.status == "posted" && l.doc.expense_id == e.id).map(|l| l.doc.amount).sum();
+    groups.entry(first.clone()).or_default().taken += used;
+    for link in links.get(&e.id).into_iter().flatten() {
+        groups.entry(group(parts.get(link.part)?)).or_default().taken += link.amount;
+    }
+    if groups.values().any(|g| g.taken > Decimal::ZERO && g.taken > g.cost) {
+        return None;
+    }
+    groups.remove(&first)
+}
+
+async fn available(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Option<StockCost>> {
+    let landed = inventory::load_all(st, ctx, LANDED, None).await?;
+    let links = stock_links(st, ctx).await?;
+    Ok(stock_cost(e, &landed, &links))
+}
+
+/// One purchase's stock allocations are checked one at a time, against its cost as last saved, held until `conn`'s
 /// transaction ends.
-async fn lock_purchase(conn: &mut sqlx::PgConnection, expense: Uuid) -> AppResult<()> {
+pub(crate) async fn lock_purchase(conn: &mut sqlx::PgConnection, expense: Uuid) -> AppResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("landed:{expense}"))
         .execute(conn)
@@ -425,30 +507,34 @@ pub async fn ensure_cost_kept(
 ) -> AppResult<()> {
     lock_purchase(conn, next.id).await?;
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(st, ctx, LANDED, None).await?;
-    if !landed.iter().any(|l| l.status == "posted" && l.doc.expense_id == next.id) {
+    // A reversal with no landed charges leaves its receipts owed again.
+    if !next.booked() && !landed.iter().any(|l| l.status == "posted" && l.doc.expense_id == next.id) {
         return Ok(());
     }
-    if booked_cost(next).unwrap_or_default() < allocated(st, ctx, next.id, None).await? {
+    let links = stock_links(st, ctx).await?;
+    if stock_cost(next, &landed, &links).is_none() {
         return Err(AppError::conflict(
             "landed_cost",
-            "Landed costs took part of this purchase's cost into stock: cancel them before lowering its cost",
+            "This purchase must cover the cost already assigned to stock receipts and landed costs",
         ));
     }
     Ok(())
 }
 
-/// Of a purchase's cost: what landed costs and the stock receipts it bills already took.
-async fn allocated(st: &AppState, ctx: &CompanyCtx, expense: Uuid, except: Option<Uuid>) -> AppResult<Decimal> {
-    let landed: Vec<Stored<LandedDoc>> = inventory::load_all(st, ctx, LANDED, None).await?;
-    let mut sum: Decimal = landed
-        .iter()
-        .filter(|l| l.status == "posted" && l.doc.expense_id == expense && Some(l.id) != except)
-        .map(|l| l.doc.amount)
-        .sum();
-    for m in items::load_movements(st, ctx).await?.iter().filter(|m| m.data.expense_id == Some(expense)) {
-        sum += round2(m.data.quantity * m.data.unit_cost.unwrap_or_default());
-    }
-    Ok(sum)
+/// Serialize receipts, landed costs and purchase edits on the same purchase.
+/// Re-read it after acquiring the lock so a concurrent change cannot reuse cost.
+pub(crate) async fn reserve_cost(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    conn: &mut sqlx::PgConnection,
+    expense: Uuid,
+    amount: Decimal,
+    field: &str,
+) -> AppResult<Decimal> {
+    lock_purchase(conn, expense).await?;
+    let e = expenses::load_locked(conn, ctx, expense, false).await?;
+    let left = available(st, ctx, &e).await?.filter(|g| g.cost > Decimal::ZERO).map(|g| g.available());
+    left.filter(|v| *v >= amount).map(|v| v - amount).ok_or_else(|| AppError::field(field, "out_of_range"))
 }
 
 fn landed_json(l: &Stored<LandedDoc>) -> Value {
@@ -473,8 +559,11 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     let mut e = Errors::default();
     let expense =
         expenses::load_one(st, ctx, req.expense_id).await.map_err(|_| AppError::field("expense_id", "invalid"))?;
-    let cost = booked_cost(&expense).ok_or_else(|| AppError::field("expense_id", "invalid"))?;
-    let available = (cost - allocated(st, ctx, expense.id, None).await?).max(Decimal::ZERO);
+    let available = available(st, ctx, &expense)
+        .await?
+        .filter(|g| g.cost > Decimal::ZERO)
+        .ok_or_else(|| AppError::field("expense_id", "invalid"))?
+        .available();
     let movements = items::load_movements(st, ctx).await?;
     let catalogue = items::load_items(st, ctx).await?;
     let main = inventory::main_location(&inventory::load_locations(st, ctx).await?);
@@ -531,11 +620,13 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     }
     let doc = LandedDoc {
         expense_id: expense.id,
+        cash_by_payment: true,
         charge: req.charge,
         method: req.method,
         amount,
         date: date.to_string(),
         lines,
+        largest_remainder: true,
         notes,
         created_by: Some(ctx.auth.name.clone()),
     };
@@ -548,11 +639,7 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     let mut tx = ctx.begin(&st.db).await?;
     // Two landed costs from one purchase at once: the second sees the first; an edit of the purchase saved
     // meanwhile is seen too (`ensure_cost_kept`).
-    lock_purchase(&mut tx, expense.id).await?;
-    let cost = expenses::load_one(st, ctx, expense.id).await.ok().as_ref().and_then(booked_cost).unwrap_or_default();
-    if amount > cost - allocated(st, ctx, expense.id, None).await? {
-        return Err(AppError::field("amount", "out_of_range"));
-    }
+    let left = reserve_cost(st, ctx, &mut tx, expense.id, amount, "amount").await?;
     let l = inventory::insert_in(&mut tx, ctx, LANDED, "stock_landed_seq", "LC-", "posted", doc).await?;
     tx.commit().await?;
     ctx.audit(
@@ -562,7 +649,7 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     )
     .await;
     let mut out = landed_json(&l);
-    out["available"] = json!(available - amount);
+    out["available"] = json!(left);
     Ok((true, out))
 }
 
@@ -576,9 +663,7 @@ async fn ensure_landed_open(
     date: Date,
 ) -> AppResult<()> {
     items::ensure_after_locked(st, ctx, date).await?;
-    for (_, when) in items::clearing_dates(e, date) {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, when).await?;
-    }
+    items::ensure_clearing_open(st, ctx, e, date).await?;
     let ids: Vec<Uuid> = doc.lines.iter().map(|l| l.item_id).collect();
     crate::excise::ensure_open(st, ctx, date, &ids).await
 }
@@ -621,6 +706,7 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
             source_id: a.id,
             reference: a.number.clone(),
             expense_linked: false,
+            transfer_order: None,
             receipt: None,
             dims: Default::default(),
             lots: lots.clone(),
@@ -652,7 +738,8 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
                 source_id: l.id,
                 reference: l.number.clone(),
                 expense_linked: false,
-                receipt: Some(x.movement_id),
+                transfer_order: None,
+                receipt: Some(items::LandedReceipt { id: x.movement_id, largest_remainder: l.doc.largest_remainder }),
                 dims: Default::default(),
                 lots: Vec::new(),
             };
@@ -666,11 +753,12 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
 /// (labour and overhead, IAS 2.12) and, for what back-dated movements changed in the components' cost since
 /// it was recorded, 5000 Cost of sales. And per landed cost: the purchase's cost moves out of its expense
 /// account and clears the amount owed (Dr 2000 / Cr the account) when the purchase posts, never before the
-/// landed cost's date (`items::clearing_dates`).
-pub async fn postings(
+/// landed cost's date (`items::clearings`).
+pub(crate) async fn postings(
     st: &AppState,
     ctx: &CompanyCtx,
     vals: &HashMap<Uuid, Valuation>,
+    costs: &mut Vec<items::LinkedCost>,
 ) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     let mut out = Vec::new();
     let mut net: BTreeMap<Uuid, Decimal> = BTreeMap::new();
@@ -710,37 +798,20 @@ pub async fn postings(
         }
     }
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(st, ctx, LANDED, None).await?;
-    let posted: Vec<&Stored<LandedDoc>> = landed.iter().filter(|l| l.status == "posted").collect();
-    if posted.is_empty() {
-        return Ok(out);
-    }
-    // Approved purchases still in the books only (as the books read them): a pending or deleted one leaves the cost
-    // owed.
-    let custom = ledger::settings(st, ctx).await?.accounts;
-    let bills: HashMap<Uuid, StoredExpense> = expenses::load_range(st, ctx, None, None)
-        .await?
-        .into_iter()
-        .map(|e| (e.id, ledger::with_role_accounts(e, &custom)))
-        .collect();
-    for l in posted {
-        let (Some(e), Some(date)) = (bills.get(&l.doc.expense_id), v::parse_date(&l.doc.date)) else { continue };
+    for l in landed.into_iter().filter(|l| l.status == "posted") {
+        let Some(date) = v::parse_date(&l.doc.date) else { continue };
         let amount: Decimal = l.doc.lines.iter().map(|x| x.amount).sum();
-        if amount.is_zero() {
-            continue;
-        }
-        let account = e.data.cost_account();
-        for (basis, when) in items::clearing_dates(e, date) {
-            out.push((
-                Some(basis),
-                Posting {
-                    date: when,
-                    source: "stock",
-                    source_id: Some(l.id),
-                    reference: l.number.clone(),
-                    memo: format!("Landed cost ({}) cleared", l.doc.charge),
-                    lines: vec![PostLine::debit(acct::PAYABLES, amount), PostLine::credit(&account, amount)],
-                },
-            ));
+        if !amount.is_zero() {
+            costs.push(items::LinkedCost {
+                id: l.id,
+                bill: l.doc.expense_id,
+                date,
+                amount,
+                part: 0,
+                legacy: !l.doc.cash_by_payment,
+                landed_number: Some(l.number),
+                memo: format!("Landed cost ({}) cleared", l.doc.charge),
+            });
         }
     }
     Ok(out)
@@ -814,21 +885,12 @@ async fn landed_expenses(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
     let mut list = expenses::load_range(&st, &ctx, None, None).await?;
     list.sort_by(|a, b| b.data.date.cmp(&a.data.date));
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(&st, &ctx, LANDED, None).await?;
-    let movements = items::load_movements(&st, &ctx).await?;
+    let links = stock_links(&st, &ctx).await?;
     let mut out = Vec::new();
     for e in list.iter().take(500) {
-        let Some(cost) = booked_cost(e).filter(|c| *c > Decimal::ZERO) else { continue };
-        let taken: Decimal = landed
-            .iter()
-            .filter(|l| l.status == "posted" && l.doc.expense_id == e.id)
-            .map(|l| l.doc.amount)
-            .chain(
-                movements
-                    .iter()
-                    .filter(|m| m.data.expense_id == Some(e.id))
-                    .map(|m| round2(m.data.quantity * m.data.unit_cost.unwrap_or_default())),
-            )
-            .sum();
+        let Some(StockCost { cost, taken }) = stock_cost(e, &landed, &links).filter(|g| g.cost > Decimal::ZERO) else {
+            continue;
+        };
         out.push(json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
                          "document_number": e.data.document_number, "description": e.data.description,
                          "cost": cost, "allocated": taken, "available": (cost - taken).max(Decimal::ZERO) }));
@@ -898,6 +960,18 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn small_freight_charges_never_make_a_share_negative() {
+        let equal = shares(d("5"), &[Decimal::ONE; 200]);
+        assert_eq!(equal.iter().sum::<Decimal>(), d("5"));
+        assert_eq!(equal.iter().filter(|x| **x == d("0.03")).count(), 100);
+        assert!(equal.iter().all(|n| [d("0.02"), d("0.03")].contains(n)));
+        let small = shares(d("0.01"), &[d("0"), d("1"), d("1"), d("1")]);
+        assert_eq!(small, vec![d("0"), d("0.01"), d("0"), d("0")]);
+        let large = shares(d("1000000000000"), &[d("1000000000000000000"); 3]);
+        assert_eq!(large.iter().sum::<Decimal>(), d("1000000000000"));
     }
 
     #[test]

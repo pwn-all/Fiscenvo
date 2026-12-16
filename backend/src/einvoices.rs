@@ -830,7 +830,7 @@ async fn correct_held(
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
     s.doc.principal = invoices::load_principal(st, ctx, s.doc.input.principal_id).await?;
     let mut seller = invoices::seller(st, ctx, &s).await?;
-    invoices::pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
+    let payee = invoices::pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
     s.doc.seller = Some(Box::new(seller));
     s.doc.customer = Some(customer);
     s.doc.supplier_bank = invoices::supplier_bank(st, ctx, &s).await?;
@@ -842,6 +842,7 @@ async fn correct_held(
     let attempts = std::mem::take(&mut s.doc.einvoice.attempts);
     s.doc.einvoice = EInvoiceState { attempts, updated_at: Some(now()), ..Default::default() };
     let mut tx = ctx.begin(&st.db).await?;
+    crate::virtual_accounts::hold_payee(&mut tx, ctx, payee).await?;
     let corrected = if s.kind == "self_billed" {
         let expense = s
             .doc

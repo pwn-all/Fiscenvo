@@ -204,15 +204,27 @@ pub(crate) struct VaLine {
     reference: Option<String>,
 }
 
-/// The lines of the bridge's statement answer; lines without an id, a date, an amount or a currency are left out.
-pub(crate) fn statement_lines(v: &Value) -> Vec<VaLine> {
+/// A PDF is the evidence for the entire requested period (CD 74/2023, Arts. 2 and 4). Reject a partial
+/// or malformed response before it supplies either a matching reference or a document.
+pub(crate) fn statement_lines(v: &Value) -> AppResult<Vec<VaLine>> {
+    let incomplete = || {
+        AppError::new(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "virtual_statement_incomplete",
+            "Request a shorter period or check the bank's statement data",
+        )
+    };
+    let lines = v["lines"].as_array().ok_or_else(incomplete)?;
+    if lines.len() > crate::reports::MAX_ROWS
+        || (!v["next_cursor"].is_null() && v["next_cursor"] != "")
+        || v["has_more"] == true
+    {
+        return Err(incomplete());
+    }
     let cut = |s: &str, n: usize| s.chars().filter(|c| !c.is_control()).take(n).collect::<String>();
-    v["lines"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(5000)
-        .filter_map(|l| {
+    lines
+        .iter()
+        .map(|l| {
             let s = |k: &str| l[k].as_str().map(str::trim).filter(|x| !x.is_empty());
             let currency = s("currency").filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()))?;
             Some(VaLine {
@@ -224,19 +236,40 @@ pub(crate) fn statement_lines(v: &Value) -> Vec<VaLine> {
                 reference: s("reference").map(|r| cut(r, 100)),
             })
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(incomplete)
 }
 
 // ---------------------------------------------------------------------------
 // What other modules read
 // ---------------------------------------------------------------------------
 
+fn reaches(va: &Va, route: &PayRoute) -> bool {
+    Some(route.bank_account_id) == va.data.bank_account_id
+        && route.provider == va.data.provider
+        && route.sandbox == va.data.sandbox
+}
+
+/// A test IBAN may name a real recipient at the live bank. Only include test records
+/// while the same provider still offers the mapped account exclusively in its sandbox.
+async fn usable_accounts(st: &AppState, ctx: &CompanyCtx, mut records: Vec<Va>) -> AppResult<Vec<Va>> {
+    if records.iter().any(|va| va.data.sandbox) {
+        let routes = bankfeeds::pay_routes(st, ctx, FEATURE).await?;
+        records.retain(|va| {
+            !va.data.sandbox
+                || (routes.iter().any(|o| reaches(va, o))
+                    && !routes.iter().any(|o| Some(o.bank_account_id) == va.data.bank_account_id && !o.sandbox))
+        });
+    }
+    Ok(records)
+}
+
 /// Per customer, what names its virtual account in a bank line (normalised as `bank::norm`): the number, the IBAN and
 /// the references of its statement's lines, six characters or more. Closed ones still name their customer; one that
 /// several customers' accounts name (a test bank's fixed answers, a bridge's mistake) names none of them.
 pub(crate) async fn identifiers(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Vec<String>>> {
     let mut owner: HashMap<String, Option<Uuid>> = HashMap::new();
-    for va in load_all(st, ctx).await? {
+    for va in usable_accounts(st, ctx, load_all(st, ctx).await?).await? {
         let d = va.data;
         for id in d.number.iter().chain(&d.iban).chain(&d.refs).map(|s| norm(s)).filter(|s| s.chars().count() >= 6) {
             let c = owner.entry(id).or_insert(Some(va.customer_id));
@@ -279,8 +312,9 @@ pub(crate) async fn payee(
     customer: Uuid,
     currency: &str,
     own: Option<&Bank>,
-) -> AppResult<Option<Bank>> {
-    let Some(va) = latest(st, ctx, customer).await?.filter(|va| va.status == "active") else { return Ok(None) };
+) -> AppResult<Option<(Uuid, Bank)>> {
+    let active = latest(st, ctx, customer).await?.filter(|va| va.status == "active");
+    let Some(va) = usable_accounts(st, ctx, active.into_iter().collect()).await?.pop() else { return Ok(None) };
     let Some(iban) = va.data.iban.filter(|_| va.data.currency.as_deref().is_none_or(|c| c == currency)) else {
         return Ok(None);
     };
@@ -288,15 +322,32 @@ pub(crate) async fn payee(
         Some(a) => crate::bank::bank_details(st, ctx, a).await?,
         None => (None, None),
     };
-    Ok(Some(Bank { bank_name, account_name: own.and_then(|b| b.account_name.clone()), iban: Some(iban), swift }))
+    Ok(Some((
+        va.id,
+        Bank { bank_name, account_name: own.and_then(|b| b.account_name.clone()), iban: Some(iban), swift },
+    )))
+}
+
+/// Keep a selected IBAN active until the issue or correction commits. The closing step updates the same row.
+pub(crate) async fn hold_payee(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<()> {
+    let Some(id) = id else { return Ok(()) };
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM virtual_accounts WHERE company_id=$1 AND id=$2 AND status='active' FOR SHARE",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_optional(tx)
+    .await?
+    .ok_or_else(|| AppError::conflict("virtual_account_changed", "Reload the customer's payment instructions"))?;
+    Ok(())
 }
 
 /// The IBAN and currency a customer's statement asks to be paid to, per customer.
 pub(crate) async fn pay_to(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Value>> {
-    Ok(load_all(st, ctx)
+    let active = load_all(st, ctx).await?.into_iter().filter(|va| va.status == "active").collect();
+    Ok(usable_accounts(st, ctx, active)
         .await?
         .into_iter()
-        .filter(|va| va.status == "active")
         .filter_map(|va| Some((va.customer_id, json!({ "iban": va.data.iban?, "currency": va.data.currency }))))
         .collect())
 }
@@ -346,7 +397,15 @@ async fn read(
             })
             .collect()
     };
-    Ok(Json(json!({ "virtual_account": va.map(|v| out(&v, &banks)), "offers": offers })))
+    let mut details = va.as_ref().map(|v| out(v, &banks));
+    if live
+        && let (Some(va), Some(details)) = (va, &mut details)
+        && va.data.sandbox
+        && usable_accounts(&st, &ctx, vec![va]).await?.is_empty()
+    {
+        details["sandbox_disconnected"] = json!(true);
+    }
+    Ok(Json(json!({ "virtual_account": details, "offers": offers })))
 }
 
 #[derive(Deserialize)]
@@ -475,11 +534,7 @@ async fn route(st: &AppState, ctx: &CompanyCtx, va: &Va) -> AppResult<PayRoute> 
         .await?
         .into_iter()
         // A test environment's account never through a live connection (its number may be a real one there).
-        .find(|o| {
-            Some(o.bank_account_id) == va.data.bank_account_id
-                && o.provider == va.data.provider
-                && o.sandbox == va.data.sandbox
-        })
+        .find(|o| reaches(va, o))
         .ok_or_else(|| AppError::conflict("bank_not_supported", "No bank connection reaches this virtual account now"))
 }
 
@@ -522,25 +577,58 @@ async fn refresh(
         // Open: nothing to ask, and nothing written back over a close made meanwhile.
         _ => return Ok(Json(out(&va, &crate::bank::account_names(&st, &ctx).await?))),
     }
-    save(&st, &ctx, &va, &was, was == "pending").await?;
+    if was == "pending" {
+        save(&st, &ctx, &va, &was, true).await?;
+    }
     Ok(Json(out(&va, &crate::bank::account_names(&st, &ctx).await?)))
+}
+
+async fn close_status(st: &AppState, ctx: &CompanyCtx, va: &mut Va, status: &str) -> AppResult<()> {
+    let was = std::mem::replace(&mut va.status, status.to_string());
+    let mut tx = ctx.begin(&st.db).await?;
+    save_in(&mut tx, ctx, va, &was, false).await?;
+    if was != status {
+        let action = match status {
+            "closing" => "virtual_account.closing",
+            "closed" => "virtual_account.closed",
+            _ => "virtual_account.close_refused",
+        };
+        ctx.audit_tx(&mut tx, action, json!({ "virtual_account_id": va.id, "customer_id": va.customer_id })).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn send_close(st: &AppState, ctx: &CompanyCtx, va: &mut Va, feed: Uuid) -> AppResult<()> {
     let number = va.data.number.clone().ok_or_else(|| AppError::conflict("virtual_account_pending", "Not open yet"))?;
     let body = json!({ "action": "close", "account": va.data.account, "id": number,
                        "idempotency_key": format!("{}:close", va.key()) });
-    match bankfeeds::capability(st, ctx, feed, FEATURE, FEATURE, body, false)
-        .await
-        .map(|v| answer(&v).map(|a| a.status))
-    {
-        Ok(Some("closed")) => va.status = "closed".into(),
-        // Not yet, or not known: the bank may be closing it. Refreshing asks again with the same key.
-        Ok(Some("pending")) | Err(AppError::Api { code: "bank_unavailable", .. }) => va.status = "closing".into(),
-        Ok(_) => return Err(unexpected()),
-        Err(e) => return Err(e),
+    let lease = bankfeeds::lease(st, feed).await?;
+    let result = async {
+        let fresh = va.status == "active";
+        // Commit before dispatch. A lost reply or a failed local commit must leave a retryable record
+        // which cannot be selected as the payee for a new invoice.
+        close_status(st, ctx, va, "closing").await?;
+        match bankfeeds::call_locked(st, ctx, feed, FEATURE, FEATURE, body).await {
+            Ok(v) => match answer(&v).map(|a| a.status) {
+                Some("closed") => close_status(st, ctx, va, "closed").await,
+                Some("pending") => Ok(()),
+                _ => Err(unexpected()),
+            },
+            Err(bankfeeds::Fail::Bridge("provider_unavailable")) => Ok(()),
+            Err(e) => {
+                // A definite refusal of the first call means nothing was sent. A retry's refusal
+                // says nothing about an earlier call whose answer was lost.
+                if fresh {
+                    close_status(st, ctx, va, "active").await?;
+                }
+                Err(e.into())
+            }
+        }
     }
-    Ok(())
+    .await;
+    lease.release().await;
+    result
 }
 
 /// Closes the customer's virtual account at the bank: it no longer takes payments nor is printed.
@@ -556,10 +644,8 @@ async fn close(
     if va.status == "pending" {
         return Err(AppError::conflict("virtual_account_pending", "The bank has not opened it yet: refresh first"));
     }
-    let (was, offer) = (va.status.clone(), route(&st, &ctx, &va).await?);
+    let offer = route(&st, &ctx, &va).await?;
     send_close(&st, &ctx, &mut va, offer.feed).await?;
-    save(&st, &ctx, &va, &was, false).await?;
-    ctx.audit(&st.db, "virtual_account.closed", json!({ "virtual_account_id": va.id, "customer_id": customer })).await;
     Ok(Json(out(&va, &crate::bank::account_names(&st, &ctx).await?)))
 }
 
@@ -602,7 +688,7 @@ async fn statement(
     let body = json!({ "action": "statement", "account": va.data.account, "id": number,
                        "from": from.to_string(), "to": to.to_string() });
     let v = bankfeeds::capability(&st, &ctx, offer.feed, FEATURE, FEATURE, body, false).await?;
-    let lines = statement_lines(&v);
+    let lines = statement_lines(&v)?;
     let refs: Vec<String> = lines.iter().filter_map(|l| l.reference.clone()).filter(|r| norm(r).len() >= 6).collect();
     if refs.iter().any(|r| !va.data.refs.contains(r)) {
         // Added to the references as stored now, under the row's lock: a statement asked meanwhile keeps its own.
@@ -709,7 +795,8 @@ mod tests {
             { "id": "c", "booking_date": "2026-12-01", "amount": "x", "currency": "AED" },
             { "booking_date": "2026-12-01", "amount": "1", "currency": "AED" },
             { "id": "d", "booking_date": "2026-12-01", "amount": "1", "currency": "aed" }] });
-        let lines = statement_lines(&v);
+        assert!(statement_lines(&v).is_err());
+        let lines = statement_lines(&json!({"lines":[v["lines"][0]]})).unwrap();
         assert_eq!(lines.len(), 1);
         assert_eq!((lines[0].amount, lines[0].reference.as_deref()), (Decimal::new(10000, 2), Some("TT2612010000417")));
         assert_eq!(norm("AE30 0330-0000"), "AE3003300000");

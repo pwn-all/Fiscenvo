@@ -115,7 +115,7 @@ pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
             out.push(if cn { entry(&p.date, "refund", p.amount) } else { entry(&p.date, kind, -p.amount) });
         }
         // Paid beyond the total and given back to the original payment (`ledger::overpayment_refunds`).
-        for r in s.doc.online_refunds.iter().filter(|r| r.credit_note_id.is_none() && r.status == "refunded") {
+        for r in s.doc.overpayment_refunds() {
             out.push(entry(r.date.as_deref().unwrap_or(&i.issue_date), "refund", r.amount));
         }
         // Written off: no longer asked for; what a later payment recovers is owed again (and paid, above).

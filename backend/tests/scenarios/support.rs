@@ -223,8 +223,9 @@ pub async fn receivables(u: &mut User, base: &str) -> Decimal {
 
 /// Payables by document at `as_of`, at what the supplier is owed (`totals.total_aed`: self-assessed VAT is not), as the
 /// bills list counts them: a bill (`open_balance` given) from its tax point until payments made by then cover it (a
-/// supplier credit note the other way round; credit applied moves no money and nets through the credit note itself);
-/// a purchase paid when bought, between its date and `paid_at`.
+/// supplier credit note the other way round). Apply both halves at their own document rates, since an application
+/// across rates realises an exchange difference even though no cash moves. A purchase paid when bought counts
+/// between its date and `paid_at`.
 pub async fn payables(u: &mut User, base: &str, as_of: &str) -> Decimal {
     let mut total = Decimal::ZERO;
     for e in u.get(&format!("{base}/expenses")).await.as_array().unwrap() {
@@ -245,7 +246,6 @@ pub async fn payables(u: &mut User, base: &str, as_of: &str) -> Decimal {
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|p| !["set_off", "credit_note", "applied"].contains(&p["method"].as_str().unwrap()))
                 .filter(|p| p["date"].as_str().unwrap() <= as_of)
                 .map(|p| (d(&p["amount"]) * rate).round_dp(2))
                 .sum();

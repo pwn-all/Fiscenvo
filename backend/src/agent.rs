@@ -1047,7 +1047,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "list_trash" => Ok((json!({ "items": Box::pin(crate::trash::list(State(st.clone()), ctx.clone())).await?.0 }), None)),
             "restore_from_trash" => {
                 let (kind, id) = (s(&input, "kind").unwrap_or_default(), uuid_of(&input, "id")?);
-                Box::pin(crate::trash::restore(State(st.clone()), ctx.clone(), Path((ctx.id, kind.clone(), id)))).await?;
+                Box::pin(crate::trash::restore(State(st.clone()), ctx.clone(), Path((ctx.id, kind.clone(), id)), InputOr(Default::default()))).await?;
                 Ok((json!({ "restored": { "kind": kind, "id": id } }), action(true, format!("Restored {kind}"), None)))
             }
             "request_tax_review" | "approve_tax_return" => {

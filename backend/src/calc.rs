@@ -150,6 +150,13 @@ pub fn compute(lines: &[Line], payments: &[Payment], fx: Decimal) -> Totals {
     compute_doc(lines, &[], payments, fx)
 }
 
+/// Line amounts before VAT, shared by invoice totals and cumulative progress certificates.
+pub(crate) fn line_amounts(l: &Line, quantity: Decimal) -> (Decimal, Decimal, Decimal) {
+    let gross = round2(quantity * l.unit_price);
+    let discount = round2(gross * l.discount_percent.unwrap_or_default() / HUNDRED);
+    (gross, discount, gross - discount)
+}
+
 /// `compute` with document-level allowances and charges: each is added to (or taken from) its category's taxable
 /// amount before the category's VAT is rounded, so a 5% discount on AED 1,000 of standard-rated lines leaves 950.00
 /// taxed 47.50.
@@ -158,9 +165,7 @@ pub fn compute_doc(lines: &[Line], adjustments: &[Adjustment], payments: &[Payme
     let line_totals: Vec<LineTotals> = lines
         .iter()
         .map(|l| {
-            let gross = round2(l.quantity * l.unit_price);
-            let discount = round2(gross * l.discount_percent.unwrap_or_default() / HUNDRED);
-            let net = gross - discount;
+            let (gross, discount, net) = line_amounts(l, l.quantity);
             let tax = round2(net * charged_rate(&l.tax_category) / HUNDRED);
             let margin_vat = if l.tax_category != MARGIN {
                 Decimal::ZERO

@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { ApiError, get, post } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime } from '#lib/format.ts';
@@ -31,7 +32,14 @@
 	async function restore(it: TrashItem) {
 		busy = it.id;
 		try {
-			await post(`/api/companies/${cid}/trash/${it.type}/${it.id}/restore`);
+			const path = `/api/companies/${cid}/trash/${it.type}/${it.id}/restore`;
+			try {
+				await post(path);
+			} catch (e) {
+				if (!(e instanceof ApiError && e.error === 'duplicate' && it.type === 'expense')) throw e;
+				if (!(await ask({ title: t('exp.duplicate_title'), body: t('exp.duplicate_body'), confirm: t('exp.duplicate_confirm') }))) return;
+				await post(path, { allow_duplicate: true });
+			}
 			items = (items ?? []).filter((x) => x.id !== it.id);
 			toast(t('trash.restored'));
 		} catch (e) {

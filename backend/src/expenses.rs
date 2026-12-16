@@ -511,6 +511,10 @@ pub struct ExpenseData {
     /// read as one by `decode`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payments: Option<Vec<BillPayment>>,
+    /// New bills and first settlements clear stock as each payment posts.
+    /// Older links already settled on the first payment keep that posting.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stock_by_payment: bool,
     /// The supplier's address it was dealt with (an office, or its registered address with an empty label), copied
     /// from the supplier profile when saved (`suppliers::place`): profile edits never rewrite it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -605,6 +609,7 @@ impl Default for ExpenseData {
             supply_date: None,
             due_date: None,
             payments: None,
+            stock_by_payment: false,
             supplier_office: None,
             supply_check: None,
             intended_payment_method: None,
@@ -1025,6 +1030,10 @@ impl ExpenseData {
             .collect()
     }
 
+    pub(crate) fn has_application(&self) -> bool {
+        self.paid().iter().any(|p| p.applied_with.is_some())
+    }
+
     /// The payments recorded on it (a bill's).
     pub fn paid(&self) -> &[BillPayment] {
         self.payments.as_deref().unwrap_or_default()
@@ -1196,6 +1205,7 @@ impl ExpenseData {
         // A bill's due date, payments, how it is to be paid and a supplier's write-off notice are its settlement too;
         // the benefit record is a tag (its share posts). The supplier's office and the supply's checks are evidence.
         (d.due_date, d.payments, d.employee_benefit, d.bad_debt_notice) = (None, None, None, None);
+        d.stock_by_payment = false;
         d.late_recovery = None; // a note on the returns, not on the purchase
         (d.intended_payment_method, d.paid_in_cash) = (None, false);
         (d.supplier_office, d.supply_check) = (None, None);
@@ -1908,7 +1918,12 @@ pub(crate) async fn earlier_liabilities(
 }
 
 /// Ids of expenses dated in `[from, to]` that wait for approval (a filing check).
-pub async fn pending_ids(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Uuid>> {
+pub async fn pending_ids(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+) -> AppResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval = 'pending' \
          AND (date BETWEEN $2 AND $3 OR liability_on BETWEEN $2 AND $3) ORDER BY date",
@@ -1916,7 +1931,7 @@ pub async fn pending_ids(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) 
     .bind(ctx.id)
     .bind(from)
     .bind(to)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?)
 }
 
@@ -1937,6 +1952,14 @@ fn document_of(d: &ExpenseData) -> (Option<&str>, &str, Option<&str>) {
     (d.supplier_trn.as_deref(), &d.supplier_name, d.document_number.as_deref())
 }
 
+pub(crate) fn same_purchase(a: &ExpenseData, b: &ExpenseData) -> bool {
+    same_document(document_of(a), document_of(b))
+}
+
+pub(crate) fn recorded_purchase(all: &[StoredExpense], d: &ExpenseData, except: Option<Uuid>) -> Option<Uuid> {
+    all.iter().find(|e| Some(e.id) != except && e.data.reversal.is_none() && same_purchase(d, &e.data)).map(|e| e.id)
+}
+
 /// `409 duplicate` when a purchase not in the trash (pending and rejected ones too) already records the
 /// same supplier document as `d`; `except` is the expense being edited. A supplier that restarts its
 /// numbering every year repeats a number: the user confirms such a purchase (`allow_duplicate`). Run in the
@@ -1954,11 +1977,10 @@ async fn ensure_not_recorded(
         return Ok(());
     }
     let all = documents_locked(tx, ctx).await?;
-    let recorded = |e: &&StoredExpense| Some(e.id) != except && e.data.reversal.is_none();
-    if let Some(e) = all.iter().filter(recorded).find(|e| same_document(document_of(d), document_of(&e.data))) {
+    if let Some(id) = recorded_purchase(&all, d, except) {
         return Err(AppError::conflict(
             "duplicate",
-            format!("A purchase with this supplier and document number is already recorded: {}", e.id),
+            format!("A purchase with this supplier and document number is already recorded: {id}"),
         ));
     }
     Ok(())
@@ -2157,6 +2179,7 @@ pub(crate) async fn insert_row(
     submitted_by: Option<Uuid>,
 ) -> AppResult<StoredExpense> {
     data.capitalize_residual = data.capitalize;
+    data.stock_by_payment = true;
     data.reversal = None; // a new purchase is in the books until `reverse` takes it out
     if data.corrects.is_none() {
         data.supply_check = None; // recorded by `verification` only; a correction keeps the corrected one's (`corrected`)
@@ -2361,6 +2384,15 @@ pub async fn update(
     Input(body): Input<ExpenseIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
+    // A bank match claims the same document before it checks the purchase.
+    // Once that claim is released its link is visible, even on the default account.
+    let lease = crate::bank::try_claim(&st, id).await?.ok_or_else(changed)?;
+    let result = update_claimed(st, ctx, id, body).await;
+    lease.release().await;
+    result
+}
+
+async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn) -> AppResult<Json<Value>> {
     let mut data = body.data;
     let default_supply = data.supply_date.is_none();
     data.normalize();
@@ -2381,6 +2413,7 @@ pub async fn update(
     // Payments are recorded on their own (`add_payment`, bank lines, payment batches); an edit keeps them, and a
     // supplier's bad-debt notice.
     (data.payments, data.bad_debt_notice) = (e.data.payments.clone(), e.data.bad_debt_notice.clone());
+    data.stock_by_payment = e.data.stock_by_payment;
     data.late_recovery = e.data.late_recovery.clone();
     data.document_fx = e.data.document_fx;
     if e.imported.is_some() {
@@ -2435,11 +2468,29 @@ pub async fn update(
     let claimed = crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, Some(&mut data)).await?;
     // The bank account a reconciliation paid it from stays while the payment does; a cash float is the member's choice.
     let float = data.paid_account.take();
-    let by_line = e.data.paid_account.is_some() && crate::bank::linked_expenses(&st, &ctx).await?.contains(&id);
+    let by_line = crate::bank::linked_expenses(&st, &ctx).await?.contains(&id);
     if !by_line && e.data.paid_account.as_deref().is_none_or(crate::bank::cash_code) {
         paid_from_float(&st, &ctx, &mut data, float).await?;
     } else {
         data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
+    }
+    // A purchase paid when bought has no BillPayment row. Its document is
+    // the settlement, even if it already posted to the matched bank account.
+    if by_line
+        && !e.is_bill()
+        && (data.due_date.is_some()
+            || data.currency != e.data.currency
+            || data.fx() != e.data.fx()
+            || data.gross() != e.data.gross()
+            || data.totals().total_aed != e.data.totals().total_aed
+            || data.credit_note != e.data.credit_note
+            || data.paid_date() != e.data.paid_date()
+            || Paid::of(&data) != Paid::of(&e.data))
+    {
+        return Err(AppError::conflict(
+            "reconciled",
+            "Reset the bank match before changing this purchase's settlement",
+        ));
     }
     // Its supplier profile stays with its supplier; another supplier is linked as a new bill's would be.
     let same_supplier =
@@ -2449,9 +2500,23 @@ pub async fn update(
     if data.supply_date.is_none() {
         data.supply_date = e.data.supply_date.clone().filter(|d| same_supplier && *d < data.date);
     }
+    // Each side keeps the other's reference. Only the bill holds the rate
+    // of the other side (IAS 21.28), so a change requires reapplying both.
+    if e.data.has_application() {
+        if data.fx() != e.data.fx() {
+            return Err(AppError::field("exchange_rate", "has_payments"));
+        }
+        if !same_supplier || data.supplier_country != e.data.supplier_country {
+            return Err(AppError::field("supplier_name", "has_payments"));
+        }
+        if data.document_number != e.data.document_number {
+            return Err(AppError::field("document_number", "has_payments"));
+        }
+    }
     // Its checks are recorded on their own (`verification`); its supplier's address is copied again only for another
     // supplier, or another office named (an edit that names none keeps it). Its voucher number stays.
     data.voucher = e.data.voucher.clone();
+    crate::vouchers::keep_purchase(&e.data, &data)?;
     let office = |d: &ExpenseData| d.supplier_office.as_ref().map(|o| v::fold(&o.label)).unwrap_or_default();
     if !same_supplier {
         let all = crate::suppliers::load_all(&st, &ctx).await?;
@@ -2482,11 +2547,30 @@ pub async fn update(
     // An expected bill stays expected until it is confirmed (`confirm`).
     let expected = e.approval.as_deref() == Some("expected");
     let resubmit = !claimed && !frozen && !expected && purchasing::approval_needed(&st, &ctx, &data).await?;
+    // Pending purchases are outside the books. Never remove an approved
+    // settlement by returning the only posted version to the review queue.
+    if resubmit && e.booked() {
+        if !e.data.paid().is_empty() {
+            return Err(AppError::conflict(
+                "bill_has_payments",
+                "Undo payments or applied credit before resubmitting this purchase",
+            ));
+        }
+        if by_line {
+            return Err(AppError::conflict(
+                "reconciled",
+                "Reset the matched bank line before resubmitting this purchase",
+            ));
+        }
+    }
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
     crate::ledger::hold_lease(&mut tx, &ctx, &data).await?;
     // Also a kept link: a bill reopened (unpaid again) must not keep, or race the delete of, a profile.
     crate::suppliers::hold(&mut tx, &ctx, std::slice::from_mut(&mut data)).await?;
+    if e.data.has_application() && e.data.supplier_id != data.supplier_id {
+        return Err(AppError::field("supplier_id", "has_payments"));
+    }
     if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
         ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }
@@ -2725,7 +2809,7 @@ impl Paid {
 /// `undo` (a match undone) reaches a bill in the trash too, or restoring it would bring the payment back.
 pub(crate) async fn set_paid(st: &AppState, ctx: &CompanyCtx, id: Uuid, paid: Paid, undo: bool) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
-    set_paid_tx(&mut tx, ctx, id, paid, undo).await?;
+    set_paid_tx(&mut tx, ctx, id, paid, undo, false).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -2737,6 +2821,7 @@ pub(crate) async fn set_paid_tx(
     id: Uuid,
     paid: Paid,
     undo: bool,
+    retire_voucher: bool,
 ) -> AppResult<()> {
     // Read under the row lock: an edit saved meanwhile is kept, and an edit that read the bill before this
     // write fails its version check (`expense_changed`) instead of dropping the paid date.
@@ -2750,10 +2835,16 @@ pub(crate) async fn set_paid_tx(
     .await?
     .ok_or_else(AppError::not_found)?;
     let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", id, &sealed)?;
+    let before = data.clone();
     (data.paid_at, data.payment_method, data.paid_account) = (paid.at, paid.method, paid.account);
     // A planned date restored by an undo is a bill's due date again, never a payment by the date passing.
     if data.payments.is_some() {
         data.plan_as_bill(crate::invoices::today());
+    }
+    // Undoing or redating a claim's reimbursement retires its voucher, just like deleting a payment.
+    let retired = retire_voucher && data.paid_at != before.paid_at && data.voucher.take().is_some();
+    if !retired {
+        crate::vouchers::keep_purchase(&before, &data)?;
     }
     crate::revisions::track(&mut *tx, ctx, "expenses", id, &data).await?;
     let sealed = crate::chain::seal(&mut *tx, ctx, "expenses", id, &data).await?;
@@ -2855,6 +2946,9 @@ pub(crate) async fn change_payments(
 ) -> AppResult<(StoredExpense, StoredExpense)> {
     change_settlement(st, tx, ctx, id, undo, |before, d| {
         let mut list = d.payments.take().unwrap_or_default();
+        if !list.iter().any(|p| p.method != "retention" && p.ledger_account().is_some() && p.money_day().is_some()) {
+            d.stock_by_payment = true;
+        }
         f(before, &mut list)?;
         d.payments = Some(list);
         Ok(())
@@ -2874,6 +2968,7 @@ pub(crate) async fn change_settlement(
     let before = load_locked(&mut *tx, ctx, id, undo).await?;
     let mut after = before.clone();
     f(&before, &mut after.data)?;
+    crate::vouchers::keep_purchase(&before.data, &after.data)?;
     if after.open_balance() < Decimal::ZERO {
         return Err(AppError::field("amount", "amount_exceeds_due"));
     }
@@ -2909,9 +3004,7 @@ async fn save_locked(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, after: &mut 
 /// `409 bill_has_payments` while payments or applied credit are recorded on it: they would leave the books with it (a
 /// reversal or a deletion), the other document of an application still counting it. Remove them first.
 fn ensure_no_payments(e: &StoredExpense) -> AppResult<()> {
-    if e.is_bill() && e.imported.is_none() && !e.data.paid().is_empty()
-        || e.data.paid().iter().any(|p| p.applied_with.is_some())
-    {
+    if e.is_bill() && e.imported.is_none() && !e.data.paid().is_empty() || e.data.has_application() {
         return Err(AppError::conflict(
             "bill_has_payments",
             "Payments or credit are recorded on this purchase: remove them (or undo their bank match) first",
@@ -3015,7 +3108,7 @@ async fn add_payment(
     let rate = match (req.rate, bill.data.currency.as_str()) {
         (_, "AED") => None,
         (Some(r), _) => Some(r),
-        (None, c) => crate::fx::lookup(&st, &ctx, false, c, date).await.ok().map(|q| q.rate),
+        (None, c) => crate::fx::settlement_rate(&st, &ctx, c, date).await,
     }
     .filter(|r| *r != bill.data.fx());
     let pid = Uuid::now_v7();
@@ -3541,7 +3634,15 @@ pub async fn remove(
     crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
     ensure_no_payments(&e)?;
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
-    crate::trash::move_to_trash(&st, &ctx, "expense", id).await?;
+    // The payment and deletion must observe each other. A payment that won
+    // this lock stays in the books. An edit also invalidates the checks above.
+    let mut tx = ctx.begin(&st.db).await?;
+    let current = load_locked(&mut tx, &ctx, id, false).await?;
+    ensure_no_payments(&current)?;
+    if e.updated_at != current.updated_at {
+        return Err(changed());
+    }
+    crate::trash::move_in(&st, &ctx, "expense", id, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

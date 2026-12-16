@@ -1101,6 +1101,39 @@ async fn retention_on_release_is_invoiced_with_its_vat_and_bills_hold_retention_
     assert_eq!((account(&tb, "2000"), account(&tb, "2010")), (d("-52500"), d("0")));
 }
 
+#[tokio::test]
+async fn progress_amounts_must_match_the_actual_increment() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    let mut body = order_body(&oasis, &paper);
+    body["lines"][1]["unit_price"] = json!("1000000");
+    let so = b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await;
+    let path = format!("{base}/sales-orders/{}", so["id"].as_str().unwrap());
+    b.ok("POST", &format!("{path}/status"), Some(json!({"status":"confirmed"}))).await;
+    let certificate = format!("{path}/invoice");
+    let amount = |a: &str| json!({"lines":[{"line":1,"amount":a}]});
+    for a in ["333333", "333300.01"] {
+        let (status, err) = b.call("POST", &certificate, Some(amount(a))).await;
+        assert_eq!(
+            (status, err["fields"]["lines.0.amount"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("not_representable"))
+        );
+    }
+    let quantity = json!({"lines":[{"line":1,"quantity":"0.33333"}]});
+    let (status, err) = b.call("POST", &certificate, Some(quantity)).await;
+    assert_eq!(
+        (status, err["fields"]["lines.0.quantity"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_decimal"))
+    );
+    for (target, increment) in [("333300", 333300), ("500000", 166700)] {
+        let d = b.ok("POST", &certificate, Some(amount(target))).await;
+        let inv = b.ok("POST", &format!("{base}/invoices/{}/issue", d["invoice_id"].as_str().unwrap()), None).await;
+        assert_eq!(inv["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(dec(&inv["totals"]["tax_exclusive"]), Decimal::from(increment));
+        assert_eq!(dec(&inv["certificate"]["to_date"]), target.parse::<Decimal>().unwrap());
+    }
+}
+
 /// Each line a certificate bills is checked on its own: a line of the order, one measure (a percent, a quantity or an
 /// amount) within the line, goods no further than delivered, each line once. A variation is for a confirmed order and
 /// its errors name the request's lines. An order's retention cap is shared by its invoices: the first withholds up to

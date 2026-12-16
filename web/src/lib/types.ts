@@ -549,6 +549,7 @@ export const EINVOICE_EXCLUSIONS = ['sovereign', 'airline_ticket', 'airline_anci
 export type EinvoiceExclusion = (typeof EINVOICE_EXCLUSIONS)[number];
 
 export type Invoice = InvoiceInput & {
+	payment_means_text?: string;
 	/** A draft sent for approval (docs/PURCHASING.md "Approvals"): waiting, or rejected with the reason. */
 	approval?: import('./purchasing.ts').ApprovalRequest | null;
 	/** Where its e-invoice goes, `scheme:value`: on a predefined endpoint (`0235:99000000…`) nobody receives it over Peppol. */
@@ -1050,6 +1051,12 @@ export type FilingsOverview = {
 	notices: FilingNotice[];
 	registration?: Registration | null;
 };
+
+/** Calendar rows on the dashboard or the next return of each tax in Practice. Filed but unpaid returns can still be due. */
+export function filingDeadlines<T extends { due_date: string; state: string }>(f: Partial<Record<FilingKind, T | T[] | null>>): T[] {
+	const rows = (items?: T | T[] | null) => Array.isArray(items) ? items : items ? [items] : [];
+	return [...rows(f.vat), ...rows(f.ct), ...rows(f.excise)].filter((d) => d.state !== 'done').sort((a, b) => a.due_date.localeCompare(b.due_date));
+}
 
 /** The FTA account (docs/TAX-FILING.md "FTA account"). */
 export type TaxKind = 'vat' | 'excise' | 'ct';

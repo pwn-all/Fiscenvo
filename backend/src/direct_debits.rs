@@ -713,14 +713,18 @@ async fn cancel_mandate(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let mut m = load_mandate(&st, &ctx, id).await?;
-    if !matches!(m.status.as_str(), "unknown" | "pending" | "active") {
-        return Err(AppError::conflict("mandate_status", "Only a mandate that is not over is cancelled"));
-    }
-    m.status = "cancelled".into();
-    save_mandate(&st, &ctx, &mut m).await?;
-    ctx.audit(&st.db, "direct_debit.mandate_cancelled", json!({ "mandate_id": id })).await;
-    Ok(Json(mandate_json(&m)))
+    // Collection reservation and cancellation must see each other's committed state.
+    let cancel = async {
+        let mut m = load_mandate(&st, &ctx, id).await?;
+        if !matches!(m.status.as_str(), "unknown" | "pending" | "active") {
+            return Err(AppError::conflict("mandate_status", "Only a mandate that is not over is cancelled"));
+        }
+        m.status = "cancelled".into();
+        save_mandate(&st, &ctx, &mut m).await?;
+        ctx.audit(&st.db, "direct_debit.mandate_cancelled", json!({ "mandate_id": id })).await;
+        Ok(Json(mandate_json(&m)))
+    };
+    crate::with_lease(&st.db, &format!("dd-mandate:{id}"), cancel).await?.ok_or_else(busy)?
 }
 
 // ---------------------------------------------------------------------------
@@ -868,11 +872,23 @@ async fn load_collection(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult
 
 /// Saves the collection as it was loaded (`updated_at`): a write meanwhile wins and this one answers 409; a key rotated
 /// meanwhile too (`save_mandate`).
-async fn save_collection(st: &AppState, ctx: &CompanyCtx, c: &mut Collection) -> AppResult<()> {
+async fn save_collection(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    c: &mut Collection,
+    reserving: Option<&Mandate>,
+) -> AppResult<()> {
     if c.status == "approved" && c.data.instalments.iter().all(Instalment::is_final) {
         c.status = "done".into();
     }
     let mut tx = ctx.begin(&st.db).await?;
+    // A bank status update can also end a mandate. Check and hold the exact active version
+    // through reservation. Later answers must still be recorded after cancellation.
+    if let Some(m) = reserving {
+        sqlx::query("SELECT id FROM dd_mandates WHERE id = $1 AND company_id = $2 AND status = 'active' AND updated_at = $3 FOR SHARE")
+            .bind(c.mandate_id).bind(ctx.id).bind(m.updated_at)
+            .fetch_optional(&mut *tx).await?.ok_or_else(not_here)?;
+    }
     let at: Option<OffsetDateTime> = sqlx::query_scalar(
         "UPDATE dd_collections SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND updated_at = $5 RETURNING updated_at",
@@ -1378,6 +1394,9 @@ async fn settle(st: &AppState, ctx: &CompanyCtx, c: &mut Collection, before: &[S
 struct SendIn {
     /// What the confirmation showed: `true` for a live connection, `false` for a sandbox. It must still be so.
     live: Option<bool>,
+    /// One-based position in the immutable plan. Two instalments can have the same amount.
+    instalment: Option<usize>,
+    amount: Option<Decimal>,
 }
 
 /// Sends what is due of an approved collection: the earliest instalment scheduled for today or earlier, or one the bank
@@ -1406,9 +1425,10 @@ async fn send(
     let lease = bankfeeds::lease(&st, route.feed).await?;
     // One send per mandate at a time, also through another connection: its debits are read and the next reserved
     // under it.
-    let res = crate::with_lease(&st.db, &format!("dd-mandate:{}", c.mandate_id), send_locked(&st, &ctx, id, &route))
-        .await
-        .and_then(|r| r.unwrap_or_else(|| Err(busy())));
+    let res =
+        crate::with_lease(&st.db, &format!("dd-mandate:{}", c.mandate_id), send_locked(&st, &ctx, id, &route, req))
+            .await
+            .and_then(|r| r.unwrap_or_else(|| Err(busy())));
     lease.release().await; // on errors too
     let c = res?;
     Ok(Json(collection_json(&st, &ctx, &c).await?))
@@ -1447,7 +1467,13 @@ fn sendable(
     usable(m, route, today).ok_or_else(not_here)
 }
 
-async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute) -> AppResult<Collection> {
+async fn send_locked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    route: &PayRoute,
+    req: SendIn,
+) -> AppResult<Collection> {
     let started = std::time::Instant::now(); // the lease was taken just before
     let mut c = load_collection(st, ctx, id).await?;
     if c.status != "approved" {
@@ -1457,9 +1483,12 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
     let today = due_day(st);
     let mandate = sendable(&c, &m, Some(route), settings(st, ctx).await?.enabled, today)?;
     let last = last_debit(st, ctx, c.mandate_id).await?;
-    let due: Vec<usize> = next_due(&c.data.instalments, last, &m.data.frequency, today).into_iter().collect();
-    if due.is_empty() {
-        return Err(AppError::conflict("no_instalment_due", "No instalment of this collection is due"));
+    let n = next_due(&c.data.instalments, last, &m.data.frequency, today)
+        .ok_or_else(|| AppError::conflict("no_instalment_due", "No instalment of this collection is due"))?;
+    let confirmed = req.instalment.ok_or_else(|| AppError::field("instalment", "required"))?;
+    let amount = req.amount.ok_or_else(|| AppError::field("amount", "required"))?;
+    if confirmed != n + 1 || amount != c.data.instalments[n].amount {
+        return Err(AppError::conflict("instalment_changed", "Check the instalment now due and confirm it again"));
     }
     // The invoice still owes what goes now and what the bank may still collect.
     let inv = invoices::load(st, ctx, c.invoice_id).await?;
@@ -1468,63 +1497,47 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
         .instalments
         .iter()
         .enumerate()
-        .filter(|(n, i)| due.contains(n) || i.at_bank())
+        .filter(|(index, i)| *index == n || i.at_bank())
         .map(|(_, i)| i.amount)
         .sum();
     if !inv.issued() || inv.doc.totals().due < going {
         return Err(AppError::conflict("invoice_owes_less", "The invoice no longer owes this: cancel the collection"));
     }
     crate::sanctions::hold_customer(st, ctx, m.customer_id).await?;
+    if started.elapsed() > st.cfg.bank_budget {
+        return Ok(c);
+    }
     let statuses: Vec<String> = c.data.instalments.iter().map(|i| i.status.clone()).collect();
     let paused = c.data.paused;
     (c.data.provider, c.data.sandbox) = (Some(route.provider.clone()), Some(route.sandbox));
     c.data.sent_by_name = Some(ctx.auth.name.clone());
-    let (mut failure, mut went): (Option<AppError>, usize) = (None, 0);
-    for n in due {
-        // None leaves once the connection's lease may run out before its answer: the rest stay due.
-        if started.elapsed() > st.cfg.bank_budget {
-            break;
+    // Reserve only the confirmed instalment. If the answer is lost, it stays unknown until
+    // the bank confirms the outcome under its own idempotency key.
+    let was = c.data.instalments[n].clone();
+    let pausing = !paused && !c.data.instalments.iter().any(Instalment::unpaid);
+    let i = &mut c.data.instalments[n];
+    (i.status, i.sent_at, i.sent_on) = ("unknown".into(), Some(now()), Some(today.to_string()));
+    c.data.paused |= pausing;
+    save_collection(st, ctx, &mut c, Some(&m)).await?;
+    if pausing && let Err(e) = pause(st, ctx, &c).await {
+        tracing::warn!("direct debit {id}: reminders not paused: {e:?}");
+    }
+    let i = &c.data.instalments[n];
+    let body = json!({ "account": route.account, "idempotency_key": i.key, "mandate": mandate,
+                       "payer_iban": m.data.payer.iban, "amount": format!("{:.2}", i.amount), "currency": c.data.currency });
+    let failure = match bankfeeds::call_locked(st, ctx, route.feed, FEATURE, "direct_debits/collections", body).await {
+        Ok(v) => {
+            take(&mut c.data.instalments[n], &v, false);
+            None
         }
-        // Each is stored `unknown`, with its own time, just before it leaves: an answer that never comes leaves it
-        // `unknown`, never `scheduled`, and one not sent yet is never taken for one the bank did not receive.
-        let was = c.data.instalments[n].clone();
-        let pausing = went == 0 && !c.data.paused && !c.data.instalments.iter().any(Instalment::unpaid);
-        let i = &mut c.data.instalments[n];
-        (i.status, i.sent_at, i.sent_on) = ("unknown".into(), Some(now()), Some(today.to_string()));
-        c.data.paused |= pausing;
-        if let Err(e) = save_collection(st, ctx, &mut c).await {
-            if went == 0 {
-                return Err(e);
-            }
+        Err(e @ Fail::Bridge("provider_unavailable")) => Some(e.into()),
+        // Refused before it reached the bank: undo the reservation.
+        Err(e) => {
             c.data.instalments[n] = was;
-            failure = Some(e);
-            break;
+            Some(e.into())
         }
-        if pausing && let Err(e) = pause(st, ctx, &c).await {
-            tracing::warn!("direct debit {id}: reminders not paused: {e:?}");
-        }
-        went += 1;
-        let i = &c.data.instalments[n];
-        let body = json!({ "account": route.account, "idempotency_key": i.key, "mandate": mandate,
-                           "payer_iban": m.data.payer.iban, "amount": format!("{:.2}", i.amount), "currency": c.data.currency });
-        match bankfeeds::call_locked(st, ctx, route.feed, FEATURE, "direct_debits/collections", body).await {
-            Ok(v) => take(&mut c.data.instalments[n], &v, false),
-            // No answer: the bank may have it. It stays `unknown` until the bank says, or it is sent again.
-            Err(Fail::Bridge("provider_unavailable")) => {
-                failure = Some(Fail::Bridge("provider_unavailable").into());
-                break;
-            }
-            // Refused before it reached the bank: this attempt is undone.
-            Err(e) => {
-                c.data.instalments[n] = was;
-                failure = Some(e.into());
-                break;
-            }
-        }
-    }
-    if went > 0 {
-        ctx.audit(&st.db, "direct_debit.sent", json!({ "collection_id": id, "instalments": went })).await;
-    }
+    };
+    ctx.audit(&st.db, "direct_debit.sent", json!({ "collection_id": id, "instalments": 1 })).await;
     settle(st, ctx, &mut c, &statuses).await;
     // Paused for this attempt, of which nothing reached the bank, and nothing else is there: the reminders go on.
     if !paused
@@ -1534,7 +1547,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
         tracing::warn!("direct debit {id}: reminders not resumed: {e:?}");
     }
     // The bank's answer stands even if it cannot be kept now: what stays `unknown` is asked again.
-    if let Err(e) = save_collection(st, ctx, &mut c).await {
+    if let Err(e) = save_collection(st, ctx, &mut c, None).await {
         tracing::warn!("direct debit {id}: the bank's answer was not kept: {e:?}");
     }
     failure.map_or(Ok(c), Err)
@@ -1582,7 +1595,7 @@ async fn check_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRout
     }
     c.data.checked_at = Some(now());
     settle(st, ctx, &mut c, &statuses).await;
-    save_collection(st, ctx, &mut c).await?;
+    save_collection(st, ctx, &mut c, None).await?;
     failure.map_or(Ok(c), Err)
 }
 
@@ -1616,7 +1629,7 @@ async fn cancel(
     }
     c.status = "cancelled".into();
     resume(&st, &ctx, &mut c).await?;
-    save_collection(&st, &ctx, &mut c).await?;
+    save_collection(&st, &ctx, &mut c, None).await?;
     ctx.audit(&st.db, "direct_debit.cancelled", json!({ "collection_id": id })).await;
     Ok(Json(collection_json(&st, &ctx, &c).await?))
 }
@@ -1971,6 +1984,7 @@ mod tests {
             cheque: None,
             reverse_settlement: false,
             voucher: None,
+            voucher_balance: None,
         };
         let mut other = instalment("paid");
         (other.key, other.reference) = ("b".repeat(32), Some("COL-7".into()));

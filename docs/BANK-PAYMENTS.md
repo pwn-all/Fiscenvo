@@ -53,6 +53,9 @@ and asks for the purpose code (prefilled from Payment rules). The request carrie
   audit log records `payment_batch.iban_warnings_confirmed` with the batch and supplier ids only.
 - **Send again** applies to a batch still approved or sent, through the same provider in the same mode (sandbox or
   live; else `409 bank_payments_unavailable` or `bank_mode_changed`): a cancelled or paid batch is never sent again.
+  Each attempt checks all bills, credits, payees and the sending account for the instructions that will go
+  out. A change to a remaining bill or the payee's banking details stops the attempt with `409 batch_changed`.
+  Transfers already accepted by the bank stay out of the retry even after reconciliation.
   The batch key is the one its instructions' keys carry, which a restored backup keeps; a live batch is never checked
   against a sandbox.
 

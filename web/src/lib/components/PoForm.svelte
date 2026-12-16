@@ -8,7 +8,7 @@
 	import { catalogueCost, computeTotals } from '#lib/calc.ts';
 	import type { Item } from '#lib/items.ts';
 	import { UNIT_CODES, type Line } from '#lib/types.ts';
-	import type { PoInput, PoLine, PurchaseOrder, Supplier } from '#lib/purchasing.ts';
+	import { supplierCategory, type PoInput, type PoLine, type PurchaseOrder, type Supplier } from '#lib/purchasing.ts';
 	import type { Locations } from '#lib/inventory.ts';
 	import Field from './Field.svelte';
 	import FxRate from './FxRate.svelte';
@@ -66,7 +66,7 @@
 		line.tax_category = item.tax_category === 'Z' || item.tax_category === 'E' || item.tax_category === 'O' ? item.tax_category : 'S';
 	}
 
-	const asLines = $derived(f.lines.map((l) => ({ quantity: l.quantity, unit_price: l.unit_price || '0', tax_category: l.tax_category }) as unknown as Line));
+	const asLines = $derived(f.lines.map((l) => ({ quantity: l.quantity, unit_price: l.unit_price || '0', tax_category: supplierCategory(l.tax_category, f.supplier.country) }) as unknown as Line));
 	const totals = $derived(computeTotals(asLines, [], f.exchange_rate ?? undefined, f.currency));
 	const tracked = $derived(f.lines.some((l) => catalogue.find((i) => i.id === l.item_id)?.track_stock));
 
@@ -173,13 +173,15 @@
 					error={errs[`lines.${i}.unit_code`]}
 				/>
 				<Field id="po-price-{i}" label={t('po.price')} bind:value={line.unit_price} oninput={() => defaults.delete(line)} error={errs[`lines.${i}.unit_price`]} inputmode="decimal" dir="ltr" />
-				<Field
-					id="po-vat-{i}"
-					label={t('po.vat')}
-					bind:value={line.tax_category}
-					options={(['S', 'Z', 'E', 'O'] as const).map((c) => ({ value: c, label: tc('tax', c) }))}
-					error={errs[`lines.${i}.tax_category`]}
-				/>
+				<div class="wide-sm">
+					<Field
+						id="po-vat-{i}"
+						label={t('po.vat')}
+						bind:value={line.tax_category}
+						options={(['S', 'Z', 'E', 'O'] as const).map((c) => ({ value: c, label: tc('tax', supplierCategory(c, f.supplier.country)) }))}
+						error={errs[`lines.${i}.tax_category`]}
+					/>
+				</div>
 				<button type="button" class="btn ghost icon" aria-label={t('po.remove_line')} disabled={f.lines.length === 1} onclick={() => f.lines.splice(i, 1)}><Icon name="trash" size={18} /></button>
 			</div>
 		{/each}
@@ -194,7 +196,7 @@
 		</dl>
 	</section>
 
-	<section class="card"><CustomFields {cid} record="purchase" bind:values={f.custom_fields} errors={errs} fresh={!order} idp="po-cf" /></section>
+	<section class="card custom"><CustomFields {cid} record="purchase" bind:values={f.custom_fields} errors={errs} fresh={!order} idp="po-cf" /></section>
 
 	<section class="card stack">
 		<Field id="po-notes" label={t('po.notes')} hint={t('po.notes_hint')} type="textarea" rows={3} bind:value={f.notes} error={errs.notes} optional dir="auto" />
@@ -208,7 +210,7 @@
 <style>
 	.po-line {
 		display: grid;
-		grid-template-columns: minmax(140px, 1.2fr) minmax(160px, 2fr) 80px 110px 110px 140px auto;
+		grid-template-columns: minmax(140px, 1.2fr) minmax(160px, 2fr) 80px 110px 110px 190px auto;
 		gap: var(--s1);
 		align-items: end;
 		padding-block-end: var(--s1);
@@ -225,9 +227,16 @@
 	.sums dd {
 		margin: 0;
 	}
-	@media (max-width: 899px) {
+	.custom:empty {
+		display: none;
+	}
+	@media (max-width: 1023px) {
 		.po-line {
-			grid-template-columns: 1fr 1fr;
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+			grid-auto-flow: row dense;
+		}
+		.po-line > .btn {
+			justify-self: end;
 		}
 		.po-line .wide-sm {
 			grid-column: 1 / -1;

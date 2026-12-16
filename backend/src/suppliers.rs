@@ -673,6 +673,9 @@ async fn relink(
         if e.data.reversal.is_some() {
             return Err(crate::ledger::already_reversed("purchase"));
         }
+        if e.data.has_application() && e.data.supplier_id != Some(req.supplier_id) {
+            return Err(AppError::field("supplier_id", "has_payments"));
+        }
         // Only a profile of the bill's supplier (`link_to`): another would pay this bill to someone else.
         let mut chosen = crate::expenses::ExpenseData { supplier_id: Some(req.supplier_id), ..e.data.clone() };
         link_to(&load_all(&st, &ctx).await?, &mut chosen)?;

@@ -200,12 +200,12 @@
 			date: tx.date,
 			supplier_name: tx.counterparty ?? '',
 			description: tx.description.slice(0, 500),
-			currency: account.currency,
-			exchange_rate: account.exchange_rate ?? undefined,
 			net_amount: (net / 100).toFixed(2),
 			vat_amount: ((cents - net) / 100).toFixed(2),
 			treatment: 'standard',
-			...(fromAi as Partial<ExpenseInput>)
+			...(fromAi as Partial<ExpenseInput>),
+			currency: account.currency,
+			exchange_rate: account.exchange_rate ?? undefined
 		};
 		mode = 'expense';
 	}
@@ -310,6 +310,7 @@
 		<ExpenseForm
 			{cid}
 			{prefill}
+			bankKind={account.kind}
 			save={saveExpense}
 			onsaved={() => toast(t('bank.matched'))}
 			oncancel={() => (mode = 'none')}

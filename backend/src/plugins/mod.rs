@@ -1139,9 +1139,8 @@ pub async fn refund_provider(st: &AppState, ctx: &CompanyCtx, install: &str) -> 
 }
 
 /// `payment_refund`: `input` is `{ reference, amount, currency, reason?, refund_id, refund_reference? }`.
-/// Asked again with the same `refund_id` until it answers `refunded` or `failed` (`poll`: as showing,
-/// read-only), so the plugin must never refund twice for one `refund_id`. Answers `(status,
-/// refund_reference, message)`.
+/// A poll includes the provider's `refund_reference` and must only read its status. The plugin
+/// must never refund twice for one `refund_id`. Answers `(status, refund_reference, message)`.
 pub async fn payment_refund(
     st: &AppState,
     ctx: &CompanyCtx,

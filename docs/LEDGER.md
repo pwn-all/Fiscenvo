@@ -420,6 +420,8 @@ Deferred revenue and customer advances, where the points earned wait as a liabil
   Odoo applies them to the remaining valuation layers). Later sales, returns, transfers and counts never split
   them again; the capitalised part moves with the average cost. Not in a closed period; cancelling one
   removes exactly what it posted ([ITEMS.md](ITEMS.md#landed-costs)).
+  On cash books, receipts and landed charges draw on the same payment. Each clears its share of the
+  amount actually posted to its cost account and dimensions, including any rounding on the bill.
 - **Debit notes** are additional invoices (VAT Decree-Law Art. 62(1)): a sales debit note posts like
   any invoice on its own date (receivables, sales, output VAT) and a **supplier debit note** like any
   purchase. Both keep a reference to the invoice they raise ([E-INVOICING.md](E-INVOICING.md#debit-notes)).
@@ -695,12 +697,14 @@ the one after the current close date (the start of the year when the books were 
 | Balances left on 1160 marketplace clearing, 1170 undeposited funds and 3999 migration clearing | no |
 | Items with negative stock at the day | no |
 | Foreign-currency balances and no revaluation run on the day ([Exchange differences](#exchange-differences)) | no |
-| VAT and Excise returns of the period not filed | no |
+| Unfiled VAT periods and Excise months ending in the interval, including those with no draft (VAT ER Art. 62 and Excise ER Art. 17) | no |
 | A payment provider's clearing account on 1010 with the receipts recorded without an account (made before clearing accounts started at 1011; `clearing_on_bank_code` lists them in `accounts`: [BANK.md](BANK.md#payment-providers)) | no |
 
 The company's own **tasks** (`PUT /close/:period_end { tasks }`: title, the member they are for, `open` or `done`;
 who marked one done and when is kept) are sealed with the company key. **Closing** (`POST /close/:period_end/close`,
-owners and admins) signs the checklist off and sets the close-the-books date; while a blocking check fails or a task is
+owners and admins) checks the blocking entries and tasks after waiting for earlier writers, then signs and sets
+the close-the-books date under the same company lock. A closed period's task list is read-only until the books are
+reopened. While a blocking check fails or a task is
 open it answers `409 close_checks_failed`, unless an **owner** gives a `reason` (3–500 characters), kept with the
 sign-off; the audit log has `ledger.close_signed` (with `override`) and `ledger.books_closed`.
 
@@ -717,7 +721,7 @@ IFRS for SMEs (Art. 4).
 | Balance sheet | classified current and non-current (IAS 1.60; IFRS for SMEs 4.4): non-current assets, current assets, total assets; equity with the earnings of earlier years and of this year not yet closed to retained earnings; non-current and current liabilities |
 | Cash flows | the indirect method (IAS 7.18(b); IFRS for SMEs 7.8), [below](#cash-flows) |
 | Changes in equity | share capital, retained earnings and other equity: at the start, the profit for the period, each equity account's movement (contributions, drawings, distributions), at the end; the end equals the balance sheet's equity. No other comprehensive income is booked (IAS 1.106; IFRS for SMEs 6.3) |
-| Trial balance | each account's debit or credit balance at a date |
+| Trial balance | each account's debit or credit balance at a date. The balance check here and in the balance sheet compares exact amounts, ignoring trailing zeros. |
 
 **Columns** (profit and loss, balance sheet, cash flows). One period; or by month, by quarter (counted from the
 financial year's first month) or by financial year inside the range, with a total column (a balance sheet shows the

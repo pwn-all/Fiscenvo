@@ -14,6 +14,10 @@ pub struct Line {
     pub reference: Option<String>,
     pub counterparty: Option<String>,
     pub balance: Option<Decimal>,
+    /// For an aggregate booking only, the text and reference previously used for duplicate
+    /// detection. Re-imports must still recognise the original statement.
+    #[serde(skip)]
+    pub(crate) batch_identity: Option<(String, Option<String>)>,
 }
 
 /// Which CSV column holds what (0-based), and how dates and numbers are written.
@@ -90,32 +94,53 @@ fn bounded(d: Decimal) -> Option<Decimal> {
 
 /// Reads `1,234.56`, `-1,234.56`, `(1,234.56)`, `1234.56-`, `1,234.56 CR`/`DR`, `AED 1,234.56`.
 pub fn amount(raw: &str, decimal_comma: bool) -> Option<Decimal> {
-    let mut s: String = raw.chars().filter(|c| !c.is_whitespace() && *c != '\u{a0}' && *c != '\'').collect();
-    s = s.to_ascii_uppercase();
-    let mut negative = false;
-    for (suffix, neg) in [("CR", false), ("DR", true), ("DB", true), ("C", false), ("D", true)] {
-        if s.len() > suffix.len() && s.ends_with(suffix) && s.as_bytes()[s.len() - suffix.len() - 1].is_ascii_digit() {
-            s.truncate(s.len() - suffix.len());
-            negative = neg;
+    signed_amount(raw, decimal_comma, None)
+}
+
+/// A sign, an accounting suffix and a directional column are evidence of the same direction.
+/// Compatible indicators reinforce one another. Contradictions require a human check.
+fn signed_amount(raw: &str, decimal_comma: bool, debit: Option<bool>) -> Option<Decimal> {
+    let mut s: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\'')
+        .map(|c| match c {
+            '−' | '﹣' | '－' | '–' => '-',
+            '＋' => '+',
+            _ => c.to_ascii_uppercase(),
+        })
+        .collect();
+    let mut direction = debit;
+    for (suffix, negative) in [("CR", false), ("DR", true), ("DB", true), ("C", false), ("D", true)] {
+        if let Some(value) = s.strip_suffix(suffix)
+            && value.as_bytes().last().is_some_and(|c| c.is_ascii_digit() || matches!(c, b')' | b'-' | b'+'))
+        {
+            if direction.is_some_and(|d| d != negative) {
+                return None;
+            }
+            s.truncate(value.len());
+            direction = Some(negative);
             break;
         }
     }
     s.retain(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '(' | ')' | '+'));
-    if s.starts_with('(') && s.ends_with(')') {
-        negative = !negative;
-        s = s[1..s.len() - 1].to_string();
+    let (digits, sign) = if let Some(n) = s.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
+        (n, Some(true))
+    } else if let Some(n) = s.strip_prefix('-').or_else(|| s.strip_suffix('-')) {
+        (n, Some(true))
+    } else if let Some(n) = s.strip_prefix('+').or_else(|| s.strip_suffix('+')) {
+        (n, Some(false))
+    } else {
+        (s.as_str(), None)
+    };
+    if digits.contains(['+', '-', '(', ')']) || sign.zip(direction).is_some_and(|(a, b)| a != b) {
+        return None;
     }
-    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_suffix('-')) {
-        negative = !negative;
-        s = rest.to_string();
-    }
-    let s = s.trim_start_matches('+');
-    let s = if decimal_comma { s.replace('.', "").replace(',', ".") } else { s.replace(',', "") };
+    let s = if decimal_comma { digits.replace('.', "").replace(',', ".") } else { digits.replace(',', "") };
     if s.is_empty() || s.matches('.').count() > 1 {
         return None;
     }
     let d = bounded(s.parse().ok()?)?;
-    Some(if negative { -d } else { d })
+    Some(if sign.or(direction) == Some(true) { -d } else { d })
 }
 
 const MONTHS: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
@@ -133,7 +158,15 @@ fn ymd(y: i32, m: u8, d: u8) -> Option<Date> {
 /// Splits a date cell into its three parts, dropping a time of day.
 fn date_parts(raw: &str) -> Option<Vec<String>> {
     let s = raw.trim();
-    let s = s.split('T').next()?;
+    let s = match s.split_once('T') {
+        Some((day, time))
+            if crate::validate::parse_date(day).is_some()
+                && time.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
+        {
+            day
+        }
+        _ => s, // OCT and OCTOBER are month names.
+    };
     let parts: Vec<String> = s
         .split(['-', '/', '.', ' ', ','])
         .filter(|p| !p.is_empty())
@@ -256,15 +289,18 @@ pub fn suggest_mapping(rows: &[Vec<String>]) -> Option<CsvMapping> {
     const PARTY: &[&str] = &["beneficiary", "payee", "counterparty", "remitter", "name"];
     for (i, row) in rows.iter().enumerate().take(40) {
         let find = |words: &[&str], skip: &[Option<usize>]| {
-            row.iter().position(|h| !h.is_empty() && has(h, words)).filter(|p| !skip.contains(&Some(*p)))
+            row.iter()
+                .enumerate()
+                .find_map(|(p, h)| (!skip.contains(&Some(p)) && !h.is_empty() && has(h, words)).then_some(p))
         };
         let date = row.iter().position(|h| has(h, DATE) && !has(h, &["value date"])).or_else(|| find(DATE, &[]));
         let Some(date) = date else { continue };
-        let balance = find(BALANCE, &[]);
-        let debit = find(DEBIT, &[balance]);
-        let credit = find(CREDIT, &[balance, debit]);
-        let amount = if debit.is_some() && credit.is_some() { None } else { find(AMOUNT, &[balance]) };
-        if amount.is_none() && (debit.is_none() || credit.is_none()) {
+        let balance = find(BALANCE, &[Some(date)]);
+        let debit = find(DEBIT, &[Some(date), balance]);
+        let credit = find(CREDIT, &[Some(date), balance, debit]);
+        // Even a single "Debit Amount" is directional. Never use it as an unsigned deposit.
+        let amount = if debit.is_none() && credit.is_none() { find(AMOUNT, &[Some(date), balance]) } else { None };
+        if amount.is_none() && debit.is_none() && credit.is_none() {
             continue;
         }
         let taken = [Some(date), amount, debit, credit, balance];
@@ -298,6 +334,16 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
         return out;
     };
     out.headers = rows.get(m.header_row).cloned().unwrap_or_default();
+    let mut columns = std::collections::HashSet::new();
+    let unique = [m.date, m.amount, m.debit, m.credit, m.balance, m.reference, m.counterparty]
+        .into_iter()
+        .flatten()
+        .chain(m.description.iter().copied())
+        .all(|i| columns.insert(i));
+    if !unique || m.date.is_none() || m.amount.is_some() == (m.debit.is_some() || m.credit.is_some()) {
+        out.errors.push((0, "mapping_required".into()));
+        return out;
+    }
     let body = || rows.iter().enumerate().skip(m.header_row.saturating_add(1));
     let format = match m.date_format.as_str() {
         "dmy" => "dmy",
@@ -312,12 +358,13 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
             continue;
         };
         let num = |col| cell(row, col).map(|s| amount(s, m.decimal_comma));
-        let value = match (m.amount, num(m.debit), num(m.credit)) {
-            (Some(_), ..) => num(m.amount).flatten(),
-            (None, debit, credit) => match (debit.flatten(), credit.flatten()) {
-                (None, None) => None,
-                (dr, cr) => Some(cr.unwrap_or_default().abs() - dr.unwrap_or_default().abs()),
-            },
+        let value = if m.amount.is_some() {
+            num(m.amount).flatten()
+        } else {
+            let directional = |col, debit| {
+                cell(row, col).map_or(Some(Decimal::ZERO), |s| signed_amount(s, m.decimal_comma, Some(debit)))
+            };
+            directional(m.debit, true).zip(directional(m.credit, false)).map(|(dr, cr)| dr + cr)
         };
         let Some(value) = value.filter(|v| !v.is_zero()) else {
             out.errors.push((i, "amount".into()));
@@ -331,6 +378,7 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
             reference: cell(row, m.reference).map(str::to_string),
             counterparty: cell(row, m.counterparty).map(str::to_string),
             balance: num(m.balance).flatten(),
+            batch_identity: None,
         });
     }
     m.date_format = format.into();
@@ -462,6 +510,7 @@ fn mt940_line(value: &str) -> Option<Line> {
         reference,
         counterparty: None,
         balance: None,
+        batch_identity: None,
     })
 }
 
@@ -480,13 +529,46 @@ fn text_at(n: Node<'_, '_>, names: &[&str]) -> Option<String> {
     path(n, names).and_then(|n| n.text()).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
 }
 
+fn remittance(tx: Node<'_, '_>) -> String {
+    let notes = path(tx, &["RmtInf"])
+        .into_iter()
+        .flat_map(|r| r.children())
+        .filter(|c| c.tag_name().name() == "Ustrd")
+        .filter_map(|c| c.text())
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ");
+    [notes, text_at(tx, &["AddtlTxInf"]).unwrap_or_default()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn camt053(text: &str) -> Result<Parsed, String> {
     let doc = crate::validate::xml(text).map_err(|e| format!("XML: {e}"))?;
     let mut out = Parsed { format: "camt053", ..Default::default() };
-    let mut balance: Option<Decimal> = None;
-    for stmt in doc.descendants().filter(|n| n.tag_name().name() == "Stmt") {
-        out.account = text_at(stmt, &["Acct", "Id", "IBAN"]).or_else(|| text_at(stmt, &["Acct", "Id", "Othr", "Id"]));
-        out.currency = text_at(stmt, &["Acct", "Ccy"]);
+    for (index, stmt) in doc.descendants().filter(|n| n.tag_name().name() == "Stmt").enumerate() {
+        let account = text_at(stmt, &["Acct", "Id", "IBAN"]).or_else(|| text_at(stmt, &["Acct", "Id", "Othr", "Id"]));
+        let account = account.as_deref().map(crate::validate::compact_upper);
+        // Every entry is booked into one destination account. A later statement must not
+        // change the identity or denomination of earlier entries.
+        if index > 0 && (account.is_none() || out.account != account) {
+            return Err("mixed_statement".into());
+        }
+        out.account = account;
+        let currency = text_at(stmt, &["Acct", "Ccy"]);
+        let amounts = stmt
+            .children()
+            .filter(|n| matches!(n.tag_name().name(), "Bal" | "Ntry"))
+            .filter_map(|n| path(n, &["Amt"])?.attribute("Ccy"));
+        for code in currency.as_deref().into_iter().chain(amounts) {
+            if out.currency.as_deref().is_some_and(|c| !c.eq_ignore_ascii_case(code)) {
+                return Err("mixed_statement".into());
+            }
+            out.currency = Some(code.to_ascii_uppercase());
+        }
+        let mut balance: Option<Decimal> = None;
         for bal in stmt.children().filter(|n| n.tag_name().name() == "Bal") {
             if text_at(bal, &["Tp", "CdOrPrtry", "Cd"]).as_deref() == Some("OPBD") {
                 let sign =
@@ -508,40 +590,56 @@ fn camt053(text: &str) -> Result<Parsed, String> {
                 continue;
             };
             let value = if credit { value } else { -value };
-            let tx = path(entry, &["NtryDtls", "TxDtls"]);
+            let mut details = entry.children().filter(|n| n.tag_name().name() == "NtryDtls");
+            let transactions: Vec<_> =
+                details.clone().flat_map(|d| d.children()).filter(|n| n.tag_name().name() == "TxDtls").collect();
+            let batch = transactions.len() > 1
+                || details.any(|d| {
+                    text_at(d, &["Btch", "NbOfTxs"]).and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n > 1)
+                });
+            let tx = transactions.first().copied();
             let party_role = if value > Decimal::ZERO { "Dbtr" } else { "Cdtr" };
-            let counterparty = tx.and_then(|t| {
+            let counterparty = tx.filter(|_| !batch).and_then(|t| {
                 text_at(t, &["RltdPties", party_role, "Nm"])
                     .or_else(|| text_at(t, &["RltdPties", party_role, "Pty", "Nm"]))
             });
-            let unstructured: Vec<String> = tx
-                .and_then(|t| path(t, &["RmtInf"]))
-                .map(|r| {
-                    r.children()
-                        .filter(|c| c.tag_name().name() == "Ustrd")
-                        .filter_map(|c| c.text())
-                        .map(|t| t.trim().to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let description = [
-                unstructured.join(" "),
-                tx.and_then(|t| text_at(t, &["AddtlTxInf"])).unwrap_or_default(),
-                text_at(entry, &["AddtlNtryInf"]).unwrap_or_default(),
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-            let reference = tx
-                .and_then(|t| text_at(t, &["Refs", "EndToEndId"]))
-                .filter(|r| r != "NOTPROVIDED")
-                .or_else(|| text_at(entry, &["AcctSvcrRef"]))
-                .or_else(|| text_at(entry, &["NtryRef"]));
+            let note = text_at(entry, &["AddtlNtryInf"]).unwrap_or_default();
+            let mut description = [tx.map(remittance).unwrap_or_default(), note.clone()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let entry_ref = text_at(entry, &["AcctSvcrRef"]).or_else(|| text_at(entry, &["NtryRef"]));
+            let tx_ref = |t| text_at(t, &["Refs", "EndToEndId"]).filter(|r| r != "NOTPROVIDED");
+            let mut reference = tx.and_then(tx_ref).or_else(|| entry_ref.clone());
+            let batch_identity = if batch {
+                // A batch is one statement movement. Allocation of its individual transactions
+                // requires the member's confirmation, even when one reference matches exactly.
+                let old = (description, reference);
+                description = transactions
+                    .into_iter()
+                    .flat_map(|t| [tx_ref(t).unwrap_or_default(), remittance(t)])
+                    .chain([note])
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                reference = entry_ref;
+                Some(old)
+            } else {
+                None
+            };
             if let Some(b) = balance.as_mut() {
                 *b += value;
             }
-            out.lines.push(Line { date: day, amount: value, description, reference, counterparty, balance });
+            out.lines.push(Line {
+                date: day,
+                amount: value,
+                description,
+                reference,
+                counterparty,
+                balance,
+                batch_identity,
+            });
         }
     }
     Ok(out)
@@ -583,7 +681,15 @@ fn ofx(text: &str) -> Parsed {
         let description = [name.clone(), memo].into_iter().flatten().collect::<Vec<_>>().join(" ");
         let reference =
             ofx_field(block, "REFNUM").or_else(|| ofx_field(block, "CHECKNUM")).or_else(|| ofx_field(block, "FITID"));
-        out.lines.push(Line { date: day, amount: value, description, reference, counterparty: name, balance: None });
+        out.lines.push(Line {
+            date: day,
+            amount: value,
+            description,
+            reference,
+            counterparty: name,
+            balance: None,
+            batch_identity: None,
+        });
     }
     out
 }
@@ -630,6 +736,7 @@ fn qif(text: &str) -> Parsed {
             reference: field(r, 'N'),
             counterparty: payee,
             balance: None,
+            batch_identity: None,
         });
     }
     out
@@ -717,6 +824,56 @@ mod tests {
         assert_eq!(amount("1.234,56", true), Some(d("1234.56")));
         assert_eq!(amount("", false), None);
         assert_eq!(amount("1.2.3", false), None);
+    }
+
+    #[test]
+    fn statement_signs_are_consistent() {
+        for raw in ["−100.00", "−100.00 DR", "-100.00 DR", "100.00- DR", "(100.00) DR", "AED −100.00", "－100.00"]
+        {
+            assert_eq!(amount(raw, false), Some(d("-100")), "{raw}");
+        }
+        for raw in ["-100.00 CR", "(100)CR", "+100 DR", "100- CR", "--100", "-100-", "(-100)"] {
+            assert_eq!(amount(raw, false), None, "{raw}");
+        }
+        assert_eq!(amount("+100 CR", false), Some(d("100")));
+        let p = parse(
+            "Date,Description,Amount\n2026-12-01,Fee,−100.00\n2026-12-02,Dues,-100.00 DR\n2026-12-03,Check,-100 CR\n",
+            "csv",
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.lines.iter().map(|l| l.amount).collect::<Vec<_>>(), [d("-100"), d("-100")]);
+        assert_eq!(p.errors.len(), 1);
+    }
+
+    #[test]
+    fn directional_amount_columns_are_not_unsigned() {
+        for (header, expected) in
+            [("Debit Amount", "-500"), ("Debit", "-500"), ("Credit Amount", "500"), ("Credit", "500")]
+        {
+            let text = format!("Date,Description,{header}\n2026-12-01,Transfer,500.00\n");
+            let p = parse(&text, "csv", None).unwrap();
+            assert_eq!(p.lines.len(), 1, "{header}");
+            assert_eq!(p.lines[0].amount, d(expected), "{header}");
+            assert!(p.mapping.unwrap().amount.is_none());
+        }
+        let text = "Date,Description,Debit Amount\n2026-12-01,Transfer,500.00\n";
+        let mapping = CsvMapping { date: Some(0), amount: Some(2), debit: Some(2), ..Default::default() };
+        let p = parse(text, "csv", Some(mapping)).unwrap();
+        assert!(p.lines.is_empty());
+        assert_eq!(p.errors[0].1, "mapping_required");
+    }
+
+    #[test]
+    fn october_is_not_a_timestamp_separator() {
+        for raw in ["01-OCT-2026", "OCTOBER 01, 2026", "01 Oct 26", "2026-10-01T22:30:45+04:00"] {
+            assert_eq!(date(raw, "dmy"), Some(day(2026, 10, 1)), "{raw}");
+        }
+        assert_eq!(date("2026-10-01TEXT", "dmy"), None);
+        let csv = "Date,Description,Amount\n30-SEP-2026,Fee,-2.00\n01-OCT-2026,Transfer,50\n";
+        let p = parse(csv, "csv", None).unwrap();
+        assert!(p.errors.is_empty());
+        assert_eq!(p.lines[1].date, day(2026, 10, 1));
     }
 
     #[test]

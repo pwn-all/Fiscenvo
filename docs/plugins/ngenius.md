@@ -92,7 +92,7 @@ On a credit note for an invoice paid through N-Genius: *Record refund* → *Refu
   without them. The plugin sends the email when the invoice's customer has one and no billing address.
 - How long an unpaid order stays payable is not documented by N-Genius.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at N-Genius; Fiscenvo
-  keeps checking it for a day.
+  keeps checking it until the provider reports a final status.
 - Refunds are not tested against N-Genius either. The docs show the refund on a payment's answer, not on
   the order's; the plugin reads them from the order's payment the same way. Refund states other than
   `SUCCESS` and `VOID` are not documented (`FAILED` is assumed; unknown ones keep the refund pending).

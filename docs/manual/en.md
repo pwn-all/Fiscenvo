@@ -923,14 +923,19 @@ charge date with the provider before recording the advance.
 
 Accountants, admins and owners can remove a recorded payment. The removal is recorded in the audit log as
 `invoice.payment_removed`. Online card payments (Stripe or a payment plugin) are recorded
-automatically when the provider reports them paid.
+automatically when the provider reports them paid. Foreign card payments and refunds use the company's
+exchange rate provider for the day the money moved, falling back to the document rate if unavailable. Checking a pending refund cannot send it again.
+If a day passes without an answer, an owner or admin can check the provider's dashboard and record the
+outcome with a note. Replacing a plugin link can leave the old one payable at the provider. Cancel it
+there too. The app keeps checking it for late payments until the provider confirms a final status.
 
 **Card payments paid out later (Stripe, the till's card terminal).** An owner or admin adds a **Payment provider
 balance** account in **Bank → Add account**, chooses the provider, how its fees are taxed (reverse charge for Stripe,
 which charges no VAT once it has your TRN) and the date from which its payments are booked there. Payments received
 earlier stay where they were. For Stripe, Fiscenvo reads Stripe's balance as that account's statement: each card
 payment is matched with its invoice, each fee is booked as a purchase from Stripe, and the payout is offered as a
-transfer when it arrives in your bank. A chargeback reopens the invoice it took back (the customer owes it again; a
+transfer when it arrives in your bank. Each side can be matched only once. Undo the match on either side
+before changing the transfer. A chargeback reopens the invoice it took back (the customer owes it again; a
 dispute you win pays it again); if the money never comes back, write the invoice off as a bad debt. To undo a
 chargeback whose dispute you won, undo the line of the win first. A chargeback of a payment whose overpayment you
 already refunded stays unmatched in the Stripe balance account for you to review.
@@ -939,7 +944,9 @@ already refunded stays unmatched in the Stripe balance account for you to review
 who paid, the amount in figures and words, how, and the invoices it settled with what is left of each. It gets its
 number (RV-00001, RV-00002…) the first time it is printed and keeps it; a credit note's refund gives a payment voucher
 (PV). A bill's payment or a purchase paid when bought gives a payment voucher from the purchase. One bank line or one
-cheque that paid several invoices is one receipt. The customer portal lists the receipts issued.
+cheque that paid several invoices is one receipt. The customer portal lists the receipts issued. To correct
+a numbered purchase voucher, reverse and replace the purchase or remove and record the payment again.
+The corrected voucher receives its own number.
 
 **Total in words.** Under **Settings → Company**, tick **Print the total in words** to print each invoice's, credit
 note's, quote's and order's total in English and Arabic below its totals ("… Dirhams and … Fils Only", «فقط … لا
@@ -966,7 +973,7 @@ The bell reminds you of cheques to deposit or to fund within a week, stale chequ
 date: they can no longer be presented) and bounced ones. The summary shows what is held per bank and what falls due by
 month.
 
-**Printing cheques.** Add the account's **Cheque book** (first and last leaf numbers). Print a **calibration page** on
+**Printing cheques.** Add the account's **Cheque book** (first and last leaf numbers). Use a separate range for each book on that bank account. Print a **calibration page** on
 plain paper, hold it against a leaf and move each field by the millimetres it is off. An issued cheque recorded from
 the book takes the next leaf; **Print** puts the date in its boxes, the payee, the amount in words (English or
 Arabic) and figures, crossed "A/C Payee Only". Printing again asks for a reason. Void a spoilt leaf with its reason.
@@ -1087,7 +1094,8 @@ list open orders, the backlog and deliveries not invoiced, and download as CSV, 
    **Charged now on the whole amount**, or **Invoiced with VAT when released**. **Advance recovery %** deducts that
    share of each invoice from the advance.
 2. Confirm the order. **Bill progress** asks how far each line is (cumulative percent) and drafts the invoice for
-   what is new since the last certificate, less the advance recovered and the retention. The invoice prints a
+   what is new since the last certificate, less the advance recovered and the retention. Fill in only the lines
+   that changed. Check the preview, which rounds the ordered quantity to four decimal places. The invoice prints a
    progress certificate block (contract value, certified to date, previously certified, this certificate).
 3. **Add variation** adds an approved variation's lines to the confirmed order.
 4. On the invoice, the **Retention** card shows what is withheld and held. **Release** makes retention charged with
@@ -1174,7 +1182,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   offers one payment or instalments as often as the mandate allows (monthly, quarterly and so on) that cover the full
   balance within the mandate’s limits. If no split
   fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
-  **Send to the bank** and confirms (the confirmation says **Sandbox**, no real money, or **Live**). A paid debit is
+  **Send to the bank** and confirms the instalment amount and mode (**Sandbox** or **Live**). If someone else
+  sent that instalment, review and confirm the next one separately. A paid debit is
   recorded on the invoice and its bank line matches it; a debit returned unpaid, or a send the bank refused before
   taking it, leaves the invoice open and its reminders go on once nothing of the collection is at the bank. Sending again never collects twice, and each send takes one
   instalment: the next debit under a mandate, of the same invoice or another, goes a full cycle of the mandate (a
@@ -1184,7 +1193,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   arrive in, check whether it says **Sandbox** (test data) or **Live**, and confirm. Once the bank has opened it, its
   IBAN is printed on that customer's invoices (also in the e-invoice) and statements, and payments into it are
   matched to the customer's invoices by themselves. **Bank statement** shows what the bank recorded in it and
-  **Save to Files** keeps it as evidence. **Close** stops it taking payments. Details:
+  **Save to Files** keeps it as evidence. For more than 5,000 entries request shorter periods. The app refuses incomplete statements. **Close** stops new invoices from using the number. If the bank has yet to confirm closure, choose **Refresh**. Close test accounts before switching
+  to a live bank. Disconnected test numbers stay off new invoices and statements. See
   [VIRTUAL-ACCOUNTS.md](../VIRTUAL-ACCOUNTS.md).
 - **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the
   cut-over**, bring in what was still open at your cut-over date from a spreadsheet, after posting the opening journal
@@ -1221,9 +1231,11 @@ contact never lifts a hold.
   them (**Points**); a refund takes back the points the sale earned, or refunds the money **As points**. The value of
   points earned waits as a liability (account 2400) until they are used or expire. Offline sales and the walk-in
   customer do not earn or spend points. Points apply to AED sales and refunds. Earlier awards keep their
-  expiry terms. A pending refund can reserve points until you resolve it.
+  expiry terms. A pending refund can reserve points until you resolve it. Look for **Points** on the receipt and
+  register report to see how much the customer paid or received in points.
 - **Two cards on one sale.** A refund to card of a sale paid on two terminal cards asks each card's terminal in
-  turn for its own share, never more than that card paid less its earlier refunds.
+  turn for its own share, never more than that card paid less its earlier refunds. If one card declines,
+  retry the refund. The till keeps approvals on the other cards and retries the declined card.
 - **A card refund not recorded yet** (approved on a terminal, or still waiting for its answer, at any register) holds
   its amount: the same sale cannot be refunded again in cash or by hand until that refund is recorded. A register
   closes only once its terminal answered every payment and refund (**Check status**); an admin can close anyway with
@@ -1354,7 +1366,10 @@ return warns you when the TRN is missing.
 exempt one, imported services and zero-rated samples), choose **Split into lines** and give each line its
 description, category, VAT treatment, amounts and recoverable share, and, when your chart has your own expense
 accounts, the account. Each line goes to its own VAT return box, its own FTA Audit File line and its own account;
-the document is recorded once. **Back to one line** adds the lines up again.
+the document is recorded once. You can set VAT use, Corporate Tax treatment and project separately on each
+line. For example, two lines with AED 5 VAT each give AED 5 recoverable if one is fully taxable use and the
+other fully exempt use. To repeat the first line's VAT use or Corporate Tax selection, choose its **Apply**
+button. **Back to one line** adds up the amounts and keeps the first line's tax choices.
 
 **Received later.** If the tax invoice reached you after its date, enter **Tax invoice received on**: its VAT is
 recovered in the return of the day it arrived, even when its own date's return is already filed. To claim it in
@@ -1364,7 +1379,9 @@ is flagged in the VAT return: correct it by voluntary disclosure.
 **Bills to pay later.** Tick **Pay later (a bill)**: the purchase is owed to the supplier until you record its
 payment, and shows as **overdue** after its due date (empty: the supplier's payment terms, else its date). Open
 the purchase to see **Payments**: what is still to pay, each payment, **Record a payment** (a cheque or cash: the
-date, amount and how) and **Apply a credit note or advance** of the same supplier. Bank reconciliation and payment
+date, amount and how) and **Apply a credit note or advance** of the same supplier. To correct an exchange
+rate, supplier or document number on either side, remove the application first and apply it again after editing.
+Bank reconciliation and payment
 batches record payments themselves, also in parts. A payment recorded by a bank line or a payment batch is undone
 there.
 
@@ -1394,7 +1411,10 @@ are missing.
 **Duplicates.** If a purchase with the same document number from the same supplier (the same TRN, or
 the same name when either has no TRN) is already recorded, Fiscenvo asks before saving: **Already
 recorded?** Choose **Record anyway** only if it is a different document, for example when a supplier
-restarted its numbering in a new year. The same check applies to receipts saved from **Documents**, to
+restarted its numbering in a new year. You also see this warning when entering a bank purchase or
+restoring an expense from Trash. When approving a claim, check each flagged receipt against purchases and
+earlier receipts on the claim. Cancel and reject the claim if the employee included the same receipt twice.
+The same check applies to receipts saved from **Documents**, to
 received e-invoices and to purchases imported from a CSV file (**Settings → Import / Export**).
 For imported goods, map the supplier's net and the import VAT base separately. Include the
 customs treatment, permit, supply date and VAT. Enter zero explicitly if no reverse-charge tax is due.
@@ -1433,7 +1453,9 @@ Approvals are off by default. To switch them on, an admin opens **Purchases → 
 
 Admins and the owner decide. Nobody decides on their own expense, except the owner. Rejecting needs a
 reason. Until an expense is approved, it stays out of the VAT return, the books, Corporate Tax and the
-FAF. An approved expense that is edited by someone who needs approval goes back to pending. An expense
+FAF. An edit that needs fresh approval returns the expense to pending. If you have already recorded a
+payment, applied credit or matched a bank line, undo that settlement before resubmitting. To change how much was paid on a matched immediate purchase,
+reset the bank match first. An expense
 dated in a filed VAT period cannot be approved.
 
 **Other documents.** On the **Documents** tab of **Purchases → Approvals**, an admin also switches approvals on for
@@ -1461,10 +1483,13 @@ total before approving. If a claim changes, reopen it to check the resubmission.
 1. Open **Purchases → Purchase orders** and choose **New purchase order**. Orders are numbered
    `PO-00001` and up.
 2. Send the order to the supplier by email (with a PDF), or mark it as sent.
-3. When goods arrive, record what was received. Stock items go into stock.
+3. When goods arrive, confirm the quantities delivered. Leave any goods still to come blank or set their quantities to zero.
+   **Receive** needs at least one quantity. Stock items go into stock.
 4. When the supplier's bill arrives, bill the order. For an overseas supplier, check each taxable line.
    Catalogue goods default to a customs import, services and uncatalogued lines to box 3. Select the actual
-   customs treatment, enter the permit and clearance date and check the import value (5.7).
+   customs treatment, enter the permit and clearance date and check the import value (5.7). On a standard-rated
+   service of AED 1,000 from a foreign supplier, the order and amount owed are AED 1,000. You account for AED 50
+   VAT on the purchase.
 
 A purchase order does not affect VAT or Corporate Tax until it is billed. Only drafts can be edited.
 When recording a partial delivery or bill, check the remaining quantities. The form accepts four decimal places.
@@ -1473,7 +1498,8 @@ paid. Withholding retention or applying an earlier advance creates no new paymen
 
 **Several bills.** A supplier may bill an order in parts. **Bill order** shows each line with what was ordered,
 received and billed, and what this bill charges (the supplier's quantities and prices; set a line to 0 when the bill
-does not cover it). The order is **Partly billed** until every line is billed, and still takes deliveries. When the
+does not cover it). If 100 units arrive and the first bill covers 40, the other 60 remain owed as unbilled stock.
+The order is **Partly billed** until every line is billed, and still takes deliveries. When the
 rest will not come, **Close order**. An order billed in full before its goods arrive still takes them; if some never
 come, **Close order** there too (ask the supplier for a credit note for them). Billed orders are final.
 
@@ -1590,7 +1616,8 @@ and admins, instead of the file:
    someone opens the company). A **rejected** payment puts its bills back among the bills to pay; when the bank
    rejected every payment, bills a supplier's credit note covers are still settled by it. If the bank did not
    answer, the batch shows **Not confirmed**: check the status, or choose **Send again** (the bank never pays the
-   same instruction twice).
+   same instruction twice). A retry checks the remaining bills and supplier bank details again. If a bill
+   changed, check the batch and the bank's status before arranging a replacement payment.
 3. When the statement shows the payment, accept the bank line's suggestion as for a file.
 
 **Utility bills.** In **New payment batch**, choose **Utility bill through your bank**, pick the biller, enter your
@@ -1639,16 +1666,22 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 
 ### 5.9.1 Bank reconciliation, cash floats and bank facilities
 
+- After changing a CSV column, date format or decimal separator, choose **Update preview** and check the amounts.
+  The app reuses your mapping only for the same headers in the same order. Map each column to one role.
+  A debit column alone is sufficient for withdrawals. Correct rows with conflicting signs in the source file.
 - Moving the Stripe opening date earlier brings in older transactions on the next sync. Resetting a fee
   match keeps the purchase. Sync again to reconnect it, then check any fee that remains unmatched.
 - Sync Stripe at least an hour after the last sale on month end. Compare its balance in Bank and investigate
   differences before closing. For supported plugins download the payout CSV the day after a settlement, import it
   into clearing and match the payout to the bank.
 - A signed statement blocks imports and removal of manual entries through its date. Ask the owner to reopen it first.
-  Archive accounts with statement history to keep the statements available for audit.
+  Archive accounts with statement or ledger history, even if the balance is zero. This keeps the account code tied to its records.
 - To remove a reconciled payment, undo its bank match first. On imported invoices, both the transfer and the bank line
   must be dated after the cutover. Loyalty points never appear as bank receipts.
+- **Create expense** records a purchase already paid by the selected bank line. For a bill or a purchase requiring
+  approval, enter it under Purchases first, then match the bank line when the purchase is approved.
 - When the bank uses LC margin, match the full bill and credit the shortfall to Margin deposits.
+- When one payment names several invoices, review the allocation even if only one appears in the five suggestions.
 - **Find and match.** In a bank line's panel, **Find and match** searches every open invoice, bill, claim, batch and
   recorded payment; tick several and set what each takes. When they do not add up to the line (a customer's bank kept
   a fee), post the difference to an account such as 7100 Bank charges: no VAT moves. **Split across accounts** posts
@@ -1661,7 +1694,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   the purchase form) and **Count cash**: a shortage or surplus goes to 7350 Cash over and short.
 - **Reconciliation statement.** Select a bank account → **Reconciliation statement**: enter the statement's closing
   balance for a date. The ledger balance is reconciled to it through the entries not on the statement yet and the lines
-  not in the books. With no difference, **Sign off**: the lines up to that date are locked until the owner reopens it
+  not in the books. If you edit the date or balance, or the statement changes, choose **Reconcile** and check it again.
+  With no difference, choose **Sign off**. The lines up to that date are locked until the owner reopens it
   (the reopening is in the audit log). Download it as PDF or Excel for your auditor. If someone is matching or undoing
   one of those lines at that moment, the sign-off asks you to try again.
 - **Bank notifications.** When your bank connection offers them (Bank → Bank feeds), a credit or debit appears as soon
@@ -1679,6 +1713,14 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
+- For a guarantee claim, record the invocation and match only what the bank debited after using the margin.
+  Undo those debits before taking back the invocation.
+- When a loan pays a supplier directly, select the bill first. Enter what the supplier receives in the bill's currency.
+  The loan balance shows the equivalent draw in AED.
+- To finance a bill with a trust receipt, first present it under the letter of credit. Use a bill in the same currency
+  and make sure its unpaid amount fits the documents presented by the financing date.
+- Match loan repayments in date order. If you missed one, undo later repayments first and match them again in order.
+  To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.
 
@@ -1714,16 +1756,28 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   **Inventory → Locations**. Sales made from it then go in that emirate's VAT return box (6.2).
 - **Bins.** Under **Inventory → Locations** list a location's bins. Receipts and transfers put units into a bin;
   **Move** on the item shifts them between bins of one location. Counts list each bin and batch.
+- **Shared counts.** Save your own changes to see the other counters’ entries. If someone changed the
+  same cell first, reopen the sheet, check the quantity together and enter the agreed count.
 - **Landed costs.** Record the freight, duty, insurance or clearing bill as a purchase as usual. Then, under
   **Inventory → Landed costs**, choose the purchase, the receipts it relates to and how to share it (by quantity,
-  value or weight), check the preview and save. On its date the cost moves from the purchase into the stock
+  value or weight), check the preview and save. The largest fractional shares of a fils receive any
+  remaining fils, in line order for ties. On its date the cost moves from the purchase into the stock
   value of the received goods still held; the share of those already sold goes to cost of sales. Recoverable
-  VAT, import VAT included, is never added. To lower that purchase's cost later, cancel the landed cost first.
+  VAT, import VAT included, is never added. Manual receipts and landed costs share the available cost in the
+  first line's account and dimensions. A bill received before delivery reserves the cost of goods still
+  expected on the order. Close a short delivery to release the unused amount. An edit must still cover
+  linked receipts, expected goods and landed costs.
 - **Kits and assembly.** Give an item **components**. Without stock tracking it is a kit: selling it takes its
-  components out of stock. With stock tracking it is assembled: an **assembly order** consumes the components
+  components out of stock. If you change the kit between deliveries, a return restores the components
+  actually delivered, earliest delivery first. With stock tracking, an **assembly order** consumes the components
   and adds the finished goods at their cost plus any labour you enter; a disassembly does the reverse.
 - **Average cost per location.** An admin can choose, from a date, an average cost per location instead of one
-  for the company (Inventory → Locations → Settings). The date cannot be in a closed period.
+  for the company (Inventory → Locations → Settings). The date cannot be in a closed period. Record each
+  transfer’s dispatch and arrival in the order they happen so the right cost follows the stock on the same day.
+
+If you use the cash basis, each part payment of a supplier bill clears the same fraction of the stock
+or landed cost. The unpaid share stays in payables. When several receipts share a payment, the first
+receipt takes its rounded share and the next takes its share of what remains.
 
 Stock movements, landed costs, assembly orders and their cancellation are refused for dates in a closed period.
 
@@ -1918,6 +1972,8 @@ from their original receipt and is available only once. Select the supplier decl
 duty paid on a purchase. Files keeps that version even when you upload a replacement.
 
 ### 6.6 Filing
+
+The dashboard links to the earliest outstanding VAT, Corporate Tax or Excise deadline. In **Practice**, the deadline sort, overdue and review filters also include Excise.
 
 There is no public FTA filing interface, so the default is manual filing:
 
@@ -2679,7 +2735,7 @@ Fiscenvo is built so that the record of what happened is not overwritten:
 | Record | How to correct it |
 | ------ | ----------------- |
 | Issued invoice or credit note | Never edited or deleted. Issue a credit note, or a new invoice. |
-| Manual journal entry | Choose **Reverse and re-enter** to cancel the entry and open a copy to correct and save. If approval is required, wait for the reversal to post, then choose **Copy** on the original. If the reversal is rejected, the original stays in the books. Both entries must be dated in an open period. |
+| Manual journal entry | Choose **Reverse and re-enter** to cancel the entry and open a copy to correct and save. Select the supporting files for the new entry separately. If approval is required, wait for the reversal to post, then choose **Copy** on the original. If the reversal is rejected, the original stays in the books. Both entries must be dated in an open period. |
 | Filed VAT return | Never reopened. Correct in a later return or by voluntary disclosure. |
 | Approved return | A snapshot is kept. Later changes are flagged as "changed since approval". |
 | Expense | Can be edited until its VAT period is filed. Each change is kept in its History: who, when, and the previous and new values. With **Corrections by adjusting entries only** on (below), a posted expense is corrected by **Reverse and re-enter** or a supplier credit or debit note instead. |
@@ -2751,8 +2807,9 @@ A period is closed in either of two ways:
 reconciled, draft invoices, purchases waiting for approval and payroll runs not approved (these must be resolved),
 and shows what to review (deliveries not invoiced, balances on clearing accounts, a payment provider's clearing account
 on 1010 from before clearing accounts got their own codes, negative stock, foreign balances not revalued, VAT and
-Excise returns not filed). Add your own tasks with who they are for, tick them done, then **Close the
-books**. With something still open only an owner can close, giving the reason. A filed Corporate Tax return offers to
+Excise returns not filed). The count includes registered periods ending in the interval even if nobody has opened the return yet. Add your own tasks with who they are for, tick them done, then **Close the
+books**. The app checks again at sign-off, including purchases saved while the checklist was open.
+With something still open only an owner can close, giving the reason. Closed checklists keep their tasks as signed. A filed Corporate Tax return offers to
 close the books to the end of its year.
 
 ### 10.2 What is blocked afterwards

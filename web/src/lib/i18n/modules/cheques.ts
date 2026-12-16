@@ -1,6 +1,7 @@
 // Strings of the cheque register and cheque printing (docs/BANK.md "Cheques", "Printing cheques"), receipt and payment
 // vouchers and the amount in words (docs/SALES.md "Vouchers", "Amount in words"). `ar` must cover every key of `en`.
 export const en = {
+	'err.cheque_book_overlap': 'A leaf number is already reserved by another cheque book on this account. Check the first and last numbers.',
 	'chq.view_lines': 'Statement lines',
 	'chq.view_cheques': 'Cheques',
 	'chq.received': 'Cheques received',
@@ -188,6 +189,7 @@ export const en = {
 	'notice.cheque_stale': 'Cheques held for more than six months after their date: {n}.',
 	'notice.cheque_bounced': 'Bounced cheques waiting for a replacement or a return: {n}.',
 	'v.stale': 'More than six months past its date: it can no longer be presented',
+	'v.before_allocation': 'Choose a date on or after the latest cheque allocation, deposit or partial payment.',
 	'v.before_cheque_date': 'Before the date on the cheque',
 	'v.before_received': 'Before it was received or handed over',
 	'v.bill_not_payable': 'This bill cannot be paid',
@@ -209,6 +211,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'err.cheque_book_overlap': 'A leaf number is already reserved by another cheque book on this account. Check the first and last numbers.',
 	'chq.view_lines': 'أسطر كشف الحساب',
 	'chq.view_cheques': 'الشيكات',
 	'chq.received': 'الشيكات المستلمة',
@@ -396,6 +399,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'notice.cheque_stale': 'الشيكات المحتجزة لمدة تزيد عن ستة أشهر بعد تاريخها: {n}.',
 	'notice.cheque_bounced': 'الشيكات المرتجعة التي تنتظر استبدالها أو إرجاعها: {n}.',
 	'v.stale': 'انقضى أكثر من ستة أشهر على تاريخها: لم يعد من الممكن تقديمها',
+	'v.before_allocation': 'Choose a date on or after the latest cheque allocation, deposit or partial payment.',
 	'v.before_cheque_date': 'قبل تاريخ الشيك',
 	'v.before_received': 'قبل استلامها أو تسليمها',
 	'v.bill_not_payable': 'لا يمكن دفع هذه الفاتورة',

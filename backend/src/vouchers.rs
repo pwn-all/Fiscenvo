@@ -38,13 +38,14 @@ async fn next_number(tx: &mut PgConnection, ctx: &CompanyCtx, receipt: bool) -> 
 }
 
 /// How it was paid, in English and Arabic, from a payment's method (UNTDID 4461 codes or the purchase methods).
-fn method(m: &str, online: bool) -> (String, String) {
+pub(crate) fn method(m: &str, online: bool) -> (String, String) {
     let (en, ar) = match m {
         _ if online => ("Online payment", "الدفع عبر الإنترنت"),
         "10" | "cash" => ("Cash", "النقد"),
         "20" | "cheque" => ("Cheque", "الشيك"),
         "30" | "31" | "42" | "58" | "bank_transfer" => ("Bank transfer", "التحويل المصرفي"),
         "48" | "54" | "55" | "card" | "credit_card" => ("Card", "بطاقة"),
+        "loyalty" => ("Loyalty points", "نقاط الولاء"),
         "49" => ("Direct debit", "الخصم المباشر"),
         "68" => ("Online payment", "الدفع عبر الإنترنت"),
         other => (other, other),
@@ -112,12 +113,33 @@ fn group<'a>(all: &'a [Stored], s: &'a Stored, pid: Uuid) -> Option<Vec<(&'a Sto
     Some(out)
 }
 
-/// What a document still asks for after payment `pid` (its payments recorded up to it, in their order).
-fn balance_after(s: &Stored, pid: Uuid) -> Decimal {
-    let t = s.doc.totals();
-    let upto = s.doc.payments.iter().position(|p| p.id == pid).map_or(s.doc.payments.len(), |i| i + 1);
-    let paid: Decimal = s.doc.payments[..upto].iter().map(|p| p.amount).sum();
-    (t.tax_inclusive - paid).max(Decimal::ZERO)
+/// The balance after a payment, in recording order. An excess refund can affect a later
+/// receipt after a cheque bounces. It cannot consume more than the excess reached by then.
+fn balance_after(s: &Stored, p: &Payment) -> Decimal {
+    if let Some(balance) = p.voucher_balance {
+        return balance;
+    }
+    let total = s.doc.totals().tax_inclusive;
+    let mut paid = Decimal::ZERO;
+    let mut peak = Decimal::ZERO;
+    let upto = s.doc.payments.iter().position(|q| q.id == p.id).map_or(s.doc.payments.len(), |i| i + 1);
+    let prior = &s.doc.payments[..upto];
+    for q in prior {
+        paid += q.amount;
+        peak = peak.max(paid);
+    }
+    // A voucher numbered before balances were frozen keeps the original printed calculation.
+    if p.voucher.is_none() && peak > total {
+        let returned: Decimal = s
+            .doc
+            .overpayment_refunds()
+            .filter(|r| r.date.as_ref().is_none_or(|day| day <= &p.date))
+            .filter(|r| prior.iter().any(|q| q.id == r.payment_id))
+            .map(|r| r.amount)
+            .sum();
+        paid -= returned.min(peak - total);
+    }
+    (total - paid).max(Decimal::ZERO)
 }
 
 /// The voucher of payment `pid` on `s` (with the rest of its group), `None` before it has a number.
@@ -144,7 +166,7 @@ pub(crate) async fn invoice_print(
             date: d.doc.input.issue_date.clone(),
             total: d.doc.totals().tax_inclusive,
             paid: q.amount,
-            balance: balance_after(d, q.id),
+            balance: balance_after(d, q),
         })
         .collect();
     Ok(Some(Voucher {
@@ -189,11 +211,14 @@ async fn invoice_voucher(
             let mut saved = Vec::new();
             for (d, q) in &docs {
                 let mut doc = invoices::load_in(&mut tx, &ctx, d.id).await?;
-                let x = doc.doc.payments.iter_mut().find(|x| x.id == q.id).ok_or_else(AppError::not_found)?;
+                let at = doc.doc.payments.iter().position(|x| x.id == q.id).ok_or_else(AppError::not_found)?;
+                let balance = balance_after(&doc, &doc.doc.payments[at]);
+                let x = &mut doc.doc.payments[at];
                 if x.voucher.is_some() {
                     return Err(AppError::conflict("invoice_changed", "The voucher was just numbered; reload"));
                 }
                 x.voucher = Some(number.clone());
+                x.voucher_balance = Some(balance);
                 invoices::save_in(&mut tx, &ctx, &mut [&mut doc]).await?;
                 saved.push(doc);
             }
@@ -269,6 +294,59 @@ fn bill_payment(e: &StoredExpense, pid: Option<Uuid>) -> AppResult<Option<&expen
     p.map(Some).ok_or_else(|| AppError::conflict("not_paid", "Nothing was paid on this bill yet"))
 }
 
+fn voucher_locked() -> AppError {
+    AppError::conflict(
+        "voucher_locked",
+        "A numbered voucher records this payment. Reverse the purchase or remove the payment before issuing a corrected voucher",
+    )
+}
+
+/// A voucher is reprinted from the purchase. Preserve the evidence behind
+/// its number, including the bill balance after a part payment (CD 74/2023
+/// Arts. 2 and 4). Removing the numbered payment retires its number.
+pub(crate) fn keep_purchase(before: &expenses::ExpenseData, after: &expenses::ExpenseData) -> AppResult<()> {
+    let immediate = before.voucher.is_some();
+    if !immediate && !before.paid().iter().any(|p| p.voucher.is_some()) {
+        return Ok(());
+    }
+    let reference = |d: &expenses::ExpenseData| d.document_number.clone().unwrap_or_else(|| d.description.clone());
+    if before.credit_note != after.credit_note
+        || before.supplier_name != after.supplier_name
+        || before.supplier_trn != after.supplier_trn
+        || before.currency != after.currency
+        || before.date != after.date
+        || reference(before) != reference(after)
+        || before.fx() != after.fx()
+        || before.gross() != after.gross()
+        || before.due_date.is_some() != after.due_date.is_some()
+        || (immediate
+            && (before.paid_date() != after.paid_date()
+                || before.payment_method != after.payment_method
+                || crate::bank::to_supplier(before) != crate::bank::to_supplier(after)))
+    {
+        return Err(voucher_locked());
+    }
+    let balances = |d: &expenses::ExpenseData| {
+        let mut applied = Decimal::ZERO;
+        let mut issued = std::collections::BTreeMap::new();
+        for p in d.paid() {
+            applied += p.amount;
+            if let Some(number) = &p.voucher {
+                issued.insert(
+                    number.clone(),
+                    (p.id, p.date.clone(), p.method.clone(), p.reference.clone(), p.cheque, p.amount, applied),
+                );
+            }
+        }
+        issued
+    };
+    let next = balances(after);
+    if balances(before).iter().any(|(number, payment)| next.get(number).is_some_and(|edited| edited != payment)) {
+        return Err(voucher_locked());
+    }
+    Ok(())
+}
+
 /// `GET …/expenses/{id}/voucher[?payment_id=]`: the payment voucher of a bill's payment or of a purchase paid when
 /// bought (a receipt voucher for a supplier's refund on its credit note), numbered the first time.
 async fn expense_voucher(
@@ -282,7 +360,10 @@ async fn expense_voucher(
         return Err(AppError::conflict("not_posted", "This purchase is not in the books"));
     }
     let p = bill_payment(&e, q.payment_id)?.cloned();
-    if p.is_none() && e.data.paid_date().is_none_or(|d| d > invoices::today()) {
+    if p.is_none()
+        && (e.data.paid_date().is_none_or(|d| d > invoices::today())
+            || (e.data.payment_method.as_deref() == Some("employee") && e.data.paid_at.is_none()))
+    {
         return Err(AppError::conflict("not_paid", "This purchase is not paid yet"));
     }
     let receipt = e.data.credit_note;
@@ -291,16 +372,18 @@ async fn expense_voucher(
         None => e.data.voucher.clone(),
     };
     let number = match stored {
+        Some(n) if !n.starts_with(if receipt { "RV-" } else { "PV-" }) => return Err(voucher_locked()),
         Some(n) => n,
         None => {
             let mut tx = ctx.begin(&st.db).await?;
             let number = next_number(&mut tx, &ctx, receipt).await?;
             let (pid, n) = (p.as_ref().map(|p| p.id), number.clone());
-            expenses::change_settlement(&st, &mut tx, &ctx, id, false, move |before, d| {
-                if before.updated_at != e.updated_at {
+            let version = e.updated_at;
+            expenses::change_settlement(&st, &mut tx, &ctx, id, false, move |current, d| {
+                if current.updated_at != version || !current.booked() {
                     return Err(AppError::conflict(
                         "expense_changed",
-                        "This purchase changed. Reload it to print the voucher.",
+                        "The purchase changed before the voucher was numbered. Reload it",
                     ));
                 }
                 match pid {
@@ -369,6 +452,13 @@ async fn expense_voucher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn points_have_their_own_tender_on_printed_documents() {
+        assert_eq!(method("loyalty", false), ("Loyalty points".into(), "نقاط الولاء".into()));
+        assert_eq!(method("card", false).0, "Card");
+        assert_eq!(method("cash", false).0, "Cash");
+    }
 
     fn invoice(id: u128, payments: Vec<Payment>) -> Stored {
         let doc = crate::invoices::InvoiceDoc { payments, ..Default::default() };

@@ -42,7 +42,7 @@
 	import { documentTitle } from '#lib/sales.ts';
 	import { bi, type Key } from '#lib/i18n/index.svelte.ts';
 	import { printedPrice, sumAmounts } from '#lib/calc.ts';
-	import { lineGross, type Receipt } from '#lib/pos.ts';
+	import { lineGross, tenderLabel, type Receipt } from '#lib/pos.ts';
 
 	let { receipt, el = $bindable() }: { receipt: Receipt; el?: HTMLElement } = $props();
 
@@ -121,7 +121,7 @@
 		{@const own = p.method === 'cash' && !credit ? cashGiven(p.amount) : p.amount}
 		{#if Number(own) > 0}
 			<div class="rc-row">
-				<span>{@render L(p.method === 'cash' ? 'p.cash' : 'p.card')}{p.terminal?.card ? ` ${p.terminal.card}` : ''}</span>
+				<span>{@render L(tenderLabel(p.method))}{p.terminal?.card ? ` ${p.terminal.card}` : ''}</span>
 				<span>{amt(own)}</span>
 			</div>
 		{/if}

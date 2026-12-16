@@ -75,6 +75,143 @@ async fn line(u: &mut User, bank: &str, account: &str, r: &str) -> String {
         .unwrap_or_else(|| panic!("{r}: {lines}")))
 }
 
+async fn kit_component(u: &mut User, base: &str, name: &str) -> String {
+    let path = format!("{base}/items");
+    let item = id(&u
+        .post(&path, json!({"name":name,"item_type":"G","unit_code":"H87","price":"25","cost":"10","track_stock":true}))
+        .await);
+    u.post(
+        &format!("{path}/{item}/movements"),
+        json!({"kind":"opening","date":"2026-03-01","quantity":"10","unit_cost":"10"}),
+    )
+    .await;
+    item
+}
+
+async fn kit_order(u: &mut User, base: &str) -> (String, String, Value) {
+    let customer = id(&u
+        .post(
+            &format!("{base}/customers"),
+            json!({"kind":"business","name":"Oasis","legal_name":"Oasis LLC","trn":"100765432100003",
+        "address":{"street":"Khalifa St","city":"Abu Dhabi","emirate":"AUH","country":"AE"}}),
+        )
+        .await);
+    let a = kit_component(u, base, "First part").await;
+    let kit = id(&u
+        .post(
+            &format!("{base}/items"),
+            json!({"name":"Gift pack","item_type":"G","unit_code":"H87","price":"50","track_stock":false,
+        "components":[{"item_id":a,"quantity":"2"}]}),
+        )
+        .await);
+    let body = json!({"customer_id":customer,"issue_date":"2026-03-02","currency":"AED","payment_means":"30",
+        "transaction_flags":"00000000","lines":[{"item_id":kit,"description":"Gift pack","item_type":"G","hs_code":"480256","quantity":"2",
+        "unit_code":"H87","unit_price":"50","tax_category":"S"}]});
+    (a, format!("{base}/items/{kit}"), body)
+}
+
+async fn return_kits(u: &mut User, base: &str, invoice: &str, qty: &str) -> Value {
+    let mut cn = u.post(&format!("{base}/invoices/{invoice}/credit-note"), json!({})).await;
+    let path = format!("{base}/invoices/{}", id(&cn));
+    cn["issue_date"] = json!("2026-03-06");
+    cn["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    cn["lines"][0]["quantity"] = json!(qty);
+    u.put(&path, cn).await;
+    u.post(&format!("{path}/issue"), json!({})).await
+}
+
+async fn on_hand(u: &mut User, base: &str, item: &str) -> Decimal {
+    d(&u.get(&format!("{base}/items/{item}")).await["stock"]["on_hand"])
+}
+
+#[tokio::test]
+async fn returns_use_the_sold_kit_after_its_definition_is_removed() {
+    let Some(mut co) = Co::start("Ali", profile("Kit Trading LLC", "تجارة", "100123456700003")).await else {
+        return;
+    };
+    let (u, base) = (&mut co.owner, &co.base);
+    let (a, kit, mut invoice) = kit_order(u, base).await;
+    invoice["kind"] = json!("invoice");
+    let inv = id(&u.post(&format!("{base}/invoices"), invoice).await);
+    u.post(&format!("{base}/invoices/{inv}/issue"), json!({})).await;
+    assert_eq!(on_hand(u, base, &a).await, dec("6"));
+    let mut item = u.get(&kit).await;
+    item["components"] = json!([]);
+    u.put(&kit, item).await;
+    return_kits(u, base, &inv, "2").await;
+    assert_eq!(on_hand(u, base, &a).await, dec("10"));
+    let t = check_books(u, base, "2026-03-06", "kit returned after edit", Expect::default()).await;
+    assert_eq!((t.get("1200"), t.get("5000")), (dec("100"), Decimal::ZERO));
+}
+
+#[tokio::test]
+async fn returns_follow_each_kit_delivery_on_a_combined_invoice() {
+    let Some(mut co) = Co::start("Ali", profile("Gift Trading LLC", "تجارة", "100123456700003")).await else {
+        return;
+    };
+    let (u, base) = (&mut co.owner, &co.base);
+    let (a, kit, order) = kit_order(u, base).await;
+    let b = kit_component(u, base, "Second part").await;
+    let orders = format!("{base}/sales-orders");
+    let path = format!("{orders}/{}", id(&u.post(&orders, order).await));
+    u.post(&format!("{path}/status"), json!({"status":"confirmed"})).await;
+    let deliver = |date: &str| json!({"date":date,"deliver":true,"lines":[{"line":0,"quantity":"1"}]});
+    u.post(&format!("{path}/deliver"), deliver("2026-03-03")).await;
+    let mut item = u.get(&kit).await;
+    item["components"] = json!([{"item_id":b,"quantity":"3"}]);
+    u.put(&kit, item).await;
+    // Same day: one invoice bills deliveries of one date of supply (VAT Decree-Law Art. 25).
+    u.post(&format!("{path}/deliver"), deliver("2026-03-03")).await;
+    let inv = id(&u.post(&format!("{path}/invoice"), json!({})).await);
+    let issued = issue_on(u, base, &inv, "2026-03-05").await;
+    assert_eq!(d(&issued["totals"]["tax_inclusive"]), dec("105"));
+    assert_eq!((on_hand(u, base, &a).await, on_hand(u, base, &b).await), (dec("8"), dec("7")));
+    // Half a unit from the second delivery is included in each credit.
+    return_kits(u, base, &inv, "1.5").await;
+    assert_eq!((on_hand(u, base, &a).await, on_hand(u, base, &b).await), (dec("10"), dec("8.5")));
+    return_kits(u, base, &inv, "0.5").await;
+    assert_eq!((on_hand(u, base, &a).await, on_hand(u, base, &b).await), (dec("10"), dec("10")));
+    let t = check_books(u, base, "2026-03-06", "mixed kits returned", Expect::default()).await;
+    assert_eq!((t.get("1200"), t.get("5000")), (dec("200"), Decimal::ZERO));
+}
+
+#[tokio::test]
+async fn same_day_transfers_carry_cost_in_execution_order() {
+    let Some(mut co) = Co::start("Ali", profile("Stock LLC", "مخزون", "100123456700003")).await else { return };
+    let (u, base) = (&mut co.owner, &co.base);
+    let locations = format!("{base}/stock/locations");
+    let a = id(&u.get(&locations).await["locations"][0]);
+    let b = id(&u.post(&locations, json!({"name":"Shop"})).await);
+    let c = id(&u.post(&locations, json!({"name":"Outlet"})).await);
+    u.put(&format!("{base}/stock/options"), json!({"location_costing_from":"2026-03-01"})).await;
+    let item = id(&u
+        .post(
+            &format!("{base}/items"),
+            json!({"name":"Part","item_type":"G","unit_code":"H87","price":"300","track_stock":true}),
+        )
+        .await);
+    let moves = format!("{base}/items/{item}/movements");
+    for (loc, cost) in [(&a, "200"), (&b, "100")] {
+        u.post(&moves, json!({"kind":"opening","location_id":loc,"date":"2026-03-01","quantity":"1","unit_cost":cost}))
+            .await;
+    }
+    u.post(&moves, json!({"kind":"adjustment","location_id":b,"date":"2026-03-02","quantity":"-1","reason":"Damaged"}))
+        .await;
+    let transfers = format!("{base}/stock/transfers");
+    let draft = |from: &str, to: &str| json!({"from_location_id":from,"to_location_id":to,"lines":[{"item_id":item,"quantity":"1"}]});
+    let bc = id(&u.post(&transfers, draft(&b, &c)).await);
+    let ab = id(&u.post(&transfers, draft(&a, &b)).await);
+    for tr in [&ab, &bc] {
+        for step in ["send", "receive"] {
+            u.post(&format!("{transfers}/{tr}/{step}"), json!({"date":"2026-03-03"})).await;
+        }
+    }
+    let val = u.get(&format!("{base}/stock/valuation?date=2026-03-03&location={c}")).await;
+    assert_eq!(d(&val["total_value"]), dec("200"));
+    let t = check_books(u, base, "2026-03-03", "two same-day transfers", Expect::default()).await;
+    assert_eq!((t.get("1200"), t.get("5000"), t.get("5100")), (dec("200"), Decimal::ZERO, dec("100")));
+}
+
 #[tokio::test]
 async fn trading_company_month() {
     let paid = Arc::new(Mutex::new(Vec::new()));
@@ -348,7 +485,7 @@ async fn trading_company_month() {
         .await;
     let eur_url = co.p(&format!("purchase-orders/{}", id(&eur)));
     omar.post(&format!("{eur_url}/mark-sent"), json!({})).await;
-    omar.post(&format!("{eur_url}/receive"), json!({ "date": "2026-11-14" })).await;
+    omar.post(&format!("{eur_url}/receive"), json!({ "date": "2026-11-14", "receive_all": true })).await;
     check_books(&mut omar, &base, &today, "EUR goods received", unbilled("6018.45")).await;
     // The bill needs its own publication. In this example the order rate still holds.
     sqlx::query(

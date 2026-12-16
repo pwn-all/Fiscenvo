@@ -5,7 +5,7 @@
 import { documentTitle } from '#lib/sales.ts';
 import { bi, type Key } from '#lib/i18n/index.svelte.ts';
 import { printedPrice, sumAmounts } from '#lib/calc.ts';
-import { lineGross, type Receipt } from '#lib/pos.ts';
+import { lineGross, tenderLabel, type Receipt } from '#lib/pos.ts';
 import type { Address } from '#lib/types.ts';
 import { concat, DOTS, drawerKick, feedCut, INIT, raster, toBits } from '#lib/escpos.ts';
 
@@ -405,7 +405,7 @@ export function renderReceipt(receipt: Receipt, widthDots: number): HTMLCanvasEl
 	for (const t of receipt.tenders) {
 		// Cash handed over in the sale's currency: what reached the document plus the change, less foreign cash.
 		const own = t.method === 'cash' && !credit ? sumAmounts([t.amount, receipt.change, ...foreign.map((f) => `-${f.value}`)]) : t.amount;
-		if (Number(own) > 0) p.pair(`${L(t.method === 'cash' ? 'p.cash' : 'p.card')}${t.terminal?.card ? ` ${t.terminal.card}` : ''}`, amt(own));
+		if (Number(own) > 0) p.pair(`${L(tenderLabel(t.method))}${t.terminal?.card ? ` ${t.terminal.card}` : ''}`, amt(own));
 	}
 	for (const f of foreign) p.pair(`${L('p.cash')} ${f.currency} ${amt(f.amount)} × ${f.rate}`, amt(f.value));
 	if (Number(receipt.change) > 0) p.pair(L('p.change'), amt(receipt.change));

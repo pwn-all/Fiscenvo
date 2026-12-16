@@ -838,6 +838,7 @@ fn feed_line(l: &Value) -> Option<FeedLine> {
             reference: s("reference"),
             counterparty: s("counterparty"),
             balance: s("balance_after").and_then(|b| Decimal::from_str(&b).ok()),
+            batch_identity: None,
         },
         bank_reference: s("bank_reference").map(|r| r.chars().take(200).collect()),
     })

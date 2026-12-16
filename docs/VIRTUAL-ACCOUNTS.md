@@ -22,14 +22,18 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
   names the virtual account's number or IBAN, or the reference of a line of its bank statement, is suggested for
   that customer's open invoices (reason "paid into its virtual account"). When its amount is exactly one of them,
   automation matches it by itself, as it does for an invoice number in the bank's text; a line naming one
-  customer's virtual account and another customer's invoice is left to a person. A number, IBAN or reference that
+  customer's virtual account and another customer's invoice or recorded payment is left to a person,
+  even when only the other customer's invoice matches the amount. The virtual account still identifies its
+  customer after their last open invoice has been paid. A number, IBAN or reference that
   several customers' virtual accounts name (a test bank's fixed answers) names none of them.
 - **The bank's statement as evidence.** Accountants fetch the bank's own statement of the virtual account for a
-  period (at most 366 days, up to today); **Save to Files** keeps it as a PDF in Files, linked to the customer. The
+  period (at most 366 days, up to today). **Save to Files** keeps it as a PDF linked to the customer. Missing or malformed lines, a further page or over 5,000 rows prevent saving a partial statement. Request shorter intervals or check the source with the bank (Cabinet Decision 74/2023, Arts. 2 and 4). The
   references of its lines are remembered for the matching above. A closing changes the account's status only, so
   references a statement stores meanwhile stay.
-- **Closed** by an owner or admin: the bank stops taking payments into it and it is no longer printed; payments
-  already matched stay matched. A new one can be opened afterwards.
+- **Close** records **Being closed** before contacting the bank. New invoices and customer statements stop using the IBAN
+  immediately. A definite refusal of the initial request returns the account to **Active**. After an interruption,
+  use **Refresh** to repeat the close with the original bank reference. Issued invoices and matched payments stay
+  unchanged. A new account can be opened once the bank confirms closure.
 
 ## Rules and limits
 
@@ -41,12 +45,15 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
   answer is lost, it stays **Being opened**: **Refresh** asks the bank about the same key, and sends the request
   again with that key only when the bank never received it.
 - Opened in a bank's sandbox, it is reached only through a sandbox connection: switched to the live bank, its test
-  number is never refreshed, closed or asked for a statement there (`409 bank_not_supported`).
+  number is never refreshed, closed or asked for a statement there (`409 bank_not_supported`). If the sandbox
+  mapping disappears, cannot be verified or shares the same account with a live route, the test number is
+  excluded from new payment instructions and receipt matching. The customer panel warns that it is disconnected.
+  Restore the sandbox mapping to close it. Issued invoices retain their original payment details.
 - A bank that refuses the request leaves nothing behind (the error is shown); a bank that has the service off for
   the company answers `not_supported`, and the feature is hidden for that connection for a day, or until its accounts are loaded again.
 - An IBAN is printed only when its check digits are valid; an open virtual account without one shows a warning.
 - Stored sealed with the company key (`virtual_accounts.data`, covered by key rotation); in the backup (bank
-  module). The audit log records `virtual_account.created`, `virtual_account.closed` and
+  module). The audit log records `virtual_account.created`, `virtual_account.closing`, `virtual_account.close_refused`, `virtual_account.closed` and
   `virtual_account.statement` with ids only.
 - A customer with a virtual account being opened, open or being closed cannot be deleted (`409 virtual_account_open`):
   close it first, so no account stays open at the bank with nothing in the app to close it. A deletion and an opening

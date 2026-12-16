@@ -91,9 +91,26 @@ pub struct LoyaltyTerms {
     pub expiry_months: Option<u32>,
 }
 
-/// The document's payment means, from the UAE list: cash, else a card (54, credit card: the list has no bank card).
-fn document_means(card: bool) -> &'static str {
-    if card { "54" } else { "10" }
+/// PINT AE IBT-081 has no code for points. Use 1 (instrument not defined) for points alone,
+/// otherwise the cash or card code, and name every means in IBT-082 when points are involved.
+fn document_means(input: &mut InvoiceInput, tenders: &[Tender]) -> Option<String> {
+    let has = |method: &str| tenders.iter().any(|t| t.method == method);
+    let (cash, card, points) = (has("cash"), has("card"), has("loyalty"));
+    input.payment_means = match (cash, card, points) {
+        (false, true, _) => "54", // credit card, the UAE list has no general bank card
+        (false, false, true) => "1",
+        _ => "10",
+    }
+    .into();
+    points.then(|| {
+        match (cash, card) {
+            (true, true) => "Cash, card and loyalty points",
+            (true, false) => "Cash and loyalty points",
+            (false, true) => "Card and loyalty points",
+            _ => "Loyalty points",
+        }
+        .into()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1442,7 +1459,7 @@ async fn report_pdf(
     }
     rows.push(heading(pdf::bi("By tender (cash net of change)", "حسب طريقة الدفع (النقد بعد الباقي)")));
     for t in &r.tenders {
-        let (en, ar) = if t.method == "cash" { ("Cash", "نقدًا") } else { ("Card", "بطاقة") };
+        let (en, ar) = crate::vouchers::method(&t.method, false);
         let label = |en: String, ar: String| other(pdf::bi(&en, &ar), &t.currency);
         rows.push(row(label(format!("{en} sales"), format!("مبيعات {ar}")), String::new(), t.sales));
         rows.push(row(label(format!("{en} refunds"), format!("مرتجعات {ar}")), String::new(), -t.refunds));
@@ -2137,7 +2154,6 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     if req.offline.is_some() && tenders.iter().any(|t| t.terminal.is_some()) {
         return Err(AppError::field("payments", "invalid")); // a terminal needs the network
     }
-    input.payment_means = document_means(!tenders.is_empty() && tenders.iter().all(|t| t.method == "card")).into();
     // The number, the terminal approvals and the draft are taken together under the session lock.
     let mut tx = ctx.begin(&st.db).await?;
     // Loyalty (B155): points redeemed by `loyalty` tenders, within the named customer's points (its row locked, so two
@@ -2198,6 +2214,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     let number = receipt_number(&data.series, seq);
     let clearing = crate::bank::Clearing::load(&st, &ctx).await?;
     let doc = InvoiceDoc {
+        payment_means_text: document_means(&mut input, &tenders),
         payments: payments(&tenders, &foreign, &date, &clearing),
         input,
         created_by: Some(ctx.auth.user_id),
@@ -2426,7 +2443,7 @@ pub struct RefundIn {
     /// Card refunds approved on terminals, one per card of a sale paid on several (B156): each pays back its approved
     /// amount, the rest goes back as `method` says.
     pub terminals: Vec<TerminalRef>,
-    /// How the money goes back: cash (from this drawer) or card.
+    /// How the money goes back: cash (from this drawer), card or loyalty points.
     pub method: String,
     pub reason: Option<String>,
     /// The till's id for this refund, the same on every retry (as a sale's `client_id`).
@@ -2630,7 +2647,6 @@ async fn refund(
     let adjustments = allocate_rounding(&mut lines, rest, complete)?;
     let mut input = invoices::note_input(&orig, false, Some(lines), Some("DL8.61.1.D".into()), req.reason);
     input.adjustments = adjustments;
-    input.payment_means = document_means(req.method != "cash").into();
     // The goods go back where the sale took them from; once that location is archived, to this register's.
     if input.location_id.is_some_and(|l| !locations.iter().any(|x| x.id == l && !x.data.archived)) {
         input.location_id = session.data.location_id;
@@ -2689,6 +2705,7 @@ async fn refund(
     store_data(&mut tx, &ctx, session.id, &data).await?;
     let clearing = crate::bank::Clearing::load(&st, &ctx).await?;
     let doc = InvoiceDoc {
+        payment_means_text: document_means(&mut input, &tenders),
         payments: payments(&tenders, &[], &input.issue_date, &clearing),
         input,
         created_by: Some(ctx.auth.user_id),

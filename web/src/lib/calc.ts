@@ -24,6 +24,13 @@ export function parseDec(input: string | undefined | null): Dec | null {
 
 const pow10 = (n: number) => 10n ** BigInt(n);
 
+/** Exact statement totals can have different decimal scales. */
+export function equalDecimals(a: string | null | undefined, b: string | null | undefined): boolean {
+	const x = parseDec(a);
+	const y = parseDec(b);
+	return x !== null && y !== null && x.v * pow10(y.s) === y.v * pow10(x.s);
+}
+
 /** Round to 2 decimals, half away from zero. Returns cents. */
 function round2(d: Dec): bigint {
 	if (d.s <= 2) return d.v * pow10(2 - d.s);

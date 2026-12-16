@@ -715,6 +715,56 @@ async fn bank_company() -> Option<(sqlx::PgPool, Shared, Browser, String, String
     Some((db, fake, ceo, base, main, recovery))
 }
 
+#[tokio::test]
+async fn retry_checks_only_outstanding_supplier_transfers() {
+    let Some((db, fake, mut ceo, base, main, recovery)) = bank_company().await else { return };
+    let (batches, exp) = (format!("{base}/payment-batches"), format!("{base}/expenses"));
+    let first = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper", "GP-1", "100", "5"))).await);
+    let next = |net: &str, vat: &str| bill("Desert Ink", "DI-1", net, vat);
+    let second = id(&ceo.ok("POST", &exp, Some(next("1000", "50"))).await);
+    let batch = id(&ceo.ok("POST", &batches, Some(json!({"account_id":main,"expense_ids":[first,second]}))).await);
+    let send = format!("{batches}/{batch}/bank-send");
+    let confirm = || Some(json!({"live":false}));
+    fake.lock().unwrap().fail_next = Some(("provider_unavailable", false));
+    assert_eq!(ceo.call("POST", &send, confirm()).await.0, StatusCode::BAD_GATEWAY);
+    // Only the first transfer made it to the bank.
+    {
+        let mut f = fake.lock().unwrap();
+        let body = &f.calls.iter().rfind(|c| c.0 == "/v1/payments").unwrap().1;
+        let paid = body["payments"].as_array().unwrap().iter().find(|p| p["amount"] == "105.00").unwrap();
+        let id = paid["idempotency_key"].as_str().unwrap().to_string();
+        f.held.insert(id, "completed");
+    }
+    edit_batch(&db, &base, &recovery, &batch, |d| d["bank"]["attempts"] = json!(["2026-01-01T00:00:00Z"])).await;
+    let asked = ceo.ok("POST", &format!("{batches}/{batch}/bank-status"), None).await;
+    assert!(asked["bank"]["payments"].as_array().unwrap().iter().any(|p| p["status"] == "not_sent"));
+    let import = format!("{base}/bank/accounts/{main}/import");
+    let csv = format!("Date,Description,Amount\n{},TRANSFER GULF PAPER,-105.00\n", day(0));
+    ceo.ok("POST", &import, Some(json!({"content":csv}))).await;
+    let line = id(&ceo.ok("GET", &format!("{base}/bank/transactions?account_id={main}"), None).await["items"][0]);
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/transactions/{line}/match"),
+        Some(json!({"links":[{"kind":"expense","id":first}]})),
+    )
+    .await;
+    // The second bill changed. No retry may send its old amount.
+    let path = format!("{exp}/{second}");
+    ceo.ok("PUT", &path, Some(next("100", "5"))).await;
+    let (status, err) = ceo.call("POST", &send, confirm()).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("batch_changed")));
+    let sent = || fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/payments").count();
+    assert_eq!(sent(), 1);
+    // Restoring the terms permits retry even though the first bill now owes zero.
+    ceo.ok("PUT", &path, Some(next("1000", "50"))).await;
+    ceo.ok("POST", &send, confirm()).await;
+    assert_eq!(sent(), 2);
+    let f = fake.lock().unwrap();
+    let instructions = f.calls.iter().rfind(|c| c.0 == "/v1/payments").unwrap().1["payments"].as_array().unwrap();
+    assert_eq!(instructions.len(), 1);
+    assert_eq!(instructions[0]["amount"], "1050.00");
+}
+
 /// A transfer the bank had nothing of (`not_sent`) sent again: `unknown` until the bank answers, so a lost answer
 /// leaves it held from a cancel and asked about.
 #[tokio::test]

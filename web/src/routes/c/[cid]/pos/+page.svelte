@@ -10,8 +10,8 @@
 	import { money, num } from '#lib/format.ts';
 	import { computeTotals, fmtCents, parseDec, sumAmounts } from '#lib/calc.ts';
 	import {
-		AED, byCode, cardDue, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
-		sameAmount, shelfPrice, tenderState, tenders, toLine, valueIn, zNumber,
+		AED, byCode, cardDue, cardRefund, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
+		sameAmount, shelfPrice, tenderLabel, tenderState, tenders, toLine, valueIn, zNumber,
 		type CartLine, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
 		type Tender, type Terminal, type TerminalOp, type TerminalTx
 	} from '#lib/pos.ts';
@@ -675,7 +675,7 @@
 	let refundError = $state('');
 	let refundSession = $state<string | undefined>();
 	let refundId = $state<string | null>(null); // the till's id for this refund, the same on every retry
-	// Each card's terminal refund of the refund under way: its id, the same while its amount is (asked again, it answers).
+	// Each card keeps its own id while waiting for an answer or recording an approval; the refund stays locked meanwhile.
 	let cardOps = $state<Record<string, { id: string; amount: string }>>({});
 	// Amounts of the server carry at most two decimals.
 	const cents = (v: string) => {
@@ -770,13 +770,10 @@
 						if (!term || share <= 0n) continue;
 						const amount = fmtCents(share);
 						const key = `${sale!.document.id}:${c.transaction_id}`;
-						const prev = cardOps[key];
-						const op = prev && prev.amount === amount ? prev.id : (cardOps[key] = { id: crypto.randomUUID(), amount }).id;
-						const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, card: c.transaction_id, amount }));
-						if (tx.status !== 'approved') {
-							delete cardOps[key];
-							return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
-						}
+						const tx = await cardRefund(cardOps, key, amount, (operation) =>
+							onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation, sale_id: saleId, card: c.transaction_id, amount }))
+						);
+						if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
 						back.push({ operation: tx.operation });
 						rest -= share;
 					}
@@ -1231,7 +1228,7 @@
 			</div>
 			<div class="tabs seg" role="tablist" aria-label={t('pos.refund_method')}>
 				{#each refundMethods as m (m)}
-					<button role="tab" disabled={refundLocked} aria-selected={refundMethod === m} onclick={() => (refundMethod = m)}>{tc('pos.tender', m)}</button>
+					<button role="tab" disabled={refundLocked} aria-selected={refundMethod === m} onclick={() => (refundMethod = m)}>{t(tenderLabel(m))}</button>
 				{/each}
 			</div>
 			<Field disabled={refundLocked} id="refund-reason" label={t('pos.refund_reason')} bind:value={refundReason} optional maxlength={500} />
@@ -1296,7 +1293,7 @@
 			<dl class="facts">
 				<dt>{t('pos.sales_n')}</dt><dd class="num">{r.sales} · {money(r.gross_sales)}</dd>
 				<dt>{t('pos.refunds_n')}</dt><dd class="num">{r.refunds} · {money(r.refunded)}</dd>
-				{#each r.tenders as tn (tn.method + tn.currency)}<dt>{tc('pos.tender', tn.method)}</dt><dd class="num">{money(sumAmounts([tn.sales, `-${tn.refunds}`]), tn.currency)}</dd>{/each}
+				{#each r.tenders as tn (tn.method + tn.currency)}<dt>{t(tenderLabel(tn.method))}</dt><dd class="num">{money(sumAmounts([tn.sales, `-${tn.refunds}`]), tn.currency)}</dd>{/each}
 				<dt>{t('pos.float_short')}</dt><dd class="num">{money(r.float)}</dd>
 				<dt>{t('pos.cash_in')} / {t('pos.cash_out')}</dt><dd class="num">{money(r.cash_in)} / {money(r.cash_out)}</dd>
 				<dt class="strong">{t('pos.expected')}</dt><dd class="num strong">{money(r.expected_cash)}</dd>

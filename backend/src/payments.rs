@@ -49,8 +49,7 @@ pub struct OnlinePayment {
     pub active: bool,
     pub created_at: String,
     pub last_checked_at: Option<String>,
-    /// Links switched off in the last day: a Checkout session opened on one before can still be paid
-    /// (sessions live 24 h), so they are still reconciled.
+    /// Earlier links or sessions that may still receive a payment at the provider.
     pub retired: Vec<RetiredLink>,
     /// An on-demand provider's link: `url` is our pay page with `token`; `link_id`, `session_url`,
     /// `session_at` and `amount` are those of the last session a click made (none before the first).
@@ -88,8 +87,7 @@ impl OnlinePayment {
         }
     }
 
-    /// An on-demand link's current session ends (still checked for a day, as a retired link); the link
-    /// stays and the next click makes a new session.
+    /// Keep monitoring the previous session when a click needs a new one.
     fn end_session(&mut self) {
         if !self.link_id.is_empty() {
             let at = rfc3339(OffsetDateTime::now_utc());
@@ -101,7 +99,7 @@ impl OnlinePayment {
     }
 }
 
-/// Whether a retired link could still receive a payment at `at`. A link past that window is still
+/// Whether a link's first day after retirement is still running. A link past that window is still
 /// checked once more by a sync that starts after it closed, and only then forgotten.
 fn retired_recently(r: &RetiredLink, at: OffsetDateTime) -> bool {
     OffsetDateTime::parse(&r.at, &time::format_description::well_known::Rfc3339)
@@ -113,12 +111,15 @@ fn retired_recently(r: &RetiredLink, at: OffsetDateTime) -> bool {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct OnlineRefund {
-    /// Ours, the provider's `refund_id`: it is asked again with it until it answers, never refunding twice.
+    /// Our idempotency key and the provider's `refund_id`.
     pub id: Uuid,
     /// The credit note it is booked on; none for money paid beyond the invoice's total (an overpayment),
     /// which is booked on the invoice itself on `date`.
     pub credit_note_id: Option<Uuid>,
     pub date: Option<String>,
+    /// AED per unit on the day the money was paid back, when a quote was available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<Decimal>,
     /// The payment refunded (on this invoice), its provider and the provider's reference of it.
     pub payment_id: Uuid,
     pub provider: String,
@@ -599,7 +600,7 @@ async fn remove_link(
     Ok(Json(s.to_json(None)))
 }
 
-/// Records paid Checkout Sessions of the invoice's active link and of links retired in the last day.
+/// Records receipts from the current link and any earlier links still being reconciled.
 /// Returns how many payments were added. `force = false` checks at most once a minute per invoice;
 /// `force = true` (before a new link is offered) also fails, after recording what it found, while an
 /// earlier link could not be checked, so the amount due is never taken from an inconclusive check. An
@@ -631,7 +632,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     // Paid (or authorised) receipts, from Stripe or a plugin.
     let started = OffsetDateTime::now_utc();
     let mut found: Vec<Receipt> = Vec::new();
-    let (mut unread, mut gone) = (HashSet::new(), HashSet::new());
+    let (mut unread, mut gone, mut finished) = (HashSet::new(), HashSet::new(), HashSet::new());
     // An unread link that may still have been paid: a new link must wait for it.
     let mut inconclusive = false;
     // A provider or receipt error, returned once what the other links reported is saved.
@@ -655,9 +656,23 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     for (provider, link_id) in links {
         if let Some(install) = provider.strip_prefix("plugin:") {
             match crate::plugins::payment_status(st, ctx, install, &link_id, &s.doc.input.currency).await {
+                Ok((status, ..)) if status == "partially_captured" => {
+                    // The final captured amount is not known yet. Reopening checkout for the
+                    // whole balance could charge the customer twice.
+                    inconclusive = true;
+                    problem.get_or_insert_with(|| "A partial capture awaits settlement at the provider".into());
+                    unread.insert((provider, link_id));
+                }
                 Ok((status, paid, settlement)) => {
+                    let terminal = matches!(
+                        status.as_str(),
+                        "expired" | "cancelled" | "canceled" | "rejected" | "closed" | "voided" | "declined" | "failed"
+                    );
+                    if terminal || paid.as_ref().is_some_and(|p| !p.3) {
+                        finished.insert((provider.clone(), link_id.clone()));
+                    }
                     closed |= link.on_demand
-                        && status != "pending"
+                        && terminal
                         && paid.is_none()
                         && (&provider, &link_id) == (&link.provider, &link.link_id);
                     found.extend(paid.map(|(reference, amount, date, authorized)| Receipt {
@@ -836,9 +851,12 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
                 }
             }
         }
-        if let Some(d) = crate::validate::parse_date(&date) {
+        let rate = if let Some(d) = crate::validate::parse_date(&date) {
             date = crate::filings::first_open_day(&locked, d).to_string();
-        }
+            crate::fx::settlement_rate(st, ctx, &s.doc.input.currency, d).await
+        } else {
+            None
+        };
         let id = Uuid::now_v7();
         let account = clearing.as_ref().and_then(|c| c.code(&provider, &date));
         s.doc.payments.push(Payment {
@@ -852,11 +870,12 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             payout: payout.map(Box::new),
             applied_with: None,
             account,
-            rate: None,
+            rate,
             deposit: None,
             cheque: None,
             reverse_settlement: false,
             voucher: None,
+            voucher_balance: None,
         });
         added.push(id);
     }
@@ -872,7 +891,12 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         // Forgotten only after a read that started once its payment window had closed.
         l.retired.retain(|r| {
             let key = (r.provider.clone(), r.link_id.clone());
-            !gone.contains(&key) && (retired_recently(r, started) || unread.contains(&key))
+            // Keep the first day for additional receipts even after a paid answer. A plugin
+            // link can remain payable for weeks, so a pending answer extends that window.
+            !gone.contains(&key)
+                && (retired_recently(r, started)
+                    || unread.contains(&key)
+                    || (r.provider.starts_with("plugin:") && !finished.contains(&key)))
         });
     }
     // The amount due changed (or the link was paid): switch off a link that no longer matches it.
@@ -992,29 +1016,18 @@ pub fn overpaid(s: &Stored) -> Decimal {
         return Decimal::ZERO;
     }
     let t = s.doc.totals();
-    let refunded: Decimal = s
-        .doc
-        .online_refunds
-        .iter()
-        .filter(|r| r.credit_note_id.is_none() && r.status == "refunded")
-        .map(|r| r.amount)
-        .sum();
-    round2(((t.paid - t.tax_inclusive).max(Decimal::ZERO) - refunded).max(Decimal::ZERO))
+    round2((t.paid - t.tax_inclusive).max(Decimal::ZERO))
 }
 
-/// Before a write that takes a payment off `s`: what is still paid beyond its total must cover its
-/// overpayment refunds (made, or pending at the provider). The ledger books them as money given back, so
-/// the invoice would otherwise show paid while the customer owes what was refunded.
+/// Removing a payment must leave enough receipts for both paid and pending overpayment refunds.
 pub fn ensure_refunds_covered(s: &Stored) -> AppResult<()> {
-    let refunds: Decimal = s
-        .doc
-        .online_refunds
-        .iter()
-        .filter(|r| r.credit_note_id.is_none() && r.status != "failed")
-        .map(|r| r.amount)
-        .sum();
+    let refunds = s.doc.online_refunds.iter().filter(|r| r.credit_note_id.is_none() && r.status != "failed");
+    if refunds.clone().next().is_none() {
+        return Ok(());
+    }
+    let pending: Decimal = refunds.filter(|r| r.status == "pending").map(|r| r.amount).sum();
     let t = s.doc.totals();
-    if refunds > Decimal::ZERO && t.paid - t.tax_inclusive < refunds {
+    if t.paid - t.tax_inclusive < pending {
         return Err(AppError::conflict(
             "overpayment_refunded",
             "This payment cannot be removed: part of what was paid on this invoice was refunded to the customer as an overpayment",
@@ -1286,15 +1299,14 @@ async fn start_refund(
     match ask_refund(st, ctx, &currency, reason.as_deref(), &mut r, false).await {
         Ok(_) => store_refund(st, ctx, inv_id, &r, None).await,
         Err(e) => {
-            // Not known to have happened or not: it stays pending and is asked again with the same id.
+            // The provider may have accepted it. Hold the amount until the outcome is known.
             tracing::warn!("payments: refund {id} of invoice {inv_id} not confirmed yet: {e:?}");
             Ok(())
         }
     }
 }
 
-/// Asks the provider to refund `r` (again: the same `refund_id` never refunds twice) and notes its answer
-/// on `r`. `true` when the answer changed it. `poll`: a check, not the member's request (read-only).
+/// Sends a new refund once, or checks an existing one. Returns whether the answer changed `r`.
 async fn ask_refund(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1304,6 +1316,9 @@ async fn ask_refund(
     poll: bool,
 ) -> AppResult<bool> {
     let answer = match r.provider.strip_prefix("plugin:") {
+        // A missing reference tells payment plugins to create a refund. Keep an ambiguous result
+        // pending for an admin to verify instead of reissuing it when someone views the invoice.
+        Some(_) if poll && r.reference.is_none() => return Ok(false),
         Some(install) => {
             let input = json!({ "reference": r.payment_reference, "amount": r.amount.to_string(), "currency": currency,
                                 "reason": reason, "refund_id": r.id, "refund_reference": r.reference });
@@ -1319,7 +1334,7 @@ async fn ask_refund(
                 other => other?,
             }
         }
-        None => stripe_refund(st, ctx, currency, r).await?,
+        None => stripe_refund(st, ctx, currency, r, poll).await?,
     };
     let before = r.clone();
     let (status, reference, message) = answer;
@@ -1329,15 +1344,14 @@ async fn ask_refund(
     Ok(*r != before)
 }
 
-/// A refund at Stripe, tagged with our refund id (`metadata[fiscenvo_refund]`) and created with an
-/// `Idempotency-Key` derived from it: when its own id is not known yet (an answer lost on the way), it is
-/// looked up by that tag first, and a creation asked again is the same request to Stripe, so asking again
-/// never refunds twice.
+/// Stripe can recover a lost answer by the metadata tag. An empty list cannot prove that the
+/// first request failed, even after Stripe stops remembering its idempotency key.
 async fn stripe_refund(
     st: &AppState,
     ctx: &CompanyCtx,
     currency: &str,
     r: &OnlineRefund,
+    poll: bool,
 ) -> AppResult<(String, Option<String>, Option<String>)> {
     let key = require_stripe(&load_settings(st, ctx).await?)?.to_string();
     let target = if r.payment_reference.starts_with("pi_") { "payment_intent" } else { "charge" };
@@ -1353,14 +1367,13 @@ async fn stripe_refund(
                 .find(|x| x["metadata"]["fiscenvo_refund"] == r.id.to_string());
             match ours {
                 Some(x) => x.clone(),
+                None if poll => return Ok(("pending".into(), None, r.message.clone())),
                 None => {
                     let form = [
                         (target, r.payment_reference.clone()),
                         ("amount", minor_units(r.amount, currency)?.to_string()),
                         ("metadata[fiscenvo_refund]", r.id.to_string()),
                     ];
-                    // The list can lag behind a creation whose answer was lost: Stripe recognises the retry
-                    // by its key and answers with the refund it made instead of making a second one.
                     let once = format!("fiscenvo-refund-{}", r.id);
                     match stripe(st, &key, reqwest::Method::POST, "/v1/refunds", &form, Some(&once)).await {
                         Ok(x) => x,
@@ -1386,9 +1399,9 @@ async fn stripe_refund(
 /// the books can tell. If a VAT return covering today was already filed (filed early), the first day after
 /// the closed period instead: the refund happened and must be recorded, refusing it would leave it pending
 /// for good, and a filed period's books stay as they were filed.
-async fn confirmed_on(st: &AppState, ctx: &CompanyCtx) -> AppResult<String> {
+async fn confirmed_on(st: &AppState, ctx: &CompanyCtx, settlement: time::Date) -> AppResult<String> {
     let closed = crate::filings::filed_vat_periods(&st.db, ctx.id).await?;
-    Ok(crate::filings::first_open_day(&closed, invoices::today()).to_string())
+    Ok(crate::filings::first_open_day(&closed, settlement).to_string())
 }
 
 /// Stores the answer about `r` on a fresh copy of its invoice and, once refunded, records the refund on
@@ -1402,9 +1415,10 @@ async fn store_refund(
     r: &OnlineRefund,
     date: Option<&str>,
 ) -> AppResult<()> {
+    let settlement = date.and_then(crate::validate::parse_date).unwrap_or_else(invoices::today);
     let date = match (date, r.status == "refunded") {
         (Some(d), _) => d.to_string(),
-        (None, true) => confirmed_on(st, ctx).await?,
+        (None, true) => confirmed_on(st, ctx, settlement).await?,
         (None, false) => String::new(),
     };
     // Paid back out of the provider's clearing account from its switch date (B062).
@@ -1417,7 +1431,12 @@ async fn store_refund(
         let Some(i) = inv.doc.online_refunds.iter().position(|x| x.id == r.id && x.status == "pending") else {
             return Ok(());
         };
-        inv.doc.online_refunds[i] = OnlineRefund { account: account.clone(), ..r.clone() };
+        let rate = if r.status == "refunded" {
+            crate::fx::settlement_rate(st, ctx, &inv.doc.input.currency, settlement).await
+        } else {
+            None
+        };
+        inv.doc.online_refunds[i] = OnlineRefund { account: account.clone(), rate, ..r.clone() };
         let mut ids = json!({ "credit_note_id": r.credit_note_id, "invoice_id": inv_id, "refund_id": r.id });
         let saved = if let (Some(cn_id), "refunded") = (r.credit_note_id, r.status.as_str()) {
             let pid = Uuid::now_v7();
@@ -1433,12 +1452,13 @@ async fn store_refund(
                 provider: Some(r.provider.clone()),
                 applied_with: None,
                 account: account.clone(),
-                rate: None,
+                rate,
                 deposit: None,
                 cheque: None,
                 payout: None,
                 reverse_settlement: false,
                 voucher: None,
+                voucher_balance: None,
             });
             invoices::save_all(st, ctx, &mut [&mut inv, &mut cn]).await.map(|_| Some((pid, cn)))
         } else {
@@ -1528,6 +1548,7 @@ pub(crate) fn balance_lines(page: &Value) -> Vec<crate::bank::FeedLine> {
                 description,
                 reference: Some(reference.chars().take(200).collect()),
                 counterparty: Some("Stripe".into()),
+                batch_identity: None,
                 balance: None,
             },
             bank_reference: None,
@@ -1668,38 +1689,30 @@ async fn balance_sync(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
 /// Asks the providers again about the invoice's pending refunds (each at most once a minute) and stores
 /// their answers. Returns the invoice's refunds as stored now, and whether any changed.
 pub async fn sync_refunds(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid) -> AppResult<(Vec<OnlineRefund>, bool)> {
-    let inv = invoices::load(st, ctx, inv_id).await?;
-    let pending: Vec<OnlineRefund> = inv.doc.online_refunds.iter().filter(|r| r.status == "pending").cloned().collect();
-    // A refund being made now is left to it.
-    let lease = match pending.is_empty() {
-        true => None,
-        false => crate::try_lock(&st.db, &format!("refund:{inv_id}")).await?,
-    };
-    let Some(lease) = lease else { return Ok((inv.doc.online_refunds, false)) };
-    let mut changed = false;
-    let mut done = Ok(());
-    for mut r in pending {
-        if st.guard.hit(&format!("refund-check:{}", r.id), 1, 60).await.is_err() {
-            continue;
-        }
-        match ask_refund(st, ctx, &inv.doc.input.currency, None, &mut r, true).await {
-            Ok(true) => {
-                done = store_refund(st, ctx, inv_id, &r, None).await;
-                changed = true;
+    let before = invoices::load(st, ctx, inv_id).await?.doc.online_refunds;
+    if !before.iter().any(|r| r.status == "pending") {
+        return Ok((before, false));
+    }
+    let sync = async {
+        // An admin may have closed a refund between the first read and taking the lease.
+        let inv = invoices::load(st, ctx, inv_id).await?;
+        let mut refunds = inv.doc.online_refunds;
+        for r in refunds.iter_mut().filter(|r| r.status == "pending") {
+            if st.guard.hit(&format!("refund-check:{}", r.id), 1, 60).await.is_err() {
+                continue;
             }
-            Ok(false) => {}
-            Err(e) => tracing::warn!("payments: refund {} of invoice {inv_id} not checked: {e:?}", r.id),
+            match ask_refund(st, ctx, &inv.doc.input.currency, None, r, true).await {
+                Ok(true) => store_refund(st, ctx, inv_id, r, None).await?,
+                Ok(false) => {}
+                Err(e) => tracing::warn!("payments: refund {} of invoice {inv_id} not checked: {e:?}", r.id),
+            }
         }
-        if done.is_err() {
-            break;
+        if refunds != before {
+            return Ok((invoices::load(st, ctx, inv_id).await?.doc.online_refunds, true));
         }
-    }
-    lease.release().await;
-    done?;
-    if !changed {
-        return Ok((inv.doc.online_refunds, false));
-    }
-    Ok((invoices::load(st, ctx, inv_id).await?.doc.online_refunds, true))
+        Ok((refunds, false))
+    };
+    crate::with_lease(&st.db, &format!("refund:{inv_id}"), sync).await?.unwrap_or(Ok((before, false)))
 }
 
 /// The refunds of a credit note through the provider of its invoice's payments, after asking again about
@@ -1739,8 +1752,7 @@ pub fn retire_stale_link(s: &mut Stored) -> Option<String> {
         return (link.provider == "stripe" && session.starts_with("cs_")).then_some(session);
     }
     link.retire();
-    // shortcut: a plugin's link is only retired here (no cancel export yet); its provider keeps it
-    // payable, and a late payment is still found while the link is checked (a day).
+    // Plugins have no cancel export. Keep polling their links until the provider confirms closure.
     (link.provider == "stripe").then(|| link.link_id.clone())
 }
 

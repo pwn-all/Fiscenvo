@@ -99,6 +99,14 @@ export type CsvMapping = {
 	date_format: string;
 	decimal_comma: boolean;
 };
+export type BankImportReview = { account: string; expected_currency?: string; content: string; filename: string; mapping?: CsvMapping };
+
+/** Return the exact reviewed request. Both mappings come from the same ordered set of form fields. */
+export function reviewedImport(reviewed: BankImportReview | null, current: BankImportReview): BankImportReview | null {
+	if (!reviewed || reviewed.account !== current.account || reviewed.expected_currency !== current.expected_currency || reviewed.content !== current.content || reviewed.filename !== current.filename) return null;
+	return JSON.stringify(reviewed.mapping) === JSON.stringify(current.mapping) ? reviewed : null;
+}
+
 export type PreviewLine = {
 	date: string;
 	amount: string;
@@ -150,6 +158,7 @@ export type BankRule = {
 export type ReconItem = { date: string; kind: string; reference: string; description: string; amount: string; id?: string };
 /** A bank reconciliation statement (docs/BANK.md "Reconciliation statements"). */
 export type Reconciliation = {
+	preview_hash?: string;
 	id?: string;
 	account_id?: string;
 	status?: 'locked' | 'reopened';
@@ -171,7 +180,11 @@ export type Reconciliation = {
 
 export type FacilityKind = 'line' | 'loan' | 'lc' | 'guarantee';
 export type FacilityPart = 'drawdown' | 'instalment' | 'margin' | 'release' | 'charge' | 'invocation';
-export type FacilityEvent = { kind: string; date: string; amount?: string | null; expiry?: string | null; expense_id?: string | null; loan_id?: string | null; note?: string | null; by?: string | null };
+export function facilityEventCurrency(kind: string, facilityCurrency: string, billCurrency?: string): string | undefined {
+	return kind === 'bill_paid' ? billCurrency : facilityCurrency;
+}
+
+export type FacilityEvent = { kind: string; date: string; amount?: string | null; amount_currency?: string | null; expiry?: string | null; expense_id?: string | null; loan_id?: string | null; note?: string | null; by?: string | null };
 /** A bank facility (docs/FACILITIES.md): a credit line, a loan, a letter of credit or a guarantee, with its figures. */
 export type Facility = {
 	id: string;

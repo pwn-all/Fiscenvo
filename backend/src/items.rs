@@ -529,6 +529,18 @@ async fn check_rule_locations(st: &AppState, ctx: &CompanyCtx, list: &[ItemData]
 // Stock movements and valuation
 // ---------------------------------------------------------------------------
 
+/// The part of a receipt billed by one purchase. A single delivery can arrive
+/// before or after several invoices. Quantity and AED value belong to this link.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ReceiptBill {
+    pub expense_id: Uuid,
+    pub quantity: Decimal,
+    pub amount: Decimal,
+    pub part: usize,
+    #[serde(skip)]
+    pub legacy_cash: bool,
+}
+
 /// A stored movement (encrypted in `stock_movements.data`). Sales are derived from invoices.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
@@ -544,6 +556,9 @@ pub struct MovementData {
     pub quantity: Decimal,
     /// AED per unit for opening stock and receipts. Adjustments use the current average.
     pub unit_cost: Option<Decimal>,
+    /// Allocated by the purchase order, never supplied by a movement request.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub receipt_bills: Vec<ReceiptBill>,
     /// The purchase this receipt came with (its cost was booked to cost of sales).
     pub expense_id: Option<Uuid>,
     pub reason: Option<String>,
@@ -565,6 +580,20 @@ pub struct MovementData {
 }
 
 impl MovementData {
+    /// Manual and earlier whole-receipt links keep their original valuation.
+    pub(crate) fn shares(&self) -> Vec<ReceiptBill> {
+        if let Some(expense_id) = self.expense_id {
+            return vec![ReceiptBill {
+                expense_id,
+                quantity: self.quantity,
+                amount: round2(self.quantity * self.unit_cost.unwrap_or_default()),
+                part: 0,
+                legacy_cash: true,
+            }];
+        }
+        self.receipt_bills.clone()
+    }
+
     fn validate(&mut self) -> AppResult<()> {
         let mut e = Errors::default();
         if !MOVEMENT_KINDS.contains(&self.kind.as_str()) {
@@ -685,10 +714,18 @@ impl EventKind {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LandedReceipt {
+    pub id: Uuid,
+    pub largest_remainder: bool,
+}
+
 /// One change of quantity, stored or derived. `quantity` is signed: + in, − out.
 #[derive(Clone, Debug)]
 pub struct Event {
     pub date: Date,
+    /// A transfer's send or receipt sequence. Older legs and other sources sort by source id.
+    pub transfer_order: Option<i64>,
     pub kind: EventKind,
     pub quantity: Decimal,
     pub unit_cost: Option<Decimal>,
@@ -698,8 +735,8 @@ pub struct Event {
     pub expense_linked: bool,
     /// Which batches, serials and bins the units are (quantities positive); the rest has none.
     pub lots: Vec<LotLine>,
-    /// The stock this cost belongs to: a receipt for landed cost, a transfer for duty in transit.
-    pub receipt: Option<Uuid>,
+    /// The stock this cost belongs to: a receipt (its movement id) for landed cost, a transfer for duty in transit.
+    pub receipt: Option<LandedReceipt>,
     /// The tracking dimension values of its cost (B115): a sale's are its invoice line's, a movement's its own.
     pub dims: crate::dimensions::Dims,
 }
@@ -859,27 +896,42 @@ impl Valuation {
 /// Weighted moving average (IAS 2.25, 2.27): one average per item for the whole company, or from
 /// `per_location_from` on, one per location (docs/ITEMS.md "Valuation"). Same-day events apply opening →
 /// receipts → transfers → bin moves → assemblies → value-only costs → adjustments → returns → sales, each kind
-/// in the order its sources were created (ids are UUIDv7), whatever order they were read in. `start_average`
+/// in the order its sources were created (ids are UUIDv7), except transfers in the order of the actual legs. `start_average`
 /// (the catalogue cost) values sales made before the first receipt.
 pub fn value(events: Vec<Event>, start_average: Decimal) -> Valuation {
     value_with(events, start_average, None)
 }
 
-pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_from: Option<Date>) -> Valuation {
+pub fn value_with(events: Vec<Event>, start_average: Decimal, per_location_from: Option<Date>) -> Valuation {
+    value_pools(events, start_average, per_location_from, true)
+}
+
+fn value_pools(
+    mut events: Vec<Event>,
+    start_average: Decimal,
+    per_location_from: Option<Date>,
+    largest_remainder: bool,
+) -> Valuation {
     // With separate cost pools the duty changes the transfer's value after dispatch and before
     // receipt, including when both legs fall on the same day. One company-wide average keeps its order.
     let transit_duty = |e: &Event| {
         e.kind == EventKind::Excise && e.receipt.is_some() && per_location_from.is_some_and(|d| e.date >= d)
     };
+    // The duty sorts right after its transfer's dispatch, whose leg sequence it takes.
+    let dispatched: BTreeMap<Uuid, Option<i64>> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::Transfer && e.quantity < Decimal::ZERO)
+        .map(|e| (e.source_id, e.transfer_order))
+        .collect();
     events.sort_by_key(|e| {
-        let (kind, leg) = if transit_duty(e) {
-            (EventKind::Transfer, 1)
+        let (kind, order, leg) = if transit_duty(e) {
+            (EventKind::Transfer, dispatched.get(&e.source_id).copied().flatten(), 1)
         } else if e.kind == EventKind::Transfer && e.quantity > Decimal::ZERO {
-            (EventKind::Transfer, 2)
+            (EventKind::Transfer, e.transfer_order, 2)
         } else {
-            (e.kind, 0)
+            (e.kind, e.transfer_order, 0)
         };
-        (e.date, kind as u8, e.source_id, leg)
+        (e.date, kind as u8, order, e.source_id, leg)
     });
     let company = Uuid::nil();
     let mut pools: BTreeMap<Uuid, Pool> =
@@ -894,12 +946,12 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
     let mut history = Vec::with_capacity(events.len());
     // The receipts landed costs belong to, and which of their units are where (`Fifo`).
     let watched: BTreeSet<Uuid> =
-        events.iter().filter(|e| e.kind == EventKind::Landed).filter_map(|e| e.receipt).collect();
+        events.iter().filter(|e| e.kind == EventKind::Landed).filter_map(|e| e.receipt.map(|r| r.id)).collect();
     let mut fifo = Fifo::default();
     for e in events {
         if !split && per_location_from.is_some_and(|d| e.date >= d) {
             split = true;
-            pools = split_pool(pools.remove(&company).unwrap_or_default(), &locations, &transit);
+            pools = split_pool(pools.remove(&company).unwrap_or_default(), &locations, &transit, largest_remainder);
         }
         // A location (or transfer) without a pool yet starts at the company's current average.
         let company_avg = |pools: &BTreeMap<Uuid, Pool>| {
@@ -965,7 +1017,7 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
                 let amount = e.unit_cost.unwrap_or_default();
                 let shares: Vec<(Uuid, Decimal)> = match e.receipt.filter(|_| k == EventKind::Landed) {
                     None => vec![(key, round2(amount))],
-                    Some(r) => {
+                    Some(LandedReceipt { id: r, largest_remainder }) => {
                         let received: Decimal = history
                             .iter()
                             .filter(|a: &&Applied| a.kind == EventKind::Receipt && a.source_id == r)
@@ -977,7 +1029,7 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
                         let part =
                             if received > Decimal::ZERO { round2(amount * kept / received) } else { Decimal::ZERO };
                         let places = at.iter().map(|(p, _)| if split { *p } else { company });
-                        places.zip(crate::assembly::shares(part, &weights)).collect()
+                        places.zip(crate::assembly::pool_shares(part, &weights, largest_remainder)).collect()
                     }
                 };
                 let mut change = Decimal::ZERO;
@@ -1228,9 +1280,13 @@ impl Fifo {
 }
 
 /// The company pool split into one per location and per transfer in transit when averages start being kept
-/// per location: each part quantity × the company average, the rounding rest to the largest part, so the
-/// stock value does not change on the switch.
-fn split_pool(c: Pool, locations: &BTreeMap<Uuid, Decimal>, transit: &BTreeMap<Uuid, Decimal>) -> BTreeMap<Uuid, Pool> {
+/// per location. Keep the company value unchanged, spreading any rounding over the locations.
+fn split_pool(
+    c: Pool,
+    locations: &BTreeMap<Uuid, Decimal>,
+    transit: &BTreeMap<Uuid, Decimal>,
+    largest_remainder: bool,
+) -> BTreeMap<Uuid, Pool> {
     let mut out: BTreeMap<Uuid, Pool> = locations
         .iter()
         .chain(transit.iter())
@@ -1238,9 +1294,16 @@ fn split_pool(c: Pool, locations: &BTreeMap<Uuid, Decimal>, transit: &BTreeMap<U
         .map(|(k, q)| (*k, Pool { qty: *q, val: round2(*q * c.avg), avg: c.avg, written_down: Decimal::ZERO }))
         .collect();
     let weights: Vec<_> = out.values().map(|p| p.qty.max(Decimal::ZERO)).collect();
-    for (p, loss) in out.values_mut().zip(crate::assembly::shares(c.written_down, &weights)) {
+    for (p, loss) in out.values_mut().zip(crate::assembly::pool_shares(c.written_down, &weights, largest_remainder)) {
         p.written_down = loss;
     }
+    if largest_remainder && !out.is_empty() && out.values().all(|p| p.qty > Decimal::ZERO) {
+        for (pool, value) in out.values_mut().zip(crate::assembly::shares(c.val, &weights)) {
+            pool.val = value;
+        }
+        return out;
+    }
+    // A shortage is valued at the company's average, even if it offsets stock at another location.
     let rest = c.val - out.values().map(|p| p.val).sum::<Decimal>();
     if !rest.is_zero() {
         match out.values_mut().max_by_key(|p| p.qty.abs()) {
@@ -1311,8 +1374,8 @@ async fn valuations_with(
     }
     // Everything recorded before locations existed is at the main location.
     let main = inventory::main_location(&inventory::load_locations(st, ctx).await?);
-    let per_location_from =
-        inventory::settings(st, ctx).await?.location_costing_from.as_deref().and_then(v::parse_date);
+    let options = inventory::settings(st, ctx).await?;
+    let per_location_from = options.location_costing_from.as_deref().and_then(v::parse_date);
     let mut push = |item: Uuid, e: Event| {
         if let Some(list) = events.get_mut(&item).filter(|_| until.is_none_or(|u| e.date <= u)) {
             list.push(e);
@@ -1336,7 +1399,8 @@ async fn valuations_with(
             location,
             source_id: m.id,
             reference: m.data.reason.clone().unwrap_or_default(),
-            expense_linked: m.data.expense_id.is_some(),
+            expense_linked: m.data.expense_id.is_some() || !m.data.receipt_bills.is_empty(),
+            transfer_order: None,
             receipt: None,
             lots,
             dims: m.data.dims.clone(),
@@ -1363,6 +1427,7 @@ async fn valuations_with(
             source_id: s.id,
             reference: s.number.clone().unwrap_or_default(),
             expense_linked: false,
+            transfer_order: None,
             receipt: None,
             lots,
             dims: dims.clone(),
@@ -1374,8 +1439,10 @@ async fn valuations_with(
                 continue;
             }
             // A kit issues (or takes back) its components as they were when the document was issued.
-            for c in &l.components {
-                push(c.item_id, event(sign * l.quantity * c.quantity, Vec::new(), &l.dims));
+            for (quantity, components) in l.kit_units() {
+                for c in components {
+                    push(c.item_id, event(sign * quantity * c.quantity, Vec::new(), &l.dims));
+                }
             }
             push(item, event(sign * l.quantity, l.lots.clone(), &l.dims));
         }
@@ -1394,7 +1461,17 @@ async fn valuations_with(
     }
     Ok(events
         .into_iter()
-        .map(|(id, ev)| (id, value_with(ev, tracked[&id].data.cost.unwrap_or_default(), per_location_from)))
+        .map(|(id, ev)| {
+            (
+                id,
+                value_pools(
+                    ev,
+                    tracked[&id].data.cost.unwrap_or_default(),
+                    per_location_from,
+                    options.largest_remainder,
+                ),
+            )
+        })
         .collect())
 }
 
@@ -1442,7 +1519,7 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
             EventKind::Excise => (acct::EXCISE_TAX, "excise", "Excise deducted from cost"),
             EventKind::Stamps => (acct::TAX_STAMPS, "stock", "Tax stamps capitalised"),
             EventKind::Opening => (acct::RETAINED_EARNINGS, "stock", "Opening stock"),
-            // Owed to the supplier until the purchase that bills it reaches the books (`billed_receipts`).
+            // Owed to the supplier until the purchase that bills it reaches the books (`clearings`).
             EventKind::Receipt => (acct::PAYABLES, "stock", "Stock received"),
             EventKind::Value => (acct::STOCK_ADJUSTMENTS, "stock", "Inventory write-down or reversal"),
             EventKind::Adjustment => (acct::STOCK_ADJUSTMENTS, "stock", "Stock adjustment"),
@@ -1490,58 +1567,81 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
     out
 }
 
-/// Receipts billed by a purchase: owed (Cr 2000) from the receipt date; when the purchase posts its cost
-/// (its own date, or the payment date on the cash basis) the receipt's value moves out of that cost and
-/// clears the debt, so no period shows a negative cost and the receipt's period never changes.
-fn billed_receipts(
-    item: &Item,
-    val: &Valuation,
-    links: &HashMap<Uuid, Uuid>,
-    bills: &HashMap<Uuid, StoredExpense>,
-) -> Vec<(Option<Basis>, Posting)> {
+/// A receipt or freight allocation whose cost is also on a purchase.
+pub(crate) struct LinkedCost {
+    pub id: Uuid,
+    pub bill: Uuid,
+    pub date: Date,
+    pub amount: Decimal,
+    pub part: usize,
+    pub legacy: bool,
+    pub landed_number: Option<String>,
+    pub memo: String,
+}
+
+/// Clear each cost against the account that booked it, never before the
+/// goods arrived. Earlier dates take their shares first, so adding a later
+/// receipt cannot move an earlier period's rounding.
+fn clearings(mut costs: Vec<LinkedCost>, bills: &HashMap<Uuid, StoredExpense>) -> Vec<(Option<Basis>, Posting)> {
+    costs.sort_by_key(|c| (c.date, c.id));
     let mut out = Vec::new();
-    for a in val.history.iter().filter(|a| a.kind == EventKind::Receipt) {
-        let amount = a.value - a.variance;
-        let Some(e) = links.get(&a.source_id).and_then(|id| bills.get(id)).filter(|e| !e.data.credit_note) else {
-            continue;
-        };
-        if amount <= Decimal::ZERO {
-            continue;
-        }
-        // Out of the bill's cost where it was booked: its first line's account and dimensions (B115).
-        let dims = e.data.parts().into_iter().next().map(|p| p.dims).unwrap_or_default();
-        for (basis, date) in clearing_dates(e, a.date) {
-            let account = e.data.cost_account();
+    let mut cash = HashMap::new();
+    for c in costs {
+        let Some(e) = bills.get(&c.bill).filter(|e| !e.data.credit_note && e.imported.is_none()) else { continue };
+        let Some(part) = e.data.parts().into_iter().nth(c.part) else { continue };
+        let account = if c.legacy { e.data.cost_account() } else { part.cost_account() };
+        let dims = if c.legacy && c.landed_number.is_some() { Default::default() } else { part.dims };
+        let reference = c.landed_number.or_else(|| e.data.document_number.clone()).unwrap_or_default();
+        let mut post = |basis, day: Date, amount| {
             out.push((
                 Some(basis),
                 Posting {
-                    date,
+                    date: day.max(c.date),
                     source: "stock",
-                    source_id: Some(a.source_id),
-                    reference: e.data.document_number.clone().unwrap_or_default(),
-                    memo: format!("Stock received, billed: {}", item.data.name),
+                    source_id: Some(c.id),
+                    reference: reference.clone(),
+                    memo: c.memo.clone(),
                     lines: vec![
-                        PostLine::debit(acct::PAYABLES, amount),
-                        PostLine::credit(&account, amount).with_dims(&dims),
+                        ledger::signed(acct::PAYABLES, amount),
+                        ledger::signed(&account, -amount).with_dims(&dims),
                     ],
                 },
             ));
+        };
+        for basis in [Basis::Accrual, Basis::Cash] {
+            // Existing links already cleared in full keep their posting (CD 74/2023 Art. 4).
+            if basis == Basis::Cash
+                && (!c.legacy || e.data.stock_by_payment)
+                && e.is_bill()
+                && e.data.totals().total_aed > Decimal::ZERO
+            {
+                let plan = cash
+                    .entry((e.id, account.clone(), dims.clone()))
+                    .or_insert_with(|| ledger::CashStock::new(e, &account, &dims));
+                for (day, amount) in plan.take(e, c.amount) {
+                    post(basis, day, amount);
+                }
+            } else if let Some(p) = ledger::expense_postings(e, basis).into_iter().find(|p| p.source == "expense") {
+                post(basis, p.date, c.amount);
+            }
         }
     }
     out
 }
 
-/// When a billed receipt's debt is cleared, per basis: on the purchase's posting date (its date, or the
-/// payment date on the cash basis), but never before the receipt. Goods paid for in an earlier period are
-/// thus reclassified when they arrive, in the receipt's open period, and a filed period never changes.
-pub(crate) fn clearing_dates(e: &StoredExpense, receipt: Date) -> Vec<(Basis, Date)> {
-    [Basis::Accrual, Basis::Cash]
+/// Check every day on which this purchase could clear a receipt or freight charge.
+pub(crate) async fn ensure_clearing_open(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    e: &StoredExpense,
+    date: Date,
+) -> AppResult<()> {
+    let days = [Basis::Accrual, Basis::Cash]
         .into_iter()
-        .filter_map(|b| {
-            let posted = ledger::expense_postings(e, b).into_iter().find(|p| p.source == "expense")?;
-            Some((b, posted.date.max(receipt)))
-        })
-        .collect()
+        .flat_map(|basis| ledger::expense_postings(e, basis))
+        .filter(|p| p.source == "expense")
+        .map(|p| p.date.max(date));
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await
 }
 
 /// Inventory postings for the ledger (see `registry::module_postings`).
@@ -1554,26 +1654,43 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         .flatten()
         .map(|p| (None, p))
         .collect();
-    out.extend(crate::assembly::postings(st, ctx, &vals).await?);
-    let links: HashMap<Uuid, Uuid> = if vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked) {
-        load_movements(st, ctx).await?.into_iter().filter_map(|m| m.data.expense_id.map(|e| (m.id, e))).collect()
-    } else {
-        HashMap::new()
-    };
-    if !links.is_empty() {
-        // Approved purchases still in the books only (as the books read them): a pending or deleted one leaves the
-        // receipt owed.
+    let mut costs = Vec::new();
+    out.extend(crate::assembly::postings(st, ctx, &vals, &mut costs).await?);
+    if vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked) {
+        let links: HashMap<_, _> = load_movements(st, ctx)
+            .await?
+            .into_iter()
+            .filter(|m| m.data.expense_id.is_some() || !m.data.receipt_bills.is_empty())
+            .map(|m| (m.id, m.data.shares()))
+            .collect();
+        for i in &items {
+            let Some(v) = vals.get(&i.id) else { continue };
+            for a in v.history.iter().filter(|a| a.kind == EventKind::Receipt) {
+                let Some(shares) = links.get(&a.source_id) else { continue };
+                for share in shares.iter().filter(|s| s.amount > Decimal::ZERO) {
+                    costs.push(LinkedCost {
+                        id: a.source_id,
+                        bill: share.expense_id,
+                        date: a.date,
+                        amount: share.amount,
+                        part: share.part,
+                        legacy: share.legacy_cash,
+                        landed_number: None,
+                        memo: format!("Stock received, billed: {}", i.data.name),
+                    });
+                }
+            }
+        }
+    }
+    if !costs.is_empty() {
+        // A pending or deleted bill leaves its receipts owed.
         let custom = ledger::settings(st, ctx).await?.accounts;
-        let bills: HashMap<Uuid, StoredExpense> = expenses::load_range(st, ctx, None, None)
+        let bills = expenses::load_range(st, ctx, None, None)
             .await?
             .into_iter()
             .map(|e| (e.id, ledger::with_role_accounts(e, &custom)))
             .collect();
-        for i in &items {
-            if let Some(v) = vals.get(&i.id) {
-                out.extend(billed_receipts(i, v, &links, &bills));
-            }
-        }
+        out.extend(clearings(costs, &bills));
     }
     Ok(out)
 }
@@ -1643,6 +1760,13 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: Mo
     } else {
         resolve_lots(st, ctx, &mut tx, item, &mut m, "lots").await?;
     }
+    if let Some(expense) = m.expense_id {
+        let amount = round2(m.quantity * m.unit_cost.unwrap_or_default());
+        crate::assembly::reserve_cost(st, ctx, &mut tx, expense, amount, "expense_id").await?;
+        // Store new manual links the same way as purchase-order allocations.
+        m.receipt_bills = m.shares();
+        m.expense_id = None;
+    }
     let id = insert_movement(&mut tx, ctx, item.id, &m).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
@@ -1670,6 +1794,7 @@ pub async fn checked_movement(
     mut m: MovementData,
 ) -> AppResult<MovementData> {
     ctx.require(Role::Accountant)?;
+    m.receipt_bills.clear();
     if !item.data.track_stock {
         return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
     }
@@ -1703,9 +1828,7 @@ pub async fn checked_movement(
         let bill = expenses::load_one(st, ctx, eid).await.map_err(|_| AppError::field("expense_id", "invalid"))?;
         // The link adds the clearing entry; it must not land in a filed period either.
         if let Some(d) = v::parse_date(&m.date) {
-            for (_, when) in clearing_dates(&bill, d) {
-                crate::filings::ensure_unlocked(&st.db, ctx.id, when).await?;
-            }
+            ensure_clearing_open(st, ctx, &bill, d).await?;
         }
     }
     Ok(m)
@@ -1754,29 +1877,6 @@ pub async fn insert_movement(
         .execute(db)
         .await?;
     Ok(id)
-}
-
-/// Links goods receipts to the purchase that paid for them, so their cost moves from cost of sales
-/// into stock instead of being owed twice (see `postings`).
-pub async fn link_receipts(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid], expense_id: Uuid) -> AppResult<()> {
-    let rows = sqlx::query("SELECT id, data FROM stock_movements WHERE company_id = $1 AND id = ANY($2)")
-        .bind(ctx.id)
-        .bind(ids)
-        .fetch_all(&st.db)
-        .await?;
-    let mut tx = ctx.begin(&st.db).await?;
-    for r in &rows {
-        let id: Uuid = r.get("id");
-        let mut m: MovementData = open_doc(&ctx.dek, "stock_movements", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-        m.expense_id = Some(expense_id);
-        sqlx::query("UPDATE stock_movements SET data = $2 WHERE id = $1")
-            .bind(id)
-            .bind(seal_doc(&ctx.dek, "stock_movements", id, &m))
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2445,6 +2545,7 @@ mod tests {
             source_id: Uuid::now_v7(),
             reference: String::new(),
             expense_linked: false,
+            transfer_order: None,
             receipt: None,
             dims: Default::default(),
             lots: Vec::new(),
@@ -2674,7 +2775,7 @@ mod tests {
             accounts,
             vec![
                 (acct::INVENTORY, acct::RETAINED_EARNINGS),
-                (acct::INVENTORY, acct::PAYABLES), // owed until its purchase posts (`billed_receipts`)
+                (acct::INVENTORY, acct::PAYABLES), // owed until its purchase posts (`clearings`)
                 (acct::COST_OF_SALES, acct::INVENTORY),
                 (acct::STOCK_ADJUSTMENTS, acct::INVENTORY),
                 (acct::INVENTORY, acct::STOCK_ADJUSTMENTS),
@@ -2729,6 +2830,23 @@ mod tests {
         assert!(is_low(&item, &v), "location b holds 3, at its reorder point");
         assert_eq!(rules(&item).len(), 1, "per-location points replace the overall one");
         assert!(item_postings(&item, &v).iter().all(|p| p.memo != "Stock adjustment: Paper"));
+    }
+
+    #[test]
+    fn small_pool_values_stay_nonnegative_when_split_between_locations() {
+        let mut events = Vec::new();
+        for n in 1..=6 {
+            let mut receipt = ev(1, EventKind::Receipt, "1", Some(if n <= 3 { "0.01" } else { "0" }));
+            receipt.location = Uuid::from_u128(n);
+            events.push(receipt);
+        }
+        let mut after = ev(2, EventKind::Move, "0", None);
+        after.location = events[0].location;
+        let switch = after.date;
+        events.push(after);
+        let v = value_with(events, Decimal::ZERO, Some(switch));
+        assert_eq!(v.value, d("0.03"));
+        assert!(v.pools.values().all(|p| p.val >= Decimal::ZERO && p.val <= d("0.01")));
     }
 
     #[test]
@@ -2794,7 +2912,7 @@ mod tests {
             posts.iter().flat_map(|p| &p.lines).filter(|l| l.account == account).map(|l| l.debit - l.credit).sum()
         };
         let landed = |day: u8, amount: &str, r: &Event| Event {
-            receipt: Some(r.source_id),
+            receipt: Some(LandedReceipt { id: r.source_id, largest_remainder: true }),
             ..ev(day, EventKind::Landed, "0", Some(amount))
         };
         // 10 received at 10, 9 sold, 100 more received, then 100 of freight on the first 10: the unit still held
@@ -2861,8 +2979,10 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        let landed =
-            |day: u8, r: &Event| Event { receipt: Some(r.source_id), ..ev(day, EventKind::Landed, "0", Some("100")) };
+        let landed = |day: u8, r: &Event| Event {
+            receipt: Some(LandedReceipt { id: r.source_id, largest_remainder: true }),
+            ..ev(day, EventKind::Landed, "0", Some("100"))
+        };
         // (part of the freight in stock, 1200 = valuation, total cost of sales)
         let split = |events: Vec<Event>, from: Option<u8>| {
             let from = from.map(|d| Date::from_calendar_date(2026, time::Month::March, d).unwrap());

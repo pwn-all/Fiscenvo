@@ -752,6 +752,15 @@ async fn effective(st: &AppState, ctx: &CompanyCtx) -> AppResult<(&'static Provi
     })
 }
 
+/// IAS 21.21–22, 28: use the settlement day's quote for cash and keep the original VAT conversion.
+/// With no quote, the ledger falls back to the rate on the document.
+pub(crate) async fn settlement_rate(st: &AppState, ctx: &CompanyCtx, currency: &str, date: Date) -> Option<Decimal> {
+    if currency == "AED" {
+        return None;
+    }
+    lookup(st, ctx, false, currency, date).await.ok().map(|q| q.rate)
+}
+
 /// The rate for a conversion: VAT ones (`vat`) at the Central Bank's, the rest at the company's provider.
 pub async fn lookup(st: &AppState, ctx: &CompanyCtx, vat: bool, currency: &str, date: Date) -> AppResult<Quote> {
     let (p, key) = if vat { (&PROVIDERS[0], None) } else { effective(st, ctx).await.map(|(p, k, _)| (p, k))? };
@@ -989,6 +998,8 @@ async fn test_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct RunData {
+    /// Older runs keep their original carrying basis, including in filed periods.
+    pub posted_bank: bool,
     pub rates: BTreeMap<String, Decimal>,
     pub sources: BTreeMap<String, Option<Source>>,
     pub by: Option<Uuid>,
@@ -1060,7 +1071,7 @@ async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     crate::ledger::role_code_for(&custom, crate::ledger::acct::FX_UNREALISED)?;
     let books = Box::pin(crate::ledger::Books::load_for_revaluation(&st, &ctx)).await?;
-    let mut data = RunData { by: Some(ctx.auth.user_id), ..Default::default() };
+    let mut data = RunData { posted_bank: true, by: Some(ctx.auth.user_id), ..Default::default() };
     let mut e = Errors::default();
     for currency in books.foreign_currencies(date) {
         let given = req.rates.get(&currency).copied();

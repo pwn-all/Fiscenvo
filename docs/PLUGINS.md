@@ -367,9 +367,10 @@ took less its other refunds, nor than the credit left on the credit note less re
 stores the refund as `pending` and only then asks the provider, so no refund exists that the books do not
 know of. `refunded` is recorded on the credit note as a refund (method 54, the provider's
 `refund_reference`, the UAE date of that answer, or the day after the filed VAT periods when a return
-covering that date was already filed); `pending` is asked again (as showing) when someone opens
-the credit note, its invoice or the list, at most once a minute; `failed` records nothing and frees the
-amount. An error that leaves it unknown whether the provider refunded keeps it `pending`; one that proves
+covering that date was already filed). A `pending` refund with a `refund_reference` is checked when someone opens
+the credit note, its invoice or the list, at most once a minute. A plugin receiving this reference must only
+check the existing refund. Without a reference the amount stays held for manual resolution. A `failed`
+refund records nothing and frees the amount. An error that leaves it unknown whether the provider refunded keeps it `pending`; one that proves
 the plugin never ran (no `payment_refund` export, switched off, `payments.refund` revoked) fails it.
 Each refund is written to the audit log with identifiers only (`payments.refund_started`,
 `payments.refund_recorded`, `payments.refund_failed`). One refund of an invoice is made or checked at a
@@ -507,10 +508,10 @@ Stripe works the same way where `PLUGIN_KEY` is set, under the company's id inst
   when retried, the first one's session); a click within 10 minutes of the last session, for the same
   amount, gets that session again, so a double click or a second tab never opens two payable sessions
   (Stripe instead expires its last session and opens a new one on every click).
-  The session must still be open: once the provider reports it anything but `pending` (rejected,
-  expired, cancelled), the next click opens a new one.
+  A rejected, expired or cancelled session allows a new one. A `partially_captured` answer blocks
+  replacement until the provider closes the transaction and reports the amount actually captured.
   A session made for an amount that is no longer due (a manual payment, a credit note) ends: it is still
-  checked for a day, and what it took beyond the amount due is never captured (audit
+  checked until the provider reports a final status, and an authorisation above the amount due is never captured (audit
   `payments.overpayment_skipped`).
 - **Limits.** 60 requests an hour per address to the pay page, 10 new sessions an hour per invoice, 30
   forced provider checks an hour per invoice from the page.
@@ -554,7 +555,8 @@ type Install = { id: string; plugin_id: string; name: string; version: string; d
 
 Limitations: compiled modules are cached per package (32 at most per instance), instances are not; a
 plugin's payment link (or an on-demand session) is not cancelled at its provider when a newer one replaces
-it (it is still checked for a day, like Stripe's); an authorised payment above the amount due is left
+it. Fiscenvo keeps checking until the provider reports a final status. Cancel old links at the provider
+to prevent further payments. An authorised payment above the amount due is left
 uncaptured for the admin to cancel at the provider; an action that stopped for a confirmation runs again from the start
 once confirmed, so its earlier, non-critical steps run twice; a refund stays `pending` (holding its amount)
 while its provider cannot be asked (switched off, uninstalled): after a day an owner or admin closes it by

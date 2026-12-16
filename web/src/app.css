@@ -708,6 +708,13 @@ table.table {
 .table .num {
 	text-align: end;
 }
+@media (max-width: 639px) {
+	.table.compact th,
+	.table.compact td {
+		padding-inline: 5px;
+		font-size: 0.84rem;
+	}
+}
 @media (min-width: 640px) {
 	.table th:first-child,
 	.table td:first-child {

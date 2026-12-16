@@ -213,7 +213,7 @@
 					{#if deadline}
 						<a class="card stat goal rise" href="/c/{cid}/tax/{deadline.kind}/{deadline.period_start}" style="--i: 3; --fill: {elapsed * 100}%">
 							<div class="card-top">
-								<h2>{deadline.kind === 'vat' ? t('tx.vat_return') : t('tx.ct_return')}</h2>
+								<h2>{t(`tx.${deadline.kind}_return`)}</h2>
 								<span class="go"><Icon name="arrow" size={18} /></span>
 							</div>
 							<div class="stat-value">

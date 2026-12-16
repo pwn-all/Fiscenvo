@@ -4,7 +4,7 @@
 //! `plan`): a loan's drawdown and instalments, a margin held or released, the bank's charges. What moves no money is
 //! posted here (`postings`): a loan's interest accrued month by month, a margin used when a guarantee is invoked. A bill
 //! the bank paid with a loan is paid from the borrowings account (`expenses::BillPayment` method `loan`).
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -63,9 +63,16 @@ pub struct Ref {
     pub part: String,
 }
 
+fn legacy_periods() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct FacilityData {
+    /// Existing facilities keep their original schedules and closed accruals.
+    #[serde(default = "legacy_periods")]
+    legacy_periods: bool,
     pub name: String,
     /// The bank (a received guarantee: the bank that issued it).
     pub bank: String,
@@ -134,6 +141,9 @@ pub struct Event {
     pub date: String,
     /// Amended, released, invoked or claimed amount; documents presented; a bill paid (in the bill's currency).
     pub amount: Option<Decimal>,
+    /// A direct payment's denomination stays with the event, even once the bill is closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_currency: Option<String>,
     /// A new expiry (amended, extended), or the trust receipt's maturity.
     pub expiry: Option<String>,
     pub expense_id: Option<Uuid>,
@@ -373,12 +383,20 @@ pub fn schedule(d: &FacilityData) -> Vec<Instalment> {
         return t.schedule.clone();
     }
     let rate = t.rate / Decimal::ONE_HUNDRED;
-    let interest = |owed: Decimal, from: Date, to: Date, months: u32| {
-        round2(match t.day_count.as_str() {
-            "act/360" => owed * rate * Decimal::from((to - from).whole_days()) / Decimal::from(360),
-            "act/365" => owed * rate * Decimal::from((to - from).whole_days()) / Decimal::from(365),
-            _ => owed * rate * Decimal::from(months) / Decimal::from(12),
-        })
+    // 30/360 counts a regular month as 30 days, including one ending on the last day
+    // of February. Only a short final period needs a fraction of a month.
+    let period = |from: Date, to: Date, months: u32, regular: bool| {
+        let days = Decimal::from((to - from).whole_days());
+        match t.day_count.as_str() {
+            "act/360" => (days, Decimal::from(360)),
+            "act/365" => (days, Decimal::from(365)),
+            _ if d.legacy_periods || regular => (Decimal::from(months), Decimal::from(12)),
+            _ => {
+                let months = (to.year() - from.year()) * 12 + to.month() as i32 - from.month() as i32;
+                let days = 30 * months + i32::from(to.day().min(30)) - i32::from(from.day().min(30));
+                (Decimal::from(days), Decimal::from(360))
+            }
+        }
     };
     let principal = d.amount;
     if t.method == "bullet" {
@@ -386,7 +404,11 @@ pub fn schedule(d: &FacilityData) -> Vec<Instalment> {
         return vec![Instalment {
             date: end.to_string(),
             principal,
-            interest: interest(principal, start, end, months),
+            interest: {
+                let (units, year) =
+                    period(start, end, months, crate::expenses::add_months(start, months as i32) == end);
+                round2(principal * rate * units / year)
+            },
         }];
     }
     let every = t.every.max(1);
@@ -402,21 +424,33 @@ pub fn schedule(d: &FacilityData) -> Vec<Instalment> {
         k += 1;
     }
     let n = dates.len();
-    // Discount one payment at a time instead of raising (1 + r) to n.
-    // The present value stays between 1/2 and n for validated rates, even
-    // when a century of annual payments at 100% would overflow the growth factor.
+    // Discount backwards. A stub at maturity has its own discount factor, and even a
+    // century of annual payments at 100% never needs an unbounded growth factor.
+    let periods: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, &to)| {
+            let from = if i == 0 { start } else { dates[i - 1] };
+            let regular = crate::expenses::add_months(start, ((i + 1) as u32 * every) as i32) == to;
+            period(from, to, every, regular)
+        })
+        .collect();
     let equal = t.method == "equal";
     let payment = if equal || rate.is_zero() {
         round2(principal / Decimal::from(n))
     } else {
-        let factor = Decimal::ONE + rate * Decimal::from(every) / Decimal::from(12);
-        let value = (0..n).try_fold(Decimal::ZERO, |pv, _| pv.checked_add(Decimal::ONE)?.checked_div(factor));
+        let value = periods.iter().rev().try_fold(Decimal::ZERO, |pv, &(units, year)| {
+            let r =
+                if d.legacy_periods { rate * Decimal::from(every) / Decimal::from(12) } else { rate * units / year };
+            pv.checked_add(Decimal::ONE)?.checked_div(Decimal::ONE + r)
+        });
         let Some(payment) = value.and_then(|pv| principal.checked_div(pv)) else { return Vec::new() };
         round2(payment)
     };
-    let (mut owed, mut from, mut out) = (principal, start, Vec::with_capacity(n));
+    let (mut owed, mut out) = (principal, Vec::with_capacity(n));
     for (i, due) in dates.into_iter().enumerate() {
-        let i_k = interest(owed, from, due, every);
+        let (units, year) = periods[i];
+        let i_k = round2(owed * rate * units / year);
         let p_k = if i + 1 == n {
             owed
         } else if equal {
@@ -425,7 +459,7 @@ pub fn schedule(d: &FacilityData) -> Vec<Instalment> {
             (payment - i_k).clamp(Decimal::ZERO, owed)
         };
         out.push(Instalment { date: due.to_string(), principal: p_k, interest: i_k });
-        (owed, from) = (owed - p_k, due);
+        owed -= p_k;
     }
     out
 }
@@ -457,7 +491,7 @@ pub struct Moved {
     pub interest: Decimal,
     /// Repayments that paid interest: each pays one scheduled row's (`remaining`).
     pub interest_paid: usize,
-    pub last_repaid: Option<Date>,
+    pub last_repaid: Option<(Date, time::OffsetDateTime)>,
     pub margin: Decimal,
     pub charges: usize,
     pub lines: Vec<(Date, String, Decimal)>,
@@ -491,7 +525,7 @@ async fn moved_through(st: &AppState, ctx: &CompanyCtx, through: Option<Date>) -
     let custom = ledger::settings(st, ctx).await?.accounts;
     let roles = Roles::of(&custom).ok();
     let mut out: HashMap<Uuid, Moved> = HashMap::new();
-    for (r, date, aed, splits) in crate::bank::facility_lines(st, ctx).await? {
+    for (r, date, matched, aed, splits) in crate::bank::facility_lines(st, ctx).await? {
         if through.is_some_and(|on| date > on) {
             continue;
         }
@@ -507,7 +541,7 @@ async fn moved_through(st: &AppState, ctx: &CompanyCtx, through: Option<Date>) -
                 let interest = on(roles.as_ref().map(|x| x.accrued.as_str()));
                 m.interest += interest;
                 m.interest_paid += usize::from(!(interest + on(roles.as_ref().map(|x| x.interest.as_str()))).is_zero());
-                m.last_repaid = m.last_repaid.max(Some(date));
+                m.last_repaid = m.last_repaid.max(Some((date, matched)));
             }
             "margin" => m.margin -= aed,
             "release" => m.margin -= aed,
@@ -528,6 +562,43 @@ async fn moved_through(st: &AppState, ctx: &CompanyCtx, through: Option<Date>) -
         }
     }
     Ok(out)
+}
+
+fn check_draw_undo(m: &Moved) -> AppResult<()> {
+    if m.last_repaid.is_some() {
+        return Err(AppError::conflict("facility_used", "Undo the loan repayments first"));
+    }
+    Ok(())
+}
+
+/// The caller holds the facility through the line update. Even a repayment of
+/// interest alone can affect the principal and accrued interest of the next one.
+pub(crate) async fn ensure_reset(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    r: &Ref,
+    date: Date,
+    matched: time::OffsetDateTime,
+    amount: Decimal,
+) -> AppResult<()> {
+    let mut m = moved(st, ctx).await?.remove(&r.id).unwrap_or_default();
+    match r.part.as_str() {
+        "margin" | "release" => {
+            let f = load(st, ctx, r.id).await?;
+            if f.kind == "guarantee" {
+                check_invocation_dates(st, ctx, &f, date).await?;
+                m.lines.push((date, r.part.clone(), -amount));
+                guarantee_limits(&f, &m)
+                    .map_err(|_| AppError::conflict("facility_used", "Undo the dependent bank lines first"))?;
+            }
+            Ok(())
+        }
+        "drawdown" => check_draw_undo(&m),
+        "instalment" if m.last_repaid.is_some_and(|last| (date, matched) < last) => {
+            Err(AppError::conflict("facility_used", "Undo the later loan repayments first"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A loan's figures on `day`: principal outstanding, of it due within the next 12 months (current, IAS 1.69), interest
@@ -552,12 +623,12 @@ fn loan_figures(d: &FacilityData, m: &Moved, on: Date) -> (Decimal, Decimal, Dec
 
 /// The day a loan was repaid in full: no interest accrues after it.
 fn closed_on(d: &FacilityData, m: &Moved) -> Option<Date> {
-    (m.repaid >= d.amount && !d.amount.is_zero()).then_some(m.last_repaid).flatten()
+    (m.repaid >= d.amount && !d.amount.is_zero()).then_some(m.last_repaid).flatten().map(|x| x.0)
 }
 
-/// What each invocation of a guarantee took from its margin, by date: the margin its lines held that day less what
+/// Date, margin used and remaining debit of each invocation. The margin is what its lines held that day less what
 /// earlier invocations took (`postings`: Dr 7900, Cr 1190); the bank's line pays the rest (`invocation`).
-fn margin_used(f: &Stored, m: &Moved) -> Vec<(Date, Decimal)> {
+fn invocation_parts(f: &Stored, m: &Moved) -> Vec<(Date, Decimal, Decimal)> {
     let mut invoked: Vec<(Date, Decimal)> =
         f.data.events.iter().filter(|e| e.kind == "invoked").filter_map(|e| Some((day(&e.date)?, e.amount?))).collect();
     invoked.sort_by_key(|x| x.0);
@@ -567,11 +638,49 @@ fn margin_used(f: &Stored, m: &Moved) -> Vec<(Date, Decimal)> {
         // A margin line is money out (placed), a release money in.
         let placed: Decimal =
             m.lines.iter().filter(|(d, p, _)| *d <= date && (p == "margin" || p == "release")).map(|x| -x.2).sum();
-        let used = round2(amount * fx(&f.data)).min(placed - taken).max(Decimal::ZERO);
+        let claim = round2(amount * fx(&f.data));
+        let used = claim.min(placed - taken).max(Decimal::ZERO);
         taken += used;
-        out.push((date, used));
+        out.push((date, used, claim - used));
     }
     out
+}
+
+/// A claim is paid out of the margin first, then by bank debits. Check each
+/// date so neither future claims nor deposits can fund an earlier movement.
+fn guarantee_limits(f: &Stored, m: &Moved) -> Result<(), &'static str> {
+    let mut changes = BTreeMap::<Date, (Decimal, Decimal)>::new();
+    for (date, part, amount) in &m.lines {
+        match part.as_str() {
+            "margin" | "release" => changes.entry(*date).or_default().0 -= amount,
+            "invocation" => changes.entry(*date).or_default().1 += amount,
+            _ => {}
+        }
+    }
+    for (date, used, debit) in invocation_parts(f, m) {
+        let change = changes.entry(date).or_default();
+        change.0 -= used;
+        change.1 += debit;
+    }
+    let (mut held, mut unpaid) = (Decimal::ZERO, Decimal::ZERO);
+    for (margin, claim) in changes.into_values() {
+        held += margin;
+        unpaid += claim;
+        if held < Decimal::ZERO {
+            return Err("exceeds_margin");
+        }
+        if unpaid < Decimal::ZERO {
+            return Err("exceeds_invocation");
+        }
+    }
+    Ok(())
+}
+
+/// Adjusting the margin or an invocation can change a later invocation's posting.
+async fn check_invocation_dates(st: &AppState, ctx: &CompanyCtx, f: &Stored, from: Date) -> AppResult<()> {
+    let dates =
+        f.data.events.iter().filter(|e| e.kind == "invoked").filter_map(|e| day(&e.date)).filter(|&d| d >= from);
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await
 }
 
 /// A positive difference on the margin role means the bank covered part of a bill
@@ -621,7 +730,7 @@ pub(crate) async fn settlement(
 
 /// The margin the bank still holds: placed, less released, less what invocations took (nothing of it comes back).
 fn margin_held(f: &Stored, m: &Moved) -> Decimal {
-    let held = m.margin - margin_used(f, m).iter().map(|x| x.1).sum::<Decimal>();
+    let held = m.margin - invocation_parts(f, m).iter().map(|x| x.1).sum::<Decimal>();
     m.lines.iter().filter(|x| x.1 == "settlement").fold(held, |balance, x| balance - x.2)
 }
 
@@ -640,6 +749,11 @@ pub async fn plan(
 ) -> AppResult<Plan> {
     let invalid = |code: &'static str| AppError::field("links", code);
     let f = load(st, ctx, id).await.map_err(|_| invalid("invalid"))?;
+    // A suggestion can predate cancellation. A fully invoked guarantee may
+    // still need its bank debit, so this check is specific to cancelled loans.
+    if f.kind == "loan" && closed(&f) {
+        return Err(invalid("closed"));
+    }
     let roles = Roles::of(&ledger::settings(st, ctx).await?.accounts)?;
     let money_in = amount > Decimal::ZERO;
     let x = amount.abs();
@@ -653,7 +767,18 @@ pub async fn plan(
     if !fits || currency != "AED" || !PARTS.contains(&part) {
         return Err(invalid("facility_part"));
     }
-    let m = moved(st, ctx).await?.remove(&id).unwrap_or_default();
+    let mut m = moved(st, ctx).await?.remove(&id).unwrap_or_default();
+    if f.kind == "guarantee" && matches!(part, "margin" | "release" | "invocation") {
+        if part == "invocation" {
+            if !has(&f.data, &["invoked"]) {
+                return Err(invalid("not_invoked"));
+            }
+        } else {
+            check_invocation_dates(st, ctx, &f, date).await?;
+        }
+        m.lines.push((date, part.to_string(), amount));
+        guarantee_limits(&f, &m).map_err(invalid)?;
+    }
     let post = |account: &str, amount: Decimal| Split { account: account.into(), amount, ..Default::default() };
     Ok(match part {
         "drawdown" => {
@@ -661,6 +786,11 @@ pub async fn plan(
             Plan::Post(vec![post(&roles.borrowings, x)])
         }
         "instalment" => {
+            // Prior splits already consumed principal and accrued interest. A backdated payment
+            // would reuse those later allocations in an earlier period.
+            if m.last_repaid.is_some_and(|last| date < last.0) {
+                return Err(invalid("repayment_order"));
+            }
             // The principal the schedule asks next, the rest interest: out of what accrued (2620), and on the last
             // repayment what was paid beyond or short of it, to the interest expense, so 2620 clears.
             let outstanding = (m.drawn - m.repaid).max(Decimal::ZERO);
@@ -699,12 +829,7 @@ pub async fn plan(
             }
             Plan::Post(vec![post(&roles.margin, x)])
         }
-        "invocation" => {
-            if !has(&f.data, &["invoked"]) {
-                return Err(invalid("not_invoked"));
-            }
-            Plan::Post(vec![post(acct::OTHER_EXPENSES, x)])
-        }
+        "invocation" => Plan::Post(vec![post(acct::OTHER_EXPENSES, x)]),
         _ => Plan::Charge { supplier: f.data.bank.clone(), treatment: "standard".into() },
     })
 }
@@ -814,7 +939,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         }
         if f.kind == "guarantee" {
             // Each invocation uses what is left of the margin first; the bank's line pays the rest (`invocation`).
-            for (date, used) in margin_used(f, &m).into_iter().filter(|x| !x.1.is_zero()) {
+            for (date, used, _) in invocation_parts(f, &m).into_iter().filter(|x| !x.1.is_zero()) {
                 let lines = vec![
                     PostLine::debit(acct::OTHER_EXPENSES, used),
                     PostLine::credit(&role(acct::MARGIN_DEPOSITS), used),
@@ -986,6 +1111,7 @@ async fn validate(
 fn json_of(f: &Stored, m: &Moved, all: &[Stored], moved: &HashMap<Uuid, Moved>, on: Date) -> Value {
     let d = &f.data;
     let mut j = json!(d);
+    j.as_object_mut().expect("facility object").remove("legacy_periods");
     (j["id"], j["kind"], j["status"]) = (json!(f.id), json!(f.kind), json!(if closed(f) { "closed" } else { "open" }));
     j["expiry"] = json!(expiry(d).map(|x| x.to_string()));
     j["margin_held"] = json!(margin_held(f, m));
@@ -1058,6 +1184,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<F
     ctx.require(Role::Accountant)?;
     let mut data = req.data;
     data.events = Vec::new();
+    data.legacy_periods = false;
     validate(&st, &ctx, &req.kind, &mut data, None).await?;
     // A loan's interest accrues from its start: none of it may land in a closed period.
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&data, None).into_iter().map(|x| x.0)).await?;
@@ -1099,6 +1226,7 @@ async fn update_held(
     let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
     let terms =
         |d: &FacilityData| (d.amount, d.start.clone(), d.expiry.clone(), d.loan.clone(), d.currency.clone(), d.rate);
+    data.legacy_periods = old.data.legacy_periods && terms(&data) == terms(&old.data);
     if terms(&data) != terms(&old.data) {
         if !m.lines.is_empty() || !m.drawn.is_zero() {
             return Err(AppError::field("amount", "terms_locked"));
@@ -1158,6 +1286,7 @@ struct EventIn {
     kind: String,
     date: String,
     amount: Option<Decimal>,
+    amount_currency: Option<String>,
     expiry: Option<String>,
     expense_id: Option<Uuid>,
     note: Option<String>,
@@ -1272,15 +1401,44 @@ async fn add_event_held(
             ctx.need(Area::Purchases, true)?;
             let bill = req.expense_id.ok_or_else(|| AppError::field("expense_id", "required"))?;
             crate::expenses::lock_unbatched(&mut tx, &ctx, &[bill]).await?;
+            let e = crate::expenses::load_locked(&mut tx, &ctx, bill, false)
+                .await
+                .map_err(|_| AppError::field("expense_id", "invalid"))?;
+            if req.kind == "bill_paid" {
+                // Earlier clients could only confirm an amount labelled in the loan's own currency.
+                if req.amount_currency.as_deref().unwrap_or(&f.data.currency) != e.data.currency {
+                    return Err(AppError::field("amount_currency", "other_currency"));
+                }
+                event.amount_currency = Some(e.data.currency.clone());
+            }
             let new_loan;
             let (loan, movements) = if req.kind == "trust_receipt" {
                 // The loan the bank gives for the bill, in dirhams at the credit's rate, repaid at maturity.
                 let terms = req.loan.clone().unwrap_or_default();
-                let e = crate::expenses::load_locked(&mut tx, &ctx, bill, false)
-                    .await
-                    .map_err(|_| AppError::field("expense_id", "invalid"))?;
+                if e.data.currency != f.data.currency {
+                    return Err(AppError::field("expense_id", "other_currency"));
+                }
+                // A presentation already draws on the face value. Only its bill, by the
+                // financing date, can become a trust receipt under this credit.
+                let presented: Decimal = f
+                    .data
+                    .events
+                    .iter()
+                    .filter(|ev| {
+                        ev.kind == "documents"
+                            && ev.expense_id == Some(bill)
+                            && day(&ev.date).is_some_and(|d| d <= date)
+                    })
+                    .filter_map(|ev| ev.amount)
+                    .sum();
+                if presented.is_zero() {
+                    return Err(AppError::field("expense_id", "not_presented"));
+                }
                 let open = e.open_balance();
-                let principal = round2(open * if e.data.currency == "AED" { Decimal::ONE } else { fx(&f.data) });
+                if open > presented || total(&f.data, "documents") > face(&f.data) {
+                    return Err(AppError::field("amount", "exceeds_open"));
+                }
+                let principal = round2(open * fx(&f.data));
                 let mut data = FacilityData {
                     name: format!("Trust receipt · {}", f.data.reference.as_deref().unwrap_or(&f.data.name)),
                     bank: f.data.bank.clone(),
@@ -1322,6 +1480,11 @@ async fn add_event_held(
     }
     let paid = event.expense_id.zip(event.payment_id);
     f.data.events.push(event);
+    if req.kind == "invoked" {
+        check_invocation_dates(&st, &ctx, &f, date).await?;
+        let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
+        guarantee_limits(&f, &m).map_err(|code| AppError::field("amount", code))?;
+    }
     save(&mut tx, &ctx, &f, false).await?;
     tx.commit().await?;
     if let Some((bill, pid)) = paid {
@@ -1382,36 +1545,59 @@ async fn undo_event_held(
     let last = f.data.events.pop().ok_or_else(|| AppError::conflict("no_events", "Nothing to take back"))?;
     if let Some(d) = day(&last.date).filter(|_| last.kind == "invoked") {
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+        check_invocation_dates(&st, &ctx, &f, d).await?;
+        let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
+        guarantee_limits(&f, &m)
+            .map_err(|_| AppError::conflict("facility_used", "Undo the invocation debits first"))?;
     }
     // Taking back a loan's cancellation brings back the interest it accrued.
     if f.kind == "loan" && last.kind == "cancelled" {
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
     }
-    if let Some(loan) = last.loan_id {
-        let m = moved(&st, &ctx).await?.remove(&loan).unwrap_or_default();
-        if !m.lines.is_empty() {
-            return Err(AppError::conflict("facility_used", "Undo the bank lines matched to the trust receipt first"));
+    // Hold the child as well so a bank match cannot slip between checking its lines
+    // and removing it. The parent, loan and supplier payment change together.
+    let child = match last.loan_id {
+        Some(loan) => Some(hold(&st, loan).await?),
+        None => None,
+    };
+    let done: AppResult<()> = async {
+        if let Some(loan) = last.loan_id {
+            let tr = load(&st, &ctx, loan).await?;
+            let m = moved(&st, &ctx).await?.remove(&loan).unwrap_or_default();
+            if !m.lines.is_empty() || !tr.data.events.is_empty() {
+                return Err(AppError::conflict("facility_used", "Undo the trust receipt's lines and events first"));
+            }
+            crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&tr.data, None).into_iter().map(|x| x.0))
+                .await?;
+        } else if last.kind == "bill_paid" {
+            check_draw_undo(&moved(&st, &ctx).await?.remove(&id).unwrap_or_default())?;
         }
-    }
-    if let (Some(bill), Some(pid)) = (last.expense_id, last.payment_id) {
         let mut tx = ctx.begin(&st.db).await?;
-        crate::expenses::change_payments(&st, &mut tx, &ctx, bill, true, |_, list| {
-            list.retain(|p| p.id != pid);
-            Ok(())
-        })
-        .await?;
-        tx.commit().await?;
-    }
-    if let Some(loan) = last.loan_id {
-        sqlx::query("DELETE FROM bank_facilities WHERE id = $1 AND company_id = $2")
-            .bind(loan)
-            .bind(ctx.id)
-            .execute(&st.db)
+        if let (Some(bill), Some(pid)) = (last.expense_id, last.payment_id) {
+            ctx.need(Area::Purchases, true)?;
+            crate::expenses::change_payments(&st, &mut tx, &ctx, bill, true, |_, list| {
+                list.retain(|p| p.id != pid);
+                Ok(())
+            })
             .await?;
+        }
+        if let Some(loan) = last.loan_id {
+            crate::revisions::track(&mut tx, &ctx, "bank_facilities", loan, &Value::Null).await?;
+            sqlx::query("DELETE FROM bank_facilities WHERE id = $1 AND company_id = $2")
+                .bind(loan)
+                .bind(ctx.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        save(&mut tx, &ctx, &f, false).await?;
+        tx.commit().await?;
+        Ok(())
     }
-    let mut tx = ctx.begin(&st.db).await?;
-    save(&mut tx, &ctx, &f, false).await?;
-    tx.commit().await?;
+    .await;
+    if let Some(lease) = child {
+        lease.release().await;
+    }
+    done?;
     ctx.audit(&st.db, "facility.event_undone", json!({ "facility_id": id, "kind": last.kind })).await;
     one(State(st), ctx, Path((Uuid::nil(), id))).await
 }
@@ -1617,6 +1803,27 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn short_final_period_uses_its_own_interest_and_discount() {
+        let terms = |method| loan("120000", "2026-01-01", "2026-05-01", "12", method, 3, "30/360");
+        let mut existing = terms("equal");
+        existing.legacy_periods = true;
+        let mut stored = serde_json::to_value(existing).unwrap();
+        stored.as_object_mut().unwrap().remove("legacy_periods");
+        let retained: FacilityData = serde_json::from_value(stored).unwrap();
+        assert_eq!(schedule(&retained)[1].interest, d("1800"));
+        let equal = schedule(&terms("equal"));
+        assert_eq!((equal[0].interest, equal[1].interest), (d("3600"), d("600")));
+        let annuity = schedule(&terms("annuity"));
+        assert_eq!(annuity[0].principal + annuity[0].interest, d("62107.46"));
+        assert_eq!(annuity[1].interest, d("614.93"));
+        assert_eq!(annuity[1].principal + annuity[1].interest, d("62107.47"));
+        let stub = schedule(&loan("120000", "2026-04-01", "2026-04-16", "12", "bullet", 0, "30/360"));
+        assert_eq!(stub[0].interest, d("600"));
+        let regular = schedule(&loan("120000", "2026-01-31", "2026-02-28", "12", "equal", 1, "30/360"));
+        assert_eq!(regular[0].interest, d("1200"));
     }
 
     /// B082 (1): a 120,000 annuity at 6% over 12 months repays the principal in 12 equal instalments of 10,327.97, the

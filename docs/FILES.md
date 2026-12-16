@@ -63,7 +63,7 @@ expenses, supplier profiles, employees, applicants, projects, deals and contract
 record's page shows its files (customer, invoice, sales order, delivery note, supplier, project, deal, contract,
 expense, employee in People and Payroll, applicant, a journal entry's folder button, a fixed asset, a bank line in
 the reconcile panel, a facility, a purchase order, a pay run, a payment batch) and can add one, uploaded to the top
-level of Files and linked; a new journal entry can carry its files when it is posted. The label is taken when
+level of Files and linked; a new journal entry can carry its files when it is posted. A correction starts with no files selected. The label is taken when
 linking, so search finds a file by its customer's name.
 
 A link respects both areas (Files, and the record's: `files::link_scope`):

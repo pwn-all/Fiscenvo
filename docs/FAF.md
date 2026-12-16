@@ -312,9 +312,10 @@ Five tables, in this order:
 1. **Company information** (`CompInfoStart` … `CompInfoEnd`): as in the VAT file, with the excise TRN
    (the VAT TRN when the excise settings have none).
 2. **Purchase listing** (`PurcDataStart` … `PurcDataEnd,PurchaseTotalAED,ExciseTaxTotalAED,TransactionCountTotal`):
-   one row per receipt of excise goods in the period (imports and purchases; production is in the stock
-   file), by date. SupplierName, SupplierTIN/TRN and InvoiceNo come from the purchase linked to the
-   receipt; PermitNo is the customs declaration recorded on an import; PurchaseValueAED is quantity × unit
+   receipts of excise goods by date (imports and purchases, with production in the stock file). A receipt
+   billed in parts has one row per linked bill line and a row for any unbilled remainder. The shares add to
+   the receipt's full value and duty. SupplierName, SupplierTIN/TRN and InvoiceNo come from the linked purchase.
+   PermitNo is the customs declaration recorded on an import; PurchaseValueAED is quantity × unit
    cost; ExciseTaxValueAED is the excise due on an import (box 1), else `0.00`. A receipt linked to a purchase
    in another currency shows that currency (FCYCode) and its value and excise at the purchase's rate
    (PurchaseFCY, ExciseTaxFCY); other receipts `XXX` and `0.00`.

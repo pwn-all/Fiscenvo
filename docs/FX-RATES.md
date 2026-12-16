@@ -169,6 +169,12 @@ or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
 - **Typed payments** (`POST /invoices/:id/payments`, `POST /expenses/:id/payments`): `rate` as given; unsaid, the day's
   rate of the company's provider (the CBUAE unless it chose another); when none can be had, the document's rate (no
   difference). An AED document takes no rate (`422 rate: invalid`).
+- **Online receipts and refunds** use the same provider as typed payments. The rate is fixed on the payment
+  date, or on confirmation of a refund, including a refund of excess money. A manually confirmed refund uses
+  the date given. If the accounting entry must move to an open day, the original settlement rate stays with
+  the entry. When no quote is available, the document rate applies. Realised differences go to 7300
+  ([IAS 21, paragraphs 28–29](https://www.ifrs.org/content/dam/ifrs/publications/pdf-standards/english/2024/issued/part-a/ias-21-the-effects-of-changes-in-foreign-exchange-rates.pdf?bypass=on#page=10)).
+  The VAT conversion remains at the date of supply (VAT Decree-Law, Article 69).
 - **Bank matches**: a line of a foreign-currency account pays a document in that currency at the account's rate; a
   line in another currency than the document's (a USD invoice paid in dirhams) gives the document's amount and the
   line's AED makes the rate ([BANK.md](BANK.md#reconciliation)).
@@ -231,6 +237,8 @@ through the app's own code, and prints the latest USD rate of each. The other te
 - The point of sale's rates are filled in by a button, not refreshed automatically: an admin still saves the
   day's rates (the till refuses a rate older than the day before the sale).
 - Employee expense claims keep the card statement's rate and the receipt's tax rate as typed.
-- A revaluation carries a bank account's lines at the account's rate when they were categorised or matched: a line
-  matched to a payment recorded by hand at another rate counts at the account's. Payments made in a currency other
-  than both the document's and the account's are matched by hand.
+- Under IAS 21.23(a), a new revaluation restates the foreign bank balance at the closing rate. It compares
+  that value with the AED actually posted, including each matched payment or purchase and any separate
+  difference. A manual receipt retains its own settlement rate. Earlier runs retain the previous account-rate
+  calculation. To correct one in an open period, undo it and run it again.
+- Payments in a third currency are matched by hand.

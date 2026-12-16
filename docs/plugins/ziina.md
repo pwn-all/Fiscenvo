@@ -85,7 +85,7 @@ Ziina refunds that payment ([Refunds](../PLUGINS.md#refunds-to-the-original-paym
   payment links made in the app do not expire), nor whether a `failed` intent can be paid again: press
   *Pay online* again for a new link.
 - A link that Fiscenvo replaces is not cancelled at Ziina (its API has no cancel call); Fiscenvo keeps
-  checking it for a day.
+  checking it until the provider reports a final status.
 - Refunds are not tested against Ziina either. Ziina's docs do not say what reading an unknown refund id
   answers (the plugin takes `404` as "not made"; any other answer keeps the refund pending), whether a
   repeated refund id is refused, nor how many partial refunds a payment takes.

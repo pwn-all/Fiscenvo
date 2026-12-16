@@ -94,7 +94,7 @@ to record a payment sooner while nobody is signed in. Polling is the source of t
   documented; the `requestId` is unique per link.
 - A declined card may end the checkout (`FAILED`); press *Pay online* again for a new link.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not cancelled at Paymennt;
-  Fiscenvo keeps checking it for a day.
+  Fiscenvo keeps checking it until the provider reports a final status.
 - Refunds were checked only against Paymennt's API reference: whether its server reads the query
   parameters or the JSON body (the plugin sends both), the errors it gives, and `referenceId` are not
   verified. Paymennt's checkout `REFUNDED` status is reported as not paid, so a payment refunded in full

@@ -79,6 +79,191 @@ async fn take(b: &mut Browser, base: &str, tx: &str, f: &Value, part: &str) -> V
     b.ok("POST", &format!("{base}/bank/transactions/{tx}/match"), Some(json!({ "links": links }))).await
 }
 
+#[tokio::test]
+async fn loan_repayments_are_matched_in_date_order() {
+    let Some((_, _, mut b, base, acc)) = setup("loan-order").await else { return };
+    let bank = format!("{base}/bank");
+    let terms = json!({"method":"equal","every":1,"day_count":"30/360","rate":"10"});
+    let loan = b
+        .ok(
+            "POST",
+            &format!("{bank}/facilities"),
+            Some(json!({"kind":"loan","name":"Equipment","bank":"ADCB","account_id":acc,
+        "amount":"12000","start":"2026-01-01","expiry":"2026-03-01","loan":terms})),
+        )
+        .await;
+    let lines = statement(
+        &mut b,
+        &base,
+        &acc,
+        "01/01/2026;Loan;D;;12000.00\n01/02/2026;First;I;6100.00;\n01/03/2026;Last;J;6050.00;\n",
+    )
+    .await;
+    let path = |r: &str, op: &str| format!("{bank}/transactions/{}/{op}", lines[r]);
+    let link = |part: &str| json!({"links":[{"kind":"facility","id":loan["id"],"part":part}]});
+    b.ok("POST", &path("D", "match"), Some(link("drawdown"))).await;
+    b.ok("POST", &path("J", "match"), Some(link("instalment"))).await;
+    let (s, err) = b.call("POST", &path("I", "match"), Some(link("instalment"))).await;
+    assert_eq!((s, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("repayment_order")));
+    b.ok("POST", &path("J", "reset"), None).await;
+    for r in ["I", "J"] {
+        b.ok("POST", &path(r, "match"), Some(link("instalment"))).await;
+    }
+    assert_eq!(balance(&mut b, &base, "2026-03-31", "7150").await, dec("150"));
+    assert_eq!(balance(&mut b, &base, "2026-03-31", "2620").await, dec("0"));
+    assert_eq!(balance(&mut b, &base, "2026-03-31", "2610").await, dec("0"));
+}
+
+#[tokio::test]
+async fn a_trust_receipt_only_finances_what_the_credit_presented() {
+    let Some((_, _, mut b, base, acc)) = setup("trust-limit").await else { return };
+    let facilities = format!("{base}/bank/facilities");
+    let credit = b
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({"kind":"lc","name":"Import","bank":"ADCB","account_id":acc,
+        "currency":"USD","rate":"3.6725","amount":"10000","start":"2026-01-01","expiry":"2026-06-30"})),
+        )
+        .await;
+    let events = format!("{facilities}/{}/events", credit["id"].as_str().unwrap());
+    let bill = |currency: &str, rate: &str| {
+        json!({"date":"2026-01-02","supplier_name":"Parts","description":"Tools",
+        "category":"cost_of_sales","currency":currency,"exchange_rate":rate,"net_amount":"10000","vat_amount":"0",
+        "treatment":"out_of_scope","due_date":"2026-02-02"})
+    };
+    let eur = b.ok("POST", &format!("{base}/expenses"), Some(bill("EUR", "4"))).await;
+    let usd = b.ok("POST", &format!("{base}/expenses"), Some(bill("USD", "3.6725"))).await;
+    let trust = |e: &Value| {
+        json!({"kind":"trust_receipt","date":"2026-01-09","expense_id":e["id"],"expiry":"2026-04-09",
+        "loan":{"rate":"6","day_count":"act/360"}})
+    };
+    for (expense, field_name, expected) in
+        [(&eur, "expense_id", "other_currency"), (&usd, "expense_id", "not_presented")]
+    {
+        let (s, err) = b.call("POST", &events, Some(trust(expense))).await;
+        assert_eq!((s, field(&err, field_name)), (StatusCode::UNPROCESSABLE_ENTITY, Some(expected)));
+    }
+    let documents =
+        |amount: &str| json!({"kind":"documents","date":"2026-01-05","expense_id":usd["id"],"amount":amount});
+    b.ok("POST", &events, Some(documents("9999.99"))).await;
+    let (s, err) = b.call("POST", &events, Some(trust(&usd))).await;
+    assert_eq!((s, field(&err, "amount")), (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_open")));
+    assert_eq!(balance(&mut b, &base, "2026-01-31", "2610").await, dec("0"));
+    assert_eq!(b.ok("GET", &facilities, None).await.as_array().unwrap().len(), 1);
+    b.ok("POST", &events, Some(documents("0.01"))).await;
+    b.ok("POST", &events, Some(trust(&usd))).await;
+    assert_eq!(balance(&mut b, &base, "2026-01-31", "2610").await, dec("-36725"));
+    assert_eq!(balance(&mut b, &base, "2026-01-31", "7300").await, dec("0"));
+}
+
+#[tokio::test]
+async fn loan_bill_events_confirm_the_bill_currency() {
+    let Some((_, _, mut b, base, acc)) = setup("loan-currency").await else { return };
+    let facilities = format!("{base}/bank/facilities");
+    let loan = b
+        .ok(
+            "POST",
+            &facilities,
+            Some(json!({"kind":"loan","name":"Import","bank":"ADCB","account_id":acc,
+        "amount":"100000","start":"2026-01-01","expiry":"2026-06-30","loan":{"method":"bullet","rate":"0"}})),
+        )
+        .await;
+    let bill = b
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({"date":"2026-01-02","supplier_name":"Parts","description":"Tools",
+        "category":"cost_of_sales","currency":"USD","exchange_rate":"3.6725","net_amount":"20000","vat_amount":"0",
+        "treatment":"out_of_scope","due_date":"2026-02-02"})),
+        )
+        .await;
+    let events = format!("{facilities}/{}/events", loan["id"].as_str().unwrap());
+    let mut body = json!({"kind":"bill_paid","date":"2026-01-09","expense_id":bill["id"],"amount":"10000","amount_currency":"AED"});
+    let (s, err) = b.call("POST", &events, Some(body.clone())).await;
+    assert_eq!((s, field(&err, "amount_currency")), (StatusCode::UNPROCESSABLE_ENTITY, Some("other_currency")));
+    body["amount_currency"] = json!(null);
+    assert_eq!(b.call("POST", &events, Some(body.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    body["amount_currency"] = json!("USD");
+    let saved = b.ok("POST", &events, Some(body)).await;
+    assert_eq!(saved["events"][0]["amount_currency"], "USD");
+    assert_eq!(dec(saved["drawn"].as_str().unwrap()), dec("36725"));
+    assert_eq!(balance(&mut b, &base, "2026-01-31", "2610").await, dec("-36725"));
+    let current = b.ok("GET", &format!("{base}/expenses/{}", bill["id"].as_str().unwrap()), None).await;
+    assert_eq!(dec(current["open_balance"].as_str().unwrap()), dec("10000"));
+}
+
+#[tokio::test]
+async fn loan_draws_cannot_be_undone_before_repayments() {
+    let Some((_, _, mut b, base, acc)) = setup("draw-undo").await else { return };
+    let bank = format!("{base}/bank");
+    let loan = b
+        .ok(
+            "POST",
+            &format!("{bank}/facilities"),
+            Some(json!({"kind":"loan","name":"Supplier loan","bank":"ADCB","account_id":acc,
+        "amount":"10000","start":"2026-01-01","expiry":"2026-03-01","loan":{"method":"bullet","rate":"0"}})),
+        )
+        .await;
+    let bill=b.ok("POST",&format!("{base}/expenses"),Some(json!({"date":"2026-01-02","supplier_name":"Parts","description":"Tools",
+        "category":"cost_of_sales","currency":"AED","net_amount":"10000","vat_amount":"0","treatment":"out_of_scope","due_date":"2026-02-02"}))).await;
+    let events = format!("{bank}/facilities/{}/events", loan["id"].as_str().unwrap());
+    b.ok(
+        "POST",
+        &events,
+        Some(json!({"kind":"bill_paid","date":"2026-01-03","expense_id":bill["id"],"amount":"10000"})),
+    )
+    .await;
+    let lines = statement(&mut b, &base, &acc, "03/01/2026;Loan;D;;10000.00\n01/03/2026;Repaid;R;10000.00;\n").await;
+    let path = |r: &str, op: &str| format!("{bank}/transactions/{}/{op}", lines[r]);
+    let link = |part: &str| json!({"links":[{"kind":"facility","id":loan["id"],"part":part}]});
+    let last = format!("{events}/last");
+    b.ok("POST", &path("R", "match"), Some(link("instalment"))).await;
+    let (s, err) = b.call("DELETE", &last, None).await;
+    assert_eq!((s, err["error"].as_str()), (StatusCode::CONFLICT, Some("facility_used")));
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2610").await, dec("0"));
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2000").await, dec("0"));
+    b.ok("POST", &path("R", "reset"), None).await;
+    b.ok("DELETE", &last, None).await;
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2000").await, dec("-10000"));
+    b.ok("POST", &path("D", "match"), Some(link("drawdown"))).await;
+    b.ok("POST", &path("R", "match"), Some(link("instalment"))).await;
+    let (s, err) = b.call("POST", &path("D", "reset"), None).await;
+    assert_eq!((s, err["error"].as_str()), (StatusCode::CONFLICT, Some("facility_used")));
+    let (s, _) = b.call("POST", &path("D", "categorise"), Some(json!({"account":"7900"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    b.ok("POST", &path("R", "reset"), None).await;
+    b.ok("POST", &path("D", "reset"), None).await;
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2610").await, dec("0"));
+}
+
+#[tokio::test]
+async fn a_cancelled_loan_rejects_a_stale_drawdown() {
+    let Some((_, _, mut b, base, acc)) = setup("cancel-draw").await else { return };
+    let bank = format!("{base}/bank");
+    let loan = b
+        .ok(
+            "POST",
+            &format!("{bank}/facilities"),
+            Some(json!({"kind":"loan","name":"Unused loan","bank":"ADCB","account_id":acc,
+        "amount":"10000","start":"2026-01-01","expiry":"2026-03-01","loan":{"method":"bullet","rate":"5"}})),
+        )
+        .await;
+    let lines = statement(&mut b, &base, &acc, "01/01/2026;Loan;D;;10000.00\n").await;
+    let path = format!("{bank}/transactions/{}", lines["D"]);
+    let suggestions = b.ok("GET", &format!("{path}/suggestions"), None).await;
+    assert!(suggestions.as_array().unwrap().iter().any(|x| x["id"] == loan["id"] && x["part"] == "drawdown"));
+    let events = format!("{bank}/facilities/{}/events", loan["id"].as_str().unwrap());
+    b.ok("POST", &events, Some(json!({"kind":"cancelled","date":"2026-01-01"}))).await;
+    let link = json!({"links":[{"kind":"facility","id":loan["id"],"part":"drawdown"}]});
+    let (s, err) = b.call("POST", &format!("{path}/match"), Some(link.clone())).await;
+    assert_eq!((s, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("closed")));
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2610").await, dec("0"));
+    b.ok("DELETE", &format!("{events}/last"), None).await;
+    b.ok("POST", &format!("{path}/match"), Some(link)).await;
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2610").await, dec("-10000"));
+}
+
 /// B082: a 120,000 annuity at 6% over 12 months; its drawdown and two instalments matched from the statement post the
 /// principal to 2610 and the interest out of what accrued (Dr 7150, Cr 2620, by month and due date); Corporate Tax
 /// reads the interest from 7150.
@@ -407,6 +592,32 @@ async fn guarantees_issued_and_received() {
         (balance(&mut ceo, &base, "2026-12-31", "7900").await, balance(&mut ceo, &base, "2026-12-31", "1190").await),
         (dec("15000.00"), dec("0.00"))
     );
+    // Margin and earlier debits have used the whole invocation, even one more fils is too much.
+    let more = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "13/12/2026;BG CLAIM AGAIN;DUP;5000.00;\n13/12/2026;BG CLAIM ROUNDING;CENT;0.01;\n",
+    )
+    .await;
+    for r in ["DUP", "CENT"] {
+        let (s, err) = ceo
+            .call("POST", &format!("{base}/bank/transactions/{}/match", more[r]), Some(json!({"links":links})))
+            .await;
+        assert_eq!((s, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_invocation")));
+    }
+    let (s, err) = ceo.call("DELETE", &format!("{events}/last"), None).await;
+    assert_eq!((s, err["error"].as_str()), (StatusCode::CONFLICT, Some("facility_used")));
+    assert_eq!(balance(&mut ceo, &base, "2026-12-31", "7900").await, dec("15000"));
+    let prior = statement(&mut ceo, &base, &acc, "11/12/2026;BG EXTRA MARGIN;MORE;0.01;\n").await;
+    let (s, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/bank/transactions/{}/match", prior["MORE"]),
+            Some(json!({"links":[{"kind":"facility","id":id,"part":"margin"}]})),
+        )
+        .await;
+    assert_eq!((s, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_invocation")));
     // The claim took the margin: none of it comes back.
     let lines = statement(&mut ceo, &base, &acc, "13/12/2026;BG MARGIN RETURN PG-2201;G5;;10,000.00\n").await;
     let links = json!([{ "kind": "facility", "id": id, "part": "release" }]);

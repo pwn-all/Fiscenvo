@@ -8,12 +8,12 @@
 	import { overCredit } from '#lib/overcredit.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, num, today } from '#lib/format.ts';
-	import { computeTotals, decimalInput } from '#lib/calc.ts';
+	import { computeTotals, decimalInput, fmtCents } from '#lib/calc.ts';
 	import { EXEMPTION_CODES, type Invoice, type TaxCategory } from '#lib/types.ts';
 	import type { Locations } from '#lib/inventory.ts';
 	import type { Item, LotLine } from '#lib/items.ts';
 	import type { Values } from '#lib/custom.ts';
-	import { deadlineState, depositLines, DELIVERY_TONE, FILL_TONE, ORDER_TONE, type Delivery, type Order, type OrderStatus } from '#lib/orders.ts';
+	import { deadlineState, depositLines, progressStep, DELIVERY_TONE, FILL_TONE, ORDER_TONE, type Delivery, type Order, type OrderStatus } from '#lib/orders.ts';
 	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
 	import SendShare from '#lib/components/SendShare.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -99,30 +99,24 @@
 	// What is billed of each line, invoices and drafts: its cumulative percent so far.
 	const billedPct = (p: Order['progress'][number]) =>
 		Number(p.ordered) ? Math.min(100, ((Number(p.invoiced) + Number(p.drafted)) * 100) / Number(p.ordered)) : 0;
-	const lineNet = (i: number) => Number(order?.totals.lines[i]?.net ?? 0);
 	const pgRows = $derived(
-		order
-			? order.progress.map((p) => {
-					const now = Number(decimalInput(pg[p.line] ?? ''));
-					const done = billedPct(p);
-					const step = pg[p.line]?.trim() && now > done ? ((now - done) * lineNet(p.line)) / 100 : 0;
-					return { p, done, step };
-				})
-			: []
+		order?.progress.map((p) => ({
+			p,
+			done: billedPct(p),
+			step: progressStep(p, order!.lines[p.line]!, pg[p.line])
+		})) ?? []
 	);
-	const pgTotal = $derived(pgRows.reduce((s, r) => s + r.step, 0));
+	const pgTotal = $derived(pgRows.reduce((s, r) => s + (r.step?.cents ?? 0n), 0n));
 	function openProgress() {
 		if (!order) return;
-		pg = Object.fromEntries(order.progress.map((p) => [p.line, String(Math.round(billedPct(p) * 100) / 100)]));
+		pg = {};
 		pgAll = '';
 		pgErrors = {};
 		progressOpen = true;
 	}
 	async function certify(e: SubmitEvent) {
 		e.preventDefault();
-		const lines = pgRows
-			.filter((r) => pg[r.p.line]?.trim() && Number(decimalInput(pg[r.p.line]!)) > r.done)
-			.map((r) => ({ line: r.p.line, percent: decimalInput(pg[r.p.line]!).trim() }));
+		const lines = pgRows.flatMap((r) => r.step ? [{ line: r.p.line, percent: r.step.percent }] : []);
 		if (!lines.length) return void (pgErrors = { lines: 'required' });
 		busy = 'progress';
 		try {
@@ -531,7 +525,7 @@
 					<button type="button" class="btn" onclick={() => order && (pg = Object.fromEntries(order.progress.map((p) => [p.line, pgAll.trim()])))} disabled={!pgAll.trim()}>{t('prog.apply_all')}</button>
 				</div>
 				<div class="table-wrap">
-					<table class="table fit">
+					<table class="table fit progress-lines">
 						<thead><tr><th>{t('so.item')}</th><th class="num">{t('prog.billed')}</th><th class="num">{t('prog.to_date')}</th><th class="num">{t('prog.this')}</th></tr></thead>
 						<tbody>
 							{#each pgRows as r (r.p.line)}
@@ -539,10 +533,10 @@
 									<td>{order.lines[r.p.line]?.description}{#if r.p.goods}<div class="small muted">{t('prog.goods_note')}</div>{/if}</td>
 									<td class="num">{num(r.done, 2)}%</td>
 									<td class="num qty">
-										<input aria-label={t('prog.to_date')} bind:value={pg[r.p.line]} inputmode="decimal" dir="ltr" aria-invalid={!!pgErrors[`line.${r.p.line}.percent`]} />
+										<input aria-label={t('prog.to_date')} placeholder={r.done.toFixed(2)} bind:value={pg[r.p.line]} inputmode="decimal" dir="ltr" aria-invalid={!!pgErrors[`line.${r.p.line}.percent`]} />
 										{#if pgErrors[`line.${r.p.line}.percent`]}<div class="err small">{tc('v', pgErrors[`line.${r.p.line}.percent`])}</div>{/if}
 									</td>
-									<td class="num">{money(r.step.toFixed(2), order.currency)}</td>
+									<td class="num">{money(fmtCents(r.step?.cents ?? 0n), order.currency)}</td>
 								</tr>
 							{/each}
 						</tbody>
@@ -550,7 +544,7 @@
 				</div>
 				{#if pgErrors.lines}<div class="alert danger" role="alert">{t('prog.nothing')}</div>{/if}
 				<dl class="preview">
-					<dt class="strong">{t('prog.this_total')}</dt><dd class="num strong">{money(pgTotal.toFixed(2), order.currency)}</dd>
+					<dt class="strong">{t('prog.this_total')}</dt><dd class="num strong">{money(fmtCents(pgTotal), order.currency)}</dd>
 				</dl>
 				{#if order.retention || order.advance_recovery}
 					<p class="alert info small">{t('prog.deductions_note')}</p>
@@ -709,6 +703,18 @@
 		.qty input {
 			width: 100%;
 			padding-inline: 8px;
+		}
+		.progress-lines th:nth-child(3) {
+			width: 27%;
+		}
+		.progress-lines td {
+			overflow-wrap: anywhere;
+		}
+		.progress-lines td.qty {
+			padding-inline: 3px;
+		}
+		.progress-lines .qty input {
+			padding-inline: 4px;
 		}
 		.lots-row td {
 			padding-inline: 0;

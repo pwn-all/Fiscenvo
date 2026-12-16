@@ -38,7 +38,8 @@ approves it later: **Check status** (accountants up) and automation (every 15 mi
 and an approved mandate becomes **Active** with the scheme's mandate reference. An answer that never came leaves it
 **Not confirmed**: **Send again** repeats the registration under the same reference, or **Cancel mandate** gives it up.
 **Cancel mandate** (owners and admins) stops collections under it; tell the bank too when the customer did not cancel
-it there. A cancelled mandate stays cancelled: a bank answer asked for before the cancellation and arriving after it
+it there. If a collection is being sent, cancellation returns `409 sync_running`. Check the collection and retry
+cancellation. A cancelled mandate stays cancelled: a bank answer asked for before the cancellation and arriving after it
 is not applied. A mandate registered through a sandbox connection never collects live, nor the other way round.
 
 A mandate's IBAN is shown masked; everything the payer gave is sealed with the company key (`dd_mandates`).
@@ -70,8 +71,9 @@ requests, and all requests while the rule is off, are approved at once.
 
 **Sending.** An owner or admin presses **Send to the bank** when an instalment is due (its day has come): the
 confirmation names the amount, the bank, the payer and the mandate, and whether the connection is a **sandbox (no
-real money)** or **live**; the request carries what was confirmed (`live`) and is refused if the connection's mode
-changed meanwhile (`409 bank_mode_changed`). Automation and the assistant never send: there is no tool for it, and
+real money)** or **live**. Each send includes the confirmed mode (`live`), the instalment's one-based position
+in the approved plan (`instalment`) and the exact `amount`. A change of mode (`409 bank_mode_changed`) or a
+different instalment or amount (`409 instalment_changed`) requires a fresh confirmation. Automation and the assistant never send: there is no tool for it, and
 automation only asks the bank for statuses. API tokens need the `full` scope for every direct-debit call that writes.
 
 **One debit per cycle.** A send collects one instalment: the earliest one due. The next becomes due only once a full

@@ -1,21 +1,52 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { automaticAdjustment, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
+import { automaticAdjustment, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
+import { editPurchaseLine, purchaseLineInput, receiptQuantities, supplierCategory } from './purchasing.ts';
+
+test('Foreign orders exclude reverse charge from the amount to pay', () => {
+	const total = (country: string) => computeTotals([line({ quantity: '1', unit_price: '1000', tax_category: supplierCategory('S', country) })]).tax_inclusive;
+	assert.equal(total('AE'), '1050.00');
+	assert.equal(total('GB'), '1000.00');
+	assert.equal(supplierCategory('Z', 'GB'), 'Z');
+});
+
+test('Purchase edits keep each line’s VAT use, tax treatment and supporting details', () => {
+	const standard = { description: 'Printed material', category: 'office', treatment: 'standard', net_amount: '100', vat_amount: '5',
+		recoverable_percent: '100', attribution: 'taxable', deductibility: 'normal' } as const;
+	const exempt = { ...standard, category: 'employee_benefits', attribution: 'exempt', deductibility: 'fine_penalty',
+		employee_benefit: { exception: 'labour_law', policy_file: 'Terms' }, project_id: 'site', account: '7105', dims: { dept: 'east' } } as const;
+	const lines = [standard, exempt].map(editPurchaseLine);
+	const saved = lines.map(purchaseLineInput);
+	assert.deepEqual(saved.map((line) => line.attribution), ['taxable', 'exempt']);
+	assert.deepEqual(saved.map((line) => line.deductibility), ['normal', 'fine_penalty']);
+	assert.deepEqual(saved[1], { ...exempt, customs: undefined, import_value: undefined });
+	const goods = { ...standard, treatment: 'import_goods', customs: 'suspended', attribution: 'residual', import_value: '900' } as const;
+	assert.deepEqual([purchaseLineInput(editPurchaseLine(goods)).customs, purchaseLineInput(editPurchaseLine(goods)).import_value], ['suspended', undefined]);
+	const declared = purchaseLineInput(editPurchaseLine({ ...goods, customs: 'reverse_charge', import_value: '1,200.50' }));
+	assert.deepEqual([declared.customs, declared.import_value], ['reverse_charge', '1200.50']);
+});
+
+test('Receipt quantities leave cleared goods out of a delivery', () => {
+	assert.deepEqual(receiptQuantities(['', '0', '٠٫٠٠٠٠']), []);
+	assert.deepEqual(receiptQuantities(['', '١٬٢٣٤٫٥', '0']), [{ line: 1, quantity: '1234.5' }]);
+	assert.deepEqual(receiptQuantities(['bad']), [{ line: 0, quantity: 'bad' }]);
+});
+
 import { expiryState, lotsLeft, priceRequests, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
-import { bySupplier, locName, type Suggestion } from './inventory.ts';
+import { bySupplier, changedCounts, countKey, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration, purchaseProject } from './projects.ts';
 import { classificationVersion, sameCtVersion, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
-import { byCode, cardDue, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
+import { byCode, cardDue, cardRefund, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderLabel, tenderState, tenders, valueIn } from './pos.ts';
 import { Till, deviceId, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
 import type { PosItem } from './pos.ts';
 import { customColumns, DAYS, display, EVENTS, OBJECTS, passes, pruneValues, RECORD_OF, RECORDS, RULE_FIELDS, type FieldDef } from './custom.ts';
@@ -36,6 +67,37 @@ test('merging a split purchase keeps its project and cannot combine different al
 	assert.equal(purchaseProject([inherited, override], 'B'), 'B');
 	assert.equal(purchaseProject([inherited, override], 'A'), null);
 	assert.equal(purchaseProject([inherited, override], ''), null);
+});
+
+import { facilityEventCurrency, reviewedImport } from './bank.ts';
+
+test('Direct loan payments use the selected bill currency', () => {
+	assert.equal(facilityEventCurrency('bill_paid', 'AED', 'USD'), 'USD');
+	assert.equal(facilityEventCurrency('bill_paid', 'AED', undefined), undefined);
+	assert.equal(facilityEventCurrency('documents', 'USD', 'EUR'), 'USD');
+	assert.equal(facilityEventCurrency('amended', 'AED', 'USD'), 'AED');
+});
+
+test('Stock counts send only edited bins with the quantity the counter saw', () => {
+	const a = { item_id: 'p', bin: 'A', lot: 'B|C', expected: '10', counted: null };
+	const b = { ...a, bin: 'C', lot: 'B', counted: '5' };
+	const typed = { [countKey(a)]: '', [countKey(b)]: '٨٫٢٥' };
+	assert.deepEqual(changedCounts([a, b], typed), [{ item_id: 'p', bin: 'C', lot: 'B', counted: '8.25', previous_counted: '5' }]);
+	typed[countKey(b)] = '';
+	assert.equal(changedCounts([a, b], typed)[0].counted, null);
+});
+
+test('Bank import only submits the file and mapping that were previewed', () => {
+	const mapping = { header_row: 0, date: 0, description: [1], amount: 2, date_format: 'auto', decimal_comma: false };
+	const preview = { account: 'a', content: '2026-03-01,Deposit,100.00', filename: 'bank.csv', mapping };
+	assert.equal(reviewedImport(null, preview), null);
+	assert.equal(reviewedImport(preview, structuredClone(preview)), preview);
+	for (const change of [{ decimal_comma: true }, { date_format: 'mdy' }, { header_row: 1 }, { amount: 3 }, { description: [1, 3] }]) {
+		assert.equal(reviewedImport(preview, { ...preview, mapping: { ...mapping, ...change } }), null);
+	}
+	for (const change of [{ account: 'b' }, { expected_currency: 'USD' }, { content: '' }, { filename: 'new.csv' }]) {
+		assert.equal(reviewedImport(preview, { ...preview, ...change }), null);
+	}
 });
 
 const line = (p: Partial<Line>): Line => ({
@@ -81,6 +143,40 @@ test('a blank Free Zone allocation restores the computed share and an explicit z
 
 test('new Corporate Tax returns send foreign credits only by source', () => {
 	assert.deepEqual(ctAdjustmentEntries({ foreign_tax_credit: '20000', other_addbacks: '7' }), [['other_addbacks', '7']]);
+});
+
+test('Statement totals compare exact amounts regardless of scale', () => {
+	assert.ok(equalDecimals('100.00', '100'));
+	assert.ok(equalDecimals('-0.00', '0'));
+	assert.ok(equalDecimals('-1.10', '-1.1'));
+	assert.ok(!equalDecimals('100.01', '100'));
+	assert.ok(!equalDecimals('999999999999999.99', '999999999999999.98'));
+	assert.ok(!equalDecimals(null, undefined));
+});
+
+import { journalDraft } from './journal.ts';
+
+test('Re-entered journals keep their lines but start without evidence', () => {
+	const entry = journalDraft('2026-03-05');
+	entry.lines[0] = { account: '1010', debit: '100', credit: '', dims: { office: 'Dubai' } };
+	entry.attach.push(new File(['proof'], 'a.pdf'));
+	const corrected = journalDraft('2026-03-06', entry);
+	assert.equal(corrected.date, '2026-03-06');
+	assert.deepEqual(corrected.lines[0], entry.lines[0]);
+	assert.deepEqual(corrected.attach, []);
+	assert.equal(entry.attach.length, 1);
+});
+
+import { filingDeadlines } from './types.ts';
+
+test('Excise deadlines compete with VAT and Corporate Tax on dashboard and practice cards', () => {
+	const vat = { state: 'current', due_date: '2026-04-28' };
+	const ct = { state: 'current', due_date: '2026-09-30' };
+	const excise = { state: 'overdue', due_date: '2026-02-16' };
+	const paid = { state: 'done', due_date: '2026-01-15' };
+	assert.deepEqual(filingDeadlines({ vat: [vat], ct: [ct], excise: [paid, excise] }), [excise, vat, ct]);
+	assert.deepEqual(filingDeadlines({ vat: null, ct, excise }), [excise, ct]);
+	assert.deepEqual(filingDeadlines({ vat: [paid] }), []);
 });
 
 test('Split relief excludes manual adjustments', () => {
@@ -920,6 +1016,31 @@ test('point of sale: compounded discounts, shelf prices and the cart as the invo
 	assert.equal(byCode([water, beans], 'nope'), undefined);
 });
 
+test('card refund retries replace only definitive failures', async () => {
+	const ops = {};
+	const refund = (card: string, status: 'pending' | 'approved' | 'declined' | 'failed' | 'cancelled') =>
+		cardRefund(ops, card, '50.00', async (operation) => ({ operation, status, transaction_id: card }));
+	const paid = await refund('first', 'approved');
+	const pending = await refund('second', 'pending');
+	await assert.rejects(cardRefund(ops, 'second', '50.00', async () => { throw Error('reply lost'); }));
+	const declined = await refund('second', 'declined');
+	assert.equal(declined.operation, pending.operation);
+	const failed = await refund('second', 'failed');
+	assert.notEqual(failed.operation, declined.operation);
+	const cancelled = await refund('second', 'cancelled');
+	assert.notEqual(cancelled.operation, failed.operation);
+	assert.notEqual((await refund('second', 'approved')).operation, cancelled.operation);
+	assert.equal((await refund('first', 'approved')).operation, paid.operation);
+	await cardRefund(ops, 'reloaded', '50.00', async () => ({ operation: 'held', status: 'pending', transaction_id: 'reloaded' }));
+	assert.equal((await refund('reloaded', 'approved')).operation, 'held');
+});
+
+test('receipts name each tender as it appears in the register report', () => {
+	assert.equal(tenderLabel('loyalty'), 'pos.tender.loyalty');
+	assert.equal(tenderLabel('cash'), 'pos.tender.cash');
+	assert.equal(tenderLabel('card'), 'pos.tender.card');
+});
+
 test('point of sale: tenders, change and banknotes', () => {
 	assert.deepEqual(tenderState('110.80', '', '120'), { left: '0.00', change: '9.20', error: null });
 	assert.deepEqual(tenderState('63.00', '40', '20'), { left: '3.00', change: '0.00', error: null });
@@ -1440,7 +1561,17 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(seesAll(levels({ settings: 'view' }), true), true, 'a view of settings is enough to read');
 });
 
-import { deadlineState, depositLines } from './orders.ts';
+import { deadlineState, depositLines, progressStep } from './orders.ts';
+
+test('Progress certificates leave untouched quantities alone and preview the rounded increment', () => {
+	const terms = line({ quantity: '3', unit_price: '100000', discount_percent: undefined });
+	const prior = { ordered: '3', invoiced: '2', drafted: '0' };
+	assert.equal(progressStep(prior, terms, undefined), null);
+	assert.equal(progressStep(prior, terms, ''), null);
+	assert.equal(progressStep(prior, terms, '66.6667'), null);
+	assert.deepEqual(progressStep(prior, terms, '٧٥'), { percent: '75', cents: 2500000n });
+	assert.deepEqual(progressStep({ ...prior, ordered: '1', invoiced: '0' }, { ...terms, unit_price: '1000000' }, '33.3333'), { percent: '33.3333', cents: 33330000n });
+});
 import { toInvoiceNotice } from './notices.ts';
 
 test('sales orders: deposit lines per VAT category, the deadline of delivered goods, the bell notice, page areas', () => {
@@ -2357,6 +2488,8 @@ test('the current VAT estimate and the earliest unpaid deadline can refer to dif
 	}
 	assert.equal(dashboardPeriods({ vat: [prior], ct: [] }).estimate, undefined);
 	assert.equal(dashboardPeriods({ vat: [{ ...prior, state: 'done' }, current], ct: [] }).deadline, current);
+	const excise = { ...prior, kind: 'excise' as const, due_date: '2000-01-01' };
+	assert.equal(dashboardPeriods({ vat: [prior, current], ct: [], excise: [excise] }).deadline, excise);
 });
 import { localParts } from './notify.ts';
 

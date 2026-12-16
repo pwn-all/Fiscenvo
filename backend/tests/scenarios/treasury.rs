@@ -11,6 +11,82 @@ use serde_json::json;
 use crate::support::*;
 
 #[tokio::test]
+async fn a_foreign_card_purchase_and_bank_fee_are_revalued_at_their_book_values() {
+    let Some(mut co) =
+        Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({"vat_period_months":1,"vat_first_period_start":"2026-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let a = u
+        .post(&p("bank/accounts"), json!({"name":"Euro card","kind":"card","currency":"EUR","exchange_rate":"3.9"}))
+        .await;
+    let card = a["ledger_code"].as_str().unwrap();
+    let purchase = u.post(&p("expenses"),json!({"date":"2026-11-02","supplier_name":"Hotel","description":"Paris stay",
+        "category":"travel","currency":"EUR","exchange_rate":"4.2","net_amount":"1000","vat_amount":"0","treatment":"out_of_scope"})).await;
+    u.post(
+        &p(&format!("bank/accounts/{}/import", id(&a))),
+        json!({"content":"Date,Description,Amount\n2026-11-03,Hotel,-1000.20\n"}),
+    )
+    .await;
+    let list = u.get(&p(&format!("bank/transactions?account_id={}", id(&a)))).await;
+    let link = p(&format!("bank/transactions/{}/match", id(&list["items"][0])));
+    u.post(
+        &link,
+        json!({"links":[{"kind":"expense","id":id(&purchase)}],"difference":{"account":"7100","amount":"0.20"}}),
+    )
+    .await;
+    let before = check_books(u, &base, "2026-11-30", "card and fee", Expect::default()).await;
+    assert_eq!(before.get(card), dec("-4200.78"));
+    let run = u.post(&p("ledger/fx-revaluations"), json!({"date":"2026-11-30","rates":{"EUR":"4.1"}})).await;
+    assert_eq!(d(&run["effect"]["EUR"]), dec("99.96"));
+    let closed = check_books(u, &base, "2026-11-30", "card at closing rate", Expect::default()).await;
+    assert_eq!(closed.get(card), dec("-4100.82"));
+    assert_eq!(closed.get("7100"), dec("0.78"));
+    let back = check_books(u, &base, "2026-12-01", "reversal", Expect::default()).await;
+    assert_eq!(back.get(card), before.get(card));
+    check_vat(u, &base, "2026-11-01", "2026-11-30", "card").await;
+}
+
+#[tokio::test]
+async fn a_small_exempt_bank_share_keeps_its_sign() {
+    let Some(mut co) =
+        Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({"vat_period_months":1,"vat_first_period_start":"2026-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let a = u.post(&p("bank/accounts"), json!({"name":"Rupees","currency":"INR","exchange_rate":"0.0441"})).await;
+    let mut splits = vec![json!({"account":"4100","amount":"1000.12","vat":"out_of_scope"}); 6];
+    splits.push(json!({"account":"4150","amount":"0.20","vat":"exempt"}));
+    u.post(
+        &p(&format!("bank/accounts/{}/entries", id(&a))),
+        json!({"date":"2026-11-01","amount":"6000.92","description":"Settlement and interest","lines":splits}),
+    )
+    .await;
+    let tb = check_books(u, &base, "2026-11-30", "INR settlement", Expect::default()).await;
+    assert_eq!(tb.get("1010"), dec("264.64"));
+    assert_eq!(tb.get("4150"), dec("-0.01"));
+    assert_eq!(tb.get("4100"), dec("-264.63"));
+    let filing = check_vat(u, &base, "2026-11-01", "2026-11-30", "interest").await;
+    assert_eq!(vat_box(&filing, "5").0, dec("0.01"));
+}
+
+#[tokio::test]
 async fn treasury_month_reconciles_to_the_books() {
     let Some(mut co) =
         Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await

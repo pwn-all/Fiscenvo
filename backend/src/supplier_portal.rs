@@ -135,7 +135,7 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
             .iter()
             .map(|l| {
                 json!({ "description": l.description, "quantity": l.quantity, "unit_code": l.unit_code,
-                             "unit_price": l.unit_price, "tax_category": l.tax_category })
+                             "unit_price": l.unit_price, "tax_category": i.supplier_category(l) })
             })
             .collect();
         orders.push(json!({

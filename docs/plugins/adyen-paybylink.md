@@ -142,4 +142,4 @@ Adyen account and credentials.
 - A *REFUND_FAILED* after the refund was recorded is not reversed in Fiscenvo; Adyen keeps payment link
   details for three months.
 - A link that Fiscenvo replaces (new link, or the amount due changed) is not expired at Adyen; Fiscenvo
-  keeps checking it for a day. Expire it in the Customer Area if needed.
+  keeps checking it until the provider reports a final status. Expire it in the Customer Area if needed.

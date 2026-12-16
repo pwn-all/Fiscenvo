@@ -31,6 +31,8 @@ the order is billed (turned into a purchase).
   PDF (`{number}.pdf`, the same renderer as invoices, without our bank details), the company as sender name
   and its email as reply-to. Orders can also be marked as sent when they went out another way.
 - **Receiving goods** (full or partial; a quantity can never exceed what is outstanding):
+  - enter at least one nonzero quantity, or explicitly request all outstanding goods with `receive_all: true`.
+    A cleared form records nothing. Tracked lots and serials still need individual lines.
   - stock-tracked catalogue items get a stock receipt at the order price in AED, at the order's
     delivery location (`location_id`, "Deliver to"), unless the receipt names another; without one,
     at the receiver's default location ([ITEMS.md](ITEMS.md#locations)); each received line can name
@@ -56,6 +58,9 @@ the order is billed (turned into a purchase).
     Regulation Art. 61). For foreign-currency reverse charge, Fiscenvo keeps 5% of the net to
     four decimals until conversion and rounds the AED tax per line, including purchases from a
     bank statement and [expense claims](EXPENSE-CLAIMS.md#imported-services-and-goods).
+  - a foreign supplier's standard-rated line (`S`) is shown as reverse charge (`AE`). The editor, approval
+    threshold, PDF, email and portal use only VAT owed to the supplier. The buyer self-assesses 5% on the
+    purchase (VAT Decree-Law Art. 48(1)).
   - for a foreign supplier's S and AE lines, catalogue goods default to imports declared to UAE Customs (box 6).
     Services and non-catalogue lines default to box 3. Confirm each taxable line's customs treatment on conversion.
     Use `not_declared` for goods outside the declaration. Declared goods accept the [import value](TAX-FILING.md#imported-goods)
@@ -66,11 +71,14 @@ the order is billed (turned into a purchase).
     `allow_duplicate: true` after the user confirmed it;
   - the purchase and the billed mark are saved together (also when a supplier e-invoice bills the order):
     a second bill at the same moment gets `409 purchase_order_changed` and records nothing;
-  - the stock receipts are linked to the purchase: on the purchase's date its cost of the received goods
-    clears what the receipts left owed (Dr 2000 / Cr 5000), so stock is not paid for twice and the
-    receipts' own period never changes ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). Each bill clears the
-    receipts no bill cleared yet; goods that arrive after a bill billed them ahead are cleared by that bill;
-  - when the purchase waits for approval, the receipts are linked once it is approved.
+  - on each order line, delivery and bill quantities match in recording order. The stock links are saved in
+    the same transaction as the bill or receipt, including a bill received before delivery. Only the matched
+    units clear the receipt liability, once both documents have reached the books. An invoice awaiting approval
+    reserves its units and leaves the goods owed until approval ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)).
+    Each stock allocation credits the matching purchase line's account and dimensions. For a service of AED 100
+    followed by goods of AED 1,000, receiving and billing all the goods leaves AED 100 in service expense.
+    A bill received ahead of the goods reserves their order cost until delivery. Closing a short delivery
+    releases the unused amount for other receipts or landed costs. Earlier whole-receipt links stay as posted.
 - **Incoming e-invoices:** when a supplier e-invoice matches an open order, the conversion offers to bill
   that order (an invoice only: a supplier credit note bills no order, `422 purchase_order_id: invalid`). A match needs the same supplier (TRN, else name), the same currency, and a net amount within
   1% (at least 1.00) of what is still billable on it (received and not billed, or ordered and not billed when
@@ -214,7 +222,7 @@ or folder resets the read position. Each message and its read position are saved
 | POST | `/api/companies/:cid/purchase-orders/:id/email` | accountant | `{ to?, cc?, message? }`; draft → sent |
 | GET | `/api/companies/:cid/purchase-orders/:id/pdf` | viewer | `application/pdf` copy of the order |
 | POST | `/api/companies/:cid/purchase-orders/:id/mark-sent` | accountant | Draft → sent without email |
-| POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
+| POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity, lots? }], receive_all?, location_id? }`. Send positive lines or `receive_all: true` alone. Empty or all-zero quantities return `422 lines: required`. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
 | POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, supply_date?, permit_no?, customs?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price?, customs?, import_value? }] }` → `{ purchase_order, expense }` |
 | POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | An order whose rest will not come (partly billed, or billed in full with goods still to arrive): billed, `closed_at` set, receives no more |
 | POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at }`: releases a bill held by matching |
@@ -245,6 +253,12 @@ single line sent is stored as the header: one-line purchases post and report exa
 - **Receipt scans.** For reverse charge, the suggested purchase keeps the full price paid to the
   supplier and calculates 5% separately. Confirm the treatment and, for goods, the customs status.
   The recoverable VAT preview rounds the tax on each line in AED before applying the recovery share.
+- **Edits.** Editing the document preserves each line's VAT use, customs treatment, project, employee-benefit
+  evidence and Corporate Tax selection. To repeat a decision explicitly, apply the first line's VAT use or Corporate
+  Tax selection to all lines. VAT Decree-Law 8/2017 Art. 54 and Executive Regulation Arts. 53 and 55 distinguish
+  recoverable uses and blocked input tax. Corporate Tax Decree-Law 47/2022 Arts. 32–33 cover restricted
+  entertainment and non-deductible amounts.
+
 - **VAT return:** each line in its own box (9, 3 and 10, 6, margin goods), the boxes computed line by line
   (RD Appendix 8; Decree-Law Art. 55); checks such as `expense_vat_mismatch` look at each line.
 - **Ledger:** each line's cost on its account, input VAT (1300) and self-assessed VAT (2100) of every line;
@@ -307,13 +321,16 @@ recorded on it settle it, past its due date too (`overdue` on output); a date pa
   same record on both documents (no money moves for a credit note: its own entry already reduced 2000; an
   advance's share moves from 1450 to 2000). The rest of a larger credit stays available. Removing either record
   (`DELETE /expenses/:id/payments/:pid`) takes back both; payments a bank line or a batch recorded (`by`) are undone
-  there.
+  there. While linked, both documents keep their supplier, document numbers and exchange rates. To correct
+  a rate, remove and reapply the credit so both records and the realised exchange difference agree
+  (IAS 21.28).
 - **Self-billed credit notes** (Executive Regulation Art. 59(9)): one raised for a bill still owed is applied to it
   in the same transaction, so only the rest is paid, whenever and however the bill is paid.
 - A bill with payments or credit applied (an advance once applied) is neither reversed nor deleted
   (`409 bill_has_payments`), nor turned into a purchase paid when bought, given another currency or made another
   kind of document (`422 due_date | currency | category: has_payments`), nor cut below what was paid
-  (`422 net_amount: below_paid`).
+  (`422 net_amount: below_paid`). Deletion checks the current version and payments under the bill's row
+  lock so a payment recorded during deletion remains in the books (FTA checklist 2.20).
 - A bill or credit note a payment batch not paid yet holds takes no payment or credit beside it
   (`409 in_payment_batch`): the batch pays what it froze. A self-billed credit note for such a bill stays open.
 - A bank line matched to several bills without amounts pays each what is left of it (the line must equal their
@@ -387,7 +404,9 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
   - Imported expense rows follow the same rule as one entered by hand (no email per row).
   - A VAT or CT return warns with `expense_pending_approval` when pending expenses are dated in its period.
 - **Re-review:** an expense goes back to pending when it is edited by someone whose change would need
-  approval. A rejected expense is resubmitted this way.
+  approval. A rejected expense is resubmitted this way. An edit requiring fresh approval leaves a settled
+  purchase in the books and returns `409 bill_has_payments` or `409 reconciled`. Undo the settlement or
+  reset the match before resubmitting. A bank line cannot pay a purchase awaiting approval.
 - **Locked periods:** approval is refused for an expense dated in a filed (locked) period. Change its date
   first.
 - **Emails:** approvers get an email when an expense is submitted. The submitter gets one when it is

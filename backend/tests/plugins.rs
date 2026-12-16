@@ -867,6 +867,30 @@ async fn each_payment_link_is_checked_with_its_own_provider() {
     let path = format!("{base}/invoices/{inv}/payment-link");
     w.owner.ok("POST", &path, Some(json!({ "provider": a }))).await;
     w.owner.ok("POST", &path, Some(json!({ "provider": b }))).await;
+    // A direct payment link can still be payable several days after it was replaced.
+    async fn age_links(
+        axum::extract::State(st): axum::extract::State<AppState>,
+        ctx: CompanyCtx,
+    ) -> Result<axum::Json<Value>, AppError> {
+        for mut s in fiscenvo::invoices::load_all(&st, &ctx).await? {
+            let Some(link) = &mut s.doc.online_payment else { continue };
+            for r in &mut link.retired {
+                r.at = fiscenvo::rfc3339(time::OffsetDateTime::now_utc() - time::Duration::days(2));
+            }
+            link.last_checked_at = None;
+            fiscenvo::invoices::save(&st, &ctx, &mut s).await?;
+        }
+        Ok(axum::Json(json!({})))
+    }
+    let mut clock = w.owner.clone();
+    clock.app = Router::new()
+        .route("/api/companies/{cid}/links-age-test", post(age_links))
+        .route_layer(axum::middleware::from_fn_with_state(w.state.clone(), fiscenvo::auth::require_session))
+        .with_state(w.state.clone());
+    clock.ok("POST", &format!("{base}/links-age-test"), None).await;
+    let still_live = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(still_live["online_payment"]["retired"][0]["link_id"], "L-1");
+    clock.ok("POST", &format!("{base}/links-age-test"), None).await;
     // B cannot read A's link (here: it lost its site); A's link is still checked through A.
     let grant = |install: &str, granted: &[&str]| {
         (format!("{base}/plugins/{install}/permissions"), json!({ "granted": granted }))
@@ -890,6 +914,58 @@ async fn each_payment_link_is_checked_with_its_own_provider() {
     w.owner.ok("PUT", &format!("{base}/plugins/{a}/enabled"), Some(json!({ "enabled": false }))).await;
     let replaced = w.owner.ok("POST", &path, Some(json!({ "provider": b }))).await;
     assert_eq!(replaced["online_payment"]["url"], "https://pay.probe.test/l/L-4");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn online_payments_and_refunds_use_their_settlement_rates() {
+    let Some(mut w) = world(|cfg| {
+        cfg.fx.provider = Some("openexchangerates".into());
+        cfg.fx.api_key = Some("fixture".into());
+    })
+    .await
+    else {
+        return;
+    };
+    let base = w.base.clone();
+    let granted = ["ui.extend", "payments.provider", "payments.refund", "net:pay.probe.test"];
+    let mut m = probe("1.0.0", &granted[1..]);
+    m["provides"]["payment"]["currencies"] = json!(["EUR"]);
+    let id = w.install(&m, PROBE, &TRUSTED, &granted).await;
+    let customer = w.customer().await;
+    let day = fiscenvo::invoices::today();
+    let receipt_day = day - time::Duration::days(1);
+    sqlx::query(
+        "INSERT INTO fx_rates (provider, date, base, currency, rate)
+                 VALUES ($1, $2, 'EUR', 'AED', 4.1), ($1, $3, 'EUR', 'AED', 4.2)",
+    )
+    .bind(format!("openexchangerates:{}", w.cid))
+    .bind(receipt_day)
+    .bind(day)
+    .execute(&w.db)
+    .await
+    .unwrap();
+    let doc = json!({ "kind":"invoice", "customer_id":customer, "issue_date":receipt_day.to_string(),
+        "currency":"EUR", "exchange_rate":"4", "payment_means":"30", "transaction_flags":"00000000",
+        "lines":[{"description":"Consulting","item_type":"S","quantity":"1","unit_code":"C62",
+                  "unit_price":"100","tax_category":"S"}] });
+    let draft = w.owner.ok("POST", &format!("{base}/invoices"), Some(doc)).await;
+    let invoice = format!("{base}/invoices/{}", draft["id"].as_str().unwrap());
+    w.owner.ok("POST", &format!("{invoice}/issue"), None).await;
+    w.owner.ok("POST", &format!("{invoice}/payment-link"), Some(json!({"provider":id}))).await;
+    *w.fake.date.lock().unwrap() = receipt_day.to_string();
+    w.fake.paid.store(true, Ordering::SeqCst);
+    let paid = w.owner.ok("GET", &invoice, None).await;
+    assert_eq!(paid["payments"][0]["rate"], "4.1");
+    assert_eq!(paid["totals"]["tax_inclusive_aed"], "420.00");
+    let credit = w.owner.ok("POST", &format!("{invoice}/credit-note"), None).await;
+    let cn = format!("{base}/invoices/{}", credit["id"].as_str().unwrap());
+    w.owner.ok("POST", &format!("{cn}/issue"), None).await;
+    let refund = json!({"payment_id": paid["payments"][0]["id"], "amount":"105"});
+    let done = w.owner.ok("POST", &format!("{cn}/refunds"), Some(refund)).await;
+    assert_eq!(done["payments"][0]["rate"], "4.2");
+    let tb = w.owner.ok("GET", &format!("{base}/ledger/reports/trial-balance"), None).await;
+    let fx = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "7300").unwrap();
+    assert_eq!(fx["debit"], "10.50");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1055,6 +1131,7 @@ async fn age_refunds(
         for r in &mut s.doc.online_refunds {
             let at = time::OffsetDateTime::parse(&r.created_at, &time::format_description::well_known::Rfc3339);
             r.created_at = fiscenvo::rfc3339(at.unwrap() - time::Duration::days(2));
+            r.reference = None; // The provider never returned a refund reference.
         }
         fiscenvo::invoices::save(&st, &ctx, &mut s).await?;
     }
@@ -1105,6 +1182,9 @@ async fn a_refund_left_pending_is_closed_by_an_admin() {
         .route_layer(axum::middleware::from_fn_with_state(w.state.clone(), fiscenvo::auth::require_session))
         .with_state(w.state.clone());
     clock.ok("POST", &format!("{base}/refunds-age-test"), None).await;
+    let before = w.fake.refunds.lock().unwrap().len();
+    w.owner.ok("GET", &format!("{base}/invoices/{cn}"), None).await;
+    assert_eq!(w.fake.refunds.lock().unwrap().len(), before, "no reference to poll");
     let today = fiscenvo::invoices::today();
     let day = |n: i64| (today + time::Duration::days(n)).to_string();
     let marked = |reference: &str, date: String, note: &str| json!({ "outcome": "refunded", "reference": reference, "date": date, "note": note });
@@ -1263,6 +1343,16 @@ async fn an_on_demand_provider_opens_a_session_per_click_for_what_is_due() {
     .await
     .unwrap();
     assert_eq!(changed, (1, 0), "a customer's click writes and emails nothing");
+
+    // A provider with money captured but still open must finish reconciliation before a new session.
+    *w.fake.report.lock().unwrap() = json!({"status":"partially_captured","amount":"400.00"});
+    let (status, err) = public(&w.app, "POST", &api, &ip, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("payment_error")));
+    assert_eq!(w.fake.links.lock().unwrap().len(), 1);
+    let held = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(held["online_payment"]["link_id"], "L-1");
+    assert!(held["online_payment"]["last_error"].is_string());
+    *w.fake.report.lock().unwrap() = Value::Null;
 
     // --- The amount due changed: the next clicks make one new session between them --------------------
     let pay = json!({ "date": "2026-12-02", "amount": "50", "method": "10" });

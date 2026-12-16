@@ -25,6 +25,7 @@ export const en = {
 	'va.closing_note': 'The bank is closing it. Refresh to see whether it is done.',
 	'va.rejected_note': 'The bank refused it ({reason}).',
 	'va.no_iban': 'The bank sent no valid IBAN, so none is printed.',
+	'va.sandbox_disconnected': 'This test account is disconnected. New invoices and statements omit its IBAN. Reconnect the sandbox to close the test account.',
 	'va.printed': 'Printed as the payment details on this customer’s invoices and statements.',
 	'va.number': 'Number {number}',
 	'va.via': 'Into {account} · {bank}',
@@ -43,6 +44,7 @@ export const en = {
 	'err.virtual_account_exists': 'This customer already has a virtual account.',
 	'err.virtual_account_pending': 'The bank has not opened it yet: refresh first.',
 	'err.virtual_account_open': 'This customer has a virtual account at the bank: close it before deleting the customer.',
+	'err.virtual_statement_incomplete': 'The bank returned an incomplete statement. Try a shorter period or check the data with the bank.',
 	'err.virtual_account_changed': 'The virtual account changed meanwhile: reload the page and try again.',
 	'bank.reason.virtual_account': 'paid into its virtual account'
 };
@@ -72,6 +74,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'va.closing_note': 'يقوم البنك بإغلاقها. قم بالتحديث لمعرفة ما إذا كان قد تم إغلاقها أم لا.',
 	'va.rejected_note': 'رفض البنك ذلك ({reason}).',
 	'va.no_iban': 'لم يرسل البنك رقم IBAN صالحًا، لذا لم تتم طباعة أي رقم.',
+	'va.sandbox_disconnected': 'This test account is disconnected. New invoices and statements omit its IBAN. Reconnect the sandbox to close the test account.',
 	'va.printed': 'تُطبع كبيانات الدفع على فواتير هذا العميل وكشوف حساباته.',
 	'va.number': 'رقم {number}',
 	'va.via': 'في {account} · {bank}',
@@ -90,6 +93,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.virtual_account_exists': 'هذا العميل لديه حساب افتراضي بالفعل.',
 	'err.virtual_account_pending': 'لم يقم البنك بفتحها بعد: قم بالتحديث أولاً.',
 	'err.virtual_account_open': 'هذا العميل لديه حساب افتراضي في البنك: قم بإغلاقه قبل حذف العميل.',
+	'err.virtual_statement_incomplete': 'The bank returned an incomplete statement. Try a shorter period or check the data with the bank.',
 	'err.virtual_account_changed': 'تم تغيير الحساب الافتراضي في هذه الأثناء: أعد تحميل الصفحة وحاول مرة أخرى.',
 	'bank.reason.virtual_account': 'مدفوعة في حسابها الافتراضي'
 };

@@ -609,23 +609,17 @@ fn treatment_of(cat: Option<&str>, p: &Parsed) -> &'static str {
     }
 }
 
-/// The purchase lines of a received e-invoice: one for each of its lines and document-level allowances and charges,
-/// in the treatment of its VAT category (all in `treatment` when one is given). The supplier's VAT of each category is
-/// shared out over its lines by net, the last taking the rounding; a reverse-charge line carries the recipient's VAT
-/// at its rate (5% when none or 0% is stated) on its net, which the supplier does not show (Decree-Law Art. 48(1)).
-fn purchase_lines(
-    p: &Parsed,
-    treatment: Option<&str>,
-    category: Option<&str>,
-    recoverable_percent: Option<Decimal>,
-) -> Vec<expenses::PurchaseLine> {
-    struct Part {
-        description: String,
-        net: Decimal,
-        cat: Option<String>,
-        percent: Option<Decimal>,
-        rounding: bool,
-    }
+struct Part {
+    description: String,
+    net: Decimal,
+    cat: Option<String>,
+    percent: Option<Decimal>,
+    rounding: bool,
+}
+
+/// Return each source line's purchase position as well. A long invoice may
+/// combine several lines into the same group for VAT and accounting.
+fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
     let mut parts: Vec<Part> = p
         .lines
         .iter()
@@ -658,17 +652,40 @@ fn purchase_lines(
             rounding: true,
         });
     }
-    // shortcut: past the purchase line limit, lines of one category and rate are summed; upgrade if suppliers send more.
-    if parts.len() > expenses::MAX_LINES {
-        let mut summed: Vec<Part> = Vec::new();
-        for x in parts {
-            match summed.iter_mut().find(|s| s.cat == x.cat && s.percent == x.percent && s.rounding == x.rounding) {
-                Some(s) => s.net += x.net,
-                None => summed.push(Part { description: format!("{} …", x.description), ..x }),
-            }
-        }
-        parts = summed;
+    if parts.len() <= expenses::MAX_LINES {
+        return (parts, (0..p.lines.len()).collect());
     }
+    let mut summed: Vec<Part> = Vec::new();
+    let mut positions = Vec::with_capacity(p.lines.len());
+    for x in parts {
+        let i = match summed.iter().position(|s| s.cat == x.cat && s.percent == x.percent && s.rounding == x.rounding) {
+            Some(i) => {
+                summed[i].net += x.net;
+                i
+            }
+            None => {
+                summed.push(Part { description: format!("{} …", x.description), ..x });
+                summed.len() - 1
+            }
+        };
+        if positions.len() < p.lines.len() {
+            positions.push(i);
+        }
+    }
+    (summed, positions)
+}
+
+/// The purchase lines of a received e-invoice: one for each of its lines and document-level allowances and charges,
+/// in the treatment of its VAT category (all in `treatment` when one is given). The supplier's VAT of each category is
+/// shared out over its lines by net, the last taking the rounding; a reverse-charge line carries the recipient's VAT
+/// at its rate (5% when none or 0% is stated) on its net, which the supplier does not show (Decree-Law Art. 48(1)).
+fn purchase_lines(
+    p: &Parsed,
+    treatment: Option<&str>,
+    category: Option<&str>,
+    recoverable_percent: Option<Decimal>,
+) -> Vec<expenses::PurchaseLine> {
+    let (parts, _) = purchase_parts(p);
     let mut vat = vec![Decimal::ZERO; parts.len()];
     let groups: std::collections::BTreeSet<(Option<String>, Option<Decimal>)> =
         parts.iter().map(|x| (x.cat.clone(), x.percent.map(|d| d.normalize()))).collect();
@@ -1513,7 +1530,12 @@ async fn convert(
                     (l.order_line.clone(), i.map(|i| i.id), l.description.clone(), l.quantity, l.unit_price, l.net)
                 })
                 .collect();
-            Some((crate::purchasing::map_lines(&po.doc, &lines), crate::purchasing::settings(st, ctx).await?.matching))
+            let (mut bill, unordered) = crate::purchasing::map_lines(&po.doc, &lines);
+            let (_, positions) = purchase_parts(p);
+            for b in &mut bill {
+                b.purchase_line = b.purchase_line.map(|i| positions[i]);
+            }
+            Some(((bill, unordered), crate::purchasing::settings(st, ctx).await?.matching))
         }
         None => None,
     };
@@ -1579,7 +1601,7 @@ async fn convert(
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;
     if let Some(po) = &po {
-        crate::purchasing::billed(st, ctx, po, &expense, held).await?;
+        crate::purchasing::billed(st, ctx, po, &expense, held).await;
     }
     let overridden = confirm.map(|_| blocked).filter(|b| !b.is_empty());
     let details =

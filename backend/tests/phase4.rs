@@ -406,8 +406,7 @@ async fn payments_and_agent() {
         (Some("paid"), Some("pi_3"))
     );
     assert_eq!(stripe.lock().unwrap().links, 3, "no second link was created");
-    // Made at Stripe, its answer lost and not in Stripe's list yet: asked again with the same key, Stripe
-    // answers with that refund instead of making a second one.
+    // A lost answer and an incomplete list must never turn a read into another refund request.
     let receipt3 = inv3["payments"][0]["id"].as_str().unwrap().to_string();
     let cn3 = ceo.ok("POST", &format!("{base}/invoices/{inv3_id}/credit-note"), None).await["id"]
         .as_str()
@@ -422,7 +421,19 @@ async fn payments_and_agent() {
         .ok("POST", &format!("{base}/invoices/{cn3}/refunds"), Some(json!({ "payment_id": receipt3, "amount": "100" })))
         .await;
     assert_eq!(out["online_refunds"][0]["status"], "pending");
+    let posts = || stripe.lock().unwrap().requests.iter().filter(|r| r.0 == "/v1/refunds").count();
+    let before = posts();
     let cn = ceo.ok("GET", &format!("{base}/invoices/{cn3}"), None).await;
+    assert_eq!(posts(), before, "polling cannot initiate a payment");
+    assert_eq!(cn["online_refunds"][0]["status"], "pending");
+    stripe.lock().unwrap().refunds.last_mut().unwrap()["unlisted"] = json!(false);
+    let cn = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices/{cn3}/refunds"),
+            Some(json!({ "refund_id": out["online_refunds"][0]["id"] })),
+        )
+        .await;
     assert_eq!(cn["payments"][0]["amount"], "100.00", "{cn}");
     let made: Vec<Value> =
         stripe.lock().unwrap().refunds.iter().filter(|r| r["payment_intent"] == "pi_3").cloned().collect();
@@ -793,6 +804,71 @@ async fn stripe_on_demand_sessions_and_overpayments() {
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance"), None).await;
     let receivables = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1100").cloned();
     assert!(receivables.is_none_or(|r| r["debit"] == r["credit"]), "{tb}");
+
+    // A card session opened before a cheque arrived. Give the excess back to the card, then the
+    // cheque bounces. The returned money cannot count towards the sale a second time.
+    let inv4 = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
+    let path = format!("{base}/invoices/{inv4}");
+    let link = ceo.ok("POST", &format!("{path}/payment-link"), None).await["online_payment"]["url"]
+        .as_str()
+        .unwrap()
+        .replace("https://books.test/pay/", "/api/pay/");
+    customer_side.ok("POST", &link, None).await;
+    {
+        let mut st = stripe.lock().unwrap();
+        let card = st.sessions.last_mut().unwrap();
+        card["status"] = json!("complete");
+        card["payment_status"] = json!("paid");
+        card["payment_intent"] = json!("pi_cheque");
+    }
+    let cheque = json!({ "direction": "in", "number": "000301", "bank": "RAKBANK", "contact_id": customer["id"],
+        "amount": "1050", "date": "2026-12-05", "cheque_date": "2026-12-06", "links": [{ "id": inv4 }] });
+    let ch = ceo.ok("POST", &format!("{base}/cheques"), Some(cheque)).await;
+    let over = ceo.ok("GET", &path, None).await;
+    assert_eq!(over["overpaid"], "1050.00");
+    let receipt = over["payments"].as_array().unwrap().iter().find(|p| p["online"] == true).unwrap();
+    let refund = json!({ "payment_id": receipt["id"], "amount": "1050" });
+    let done = ceo.ok("POST", &format!("{path}/refunds"), Some(refund)).await;
+    assert_eq!(done["overpaid"], "0.00");
+    ceo.ok(
+        "POST",
+        &format!("{base}/cheques/{}/bounce", ch["id"].as_str().unwrap()),
+        Some(json!({"date":fiscenvo::invoices::today().to_string()})),
+    )
+    .await;
+    let reopened = ceo.ok("GET", &path, None).await;
+    assert_eq!(reopened["totals"]["due"], "1050.00");
+    assert_eq!(reopened["totals"]["paid"], "0.00");
+    assert_eq!(reopened["payment_status"], "unpaid");
+    let partial = ceo
+        .ok(
+            "POST",
+            &format!("{path}/payments"),
+            Some(json!({
+                "date": fiscenvo::invoices::today().to_string(), "method":"30", "amount":"450"
+            })),
+        )
+        .await;
+    assert_eq!(partial["totals"]["due"], "600.00");
+    let pid = partial["payments"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap();
+    let print = format!("{path}/payments/{pid}/voucher?format=json");
+    let proof = ceo.ok("GET", &print, None).await;
+    assert_eq!(proof["documents"][0]["balance"], "600.00");
+    let paid = ceo
+        .ok(
+            "POST",
+            &format!("{path}/payments"),
+            Some(json!({
+                "date": fiscenvo::invoices::today().to_string(), "method":"30", "amount":"600"
+            })),
+        )
+        .await;
+    assert_eq!(paid["payment_status"], "paid");
+    assert_eq!(paid["overpaid"], "0.00");
+
+    let copy = ceo.ok("GET", &print, None).await;
+    assert_eq!(copy["number"], proof["number"]);
+    assert_eq!(copy["documents"], proof["documents"]);
 
     // --- Switching Stripe off deletes the pay page's grant: its links answer 404 ---------------------------
     ceo.ok("PUT", &format!("{base}/payment-settings"), Some(json!({ "provider": "none" }))).await;

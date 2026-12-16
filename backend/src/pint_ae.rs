@@ -1025,7 +1025,11 @@ pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppR
         x.close("cac:Delivery");
     }
     x.open("cac:PaymentMeans");
-    x.leaf("cbc:PaymentMeansCode", &input.payment_means);
+    if let Some(text) = &doc.payment_means_text {
+        x.leaf_attr("cbc:PaymentMeansCode", &[("name", text)], &input.payment_means);
+    } else {
+        x.leaf("cbc:PaymentMeansCode", &input.payment_means);
+    }
     // The account a credit transfer pays: ours, where the buyer pays and where a supplier pays a self-billed credit
     // note back; the supplier's on a self-billed invoice, which we pay. 42 stays for documents issued before the UAE
     // list (their XML does not change).

@@ -22,6 +22,7 @@
 		type VatRecoverySettings
 	} from '#lib/types.ts';
 	import { purchaseProject, type ProjectList } from '#lib/projects.ts';
+	import { editPurchaseLine, purchaseLineInput } from '#lib/purchasing.ts';
 	import type { BankOverview } from '#lib/bank.ts';
 	import { fitsBill, type Supplier } from '#lib/suppliers.ts';
 	import Field from './Field.svelte';
@@ -42,6 +43,7 @@
 		expense = null,
 		aiEnabled = false,
 		prefill,
+		bankKind,
 		save,
 		onsaved,
 		oncancel,
@@ -54,6 +56,7 @@
 		aiEnabled?: boolean;
 		/** Values to start from (e.g. an AI-parsed document); highlighted as AI-filled. */
 		prefill?: Partial<ExpenseInput>;
+		bankKind?: import('#lib/bank.ts').BankAccount['kind'];
 		/** Custom persistence (document inbox converts instead of creating); hides the scan and attachment UI. */
 		save?: (body: ExpenseInput) => Promise<Expense>;
 		onsaved: (e: Expense) => void;
@@ -142,7 +145,7 @@
 		vat_later: !!expense?.vat_date,
 		vat_date: expense?.vat_date ?? '',
 		account: expense?.account ?? '',
-		payment_method: expense?.payment_method ?? '',
+		payment_method: expense?.payment_method ?? (bankKind === 'cash' ? 'cash' : bankKind === 'card' ? 'credit_card' : ''),
 		paid_account: expense?.paid_account ?? '',
 		intended_payment_method: expense?.intended_payment_method ?? '',
 		paid_in_cash: expense?.paid_in_cash ?? false,
@@ -156,41 +159,12 @@
 	});
 	let more = $state(initialMore());
 	// Lines of one supplier document (B001): each with its own category, VAT treatment, amounts and account.
-	type LineForm = {
-		key: number;
-		description: string;
-		category: string;
-		treatment: string;
-		customs: string;
-		import_value: string;
-		net_amount: string;
-		vat_amount: string;
-		recoverable_percent: string;
-		account: string;
-		project_id: string;
-		attribution: string;
-		deductibility: string;
-		employee_benefit: PurchaseLine['employee_benefit'];
-		dims: Record<string, string>;
-	};
 	let lineKey = 0;
-	const lineForm = (l?: Partial<PurchaseLine>): LineForm => ({
+	const lineForm = (line?: Partial<PurchaseLine>) => ({
 		key: ++lineKey,
-		description: l?.description ?? '',
-		category: l?.category ?? 'other',
-		treatment: l?.treatment ?? 'standard',
-		customs: l?.customs ?? 'reverse_charge',
-		import_value: l?.import_value ?? '',
-		net_amount: l?.net_amount ?? '',
-		vat_amount: l?.vat_amount ?? '',
-		recoverable_percent: l?.recoverable_percent ?? (BLOCKED_CATEGORIES.includes(l?.category as never) ? '0' : '100'),
-		account: l?.account ?? '',
-		project_id: l?.project_id ?? '',
-		attribution: l?.attribution ?? x.attribution,
-		deductibility: l?.deductibility ?? '',
-		employee_benefit: l?.employee_benefit,
-		dims: { ...(l?.dims ?? {}) }
+		...editPurchaseLine({ ...line, attribution: line?.attribution ?? (x.attribution as PurchaseLine['attribution']) })
 	});
+	type LineForm = ReturnType<typeof lineForm>;
 	// svelte-ignore state_referenced_locally
 	const startLines = expense?.lines ?? prefill?.lines ?? [];
 	let lines = $state<LineForm[]>(startLines.map(lineForm));
@@ -207,6 +181,7 @@
 				vat_amount: x.vat_amount,
 				recoverable_percent: x.recoverable_percent,
 				account: more.account || null,
+				attribution: x.attribution as PurchaseLine['attribution'],
 				deductibility: more.deductibility,
 				employee_benefit: benefit,
 				dims: more.dims
@@ -221,18 +196,18 @@
 		more.project_id = mergedProject;
 		const l = lines[0];
 		if (l) {
-			more.deductibility = l.deductibility;
-			benefit = { exception: 'none', ...l.employee_benefit };
 			Object.assign(x, {
 				attribution: l.attribution,
 				category: l.category,
 				treatment: l.treatment,
 				customs: l.customs ?? 'reverse_charge',
 				import_value: '',
-				net_amount: sumAmounts(lines.map((m) => m.net_amount)),
-				vat_amount: sumPurchaseVat(lines.map((m) => m.vat_amount)),
+				net_amount: lineNet,
+				vat_amount: lineVat,
 				recoverable_percent: l.recoverable_percent
 			});
+			Object.assign(more, { account: l.account, deductibility: l.deductibility, dims: l.dims });
+			benefit = { ...l.benefit };
 		}
 		split = false;
 	}
@@ -499,7 +474,7 @@
 			if (l.treatment === 'import_goods' && l.customs !== 'suspended' && l.import_value) out[`lines.${i}.import_value`] = isDecimal(decimalInput(l.import_value), 2, true) ? null : 'invalid_decimal';
 			out[`lines.${i}.net_amount`] = isDecimal(decimalInput(l.net_amount), 2, true) ? null : 'invalid_decimal';
 			out[`lines.${i}.vat_amount`] = !l.vat_amount.trim() || isDecimal(decimalInput(l.vat_amount), purchaseVatDp(x.currency, l.treatment, l.customs), true) ? null : 'invalid_decimal';
-			out[`lines.${i}.recoverable_percent`] = recoveryPercent(l.recoverable_percent, more.payment_method, more.doc === 'credit_note') ? null : 'out_of_range';
+			out[`lines.${i}.recoverable_percent`] = recoveryPercent(decimalInput(l.recoverable_percent), more.payment_method, more.doc === 'credit_note') ? null : 'out_of_range';
 		});
 		if (Number(lineNet) < 0) out.lines = 'out_of_range';
 		return out;
@@ -523,24 +498,7 @@
 			vat_amount: split ? lineVat : x.vat_amount.trim() || '0',
 			treatment: (split ? lines[0].treatment : x.treatment) as ExpenseInput['treatment'],
 			recoverable_percent: (split ? lines[0].recoverable_percent : x.recoverable_percent).trim(),
-			lines: split
-				? lines.map((l) => ({
-						description: l.description.trim(),
-						category: l.category as PurchaseLine['category'],
-						treatment: l.treatment as PurchaseLine['treatment'],
-						customs: l.treatment === 'import_goods' ? l.customs as PurchaseLine['customs'] : undefined,
-						import_value: l.treatment === 'import_goods' && l.customs !== 'suspended' ? opt(decimalInput(l.import_value)) : undefined,
-						net_amount: decimalInput(l.net_amount).trim(),
-						vat_amount: decimalInput(l.vat_amount).trim() || '0',
-						recoverable_percent: l.recoverable_percent.trim(),
-						account: l.account || null,
-						project_id: l.project_id || null,
-						attribution: l.attribution as PurchaseLine['attribution'],
-						deductibility: l.deductibility || null,
-						employee_benefit: l.category === 'employee_benefits' ? l.employee_benefit : undefined,
-						dims: l.dims
-					}))
-				: undefined,
+			lines: split ? lines.map(purchaseLineInput) : undefined,
 			dims: more.dims,
 			account: split ? undefined : more.account || null,
 			employee_benefit: !split && x.category === 'employee_benefits' ? benefit : undefined,
@@ -617,7 +575,7 @@
 	const treatments = $derived(EXPENSE_TREATMENTS.map((c) => ({ value: c, label: tc('treat', c) })));
 	const currencies = CURRENCIES.map((c) => ({ value: c, label: c }));
 	const docKinds = $derived(
-		(['invoice', 'credit_note', 'debit_note'] as const).map((k) => ({
+		(['invoice', 'credit_note', 'debit_note'] as const).filter((k) => !bankKind || k !== 'credit_note').map((k) => ({
 			value: k,
 			label: t(`exp.doc.${k}`),
 			hint: k === 'credit_note' ? t('exp.credit_note_hint') : k === 'debit_note' ? t('exp.debit_note_hint') : undefined
@@ -635,7 +593,9 @@
 	);
 	const valueAed = $derived(Number(split ? lineNet : decimalInput(x.net_amount)) * (x.currency === 'AED' ? 1 : Number(x.exchange_rate) || 0));
 	const cashOver = $derived(inCash && (x.supply_date || x.date) >= '2027-01-01' && valueAed > 100000 && more.doc !== 'credit_note');
-	const splitAttribution = $derived(exemptSupplies || startLines.some((l) => l.attribution && l.attribution !== 'taxable') || x.attribution !== 'taxable');
+	const splitAttribution = $derived(
+		exemptSupplies || x.attribution !== 'taxable' || [...startLines, ...lines].some((l) => l.attribution && l.attribution !== 'taxable')
+	);
 	const showAttribution = $derived(!split && claimsVat && (exemptSupplies || x.attribution !== 'taxable'));
 	const attributions = $derived(EXPENSE_ATTRIBUTIONS.map((a) => ({ value: a, label: t(`vr.attr.${a}`), hint: t(`vr.attr.${a}_hint`) })));
 	const customsOptions = $derived(IMPORT_CUSTOMS.map((c) => ({ value: c, label: t(`vr.customs.${c}`), hint: t(`vr.customs.${c}_hint`) })));
@@ -757,7 +717,7 @@
 				</div>
 			{/if}
 			{/if}
-			<div class:ai={ai('currency')}><Field id="ex-currency" disabled={frozen} label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
+			<div class:ai={ai('currency')}><Field id="ex-currency" disabled={frozen || !!bankKind} label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
 			{#if x.currency !== 'AED'}
 				<div class:ai={ai('exchange_rate')}>
 					<FxRate {cid} id="ex-fx" disabled={frozen} label={t('ed.exchange_rate')} currency={x.currency} date={x.date} bind:value={x.exchange_rate} error={errors.exchange_rate} />
@@ -801,6 +761,17 @@
 								{/if}
 								<DimsPicker {cid} id="ex-l{i}-dims" bind:value={l.dims} required="purchases" disabled={frozen} error={errors[`lines.${i}.dims`]} />
 							</div>
+							{#if l.category === 'employee_benefits'}
+								<BenefitFields id="ex-l{i}-benefit" bind:value={l.benefit} disabled={frozen} />
+							{/if}
+							{#if i === 0 && !readOnly}
+								<div class="row wrap">
+									{#if !frozen && splitAttribution}
+										<button type="button" class="btn sm ghost" onclick={() => { for (const row of lines) row.attribution = l.attribution; }}>{t('bill.copy_vat_use')}</button>
+									{/if}
+									<button type="button" class="btn sm ghost" onclick={() => { for (const row of lines) row.deductibility = l.deductibility; }}>{t('bill.copy_tax_tag')}</button>
+								</div>
+							{/if}
 						</div>
 					{/each}
 					<div class="row between wrap">
@@ -863,39 +834,41 @@
 		{:else if recoverable && !cashOver && !expense?.cash_blocked}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable) })}</p>{/if}
 
 		<div class="stack tight">
-			<div class="grid c2">
-				<Field
-					id="ex-method"
-					label={t('lg.exp.payment_method')}
-					bind:value={more.payment_method}
-					options={[{ value: '', label: t('lg.exp.method_default') }, ...PAY_METHODS.map((m) => ({ value: m, label: t(`lg.method.${m}`) }))]}
-				/>
-				<div class="stack tight">
-					<label class="check"><input type="checkbox" bind:checked={more.bill} disabled={x.category === 'supplier_advance'} /><span>{t('bill.pay_later')}</span></label>
-					{#if more.bill}<Field id="ex-due" label={t('bill.due_date')} type="date" bind:value={more.due_date} optional hint={t('bill.due_hint')} error={errors.due_date} />{/if}
-					<span class="hint">{t('bill.pay_later_hint')}</span>
+			{#if !bankKind}
+				<div class="grid c2">
+					<Field
+						id="ex-method"
+						label={t('lg.exp.payment_method')}
+						bind:value={more.payment_method}
+						options={[{ value: '', label: t('lg.exp.method_default') }, ...PAY_METHODS.map((m) => ({ value: m, label: t(`lg.method.${m}`) }))]}
+					/>
+					<div class="stack tight">
+						<label class="check"><input type="checkbox" bind:checked={more.bill} disabled={x.category === 'supplier_advance'} /><span>{t('bill.pay_later')}</span></label>
+						{#if more.bill}<Field id="ex-due" label={t('bill.due_date')} type="date" bind:value={more.due_date} optional hint={t('bill.due_hint')} error={errors.due_date} />{/if}
+						<span class="hint">{t('bill.pay_later_hint')}</span>
+					</div>
 				</div>
-			</div>
-			{#if more.bill}
-				<Field
-					id="ex-intended"
-					label={t('cash.intended')}
-					bind:value={more.intended_payment_method}
-					options={[{ value: '', label: t('cash.intended_unset') }, ...BILL_METHODS.map((m) => ({ value: m, label: t(`pay.method.${m}`) }))]}
-					hint={t('cash.intended_hint')}
-					error={errors.intended_payment_method}
-				/>
-			{:else if more.payment_method === 'employee'}
-				<label class="check"><input type="checkbox" bind:checked={more.paid_in_cash} /><span>{t('cash.paid_in_cash')}</span></label>
-			{:else if more.payment_method === 'cash' && (floats.length || more.paid_account)}
-				<Field
-					id="ex-float"
-					label={t('tr.paid_from')}
-					bind:value={more.paid_account}
-					options={[{ value: '', label: t('tr.paid_from_cash') }, ...floats.map((f) => ({ value: f.code, label: `${f.code} · ${f.name}` }))]}
-					hint={t('tr.paid_from_hint')}
-					error={errors.paid_account}
-				/>
+				{#if more.bill}
+					<Field
+						id="ex-intended"
+						label={t('cash.intended')}
+						bind:value={more.intended_payment_method}
+						options={[{ value: '', label: t('cash.intended_unset') }, ...BILL_METHODS.map((m) => ({ value: m, label: t(`pay.method.${m}`) }))]}
+						hint={t('cash.intended_hint')}
+						error={errors.intended_payment_method}
+					/>
+				{:else if more.payment_method === 'employee'}
+					<label class="check"><input type="checkbox" bind:checked={more.paid_in_cash} /><span>{t('cash.paid_in_cash')}</span></label>
+				{:else if more.payment_method === 'cash' && (floats.length || more.paid_account)}
+					<Field
+						id="ex-float"
+						label={t('tr.paid_from')}
+						bind:value={more.paid_account}
+						options={[{ value: '', label: t('tr.paid_from_cash') }, ...floats.map((f) => ({ value: f.code, label: `${f.code} · ${f.name}` }))]}
+						hint={t('tr.paid_from_hint')}
+						error={errors.paid_account}
+					/>
+				{/if}
 			{/if}
 			{#if cashOver || expense?.cash_blocked}<p class="alert warn small" role="status">{t('cash.blocked')}</p>{/if}
 			{#if !more.capitalize && !release}
@@ -1037,6 +1010,9 @@
 	}
 	.line {
 		padding: var(--s2);
+	}
+	.line .btn {
+		white-space: normal;
 	}
 	.span-all {
 		grid-column: 1 / -1;

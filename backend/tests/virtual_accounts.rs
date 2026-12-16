@@ -28,8 +28,11 @@ struct Fake {
     received: Vec<String>,
     /// A virtual account another request closes while the bank answers the next statement.
     close_meanwhile: Option<String>,
+    /// A filing completes between the bank accepting this close and the customer record being updated.
+    interrupt_close: Option<String>,
     /// The references of the next statements' first line, one per statement (then the usual one).
     refs: Vec<&'static str>,
+    next_statement: Option<Value>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -80,8 +83,13 @@ async fn fake_bridge(db: &sqlx::PgPool, sandbox: bool) -> (String, Shared) {
             post(move |Json(b): Json<Value>| {
                 let reply = answer(&f1, &b);
                 let closing = (b["action"] == "statement").then(|| f1.lock().unwrap().close_meanwhile.take()).flatten();
+                let interrupt = (b["action"] == "close").then(|| f1.lock().unwrap().interrupt_close.take()).flatten();
                 let db = db.clone();
                 async move {
+                    if let Some(id) = interrupt {
+                        sqlx::query("UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = (SELECT company_id FROM virtual_accounts WHERE id = $1::uuid)")
+                          .bind(id).execute(&db).await.unwrap();
+                    }
                     if let Some(id) = closing {
                         sqlx::query("UPDATE virtual_accounts SET status = 'closed' WHERE id = $1::uuid")
                             .bind(id)
@@ -127,14 +135,15 @@ fn answer(fake: &Shared, b: &Value) -> (u16, Value) {
         }
         "status" if f.received.contains(&key) => (200, opened(&f, &key)),
         "status" => (200, json!({ "virtual_account": { "status": "not_found" } })),
+        "close" if f.mode == "refused" => (400, json!({"error":"invalid_request","message":"refused"})),
         "close" => (200, json!({ "virtual_account": { "id": b["id"], "status": "closed" } })),
+        "statement" if f.next_statement.is_some() => (200, f.next_statement.take().unwrap()),
         "statement" => (
             200,
             json!({ "lines": [
                             { "id": "v1", "booking_date": "2026-12-01", "amount": "315.00", "currency": "AED",
                               "description": "Transfer",
-                              "reference": if f.refs.is_empty() { "TT2612010000417" } else { f.refs.remove(0) } },
-                            { "id": "v2", "booking_date": "bad", "amount": "1", "currency": "AED" }] }),
+                              "reference": if f.refs.is_empty() { "TT2612010000417" } else { f.refs.remove(0) } }] }),
         ),
         _ => (400, json!({ "error": "invalid_request", "message": "action" })),
     };
@@ -207,19 +216,22 @@ async fn payee(b: &mut Browser, base: &str, inv: &Value) -> String {
     xml[at..at + 23].to_string()
 }
 
+async fn draft(b: &mut Browser, base: &str, customer: &str, price: &str) -> Value {
+    b.ok(
+        "POST",
+        &format!("{base}/invoices"),
+        Some(json!({
+            "kind": "invoice", "customer_id": customer, "issue_date": fiscenvo::invoices::today().to_string(),
+            "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+            "lines": [{ "description": "Fit-out", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                        "unit_price": price, "tax_category": "S" }]
+        })),
+    )
+    .await
+}
+
 async fn invoice(b: &mut Browser, base: &str, customer: &str, price: &str) -> Value {
-    let draft = b
-        .ok(
-            "POST",
-            &format!("{base}/invoices"),
-            Some(json!({
-                "kind": "invoice", "customer_id": customer, "issue_date": fiscenvo::invoices::today().to_string(),
-                "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
-                "lines": [{ "description": "Fit-out", "item_type": "S", "quantity": "1", "unit_code": "C62",
-                            "unit_price": price, "tax_category": "S" }]
-            })),
-        )
-        .await;
+    let draft = draft(b, base, customer, price).await;
     b.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await
 }
 
@@ -345,12 +357,33 @@ async fn virtual_accounts_through_the_bridge() {
         "other customers pay the company's account"
     );
 
+    // A reference naming another customer's invoice must not override this virtual account.
+    let mixed = format!(
+        "Date,Description,Reference,Amount\n{},Paid to {IBAN},{},315.00\n",
+        fiscenvo::invoices::today(),
+        plain["number"].as_str().unwrap()
+    );
+    let imported =
+        acct.ok("POST", &format!("{base}/bank/accounts/{main}/import"), Some(json!({"content":mixed}))).await;
+    assert_eq!(imported["automation"]["invoices"], 0);
+    let invoices = format!("{base}/invoices");
+    assert_eq!(
+        ceo.ok("GET", &format!("{invoices}/{}", plain["id"].as_str().unwrap()), None).await["payment_status"],
+        "unpaid"
+    );
+
     // --- A receipt naming it is matched to its invoice; the bank's statement of it names another -------------------
     acct.ok("POST", &format!("{feeds}/{feed}/sync"), None).await;
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{id}"), None).await["payment_status"], "paid");
     let second = invoice(&mut ceo, &base, &oasis, "300").await;
     let txs = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={main}"), None).await;
-    let t2 = txs["items"].as_array().unwrap().iter().find(|t| t["amount"] == "315.00").unwrap()["id"].clone();
+    let t2 = txs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["amount"] == "315.00" && t["description"] != format!("Paid to {IBAN}"))
+        .unwrap()["id"]
+        .clone();
     let before = ceo.ok("GET", &format!("{base}/bank/transactions/{}/suggestions", t2.as_str().unwrap()), None).await;
     assert!(!before.to_string().contains("virtual_account"), "{before}");
     let statement = format!("{va}/statement");
@@ -361,7 +394,7 @@ async fn virtual_accounts_through_the_bridge() {
     let (status, err) = acct.call("POST", &statement, Some(json!({ "from": "2026-12-02", "to": "2026-12-01" }))).await;
     assert_eq!((status, err["fields"]["to"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
     let s = acct.ok("POST", &statement, Some(json!({ "from": "2026-12-01", "to": "2026-12-01", "save": true }))).await;
-    assert_eq!(s["lines"].as_array().unwrap().len(), 1, "a malformed line is left out: {s}");
+    assert_eq!(s["lines"].as_array().unwrap().len(), 1);
     assert_eq!(s["lines"][0]["reference"], "TT2612010000417");
     let file = s["file_id"].as_str().unwrap();
     let linked = ceo.ok("GET", &format!("{base}/files?link=customer:{oasis}"), None).await;
@@ -374,7 +407,28 @@ async fn virtual_accounts_through_the_bridge() {
 
     // --- Closed: no longer printed; a new one can be opened later ----------------------------------------------------
     assert_eq!(acct.call("DELETE", &va, None).await.0, StatusCode::FORBIDDEN);
-    let closed = ceo.ok("DELETE", &va, None).await;
+    fake.lock().unwrap().mode = "refused".into();
+    assert_eq!(ceo.call("DELETE", &va, None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(ceo.ok("GET", &va, None).await["virtual_account"]["status"], "active");
+    fake.lock().unwrap().mode.clear();
+    fake.lock().unwrap().interrupt_close = Some(v["id"].as_str().unwrap().to_string());
+    let (status, err) = ceo.call("DELETE", &va, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert_eq!(ceo.ok("GET", &va, None).await["virtual_account"]["status"], "closing");
+    let during = invoice(&mut ceo, &base, &oasis, "20").await;
+    assert_eq!(payee(&mut ceo, &base, &during).await, "AE070331234567890123456");
+    assert_eq!(payee(&mut ceo, &base, &inv).await, IBAN);
+    let closed = ceo.ok("POST", &format!("{va}/refresh"), None).await;
+    let closes: Vec<_> = fake
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|c| c["action"] == "close")
+        .map(|c| c["idempotency_key"].clone())
+        .collect();
+    assert_eq!(closes.len(), 3);
+    assert_eq!(closes[1], closes[2]);
     assert_eq!(closed["status"], "closed");
     let close = fake.lock().unwrap().calls.iter().rfind(|c| c["action"] == "close").unwrap().clone();
     assert_eq!(
@@ -658,15 +712,56 @@ async fn a_corrected_e_invoice_keeps_the_virtual_account() {
     let corrected = ceo.ok("POST", &format!("{base}/invoices/{id}/einvoice/correct"), Some(json!({}))).await;
     assert_ne!(corrected["uuid"], inv["uuid"], "corrected and handed over again: {corrected}");
     assert_eq!(payee(&mut ceo, &base, &corrected).await, IBAN, "still the virtual account");
+
+    // Closing after the invoice read the payee but before it can commit cannot freeze the old IBAN.
+    let pending = draft(&mut ceo, &base, &oasis, "10").await;
+    let path = format!("{base}/invoices/{}/issue", pending["id"].as_str().unwrap());
+    let mut tx = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM companies WHERE id = (SELECT company_id FROM virtual_accounts WHERE id = $1::uuid) FOR UPDATE")
+        .bind(va["id"].as_str().unwrap()).fetch_one(&mut *tx).await.unwrap();
+    let close_during_issue = async {
+        common::wait_behind(&db, holder, 1).await;
+        sqlx::query("UPDATE virtual_accounts SET status='closing' WHERE id = $1::uuid")
+            .bind(va["id"].as_str().unwrap())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let ((status, err), ()) = tokio::join!(ceo.call("POST", &path, None), close_during_issue);
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("virtual_account_changed")));
+    // A definitive refusal at the bank leaves it active.
+    sqlx::query("UPDATE virtual_accounts SET status='active' WHERE id = $1::uuid")
+        .bind(va["id"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // Replacing a sandbox connection with a live one leaves issued documents alone, but no
+    // further payment instructions may direct funds to the old test number.
+    let (live_url, live_fake) = fake_bridge(&db, false).await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: live_url, token: TOKEN.into() });
+    let live = fiscenvo::app(AppState::new(db.clone(), cfg));
+    let mut again = Browser::new(&live);
+    assert_eq!(
+        again.login_mfa(&format!("va-correct-{run}@falcon.ae"), "correct horse battery staple").await.0,
+        StatusCode::OK
+    );
+    let new = invoice(&mut again, &base, &oasis, "20").await;
+    assert_eq!(payee(&mut again, &base, &new).await, "AE070331234567890123456");
+    let path = format!("{base}/customers/{oasis}/statement?to={}", fiscenvo::invoices::today());
+    assert!(again.ok("GET", &path, None).await["party"]["pay_to"].is_null());
+    let path = format!("{base}/customers/{oasis}/virtual-account");
+    assert_eq!(again.ok("GET", &path, None).await["virtual_account"]["sandbox_disconnected"], true);
+    assert_eq!(payee(&mut again, &base, &corrected).await, IBAN);
+    assert!(live_fake.lock().unwrap().calls.is_empty());
 }
 
-/// Two statements of one virtual account asked at once, the bank naming another reference in each: both references are
-/// kept, so a receipt naming either is suggested for the customer's invoice.
-#[tokio::test]
-async fn overlapping_statements_keep_both_references() {
+async fn statement_account() -> Option<(sqlx::PgPool, Browser, Shared, String, String, String, Value)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
-        return;
+        return None;
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
@@ -691,6 +786,38 @@ async fn overlapping_statements_keep_both_references() {
     let oasis = customer(&mut ceo, &base, "Oasis Retail").await;
     let va = format!("{base}/customers/{oasis}/virtual-account");
     let opened = ceo.ok("POST", &va, Some(json!({ "bank_account_id": main }))).await;
+    Some((db, ceo, fake, base, main, oasis, opened))
+}
+
+#[tokio::test]
+async fn virtual_statements_refuse_incomplete_evidence() {
+    let Some((_, mut ceo, fake, base, _, oasis, _)) = statement_account().await else { return };
+    let path = format!("{base}/customers/{oasis}/virtual-account/statement");
+    let range = |save: bool| json!({"from":"2026-12-01","to":"2026-12-01","save":save});
+    let records = |n: usize| json!({"lines": (0..n).map(|id| json!({"id":format!("L{id}"),"booking_date":"2026-12-01","amount":"1.00","currency":"AED"})).collect::<Vec<_>>()});
+    fake.lock().unwrap().next_statement = Some(records(5000));
+    let full = ceo.ok("POST", &path, Some(range(false))).await;
+    assert_eq!(full["lines"].as_array().unwrap().len(), 5000);
+    for (answer, save) in [
+        (records(5001), false),
+        (json!({"next_cursor":"more","lines":[]}), true),
+        (json!({"lines":[{"id":"bad","currency":"AED"}]}), true),
+        (json!({}), true),
+    ] {
+        fake.lock().unwrap().next_statement = Some(answer);
+        let (status, err) = ceo.call("POST", &path, Some(range(save))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("virtual_statement_incomplete")));
+    }
+    let linked = ceo.ok("GET", &format!("{base}/files?link=customer:{oasis}"), None).await;
+    assert!(!linked.to_string().contains("Virtual account"));
+}
+
+/// Two statements of one virtual account asked at once, the bank naming another reference in each: both references are
+/// kept, so a receipt naming either is suggested for the customer's invoice.
+#[tokio::test]
+async fn overlapping_statements_keep_both_references() {
+    let Some((db, mut ceo, fake, base, main, oasis, opened)) = statement_account().await else { return };
+    let va = format!("{base}/customers/{oasis}/virtual-account");
     let invoices = [invoice(&mut ceo, &base, &oasis, "300").await, invoice(&mut ceo, &base, &oasis, "400").await];
     fake.lock().unwrap().refs = vec!["RA0000001", "RB0000002"];
     // Both have the bank's answer before either writes it.

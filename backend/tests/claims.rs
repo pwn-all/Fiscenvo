@@ -321,9 +321,13 @@ async fn expense_claims_end_to_end() {
     assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::ZERO, "nothing owed any more");
     let cash = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-12-01&to=2026-12-31&basis=cash"), None).await;
     assert_eq!(num(&cash["operating_expenses"]), Decimal::new(1296250, 2), "cash basis: costs on the day reimbursed");
+    // An employee's outlay has no supplier payment voucher (docs/SALES.md "Vouchers"): the bank paid the employee.
+    let voucher = format!("{base}/expenses/{}/voucher?format=json", id(office));
+    assert_eq!(ceo.call("GET", &voucher, None).await.1["error"], "not_paid");
     // Undoing the match owes it again; matching again settles it.
     omar.ok("POST", &format!("{bank}/transactions/{}/reset", line("T1")), None).await;
     assert_eq!(lina.ok("GET", &format!("{claims}/{c1_id}"), None).await["status"], "approved");
+    assert_eq!(ceo.call("GET", &voucher, None).await.0, StatusCode::CONFLICT);
     let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-12-31"), None).await;
     assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::new(1296750, 2));
     omar.ok("POST", &format!("{bank}/transactions/{}/match", line("T1")), Some(claim_link)).await;

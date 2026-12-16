@@ -119,6 +119,9 @@ pub struct Line {
     /// A kit's components per unit, frozen when the document is issued (its sale issues them).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<crate::items::Component>,
+    /// Different compositions on one billed line, in delivery order. A uniform line uses components.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kit_deliveries: Vec<KitDelivery>,
     /// The item's custom fields marked "print", frozen when the document is issued: on the PDF and as PINT AE
     /// item attributes (IBG-32). Set by the app only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -161,6 +164,36 @@ impl Line {
     /// An advance deduction or retention moves a balance without supplying more goods or services.
     pub(crate) fn is_supply(&self) -> bool {
         self.deposit_id.is_none() && !self.retention && self.retention_of.is_none()
+    }
+}
+
+/// A quantity of kits delivered with the same components per unit.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct KitDelivery {
+    pub quantity: Decimal,
+    pub components: Vec<crate::items::Component>,
+}
+
+impl KitDelivery {
+    pub(crate) fn add(parts: &mut Vec<Self>, quantity: Decimal, components: &[crate::items::Component]) {
+        if let Some(last) = parts.last_mut().filter(|x| x.components == components) {
+            last.quantity += quantity;
+        } else {
+            parts.push(Self { quantity, components: components.to_vec() });
+        }
+    }
+}
+
+impl Line {
+    pub(crate) fn freeze_kits(&mut self, mut parts: Vec<KitDelivery>) {
+        self.components = if parts.len() == 1 { parts.remove(0).components } else { Vec::new() };
+        self.kit_deliveries = parts;
+    }
+
+    pub(crate) fn kit_units(&self) -> impl Iterator<Item = (Decimal, &[crate::items::Component])> {
+        std::iter::once((self.quantity, self.components.as_slice()))
+            .filter(|_| self.kit_deliveries.is_empty())
+            .chain(self.kit_deliveries.iter().map(|p| (p.quantity, p.components.as_slice())))
     }
 }
 
@@ -725,6 +758,9 @@ pub struct Payment {
     /// Its receipt voucher number (a refund's payment voucher number), given once when first printed (B087).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voucher: Option<String>,
+    /// What remained when the receipt was numbered. A later refund must not change its evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voucher_balance: Option<Decimal>,
 }
 
 /// Where money in hand was deposited: the bank line, its account's ledger code and its date.
@@ -876,6 +912,9 @@ pub struct InvoiceDoc {
     pub customer: Option<Customer>,
     pub seller: Option<Box<CompanyProfile>>, // boxed: documents travel through deep async call chains
     pub payments: Vec<Payment>,
+    /// Payment means text (PINT AE IBT-082), frozen by the till when the tender includes points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_means_text: Option<String>,
     pub einvoice: EInvoiceState,
     /// Issued to a consumer (`pint_ae::consumer`): a simplified tax invoice, not an e-invoice.
     pub b2c: bool,
@@ -1161,8 +1200,17 @@ impl InvoiceDoc {
         self.input.retention_withheld(t) - released.sum::<Decimal>()
     }
 
+    /// Money returned from this invoice. Credit note refunds settle the credit note separately.
+    pub fn overpayment_refunds(&self) -> impl Iterator<Item = &crate::payments::OnlineRefund> {
+        self.online_refunds.iter().filter(|r| r.credit_note_id.is_none() && r.status == "refunded")
+    }
+
     pub fn totals(&self) -> Totals {
         let mut t = calc::compute_doc(&self.input.lines, &self.input.adjustments, &self.payments, self.fx());
+        // A cheque return can reopen the debt after an excess receipt was paid back. Recompute
+        // from the net receipts because compute_doc already clamped the original due to zero.
+        t.paid -= self.overpayment_refunds().map(|r| r.amount).sum::<Decimal>();
+        t.due = (t.tax_inclusive - t.paid).max(round2(Decimal::ZERO));
         // Retention withheld upfront is not due until released (B151), and never once written off.
         let unreleased = self.retention_unreleased(&t, Date::MAX);
         if !unreleased.is_zero() {
@@ -1917,6 +1965,7 @@ pub(crate) fn normalize_document(input: &mut InvoiceInput, issued: bool) {
         l.margin_sources.dedup();
         crate::items::LotLine::normalize(&mut l.lots);
         l.components.clear(); // the server's, frozen on issue
+        l.kit_deliveries.clear();
         l.retention_rate = None; // the app's, set on issue
     }
     // Retention (B151): an invoice's (or an order's), never an advance's, a debit note's, a margin-scheme, agent or
@@ -3070,7 +3119,7 @@ pub(crate) async fn issue_loaded(
     }
     s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
-    pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
+    let payee = pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
     s.doc.seller = Some(Box::new(seller));
     // Pin the company row before reading the phase. A concurrent change to retail-only
     // must either be seen here or see this business sale when checking eligibility.
@@ -3127,6 +3176,7 @@ pub(crate) async fn issue_loaded(
     s.doc.moves_goods = Some(goods_move(&s.kind, &s.doc.input));
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
+    crate::virtual_accounts::hold_payee(&mut tx, ctx, payee).await?;
     crate::projects::check_sources(&mut tx, ctx, id).await?;
     // Price and reserve each linked purchase under its row lock until issue commits (Executive Regulation Art. 29(5)).
     crate::vat_records::margin_prices(&mut tx, ctx, &mut s).await?;
@@ -3384,15 +3434,16 @@ pub(crate) async fn pay_into_virtual_account(
     ctx: &CompanyCtx,
     s: &Stored,
     seller: &mut crate::company::CompanyProfile,
-) -> AppResult<()> {
+) -> AppResult<Option<Uuid>> {
     if s.doc.input.credit() || s.kind == "self_billed" {
-        return Ok(());
+        return Ok(None);
     }
     let (customer, own) = (s.doc.input.customer_id.unwrap_or_default(), seller.bank.as_ref());
-    if let Some(b) = crate::virtual_accounts::payee(st, ctx, customer, &s.doc.input.currency, own).await? {
-        seller.bank = Some(b);
-    }
-    Ok(())
+    let Some((id, b)) = crate::virtual_accounts::payee(st, ctx, customer, &s.doc.input.currency, own).await? else {
+        return Ok(None);
+    };
+    seller.bank = Some(b);
+    Ok(Some(id))
 }
 
 /// The other invoices a credit note also credits (`CreditNoteRef::references`), checked as its original is: issued
@@ -4164,8 +4215,8 @@ async fn record_payment_to(
         check_receipt_date(&s, d)?;
         // Unsaid, a foreign-currency payment is worth the day's rate of the company's provider (IAS 21.21-22; the
         // Central Bank's unless it chose another, docs/FX-RATES.md): not a tax document's rate.
-        if rate.is_none() && currency != "AED" {
-            rate = crate::fx::lookup(st, ctx, false, &currency, d).await.ok().map(|q| q.rate);
+        if rate.is_none() {
+            rate = crate::fx::settlement_rate(st, ctx, &currency, d).await;
         }
     }
     let pid = Uuid::now_v7();
@@ -4196,6 +4247,7 @@ async fn record_payment_to(
         payout: None,
         reverse_settlement: false,
         voucher: None,
+        voucher_balance: None,
     });
     if replaced.is_some() {
         crate::payments::ensure_refunds_covered(&s)?;
@@ -4343,6 +4395,7 @@ async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, 
         payout: None,
         reverse_settlement: false,
         voucher: None,
+        voucher_balance: None,
     };
     let (for_inv, for_cn) = (entry(&cn, cn_rate), entry(&inv, inv_rate));
     inv.doc.payments.push(for_inv);

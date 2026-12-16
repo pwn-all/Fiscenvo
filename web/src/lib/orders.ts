@@ -1,5 +1,5 @@
 // Sales orders, delivery notes and deposits (docs/SALES-ORDERS.md). Pure helpers, unit-tested in selfcheck.
-import { fmtCents, parseDec } from './calc.ts';
+import { decimalInput, fmtCents, lineNet, parseDec } from './calc.ts';
 import type { Customer, Invoice, Line, Totals } from './types.ts';
 import type { LotLine } from './items.ts';
 
@@ -19,6 +19,23 @@ export type Progress = {
 	/** Stock items: units on hand at the order's location. */
 	on_hand: string | null;
 };
+
+/** Only an entered percentage can bill a line. Preview the same four-decimal increment as the invoice. */
+export function progressStep(p: Pick<Progress, 'ordered' | 'invoiced' | 'drafted'>, line: Pick<Line, 'unit_price' | 'discount_percent'>, input?: string) {
+	const percent = decimalInput(input ?? '').trim();
+	const pct = parseDec(percent);
+	if (!pct || pct.v <= 0n) return null;
+	const units = (s: string) => {
+		const d = parseDec(s);
+		return d ? (d.v * 10000n) / 10n ** BigInt(d.s) : 0n;
+	};
+	const divisor = 100n * 10n ** BigInt(pct.s);
+	const target = (units(p.ordered) * pct.v + divisor / 2n) / divisor;
+	const increment = target - units(p.invoiced) - units(p.drafted);
+	if (increment <= 0n) return null;
+	const quantity = `${increment / 10000n}.${String(increment % 10000n).padStart(4, '0')}`;
+	return { percent, cents: lineNet({ ...line, quantity }) };
+}
 
 export type OrderSummary = {
 	id: string;

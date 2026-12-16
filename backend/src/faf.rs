@@ -1313,33 +1313,54 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     receipts.sort_by_key(|(d, m, _)| (*d, m.id));
     let (mut p_value, mut p_tax) = (Decimal::ZERO, Decimal::ZERO);
     let mut imports_tax = Decimal::ZERO;
+    let mut p_count = 0;
     out += "PurcDataStart\r\n";
     for (d, m, (item, _)) in &receipts {
         let e = event(m.id, m.item_id);
-        let expense = m.data.expense_id.and_then(|id| expenses.get(&id)).map(|x| &x.data);
         let value = round2(m.data.quantity * m.data.unit_cost.unwrap_or_default());
         let tax = e.map_or(Decimal::ZERO, |e| e.tax);
         (p_value, p_tax) = (p_value + value, p_tax + tax);
         imports_tax += tax;
         let zone = b.zone(m.data.location_id.unwrap_or(main)).is_some();
-        // Stock is recorded in AED: a receipt bought in another currency shows it at the purchase's rate.
-        let fcy = expense.filter(|x| x.currency != "AED");
-        let in_fcy = |aed: Decimal| fcy.map_or(Decimal::ZERO, |x| aed / x.fx());
-        out += &row(vec![
-            text(expense.map_or("", |x| x.supplier_name.as_str()), 100),
-            text(expense.and_then(|x| x.supplier_trn.as_deref()).unwrap_or(""), 15),
-            date(*d),
-            text(expense.and_then(|x| x.document_number.as_deref()).or(m.data.reason.as_deref()).unwrap_or(""), 50),
-            text(m.data.permit_no.as_deref().unwrap_or(""), 20),
-            "1".into(),
-            text(&item.data.name, 250),
-            money(value),
-            money(tax),
-            excise_code(e.map(|e| e.kind), zone).into(),
-            fcy.map_or_else(|| "XXX".into(), |x| text(&x.currency, 3)),
-            money(in_fcy(value)),
-            money(in_fcy(tax)),
-        ]);
+        // One row per linked bill line (FTA Requirements Document, Appendix 6).
+        // Keep any unbilled units on their receipt. Round cumulative duty to preserve the footer.
+        let (mut quantity, mut allocated, mut duty) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+        let mut parts = Vec::new();
+        for link in m.data.shares() {
+            let Some(expense) = expenses.get(&link.expense_id).map(|x| &x.data) else { continue };
+            if m.data.expense_id.is_none() && expense.tax_point().is_some_and(|date| date > to) {
+                continue;
+            }
+            quantity += link.quantity;
+            allocated += link.amount;
+            let through = if quantity >= m.data.quantity { tax } else { round2(tax * quantity / m.data.quantity) };
+            parts.push((Some(expense), link.part, link.amount, through - duty));
+            duty = through;
+        }
+        if quantity < m.data.quantity || parts.is_empty() {
+            parts.push((None, 0, value - allocated, tax - duty));
+        }
+        for (expense, part, value, tax) in parts {
+            p_count += 1;
+            // Stock is recorded in AED: a receipt bought in another currency shows it at the purchase's rate.
+            let fcy = expense.filter(|x| x.currency != "AED");
+            let in_fcy = |aed: Decimal| fcy.map_or(Decimal::ZERO, |x| aed / x.fx());
+            out += &row(vec![
+                text(expense.map_or("", |x| x.supplier_name.as_str()), 100),
+                text(expense.and_then(|x| x.supplier_trn.as_deref()).unwrap_or(""), 15),
+                date(*d),
+                text(expense.and_then(|x| x.document_number.as_deref()).or(m.data.reason.as_deref()).unwrap_or(""), 50),
+                text(m.data.permit_no.as_deref().unwrap_or(""), 20),
+                (part + 1).to_string(),
+                text(&item.data.name, 250),
+                money(value),
+                money(tax),
+                excise_code(e.map(|e| e.kind), zone).into(),
+                fcy.map_or_else(|| "XXX".into(), |x| text(&x.currency, 3)),
+                money(in_fcy(value)),
+                money(in_fcy(tax)),
+            ]);
+        }
     }
     // Errors of earlier months the returns of the dates corrected (B096), on the last day of the return reporting
     // each: imports (boxes 1 and 4) here, releases and deductions (3, 7) with the supplies. Production (2) is in the
@@ -1362,7 +1383,6 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
         row(cells)
     };
     let mut corrected_imports = Decimal::ZERO;
-    let mut p_count = receipts.len();
     for (reported, c) in corrections.iter().filter(|(_, c)| c.box_id == "1" || c.box_id == "4") {
         out += &correction(*reported, c, c.vat, "T", true);
         (p_value, p_tax, corrected_imports, p_count) =

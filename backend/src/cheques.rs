@@ -152,6 +152,19 @@ impl Cheque {
         self.direction == "in"
     }
 
+    /// A later allocation, re-presentation or partial payment starts a new holding. A bank
+    /// clearance or return before that point would reverse money before it entered the register.
+    fn held_from(&self) -> Date {
+        self.data
+            .history
+            .iter()
+            .filter(|e| matches!(e.status.as_str(), "allocated" | "deposited" | "bounced" | "partly_paid"))
+            .filter_map(|e| v::parse_date(&e.date))
+            .chain(v::parse_date(&self.data.date))
+            .max()
+            .unwrap_or(Date::MIN)
+    }
+
     /// The area whose documents it settles.
     fn area(&self) -> Area {
         if self.incoming() { Area::Sales } else { Area::Purchases }
@@ -732,6 +745,8 @@ async fn record(
     touched: &mut Touched,
 ) -> AppResult<()> {
     if let Some(b) = c.book_id {
+        let account = c.data.account_id.ok_or_else(|| AppError::field("account_id", "required"))?;
+        crate::bank::payer_locked(tx, ctx, account).await?;
         c.data.number = next_leaf(tx, ctx, b).await?;
     }
     insert(tx, ctx, c).await?;
@@ -924,6 +939,9 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
         return Err(AppError::field("date", if presented { "before_cheque_date" } else { "before_received" }));
     }
     let unallocated = c.data.links.is_empty();
+    if !unallocated && date < c.held_from() {
+        return Err(AppError::field("date", "before_allocation"));
+    }
     if unallocated && ["clear", "partial"].contains(&action) {
         return Err(AppError::conflict(
             "cheque_unallocated",
@@ -1202,6 +1220,7 @@ pub struct Open {
     /// What the line must show: what it holds on its documents.
     pub amount: Decimal,
     pub cheque_date: Date,
+    pub held_from: Date,
     pub account_id: Option<Uuid>,
     /// Marked cleared by hand: a line may take that over.
     pub by_hand: bool,
@@ -1227,6 +1246,7 @@ pub async fn open_for_bank(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Ope
             currency: c.data.currency.clone(),
             amount,
             cheque_date: c.cheque_date,
+            held_from: c.held_from(),
             account_id: c.data.account_id,
             by_hand,
         });
@@ -1265,7 +1285,10 @@ pub(crate) async fn clear_by_line(
         return Err(invalid("payment_not_matchable"));
     }
     if date < c.cheque_date {
-        return Err(AppError::field("links", "before_cheque_date"));
+        return Err(invalid("before_cheque_date"));
+    }
+    if date < c.held_from() {
+        return Err(invalid("before_allocation"));
     }
     let held = held(tx, ctx, &c).await?;
     if held != amount.abs() {
@@ -1583,6 +1606,27 @@ async fn lock_book(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> A
     decode_book(ctx, &r)
 }
 
+fn book_overlap() -> AppError {
+    AppError::conflict(
+        "cheque_book_overlap",
+        "The leaf number or range is already reserved in another book on this bank account",
+    )
+}
+
+/// An older book may overlap this one. Its issued numbers and leaves voided ahead are
+/// both unavailable. The account lock serializes issue and void even across different books.
+async fn check_leaf(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b: &Book, n: i64) -> AppResult<()> {
+    let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {BOOK_COLUMNS} FROM cheque_books WHERE company_id=$1 AND account_id=$2 AND id<>$3 AND first_no <= $4 AND last_no >= $4")))
+        .bind(ctx.id).bind(b.account_id).bind(b.id).bind(n).fetch_all(&mut *tx).await?;
+    for row in rows {
+        let other = decode_book(ctx, &row)?;
+        if other.next > n || other.data.voided.iter().any(|v| v.number == n) {
+            return Err(book_overlap());
+        }
+    }
+    Ok(())
+}
+
 /// Hands out the book's next leaf, skipping voided ones; each number once, in order (under the book's row lock).
 async fn next_leaf(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
     let b = lock_book(tx, ctx, id).await?;
@@ -1593,6 +1637,7 @@ async fn next_leaf(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> A
     if n > b.last {
         return Err(AppError::conflict("book_used_up", "Every leaf of this cheque book is used: add the next book"));
     }
+    check_leaf(tx, ctx, &b, n).await?;
     sqlx::query("UPDATE cheque_books SET next_no = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
@@ -1649,10 +1694,17 @@ async fn create_book(State(st): State<AppState>, ctx: CompanyCtx, Input(req): In
         return Err(e.finish().expect_err("an error was added"));
     };
     e.finish()?;
-    crate::bank::payer(&st, &ctx, account).await?; // a bank account cheques are drawn on
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::bank::payer_locked(&mut tx, &ctx, account).await?;
     let id = Uuid::now_v7();
     let data = BookData { width: req.first.trim().len(), layout, voided: Vec::new() };
     let (first, last) = (first.expect("validated"), last.expect("validated"));
+    // Reserved or already issued leaf numbers belong to the bank account, regardless of print width.
+    let overlaps:bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cheque_books WHERE company_id=$1 AND account_id=$2 AND first_no <= $4 AND last_no >= $3)")
+        .bind(ctx.id).bind(account).bind(first).bind(last).fetch_one(&mut *tx).await?;
+    if overlaps {
+        return Err(book_overlap());
+    }
     sqlx::query(
         "INSERT INTO cheque_books (id, company_id, account_id, first_no, last_no, next_no, data) \
          VALUES ($1, $2, $3, $4, $5, $4, $6)",
@@ -1663,9 +1715,10 @@ async fn create_book(State(st): State<AppState>, ctx: CompanyCtx, Input(req): In
     .bind(first)
     .bind(last)
     .bind(seal_doc(&ctx.dek, "cheque_books", id, &data))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
-    ctx.audit(&st.db, "cheque_book.created", json!({ "book_id": id, "account_id": account })).await;
+    ctx.audit_tx(&mut tx, "cheque_book.created", json!({ "book_id": id, "account_id": account })).await?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(load_book(&st, &ctx, id).await?.to_json())).into_response())
 }
 
@@ -1730,10 +1783,14 @@ async fn void_leaf(
     e.finish()?;
     let n = n.expect("validated");
     let mut tx = ctx.begin(&st.db).await?;
+    // A lost leaf can still be voided on an archived account.
+    sqlx::query("SELECT a.id FROM bank_accounts a JOIN cheque_books b ON b.account_id = a.id AND b.company_id = a.company_id WHERE b.id = $1 AND a.company_id = $2 FOR UPDATE OF a")
+        .bind(id).bind(ctx.id).fetch_optional(&mut *tx).await?.ok_or_else(AppError::not_found)?;
     let mut b = lock_book(&mut tx, &ctx, id).await?;
     if n < b.next || n > b.last || b.data.voided.iter().any(|v| v.number == n) {
         return Err(AppError::field("number", "used"));
     }
+    check_leaf(&mut tx, &ctx, &b, n).await?;
     b.data.voided.push(Void { number: n, reason, at: rfc3339(OffsetDateTime::now_utc()), by: ctx.auth.name.clone() });
     if n == b.next {
         b.next += 1;

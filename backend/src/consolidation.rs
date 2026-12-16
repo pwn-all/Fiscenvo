@@ -879,7 +879,8 @@ impl Sold {
 struct Stock {
     products: HashMap<Uuid, crate::items::ItemData>,
     values: HashMap<Uuid, crate::items::Valuation>,
-    bills: HashMap<Uuid, Uuid>,
+    // (Receipt, bill) → units and AED amount of the receipt that bill paid for.
+    bills: HashMap<(Uuid, Uuid), (Decimal, Decimal)>,
     // Invoice → seller's product → actual units and cost issued (including delivery notes).
     sold: HashMap<Uuid, HashMap<Uuid, Sold>>,
 }
@@ -902,11 +903,12 @@ impl Stock {
         let products = items.into_iter().map(|x| (x.id, x.data)).collect();
         let mut stock = Self { products, values, ..Self::default() };
         if ic.values().any(|(_, sale)| !*sale) {
-            stock.bills = items::load_movements(st, ctx)
-                .await?
-                .into_iter()
-                .filter_map(|m| Some((m.id, m.data.expense_id?)))
-                .collect();
+            for m in items::load_movements(st, ctx).await? {
+                for b in m.data.shares() {
+                    let share = stock.bills.entry((m.id, b.expense_id)).or_default();
+                    *share = (share.0 + b.quantity, share.1 + b.amount);
+                }
+            }
         }
         if ic.values().any(|(_, sale)| *sale) {
             let mut delivered = HashMap::<(Uuid, Uuid), Sold>::new();
@@ -1000,19 +1002,15 @@ pub(crate) async fn eliminations(
             };
             let Some(mut sold) = stock[j].sold.get(&s.id).cloned() else { continue };
             let net = e.data.totals().net_aed;
-            // Goods received before both were members were bought from a third party.
-            let receipt = |a: &crate::items::Applied| {
-                a.kind == EventKind::Receipt
-                    && buyer.bills.get(&a.source_id) == Some(&e.id)
-                    && since[i].max(since[j]).is_none_or(|d| a.date >= d)
+            // Goods received before both were members were bought from a third party. A receipt shared by several
+            // bills traces this bill's units and amount only.
+            let share = |a: &crate::items::Applied| {
+                (a.kind == EventKind::Receipt && since[i].max(since[j]).is_none_or(|d| a.date >= d))
+                    .then(|| buyer.bills.get(&(a.source_id, e.id)).copied())
+                    .flatten()
             };
-            let receipts: Decimal = buyer
-                .values
-                .values()
-                .flat_map(|v| &v.history)
-                .filter(|a| receipt(a))
-                .map(|a| a.value - a.variance)
-                .sum();
+            let receipts: Decimal =
+                buyer.values.values().flat_map(|v| &v.history).filter_map(share).map(|(_, price)| price).sum();
             if receipts > net
                 || net <= Decimal::ZERO
                 || net != s.doc.totals().tax_inclusive_aed - s.doc.totals().tax_total_aed
@@ -1020,15 +1018,17 @@ pub(crate) async fn eliminations(
                 continue;
             }
             let mut ids: Vec<_> =
-                buyer.values.keys().filter(|id| buyer.values[id].history.iter().any(receipt)).collect();
+                buyer.values.keys().filter(|id| buyer.values[id].history.iter().any(|a| share(a).is_some())).collect();
             ids.sort();
             for id in ids {
                 let Some(product) = stock[j].product(&sold, &buyer.products[id]) else { continue };
                 let cost = sold.get_mut(&product).expect("matched product");
-                for a in buyer.values[id].history.iter().filter(|a| receipt(a)) {
-                    let Some(part) = cost.take(a.quantity) else { continue };
+                for a in buyer.values[id].history.iter() {
+                    let Some((units, price)) = share(a) else { continue };
+                    let Some(part) = cost.take(units) else { continue };
                     out.links[i].insert(a.source_id, (j, false));
-                    margins.entry(*id).or_default().insert(a.source_id, (j, a.value - a.variance - part));
+                    let margin = margins.entry(*id).or_default().entry(a.source_id).or_insert((j, Decimal::ZERO));
+                    *margin = (j, margin.1 + price - part);
                 }
             }
         }

@@ -131,6 +131,12 @@ posts nothing.
 - **Numbering.** `RV-00001` and `PV-00001` series, given once when the voucher is first printed (by anyone who sees the
   payment, viewers included), in the transaction that stores it on the payment: printing again keeps it, and a
   payment deleted later keeps its number unused, never handed out again. Audited `voucher.numbered`.
+- A new receipt voucher keeps the balance after that payment, including any returned excess if a cheque
+  bounced. Later payments and refunds leave the printed balance unchanged.
+- A printed purchase voucher protects the payment direction, supplier, document, date, method, currency,
+  amount and balance after payment. A conflicting edit returns `409 voucher_locked`. Reverse and replace
+  an immediate purchase, or remove the numbered bill payment before correcting it. Cancelling a payment
+  retires the number and a replacement gets a new one. An employee claim can be printed after reimbursement.
 - **JSON.** `?format=json` gives what the PDF prints.
 - **Portal.** The customer portal lists the receipt vouchers issued for the customer's payments, with their PDFs.
 
