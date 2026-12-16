@@ -1,9 +1,26 @@
 <script lang="ts">
 	import { toasts } from '#lib/state.svelte.ts';
 	import Icon from './Icon.svelte';
+
+	// Toasts stay above everything. An open modal <dialog> sits in the top layer and makes the page under it inert, so
+	// the list moves into the topmost one (modals stack in the order they opened) and back when it closes.
+	let box: HTMLElement;
+	$effect(() => {
+		const home = box.parentNode!;
+		let shown: HTMLDialogElement[] = [];
+		const watch = new MutationObserver((records) => {
+			for (const { type, target } of records)
+				if (type === 'attributes' && target instanceof HTMLDialogElement) shown = [...shown.filter((d) => d !== target), target];
+			shown = shown.filter((d) => d.isConnected && d.matches(':modal'));
+			const host = shown.at(-1) ?? home;
+			if (box.parentNode !== host) host.appendChild(box);
+		});
+		watch.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'] });
+		return () => watch.disconnect();
+	});
 </script>
 
-<div class="toasts" aria-live="polite" aria-atomic="false">
+<div class="toasts" aria-live="polite" aria-atomic="false" bind:this={box}>
 	{#each toasts as toast (toast.id)}
 		<div class="toast {toast.kind}" role={toast.kind === 'err' ? 'alert' : 'status'}>
 			<Icon name={toast.kind === 'err' ? 'alert' : 'check'} size={18} />
