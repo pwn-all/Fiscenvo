@@ -30,7 +30,6 @@ pub fn threshold() -> Decimal {
     Decimal::from(55_000)
 }
 
-const RETENTION_DAYS: i64 = 1825;
 const DUE_DAYS: i64 = 14;
 
 #[derive(Clone, Debug)]
@@ -159,6 +158,11 @@ struct Amount {
 struct CaseData {
     evidence: Vec<String>,
     sources: Vec<String>,
+    /// End of a relationship or completion of an occasional transaction.
+    ended_on: Option<String>,
+    /// Latest account closure, completed inspection or investigation, or final judgment.
+    last_action_on: Option<String>,
+    on_hold: bool,
 }
 
 /// Serialize even the first two receipts, when there is no case row to lock yet.
@@ -389,7 +393,7 @@ async fn list_cases(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
     ctx.require(Role::Viewer)?;
     ctx.need(crate::access::Area::Aml, false)?;
     let rows = sqlx::query(
-        "SELECT id, contact_id, report_kind, status, due_on, goaml_ref, created_at FROM aml_cases \
+        "SELECT id, contact_id, report_kind, status, due_on, goaml_ref, created_at, data FROM aml_cases \
          WHERE company_id = $1 ORDER BY created_at",
     )
     .bind(ctx.id)
@@ -400,16 +404,18 @@ async fn list_cases(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
     names.extend(crate::suppliers::load_all(&st, &ctx).await?.into_iter().map(|p| (p.id, p.data.name)));
     Ok(Json(
         rows.iter()
-            .map(|r| {
+            .map(|r| -> AppResult<Value> {
                 let contact = r.get::<Option<Uuid>, _>("contact_id");
-                json!({
+                let data:CaseData=open_doc(&ctx.dek,"aml_cases",r.get("id"),r.get::<&[u8],_>("data"))?;
+                Ok(json!({
                     "id": r.get::<Uuid, _>("id"), "contact_id": contact, "name": contact.and_then(|c| names.get(&c)),
                     "report_kind": r.get::<String, _>("report_kind"), "status": r.get::<String, _>("status"),
                     "due_on": r.get::<Date, _>("due_on").to_string(), "goaml_ref": r.get::<Option<String>, _>("goaml_ref"),
                     "created_at": rfc3339(r.get("created_at")),
-                })
+                    "ended_on":data.ended_on, "last_action_on":data.last_action_on, "on_hold":data.on_hold,
+                }))
             })
-            .collect(),
+            .collect::<AppResult<Vec<_>>>()?,
     ))
 }
 
@@ -419,13 +425,16 @@ struct CaseIn {
     status: Option<String>,
     goaml_ref: Option<String>,
     evidence: Option<String>,
+    ended_on: Option<String>,
+    last_action_on: Option<String>,
+    on_hold: Option<bool>,
 }
 
 async fn update_case(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<CaseIn>,
+    v::Patch(req, cleared): v::Patch<CaseIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     ctx.need(crate::access::Area::Aml, true)?;
@@ -440,7 +449,7 @@ async fn update_case(
     let mut e = Errors::default();
     e.opt_text("evidence", &req.evidence, 2000);
     e.opt_text("goaml_ref", &goaml_ref, 100);
-    if data.evidence.len() >= 100 {
+    if req.evidence.is_some() && data.evidence.len() >= 100 {
         e.add("evidence", "too_many");
     }
     e.finish()?;
@@ -468,6 +477,35 @@ async fn update_case(
         }
         status = s.to_string();
     }
+    if status != "filed" && req.ended_on.is_some() {
+        return Err(AppError::field("ended_on", "invalid"));
+    }
+    let mut retention_changed = false;
+    for (field, input, saved) in [
+        ("ended_on", req.ended_on, &mut data.ended_on),
+        ("last_action_on", req.last_action_on, &mut data.last_action_on),
+    ] {
+        if input.is_some() || cleared.iter().any(|k| k == field) {
+            ctx.require(Role::Admin)?;
+            if let Some(raw) = &input {
+                let date = v::parse_date(raw).ok_or_else(|| AppError::field(field, "invalid_date"))?;
+                if date > crate::invoices::today() {
+                    return Err(AppError::field(field, "out_of_range"));
+                }
+            }
+            *saved = input;
+            retention_changed = true;
+        }
+    }
+    if let Some(hold) = req.on_hold {
+        ctx.require(Role::Admin)?;
+        data.on_hold = hold;
+        retention_changed = true;
+    }
+    // Re-opening a report never reuses a previous end of relationship.
+    if status != "filed" {
+        data.ended_on = None;
+    }
     sqlx::query(
         "UPDATE aml_cases SET status = $3, goaml_ref = COALESCE($4, goaml_ref), data = $5 WHERE id = $1 AND company_id = $2",
     )
@@ -478,8 +516,13 @@ async fn update_case(
     .bind(seal_doc(&ctx.dek, "aml_cases", id, &data))
     .execute(&mut *tx)
     .await?;
+    ctx.audit_tx(
+        &mut tx,
+        "aml.case_updated",
+        json!({ "case_id": id, "status": status, "retention_changed":retention_changed }),
+    )
+    .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "aml.case_updated", json!({ "case_id": id, "status": status })).await;
     Ok(Json(
         json!({ "id": id, "status": status, "report_kind": report, "due_on": due.to_string(), "evidence": data.evidence.len() }),
     ))
@@ -492,22 +535,46 @@ async fn remove_case(
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Admin)?;
     ctx.need(crate::access::Area::Aml, true)?;
-    let created: Option<OffsetDateTime> =
-        sqlx::query_scalar("SELECT created_at FROM aml_cases WHERE id = $1 AND company_id = $2")
-            .bind(id)
+    // Cabinet Resolution 134/2025 Art. 25(1)-(2). A report's filing date
+    // alone says nothing about when the relationship or proceedings ended.
+    let mut tx = ctx.begin(&st.db).await?;
+    let row = sqlx::query("SELECT status,created_at,data FROM aml_cases WHERE id=$1 AND company_id=$2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let data: CaseData = open_doc(&ctx.dek, "aml_cases", id, row.get::<&[u8], _>("data"))?;
+    let latest: Option<Date> =
+        sqlx::query_scalar("SELECT max(occurred_on) FROM aml_events WHERE company_id=$1 AND case_id=$2")
             .bind(ctx.id)
-            .fetch_optional(&st.db)
+            .bind(id)
+            .fetch_one(&mut *tx)
             .await?;
-    let created = created.ok_or_else(AppError::not_found)?;
-    if OffsetDateTime::now_utc() < created + Duration::days(RETENTION_DAYS) {
-        return Err(AppError::conflict("aml_retained", "A case is kept for five years"));
+    let created = row.get::<OffsetDateTime, _>("created_at").to_offset(time::macros::offset!(+4)).date();
+    let until = data.ended_on.as_deref().and_then(v::parse_date).and_then(|end| {
+        let last = match data.last_action_on.as_deref() {
+            Some(d) => v::parse_date(d)?,
+            None => end,
+        };
+        crate::sales::add_months(end.max(last).max(created).max(latest.unwrap_or(end)), 60)
+    });
+    if row.get::<&str, _>("status") != "filed"
+        || data.on_hold
+        || until.is_none_or(|last| crate::invoices::today() <= last)
+    {
+        return Err(AppError::conflict(
+            "aml_retained",
+            "This case is active, on hold or within the five-year retention period",
+        ));
     }
     sqlx::query("DELETE FROM aml_cases WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
-    ctx.audit(&st.db, "aml.case_deleted", json!({ "case_id": id })).await;
+    ctx.audit_tx(&mut tx, "aml.case_deleted", json!({ "case_id": id })).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

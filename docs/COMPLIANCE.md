@@ -368,8 +368,15 @@ Simultaneous receipts for the same contact and report type join one open case. R
 while another is open for that contact and type returns `409 case_open`. Adding evidence preserves the
 latest status unless the reviewer explicitly changes it.
 
-Filing a case needs an evidence note (`409 evidence_required`); the goAML reference is kept. A case is kept for five
-years and is not part of the 30-day trash. The XML and the CSV are a data pack in the app's own layout, not a goAML
+Filing a case needs an evidence note (`409 evidence_required`). The goAML reference is kept.
+Cases stay out of the 30-day trash. Before a filed case can be deleted, an admin must record when
+the relationship ended or the one-off transaction was completed. Record the latest applicable account closure, inspection
+or investigation completion date, or final judgment too. Keep the case through the fifth calendar anniversary of the
+latest applicable date ([Cabinet Resolution 134 of 2025, Article 25](https://uaelegislation.gov.ae/en/legislations/3857/download#page=28)).
+The app also checks the case creation date and latest linked transaction. Open or unresolved cases,
+cases with no end date and cases on legal hold cannot be deleted. Reopening clears the end date.
+
+The XML and the CSV are a data pack in the app's own layout, not a goAML
 schema. The [FIU filing guide](https://www.uaefiu.gov.ae/media/vmuh0d3q/5-goaml-web-pnmr-ffr-submission-guide-v1-3-20-07-2022.pdf#page=8)
 describes web reporting and compliant XML. No public UAE validation XSD was located (searched again on 15 December
 2026: uaefiu.gov.ae's guides answer 403 to automated access and name no schema; the UNODC goAML site publishes none;
@@ -429,9 +436,9 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | GET | `/review/count` | – | `{open}`: the open items this member's areas reach (the nav badge reads this, not the records; an auditor's reads of it are not logged) |
 | PUT | `/review/:kind/:id` | `{reviewed?: true, note?, mention?: user_id}` | the item (`403 area_restricted`) |
 | GET/PUT | `/aml/settings` | `{profile: "none"\|"dpms"\|"broker", window_days?: 1..365, enabled_on?, mlro?}` | `{profile, window_days, enabled_on}` |
-| GET | `/aml/cases` | – | `[{id, contact_id, name, report_kind: "dpmsr"\|"rear", status, due_on, goaml_ref, created_at}]` |
-| PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete", evidence?, goaml_ref?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required` or `case_open`) |
-| DELETE | `/aml/cases/:id` | – | `204` (`409 aml_retained` within five years) |
+| GET | `/aml/cases` | – | `[{id, contact_id, name, report_kind: "dpmsr"\|"rear", status, due_on, goaml_ref, created_at, ended_on, last_action_on, on_hold}]` |
+| PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete", evidence?, goaml_ref?, ended_on?, last_action_on?, on_hold?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required` or `case_open`). Only admins set the dates (or null) and hold flag. Omitted fields keep their values. |
+| DELETE | `/aml/cases/:id` | – | `204` (`409 aml_retained` while open, unresolved, on hold or within the retention period) |
 | GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |
 | POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`, `409 version_exists`) |
 | GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, list_version, status, deadline, reason}]` |

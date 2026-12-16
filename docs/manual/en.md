@@ -1177,6 +1177,12 @@ does a wire from a business for a dealer, or a property deal's cash or virtual-a
 Purchases are recorded the same way but never refused. Mark a case filed with an evidence note after you
 filed the report in goAML yourself: the app prepares a data pack and sends nothing.
 
+Under **Record retention**, leave the end date blank for an ongoing relationship. For a filed
+case, record when the relationship ended or the one-off transaction was completed. Record the
+latest account closure, completed inspection or investigation, or final judgment. Keep the case
+for at least five calendar years after the latest applicable date. Mark **Legal hold** while a
+matter is pending. Clear it only after confirming that the hold has been lifted.
+
 **Sanctions screening** (Settings → Compliance) checks customers and suppliers against a list your
 company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `dob` columns). Matching
 runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and payments
@@ -2746,6 +2752,7 @@ period, and compare the figures with what was filed.
 | Capital asset records (VAT) | At least 10 years | Federal Decree-Law No. 8 of 2017, Article 60(2) |
 | Corporate Tax records | 7 years following the end of the Tax Period they relate to | Federal Decree-Law No. 47 of 2022, Article 56(1) |
 | Register of partners or shareholders and beneficial owners | Keep the current register up to date. Keep history through the fifth anniversary of dissolution or liquidation or the longer period set by an admin. | Cabinet Decision No. 109 of 2023, Articles 11(8) and 15(1) |
+| AML cases and due diligence records | At least 5 years from the latest applicable event, including the end of the relationship, completion of a one-off transaction, account closure, completion of an inspection or investigation, or final judgment. Keep records longer if a hold applies. | Cabinet Resolution No. 134 of 2025, Article 25(1)–(2) |
 | Electronic invoices, electronic credit notes and associated data | The Tax Procedures Law period | Ministerial Decision No. 243 of 2025, Article 11 (as described in the MoF Electronic Invoicing Guidelines, section 5.4) |
 
 Longer periods apply in some cases (Cabinet Decision No. 74 of 2023, Article 3(2)):
