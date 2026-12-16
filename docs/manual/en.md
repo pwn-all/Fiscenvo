@@ -1658,7 +1658,9 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   remaining fils, in line order for ties. On its date the cost moves from the purchase into the stock
   value of the received goods still held; the share of those already sold goes to cost of sales. Recoverable
   VAT, import VAT included, is never added. Manual receipts and landed costs share the available cost in the
-  first line's account and dimensions. An edit must still cover every linked receipt and landed cost.
+  first line's account and dimensions. A bill received before delivery reserves the cost of goods still
+  expected on the order. Close a short delivery to release the unused amount. An edit must still cover
+  linked receipts, expected goods and landed costs.
 - **Kits and assembly.** Give an item **components**. Without stock tracking it is a kit: selling it takes its
   components out of stock. If you change the kit between deliveries, a return restores the components
   actually delivered, earliest delivery first. With stock tracking, an **assembly order** consumes the components

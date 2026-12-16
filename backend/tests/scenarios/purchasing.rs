@@ -235,6 +235,33 @@ async fn a_purchase_cost_is_available_for_stock_only_once() {
 }
 
 #[tokio::test]
+async fn billed_goods_keep_their_cost_until_delivery_or_order_closure() {
+    let Some(mut co) = Co::start("Farah", profile("Delivery LLC", "التوصيل", "100123456700003")).await else {
+        return;
+    };
+    let order = stock_order(&mut co, false).await;
+    let (u, base) = (&mut co.owner, &co.base);
+    let bill = u.post(&format!("{order}/bill"), quantity("2026-03-02", "100")).await;
+    let expense = &bill["expense"]["id"];
+    let po = u.post(&format!("{order}/receive"), quantity("2026-03-03", "40")).await;
+    let movements = format!("{base}/items/{}/movements", po["lines"][0]["item_id"].as_str().unwrap());
+    let receipt = json!({"kind":"receipt","date":"2026-03-04","quantity":"60","unit_cost":"10","expense_id":expense});
+    let freight = json!({"date":"2026-03-04","expense_id":expense,"amount":"600","method":"quantity","preview":true,
+        "charge":"freight","movement_ids":[po["receipts"][0]["movements"][0]]});
+    let landed = format!("{base}/stock/landed-costs");
+    let extra = u.call("POST", &landed, Some(freight)).await.0;
+    let manual = u.call("POST", &movements, Some(receipt.clone())).await.0;
+    assert_eq!((manual.as_u16(), extra.as_u16()), (422, 422), "the next 60 units already claim this cost");
+    let choices = u.get(&format!("{landed}/expenses")).await;
+    let entry = choices["expenses"].as_array().unwrap().iter().find(|e| e["id"] == *expense).unwrap();
+    assert_eq!(d(&entry["available"]), dec("0"));
+    u.post(&format!("{order}/close"), json!({})).await;
+    u.post(&movements, receipt).await;
+    let t = check_books(u, base, "2026-03-04", "short delivery closed", Expect::default()).await;
+    assert_eq!((t.get("5000"), t.get("1200"), t.get("2000")), (dec("0"), dec("1000"), dec("-1000")));
+}
+
+#[tokio::test]
 async fn an_empty_delivery_never_receives_the_order() {
     let Some(mut co) = Co::start("Maryam", profile("Supplies LLC", "التوريدات", "100123456700003")).await
     else {

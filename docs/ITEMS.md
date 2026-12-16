@@ -231,6 +231,9 @@ cash accounting and eligibility.
 
 A manual receipt linked with `expense_id` and a landed cost share one limit. Both draw on the posted cost
 in the first purchase line's account and dimensions. The server checks availability under a purchase lock.
+A supplier bill for goods still due on an open purchase order reserves their cost at the order price.
+For example, after receiving 40 of 100 billed units at AED 10, AED 400 covers the receipt and AED 600
+stays reserved. Closing the short delivery releases the AED 600. Only actual receipts post to inventory.
 A receipt over that limit returns `422 expense_id: out_of_range`. A purchase edit that would leave existing
 allocations uncovered returns `409 landed_cost`.
 

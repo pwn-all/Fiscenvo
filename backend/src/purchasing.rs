@@ -8,7 +8,7 @@
 //! Expense approvals (off by default): when on, expenses entered by accountants, and by admins above
 //! a threshold, wait for an admin or the owner. Until approved they stay out of the VAT return, the
 //! ledger, Corporate Tax and dashboards (`expenses::load_range` returns approved expenses only).
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -152,6 +152,10 @@ impl Default for PoLine {
 impl PoLine {
     fn net(&self, qty: Decimal) -> Decimal {
         round2(qty * self.unit_price)
+    }
+
+    fn stock_unit_cost(&self, fx: Decimal) -> Decimal {
+        (self.unit_price * fx).round_dp(4)
     }
 }
 
@@ -1045,7 +1049,7 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
             kind: "receipt".into(),
             date: date.clone(),
             quantity: r.quantity,
-            unit_cost: Some((line.unit_price * fx).round_dp(4)),
+            unit_cost: Some(line.stock_unit_cost(fx)),
             expense_id: None,
             reason: Some(po.number.clone()),
             location_id: Some(location),
@@ -1358,10 +1362,8 @@ fn receipt_shares(
     out
 }
 
-/// Save new allocations inside the order transaction. A pending bill reserves
-/// its units but clears no cost until it enters the books (items::postings).
-/// With no bill specified only the just-received movements need updating.
-async fn link_stock(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po, bill: Option<Uuid>) -> AppResult<()> {
+/// The bills of each line, in the same order for deliveries and remaining commitments.
+fn bill_queues(po: &Po) -> Vec<VecDeque<(Uuid, usize, Decimal)>> {
     let mut queues = vec![VecDeque::new(); po.doc.input.lines.len()];
     for b in &po.doc.bills {
         for (part, line) in b.lines.iter().enumerate() {
@@ -1380,11 +1382,61 @@ async fn link_stock(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po, bill
             }
         }
     }
+    queues
+}
+
+/// A bill may arrive first. Its undelivered units still need their cost, so
+/// another receipt or a landed charge cannot take it while the order is open.
+pub(crate) async fn expected_stock(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<items::ReceiptBill>> {
+    let rows = sqlx::query(
+        "SELECT id, number, status, expense_id, data, created_at, updated_at FROM purchase_orders
+         WHERE company_id=$1 AND expense_id IS NOT NULL AND status IN ('partially_billed','billed')",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut pending = Vec::new();
+    for row in &rows {
+        let po = decode(ctx, row)?;
+        if !po.can_receive() {
+            continue;
+        }
+        for (line, mut queue) in po.doc.input.lines.iter().zip(bill_queues(&po)) {
+            let Some(item) = line.item_id else { continue };
+            let expected = line.billed.min(line.quantity) - line.received;
+            if expected > Decimal::ZERO {
+                receipt_shares(&mut queue, line.received, Decimal::ZERO);
+                let cost = line.stock_unit_cost(po.doc.input.fx());
+                pending.push((item, receipt_shares(&mut queue, expected, cost)));
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tracked: BTreeSet<_> =
+        items::load_items(st, ctx).await?.into_iter().filter(|i| i.data.track_stock).map(|i| i.id).collect();
+    Ok(pending.into_iter().filter(|(id, _)| tracked.contains(id)).flat_map(|(_, links)| links).collect())
+}
+
+/// Save new allocations inside the order transaction. A pending bill reserves
+/// its units but clears no cost until it enters the books (items::postings).
+/// With no bill specified only the just-received movements need updating.
+async fn link_stock(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po, bill: Option<Uuid>) -> AppResult<()> {
+    let mut queues = bill_queues(po);
     let receipts = &po.doc.receipts;
     let first = if bill.is_some() { 0 } else { receipts.len().saturating_sub(1) };
     let ids: Vec<_> = receipts[first..].iter().flat_map(|r| r.movements.iter().copied()).collect();
     if ids.is_empty() || queues.iter().all(VecDeque::is_empty) {
         return Ok(());
+    }
+    if bill.is_none() {
+        // Move undelivered commitments to actual receipt links under the same
+        // locks as manual receipts and landed charges, always in bill order.
+        let bills: BTreeSet<_> = queues.iter().flatten().map(|b| b.0).collect();
+        for id in bills {
+            crate::assembly::lock_purchase(db, id).await?;
+        }
     }
     let rows = sqlx::query(
         "SELECT id, item_id, data FROM stock_movements WHERE company_id=$1 AND id=ANY($2) ORDER BY id FOR UPDATE",

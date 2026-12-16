@@ -441,10 +441,21 @@ impl StockCost {
     }
 }
 
+/// Read order commitments and actual allocations once for the whole purchase list.
+async fn stock_links(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Vec<items::ReceiptBill>>> {
+    let expected = crate::purchasing::expected_stock(st, ctx).await?;
+    let movements = items::load_movements(st, ctx).await?;
+    let mut links = HashMap::<_, Vec<_>>::new();
+    for link in expected.into_iter().chain(movements.into_iter().flat_map(|m| m.data.shares())) {
+        links.entry(link.expense_id).or_default().push(link);
+    }
+    Ok(links)
+}
+
 fn stock_cost(
     e: &StoredExpense,
     landed: &[Stored<LandedDoc>],
-    movements: &[items::StoredMovement],
+    links: &HashMap<Uuid, Vec<items::ReceiptBill>>,
 ) -> Option<StockCost> {
     let parts = e.data.parts();
     let group = |part: &expenses::ExpenseData| (part.cost_account(), part.dims.clone());
@@ -460,10 +471,8 @@ fn stock_cost(
     let used: Decimal =
         landed.iter().filter(|l| l.status == "posted" && l.doc.expense_id == e.id).map(|l| l.doc.amount).sum();
     groups.entry(first.clone()).or_default().taken += used;
-    for m in movements {
-        for link in m.data.shares().into_iter().filter(|b| b.expense_id == e.id) {
-            groups.entry(group(parts.get(link.part)?)).or_default().taken += link.amount;
-        }
+    for link in links.get(&e.id).into_iter().flatten() {
+        groups.entry(group(parts.get(link.part)?)).or_default().taken += link.amount;
     }
     if groups.values().any(|g| g.taken > Decimal::ZERO && g.taken > g.cost) {
         return None;
@@ -473,13 +482,13 @@ fn stock_cost(
 
 async fn available(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Option<StockCost>> {
     let landed = inventory::load_all(st, ctx, LANDED, None).await?;
-    let movements = items::load_movements(st, ctx).await?;
-    Ok(stock_cost(e, &landed, &movements))
+    let links = stock_links(st, ctx).await?;
+    Ok(stock_cost(e, &landed, &links))
 }
 
 /// One purchase's stock allocations are checked one at a time, against its cost as last saved, held until `conn`'s
 /// transaction ends.
-async fn lock_purchase(conn: &mut sqlx::PgConnection, expense: Uuid) -> AppResult<()> {
+pub(crate) async fn lock_purchase(conn: &mut sqlx::PgConnection, expense: Uuid) -> AppResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("landed:{expense}"))
         .execute(conn)
@@ -502,8 +511,8 @@ pub async fn ensure_cost_kept(
     if !next.booked() && !landed.iter().any(|l| l.status == "posted" && l.doc.expense_id == next.id) {
         return Ok(());
     }
-    let movements = items::load_movements(st, ctx).await?;
-    if stock_cost(next, &landed, &movements).is_none() {
+    let links = stock_links(st, ctx).await?;
+    if stock_cost(next, &landed, &links).is_none() {
         return Err(AppError::conflict(
             "landed_cost",
             "This purchase must cover the cost already assigned to stock receipts and landed costs",
@@ -902,11 +911,10 @@ async fn landed_expenses(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
     let mut list = expenses::load_range(&st, &ctx, None, None).await?;
     list.sort_by(|a, b| b.data.date.cmp(&a.data.date));
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(&st, &ctx, LANDED, None).await?;
-    let movements = items::load_movements(&st, &ctx).await?;
+    let links = stock_links(&st, &ctx).await?;
     let mut out = Vec::new();
     for e in list.iter().take(500) {
-        let Some(StockCost { cost, taken }) = stock_cost(e, &landed, &movements).filter(|g| g.cost > Decimal::ZERO)
-        else {
+        let Some(StockCost { cost, taken }) = stock_cost(e, &landed, &links).filter(|g| g.cost > Decimal::ZERO) else {
             continue;
         };
         out.push(json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
