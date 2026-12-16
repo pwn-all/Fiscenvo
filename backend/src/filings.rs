@@ -2006,19 +2006,23 @@ pub(crate) fn vat_accounts(
     let (mut held, mut timing) = ((Decimal::ZERO, Decimal::ZERO), (Decimal::ZERO, Decimal::ZERO));
     // A bill's input VAT changes belong to the return of their own day, as the period's own entries do.
     let document = |p: &ledger::Posting| p.source_id.is_some() && p.source != ledger::INPUT_VAT;
+    // ER Art. 55 allocations belong to their VAT period. On the cash basis the same
+    // VAT moves out of 1300 only as the purchase is paid, possibly in a later period.
+    let recovery = |p: &ledger::Posting| matches!(p.source, "vat_recovery" | "capital_vat");
     // Payments to the FTA (bank lines) and voluntary disclosures (another return's tax) are not this return's.
     let settlement = |p: &ledger::Posting| p.source == "bank" || p.source == "disclosure";
     for p in books.iter().filter(|p| !settlement(p) && start <= p.date && p.date <= end) {
         let (output, input) = vat(p);
         held = (held.0 + output, held.1 + input);
         // A document's entries here are replaced below by all its VAT; entries of no document are the period's own.
-        if document(p) {
+        if document(p) || recovery(p) {
             timing = (timing.0 - output, timing.1 - input);
         }
     }
     // A bad debt's entries belong to the return of their own date, whichever return holds the invoice.
     let ours = |p: &&ledger::Posting| match p.source {
         "bad_debt" | "bad_debt_recovered" => start <= p.date && p.date <= end,
+        _ if recovery(p) => start <= p.date && p.date <= end,
         _ => document(p) && p.source_id.is_some_and(|id| in_return.contains(&id)),
     };
     for p in accrual.iter().filter(|p| !settlement(p)).filter(ours) {

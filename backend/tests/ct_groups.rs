@@ -1150,6 +1150,7 @@ async fn group_apportions_residual_input_tax_over_all_members() {
     b.ok("PUT", &format!("/api/companies/{c}/ledger/settings"), Some(json!({ "basis": "cash" }))).await;
     let f = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-04-01"), None).await;
     assert_eq!(f["vat_accounts"]["ok"], true, "{}", f["vat_accounts"]);
+    assert_eq!(d(&f["vat_accounts"]["input"]["timing"]), "50", "only the recoverable share is outstanding");
     let faf = b.ok("GET", &format!("/api/companies/{a}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
     assert_eq!(faf["vat_accounts"]["ok"], true, "{}", faf["vat_accounts"]);
 }
