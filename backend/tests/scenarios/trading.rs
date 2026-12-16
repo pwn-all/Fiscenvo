@@ -351,11 +351,13 @@ async fn trading_company_month() {
     omar.post(&format!("{eur_url}/receive"), json!({ "date": "2026-11-14" })).await;
     check_books(&mut omar, &base, &today, "EUR goods received", unbilled("6018.45")).await;
     let billed =
-        omar.post(&format!("{eur_url}/bill"), json!({ "date": "2026-11-15", "document_number": "DL-2026-8841" })).await;
+        omar.post(&format!("{eur_url}/bill"), json!({ "date": "2026-11-15", "document_number": "DL-2026-8841", "supply_date":"2026-11-14", "permit_no":"DXB-8841" })).await;
     assert_eq!(
         (billed["expense"]["treatment"].as_str(), billed["expense"]["vat_amount"].as_str()),
-        (Some("reverse_charge"), Some("75.00"))
+        (Some("import_goods"), Some("75.00"))
     );
+    assert_eq!(billed["expense"]["customs"], "reverse_charge");
+    assert_eq!(billed["expense"]["permit_no"], "DXB-8841");
     let eur_bill = co.p(&format!("expenses/{}", id(&billed["expense"])));
     let mut b = omar.get(&eur_bill).await;
     (b["paid_at"], b["payment_method"]) = (json!("2030-12-31"), json!("bank_transfer"));
@@ -490,11 +492,12 @@ async fn trading_company_month() {
 
     // --- Phase 9: the November VAT return: prepared, reconciled, approved and filed; the books closed ---------------
     let f = check_vat(&mut omar, &base, "2026-11-01", "2026-11-30", "November VAT").await;
-    // Dubai: 12,100 + 24,800 + 23,600 − 3,740 returned = 56,760; export 2,644.20 − 264.42; Shopify and the
-    // Italian supplier self-assessed (a foreign supplier's bill is booked as reverse charge, docs/PURCHASING.md).
+    // Dubai: 12,100 + 24,800 + 23,600 − 3,740 returned = 56,760; export 2,644.20 − 264.42; Shopify services in
+    // box 3, imported Italian machines in box 6. Both are self-assessed and recoverable in box 10.
     assert_eq!(vat_box(&f, "1b"), (dec("56760"), dec("2838"), Decimal::ZERO));
     assert_eq!(vat_box(&f, "4").0, dec("2379.78"));
-    assert_eq!(vat_box(&f, "3"), (dec("7116.53"), dec("355.82"), Decimal::ZERO));
+    assert_eq!(vat_box(&f, "3"), (dec("1098.08"), dec("54.90"), Decimal::ZERO));
+    assert_eq!(vat_box(&f, "6"), (dec("6018.45"), dec("300.92"), Decimal::ZERO));
     assert_eq!(vat_box(&f, "10").1, dec("355.82"));
     assert_eq!(vat_box(&f, "9").1, dec("1220"), "the phones' bill and the freight");
     assert_eq!(vat_box(&f, "14").1, dec("1618"));
