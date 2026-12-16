@@ -980,6 +980,7 @@ async fn apply_rows(
         }
     }
 
+    let mut old_excise_movements = false;
     let mut tx = ctx.begin(&st.db).await?;
     // A second restore into the same company waits here, then finds it no longer empty.
     sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
@@ -1109,6 +1110,7 @@ async fn apply_rows(
                     row.insert(c.to_string(), json!(format!("\\x{}", crypto::hex(&cipher))));
                 }
                 if table == "companies" {
+                    old_excise_movements = !row.contains_key("excise_movements_from");
                     restore_company(&mut tx, ctx, row, &columns).await?;
                     continue;
                 }
@@ -1131,6 +1133,17 @@ async fn apply_rows(
             }
         }
         done += insert(&mut tx, table, &batch_cols, &mut batch).await?;
+    }
+    if old_excise_movements {
+        // Apply migration 0521 once all the periods of an older backup are known.
+        sqlx::query(
+            "UPDATE companies SET excise_movements_from = greatest(books_closed_until, (
+            SELECT max(period_end) FROM filings WHERE company_id=$1 AND status IN ('approved','submitted','filed')
+        )) + 1 WHERE id=$1",
+        )
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(done)

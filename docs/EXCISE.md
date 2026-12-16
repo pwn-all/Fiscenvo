@@ -112,12 +112,12 @@ of the EX200 return.
 | Production at a duty-paid location (goods ready for retail sale) | Receipt, event `production` | Due | 2 |
 | Production in a designated zone | Receipt, event `production`, at the zone | Suspended | – |
 | Goods leave a zone for a duty-paid location | Transfer zone → other location, on the sent date | Due | 3 or 4 |
-| Sale in the UAE from a zone | Invoice from the zone to a UAE customer | Due | 3 or 4 |
+| Sale in the UAE from a zone | Delivery in the UAE from the zone, including to a foreign buyer | Due | 3 or 4 |
 | Consumption or an unexcused shortage in a zone (also a stock count shortage there) | Adjustment, event `consumed` or `lost`, at the zone | Due | 3 (nothing crosses customs) |
 | Destroyed with approval, notified or natural shortage | Adjustment, event `destroyed` | None | – |
 | Transfer between zones | Transfer zone → zone | Suspended (Law Art. 14) | – |
-| Export from a zone | Invoice from the zone to a customer outside the UAE | Suspended | – |
-| Export of duty-paid goods | Invoice from a duty-paid location to a customer outside the UAE, with its own complete export evidence (invoices issued before 14 December 2026: proof of export on) | Deductible (Law Art. 16(1)(a)), on the invoice's date | 7 |
+| Export from a zone | Delivery abroad from the zone with evidence under ER Art. 14 | Suspended | – |
+| Export of duty-paid goods | Delivery abroad from a duty-paid location, with its own complete export evidence (invoices issued before 14 December 2026: proof of export on) | Deductible (Law Art. 16(1)(a)), on the invoice's date | 7 |
 | Duty-paid goods used to make other excise goods | Adjustment, event `input`, at a duty-paid location | Deductible (Law Art. 16(1)(b)) | 7 |
 | Duty-paid goods brought into a zone | Transfer duty-paid location → zone, on the received date | Deductible (EX202A "Enter DZ") | 7 |
 | Purchase of duty-paid goods from a registered supplier | Receipt with no excise event | Nothing more; excise is in the price | – |
@@ -126,7 +126,13 @@ of the EX200 return.
 
 Notes:
 
-- A customer outside the UAE makes an invoice an export; no customer is a UAE sale.
+- Use the delivery address for the physical destination. Without a separate address, identify an export to
+  the overseas buyer with the export flag or complete evidence on the zero-rated invoice. A foreign billing
+  address alone is insufficient. A zone exit counts as a release until the export is evidenced. Customs
+  suspension can support an exempt zone export under ER Art. 14. For duty-paid goods, ER Art. 16(6)
+  requires customs and commercial evidence or a shipping certificate and official evidence.
+- Migration 0521 preserves the previous destination and inventory rules through the last approved,
+  submitted or filed period or closed day, whichever is later. Older backups use the same cut-off.
 - An export's evidence is the VAT one ([TAX-FILING.md](TAX-FILING.md#exports)), recorded on the invoice after issue.
   It counts for excise when it is complete while the excise period of the invoice's date and the books on that day are
   open (`export_evidence.excise_deducted`): two identical exports, one with its evidence, deduct only that one.

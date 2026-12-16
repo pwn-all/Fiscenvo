@@ -1258,3 +1258,124 @@ async fn stockpile_and_accepted_sugar_evidence() {
     req["stockpile"][0]["reason"] = json!("");
     assert_eq!(ceo.call("PUT", &jan, Some(req)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+struct Warehouse {
+    b: Browser,
+    base: String,
+    main: String,
+    zone: String,
+    energy: String,
+    customer: String,
+}
+
+async fn warehouse(from: &str) -> Option<Warehouse> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@falcon.ae"), pw).await;
+    let profile = json!({
+        "legal_name": "Falcon Beverages LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let stock = format!("{base}/stock");
+    let settings = json!({"registered":true, "trn":"100234567800003","registered_from":from,
+        "activities":["importer","warehouse_keeper"],"export_evidence":true});
+    ceo.ok("PUT", &format!("{base}/excise/settings"), Some(settings)).await;
+    let locations = format!("{stock}/locations");
+    let main = ceo.ok("GET", &locations, None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let zone = ceo.ok("POST", &locations, Some(json!({"name":"Bonded","designated_zone":"DZ-0033"}))).await;
+    let energy = item(&mut ceo, &base, "Energy", "E1", json!({"category":"energy","retail_price":"10"})).await;
+    let buyer = json!({"kind":"business","name":"Overseas","legal_name":"Overseas","foreign_tax_id":"US123456789",
+        "address":{"street":"Main St","city":"New York","country":"US","region":"NY"}});
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(buyer)).await;
+    Some(Warehouse {
+        b: ceo,
+        base,
+        main,
+        zone: zone["id"].as_str()?.to_string(),
+        energy,
+        customer: customer["id"].as_str()?.to_string(),
+    })
+}
+
+impl Warehouse {
+    fn sale(&self, date: &str, item: &str, qty: &str, location: &str) -> Value {
+        json!({"kind":"invoice","customer_id":self.customer,"issue_date":date,"currency":"AED",
+               "payment_means":"30","transaction_flags":"00000000","location_id":location,
+               "delivery":{"address":{"street":"The Walk","city":"Dubai","country":"AE","emirate":"DXB"}},
+               "lines":[{"description":"Drinks","item_type":"G","hs_code":"220299","quantity":qty,
+                   "unit_code":"H87","unit_price":"10","tax_category":"S","item_id":item}]})
+    }
+
+    async fn issue(&mut self, body: Value) -> String {
+        let path = format!("{}/invoices", self.base);
+        let draft = self.b.ok("POST", &path, Some(body)).await;
+        let url = format!("{path}/{}", draft["id"].as_str().unwrap());
+        self.b.ok("POST", &format!("{url}/issue"), None).await;
+        url
+    }
+
+    async fn period(&mut self, month: &str) -> Value {
+        self.b.ok("GET", &format!("{}/filings/excise/{month}-01", self.base), None).await
+    }
+
+    async fn proof(&mut self, path: &str, date: &str) {
+        let proof =
+            json!({"kind":"direct","exported_on":date,"customs_declaration":"101-1","transport_document":"AWB 176-1"});
+        self.b.ok("PUT", &format!("{path}/export-evidence"), Some(proof)).await;
+    }
+
+    fn export(&self, date: &str, item: &str, qty: &str, location: &str) -> Value {
+        let mut doc = self.sale(date, item, qty, location);
+        doc["delivery"]["address"] = json!({"street":"Main St","city":"Toronto","country":"CA","region":"ON"});
+        doc["transaction_flags"] = json!("00000001");
+        doc["lines"][0]["tax_category"] = json!("Z");
+        doc
+    }
+}
+
+#[tokio::test]
+async fn excise_follows_delivery_not_a_foreign_billing_address() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let receipt = json!({"kind":"receipt","date":"2026-01-01","quantity":"110","unit_cost":"3","location_id":w.zone,"excise":"import"});
+    movement(&mut w.b, &w.base, &w.energy, receipt).await;
+    let sale = w.sale("2026-01-10", &w.energy, "100", &w.zone);
+    w.issue(sale).await;
+    let r = w.period("2026-01").await;
+    assert_eq!(boxed(&r, "3").1, d("500"));
+    let bs = w.b.ok("GET", &format!("{}/ledger/reports/balance-sheet?as_of=2026-01-31", w.base), None).await;
+    assert_eq!(line(&bs["liabilities"], "2150"), d("500"));
+    let export = w.export("2026-01-12", &w.energy, "10", &w.zone);
+    let path = w.issue(export).await;
+    // Until the export is evidenced, an exit from suspension is a release.
+    assert_eq!(boxed(&w.period("2026-01").await, "3").1, d("550"));
+    w.proof(&path, "2026-01-13").await;
+    let r = w.period("2026-01").await;
+    assert_eq!(boxed(&r, "3").1, d("500"));
+    assert_eq!(boxed(&r, "7").1, d("0"));
+    let movements = &r["excise"]["declarations"]["zone_movements"];
+    assert_eq!(movements[1]["movement"], "release");
+    assert_eq!(movements[2]["movement"], "export");
+
+    // A UAE delivery from duty-paid stock is neither a fresh release nor an export.
+    let receipt = json!({"kind":"receipt","date":"2026-01-14","quantity":"1","unit_cost":"3","location_id":w.main,"excise":"import"});
+    movement(&mut w.b, &w.base, &w.energy, receipt).await;
+    w.issue(w.sale("2026-01-15", &w.energy, "1", &w.main)).await;
+    let r = w.period("2026-01").await;
+    assert_eq!(boxed(&r, "1").1, d("5"));
+    assert_eq!(boxed(&r, "3").1, d("500"));
+    assert_eq!(boxed(&r, "7").1, d("0"));
+}

@@ -1396,11 +1396,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
                 money(value),
                 money(tax),
                 excise_code(kind, zone).into(),
-                if excise::exported(s) {
-                    text(customer.map_or("", |c| c.address.country.as_str()), 50)
-                } else {
-                    String::new()
-                },
+                text(excise::destination(&b, s).unwrap_or_default(), 50),
                 if foreign { text(&s.doc.input.currency, 3) } else { "XXX".into() },
                 money(if foreign { sign * t.lines[i].net } else { Decimal::ZERO }),
                 // Excise is computed in AED; shown at the document's rate too.

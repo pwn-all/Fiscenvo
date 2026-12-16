@@ -507,6 +507,7 @@ pub struct Books {
     /// From this day excise per unit rounds half away from zero (`unit_tax`); `None`: always (migration 0097).
     pub half_up_from: Option<Date>,
     paid_from: Option<Date>,
+    movements_from: Option<Date>,
 }
 
 impl Books {
@@ -520,11 +521,9 @@ impl Books {
     }
 
     async fn load_with(st: &AppState, ctx: &CompanyCtx, with_invoices: bool, profile: Profile) -> AppResult<Books> {
-        let evidence_from: Option<Date> =
-            sqlx::query_scalar("SELECT excise_evidence_from FROM companies WHERE id = $1")
-                .bind(ctx.id)
-                .fetch_one(&st.db)
-                .await?;
+        let (evidence_from, paid_from, half_up_from, movements_from) = sqlx::query_as(
+            "SELECT excise_evidence_from, excise_paid_from, excise_half_up_from, excise_movements_from FROM companies WHERE id=$1"
+        ).bind(ctx.id).fetch_one(&st.db).await?;
         let items = items::load_items(st, ctx)
             .await?
             .into_iter()
@@ -548,14 +547,9 @@ impl Books {
             movements: items::load_movements(st, ctx).await?,
             transfers: inventory::load_transfers(st, ctx).await?,
             invoices,
-            paid_from: sqlx::query_scalar("SELECT excise_paid_from FROM companies WHERE id=$1")
-                .bind(ctx.id)
-                .fetch_one(&st.db)
-                .await?,
-            half_up_from: sqlx::query_scalar("SELECT excise_half_up_from FROM companies WHERE id = $1")
-                .bind(ctx.id)
-                .fetch_one(&st.db)
-                .await?,
+            paid_from,
+            half_up_from,
+            movements_from,
         })
     }
 
@@ -584,9 +578,26 @@ impl Books {
     }
 }
 
-/// Goods sold to a customer outside the UAE leave the State (an export); no customer is a UAE sale.
-pub fn exported(s: &Stored) -> bool {
-    s.doc.customer.as_ref().is_some_and(|c| c.data.address.country != "AE")
+/// Excise ER Arts. 12 and 14: a billing address does not establish that goods left the State.
+/// The deliver-to address takes precedence. An export without a separate address uses the declared
+/// export's overseas buyer. Earlier locked books keep the old country test (migration 0521).
+pub fn destination<'a>(b: &Books, s: &'a Stored) -> Option<&'a str> {
+    let i = &s.doc.input;
+    let buyer = s.doc.customer.as_ref().map(|c| c.data.address.country.as_str());
+    let country = if legacy_movement(b, s) {
+        buyer
+    } else if let Some(address) = i.delivery.as_ref().and_then(|d| d.address.as_ref()) {
+        Some(address.country.as_str())
+    } else if i.flag(crate::pint_ae::FLAG_EXPORT) || invoices::goods_export(s) && export_deducted(b, s) {
+        buyer
+    } else {
+        None
+    };
+    country.filter(|c| !c.is_empty() && *c != "AE")
+}
+
+fn legacy_movement(b: &Books, s: &Stored) -> bool {
+    v::parse_date(&s.doc.input.issue_date).zip(b.movements_from).is_some_and(|(day, from)| day < from)
 }
 
 /// Goods change hands (`invoices::goods_move`, frozen on the document when it is issued); price and tax
@@ -610,8 +621,11 @@ pub fn invoice_kind(b: &Books, s: &Stored) -> Option<&'static str> {
     if s.kind != "invoice" || !moves_goods(s) {
         return None;
     }
-    match (b.zone(s.doc.input.location_id.unwrap_or(b.main())).is_some(), exported(s)) {
-        (true, false) => Some("release"),
+    let zone = b.zone(s.doc.input.location_id.unwrap_or(b.main())).is_some();
+    let abroad = destination(b, s).is_some();
+    match (zone, abroad) {
+        (true, true) if legacy_movement(b, s) || export_deducted(b, s) => None,
+        (true, _) => Some("release"),
         (false, true) if export_deducted(b, s) => Some("export"),
         _ => None,
     }
@@ -621,6 +635,14 @@ pub fn invoice_kind(b: &Books, s: &Stored) -> Option<&'static str> {
 /// open (`ExportEvidence::excise_deducted`, invoices issued from per-export evidence on); documents issued before, when
 /// the company keeps the proof of its exports (`Profile::export_evidence`).
 pub fn export_deducted(b: &Books, s: &Stored) -> bool {
+    // A customs suspension alone proves a zone export (Art. 14), not a deduction of paid duty
+    // under Art. 16(6), which requires the evidence of physical export.
+    if !legacy_movement(b, s)
+        && s.doc.export_evidence.as_ref().is_some_and(|e| e.suspension)
+        && b.zone(s.doc.input.location_id.unwrap_or(b.main())).is_none()
+    {
+        return false;
+    }
     match s.doc.export_evidence_required {
         true => s.doc.export_evidence.as_ref().is_some_and(|e| e.excise_deducted),
         false => b.profile.export_evidence,
@@ -1192,9 +1214,9 @@ fn zone_movements(b: &Books, from: Date, to: Date) -> Vec<Value> {
     }
     for s in b.invoices.iter().filter(|s| moves_goods(s)) {
         let loc = s.doc.input.location_id.unwrap_or(main);
-        let movement = match (s.kind.as_str(), exported(s)) {
-            ("invoice", true) => "export",
-            ("invoice", false) => "release",
+        let movement = match (s.kind.as_str(), invoice_kind(b, s)) {
+            ("invoice", Some("release")) => "release",
+            ("invoice", _) => "export",
             _ => "return",
         };
         for l in &s.doc.input.lines {
@@ -1322,7 +1344,6 @@ pub async fn figures(
         .collect();
     incomplete.sort();
     check("excise_content_missing", "warning", incomplete);
-    let main = b.main();
     check(
         "excise_exports_not_deducted",
         "info",
@@ -1330,10 +1351,9 @@ pub async fn figures(
             .iter()
             .filter(|s| {
                 s.kind == "invoice"
-                    && exported(s)
+                    && destination(&b, s).is_some()
                     && in_period(&s.doc.input.issue_date)
                     && has_excise(s)
-                    && b.zone(s.doc.input.location_id.unwrap_or(main)).is_none()
                     && !export_deducted(&b, s)
             })
             .map(|s| s.id.to_string())
@@ -1609,7 +1629,7 @@ fn stamps_needed(b: &Books, pending: Option<&Pending>) -> HashMap<Uuid, Decimal>
     let (mut zone_sales, mut t, mut s): (HashMap<Uuid, Decimal>, HashMap<Uuid, Decimal>, HashMap<Uuid, Decimal>) =
         Default::default();
     let mut sale = |doc: &Stored| {
-        if exported(doc) || !moves_goods(doc) {
+        if destination(b, doc).is_some() || !moves_goods(doc) {
             return;
         }
         let sign = if doc.kind == "credit_note" { -Decimal::ONE } else { Decimal::ONE };

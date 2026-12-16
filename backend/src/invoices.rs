@@ -954,7 +954,9 @@ pub fn goods_export(s: &Stored) -> bool {
     s.issued()
         && s.kind == "invoice"
         && i.debit_note.is_none()
-        && (abroad || i.flag(pint_ae::FLAG_EXPORT))
+        && (abroad
+            || i.flag(pint_ae::FLAG_EXPORT)
+            || i.delivery.as_ref().and_then(|d| d.address.as_ref()).is_some_and(|a| a.country != "AE"))
         && i.lines.iter().any(|l| l.tax_category == "Z" && l.item_type != "S")
 }
 

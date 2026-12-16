@@ -1797,6 +1797,10 @@ Fiscenvo checks the period's data and lists what it finds:
 If data changes after approval, the return shows "Figures changed after approval. Reopen and approve
 again before filing." An owner or admin chooses **Reopen**, and the return goes back to **Open**.
 
+**Excise goods.** Enter the physical delivery address on each sale, including a UAE collection by an
+overseas customer. For goods sent abroad, mark the export and record its evidence on the invoice.
+A sale from a designated zone counts as a release until the export is evidenced.
+
 ### 6.6 Filing
 
 There is no public FTA filing interface, so the default is manual filing:
