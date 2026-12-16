@@ -100,7 +100,21 @@ pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid
     if kind == "file" {
         crate::excise::index_declarations(&mut tx, ctx).await?;
     }
+    // A folder is locked before its emptiness is checked (the statement below, with a snapshot taken after the lock):
+    // what is being put in it holds it (`files::hold_folder`), so it is either committed and seen, or refused.
+    let folder = kind == "folder"
+        && sqlx::query(
+            "SELECT 1 FROM file_folders WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
     let done = sqlx::query(trash).bind(id).bind(ctx.id).bind(ctx.auth.user_id).execute(&mut *tx).await?;
+    if done.rows_affected() == 0 && folder {
+        return Err(AppError::conflict("folder_not_empty", "Move or delete what is in the folder first"));
+    }
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
     }
@@ -275,10 +289,10 @@ pub async fn restore(
             return Err(AppError::not_found());
         }
     }
-    if kind == "file" || kind == "folder" {
-        crate::files::check_restore(&st, &ctx, &kind, id).await?;
-    }
     let mut tx = ctx.begin(&st.db).await?;
+    if kind == "file" || kind == "folder" {
+        crate::files::check_restore(&st, &ctx, &mut tx, &kind, id).await?;
+    }
     if kind == "expense" {
         let e = crate::expenses::load_locked(&mut tx, &ctx, id, true).await?;
         crate::expenses::ensure_open(&st, &ctx, &e.data, e.imported).await?;
@@ -334,9 +348,13 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
         // Retain the evidence of paid excise in the same way, including unindexed declarations.
         "DELETE FROM files f WHERE f.excise_evidence IS FALSE AND f.deleted_at < now() - interval '30 days' AND NOT EXISTS (SELECT 1 FROM dd_mandates m \
          WHERE m.company_id = f.company_id AND (m.form_file_id = f.id OR NOT m.form_indexed)) RETURNING id",
+        // Nor one still holding a live file or folder (left there by a version without `files::hold_folder`): it would
+        // take them along unseen; restoring the folder brings them back. UNION: a loop in the tree ends.
         "DELETE FROM file_folders f WHERE f.deleted_at < now() - interval '30 days' AND NOT EXISTS ( \
-         WITH RECURSIVE tree(id) AS (SELECT f.id UNION ALL SELECT c.id FROM file_folders c JOIN tree t ON c.parent_id = t.id) \
-         SELECT 1 FROM files x WHERE x.folder_id IN (SELECT id FROM tree) AND (x.excise_evidence IS NOT FALSE OR \
+         WITH RECURSIVE tree(id, live) AS (SELECT f.id, false UNION SELECT c.id, c.deleted_at IS NULL FROM file_folders c \
+         JOIN tree t ON c.parent_id = t.id) \
+         SELECT 1 FROM tree WHERE live UNION ALL \
+         SELECT 1 FROM files x WHERE x.folder_id IN (SELECT id FROM tree) AND (x.deleted_at IS NULL OR x.excise_evidence IS NOT FALSE OR \
          EXISTS (SELECT 1 FROM dd_mandates m WHERE m.company_id = x.company_id \
          AND (m.form_file_id = x.id OR NOT m.form_indexed)))) RETURNING id",
     ] {

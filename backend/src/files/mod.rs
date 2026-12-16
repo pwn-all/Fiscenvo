@@ -285,6 +285,23 @@ pub fn keep_until(added: Date, years: u32) -> Date {
     Date::from_calendar_date(year, Month::December, 31).unwrap_or(Date::MAX)
 }
 
+/// Holds `folder` until the commit if it is live (the top level always is), so it cannot go to the trash meanwhile:
+/// `trash::move_to_trash` locks it before checking that it is empty, and sees what was put in it. A file or folder
+/// left live in a trashed folder would be hidden, then purged with it.
+pub(crate) async fn hold_folder(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    folder: Option<Uuid>,
+) -> AppResult<bool> {
+    let Some(id) = folder else { return Ok(true) };
+    Ok(sqlx::query("SELECT 1 FROM file_folders WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR SHARE")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some())
+}
+
 fn file_keep(tree: &Tree, f: &Stored) -> Option<Date> {
     tree.retention(f.folder_id).map(|y| keep_until(f.created_at.date(), y))
 }
@@ -1003,6 +1020,9 @@ async fn insert_in(
     mime: &str,
     version: &VersionData,
 ) -> AppResult<Uuid> {
+    if !hold_folder(tx, ctx, folder).await? {
+        return Err(AppError::field("folder_id", "not_found"));
+    }
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO files (id, company_id, folder_id, data) VALUES ($1, $2, $3, $4)")
         .bind(id)
@@ -1173,6 +1193,9 @@ async fn update(
     };
     // Archived: no more reminders. A new date, or the file taken out of the archive: the stages start again.
     let mut tx = ctx.begin(&st.db).await?;
+    if !hold_folder(&mut tx, &ctx, req.folder_id).await? {
+        return Err(AppError::field("folder_id", "not_found"));
+    }
     sqlx::query(
         "UPDATE files SET folder_id = $3, data = $4, expires_on = $5, \
          reminded = CASE WHEN $6 THEN 0 WHEN expires_on IS DISTINCT FROM $5 OR reminded = 0 THEN NULL ELSE reminded END, \
@@ -1412,6 +1435,9 @@ async fn create_folder(
     let data =
         FolderData { name: req.name, area: req.area, members: req.members, retention_years: req.retention_years };
     let mut tx = ctx.begin(&st.db).await?;
+    if !hold_folder(&mut tx, &ctx, req.parent_id).await? {
+        return Err(AppError::field("parent_id", "not_found"));
+    }
     sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(ctx.id)
@@ -1471,6 +1497,9 @@ async fn update_folder(
     let data =
         FolderData { name: req.name, area: req.area, members: req.members, retention_years: req.retention_years };
     let mut tx = ctx.begin(&st.db).await?;
+    if !hold_folder(&mut tx, &ctx, req.parent_id).await? {
+        return Err(AppError::field("parent_id", "not_found"));
+    }
     sqlx::query(
         "UPDATE file_folders SET parent_id = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
     )
@@ -1549,20 +1578,31 @@ pub fn trash_label(
 }
 
 /// A trashed file or folder comes back only into a live folder it may still change.
-pub async fn check_restore(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
+/// In the restore's transaction: the folder it goes back to is held until it commits (`hold_folder`).
+pub async fn check_restore(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    kind: &str,
+    id: Uuid,
+) -> AppResult<()> {
     let sql = if kind == "folder" {
         "SELECT parent_id FROM file_folders WHERE id = $1 AND company_id = $2"
     } else {
         "SELECT folder_id FROM files WHERE id = $1 AND company_id = $2"
     };
-    let parent: Option<Uuid> =
-        sqlx::query_scalar(sql).bind(id).bind(ctx.id).fetch_optional(&st.db).await?.ok_or_else(AppError::not_found)?;
+    let parent: Option<Uuid> = sqlx::query_scalar(sql)
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::not_found)?;
     let tree = Tree::load(st, ctx, true).await?;
     // A folder's own access rules count too: a member it is closed to does not bring it back.
     if !tree.reaches(ctx, if kind == "folder" { Some(id) } else { parent }, true) {
         return Err(AppError::not_found());
     }
-    if !tree.live(parent) {
+    if !tree.live(parent) || !hold_folder(tx, ctx, parent).await? {
         return Err(AppError::conflict("folder_in_trash", "Restore its folder first"));
     }
     Ok(())

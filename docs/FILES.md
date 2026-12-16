@@ -45,6 +45,10 @@ answer 404. Files at the top level follow the files area alone.
   checked and sealed with the file's data; automation rules hear `file.created`, `updated` and
   `request_fulfilled` (a document request's first file), and reach only members who see the file's folder. A folder goes to the
   trash only when empty; a file comes back from the trash only into a live folder it may still change.
+  Whatever goes into a folder (an upload, a move, a new subfolder, a restore) holds it until it is saved, and trashing
+  the folder takes it first and then checks that it is empty: an upload racing the trash is refused
+  (`422 folder_id: not_found`) or keeps the folder out of the trash (`409 folder_not_empty`), never hidden in it. A trashed
+  folder that still holds a live file or folder (left by an earlier version) is never purged: restoring it brings them back.
 
 ### Search
 
