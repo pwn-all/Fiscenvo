@@ -55,6 +55,11 @@ pub struct TaxGroup {
     pub ownership: BTreeMap<Uuid, Decimal>,
     /// Member → its unused Tax Losses from before it joined, as declared (Art. 42(3)).
     pub pre_grouping_losses: BTreeMap<Uuid, Decimal>,
+    /// The Tax Group's own Art. 20(3) election, distinct from every member's prior decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realisation: Option<corporate_tax::Realisation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub realisation_history: Vec<corporate_tax::Realisation>,
     /// The group returns marked filed, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub filed: Vec<GroupFiling>,
@@ -249,6 +254,14 @@ pub async fn validate(st: &AppState, auth: &Auth, companies: &[Uuid], tg: &mut T
     let from = v::parse_date(&tg.effective_from);
     if !from.is_some_and(|d| s.ct_started(d) && ct_period(&s, d).start == d) {
         e.add("tax_group.effective_from", "not_period_start");
+    }
+    corporate_tax::validate_election(&mut tg.realisation, loaded.iter().any(|m| m.profile.bank_or_insurer), e);
+    if let Some(day) = tg.realisation.as_ref().and_then(|r| v::parse_date(&r.from))
+        && (Some(day) < from
+            || ct_period(&s, day).start != day
+            || tg.effective_to.as_deref().and_then(v::parse_date).is_some_and(|end| day > end))
+    {
+        e.add("realisation.from", "not_period_start");
     }
     if let Some(to) = &tg.effective_to {
         match v::parse_date(to) {
@@ -540,8 +553,15 @@ async fn put_tax_group(
     // The filed returns are the group's own record, not part of its definition: kept as stored now, and within its dates
     // (later periods replay from them).
     let (from, to) = (v::parse_date(&tg.effective_from), tg.effective_to.as_deref().and_then(v::parse_date));
+    let shown = g;
     let (g, ()) = consolidation::update_locked(&st, &auth, id, |g| {
-        tg.filed = g.tax_group.take().map(|old| old.filed).unwrap_or_default();
+        shown.check_tax_group(g)?;
+        let old = g.tax_group.take().unwrap_or_default();
+        tg.filed = old.filed;
+        let closed = tg.filed.iter().filter_map(|f| v::parse_date(&f.end)).max();
+        let prior = tg.realisation.as_ref().is_some_and(|r| r.from > tg.effective_from);
+        corporate_tax::record_election(old.realisation.as_ref(), &old.realisation_history,
+            &mut tg.realisation,&mut tg.realisation_history, prior,closed)?;
         let outside = |f: &GroupFiling| {
             v::parse_date(&f.start) < from || to.is_some_and(|to| v::parse_date(&f.end).is_some_and(|end| end > to))
         };
@@ -825,6 +845,18 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             }
             continue;
         }
+        let election = tg
+            .realisation_history
+            .iter()
+            .chain(tg.realisation.as_ref())
+            .rev()
+            .find(|r| v::parse_date(&r.from).is_some_and(|from| from <= p.start));
+        if election.is_some_and(|r| r.option == "fair_value") && ms.iter().any(|x| x.profile.bank_or_insurer) {
+            return Err(AppError::conflict(
+                "bank_capital_only",
+                "A Tax Group with a bank or insurer must change or withdraw a fair value election with FTA approval.",
+            ));
+        }
         let mut inputs = Vec::with_capacity(ms.len());
         let mut elim = consolidation::eliminated_pl(&sides, kind, p.start, p.end);
         for x in stock.entries(Some(p.start), p.end) {
@@ -846,9 +878,13 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             if i == l.parent {
                 continuity = choices.loss_continuity.unwrap_or(true);
             }
+            // CTGTGR1 §8.4.5. Even the decision not to elect binds every joining member.
+            let mut profile = m.profile.clone();
+            profile.realisation = election.cloned();
+            profile.realisation_history.clear();
             let (mut input, _) = corporate_tax::period_input(
                 &books[i],
-                &m.profile,
+                &profile,
                 p.start,
                 p.end,
                 false,
@@ -1152,10 +1188,12 @@ async fn file_period(
     };
     // Checked again under the row lock: of two requests marking the same return filed, the second gets 409.
     let (g, ()) = consolidation::update_locked(&st, &auth, gid, |g| {
-        let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
+        let tg = g.tax_group.as_ref().ok_or_else(AppError::not_found)?;
         if tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(p.start)) {
             return Err(AppError::conflict("already_filed", "This group return is already marked filed"));
         }
+        l.g.check_tax_group(g)?;
+        let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
         tg.filed.push(filing);
         tg.filed.sort_by(|a, b| a.start.cmp(&b.start));
         Ok(())

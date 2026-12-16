@@ -1882,35 +1882,7 @@ async fn put_profile(
     if let Some(r) = p.mne_group_revenue {
         e.decimal("mne_group_revenue", r, Decimal::ZERO, Decimal::from(10_000_000_000_000i64), 2);
     }
-    if let Some(r) = &mut p.realisation {
-        if !REALISATION_OPTIONS.contains(&r.option.as_str()) {
-            e.add("realisation.option", "invalid");
-        }
-        if p.bank_or_insurer && r.option == "fair_value" {
-            e.add("realisation.option", "bank_capital_only");
-        }
-        if crate::validate::parse_date(&r.from).is_none() {
-            e.add("realisation.from", "invalid_date");
-        }
-        r.approved_ref = r.approved_ref.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
-        e.opt_text("realisation.approved_ref", &r.approved_ref, 100);
-        if r.option == "withdrawn" {
-            r.accounts.clear();
-            if r.approved_ref.is_none() {
-                e.add("realisation.approved_ref", "required");
-            }
-        }
-        r.accounts.sort();
-        r.accounts.dedup();
-        if r.accounts.len() > 50 {
-            e.add("realisation.accounts", "too_many");
-        }
-        for (i, c) in r.accounts.iter().enumerate() {
-            if !pl_code(c) {
-                e.add(format!("realisation.accounts.{i}"), "invalid");
-            }
-        }
-    }
+    validate_election(&mut p.realisation, p.bank_or_insurer, &mut e);
     if p.history.len() > 20 {
         e.add("history", "too_many");
     }
@@ -1965,9 +1937,80 @@ async fn check_election(
     old: &Profile,
     next: &mut Profile,
 ) -> AppResult<()> {
+    let (earliest, closed): (Option<Date>, Option<Date>) = sqlx::query_as(
+        "SELECT min(period_start), max(period_end) FILTER (WHERE status IN ('approved','submitted','filed'))
+         FROM filings WHERE company_id=$1 AND kind='ct'",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut prior = false;
+    if let Some(election) = next.realisation.as_ref() {
+        let from = crate::validate::parse_date(&election.from).expect("validated");
+        if next.basis == Basis::Cash && election.option != "withdrawn" {
+            return Err(AppError::field("realisation.option", "accrual_required"));
+        }
+        let first = crate::filings::election_period(tx, ctx.id, from).await?;
+        prior = first.is_some_and(|d| d < from)
+            || earliest.is_some_and(|d| d < from)
+            || old.history.iter().chain(&next.history).any(|p| p.start < from)
+            || old.opening_losses.iter().chain(&next.opening_losses).any(|b| b.origin_end < from);
+    }
+    record_election(
+        old.realisation.as_ref(),
+        &old.realisation_history,
+        &mut next.realisation,
+        &mut next.realisation_history,
+        prior,
+        closed,
+    )
+}
+
+pub(crate) fn validate_election(election: &mut Option<Realisation>, bank: bool, e: &mut Errors) {
+    if let Some(r) = election {
+        if !REALISATION_OPTIONS.contains(&r.option.as_str()) {
+            e.add("realisation.option", "invalid");
+        }
+        if bank && r.option == "fair_value" {
+            e.add("realisation.option", "bank_capital_only");
+        }
+        if crate::validate::parse_date(&r.from).is_none() {
+            e.add("realisation.from", "invalid_date");
+        }
+        r.approved_ref = r.approved_ref.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+        e.opt_text("realisation.approved_ref", &r.approved_ref, 100);
+        if r.option == "withdrawn" {
+            r.accounts.clear();
+            if r.approved_ref.is_none() {
+                e.add("realisation.approved_ref", "required");
+            }
+        }
+        r.accounts.sort();
+        r.accounts.dedup();
+        if r.accounts.len() > 50 {
+            e.add("realisation.accounts", "too_many");
+        }
+        for (i, c) in r.accounts.iter().enumerate() {
+            if !pl_code(c) {
+                e.add(format!("realisation.accounts.{i}"), "invalid");
+            }
+        }
+    }
+}
+
+/// MD 134/2023 Art. 8. Companies and Tax Groups each have their own first
+/// election and approved, prospective changes. Never accept history from a request.
+pub(crate) fn record_election(
+    previous: Option<&Realisation>,
+    history: &[Realisation],
+    next: &mut Option<Realisation>,
+    saved: &mut Vec<Realisation>,
+    prior: bool,
+    closed: Option<Date>,
+) -> AppResult<()> {
     let choice = |r: &Realisation| (r.option.clone(), r.from.clone(), r.approved_ref.clone());
-    next.realisation_history.clone_from(&old.realisation_history);
-    if old.realisation.as_ref().map(choice) == next.realisation.as_ref().map(choice) {
+    *saved = history.to_vec();
+    if previous.map(choice) == next.as_ref().map(choice) {
         return Ok(());
     }
     let fail = || {
@@ -1976,43 +2019,27 @@ async fn check_election(
             "Elect in the first Tax Period. Later changes require an FTA approval reference and an open effective period.",
         )
     };
-    let (earliest, closed): (Option<Date>, Option<Date>) = sqlx::query_as(
-        "SELECT min(period_start), max(period_end) FILTER (WHERE status IN ('approved','submitted','filed'))
-         FROM filings WHERE company_id=$1 AND kind='ct'",
-    )
-    .bind(ctx.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let previous = old.realisation.as_ref();
     let previous_start = previous.and_then(|r| crate::validate::parse_date(&r.from));
     let committed = previous_start.is_some_and(|d| closed.is_some_and(|last| d <= last));
-    let Some(election) = next.realisation.as_ref() else {
+    let Some(election) = next.as_ref() else {
         if committed {
             return Err(fail());
         }
-        next.realisation = next.realisation_history.pop();
+        *next = saved.pop();
         return Ok(());
     };
     let from = crate::validate::parse_date(&election.from).expect("validated");
-    let first = crate::filings::election_period(tx, ctx.id, from).await?;
-    if next.basis == Basis::Cash && election.option != "withdrawn" {
-        return Err(AppError::field("realisation.option", "accrual_required"));
-    }
-    let prior = first.is_some_and(|d| d < from)
-        || earliest.is_some_and(|d| d < from)
-        || old.history.iter().chain(&next.history).any(|p| p.start < from)
-        || old.opening_losses.iter().chain(&next.opening_losses).any(|b| b.origin_end < from);
     if closed.is_some_and(|d| from <= d)
-        || ((prior || committed || !next.realisation_history.is_empty()) && election.approved_ref.is_none())
+        || ((prior || committed || !saved.is_empty()) && election.approved_ref.is_none())
         || (election.option == "withdrawn" && previous.is_none())
-        || next.realisation_history.last().is_some_and(|r| r.from >= election.from)
+        || saved.last().is_some_and(|r| r.from >= election.from)
     {
         return Err(fail());
     }
     if let Some(before) =
         previous.filter(|_| committed || (election.approved_ref.is_some() && previous_start.is_some_and(|d| d < from)))
     {
-        next.realisation_history.push(before.clone());
+        saved.push(before.clone());
     }
     Ok(())
 }

@@ -37,6 +37,16 @@ pub struct GroupData {
     pub tax_group: Option<TaxGroup>,
 }
 
+impl GroupData {
+    /// Called under the same row lock as election changes and filing.
+    pub(crate) fn check_tax_group(&self, current: &Self) -> AppResult<()> {
+        if current.companies != self.companies || current.tax_group != self.tax_group {
+            return Err(AppError::conflict("changed", "The Tax Group changed. Refresh the group and try again."));
+        }
+        Ok(())
+    }
+}
+
 fn group_key(auth: &Auth) -> Secret32 {
     crypto::hkdf32(auth.secret.as_ref(), b"einvoicing", format!("consolidation-groups:{}", auth.user_id).as_bytes())
 }
@@ -195,13 +205,14 @@ async fn update(
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
     let old = load_group(&st, &auth, id).await?;
-    let g = validate(&st, &auth, req, old.tax_group).await?;
+    let g = validate(&st, &auth, req, old.tax_group.clone()).await?;
     // A registered VAT group keeps its members; a company that joins it later is added here first (`vat_group::put`).
     if old.companies.iter().any(|c| !g.companies.contains(c)) {
         protect_members(&st, &auth, id, &old.companies).await?;
     }
-    // The Tax Group's filed returns as stored now: one marked filed meanwhile stays.
+    // The validated definition must not overwrite an election or filing saved meanwhile.
     let (g, ()) = update_locked(&st, &auth, id, |cur| {
+        old.check_tax_group(cur)?;
         let filed = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tg.filed

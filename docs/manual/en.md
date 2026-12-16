@@ -2305,6 +2305,9 @@ Every amount is shown exactly and in **whole dirhams**, as you type it into Emar
 the same, sealed like the other return files. If the return needs audited financial statements (revenue above AED 50
 million, a Qualifying Free Zone Person, or a Tax Group) and you have not answered that they were audited, the return
 says so. A Tax Group's page shows the group's aggregated schedule, with the trade between its members taken out.
+Set the group's realisation election in the last step of Tax Group setup. It applies to all members. Check
+that each account code has the same purpose in every member. The member rows show the income available for
+pre-grouping losses after the interest limit. Confirm loss continuity in each member's own return.
 
 ---
 

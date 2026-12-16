@@ -3280,3 +3280,73 @@ async fn each_member_keeps_only_its_own_continuous_pre_grouping_losses() {
     assert_eq!(r["result"]["pre_grouping_used"], "0.00");
     assert_eq!(r["result"]["tax"], "56250.00");
 }
+
+#[tokio::test]
+async fn tax_group_uses_one_realisation_election_for_all_members() {
+    let Some((mut b, _)) = owner("group-realisation").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    let standalone = json!({"realisation":{"option":"fair_value","from":"2024-01-01","accounts":["7410"]}});
+    b.ok("PUT", &format!("/api/companies/{sub}/ct-profile"), Some(standalone)).await;
+    for id in [&parent, &sub] {
+        b.ok(
+            "POST",
+            &format!("/api/companies/{id}/ledger/accounts"),
+            Some(json!({"code":"7410","name":"Unrealised gains","type":"expense"})),
+        )
+        .await;
+        book_member(&mut b, id, "2025-06-01", "1010", "7410", "100000").await;
+    }
+    book_member(&mut b, &parent, "2025-05-01", "1010", "4000", "800000").await;
+    let year = format!("{report}?start=2025-01-01");
+    let r = b.ok("GET", &year, None).await;
+    assert_eq!(r["result"]["tax"], "56250.00");
+    let tg = report.replace("/corporate-tax", "/tax-group");
+    let election = |option: &str, day: &str| {
+        json!({"parent":parent,"effective_from":"2025-01-01",
+        "ownership":{sub.clone():"100"},"realisation":{"option":option,"from":day,"accounts":["7410"]}})
+    };
+    b.ok("PUT", &tg, Some(election("fair_value", "2025-01-01"))).await;
+    let r = b.ok("GET", &year, None).await;
+    assert_eq!(r["result"]["tax"], "38250.00");
+    assert_eq!(r["result"]["unrealised_excluded"], "200000.00");
+    b.ok("POST", &format!("{report}/filed"), Some(json!({"start":"2025-01-01","filed_on":"2026-06-30"}))).await;
+    let mut next = election("capital_account", "2026-01-01");
+    assert_eq!(b.call("PUT", &tg, Some(next.clone())).await.0.as_u16(), 409);
+    next["realisation"]["approved_ref"] = json!("FTA-EX-1");
+    b.ok("PUT", &tg, Some(next)).await;
+    b.ok("PUT", &format!("/api/companies/{parent}/ct-profile"), Some(json!({"bank_or_insurer":true}))).await;
+    assert_eq!(b.call("PUT", &tg, Some(election("fair_value", "2026-01-01"))).await.0.as_u16(), 422);
+    assert_eq!(b.ok("GET", &year, None).await["result"]["tax"], "38250.00");
+}
+
+#[tokio::test]
+async fn renaming_the_group_cannot_undo_a_concurrent_tax_election() {
+    let Some((mut ceo, db)) = owner("ctg-decision").await else { return };
+    let (parent, sub, id, _) = filed_group(&mut ceo, &[]).await;
+    let group = format!("/api/groups/{id}");
+    let tg = format!("{group}/tax-group");
+    let choice = json!({"option":"capital_account","from":"2026-01-01","accounts":["7410"],"approved_ref":"FTA-EX-1"});
+    let definition = json!({"parent":parent,"effective_from":"2024-01-01","ownership":{sub.clone():"99"},
+        "pre_grouping_losses":{sub.clone():"300000"},"realisation":choice});
+    let rename = json!({"name":"New group name","companies":[parent,sub]});
+    let mut held = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM consolidation_groups WHERE id=$1 FOR UPDATE")
+        .bind(id.parse::<uuid::Uuid>().unwrap())
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let mut editor = ceo.clone();
+    let update = tokio::spawn(async move { editor.ok("PUT", &tg, Some(definition)).await });
+    common::wait_behind(&db, holder, 1).await;
+    let mut tab = ceo.clone();
+    let stale = tokio::spawn(async move { tab.call("PUT", &group, Some(rename)).await });
+    common::wait_behind(&db, holder, 2).await;
+    held.commit().await.unwrap();
+    update.await.unwrap();
+    let (status, error) = stale.await.unwrap();
+    assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("changed")));
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    let saved = groups.as_array().unwrap().iter().find(|g| g["id"] == id).unwrap();
+    assert_eq!(saved["tax_group"]["realisation"]["approved_ref"], "FTA-EX-1");
+    assert_eq!(saved["tax_group"]["filed"].as_array().unwrap().len(), 2);
+}

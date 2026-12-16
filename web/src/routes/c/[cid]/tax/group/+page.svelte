@@ -66,11 +66,14 @@
 	const steps = ['parent', 'ownership', 'period'] as const;
 	let step = $state(0);
 	let setup = $state(false);
+	let election = $state({ option: '', from: '', accounts: '', approved_ref: '' });
 	let draft = $state<TaxGroupDef>({ parent: '', effective_from: '', effective_to: '', ownership: {}, pre_grouping_losses: {} });
 	let errs = $state<Record<string, string>>({});
 	function openSetup() {
 		const g = group!;
 		const tg = g.tax_group;
+		const r = tg?.realisation;
+		election = { option: r?.option ?? '', from: r?.from ?? '', accounts: r?.accounts.join(', ') ?? '', approved_ref: r?.approved_ref ?? '' };
 		draft = {
 			parent: tg?.parent ?? g.companies[0],
 			effective_from: tg?.effective_from ?? '',
@@ -97,7 +100,10 @@
 			effective_from: draft.effective_from,
 			effective_to: draft.effective_to || null,
 			ownership: clean(draft.ownership),
-			pre_grouping_losses: clean(draft.pre_grouping_losses)
+			pre_grouping_losses: clean(draft.pre_grouping_losses),
+			realisation: election.option
+				? { ...election, from: election.from || draft.effective_from, accounts: election.accounts.split(/[\s,،]+/u).filter(Boolean) }
+				: null
 		};
 		try {
 			await put(`/api/groups/${group.id}/tax-group`, body);
@@ -107,7 +113,7 @@
 		} catch (e) {
 			errs = fieldErrors(e);
 			const keys = Object.keys(errs);
-			step = keys.some((k) => k.includes('ownership') || k.includes('pre_grouping')) ? 1 : keys.some((k) => k.includes('effective')) ? 2 : 0;
+			step = keys.some((k) => k.includes('ownership') || k.includes('pre_grouping')) ? 1 : keys.some((k) => k.includes('effective') || k.startsWith('realisation.')) ? 2 : 0;
 			toastError(e);
 		}
 	}
@@ -336,6 +342,18 @@
 								<Field id="tg-from" label={t('tg.effective_from')} type="date" bind:value={draft.effective_from} max={filed[0]?.start} error={errs['tax_group.effective_from']} />
 								<Field id="tg-to" label={t('tg.effective_to')} type="date" bind:value={draft.effective_to} optional min={filed.at(-1)?.end} error={errs['tax_group.effective_to']} />
 							</div>
+							<Field id="tg-election" label={t('ctx.realisation_option')} bind:value={election.option}
+								hint={t('tg.realisation_hint')} error={errs['realisation.option']}
+								options={[{ value: '', label: t('ctx.realisation.none') }, ...['fair_value', 'capital_account', ...(group.tax_group?.realisation ? ['withdrawn'] : [])].map((o) => ({ value: o, label: tc('ctx.realisation', o) }))]} />
+							{#if election.option}
+								<div class="grid c2">
+									<Field id="tg-election-start" type="date" label={t('ctx.realisation_from')} bind:value={election.from} optional hint={t('tg.realisation_from_hint')} error={errs['realisation.from']} />
+									<Field id="tg-election-approval" label={t('ctx.realisation_ref')} bind:value={election.approved_ref} optional={election.option !== 'withdrawn'} hint={t('ctx.realisation_ref_hint')} error={errs['realisation.approved_ref']} />
+								</div>
+								{#if election.option !== 'withdrawn'}
+									<Field id="tg-election-accounts" label={t('ctx.realisation_accounts')} bind:value={election.accounts} optional dir="ltr" hint={t('tg.realisation_accounts_hint')} error={Object.entries(errs).find(([key]) => key.startsWith('realisation.accounts'))?.[1]} />
+								{/if}
+							{/if}
 							{#if filed.length}<p class="small muted">{t('tg.filed_cover', { periods: filed.map((p) => `${date(p.start)} – ${date(p.end)}`).join(', ') })}</p>{/if}
 						{/if}
 						<div class="row between">

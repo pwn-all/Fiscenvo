@@ -638,6 +638,12 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    transfer pricing values recorded in it ([Transfer pricing values](#transfer-pricing-values)) on its dealings
    outside the group: a document with another member is removed with the group's eliminations (Art. 42(1)), so its
    rows do not count; manual rows do (`filings::group_tp`).
+   Choose the group's own realisation basis in Tax Group setup (CTGTGR1 §8.4.5, MD134 Art. 8). Its decision,
+   including no election, overrides previous member elections when computing group periods. Use common
+   account codes for the group. With any bank or insurer only capital-account treatment is available.
+   A later change or withdrawal requires an FTA-approved exception and starts in an open period. When joining
+   or leaving, reconcile any outstanding pre-entry gains and losses at realisation and carry the group's
+   decision into each former member's profile (MD301 Art. 13). The group does not rewrite company profiles.
 2. Intra-group transactions are removed using the consolidation eliminations: income and costs of
    invoices and expenses between members, matched by TRN (Art. 42(1)). The add-backs from the tags of
    a removed expense go with it: the member keeps the add-backs of its remaining costs, rounded once
@@ -915,7 +921,7 @@ predates MD229.
 | GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file, sealed like every return file ([TAX-FILING.md](TAX-FILING.md#return-files)) |
 | GET | `/api/companies/:cid/filings/ct/:start/local-file?format=csv\|xlsx\|pdf` | read | the local file's transactions (MD97 Art. 2(2)-(3)), sealed |
 | GET | `/api/companies/:cid/filings/ct/:start/qfzp-evidence?format=csv\|xlsx\|pdf` | read (tax, sales, purchases) | a Designated Zone distributor's evidence, sealed |
-| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED } }`; PUT `409 tax_group_filed` when the dates leave out a return marked filed; DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
+| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED }, realisation?: { option, from, accounts, approved_ref? } }`; PUT `409 changed` if a group edit or filing raced with the decision. PUT `409 tax_group_filed` when the dates leave out a return marked filed; DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
 | GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[] }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future); DELETE `?start=` → 204 (409 `disclosed`) |
