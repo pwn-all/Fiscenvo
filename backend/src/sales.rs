@@ -404,14 +404,17 @@ async fn update_quote(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(input): Input<InvoiceInput>,
+    Input(edit): Input<invoices::DraftEdit>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut q = load_quote(&st, &ctx, id).await?;
+    if v::version(&edit.updated_at)?.is_some_and(|version| version != q.updated_at) {
+        return Err(changed_quote());
+    }
     if !["draft", "sent"].contains(&q.status.as_str()) {
         return Err(AppError::conflict("conflict", "Accepted, declined and converted quotes cannot be edited"));
     }
-    q.doc.input = checked_quote_input(&st, &ctx, input).await?;
+    q.doc.input = checked_quote_input(&st, &ctx, edit.input).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "quote", Some(id), &mut q.doc.input.custom_fields).await?;
     q.doc.customer = None; // re-frozen on the next send
     save_quote(&st, &ctx, &mut q).await?;

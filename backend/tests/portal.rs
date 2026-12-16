@@ -393,7 +393,14 @@ async fn customer_portal() {
     let q_price = sent_quote(&mut ceo, &base, doc(&oasis, today(), month, "1")).await;
     let (_, before, _) = view(&app, &l).await;
     let v_old = version(&before.unwrap(), &q_price);
-    ceo.ok("PUT", &format!("{base}/quotes/{q_price}"), Some(doc(&oasis, today(), month, "10"))).await;
+    let quote = format!("{base}/quotes/{q_price}");
+    let mut stale = ceo.ok("GET", &quote, None).await;
+    let mut revised = doc(&oasis, today(), month, "10");
+    revised["updated_at"] = stale["updated_at"].clone();
+    ceo.ok("PUT", &quote, Some(revised)).await;
+    stale["notes"] = json!("Delivery next week");
+    let (status, err) = ceo.call("PUT", &quote, Some(stale)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("quote_changed")));
     let (status, err) = answer_as(&app, &l, &q_price, "accepted", &v_old).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("quote_changed")), "{err}");
     assert_eq!(
