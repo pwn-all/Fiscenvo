@@ -193,6 +193,50 @@ async fn loan_bill_events_confirm_the_bill_currency() {
     assert_eq!(dec(current["open_balance"].as_str().unwrap()), dec("10000"));
 }
 
+#[tokio::test]
+async fn loan_draws_cannot_be_undone_before_repayments() {
+    let Some((_, _, mut b, base, acc)) = setup("draw-undo").await else { return };
+    let bank = format!("{base}/bank");
+    let loan = b
+        .ok(
+            "POST",
+            &format!("{bank}/facilities"),
+            Some(json!({"kind":"loan","name":"Supplier loan","bank":"ADCB","account_id":acc,
+        "amount":"10000","start":"2026-01-01","expiry":"2026-03-01","loan":{"method":"bullet","rate":"0"}})),
+        )
+        .await;
+    let bill=b.ok("POST",&format!("{base}/expenses"),Some(json!({"date":"2026-01-02","supplier_name":"Parts","description":"Tools",
+        "category":"cost_of_sales","currency":"AED","net_amount":"10000","vat_amount":"0","treatment":"out_of_scope","due_date":"2026-02-02"}))).await;
+    let events = format!("{bank}/facilities/{}/events", loan["id"].as_str().unwrap());
+    b.ok(
+        "POST",
+        &events,
+        Some(json!({"kind":"bill_paid","date":"2026-01-03","expense_id":bill["id"],"amount":"10000"})),
+    )
+    .await;
+    let lines = statement(&mut b, &base, &acc, "03/01/2026;Loan;D;;10000.00\n01/03/2026;Repaid;R;10000.00;\n").await;
+    let path = |r: &str, op: &str| format!("{bank}/transactions/{}/{op}", lines[r]);
+    let link = |part: &str| json!({"links":[{"kind":"facility","id":loan["id"],"part":part}]});
+    let last = format!("{events}/last");
+    b.ok("POST", &path("R", "match"), Some(link("instalment"))).await;
+    let (s, err) = b.call("DELETE", &last, None).await;
+    assert_eq!((s, err["error"].as_str()), (StatusCode::CONFLICT, Some("facility_used")));
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2610").await, dec("0"));
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2000").await, dec("0"));
+    b.ok("POST", &path("R", "reset"), None).await;
+    b.ok("DELETE", &last, None).await;
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2000").await, dec("-10000"));
+    b.ok("POST", &path("D", "match"), Some(link("drawdown"))).await;
+    b.ok("POST", &path("R", "match"), Some(link("instalment"))).await;
+    let (s, err) = b.call("POST", &path("D", "reset"), None).await;
+    assert_eq!((s, err["error"].as_str()), (StatusCode::CONFLICT, Some("facility_used")));
+    let (s, _) = b.call("POST", &path("D", "categorise"), Some(json!({"account":"7900"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    b.ok("POST", &path("R", "reset"), None).await;
+    b.ok("POST", &path("D", "reset"), None).await;
+    assert_eq!(balance(&mut b, &base, "2026-03-01", "2610").await, dec("0"));
+}
+
 /// B082: a 120,000 annuity at 6% over 12 months; its drawdown and two instalments matched from the statement post the
 /// principal to 2610 and the interest out of what accrued (Dr 7150, Cr 2620, by month and due date); Corporate Tax
 /// reads the interest from 7150.

@@ -4121,11 +4121,16 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
     // being saved and sees it.
     let lease = lock_line(st, t.id).await?;
     let mut undone = Vec::new();
+    let mut facility_lease = None;
     let done: AppResult<()> = async {
         reconcilable(st, ctx, t).await?;
         // The undo is of the links as they are now: a match may have completed since the line was read.
         if load_tx(st, ctx, t.id).await?.updated_at != t.updated_at {
             return Err(AppError::conflict("already_reconciled", "This line was just reconciled elsewhere; reload it"));
+        }
+        if let Some(r) = &t.data.facility {
+            facility_lease = Some(crate::facilities::hold(st, r.id).await?);
+            crate::facilities::ensure_reset(st, ctx, r, t.date, t.updated_at).await?;
         }
         let from = t.data.status();
         let mut peer = if let Some(id) = t.data.transfer_peer.take() {
@@ -4168,6 +4173,9 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
         Ok(())
     }
     .await;
+    if let Some(facility) = facility_lease {
+        facility.release().await;
+    }
     lease.release().await;
     done?;
     ctx.audit(&st.db, "bank.reset", json!({ "transaction_id": t.id })).await;
@@ -4468,7 +4476,10 @@ async fn categorise_tx(
     // Moving a payout's line elsewhere unmatches the payout.
     need_areas(ctx, t.data.payout.filter(|_| !single || code != acct::MARKETPLACE).map(|_| "payout"))?;
     reconcilable(st, ctx, t).await?;
-    if t.data.transfer_peer.is_some() || !matches!(t.data.status(), "unmatched" | "categorised") {
+    if t.data.transfer_peer.is_some()
+        || (t.data.facility.is_some() && t.data.status() == "categorised")
+        || !matches!(t.data.status(), "unmatched" | "categorised")
+    {
         return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));
     }
     if note.as_ref().is_some_and(|n| n.chars().count() > 500) {
@@ -4578,7 +4589,6 @@ async fn categorise(
         other => other.flatten(),
     };
     let mut t = load_tx(&st, &ctx, id).await?;
-    t.data.facility = None; // posted by hand now, no longer a facility's movement
     let splits = if req.lines.is_empty() {
         vec![Split { dims: req.dims, ..one(&req.account, req.vat).remove(0) }]
     } else {
@@ -5014,11 +5024,11 @@ async fn match_facility(
     done
 }
 
-/// The lines linked to bank facilities (`facilities.rs`): `(facility, part, date, amount signed, AED, splits)`.
+/// The lines linked to bank facilities (`facilities.rs`): `(facility and part, date, matched at, signed AED, splits)`.
 pub(crate) async fn facility_lines(
     st: &AppState,
     ctx: &CompanyCtx,
-) -> AppResult<Vec<(crate::facilities::Ref, Date, Decimal, Vec<Split>)>> {
+) -> AppResult<Vec<(crate::facilities::Ref, Date, time::OffsetDateTime, Decimal, Vec<Split>)>> {
     let accounts: HashMap<Uuid, AccountData> = load_accounts(st, ctx).await?.into_iter().collect();
     Ok(load_txs(st, ctx, None, None)
         .await?
@@ -5027,7 +5037,7 @@ pub(crate) async fn facility_lines(
         .filter_map(|t| {
             let f = t.data.facility.clone()?;
             if f.part == "settlement" {
-                return Some((f, t.date, t.data.difference.as_ref()?.amount, Vec::new()));
+                return Some((f, t.date, t.updated_at, t.data.difference.as_ref()?.amount, Vec::new()));
             }
             let rate = accounts.get(&t.account_id).map_or(Decimal::ONE, |a| t.rate(a));
             let parts = t.data.parts().into_iter().map(|(account, amount, _)| Split {
@@ -5035,7 +5045,7 @@ pub(crate) async fn facility_lines(
                 amount,
                 ..Default::default()
             });
-            Some((f, t.date, round2(t.data.amount * rate), parts.collect()))
+            Some((f, t.date, t.updated_at, round2(t.data.amount * rate), parts.collect()))
         })
         .collect())
 }
@@ -5966,7 +5976,6 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "categorise_bank_transaction" => {
                 let mut t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;
-                t.data.facility = None;
                 let code = str_arg(input, "account").unwrap_or_default();
                 let reason = str_arg(input, "einvoice_reason");
                 let mut split = one(&code, str_arg(input, "vat"));

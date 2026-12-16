@@ -491,7 +491,7 @@ pub struct Moved {
     pub interest: Decimal,
     /// Repayments that paid interest: each pays one scheduled row's (`remaining`).
     pub interest_paid: usize,
-    pub last_repaid: Option<Date>,
+    pub last_repaid: Option<(Date, time::OffsetDateTime)>,
     pub margin: Decimal,
     pub charges: usize,
     pub lines: Vec<(Date, String, Decimal)>,
@@ -525,7 +525,7 @@ async fn moved_through(st: &AppState, ctx: &CompanyCtx, through: Option<Date>) -
     let custom = ledger::settings(st, ctx).await?.accounts;
     let roles = Roles::of(&custom).ok();
     let mut out: HashMap<Uuid, Moved> = HashMap::new();
-    for (r, date, aed, splits) in crate::bank::facility_lines(st, ctx).await? {
+    for (r, date, matched, aed, splits) in crate::bank::facility_lines(st, ctx).await? {
         if through.is_some_and(|on| date > on) {
             continue;
         }
@@ -541,7 +541,7 @@ async fn moved_through(st: &AppState, ctx: &CompanyCtx, through: Option<Date>) -
                 let interest = on(roles.as_ref().map(|x| x.accrued.as_str()));
                 m.interest += interest;
                 m.interest_paid += usize::from(!(interest + on(roles.as_ref().map(|x| x.interest.as_str()))).is_zero());
-                m.last_repaid = m.last_repaid.max(Some(date));
+                m.last_repaid = m.last_repaid.max(Some((date, matched)));
             }
             "margin" => m.margin -= aed,
             "release" => m.margin -= aed,
@@ -562,6 +562,32 @@ async fn moved_through(st: &AppState, ctx: &CompanyCtx, through: Option<Date>) -
         }
     }
     Ok(out)
+}
+
+fn check_draw_undo(m: &Moved) -> AppResult<()> {
+    if m.last_repaid.is_some() {
+        return Err(AppError::conflict("facility_used", "Undo the loan repayments first"));
+    }
+    Ok(())
+}
+
+/// The caller holds the facility through the line update. Even a repayment of
+/// interest alone can affect the principal and accrued interest of the next one.
+pub(crate) async fn ensure_reset(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    r: &Ref,
+    date: Date,
+    matched: time::OffsetDateTime,
+) -> AppResult<()> {
+    let m = moved(st, ctx).await?.remove(&r.id).unwrap_or_default();
+    match r.part.as_str() {
+        "drawdown" => check_draw_undo(&m),
+        "instalment" if m.last_repaid.is_some_and(|last| (date, matched) < last) => {
+            Err(AppError::conflict("facility_used", "Undo the later loan repayments first"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A loan's figures on `day`: principal outstanding, of it due within the next 12 months (current, IAS 1.69), interest
@@ -586,7 +612,7 @@ fn loan_figures(d: &FacilityData, m: &Moved, on: Date) -> (Decimal, Decimal, Dec
 
 /// The day a loan was repaid in full: no interest accrues after it.
 fn closed_on(d: &FacilityData, m: &Moved) -> Option<Date> {
-    (m.repaid >= d.amount && !d.amount.is_zero()).then_some(m.last_repaid).flatten()
+    (m.repaid >= d.amount && !d.amount.is_zero()).then_some(m.last_repaid).flatten().map(|x| x.0)
 }
 
 /// What each invocation of a guarantee took from its margin, by date: the margin its lines held that day less what
@@ -697,7 +723,7 @@ pub async fn plan(
         "instalment" => {
             // Prior splits already consumed principal and accrued interest. A backdated payment
             // would reuse those later allocations in an earlier period.
-            if m.last_repaid.is_some_and(|last| date < last) {
+            if m.last_repaid.is_some_and(|last| date < last.0) {
                 return Err(invalid("repayment_order"));
             }
             // The principal the schedule asks next, the rest interest: out of what accrued (2620), and on the last
@@ -1459,31 +1485,50 @@ async fn undo_event_held(
     if f.kind == "loan" && last.kind == "cancelled" {
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
     }
-    if let Some(loan) = last.loan_id {
-        let m = moved(&st, &ctx).await?.remove(&loan).unwrap_or_default();
-        if !m.lines.is_empty() {
-            return Err(AppError::conflict("facility_used", "Undo the bank lines matched to the trust receipt first"));
+    // Hold the child as well so a bank match cannot slip between checking its lines
+    // and removing it. The parent, loan and supplier payment change together.
+    let child = match last.loan_id {
+        Some(loan) => Some(hold(&st, loan).await?),
+        None => None,
+    };
+    let done: AppResult<()> = async {
+        if let Some(loan) = last.loan_id {
+            let tr = load(&st, &ctx, loan).await?;
+            let m = moved(&st, &ctx).await?.remove(&loan).unwrap_or_default();
+            if !m.lines.is_empty() || !tr.data.events.is_empty() {
+                return Err(AppError::conflict("facility_used", "Undo the trust receipt's lines and events first"));
+            }
+            crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&tr.data, None).into_iter().map(|x| x.0))
+                .await?;
+        } else if last.kind == "bill_paid" {
+            check_draw_undo(&moved(&st, &ctx).await?.remove(&id).unwrap_or_default())?;
         }
-    }
-    if let (Some(bill), Some(pid)) = (last.expense_id, last.payment_id) {
         let mut tx = ctx.begin(&st.db).await?;
-        crate::expenses::change_payments(&st, &mut tx, &ctx, bill, true, |_, list| {
-            list.retain(|p| p.id != pid);
-            Ok(())
-        })
-        .await?;
-        tx.commit().await?;
-    }
-    if let Some(loan) = last.loan_id {
-        sqlx::query("DELETE FROM bank_facilities WHERE id = $1 AND company_id = $2")
-            .bind(loan)
-            .bind(ctx.id)
-            .execute(&st.db)
+        if let (Some(bill), Some(pid)) = (last.expense_id, last.payment_id) {
+            ctx.need(Area::Purchases, true)?;
+            crate::expenses::change_payments(&st, &mut tx, &ctx, bill, true, |_, list| {
+                list.retain(|p| p.id != pid);
+                Ok(())
+            })
             .await?;
+        }
+        if let Some(loan) = last.loan_id {
+            crate::revisions::track(&mut tx, &ctx, "bank_facilities", loan, &Value::Null).await?;
+            sqlx::query("DELETE FROM bank_facilities WHERE id = $1 AND company_id = $2")
+                .bind(loan)
+                .bind(ctx.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        save(&mut tx, &ctx, &f, false).await?;
+        tx.commit().await?;
+        Ok(())
     }
-    let mut tx = ctx.begin(&st.db).await?;
-    save(&mut tx, &ctx, &f, false).await?;
-    tx.commit().await?;
+    .await;
+    if let Some(lease) = child {
+        lease.release().await;
+    }
+    done?;
     ctx.audit(&st.db, "facility.event_undone", json!({ "facility_id": id, "kind": last.kind })).await;
     one(State(st), ctx, Path((Uuid::nil(), id))).await
 }
