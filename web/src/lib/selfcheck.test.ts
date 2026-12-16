@@ -1227,7 +1227,17 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(seesAll(levels({ settings: 'view' }), true), true, 'a view of settings is enough to read');
 });
 
-import { deadlineState, depositLines } from './orders.ts';
+import { deadlineState, depositLines, progressStep } from './orders.ts';
+
+test('Progress certificates leave untouched quantities alone and preview the rounded increment', () => {
+	const terms = line({ quantity: '3', unit_price: '100000', discount_percent: undefined });
+	const prior = { ordered: '3', invoiced: '2', drafted: '0' };
+	assert.equal(progressStep(prior, terms, undefined), null);
+	assert.equal(progressStep(prior, terms, ''), null);
+	assert.equal(progressStep(prior, terms, '66.6667'), null);
+	assert.deepEqual(progressStep(prior, terms, '٧٥'), { percent: '75', cents: 2500000n });
+	assert.deepEqual(progressStep({ ...prior, ordered: '1', invoiced: '0' }, { ...terms, unit_price: '1000000' }, '33.3333'), { percent: '33.3333', cents: 33330000n });
+});
 import { toInvoiceNotice } from './notices.ts';
 
 test('sales orders: deposit lines per VAT category, the deadline of delivered goods, the bell notice, page areas', () => {

@@ -162,8 +162,11 @@ instead of deliveries. **Bill progress** on a confirmed order asks how far each 
 (one percent for every line, or per line a percent, a quantity or an amount excluding VAT); the draft invoice bills
 each line's increment since the last certificate: certificates at 30%, 60% and 100% bill 30%, 30% and 40%. The
 increment is a quantity of the order line (30% of 1 lump sum is 0.3), so the order's *invoiced* progress, the
-*partially invoiced* status and the reports work as for any invoice of the order; an amount becomes the nearest
-quantity of four decimals. A cumulative value above 100% answers `422 …: out_of_range`, one below what invoices
+*partially invoiced* status and the reports work as for any invoice of the order. The form only sends lines
+you fill in. A percentage rounds to a four-decimal quantity and the preview shows the actual net increment.
+A quantity must fit four decimals. An amount must equal the cumulative line net, including earlier issued
+and draft increments and their discounts. An amount that cannot be billed exactly at the agreed price
+answers `422 lines.N.amount: not_representable` (VAT Decree-Law Art. 34(1)). A cumulative value above 100% answers `422 …: out_of_range`, one below what invoices
 (and drafts) already bill `below_billed`, goods beyond what is delivered `not_delivered` (goods are still invoiced
 as delivered).
 
@@ -266,7 +269,7 @@ Reading needs any role, changes need accountant or above. Every write applies to
 | GET / PUT | `/sales-orders/:id` | `InvoiceInput` | `Order`; PUT while nothing is delivered or invoiced (a new customer: both portals refresh) |
 | POST | `/sales-orders/:id/status` | `{ status: "confirmed" \| "draft" \| "closed" \| "cancelled" }` | `Order` |
 | POST | `/sales-orders/:id/deliver` | `{ date?, location_id?, lines?: [{ line, quantity, lots? }], notes?, deliver?: boolean, custom_fields? }` | `201 Delivery` (a draft, or delivered at once) |
-| POST | `/sales-orders/:id/invoice` | – or `{ percent? } \| { lines: [{ line, percent? \| quantity? \| amount? }] }` (a progress certificate, cumulative) | `201 { invoice_id }` (draft); `409 nothing_to_invoice`; `422 …: out_of_range \| below_billed \| not_delivered` |
+| POST | `/sales-orders/:id/invoice` | – or `{ percent? } \| { lines: [{ line, percent? \| quantity? \| amount? }] }` (a progress certificate, cumulative) | `201 { invoice_id }` (draft); `409 nothing_to_invoice`; `422 …: out_of_range \| below_billed \| not_delivered \| invalid_decimal \| not_representable` |
 | POST | `/sales-orders/:id/variation` | `{ lines: Line[] }` | `Order` (confirmed orders only) |
 | POST | `/invoices/:id/retention/release` | `{ amount?, date?, reason? }` | upfront: `Invoice`; on release: `201 { invoice_id }` (a draft tax invoice) |
 | POST | `/invoices/:id/retention/write-off` | `{ amount?, date?, reason? }` | `Invoice` |

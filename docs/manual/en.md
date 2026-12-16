@@ -1049,7 +1049,8 @@ list open orders, the backlog and deliveries not invoiced, and download as CSV, 
    **Charged now on the whole amount**, or **Invoiced with VAT when released**. **Advance recovery %** deducts that
    share of each invoice from the advance.
 2. Confirm the order. **Bill progress** asks how far each line is (cumulative percent) and drafts the invoice for
-   what is new since the last certificate, less the advance recovered and the retention. The invoice prints a
+   what is new since the last certificate, less the advance recovered and the retention. Fill in only the lines
+   that changed. Check the preview, which rounds the ordered quantity to four decimal places. The invoice prints a
    progress certificate block (contract value, certified to date, previously certified, this certificate).
 3. **Add variation** adds an approved variation's lines to the confirmed order.
 4. On the invoice, the **Retention** card shows what is withheld and held. **Release** makes retention charged with

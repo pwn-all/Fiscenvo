@@ -388,6 +388,7 @@ struct Tally {
     delivered: Decimal,
     invoiced: Decimal,
     drafted: Decimal,
+    billed_net: Decimal,
 }
 
 /// `skip`: an invoice left out (the one being issued).
@@ -403,6 +404,7 @@ fn tallies(notes: &[Note], invoices: &[Stored], skip: Option<Uuid>) -> HashMap<O
         for l in &s.doc.input.lines {
             let Some(k) = l.order_line else { continue };
             let t = out.entry(k).or_default();
+            t.billed_net += calc::line_amounts(l, l.quantity).2;
             if s.issued() {
                 t.invoiced += l.quantity;
             } else {
@@ -1117,8 +1119,7 @@ pub struct ProgressIn {
 #[serde(default)]
 pub struct ProgressLine {
     pub line: usize,
-    /// Cumulative to date: a percent of the ordered quantity, a quantity, or an amount excl. VAT (billed as the
-    /// nearest quantity of four decimals).
+    /// Cumulative percent, quantity, or amount excluding VAT that a four-decimal quantity can bill exactly.
     pub percent: Option<Decimal>,
     pub quantity: Option<Decimal>,
     pub amount: Option<Decimal>,
@@ -1128,6 +1129,33 @@ impl ProgressIn {
     fn certifies(&self) -> bool {
         self.percent.is_some() || !self.lines.is_empty()
     }
+}
+
+/// The increment must bill the certified consideration exactly (VAT Decree-Law Art. 34(1)).
+/// Usually the proportional quantity works. A discount and the rounding of earlier invoices can
+/// move the matching quantity, so search the remaining four-decimal increments before refusing it.
+fn certified_amount(l: &Line, t: Tally, amount: Decimal, net: Decimal) -> Option<Decimal> {
+    let billed = t.invoiced + t.drafted;
+    let left = amount - t.billed_net;
+    if left.is_zero() {
+        return Some(billed);
+    }
+    let price = |q| calc::line_amounts(l, q).2;
+    let target =
+        (l.quantity * amount / net).round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+    if target >= billed && price(target - billed) == left {
+        return Some(target);
+    }
+    let (mut lo, mut hi) = (Decimal::ZERO, l.quantity - billed);
+    while lo < hi {
+        let mid = ((lo + hi) / Decimal::TWO).round_dp_with_strategy(4, rust_decimal::RoundingStrategy::ToZero);
+        if price(mid) < left {
+            lo = mid + Decimal::new(1, 4);
+        } else {
+            hi = mid;
+        }
+    }
+    (price(lo) == left).then_some(billed + lo)
 }
 
 /// The cumulative quantity each certified line reaches: within what is ordered (`out_of_range`, so 100% at most), not
@@ -1166,15 +1194,25 @@ fn certified(o: &Order, b: &Book, req: &ProgressIn) -> AppResult<Option<BTreeMap
             continue;
         };
         let net = t.lines[x.line].net;
+        let tally = b.tally(o.key(x.line));
         let (field, cumulative) = match (x.percent, x.quantity, x.amount) {
             (Some(p), None, None) => (
                 "percent",
                 (p >= Decimal::ZERO && p <= Decimal::ONE_HUNDRED).then(|| l.quantity * p / Decimal::ONE_HUNDRED),
             ),
             (None, Some(q), None) => ("quantity", (q >= Decimal::ZERO && q <= l.quantity).then_some(q)),
-            (None, None, Some(a)) => {
-                ("amount", (a >= Decimal::ZERO && a <= net && !net.is_zero()).then(|| l.quantity * a / net))
+            (None, None, Some(a)) if a >= Decimal::ZERO && a <= net && !net.is_zero() => {
+                if a < tally.billed_net {
+                    e.add(format!("{f}amount"), "below_billed");
+                    continue;
+                }
+                let Some(q) = certified_amount(l, tally, a, net) else {
+                    e.add(format!("{f}amount"), "not_representable");
+                    continue;
+                };
+                ("amount", Some(q))
             }
+            (None, None, Some(_)) => ("amount", None),
             (None, None, None) => {
                 e.add(format!("{f}percent"), "required");
                 continue;
@@ -1191,8 +1229,9 @@ fn certified(o: &Order, b: &Book, req: &ProgressIn) -> AppResult<Option<BTreeMap
             e.add(field, "out_of_range");
             continue;
         };
-        let tally = b.tally(o.key(x.line));
-        if q < tally.invoiced + tally.drafted {
+        if x.quantity.is_some_and(|qty| qty != q) {
+            e.add(field, "invalid_decimal");
+        } else if q < tally.invoiced + tally.drafted {
             e.add(field, "below_billed");
         } else if goods(l) && q > tally.delivered {
             e.add(field, "not_delivered");
