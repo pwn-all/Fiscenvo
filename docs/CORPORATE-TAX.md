@@ -34,6 +34,7 @@ for your accountant to review; it is not tax advice.** See the [disclaimer](../R
 | FTAD15 | [FTA Decision No. 15 of 2026](https://tax.gov.ae/datafolder/Files/Legislation/2026/FTADecisionNo15Of2026onProvisionsonExemptionFromCorporateTax.pdf) on exemption applications (in force 15 September 2026) |
 | CTGTP1 | [FTA guide: Transfer Pricing](https://tax.gov.ae/Datafolder/Files/Pdf/2023/Transfer%20Pricing%20Guide%20-%20EN%20-%2023%2010%202023.pdf) (Oct 2023) |
 | MD97 | [Ministerial Decision No. 97 of 2023 on TP documentation](https://www.mof.gov.ae/wp-content/uploads/2023/05/Ministerial-Decision-No.-97-of-2023-for-the-Purposes-of-Federal-Decree-Law-No.-47-of-2022.pdf) |
+| MD302 | [Ministerial Decision No. 302 of 2024 on the Participation Exemption and Foreign Permanent Establishment Exemption](https://mof.gov.ae/wp-content/uploads/2024/12/2-Ministerial-Decision-No-302-of-2024-on-the-Participation-Exemption-and-Foreign-Permanent-Establishment-Exemption-on-the-Taxation-of-Corporations-and-Businesses-for-publishing.pdf) |
 | MD116 | [Ministerial Decision No. 116 of 2023 on the Participation Exemption](https://mof.gov.ae/wp-content/uploads/2023/08/Ministerial-Decision-No.-116-of-2023-on-the-Participation-Exemption-for-Corporate-Tax-Purposes.pdf) (read 14 December 2026) |
 | MD134 | Ministerial Decision No. 134 of 2023 on the General Rules for Determining Taxable Income (realisation basis, Art. 2 and 8) |
 | CTGIDL1 | [FTA guide: Interest Deduction Limitation Rules](https://tax.gov.ae/Datafolder/Files/Guides/CT/Interest-Deduction-guide.pdf) (examples 20 and 21) |
@@ -78,8 +79,16 @@ accounting basis**:
 - **Choosing and switching the basis.**
   - The basis is chosen in each return (CTGTXR1 §4.1.4).
   - Above AED 3m of cash revenue, the accrual basis is required.
-  - Moving from cash to accrual needs FTA approval (CTL Art. 20(6)).
-  - No transition rules are published, so the app prevents counting the same cost twice.
+  - Confirm FTA approval for a voluntary switch from cash to accrual (CTL Art. 20(6)). Above the cash
+    ceiling, absent approval to stay on cash, accrual is mandatory (CTGACS1 §4.2.5).
+  - The return leaves accounting profit as booked. On the first day of a change to accrual, it adds the
+    cumulative difference between accrual and cash profits from earlier taxable periods, after automatic
+    expense add-backs. This includes receivables, payables, deferrals and prepayments. A change to cash
+    uses the opposite sign. Each change enters line 18 once, before interest and losses.
+  - This is a reconciliation of the books, not a prescribed allocation method. Check it against the terms
+    of the approval, especially where there are manual adjustments or opening balances predating these
+    books. New approvals preserve each year's difference. For older approvals that lack this detail,
+    the app reconstructs the difference from the books without changing the approved result.
 - **Limits.**
   - Costs must be wholly and exclusively for the business (Art. 28).
   - The general anti-abuse rule (Art. 50) names deferral of tax as a tax advantage. Timing payments to
@@ -96,6 +105,7 @@ Worked example. AED 120,000 rent for January–December 2027 is paid by bank tra
 | -------- | ----- | -------- | -------- | ----- |
 | Profit before rent AED 900k each year | Accrual | 47,250 | 36,450 | 83,700 |
 | | Cash | 36,450 | 47,250 | 83,700 (timing only) |
+| | Cash then accrual (AED 120,000 opening adjustment) | 36,450 | 47,250 | 83,700 |
 | Profit AED 400k in 2026, 900k in 2027 | Accrual | 2,250 | 36,450 | 38,700 |
 | | Cash | 0 | 47,250 | 47,250 (the 375k band of 2026 is wasted) |
 
@@ -104,12 +114,23 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
 ## How the CT pack computes the tax
 
 1. **Tax Period.**
-   - The financial year; a company's first period can be 6 to 18 months (CTP003).
+   - A company's first period can run for 6 to 18 calendar months (CTP003). No earlier CT period is
+     offered once that start is set. The AED 12m interest threshold is prorated by days / 365 outside
+     a full 12-month period (MD 126/2023 Art. 8). For example, 31 January–31 December 2025 is 335 days.
+   - A change of financial year requires an application to the FTA (CT Law Arts. 57–58, FTA Decision 5/2023
+     Art. 2). Enter the approved transition when changing a calendar with saved returns. It starts at the old
+     year boundary and ends in the new year-end month. Saved returns keep their original boundaries.
+     If an older installation already changed the calendar across a saved return, first restore the year
+     end matching all saved dates, then enter the approved change and its transition.
+     A filed December 2025 year followed by a June year end can have January–June 2026 as the transition
+     and July 2026–June 2027 as the next full year. These dates record an existing approval.
+     The FTA application must precede the period being shortened. A current period can be extended
+     up to 18 months, and the next period shortened to 6–12 months (Decision 5/2023 Art. 2(2)–(5)).
    - Periods starting before 1 June 2023 are not Tax Periods (Art. 69).
    - The return and payment are due nine months after the period ends (Art. 48). The app moves a
      weekend due date to the next business day; check UAE public holidays yourself.
 2. **Who is taxable.** Natural persons are taxable only when business turnover exceeds AED 1m in a
-   calendar year (Cabinet Decision 49/2023 via CTGTNP1). An Exempt Person owes nothing from its exemption's
+   January–December calendar year starting in 2024 or later (Cabinet Decision 49/2023, CTGRNP1 §3.3.2). An Exempt Person owes nothing from its exemption's
    effective date ([Exempt Persons](#exempt-persons)).
 3. **Basis.**
    - The accrual basis is the default.
@@ -123,6 +144,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - payroll and gratuity provisions;
    - irrecoverable VAT as part of cost.
 5. **Add-backs.**
+   - Expense tags apply only to costs that reduced profit before tax. Corporate Tax booked below that
+     line (for example on 8000) is already excluded. The same cost on 6300 requires the Corporate Tax tag.
    - 50% of entertaining customers, shareholders, suppliers or business partners (Art. 32). Staff
      entertainment is fully deductible.
    - In full: fines and penalties (except compensation for damages or breach of contract),
@@ -142,8 +165,9 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      member's own profile decides for its payments. No Cabinet Decision under Art. 36(6)(c) was found.
    - Costs of earning exempt income (Art. 28(2)(b)): the adjustment `exempt_income_costs`.
    - Interest on Related Party loans that Art. 31 disallows (return field 9.2.6): a manual add-back.
-   - Exempt income is deducted only when it is included in accounting income; income from
-     [participations](#participations) that meet Art. 23 is taken out line by line.
+   - Include only exempt income already recognised in profit before tax (Art. 22). A dividend
+     may be in revenue or other income. Enter it once. The manual exemption is limited to positive
+     income account balances after exempt gains already entered under [participations](#participations).
    - With the [realisation basis](#realisation-basis) elected, unrealised gains and losses in its scope come out.
    - Then the [interest limitation](#interest), after every other adjustment and before losses.
 6. **Small Business Relief** (Art. 21; MD73 as amended by MD131).
@@ -159,6 +183,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      `relief_year_leaves_interest_carried_out_of_line_19`).
    - The pack shows the tax without the relief so you can compare.
 7. **Losses** (Art. 37–39).
+   - Enter a migrated balance with the last day of the period that generated it. Only subsequent
+     periods can use it. A loss already carried out of that period in the books takes precedence.
    - A loss is added to a pool, kept however old: a return replays every earlier Tax Period back to the first one
      (none before June 2023), and an approved or filed one hands on its snapshot's pool (test
      `loss_from_ten_periods_back_still_available`: a 2024 loss in the 2034 return, with or without a return approved
@@ -320,11 +346,11 @@ income, foreign tax paid, evidence). A source's credit is the foreign tax paid, 
 income (Art. 47(2)), taken as the period's tax at its average rate: tax x income / taxable income (the income at most
 the taxable income). What a source cannot use is lost, never carried forward or back (Art. 47(3)), and another
 source's room is not used by it. A Qualifying Free Zone Person's base is its own tax; a Tax Group's, the group's.
-*Judgement:* the law says "Corporate Tax due on the relevant income"; the average rate is this app's method for it,
-for your adviser to confirm (the FTA has published no method). Example (test `foreign_tax_credit_per_source`): taxable
+The FTA Double Taxation Relief Guide (CTGDTI1 §4.9.2) applies the weighted average rate to net foreign income. Example (test `foreign_tax_credit_per_source`): taxable
 income 575,000 (tax 18,000) with two sources of 100,000, A paying 20,000 and B nothing: A's credit is 18,000 x 100,000
-/ 575,000 = 3,130.43. Each source needs its income (`ct.foreign_tax.<i>.income`: `required`); only returns of the
-single amount before sources (`adjustments.foreign_tax_credit`) read as one source limited by the whole tax, as before.
+/ 575,000 = 3,130.43. Each source needs its net income (`ct.foreign_tax.<i>.income`, required).
+Only historical approved and filed snapshots retain a single claim. Re-enter old drafts by source before approval.
+New submissions reject `adjustments.foreign_tax_credit`.
 
 ## R&D tax credit
 
@@ -453,6 +479,12 @@ foreign tax credit.
 - **Tax Groups** (MD24 Art. 2(3), 13): the group's computation adds up the members' claims, their spend and R&D Staff
   together for the thresholds (test `rd_claims_added_up_for_the_group`: two members with one R&D Staff each earn 15%
   together), uses the credit against the group's tax and carries it with the group through its filed returns.
+  For a Cost Contribution Arrangement, each party includes all of its arrangement's eligible staff in its own
+  total (Art. 2(3)–(6)). Enter the same `arrangement_ref` and monthly average `arrangement_staff` for each
+  participating project. Report only the company's share of expenditure. The group counts each arrangement's
+  FTEs once. Three shared staff and two AED 1m contributions give AED 300,000 credit. Reconcile workers
+  split across several arrangements before entering the totals. Multiple contributing members must identify
+  each arrangement and agree on its staffing or the group calculation returns `409 rd_arrangement_staff`.
 - **Documents** (CD215 Art. 9(1); MD24 Art. 12): with a credit the return reminds you to file the claim with the
   Council approval, a senior management declaration, the breakdown of the spend and audited financial statements
   (`ct_rd_claim_documents`; `ct_rd_audit_required` while the return does not say the period was audited), and to keep
@@ -463,28 +495,45 @@ foreign tax credit.
 
 ## Participations
 
-The participation exemption (Art. 22-23; MD116). **Settings → Tax → Participations** (`PUT
+Use the same **issuer registration reference** (`issuer_ref`) and residence country for holdings in the same
+legal entity. For each income date the app combines the ownership and cost of matching holdings, including
+those of other Tax Group members on the group return (MD302 Art. 3, CTGTGR1 §8.4.2). The company name
+alone cannot establish identity. Unlinked holdings stay separate. Use the actual cost and share held by each
+member. Check additional holdings of Qualifying Group members outside this Tax Group separately.
+
+The participation exemption (Art. 22–23, MD116 and MD302). **Settings → Tax → Participations** (`PUT
 /ct-profile/participations`, accountants) records each holding: name, country, share of capital, acquisition cost,
 date acquired (and disposed of), the intention to hold 12 months, the rate of the tax on its profits, whether it is a
 Qualifying Free Zone Person or Exempt Person, the 5% profit and liquidation rights, and your confirmation of the 50%
 asset test. Each return lists the period's income from them (`ct.participation_income`: dividend, gain or loss on
-disposal, exchange difference or impairment, dated, gains positive). A line is exempt when, on its date:
+disposal, exchange difference or impairment, dated, gains positive). The income date must fall within the
+return and between acquisition and disposal, including those dates. A holding edited after a draft was saved
+is checked again. An out-of-range line no longer earns an exemption.
+
+For periods starting **on or after 1 January 2025**, MD302 replaces MD116 (Arts. 15–16). AED 4 million
+of aggregate acquisition cost now satisfies both the minimum holding and the profit and liquidation
+rights condition (Art. 8). The asset test applies only to Related Parties (Arts. 9–10). Confirm
+`related_party: false` for an unrelated investment. Where this is unknown the asset test remains in use.
+Earlier periods keep both tests even if the income was received in 2025.
+
+A line is exempt when the applicable conditions hold:
 
 | Condition | Rule |
 | --------- | ---- |
 | A UAE company's dividend | exempt whatever the holding (Art. 22(1)) |
-| 5% or more, or an acquisition cost of AED 4,000,000 or more | Art. 23(2), 23(11); MD116 Art. 8(1) |
+| 5% or more, or an acquisition cost of AED 4,000,000 or more | Arts. 23(2), 23(11), MD116 and MD302 Art. 8(1) |
 | Held 12 months, or bought to be (a disposal needs the 12 months passed) | Art. 23(2)(a), 23(5)(b) |
-| Taxed at 9% or more where resident (a UAE company, a QFZP or Exempt Person counts as met) | Art. 23(2)(b), 23(4); MD116 Art. 6 |
-| At least 5% of the profits and of the liquidation proceeds | Art. 23(2)(c) |
-| Not more than 50% of its assets would not qualify (your confirmation) | Art. 23(2)(d) |
+| Taxed at 9% or more where resident (a UAE company, a QFZP or Exempt Person counts as met) | Arts. 23(2)(b), 23(4), MD116 and MD302 Art. 6 |
+| At least 5% of profits and liquidation proceeds, or the cost alternative from 2025 | Art. 23(2)(c), MD302 Art. 8 |
+| At most 50% of assets would fail to qualify (Related Parties only from 2025) | Art. 23(2)(d), MD302 Arts. 9–10 |
 
 Otherwise it stays taxable and the return says which condition failed (`ct.participations.lines[].reason`, check
 `ct_participation_not_exempt`). Exempt gains less exempt losses come out of taxable income
 (`ct_result.participation_exempt`); what earning exempt income cost is added back with `exempt_income_costs`. A holding
 meant for 12 months but disposed of earlier raises `ct_participation_clawback` (Art. 23(10): the income it exempted is
 taxed in that period, which your adviser works out). Not modelled: a loss on liquidation stays deductible (Art. 23(8);
-do not tag it), Qualifying Group holdings aggregated (MD116 Art. 3(1)(b): enter them as one).
+leave it untagged). Check holdings outside the Tax Group with your adviser under the
+Qualifying Group aggregation rules in Art. 3 of MD116 and MD302.
 
 ## Realisation basis
 
@@ -495,10 +544,18 @@ taxable income (`ct.realisation`, `ct_result.unrealised_excluded`): under (a) th
 the revaluation runs (7310) count too; under (b) receivables, payables and other revenue-account items stay taxed as
 booked. The revaluation runs are reversed the next day, so the settlement books the whole difference as realised (7300)
 and it is taxed then (MD134 Art. 2(3)(c), (4)(c)); keep your own accounts the same way (reverse the unrealised entry
-when the item is realised). The election is made in the first Tax Period and is irrevocable (MD134 Art. 8(3)): once a
-return of a period from it is approved or filed, changing its option or start or removing it answers `409
-election_irrevocable`; its accounts may still change (a later acquisition's account joins it). Its
-start must be a Tax Period's first day (`realisation.from`: `not_period_start`). Example (test
+when the item is realised).
+
+On the accrual basis, elect in the first Tax Period. Banks and insurance providers can choose only
+capital account items (MD134 Art. 8(1)–(2)). The decision, including no election, then binds later periods.
+Enter the first day of the period (`realisation.from`). If the first period is unset and there is no earlier
+return or migrated history, this date declares the first period. A later departure requires exceptional
+FTA approval (Art. 8(3)). Record `realisation.approved_ref` with the effective date of the new option,
+including `withdrawn` to end an election. It cannot change an approved or filed period (409
+`election_irrevocable`). Earlier decisions remain effective for earlier periods. The mapped accounts may
+still change when a later acquisition needs another one.
+
+Example (test
 `foreign_credit_participations_and_realisation`): an unrealised gain of 3,000 on a loan is taxed without the election
 and out with it.
 
@@ -517,8 +574,11 @@ keeps them). The transferor first uses its own losses, then the transfer leaves 
 first, then the received ones within what is left of 75% of its taxable income (Art. 38(2)(b)); what it cannot use is
 lost (CTGTXR1 17.3.4; `ct_loss_transfer_unused`). Example (test `losses_transferred_between_companies`): A has
 1,000,000 of losses, B 800,000 of taxable income: 600,000 moves, B's taxable income is 200,000 (tax nil) and A keeps
-400,000. The returns show schedules 17.2 and 17.3 (`ct.loss_transfers`). Not under Small Business Relief
-(`ct_loss_transfer_under_sbr`). A voluntary disclosure of the transferor's filed return that leaves it less to give
+400,000. The returns show schedules 17.2 and 17.3 (`ct.loss_transfers`). Under Small Business Relief neither company can give or receive
+a loss (Art. 21(2)(d)). Remove the transfer before electing relief or withdraw the election before
+setting a transfer (409 `loss_transfer_under_sbr`). Approval rechecks both returns, so the approver
+needs tax read access in the other company. If the amounts or eligibility changed, reconcile both
+returns before approval (409 `loss_transfer_changed`). A voluntary disclosure of the transferor's filed return that leaves it less to give
 shows schedule 17.3 as corrected (the transfers in order, up to what is left) and lists each receiver whose transfer
 shrank (`transfers_reduced`: `{ company, name, trn, filed, corrected }`; test
 `a_disclosure_that_shrinks_a_transferred_loss_reduces_the_transfer`), and is submitted though no tax changes. The
@@ -612,13 +672,30 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    transfer pricing values recorded in it ([Transfer pricing values](#transfer-pricing-values)) on its dealings
    outside the group: a document with another member is removed with the group's eliminations (Art. 42(1)), so its
    rows do not count; manual rows do (`filings::group_tp`).
+   Choose the group's own realisation basis in Tax Group setup (CTGTGR1 §8.4.5, MD134 Art. 8). Its decision,
+   including no election, overrides previous member elections when computing group periods. Use common
+   account codes for the group. With any bank or insurer only capital-account treatment is available.
+   A later change or withdrawal requires an FTA-approved exception and starts in an open period. When joining
+   or leaving, reconcile any outstanding pre-entry gains and losses at realisation and carry the group's
+   decision into each former member's profile (MD301 Art. 13). The group does not rewrite company profiles.
 2. Intra-group transactions are removed using the consolidation eliminations: income and costs of
    invoices and expenses between members, matched by TRN (Art. 42(1)). The add-backs from the tags of
    a removed expense go with it: the member keeps the add-backs of its remaining costs, rounded once
    (50% of entertainment kept, not two rounded totals subtracted). External fines and penalties booked by
    journal, voluntary disclosure or bank line on 7370 stay in the member's add-backs (Art. 33(2)). When only one member
    booked an intercompany document, its side is still removed and the difference is listed for you to reconcile.
+   For [linked inventory receipts](CONSOLIDATION.md), the computation and statements use the same elimination
+   as consolidation (MD301 Art. 6(2)). Goods costing the seller AED 80, invoiced to another member for AED 100,
+   carry at AED 80 while held. The AED 20 margin enters group profit on outside sale, attributed to the seller.
+   Stock acquired before the Tax Group formed keeps its purchase cost. A pre-grouping sale generated
+   no deferred group margin to release on resale.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
+   The interest limitation uses only external interest. Banks' and insurers' entire post-elimination profit,
+   depreciation and net interest are outside this calculation (MD126 Art. 12(5)). Their profit still counts
+   for group tax. If the limitation restricts deductions, divide deductible net interest among members in
+   proportion to their positive current net interest before carry-forward. A net interest recipient has no
+   share in that denominator. Apply each member's adjustment before its own loss ceiling, also on disclosure
+   (CTGTGR1 §9.2.3.1, examples 31–32). The group's total interest adjustment enters its tax calculation once.
 4. Losses are pooled at group level. A group return **marked filed** (*Mark as filed*, `POST
    /api/groups/:id/corporate-tax/filed { start, filed_on, reference?, revision? }`; written under the group's row lock
    only over the group it was worked out from, so of two requests at once, or a return marked filed while the group's
@@ -677,13 +754,21 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
 5. **Pre-grouping losses** you declare per member are used first (MD301 Art. 7(2)), each only up to
    that member's own taxable income before losses, and all together within the 75% cap of the
    group's income (MD301 Art. 7(1); the FTA's example 36). Unused amounts stay with the member.
-   They meet the same continuity test as the group's losses (Art. 39, 42(5)): when the Parent's
-   return says it fails, both are forfeited for good. When a submitted disclosure of a member's own return from before
+   Apply continuity separately to each member's pre-grouping losses (Art. 39, 42(5), CTGTGR1 §8.4.4).
+   The Parent answers for the group pool. Each member's own CT return answers for its pre-grouping amount.
+   Listed companies are exempt. Without an answer the share register checks continuous holdings from the
+   oldest known loss period, or from joining when the declaration contains no dates. If the register lacks
+   that history, the return assumes continuity. Confirm the full history and any business-continuity exception
+   in each member's return. A failed test permanently removes only the affected balance. When a submitted disclosure of a member's own return from before
    it joined changes the losses it brings into the group (`filings::ct_carried_in` to the group's first day), the
    report says so against the amount declared (`pre_grouping_changed`: `{ company, declared, corrected }`): the
    declaration is yours to update (Art. 42(3)).
-   *Judgement:* MD301 Art. 8 wants the member's income at arm's length; the app uses its income as
-   booked.
+   Start attribution at the member's contribution after eliminations (MD301 Arts. 6–8, CTGTGR1
+   §§9.2.1–2, pp. 113–121). An ordinary service eliminated on aggregation provides no income to
+   absorb a pre-grouping loss, even when its standalone transfer-pricing schedule records a higher
+   market value. Pricing adjustments remain for transactions retained on aggregation. Review separately
+   any prior deductible loss requiring a transaction to stay in the accounts, or a market-value adjustment
+   on a later realisation of an asset transferred within the group (CTGTGR1 examples 29–30).
 6. Revenue for the thresholds is the members' aggregate, intra-group sales included (our cautious
    reading of "aggregated Revenue", CTGTGR1 §8.4.1). Small Business Relief is not applied on the group
    page; it says when the relief may be available.
@@ -708,13 +793,20 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
 - **Tags.** In the CT profile, tag counterparties as Related Party (Art. 35) and/or Connected Person
   (Art. 36), with the reason (family, 50% ownership, control, permanent establishment, partnership,
   trust; owner, director, related to an owner or director), country of tax residence and TRN or TIN.
-  - A party is matched to invoices by customer or customer TRN, and to expenses by supplier TRN or,
-    when the party or the expense has none, the exact supplier name. A different TRN is another
-    supplier, whatever the name.
+  - A linked customer takes priority on invoices and credit notes. Otherwise the customer's TRN must
+    identify a single party. For expenses use a unique supplier TRN, or the exact supplier name within a shared
+    TRN. If one side has no TRN use a unique name. Different TRNs never match. Ambiguous documents stay out
+    with a `ct_tp_ambiguous_party` warning. Link the customer, correct the supplier name or enter the
+    transaction manually and remove the manual line if a later link resolves the match.
   - Accountants can tag; the rest of the profile stays admin-only.
 - **Aggregation.** Invoices, credit notes and expenses of the Tax Period (the same documents as the
   return), in AED net of VAT as booked (a margin-scheme sale less the VAT on its margins; a disclosed
   agent's invoices are its principal's and left out), by party and type, income and expenditure apart.
+  - Include transactions between members of a VAT group in each member's own Corporate Tax schedule.
+    Only a Corporate Tax Group consolidates its members for Corporate Tax (Art. 40).
+  - The booked amount includes whole-document discounts and charges (Art. 34). Each is shared over the positive
+    supplies of its VAT category in proportion to their net prices. A separate delivery charge defaults to services.
+    Amounts collected for others and releases of retention stay out. Credit notes reverse the adjusted amount.
   - Types (CTGTXR1 field 16.1.2): goods, services, intellectual property, interest, assets,
     liabilities, other. Dividends are kept apart: neither disclosed nor counted, for Related Parties
     or Connected Persons (they are not deductible, Art. 33(4), so Art. 36(1) does not reach them).
@@ -734,17 +826,24 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
 - **Connected Persons with their Related Parties.** A Connected Person is tested "together with its Related Parties"
   (CTGTXR1 §9.3.9 and §16.2): link a tagged Connected Person to the tagged parties that are its Related Parties
   (`related_parties` on the party); their payments are added to its own (`connected[].related`). A director paid
-  300,000 and his company 300,000: linked, 600,000 is above AED 500,000; either alone is not.
+  300,000 and his company 300,000 cross AED 500,000 together. The AED 600,000 tests the threshold (`value`).
+  Record the market value of the director's own AED 300,000 (`own_payment`) on that row, then the company's
+  on its own row (CTGTXR1 16.2.5–7). Check existing open returns with linked parties for combined market values.
 - **Market values.** The Related Party schedule is required when all transactions "recorded in the Financial
   Statements or at Market Value" exceed AED 40m (CTGTXR1 §16.1): with arm's length values recorded, the total at those
   values (`related_total_market`) is tested too, and each type likewise against AED 4m.
 - **Export.** CSV, XLSX or PDF of the schedule (from the approved snapshot once approved), with the method, the
   arm's length or market value, the adjustments and the evidence recorded.
 
+When changing a classification, send `expected` with the period start and `updated_at` returned on read
+(null for a new return). The server rejects a period or version mismatch with `409 filing_changed`.
+The Related parties screen waits for both the schedule and the classification before enabling edits.
+A new list of manual transactions replaces the previous list in full.
+
 ### Transfer pricing values
 
 Each schedule row can record what the return asks of it (`PUT /filings/ct/:start/classification { tp_values: {
-"<party>:<type>" | "<party>:connected": TpValue | null } }`, accountants, open return): the transfer pricing method
+"<party>:<type>" | "<party>:connected" | "<party>:<type>:connected": TpValue | null } }`, accountants, open return): the transfer pricing method
 (comparable uncontrolled price, resale price, cost plus, transactional net margin, profit split or other with its
 description; Art. 34(3)-(4), field 16.1.6), the arm's length value of the income and of the expenditure (16.1.8), or a
 Connected Person's Market Value (16.2.6), and the evidence. Income below its arm's length value and expenditure above
@@ -752,7 +851,11 @@ it are **upward adjustments**, added to taxable income (`add_backs.transfer_pric
 Market Value, Art. 36(1), except for a listed or regulated company, Art. 36(6): see
 [How the CT pack computes the tax](#how-the-ct-pack-computes-the-tax)). The opposite are **downward adjustments**, nil
 unless the FTA approved them (CTGTXR1 16.1.9: tick *The FTA approved the decrease*; `ct_tp_downward_not_approved` until
-then), then deducted. Enter either these values or the manual `connected_excess` for a Connected Person, not both.
+then), then deducted. An expense can appear on both schedules. The Connected Person row adds only the excess
+still deductible after the Related Party adjustment for that recipient's expenditure (Art. 36(5)). Income
+adjustments remain separate. When the same person receives different types of payment, enter separate
+market values on the rows for those types (16.2.5–7). Clear an existing combined market value first to
+show the individual rows. Each row uses the same combined disclosure threshold. Enter either these values or the manual `connected_excess` for a Connected Person, not both.
 
 ### Master file and local file
 
@@ -764,10 +867,10 @@ schedule's transactions with the parties of MD97 Art. 2(2)-(3): non-residents (c
 Exempt Persons, residents under Small Business Relief and residents taxed at another rate (flags `exempt`, `sbr`,
 `other_rate` on the party), never a natural person or partner dealing as if independent (`independent`). A resident
 taxed like the company is left out.
-- **Consistency with the market value add-back.** The add-back for payments to Connected Persons
-  above market value (Art. 36) stays a manual adjustment. The return warns when expenses flagged
-  "connected person" come from an untagged supplier, or expenses from a tagged Connected Person are
-  not flagged, and asks for the market value review when either has payments.
+- **Consistency with the market value add-back.** Record the market value on the schedule or
+  enter any uncovered excess manually (Art. 36). The return warns when the expense's connected-person
+  flag disagrees with the supplier's tag. If there are payments but no assessment, it asks you to
+  check their market value.
 
 ## Qualifying Free Zone Persons
 
@@ -786,19 +889,25 @@ UI: the QFZP card in the CT return.
     (goods / services) or the income account;
   - invoice revenue is split in the proportion of its lines (also when it is spread over a service
     period or counted when paid), each line at its revenue as booked (a margin-scheme line less the VAT
-    on its margin);
+    on its margin). Deductions of advances, retentions and retention releases carry no revenue weight;
   - revenue nothing covers stays **unclassified**, counts as non-qualifying and is flagged until you
     classify it. Nothing is assumed.
 - **De minimis** (CD100 Art. 4; MD229 Art. 3). Non-qualifying revenue (unclassified included) must be
   at most the lower of **5% of total revenue** and **AED 5,000,000**. Excluded revenue is left out of
   both sides. Exactly the limit passes; 5% is rounded down to the fils, so one fils more fails.
-- **Tax.** When met, taxable income (after losses) is split in proportion to revenue: the share of
-  the excluded revenue is taxed at 9%; non-qualifying and unclassified revenue within the de minimis is
-  Qualifying Income (0%). Costs are rarely spread evenly, so you can enter your adviser's own figure
-  (*Taxable income of excluded revenue*, adjustment `qfzp_non_qualifying_income`), which replaces the split. A class that credit notes make negative keeps the share between 0% and 100%; when
-  total revenue is negative, the share is all of the income if the taxed revenue is positive and none
-  of it if not, so the split never flips.
-- **Foreign tax credit.** Per source, limited by this tax (Art. 47(2)), not by the tax at the normal rates.
+- **Taxable activities** (CTGFZP1 §§5.4–5.5, Examples 17–19). Allocate the adjusted profit or loss
+  between the qualifying and taxable operations **before** the general interest limitation and loss
+  relief. Only taxable operations use the interest allowance, create or use tax losses and bear the
+  9% tax. A qualifying loss cannot be carried forward. For example, a qualifying loss of AED 2m
+  alongside a taxable branch profit of AED 5m leaves AED 450,000 tax.
+  - The default allocation uses the excluded share of revenue, bounded between 0% and 100%.
+    When costs differ, enter the actual **signed** taxable result in `qfzp_non_qualifying_income`.
+    A positive figure may exceed the combined profit. Review any existing open allocations entered
+    after loss relief. Approved and filed returns retain their original figures.
+  - Enter taxable operations' interest expense after specific disallowances, interest income and
+    depreciation in `qfzp_interest_expense`, `qfzp_interest_income` and `qfzp_depreciation`.
+    Omitted amounts use the revenue share. An explicit zero allocates none of that amount.
+- **Foreign tax credit** (Art. 47(2)). The per-source cap uses the income subject to 9% after loss relief.
 - **Qualifying IP** (CD100 Art. 7; MD229 Art. 4; return schedule 12.2). Revenue classified *Qualifying IP income*
   (class `qualifying_ip`) is Qualifying Income in the proportion of the nexus fraction of the assets the return lists
   (`ct.ip_assets`: overall income, qualifying and overall expenditure, records kept): (qualifying expenditure + a 30%
@@ -824,7 +933,8 @@ UI: the QFZP card in the CT return.
   the reason and the last day (`status_lost_from`, `status_lost_reason`, `status_lost_until`) and the check
   `ct_qfzp_status_lost`. Example (tested): a short first period July to December 2024 fails the de minimis;
   2025 meets it and is still taxed at 9% above the band; 2028 is the last period without the status; 2029
-  qualifies again.
+  qualifies again. While the status is lost, a resident can elect Small Business Relief if it meets
+  the ordinary conditions (FTA Small Business Relief Guide, p. 21).
 - **Free Zone schedule** (`ct.qfzp_schedule`; CTGTXR1 §12.1.11-12.1.39), from:
   - the customers' flags *A Free Zone Person* and *the Beneficial Recipient* (customer form, Free Zone): revenue
     classified qualifying from Free Zone Persons goes to 12.1.16 (with the de minimis met, their other revenue too),
@@ -869,12 +979,12 @@ predates MD229.
 | PUT | `/api/companies/:cid/ct-profile/related-parties` | accountant | `{ parties: Party[] }` → `Profile` |
 | PUT | `/api/companies/:cid/ct-profile/qfzp-rules` | accountant | `{ rules: { by: "item"\|"customer"\|"item_type"\|"account", key, class: "qualifying"\|"non_qualifying"\|"excluded"\|"qualifying_ip" }[] }` → `Profile` |
 | PUT | `/api/companies/:cid/ct-profile/participations` | accountant | `{ participations: Participation[] }` → `Profile` |
-| GET | `/api/companies/:cid/filings/ct/:start/classification` | read | `{ revenue: QfzpLine[], related: TpTxn[], tp_manual, status, … }` |
-| PUT | `/api/companies/:cid/filings/ct/:start/classification` | accountant, open return | `{ qfzp?: { <doc id>: class \| null }, tp?: { <doc id>: type \| null }, tp_manual?: Manual[] }`; `null` takes the document's choice back |
+| GET | `/api/companies/:cid/filings/ct/:start/classification` | read | `{ revenue: QfzpLine[], related: TpTxn[], tp_ambiguous: UUID[], tp_manual, status, updated_at, … }` |
+| PUT | `/api/companies/:cid/filings/ct/:start/classification` | accountant, open return | `{ expected?: {period_start, updated_at}, qfzp?: { <doc id>: class \| null }, tp?: { <doc id>: type \| null }, tp_manual?: Manual[] }`; `null` takes the document's choice back |
 | GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file, sealed like every return file ([TAX-FILING.md](TAX-FILING.md#return-files)) |
 | GET | `/api/companies/:cid/filings/ct/:start/local-file?format=csv\|xlsx\|pdf` | read | the local file's transactions (MD97 Art. 2(2)-(3)), sealed |
 | GET | `/api/companies/:cid/filings/ct/:start/qfzp-evidence?format=csv\|xlsx\|pdf` | read (tax, sales, purchases) | a Designated Zone distributor's evidence, sealed |
-| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED }, revision? }`; PUT `409 tax_group_filed` when the dates leave out a return marked filed, `409 group_changed` with the group's `revision` once it changed since; DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
+| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED }, realisation?: { option, from, accounts, approved_ref? }, revision? }`; PUT `409 group_changed` with the group's `revision` once it changed since, and without it when a group edit or filing raced with the decision (the group is written only over the version it was read at); PUT `409 tax_group_filed` when the dates leave out a return marked filed; DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
 | GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[] }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference?, revision? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future; 409 `group_changed` when the group changed while it was worked out, or with the report's `revision` once the group or its figures changed since); DELETE `?start=&revision=` → 204 (409 `disclosed`, `group_changed`) |
@@ -890,7 +1000,7 @@ type TpValue = { method?: 'cup' | 'resale_price' | 'cost_plus' | 'tnmm' | 'profi
                  market_income?: string; market_expenditure?: string; evidence?: string; downward_approved?: boolean };
 type Participation = { id?: string; name: string; country: string; percent: string; acquisition_cost?: string;
                        acquired_on: string; intends_12_months: boolean; tax_rate?: string; qfzp_or_exempt: boolean;
-                       rights_5: boolean; asset_test: boolean; disposed_on?: string };
+                       rights_5: boolean; asset_test: boolean; related_party?: boolean; disposed_on?: string };
 type Manual = { party: string; type: string; income: boolean; amount: string; description?: string };
 ```
 
@@ -903,13 +1013,13 @@ type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'
 // interest_accounts: string[] (≤ 50 income or cost codes)
 // PeriodInputs (PUT /filings/ct/:start `ct`): qfzp_conditions?: { adequate_assets?, adequate_employees?,
 // adequate_opex?, audited_accounts?, no_election?, transfer_pricing?, tp_documentation?, substance? (older): boolean };
-// foreign_tax?: { country, income?, tax_paid, evidence? }[]; participation_income?: { participation, kind:
+// foreign_tax?: { country, income, tax_paid, evidence? }[]; participation_income?: { participation, kind:
 // 'dividend'|'disposal'|'fx'|'impairment', date, amount, description? }[]; ip_assets?: { name, overall_income,
 // qualifying_expenditure, overall_expenditure, records_kept }[]; audited?, audit_opinion?, auditor?; qfzp_opex?,
 // qfzp_capex?; loss_transfers (read only: the group writes them). Adjustments may hold `interest_specific` (Art. 31,
 // return 9.2.6) and `exempt_income_costs` (Art. 28(2)(b)).
 // Profile: qfzp_activities?: string[] (MD229 Art. 2(1)); mne_group_revenue?: string; realisation?: { option:
-// 'fair_value'|'capital_account', from, accounts: string[] }; participations (own endpoint).
+// 'fair_value'|'capital_account'|'withdrawn', from, accounts: string[], approved_ref?: string }; participations (own endpoint).
 // Customers: free_zone_person, beneficial_recipient, reseller_evidence (≤ 300); suppliers: outsourcing?: { ct_trn?,
 // fte?, supervised }; People: work_locations?: { from, emirate, free_zone }[].
 // PeriodInputs rd?: { staff /* average R&D Staff, ≤ 1,000,000, 2 dp */, qfzp_taxed?: boolean, accepted_late?: boolean

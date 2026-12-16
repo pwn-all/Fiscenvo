@@ -95,9 +95,12 @@ Cabinet Decision No. 197 of 2025, Art. 10, from 1 January 2026:
 - **Rounding** (Art. 10(4)): the tax of one unit is rounded to four decimals, then the total to the fils, both
   half away from zero, as VAT rounds ("simple arithmetic rules", RD Appendix 2): 0.355 l × AED 0.79 = 0.28045
   gives 0.2805. Until December 2026 the four decimals rounded a midpoint to even (0.2804): the movements of a
-  company up to the end of its last excise return approved, submitted or filed by then keep that rounding
-  (migration 0097, `companies.excise_half_up_from`), so those returns and their ledger entries never move.
-  Approved returns also keep their frozen figures whatever changes later.
+  company through its last Excise return approved, submitted or filed by then, or the end of books already
+  closed then, keep that rounding. Migration 0523 supplements 0097 (`companies.excise_half_up_from`).
+  Restoring a backup made before 0097 applies the same rule to the restored closures and Excise returns.
+  Backups that already carry a rounding date (including an explicit null) keep their recorded setting.
+  It uses the close history to exclude later closures and stops before an approval made under the new
+  rule. Approved returns also keep their frozen figures whatever changes later.
 
 ## Taxable events and deductions
 
@@ -112,12 +115,12 @@ of the EX200 return.
 | Production at a duty-paid location (goods ready for retail sale) | Receipt, event `production` | Due | 2 |
 | Production in a designated zone | Receipt, event `production`, at the zone | Suspended | – |
 | Goods leave a zone for a duty-paid location | Transfer zone → other location, on the sent date | Due | 3 or 4 |
-| Sale in the UAE from a zone | Invoice from the zone to a UAE customer | Due | 3 or 4 |
+| Sale in the UAE from a zone | Delivery in the UAE from the zone, including to a foreign buyer | Due | 3 or 4 |
 | Consumption or an unexcused shortage in a zone (also a stock count shortage there) | Adjustment, event `consumed` or `lost`, at the zone | Due | 3 (nothing crosses customs) |
 | Destroyed with approval, notified or natural shortage | Adjustment, event `destroyed` | None | – |
 | Transfer between zones | Transfer zone → zone | Suspended (Law Art. 14) | – |
-| Export from a zone | Invoice from the zone to a customer outside the UAE | Suspended | – |
-| Export of duty-paid goods | Invoice from a duty-paid location to a customer outside the UAE, with its own complete export evidence (invoices issued before 14 December 2026: proof of export on) | Deductible (Law Art. 16(1)(a)), on the invoice's date | 7 |
+| Export from a zone | Delivery abroad from the zone with evidence under ER Art. 14 | Suspended | – |
+| Export of duty-paid goods | Delivery abroad from a duty-paid location, with its own complete export evidence (invoices issued before 14 December 2026: proof of export on) | Deductible (Law Art. 16(1)(a)), on the release date | 7 |
 | Duty-paid goods used to make other excise goods | Adjustment, event `input`, at a duty-paid location | Deductible (Law Art. 16(1)(b)) | 7 |
 | Duty-paid goods brought into a zone | Transfer duty-paid location → zone, on the received date | Deductible (EX202A "Enter DZ") | 7 |
 | Purchase of duty-paid goods from a registered supplier | Receipt with no excise event | Nothing more; excise is in the price | – |
@@ -126,9 +129,21 @@ of the EX200 return.
 
 Notes:
 
-- A customer outside the UAE makes an invoice an export; no customer is a UAE sale.
+- For newly issued invoices, record the day goods leave stock in `stock_release_date` (Law Art. 10).
+  Only a sale moving tracked stock or kit components records a dispatch. Services and non-stock items
+  keep their ordinary posting dates.
+  The default is the delivery date, then supply date, then issue date. The same day governs lots, stock
+  cost, Excise, filing locks and Excise FAF supplies. Previously issued documents and credit notes retain
+  their issue-day movements. The VAT tax point is independent.
+- Use the delivery address for the physical destination. Without a separate address, identify an export to
+  the overseas buyer with the export flag or complete evidence on the zero-rated invoice. A foreign billing
+  address alone is insufficient. A zone exit counts as a release until the export is evidenced. Customs
+  suspension can support an exempt zone export under ER Art. 14. For duty-paid goods, ER Art. 16(6)
+  requires customs and commercial evidence or a shipping certificate and official evidence.
+- Migration 0521 preserves the previous destination and inventory rules through the last approved,
+  submitted or filed period or closed day, whichever is later. Older backups use the same cut-off.
 - An export's evidence is the VAT one ([TAX-FILING.md](TAX-FILING.md#exports)), recorded on the invoice after issue.
-  It counts for excise when it is complete while the excise period of the invoice's date and the books on that day are
+  It counts for excise when it is complete while the excise period of release and the books on that day are
   open (`export_evidence.excise_deducted`): two identical exports, one with its evidence, deduct only that one.
   Evidence completed after that period was filed deducts nothing there: claim it in box 7 of a later return. Removing
   the evidence of a deduction already in a filed period is refused (`409 period_locked`).
@@ -137,12 +152,18 @@ Notes:
   New imports, production and releases into stock keep the unit duty at entry. The company key lets the
   app reconstruct older sealed receipts on demand. Migration 0190 preserves the old calculation through
   the last locked date. Filed returns retain their snapshots.
-- Ordinary issues and eligible deductions consume the named batch first, otherwise the item's earliest
-  duty-paid stock. Remaining quantity and tax in fils limit each claim. Inspect `paid_layers` for the
+- Ordinary issues and eligible deductions consume the named batch first, otherwise the earliest
+  duty-paid stock of that item in the issuing warehouse. A transfer reserves the same layers while in
+  transit. The receiving warehouse can use those layers from receipt. Entry into a zone consumes them,
+  and a fresh release starts a new layer at the duty paid then. Remaining quantity and tax in fils limit each claim. Inspect `paid_layers` for the
   receipt, lot, quantity, tax and declaration file. A thousand 330 ml cans taxed at AED 1 each in
   December 2025 still support AED 1,000 on export after the 1 January 2026 sugar change (CD 197/2025).
 - For a duty-paid purchase from a registered supplier, record `supplier_excise_declaration` with AED
-  `per_unit` and `file` (an existing company file ID) on the receipt. Keep the invoice and evidence
+  `per_unit` and `file` (an existing company file ID) on the receipt. The selected `version_id`, or the
+  current version if omitted, is fixed when posting. The file and all its versions are protected
+  from deletion and purge. Restore rebuilds these links before committing the company data.
+  For older receipts the app checks the version current when they were
+  recorded. Missing evidence cannot support a new deduction. Keep the invoice and evidence
   identifying the same goods. Opening stock takes the same declaration for the duty paid on it before the books
   started here. Unsupported units contribute zero and trigger `excise_deduction_evidence_missing`.
   Check the declaration and continued availability of evidence before claiming.
@@ -155,8 +176,11 @@ Notes:
   is issued and kept on it (`moves_goods`), and stock uses the same answer ([ITEMS.md](ITEMS.md#valuation)).
   Documents issued before it was recorded keep their old meaning (every credit note took goods back), so
   filed periods never change.
-- Credit notes change no excise figure. A return of released goods is flagged by the check
-  `excise_credit_notes`; ask the FTA before you deduct anything.
+- A goods return restores the original receipt, batch and remaining paid duty from the invoices named
+  in the credit note, in reference order. A partial backup restore reconnects every credited invoice.
+  The return gives no immediate deduction. A later documented export
+  can use that duty once. Price-only credits, quantities beyond the sale and units already deducted
+  cannot create paid duty. Review returns of released goods under `excise_credit_notes`.
 - The duty status of a location applies to its whole history. Once an excise return is filed, a location
   cannot be turned into a zone or back, nor change whether it clears customs (box 3 or 4)
   (`409 excise_filed`); add a new location instead.
@@ -191,6 +215,11 @@ retail sales price) and the excise tax:
 | 7 | Deductible Excise Tax (derived, plus or minus what you enter; never below zero) |
 | 8 | Payable (6 − 7). Below zero, the excess is carried forward (Law Art. 20). |
 
+A voluntary disclosure starts from the last submitted correction, or the filed return for the
+first correction. It recomputes box 8 and its excess together. A zero or positive balance clears
+the carry-forward. Corrected box 7 cannot be negative, including when another correction was
+submitted after this draft was approved.
+
 **Stockpiling (EX203D).** When a tax rate rises, or goods become excise goods, the goods a business holds beyond its
 usual stock are taxed on the difference (Executive Regulation Art. 11, as amended by Cabinet Decision 108/2023). On
 the return of that month, **Stockpiling (EX203D)** takes each affected item (stock-tracked excise goods) with the day
@@ -211,6 +240,10 @@ a reason, and so does a schedule without audited records. Example (test `stockpi
 AED 180, tax AED 18; with 20 litres of a sweetened drink without a laboratory report (AED 1.09 a litre, AED 1 paid):
 AED 1.80; box 5 AED 240.00 and AED 19.80. A schedule replaces box 5 entered by hand (both: `422 adjustments.5:
 duplicate`); delete its rows to enter an outside computation instead.
+
+An approved EX203D protects its items’ Excise classifications even if all the stock was acquired
+before registration. Filed EX200 views and exports read the approved declarations directly. A later
+catalogue change or end of Excise registration cannot prevent access to that archive.
 
 **Sugar evidence.** A sweetened drink is taxed below the highest band only with a laboratory report the FTA accepted
 (Cabinet Decision 197/2025 Art. 13(4); FTA Decision 11/2025 Art. 1: a report of an accredited laboratory): upload it
@@ -287,11 +320,13 @@ the FAF check warns (`zone_transfer_reference_missing`, `transfers_without_refer
   5150. Excise due on a sale from a zone is a cost of that sale and stays in 5150.
 - **Limit:** with one average cost per item for the whole company ([ITEMS.md](ITEMS.md#valuation)), excise
   capitalised on duty-paid units is shared with the units still in a zone. Choose per-location costing
-  ([ITEMS.md](ITEMS.md#costing-per-location)) to keep it with the duty-paid units.
+  ([ITEMS.md](ITEMS.md#costing-per-location)) to keep it with the duty-paid units. On a transfer out
+  of a zone the duty joins those units in transit when dispatched and arrives with them, even on a
+  same-day transfer. On entry into a zone the deduction reduces the transferred cost on arrival.
 - Excise goods are never kit components and are never assembled or taken apart by an assembly order
   (`422 components.<i>.item_id`, `item_id: invalid`): their production and use as inputs are excise events, recorded
   as receipts (`production`) and adjustments (`input`). They can be tracked by batch or serial like other goods;
-  batches change no excise figure.
+  name the batch on both the sale and the return to keep the chain of evidence.
 - Stockpiling (box 5) and the extra deductions entered on the return are not posted. Record a journal for
   them.
 

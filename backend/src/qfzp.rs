@@ -208,7 +208,7 @@ fn rule(rules: &[Rule], by: &'static str, key: &str) -> Option<(Option<String>, 
 }
 
 /// Class of each invoice line booked to `account` (B116: each line's income account; an asset sold, other income),
-/// as shares of their net amount; all lines when none is (revenue of document-level charges).
+/// as shares of their net amount; all supply lines when none is (revenue of document-level charges).
 fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<((Option<String>, &'static str), Decimal)> {
     let customer = s.doc.customer.as_ref().map(|c| c.id.to_string());
     let mut out: Vec<((Option<String>, &'static str), Decimal)> = Vec::new();
@@ -216,8 +216,10 @@ fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<((Option<Str
         let default = if l.asset_id.is_some() { crate::ledger::acct::OTHER_INCOME } else { crate::ledger::acct::SALES };
         l.account.as_deref().unwrap_or(default) == account
     };
-    let any = s.doc.input.lines.iter().any(booked);
-    for (l, t) in s.doc.input.lines.iter().zip(s.doc.totals().lines).filter(|(l, _)| !any || booked(l)) {
+    let any = s.doc.input.lines.iter().any(|l| l.is_supply() && booked(l));
+    for (l, t) in
+        s.doc.input.lines.iter().zip(s.doc.totals().lines).filter(|(l, _)| l.is_supply() && (!any || booked(l)))
+    {
         let class = l
             .item_id
             .and_then(|id| rule(rules, "item", &id.to_string()))
@@ -231,6 +233,10 @@ fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<((Option<Str
             Some((_, n)) => *n += revenue,
             None => out.push((class, revenue)),
         }
+    }
+    if out.is_empty() {
+        // A release alone can still produce a cash-basis posting. Classify the account in that case.
+        out.push((rule(rules, "account", account).unwrap_or((None, "none")), Decimal::ONE));
     }
     out
 }
@@ -309,8 +315,11 @@ pub struct Result {
     pub de_minimis_revenue: Decimal,
     pub de_minimis_limit: Decimal,
     pub de_minimis_met: bool,
-    /// Taxable income of the period after losses, before the split.
+    /// Combined result before allocating costs, the interest cap and tax losses.
     pub taxable_income: Decimal,
+    /// Signed result of the qualifying activities. A loss here never enters the tax loss pool.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub qualifying_income: Decimal,
     /// Part of the revenue taxed at 9% (the excluded revenue), in percent.
     pub non_qualifying_share: Decimal,
     /// Taxable income taxed at 9%: the excluded revenue's share, or the adviser's own figure.
@@ -337,6 +346,19 @@ pub struct Result {
 }
 
 impl Result {
+    /// Use the full fraction, not the percentage displayed on the schedule. Credit notes cannot
+    /// turn a charge into a deduction or allocate more than all of it.
+    pub fn taxable_share(&self) -> Decimal {
+        let all = self.total_revenue + self.excluded;
+        if self.excluded <= Decimal::ZERO {
+            Decimal::ZERO
+        } else if all <= Decimal::ZERO {
+            Decimal::ONE
+        } else {
+            (self.excluded / all).min(Decimal::ONE)
+        }
+    }
+
     /// Taxed at the normal rates: the status was lost in the Tax Period starting `from` (CT Law Art. 18(2)).
     pub fn lose(&mut self, from: Date, reason: &str, until: Date) {
         self.tax = None;
@@ -346,14 +368,11 @@ impl Result {
     }
 }
 
-/// Splits the taxable income. With the de minimis met, non-qualifying and unclassified revenue are Qualifying
-/// Income as well (CD 100/2023 Art. 3(1)(d)): only the share of the excluded revenue is taxed at 9%, unless `manual`
-/// gives the adviser's own figure for it (costs are rarely spread evenly; CD 100/2023 leaves the method to the
-/// taxpayer). Not met, `tax` is `None`: the caller records the loss ([`Result::lose`]).
+/// Split the classified revenue for the de minimis test before deciding the tax regime.
 /// Revenue classified as income from Qualifying IP is split by the assets' nexus fractions taken together (their
 /// Qualifying Income over their overall income): that part is Qualifying Income and counts in the de minimis test, the
 /// rest is taxed at 9% and left out of it like excluded revenue (CD 100/2023 Art. 4(3)(c), 7(2)).
-pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>, ip: &[IpAsset]) -> Result {
+pub fn revenue(lines: &[Line], ip: &[IpAsset]) -> Result {
     let sum = |class: Option<&str>| {
         round2(lines.iter().filter(|l| l.class.as_deref() == class).map(|l| l.amount).sum::<Decimal>())
     };
@@ -376,22 +395,7 @@ pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>,
     let limit =
         round2(five.round_dp_with_strategy(2, RoundingStrategy::ToZero)).min(round2(Decimal::from(DE_MINIMIS_AMOUNT)));
     let met = numerator <= limit;
-    let all = total + ex;
-    // Credit notes can make a class or the total negative: the taxed share stays within 0-100% and never flips
-    // sign (taxed revenue with a negative total is all of the income; a negative taxed part is none of it).
-    let share = if ex <= Decimal::ZERO {
-        Decimal::ZERO
-    } else if all <= Decimal::ZERO {
-        Decimal::ONE
-    } else {
-        (ex / all).min(Decimal::ONE)
-    };
-    let ti = taxable_income.max(Decimal::ZERO);
-    let taxable_nq = round2(match manual {
-        Some(m) => m.max(Decimal::ZERO).min(ti),
-        None => ti * share,
-    });
-    Result {
+    let mut result = Result {
         qualifying: q,
         non_qualifying: nq,
         excluded: ex,
@@ -400,15 +404,25 @@ pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>,
         de_minimis_revenue: numerator,
         de_minimis_limit: limit,
         de_minimis_met: met,
-        taxable_income: round2(taxable_income),
-        non_qualifying_share: round2(share * Decimal::ONE_HUNDRED),
-        taxable_non_qualifying: taxable_nq,
-        allocation: if manual.is_some() { "manual" } else { "revenue_share" }.into(),
-        tax: met.then(|| round2(taxable_nq * Decimal::new(9, 2))),
+        allocation: "revenue_share".into(),
         ip_revenue,
         ip_qualifying,
         ip_assets: assets,
         ..Default::default()
+    };
+    result.non_qualifying_share = round2(result.taxable_share() * Decimal::ONE_HUNDRED);
+    result
+}
+
+impl Result {
+    /// CTGFZP1 §5.5.1, Example 19. The taxable component can exceed the combined profit
+    /// or be a loss even when the qualifying business is profitable.
+    pub fn allocate(&mut self, combined: Decimal, manual: Option<Decimal>) -> Decimal {
+        self.taxable_income = round2(combined);
+        self.allocation = if manual.is_some() { "manual" } else { "revenue_share" }.into();
+        let taxable = round2(manual.unwrap_or_else(|| combined * self.taxable_share()));
+        self.qualifying_income = self.taxable_income - taxable;
+        taxable
     }
 }
 
@@ -528,6 +542,13 @@ mod tests {
     use super::*;
     use crate::ledger::PostLine;
     use time::macros::date;
+
+    fn compute(lines: &[Line], income: Decimal, manual: Option<Decimal>, ip: &[IpAsset]) -> Result {
+        let mut r = revenue(lines, ip);
+        r.taxable_non_qualifying = round2(r.allocate(income, manual).max(Decimal::ZERO));
+        r.tax = r.de_minimis_met.then(|| round2(r.taxable_non_qualifying * crate::corporate_tax::RATE));
+        r
+    }
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
@@ -817,6 +838,44 @@ mod tests {
         assert!(
             ls.iter().any(|l| l.class.as_deref() == Some("excluded") && l.by == "document" && l.amount == d("1000"))
         );
+    }
+
+    #[test]
+    fn advance_deduction_is_not_revenue() {
+        use crate::invoices::{InvoiceDoc, InvoiceInput, Line as InvLine};
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let supply = |price: &str, item_id| InvLine {
+            item_type: "S".into(),
+            quantity: Decimal::ONE,
+            unit_price: d(price),
+            item_id,
+            tax_category: "S".into(),
+            ..Default::default()
+        };
+        let deduction = InvLine { deposit_id: Some(Uuid::now_v7()), quantity: -Decimal::ONE, ..supply("100000", None) };
+        let lines = vec![supply("900000", Some(a)), supply("100000", Some(b)), deduction];
+        let inv = Stored {
+            id: Uuid::now_v7(),
+            kind: "invoice".into(),
+            status: "issued".into(),
+            number: Some("INV-3".into()),
+            doc: InvoiceDoc {
+                input: InvoiceInput { issue_date: "2026-03-01".into(), lines, ..Default::default() },
+                ..Default::default()
+            },
+            imported: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let postings = crate::ledger::invoice_postings(&inv, crate::ledger::Basis::Accrual);
+        let rules = [
+            Rule { by: "item".into(), key: a.to_string(), class: "qualifying".into() },
+            Rule { by: "item".into(), key: b.to_string(), class: "non_qualifying".into() },
+        ];
+        let day = date!(2026 - 03 - 01);
+        let ls = classify(&postings, &[inv], |a| a.starts_with('4'), day, day, &rules, &BTreeMap::new());
+        let r = compute(&ls, d("1000000"), None, &[]);
+        assert_eq!((r.de_minimis_limit, r.de_minimis_revenue, r.de_minimis_met), (d("50000"), d("100000"), false));
     }
 
     /// B116: each line's revenue is classified under its own income account, by the line's own rules; a line on another

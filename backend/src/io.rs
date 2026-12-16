@@ -136,6 +136,9 @@ async fn export_backup(
             "vat_first_period_end": t.vat_first_end.map(|d| d.to_string()),
             "vat_final_period_end": t.vat_final.map(|d| d.to_string()),
             "ct_year_end_month": t.ct_year_end_month, "reminders": t.reminders,
+            "ct_first_period_start": t.ct_first.map(|(a,_)| a.to_string()),
+            "ct_first_period_end": t.ct_first.map(|(_,b)| b.to_string()),
+            "ct_transitions": t.ct_transitions,
         })) },
         "customers": customers, "invoices": invoices, "expenses": expenses,
     });
@@ -1055,7 +1058,12 @@ pub(crate) fn restored_payments(
 }
 
 /// A restored issued invoice must keep closed books unchanged, including its revenue-recognition dates.
-fn restored_postings(doc: &InvoiceDoc, kind: &str, filed: &[(Date, Date)]) -> AppResult<()> {
+fn restored_postings(
+    doc: &InvoiceDoc,
+    kind: &str,
+    filed: &[(Date, Date)],
+    excise: &crate::excise::FiledGoods,
+) -> AppResult<()> {
     let now = OffsetDateTime::now_utc();
     let s = invoices::Stored {
         id: Uuid::nil(),
@@ -1067,6 +1075,12 @@ fn restored_postings(doc: &InvoiceDoc, kind: &str, filed: &[(Date, Date)]) -> Ap
         created_at: now,
         updated_at: now,
     };
+    if crate::excise::moves_goods(&s)
+        && let Some(date) = v::parse_date(invoices::stock_day(&s))
+        && excise.contains(date, doc.input.lines.iter().filter_map(|line| line.item_id))
+    {
+        return Err(AppError::field("stock_release_date", "period_locked"));
+    }
     if invoices::posting_dates(&s).iter().any(|d| filed.iter().any(|(start, end)| start <= d && d <= end)) {
         return Err(AppError::field("issue_date", "period_locked"));
     }
@@ -1123,6 +1137,7 @@ async fn import_backup(
 
     // Invoices: drafts become drafts; issued documents keep their number, UUID and snapshots.
     let filed = filings::filed_vat_periods(&st.db, ctx.id).await?;
+    let excise = crate::excise::FiledGoods::load(&st, &ctx, None).await?;
     let mut numbers: HashMap<String, Uuid> =
         invoices::load_all(&st, &ctx).await?.into_iter().filter_map(|s| Some((s.number?, s.id))).collect();
     // Backup id → id here (new, or the existing document a duplicate was matched to).
@@ -1211,7 +1226,7 @@ async fn import_backup(
                 if doc.uuid.is_none() || doc.customer.is_none() || doc.seller.is_none() {
                     return Err(AppError::field("doc", "invalid"));
                 }
-                restored_postings(&doc, &kind, &filed)?;
+                restored_postings(&doc, &kind, &filed, &excise)?;
                 if let Some(&existing) = numbers.get(&n) {
                     return Ok((existing, None)); // already present: skip
                 }
@@ -1246,6 +1261,10 @@ async fn import_backup(
         }
         for c in [doc.input.credit_note.as_mut(), doc.input.debit_note.as_mut()].into_iter().flatten() {
             c.original_invoice_id = c.original_invoice_id.map(remap);
+            // A goods return can draw paid duty from every credited sale.
+            for r in &mut c.references {
+                r.invoice_id = r.invoice_id.map(remap);
+            }
         }
     }
 
@@ -1336,17 +1355,32 @@ async fn import_backup(
             let anchor = anchor.filter(|d| d.day() == 1 || first.is_some());
             let months = t["vat_period_months"].as_i64().filter(|m| [1, 3, 12].contains(m));
             let ct = t["ct_year_end_month"].as_i64().filter(|m| (1..=12).contains(m));
-            if let (Some(a), Some(m), Some(c)) = (anchor, months, ct) {
-                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, vat_first_period_end = $5, vat_final_period_end = $6 WHERE id = $1")
+            let ct_start = t["ct_first_period_start"].as_str().and_then(v::parse_date);
+            let ct_end = t["ct_first_period_end"].as_str().and_then(v::parse_date);
+            let changes = serde_json::from_value::<Vec<filings::CtTransition>>(
+                t.get("ct_transitions").cloned().unwrap_or_else(|| json!([])),
+            );
+            let mut tx = ctx.begin_exclusive(&st.db).await?;
+            let natural = crate::corporate_tax::profile_on(&mut *tx, &ctx).await?.entity
+                == crate::corporate_tax::Entity::NaturalPerson;
+            if let (Some(a), Some(m), Some(c), Ok(changes)) = (anchor, months, ct, changes)
+                && ct_start.is_some() == ct_end.is_some()
+                && filings::valid_ct_calendar(c as i32, ct_start.zip(ct_end), &changes, natural)
+            {
+                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, vat_first_period_end = $5, vat_final_period_end = $6, ct_first_period_start=$7, ct_first_period_end=$8, ct_transitions=$9 WHERE id=$1 AND vat_period_months IS NULL")
                     .bind(ctx.id)
                     .bind(m as i32)
                     .bind(a)
                     .bind(c as i32)
                     .bind(first)
                     .bind(last)
-                    .execute(&st.db)
+                    .bind(ct_start)
+                    .bind(ct_end)
+                    .bind(sqlx::types::Json(changes))
+                    .execute(&mut *tx)
                     .await?;
             }
+            tx.commit().await?;
         }
         ctx.audit(
             &st.db,
@@ -1586,12 +1620,17 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(matches!(restored_postings(&doc, "invoice", &closed), Err(AppError::Validation(f))
-                if f.iter().any(|(key, code)| key == "issue_date" && *code == "period_locked")));
-        assert!(restored_postings(&doc, "invoice", &[]).is_ok());
+        assert!(
+            matches!(restored_postings(&doc, "invoice", &closed, &Default::default()), Err(AppError::Validation(f))
+                if f.iter().any(|(key, code)| key == "issue_date" && *code == "period_locked"))
+        );
+        assert!(restored_postings(&doc, "invoice", &[], &Default::default()).is_ok());
         doc.input.period_start = Some("2026-02-01".into());
         doc.input.period_end = Some("2026-02-28".into());
-        assert!(restored_postings(&doc, "invoice", &closed).is_ok(), "revenue wholly in the open period is accepted");
+        assert!(
+            restored_postings(&doc, "invoice", &closed, &Default::default()).is_ok(),
+            "revenue wholly in the open period is accepted"
+        );
     }
 
     #[test]

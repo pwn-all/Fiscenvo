@@ -445,16 +445,19 @@ async fn export_evidence(
     if known != req.files.len() as i64 {
         return Err(AppError::field("files", "invalid"));
     }
-    // The excise deduction (on the invoice's date) follows the evidence while that date's excise period and books are
+    // The excise deduction follows the evidence while the release day's excise period and books are
     // open; after, a deduction already counted stays, and one completed late is claimed in a later return's box 7.
     let deducted = s.doc.export_evidence.as_ref().is_some_and(|b| b.excise_deducted);
     req.excise_deducted = req.complete();
-    if req.excise_deducted != deducted {
+    // Changing the proof from physical export to suspension can remove an Art. 16 deduction
+    // even if both sets of documents suffice for the VAT zero rate.
+    let was_suspended = s.doc.export_evidence.as_ref().is_some_and(|e| e.suspension);
+    if req.excise_deducted != deducted || (deducted && req.suspension != was_suspended) {
         let items: Vec<Uuid> = s.doc.input.lines.iter().filter_map(|l| l.item_id).collect();
-        let issued = v::parse_date(&s.doc.input.issue_date).unwrap_or_else(invoices::today);
-        let mut open = crate::excise::ensure_open(&st, &ctx, issued, &items).await;
+        let released = v::parse_date(invoices::stock_day(&s)).unwrap_or_else(invoices::today);
+        let mut open = crate::excise::ensure_open(&st, &ctx, released, &items).await;
         if open.is_ok() && !items.is_empty() {
-            open = crate::filings::ensure_unlocked(&st.db, ctx.id, issued).await;
+            open = crate::filings::ensure_unlocked(&st.db, ctx.id, released).await;
         }
         match open {
             Ok(()) => {}

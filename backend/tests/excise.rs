@@ -1258,3 +1258,584 @@ async fn stockpile_and_accepted_sugar_evidence() {
     req["stockpile"][0]["reason"] = json!("");
     assert_eq!(ceo.call("PUT", &jan, Some(req)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+struct Warehouse {
+    b: Browser,
+    base: String,
+    main: String,
+    zone: String,
+    energy: String,
+    customer: String,
+}
+
+const FIXTURE_PASSWORD: &str = "correct horse battery staple";
+
+async fn warehouse(from: &str) -> Option<Warehouse> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = FIXTURE_PASSWORD;
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@falcon.ae"), pw).await;
+    let profile = json!({
+        "legal_name": "Falcon Beverages LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let stock = format!("{base}/stock");
+    let settings = json!({"registered":true, "trn":"100234567800003","registered_from":from,
+        "activities":["importer","warehouse_keeper"],"export_evidence":true});
+    ceo.ok("PUT", &format!("{base}/excise/settings"), Some(settings)).await;
+    let locations = format!("{stock}/locations");
+    let main = ceo.ok("GET", &locations, None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let zone = ceo.ok("POST", &locations, Some(json!({"name":"Bonded","designated_zone":"DZ-0033"}))).await;
+    let energy = item(&mut ceo, &base, "Energy", "E1", json!({"category":"energy","retail_price":"10"})).await;
+    let buyer = json!({"kind":"business","name":"Overseas","legal_name":"Overseas","foreign_tax_id":"US123456789",
+        "address":{"street":"Main St","city":"New York","country":"US","region":"NY"}});
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(buyer)).await;
+    Some(Warehouse {
+        b: ceo,
+        base,
+        main,
+        zone: zone["id"].as_str()?.to_string(),
+        energy,
+        customer: customer["id"].as_str()?.to_string(),
+    })
+}
+
+impl Warehouse {
+    fn sale(&self, date: &str, item: &str, qty: &str, location: &str) -> Value {
+        json!({"kind":"invoice","customer_id":self.customer,"issue_date":date,"currency":"AED",
+               "payment_means":"30","transaction_flags":"00000000","location_id":location,
+               "delivery":{"address":{"street":"The Walk","city":"Dubai","country":"AE","emirate":"DXB"}},
+               "lines":[{"description":"Drinks","item_type":"G","hs_code":"220299","quantity":qty,
+                   "unit_code":"H87","unit_price":"10","tax_category":"S","item_id":item}]})
+    }
+
+    async fn issue(&mut self, body: Value) -> String {
+        let path = format!("{}/invoices", self.base);
+        let draft = self.b.ok("POST", &path, Some(body)).await;
+        let url = format!("{path}/{}", draft["id"].as_str().unwrap());
+        self.b.ok("POST", &format!("{url}/issue"), None).await;
+        url
+    }
+
+    async fn period(&mut self, month: &str) -> Value {
+        self.b.ok("GET", &format!("{}/filings/excise/{month}-01", self.base), None).await
+    }
+
+    async fn proof(&mut self, path: &str, date: &str) {
+        let proof =
+            json!({"kind":"direct","exported_on":date,"customs_declaration":"101-1","transport_document":"AWB 176-1"});
+        self.b.ok("PUT", &format!("{path}/export-evidence"), Some(proof)).await;
+    }
+
+    fn export(&self, date: &str, item: &str, qty: &str, location: &str) -> Value {
+        let mut doc = self.sale(date, item, qty, location);
+        doc["delivery"]["address"] = json!({"street":"Main St","city":"Toronto","country":"CA","region":"ON"});
+        doc["transaction_flags"] = json!("00000001");
+        doc["lines"][0]["tax_category"] = json!("Z");
+        doc
+    }
+}
+
+#[tokio::test]
+async fn excise_follows_delivery_not_a_foreign_billing_address() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let receipt = json!({"kind":"receipt","date":"2026-01-01","quantity":"110","unit_cost":"3","location_id":w.zone,"excise":"import"});
+    movement(&mut w.b, &w.base, &w.energy, receipt).await;
+    let sale = w.sale("2026-01-10", &w.energy, "100", &w.zone);
+    w.issue(sale).await;
+    let r = w.period("2026-01").await;
+    assert_eq!(boxed(&r, "3").1, d("500"));
+    let bs = w.b.ok("GET", &format!("{}/ledger/reports/balance-sheet?as_of=2026-01-31", w.base), None).await;
+    assert_eq!(line(&bs["liabilities"], "2150"), d("500"));
+    let export = w.export("2026-01-12", &w.energy, "10", &w.zone);
+    let path = w.issue(export).await;
+    // Until the export is evidenced, an exit from suspension is a release.
+    assert_eq!(boxed(&w.period("2026-01").await, "3").1, d("550"));
+    w.proof(&path, "2026-01-13").await;
+    let r = w.period("2026-01").await;
+    assert_eq!(boxed(&r, "3").1, d("500"));
+    assert_eq!(boxed(&r, "7").1, d("0"));
+    let movements = &r["excise"]["declarations"]["zone_movements"];
+    assert_eq!(movements[1]["movement"], "release");
+    assert_eq!(movements[2]["movement"], "export");
+
+    // A UAE delivery from duty-paid stock is neither a fresh release nor an export.
+    let receipt = json!({"kind":"receipt","date":"2026-01-14","quantity":"1","unit_cost":"3","location_id":w.main,"excise":"import"});
+    movement(&mut w.b, &w.base, &w.energy, receipt).await;
+    w.issue(w.sale("2026-01-15", &w.energy, "1", &w.main)).await;
+    let r = w.period("2026-01").await;
+    assert_eq!(boxed(&r, "1").1, d("5"));
+    assert_eq!(boxed(&r, "3").1, d("500"));
+    assert_eq!(boxed(&r, "7").1, d("0"));
+}
+
+impl Warehouse {
+    async fn confirm(&mut self, month: &str) -> String {
+        let path = format!("{}/filings/excise/{month}-01", self.base);
+        for item in [
+            "movements_complete",
+            "zones_reconciled",
+            "deductions_evidenced",
+            "stockpiling_reviewed",
+            "figures_reconciled",
+        ] {
+            self.b.ok("POST", &format!("{path}/confirm"), Some(json!({"item":item}))).await;
+        }
+        path
+    }
+
+    async fn file(&mut self, month: &str, filed: &str) -> Value {
+        let path = self.confirm(month).await;
+        self.b.ok("POST", &format!("{path}/approve"), None).await;
+        self.b.ok("POST", &format!("{path}/mark-filed"), Some(json!({"reference":"EX200-123","filed_at":filed}))).await
+    }
+}
+
+#[tokio::test]
+async fn a_catalogue_sale_without_stock_has_no_release_posting() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let product =
+        w.b.ok(
+            "POST",
+            &format!("{}/items", w.base),
+            Some(json!({
+                "name":"Cups","sku":"C1","item_type":"G","unit_code":"H87","price":"10",
+                "hs_code":"392410","track_stock":false
+            })),
+        )
+        .await;
+    w.b.ok("PUT", &format!("{}/ledger/settings", w.base), Some(json!({"books_closed_until":"2026-01-31"}))).await;
+    let mut sale = w.sale("2026-02-02", product["id"].as_str().unwrap(), "1", &w.main);
+    sale["lines"][0]["description"] = json!("Cups");
+    sale["lines"][0]["hs_code"] = json!("392410");
+    sale["delivery"]["date"] = json!("2026-01-31");
+    let path = w.issue(sale).await;
+    assert!(w.b.ok("GET", &path, None).await["stock_release_date"].is_null());
+}
+
+#[tokio::test]
+async fn excise_stock_and_audit_file_follow_the_release_day() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let receipt = json!({"kind":"receipt","date":"2026-01-01","quantity":"100","unit_cost":"3","location_id":w.zone,"excise":"import"});
+    movement(&mut w.b, &w.base, &w.energy, receipt).await;
+    let buyer = json!({"kind":"business","name":"Oasis LLC","legal_name":"Oasis LLC","trn":"100765432100003",
+        "address":{"street":"The Walk","city":"Dubai","country":"AE","emirate":"DXB"}});
+    let local = w.b.ok("POST", &format!("{}/customers", w.base), Some(buyer)).await;
+    w.customer = local["id"].as_str().unwrap().to_string();
+    let mut sale = w.sale("2026-02-02", &w.energy, "60", &w.zone);
+    sale["supply_date"] = json!("2026-01-31");
+    w.issue(sale.clone()).await;
+    sale["supply_date"] = json!("2026-02-01");
+    sale["delivery"]["date"] = json!("2026-01-30");
+    sale["lines"][0]["quantity"] = json!("20");
+    w.issue(sale.clone()).await;
+    // The carrier took delivery before the goods reached the customer.
+    sale["stock_release_date"] = json!("2026-01-29");
+    w.issue(sale.clone()).await;
+    let jan = w.period("2026-01").await;
+    assert_eq!(boxed(&jan, "3").1, d("500"));
+    assert_eq!(boxed(&w.period("2026-02").await, "3").1, d("0"));
+    let moves = &jan["excise"]["declarations"]["zone_movements"];
+    assert_eq!(moves[1]["date"], "2026-01-29");
+    assert_eq!(moves[2]["date"], "2026-01-30");
+    assert_eq!(moves[3]["date"], "2026-01-31");
+    let history = w.b.ok("GET", &format!("{}/items/{}/movements", w.base, w.energy), None).await;
+    assert_eq!(history[0]["date"], "2026-01-31");
+    assert_eq!(num(&history[0]["on_hand"]), d("0"));
+    let faf = w.b.ok("GET", &format!("{}/faf/excise/check?from=2026-01-01&to=2026-01-31", w.base), None).await;
+    assert_eq!(faf["supplies"]["ok"], true);
+    assert_eq!(num(&faf["supplies"]["excise"]), d("500"));
+    w.file("2026-01", "2026-02-12").await;
+    let draft = w.b.ok("POST", &format!("{}/invoices", w.base), Some(sale)).await;
+    let issue = format!("{}/invoices/{}/issue", w.base, draft["id"].as_str().unwrap());
+    let (status, error) = w.b.call("POST", &issue, None).await;
+    assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+
+    // A partial restore also adds issued documents to the existing company. The
+    // invoice and VAT dates are both open, but dispatch was in the filed month.
+    let mut backup = w.b.ok("POST", &format!("{}/export", w.base), Some(json!({"password":FIXTURE_PASSWORD}))).await;
+    let mut row = backup["invoices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["status"] == "issued" && r["doc"]["stock_release_date"] == "2026-01-29")
+        .unwrap()
+        .clone();
+    row["number"] = json!("EX-900");
+    backup["invoices"] = json!([row]);
+    let restored = w.b.ok("POST", &format!("{}/import/backup", w.base), Some(json!({"backup":backup}))).await;
+    assert_eq!(restored["created"]["invoices"], 0);
+    assert_eq!(restored["errors"][0]["fields"]["stock_release_date"], "period_locked");
+}
+
+impl Warehouse {
+    async fn transfer(&mut self, from: &str, to: &str, item: &str, n: &str, sent: &str, received: &str) {
+        let path = format!("{}/stock/transfers", self.base);
+        let tr = self
+            .b
+            .ok(
+                "POST",
+                &path,
+                Some(json!({"from_location_id":from,"to_location_id":to,
+            "lines":[{"item_id":item,"quantity":n}]})),
+            )
+            .await;
+        for (action, date) in [("send", sent), ("receive", received)] {
+            self.b
+                .ok("POST", &format!("{path}/{}/{action}", tr["id"].as_str().unwrap()), Some(json!({"date":date})))
+                .await;
+        }
+    }
+
+    async fn evidenced_export(&mut self, date: &str, item: &str, qty: &str, location: &str) {
+        let doc = self.export(date, item, qty, location);
+        let path = self.issue(doc).await;
+        self.proof(&path, date).await;
+    }
+}
+
+#[tokio::test]
+async fn deductions_follow_paid_units_between_warehouses() {
+    let Some(mut w) = warehouse("2025-12-01").await else { return };
+    let other = w.b.ok("POST", &format!("{}/stock/locations", w.base), Some(json!({"name":"East"}))).await;
+    let other = other["id"].as_str().unwrap();
+    let main = w.main.clone();
+    let zone = w.zone.clone();
+    let juice = item(
+        &mut w.b,
+        &w.base,
+        "Juice",
+        "J",
+        json!({"category":"sweetened","retail_price":"3",
+        "volume_l":"0.33","sugar_g":"9"}),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for (date, location) in [("2025-12-31", main.as_str()), ("2026-01-01", other)] {
+        ids.push(
+            movement(
+                &mut w.b,
+                &w.base,
+                &juice,
+                json!({"kind":"receipt","date":date,
+            "quantity":"100","unit_cost":"1","excise":"import","location_id":location}),
+            )
+            .await,
+        );
+    }
+    w.evidenced_export("2026-01-03", &juice, "100", other).await;
+    let jan = w.period("2026-01").await;
+    assert_eq!(boxed(&jan, "7").1, d("35.97"));
+    assert_eq!(jan["excise"]["declarations"]["deductible"][0]["paid_layers"][0]["receipt"], ids[1]);
+    w.transfer(&main, other, &juice, "40", "2026-01-04", "2026-01-05").await;
+    w.evidenced_export("2026-01-06", &juice, "30", other).await;
+    w.transfer(other, &zone, &juice, "10", "2026-01-07", "2026-01-08").await;
+    assert_eq!(boxed(&w.period("2026-01").await, "7").1, d("75.97"));
+    // Releasing the same 10 units starts a fresh layer at the current duty.
+    w.transfer(&zone, other, &juice, "10", "2026-01-09", "2026-01-10").await;
+    w.evidenced_export("2026-01-11", &juice, "10", other).await;
+    let jan = w.period("2026-01").await;
+    assert_eq!(boxed(&jan, "3").1, d("3.60"));
+    assert_eq!(boxed(&jan, "7").1, d("79.57"));
+}
+
+#[tokio::test]
+async fn restored_return_follows_every_credited_invoice() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let (main, item) = (w.main.clone(), w.energy.clone());
+    movement(
+        &mut w.b,
+        &w.base,
+        &item,
+        json!({"kind":"receipt","date":"2026-01-01",
+        "quantity":"4","unit_cost":"3","location_id":main,"excise":"import"}),
+    )
+    .await;
+    let first = w.issue(w.sale("2026-01-02", &item, "1", &main)).await;
+    let second = w.issue(w.sale("2026-01-03", &item, "1", &main)).await;
+    let mut note = w.b.ok("POST", &format!("{first}/credit-note"), None).await;
+    note["issue_date"] = json!("2026-01-04");
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    note["credit_note"]["references"] = json!([{"invoice_id":second.rsplit('/').next().unwrap()}]);
+    note["lines"][0]["quantity"] = json!("2");
+    let path = format!("{}/invoices/{}", w.base, note["id"].as_str().unwrap());
+    w.b.ok("PUT", &path, Some(note)).await;
+    w.b.ok("POST", &format!("{path}/issue"), None).await;
+
+    // Restore a second pair of sales and their combined return. Both links must
+    // use the new document IDs, since the first pair has already been returned.
+    let mut backup = w.b.ok("POST", &format!("{}/export", w.base), Some(json!({"password":FIXTURE_PASSWORD}))).await;
+    for row in backup["invoices"].as_array_mut().unwrap() {
+        row["doc"]["uuid"] = json!(uuid::Uuid::new_v4());
+        row["number"] = json!(format!("B-{}", row["number"].as_str().unwrap()));
+    }
+    let report = w.b.ok("POST", &format!("{}/import/backup", w.base), Some(json!({"backup":backup}))).await;
+    assert_eq!(report["created"]["invoices"], 3);
+    w.evidenced_export("2026-01-05", &item, "4", &main).await;
+    assert_eq!(boxed(&w.period("2026-01").await, "7").1, d("20"));
+}
+
+#[tokio::test]
+async fn a_return_restores_the_original_lot_and_duty_once() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let item =
+        w.b.ok(
+            "POST",
+            &format!("{}/items", w.base),
+            Some(json!({"name":"Tracked","sku":"B1",
+        "item_type":"G","unit_code":"H87","price":"10","hs_code":"220299","track_stock":true,
+        "tracking":"batch","excise":{"category":"energy","retail_price":"10"}})),
+        )
+        .await;
+    let item = item["id"].as_str().unwrap();
+    let lots = json!([{"lot":"A","quantity":"1"}]);
+    let receipt = movement(
+        &mut w.b,
+        &w.base,
+        item,
+        json!({"kind":"receipt","date":"2026-01-01","quantity":"1",
+        "unit_cost":"3","location_id":w.main,"excise":"import","lots":lots}),
+    )
+    .await;
+    let mut sale = w.sale("2026-01-03", item, "1", &w.main);
+    sale["lines"][0]["lots"] = lots.clone();
+    let invoice = w.issue(sale).await;
+    let mut note = w.b.ok("POST", &format!("{invoice}/credit-note"), None).await;
+    note["issue_date"] = json!("2026-01-04");
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    note["lines"][0]["lots"] = lots.clone();
+    let path = format!("{}/invoices/{}", w.base, note["id"].as_str().unwrap());
+    w.b.ok("PUT", &path, Some(note)).await;
+    w.b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(boxed(&w.period("2026-01").await, "7").1, d("0"));
+    let mut export = w.export("2026-01-05", item, "1", &w.main);
+    export["lines"][0]["lots"] = lots;
+    let path = w.issue(export).await;
+    w.proof(&path, "2026-01-06").await;
+    let jan = w.period("2026-01").await;
+    assert_eq!(boxed(&jan, "7").1, d("5"));
+    let paid = &jan["excise"]["declarations"]["deductible"][0]["paid_layers"];
+    assert_eq!(paid[0]["receipt"], receipt);
+    assert_eq!(paid[0]["lot"], "A");
+    assert_eq!(num(&paid[0]["tax"]), d("5"));
+}
+
+#[tokio::test]
+async fn supplier_declarations_keep_the_version_that_supported_the_receipt() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let files = format!("{}/files", w.base);
+    let folder = w.b.ok("POST", &format!("{files}/folders"), Some(json!({"name":"Receipts"}))).await;
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let proof = json!({"filename":"supplier.png","file":PNG,"folder_id":folder["id"]});
+    let file = w.b.ok("POST", &files, Some(proof)).await;
+    let id = file["id"].as_str().unwrap();
+    let receipt = json!({"kind":"receipt","quantity":"100","date":"2026-01-01","unit_cost":"8",
+        "supplier_excise_declaration":{"per_unit":"5","file":id}});
+    movement(&mut w.b, &w.base, &w.energy, receipt).await;
+    w.evidenced_export("2026-01-02", &w.energy.clone(), "100", &w.main.clone()).await;
+    let path = format!("{files}/{id}");
+    w.b.ok("POST", &format!("{path}/versions"), Some(json!({"filename":"new.png","file":PNG}))).await;
+    let f = w.period("2026-01").await;
+    assert_eq!(boxed(&f, "7").1, d("500"));
+    assert_eq!(w.b.call("DELETE", &path, None).await.0, StatusCode::CONFLICT);
+    assert_eq!(f["excise"]["declarations"]["deductible"][0]["paid_layers"][0]["version_id"], file["version_id"]);
+
+    // Restoring remaps the evidence and version together. The sealed receipt
+    // must protect the copied proof before the first background index pass.
+    let mut profile = w.b.ok("GET", &w.base, None).await["profile"].clone();
+    profile["legal_name"] = json!("Falcon copy");
+    let other = w.b.ok("POST", "/api/companies", Some(json!({"profile":profile}))).await;
+    let copy = format!("/api/companies/{}", other["company"]["id"].as_str().unwrap());
+    common::backup_into(&mut w.b, &w.base, &copy, FIXTURE_PASSWORD).await;
+    let copied = w.b.ok("GET", &format!("{copy}/filings/excise/2026-01-01"), None).await;
+    assert_eq!(boxed(&copied, "7").1, d("500"));
+    let layer = &copied["excise"]["declarations"]["deductible"][0]["paid_layers"][0];
+    assert!(layer["version_id"].is_string());
+    let file_copy = layer["file"].as_str().unwrap();
+    assert_ne!(file_copy, id);
+    assert_eq!(w.b.call("DELETE", &format!("{copy}/files/{file_copy}"), None).await.0, StatusCode::CONFLICT);
+
+    // A folder already in the trash on upgrade must not take its proof with it.
+    let folder_id = folder["id"].as_str().unwrap();
+    for sql in [
+        "UPDATE files SET deleted_at=now()-interval '31 days' WHERE folder_id=$1",
+        "UPDATE file_folders SET deleted_at=now()-interval '31 days' WHERE id=$1",
+    ] {
+        sqlx::query(sql).bind(folder_id.parse::<uuid::Uuid>().unwrap()).execute(&db).await.unwrap();
+    }
+    fiscenvo::trash::purge(&db).await.unwrap();
+    let version = file["version_id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+    // Simulate a missing original in a restored archive. The replacement cannot prove the old purchase.
+    for sql in
+        ["UPDATE file_folders SET deleted_at=NULL WHERE id=$1", "UPDATE files SET deleted_at=NULL WHERE folder_id=$1"]
+    {
+        assert_eq!(
+            sqlx::query(sql).bind(folder_id.parse::<uuid::Uuid>().unwrap()).execute(&db).await.unwrap().rows_affected(),
+            1
+        );
+    }
+    assert_eq!(
+        sqlx::query("DELETE FROM file_versions WHERE id=$1").bind(version).execute(&db).await.unwrap().rows_affected(),
+        1
+    );
+    let f = w.period("2026-01").await;
+    assert_eq!(boxed(&f, "7").1, d("0"));
+    assert!(f["checks"].as_array().unwrap().iter().any(|c| c["code"] == "excise_deduction_evidence_missing"));
+}
+
+#[tokio::test]
+async fn a_stockpile_only_return_protects_the_item_and_opens_from_its_snapshot() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    movement(
+        &mut w.b,
+        &w.base,
+        &w.energy,
+        json!({"kind":"receipt","quantity":"20","unit_cost":"2","date":"2025-12-31"}),
+    )
+    .await;
+    let jan = format!("{}/filings/excise/2026-01-01", w.base);
+    let body = json!({"stockpile":[{"date":"2026-01-01","item_id":w.energy,
+        "previous_duty":"4","excluded":"0","reason":"","audited":true}]});
+    w.b.ok("PUT", &jan, Some(body)).await;
+    let item = format!("{}/items/{}", w.base, w.energy);
+    let mut body = w.b.ok("GET", &item, None).await;
+    body["excise"] = Value::Null;
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let path = w.confirm("2026-01").await;
+
+    // Queue the edit behind the approval. If the check ran before the lock,
+    // both writes would succeed, breaking access to the approved schedule.
+    let mut held = db.begin().await.unwrap();
+    let holder = sqlx::query_scalar("SELECT pg_backend_pid() FROM companies WHERE id=$1::uuid FOR UPDATE")
+        .bind(w.base.trim_start_matches("/api/companies/"))
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let mut tab = w.b.clone();
+    let approve = tokio::spawn(async move { tab.ok("POST", &format!("{path}/approve"), None).await });
+    common::wait_behind(&db, holder, 1).await;
+    let mut tab = w.b.clone();
+    let (url, change) = (item.clone(), body.clone());
+    let edit = tokio::spawn(async move { tab.call("PUT", &url, Some(change)).await });
+    common::wait_behind(&db, holder, 2).await;
+    held.commit().await.unwrap();
+    assert_eq!(approve.await.unwrap()["status"], "approved");
+    let (status, error) = edit.await.unwrap();
+    assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")));
+
+    let filed =
+        w.b.ok("POST", &format!("{jan}/mark-filed"), Some(json!({"reference":"EX200-123","filed_at":"2026-02-05"})))
+            .await;
+    assert_eq!(boxed(&filed, "5").1, d("20"));
+    let (status, error) = w.b.call("PUT", &item, Some(body)).await;
+    assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")));
+
+    // A legacy archive can already lack the item. Reading and exporting still use the approved EX203D.
+    sqlx::query("DELETE FROM items WHERE id=$1")
+        .bind(w.energy.parse::<uuid::Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(w.period("2026-01").await["excise"], filed["excise"]);
+    let doc = w.b.ok("GET", &format!("{jan}/export"), None).await;
+    assert_eq!(doc["figures"]["declarations"], filed["excise"]["declarations"]);
+    assert_eq!(w.b.call("GET", &format!("{jan}/export?format=csv"), None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn disclosure_recalculates_excess_and_never_takes_box_seven_below_zero() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let jan = format!("{}/filings/excise/2026-01-01", w.base);
+    w.b.ok("PUT", &jan, Some(json!({"adjustments":{"7":"1000"}}))).await;
+    let filed = w.file("2026-01", "2026-02-05").await;
+    assert_eq!(num(&filed["excise"]["carried_forward"]), d("1000"));
+    let path = format!("{jan}/disclosures");
+    let row =
+        |b: &str, amount: &str| json!({"aware_on":"2026-02-06","reason":"Correction","rows":[{"box":b,"vat":amount}]});
+    let up = w.b.ok("POST", &path, Some(row("3", "20000"))).await;
+    assert_eq!(num(&up["after"]["payable"]), d("19000"));
+    assert!(up["after"]["carried_forward"].is_null());
+    let submit = json!({"reference":"EX-01","submitted_on":"2026-02-10"});
+    let vd = format!("{}/disclosures/{}", w.base, up["id"].as_str().unwrap());
+    w.b.ok("POST", &format!("{vd}/approve"), None).await;
+    let saved = w.b.ok("POST", &format!("{vd}/submit"), Some(submit.clone())).await;
+    assert!(saved["after"]["carried_forward"].is_null());
+    let down = w.b.ok("POST", &path, Some(row("7", "19000.01"))).await;
+    assert_eq!(num(&down["after"]["carried_forward"]), d("0.01"));
+    assert_eq!(w.b.call("POST", &path, Some(row("7", "-1000.01"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Two proposed corrections each fit separately. Recheck the latest submitted balance under the filing lock.
+    let mut paths = Vec::new();
+    for change in ["-600", "-1000"] {
+        let vd = w.b.ok("POST", &path, Some(row("7", change))).await;
+        let vd = format!("{}/disclosures/{}", w.base, vd["id"].as_str().unwrap());
+        w.b.ok("POST", &format!("{vd}/approve"), None).await;
+        paths.push(format!("{vd}/submit"));
+    }
+    w.b.ok("POST", &paths[0], Some(submit.clone())).await;
+    // The second one's figures moved with the first: approved again first, where the rebased box 7 is refused.
+    let (status, err) = w.b.call("POST", &paths[1], Some(submit)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("disclosure_changed")), "{err}");
+    let approve = paths[1].replace("/submit", "/approve");
+    assert_eq!(w.b.call("POST", &approve, None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(w.period("2026-01").await["excise"], filed["excise"]);
+}
+
+#[tokio::test]
+async fn rounding_cutover_keeps_pre_upgrade_closures_and_subsequent_approvals() {
+    use time::macros::date;
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    // Model companies that originally upgraded with and without a closed ledger. No live rows are changed.
+    sqlx::raw_sql(r#"
+        CREATE TEMP TABLE companies (id int, created_at timestamptz DEFAULT '2025-01-01',
+            books_closed_until date, excise_half_up_from date) ON COMMIT DROP;
+        CREATE TEMP TABLE filings (company_id int, kind text, status text, period_start date, period_end date) ON COMMIT DROP;
+        CREATE TEMP TABLE audit_log (id serial, company_id int, action text, created_at timestamptz, details jsonb) ON COMMIT DROP;
+        CREATE TEMP TABLE _sqlx_migrations (version bigint, installed_on timestamptz) ON COMMIT DROP;
+        INSERT INTO _sqlx_migrations VALUES (97, '2026-07-01');
+        INSERT INTO companies (id, books_closed_until, excise_half_up_from) VALUES
+            (1, '2026-03-31', NULL), (2, '2026-03-31', '2026-06-01'), (3, '2026-03-31', NULL),
+            (4, '2026-05-31', '2026-02-01'), (5, '2026-03-31', NULL), (6, NULL, NULL);
+        INSERT INTO audit_log (company_id,action,created_at,details) VALUES
+            (3,'ledger.books_closed','2026-08-01','{"from":null, "until":"2026-03-31"}'),
+            (4,'ledger.books_closed','2026-08-01','{"from":"2026-03-31", "until":"2026-05-31"}');
+        INSERT INTO filings VALUES (2,'excise','filed','2026-05-01','2026-05-31'),
+            (5,'excise','approved','2026-03-01','2026-03-31');
+    "#).execute(&mut *tx).await.unwrap();
+    let migrations = sqlx::migrate!();
+    for migration in migrations.iter().filter(|m| m.description == "excise closed rounding") {
+        sqlx::raw_sql(migration.sql.clone()).execute(&mut *tx).await.unwrap();
+    }
+    let cutoffs: Vec<Option<time::Date>> =
+        sqlx::query_scalar("SELECT excise_half_up_from FROM companies ORDER BY id").fetch_all(&mut *tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    let april = Some(date!(2026 - 04 - 01));
+    assert_eq!(cutoffs, [april, Some(date!(2026 - 06 - 01)), None, april, Some(date!(2026 - 03 - 01)), None]);
+    let juice = fiscenvo::excise::ExciseItem {
+        category: "sweetened".into(),
+        volume_l: Some(d("0.355")),
+        sugar_g: Some(d("6")),
+        evidence_from: april,
+        ..Default::default()
+    };
+    let day = date!(2026 - 03 - 31);
+    assert_eq!(
+        fiscenvo::excise::unit_tax(&juice, day, cutoffs[0].is_none_or(|from| day >= from)) * d("10000"),
+        d("2804")
+    );
+}

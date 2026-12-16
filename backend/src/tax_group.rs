@@ -55,6 +55,11 @@ pub struct TaxGroup {
     pub ownership: BTreeMap<Uuid, Decimal>,
     /// Member → its unused Tax Losses from before it joined, as declared (Art. 42(3)).
     pub pre_grouping_losses: BTreeMap<Uuid, Decimal>,
+    /// The Tax Group's own Art. 20(3) election, distinct from every member's prior decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realisation: Option<corporate_tax::Realisation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub realisation_history: Vec<corporate_tax::Realisation>,
     /// The group returns marked filed, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub filed: Vec<GroupFiling>,
@@ -247,8 +252,16 @@ pub async fn validate(st: &AppState, auth: &Auth, companies: &[Uuid], tg: &mut T
     }
     let Some(s) = loaded[parent].settings.clone() else { return };
     let from = v::parse_date(&tg.effective_from);
-    if !from.is_some_and(|d| ct_period(&s, d).start == d) {
+    if !from.is_some_and(|d| s.ct_started(d) && ct_period(&s, d).start == d) {
         e.add("tax_group.effective_from", "not_period_start");
+    }
+    corporate_tax::validate_election(&mut tg.realisation, loaded.iter().any(|m| m.profile.bank_or_insurer), e);
+    if let Some(day) = tg.realisation.as_ref().and_then(|r| v::parse_date(&r.from))
+        && (Some(day) < from
+            || ct_period(&s, day).start != day
+            || tg.effective_to.as_deref().and_then(v::parse_date).is_some_and(|end| day > end))
+    {
+        e.add("realisation.from", "not_period_start");
     }
     if let Some(to) = &tg.effective_to {
         match v::parse_date(to) {
@@ -275,6 +288,7 @@ pub struct MemberIn {
     pub foreign_tax: Vec<ForeignSource>,
     /// Pre-grouping losses still unused at the start of the period.
     pub pre_grouping: Decimal,
+    pub pre_grouping_continuity: bool,
     pub mne_member: bool,
     /// A Bank or Insurance Provider: its interest stays out of the group's net interest (MD 126/2023 Art. 12(5)).
     pub interest_excluded: bool,
@@ -295,14 +309,114 @@ pub struct MemberOut {
     pub add_backs: Decimal,
     pub exempt_income: Decimal,
     pub other_deductions: Decimal,
-    /// Taxable income before losses on its own; also the income its pre-grouping losses may use.
+    /// The member's standalone income before the group's interest limitation.
     pub standalone_income: Decimal,
+    /// Current external net interest before group relief (CTGTGR1 §9.2.3).
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub net_interest: Decimal,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interest_excluded: bool,
+    /// Frozen loss ceiling. Older returns used standalone income.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributable_income: Option<Decimal>,
     pub eliminated_income: Decimal,
     pub eliminated_costs: Decimal,
     /// What it adds to the group's taxable income before losses.
     pub contribution: Decimal,
+    /// Older group filings used the parent answer for all members.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_grouping_continuity: Option<bool>,
     pub pre_grouping_available: Decimal,
     pub pre_grouping_used: Decimal,
+}
+
+impl MemberOut {
+    fn loss_ceiling(&self) -> Decimal {
+        self.attributable_income.unwrap_or(self.standalone_income).max(Decimal::ZERO)
+    }
+
+    fn usable(&self) -> Decimal {
+        if self.pre_grouping_continuity == Some(false) {
+            Decimal::ZERO
+        } else {
+            self.pre_grouping_available.min(self.loss_ceiling())
+        }
+    }
+}
+
+/// CT Law Arts. 39 and 42(5), CTGTGR1 §8.4.4. A member can fail without
+/// the group failing, and vice versa. A disclosure keeps the original answers.
+fn member_losses(r: &mut corporate_tax::Result, lines: &mut [MemberOut]) {
+    let lost: Decimal =
+        lines.iter().filter(|l| l.pre_grouping_continuity == Some(false)).map(|l| l.pre_grouping_available).sum();
+    r.losses_forfeited = round2(r.losses_forfeited - r.pre_grouping_forfeited + lost);
+    r.pre_grouping_forfeited = round2(lost);
+    r.warnings.retain(|w| w != "losses_forfeited_continuity");
+    if r.losses_forfeited > Decimal::ZERO {
+        r.warnings.push("losses_forfeited_continuity".into());
+    }
+    let mut left = r.pre_grouping_used;
+    for line in lines {
+        line.pre_grouping_used = round2(line.usable().min(left));
+        left -= line.pre_grouping_used;
+    }
+}
+
+/// CTGTGR1 §9.2.3.1, examples 31–32. Allocate the deductible amount (including
+/// carry) over positive current NIE only. When the rule causes no limitation,
+/// each member deducts its own NIE. Cumulative rounding preserves the last fils.
+pub(crate) fn attribute_interest(lines: &mut [MemberOut], cap: Option<&corporate_tax::InterestCap>) -> Decimal {
+    let total: Decimal = lines.iter().map(|l| l.net_interest.max(Decimal::ZERO)).sum();
+    let limited = cap.filter(|c| c.deductible < c.net && !total.is_zero());
+    let mut running = Decimal::ZERO;
+    let mut apportioned = Decimal::ZERO;
+    for line in lines.iter_mut() {
+        let own = line.net_interest.max(Decimal::ZERO);
+        let adjustment = if let Some(c) = limited {
+            running += own;
+            let share = round2(c.deductible * running / total);
+            let deductible = share - apportioned;
+            apportioned = share;
+            own - deductible
+        } else {
+            Decimal::ZERO
+        };
+        // CTGTGR1 §§9.2.1–2. The same intercompany income, expenses and
+        // related adjustments disappear from attribution as from group profit.
+        line.attributable_income = Some(round2(line.contribution + adjustment));
+    }
+    lines.iter().map(MemberOut::usable).sum()
+}
+
+/// Keep each participant's actual expenditure. All parties report the whole
+/// arrangement's staffing, so subsequent participants add only their other workers.
+fn group_research(members: &[MemberIn]) -> AppResult<Option<corporate_tax::RdClaim>> {
+    let claims = members.iter().filter_map(|m| m.rd.as_ref());
+    let multiple =
+        claims.clone().filter(|c| c.projects.iter().any(|p| p.cost_contribution > Decimal::ZERO)).count() > 1;
+    let mut shared = BTreeMap::new();
+    let mut combined = None;
+    let inconsistent = || {
+        AppError::conflict(
+            "rd_arrangement_staff",
+            "Use the same arrangement reference and total R&D staffing in each participating member's claim.",
+        )
+    };
+    for claim in claims {
+        let all = combined.get_or_insert_with(corporate_tax::RdClaim::default);
+        all.staff += claim.staff;
+        for (id, count) in claim.shared_staff(multiple).map_err(|_| inconsistent())? {
+            if let Some(previous) = shared.insert(id, count) {
+                if previous != count {
+                    return Err(inconsistent());
+                }
+                all.staff -= count;
+            }
+        }
+        all.projects.extend(claim.projects.iter().cloned());
+        all.accepted_late |= claim.accepted_late;
+    }
+    Ok(combined)
 }
 
 /// The group's Corporate Tax for one period from its members' figures. `losses` is the group pool;
@@ -320,7 +434,7 @@ pub fn compute(
     loss_continuity: bool,
     interest: Vec<InterestBlock>,
     rd: corporate_tax::RdCarry,
-) -> (corporate_tax::Result, Vec<MemberOut>) {
+) -> AppResult<(corporate_tax::Result, Vec<MemberOut>)> {
     let mut lines: Vec<MemberOut> = members
         .iter()
         .map(|m| {
@@ -340,10 +454,14 @@ pub fn compute(
                 exempt_income: exempt,
                 other_deductions: deductions,
                 standalone_income: standalone,
+                net_interest: if m.interest_excluded { Decimal::ZERO } else { round2(f.net_interest) },
+                interest_excluded: m.interest_excluded,
+                attributable_income: None,
                 eliminated_income: round2(m.eliminated_income),
                 eliminated_costs: round2(m.eliminated_costs),
                 contribution: standalone - f.add_backs.total() + kept - round2(m.eliminated_income)
                     + round2(m.eliminated_costs),
+                pre_grouping_continuity: Some(m.pre_grouping_continuity),
                 pre_grouping_available: round2(m.pre_grouping),
                 pre_grouping_used: round2(Decimal::ZERO),
             }
@@ -358,8 +476,12 @@ pub fn compute(
         add_backs: AddBacks { other: sum(|l| l.add_backs), ..Default::default() },
         exempt_income: sum(|l| l.exempt_income),
         other_deductions: sum(|l| l.other_deductions),
-        // Interest between members nets out: one's expense is the other's income.
-        interest_expense: members.iter().filter(|m| !m.interest_excluded).map(|m| m.figures.interest_expense).sum(),
+        // The member figures here already exclude interest on eliminated transactions.
+        interest_expense: members
+            .iter()
+            .filter(|m| !m.interest_excluded)
+            .map(|m| m.figures.interest_expense - m.figures.add_backs.interest_specific)
+            .sum(),
         interest_income: members.iter().filter(|m| !m.interest_excluded).map(|m| m.figures.interest_income).sum(),
         net_interest: members.iter().filter(|m| !m.interest_excluded).map(|m| m.figures.net_interest).sum(),
         // A bank's or insurer's depreciation stays out of the group's EBITDA too (MD 126/2023 Art. 12(5)).
@@ -368,9 +490,9 @@ pub fn compute(
         unrealised: members.iter().map(|m| round2(m.figures.unrealised)).sum(),
         tp_downward: members.iter().map(|m| round2(m.figures.tp_downward.max(Decimal::ZERO))).sum(),
     };
-    // Each member's pre-grouping losses reach at most its own income (MD 301/2024 Art. 7(1)(a)).
-    let usable: Vec<Decimal> =
-        lines.iter().map(|l| l.pre_grouping_available.min(l.standalone_income.max(Decimal::ZERO))).collect();
+    // MD 126/2023 Art. 12(5). Exclude the entire post-elimination income of banks
+    // and insurers for the interest test alone. Their profit still bears CT.
+    let excluded_income = lines.iter().filter(|l| l.interest_excluded).map(|l| l.contribution).sum();
     let input = corporate_tax::Input {
         start,
         end,
@@ -382,6 +504,7 @@ pub fn compute(
         turnover: None,
         basis: corporate_tax::Basis::Accrual,
         cash_basis_approved: false,
+        basis_change: None,
         accrual: figures,
         cash: None,
         sbr_elected: false,
@@ -393,16 +516,10 @@ pub fn compute(
         losses_received: Decimal::ZERO,
         losses_transferred: Decimal::ZERO,
         interest_excluded: false,
-        pre_grouping: usable.iter().sum(),
+        pre_grouping: Decimal::ZERO,
         exempt_from: None,
         exemption_pending: false,
-        // The thresholds apply to the members' spend and staff together (MD 24/2026 Art. 2(3)).
-        rd: members.iter().filter_map(|m| m.rd.as_ref()).cloned().reduce(|mut all, c| {
-            all.staff += c.staff;
-            all.projects.extend(c.projects);
-            all.accepted_late |= c.accepted_late;
-            all
-        }),
+        rd: group_research(members)?,
         rd_carried: rd,
         continuity_cut: None,
         // The Parent's answer decides continuity, listed or not: a Subsidiary's pre-grouping losses are tested on its
@@ -410,22 +527,11 @@ pub fn compute(
         listed: false,
         rd_late: false,
     };
-    let mut r = corporate_tax::compute(&input);
-    if !loss_continuity {
-        // Pre-grouping losses meet the same test (Art. 42(5)): when it fails they are gone for good.
-        let lost = lines.iter().map(|l| l.pre_grouping_available).sum::<Decimal>();
-        if lost > Decimal::ZERO && r.losses_forfeited.is_zero() {
-            r.warnings.push("losses_forfeited_continuity".into());
-        }
-        r.losses_forfeited += lost;
-    }
-    // The 75% cap (Art. 37(2)) is shared: members use it in their order.
-    let mut left = r.pre_grouping_used;
-    for (l, u) in lines.iter_mut().zip(usable) {
-        l.pre_grouping_used = u.min(left);
-        left -= l.pre_grouping_used;
-    }
-    (r, lines)
+    let mut r = corporate_tax::compute_with_attribution(&input, None, excluded_income, |cap| {
+        attribute_interest(&mut lines, cap)
+    });
+    member_losses(&mut r, &mut lines);
+    Ok((r, lines))
 }
 
 // ---------------------------------------------------------------------------
@@ -466,12 +572,15 @@ async fn put_tax_group(
         loaded.extend(member(&st, &auth, *c).await.ok());
     }
     if let Some(parent) = loaded.iter().find(|m| m.id == tg.parent) {
-        let pname = parent.ctx.profile(&st.db).await?.legal_name;
+        let parent_profile = parent.ctx.profile(&st.db).await?;
         for m in &loaded {
             if m.id == tg.parent || tg.ownership.contains_key(&m.id) {
                 continue;
             }
-            if let Some(pct) = crate::registers::held_by_name(&st, &m.ctx, &pname).await? {
+            if let Some(pct) =
+                crate::registers::held_by_company(&st, &m.ctx, &parent_profile.legal_name, &parent_profile.legal_id)
+                    .await?
+            {
                 tg.ownership.insert(m.id, pct);
             }
         }
@@ -482,8 +591,21 @@ async fn put_tax_group(
     // The filed returns are the group's own record, not part of its definition: kept as stored now, and within its dates
     // (later periods replay from them).
     let (from, to) = (v::parse_date(&tg.effective_from), tg.effective_to.as_deref().and_then(v::parse_date));
+    let shown = g;
     let (g, ()) = consolidation::update_locked(&st, &auth, id, &read, |g| {
-        tg.filed = g.tax_group.take().map(|old| old.filed).unwrap_or_default();
+        shown.check_tax_group(g)?;
+        let old = g.tax_group.take().unwrap_or_default();
+        tg.filed = old.filed;
+        let closed = tg.filed.iter().filter_map(|f| v::parse_date(&f.end)).max();
+        let prior = tg.realisation.as_ref().is_some_and(|r| r.from > tg.effective_from);
+        corporate_tax::record_election(
+            old.realisation.as_ref(),
+            &old.realisation_history,
+            &mut tg.realisation,
+            &mut tg.realisation_history,
+            prior,
+            closed,
+        )?;
         let outside = |f: &GroupFiling| {
             v::parse_date(&f.start) < from || to.is_some_and(|to| v::parse_date(&f.end).is_some_and(|end| end > to))
         };
@@ -548,11 +670,28 @@ fn periods(s: &filings::Settings, tg: &TaxGroup) -> AppResult<Vec<Period>> {
     let until = tg.effective_to.as_deref().and_then(v::parse_date).unwrap_or(Date::MAX);
     let now = filings::today();
     let mut out = Vec::new();
-    let mut p = ct_period(s, from);
-    while p.start <= now && p.start <= until && out.len() < 50 {
+    // Group filings have their own frozen dates. A legacy calendar change
+    // must not offer an overlapping year or hide the previously filed one.
+    let mut cursor = from;
+    while cursor <= now && cursor <= until && out.len() < 50 {
+        let mut p = ct_period(s, cursor);
+        let aligned = p.start == cursor && s.ct_started(cursor);
+        // A gap before a saved return can no longer be reconstructed if the
+        // old calendar was overwritten. Still show that return on its own dates.
+        if let Some((start, end)) = tg
+            .filed
+            .iter()
+            .filter_map(|f| Some((v::parse_date(&f.start)?, v::parse_date(&f.end)?)))
+            .filter(|(a, b)| *a >= cursor && *a <= until && *a <= now && *a <= *b && (!aligned || *a <= p.end))
+            .min()
+        {
+            p = filings::ct_interval(s, start, end);
+        } else if !aligned {
+            break;
+        }
         out.push(p);
         let Some(next) = p.end.next_day() else { break };
-        p = ct_period(s, next);
+        cursor = next;
     }
     Ok(out)
 }
@@ -644,6 +783,27 @@ struct Carry {
     changed: Vec<String>,
 }
 
+/// The same linked receipts and releases as the consolidated statements (MD 301/2024 Art. 6(2)).
+async fn stock_adjustments(
+    st: &AppState,
+    l: &Loaded,
+    books: &[Books],
+    postings: &[Vec<Posting>],
+    ic: &[HashMap<Uuid, (usize, bool)>],
+    to: Date,
+) -> AppResult<consolidation::StockElimination> {
+    if books.is_empty() {
+        return Ok(Default::default());
+    }
+    let ms = &l.ms;
+    let stock: Vec<_> = ms
+        .iter()
+        .enumerate()
+        .map(|(i, m)| consolidation::StockMember { id: m.id, books: &books[i], postings: &postings[i] })
+        .collect();
+    consolidation::stock_eliminations(st, &ms[0].ctx.auth, &stock, ic, v::parse_date(&l.tg.effective_from), to).await
+}
+
 /// Replays the group's periods up to `idx`: from the latest filed return before it (what it carried forward, as its last
 /// disclosure left it), or from an earlier filed one a disclosure corrected, so that correction passes through the
 /// returns after it; else from the group's first period, so no loss is dropped however old. A filed return keeps what it
@@ -694,38 +854,60 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
     let trns: Vec<Option<String>> = ms.iter().map(|m| m.trn.clone()).collect();
     let ic: Vec<HashMap<Uuid, (usize, bool)>> =
         books.iter().enumerate().map(|(i, b)| consolidation::intercompany(b, i, &trns)).collect();
+    let stock = stock_adjustments(st, l, &books, &postings, &ic, all[idx].end).await?;
     let sides: Vec<Side> = postings.iter().zip(&ic).map(|(p, ic)| Side { postings: p, intercompany: ic }).collect();
     let kind = |code: &str| books[0].account(code).kind;
     let mut shown = None;
+    let mut origins = HashMap::new();
     for p in &all[from..until] {
         if let Some(f) = filed(p) {
             // A filed return keeps what it used; what an earlier disclosure changed since passes through it.
             let (r, _, lines) = f.latest();
             let lines = named(lines, ms.iter().map(|m| m.id));
             let (pool, mut fits) = corporate_tax::losses_through(r, &c.pool, p.end);
-            let lost = r.lost_all();
+            let legacy_lost = r.lost_all();
             // Pre-grouping losses go first within the 75%, each up to its member's income, and must be used (Art. 37(2),
             // (4), 42(5); MD 301/2024 Art. 7): the return used too little when more of them reach it now.
             let mut usable = Decimal::ZERO;
             for line in &lines {
                 let b = c.balances.entry(line.company).or_insert(line.pre_grouping_available);
-                usable += (*b).min(line.standalone_income.max(Decimal::ZERO));
-                fits &= lost || line.pre_grouping_used <= *b;
-                *b = if lost { Decimal::ZERO } else { (*b - line.pre_grouping_used).max(Decimal::ZERO) };
+                if line.pre_grouping_continuity.unwrap_or(!legacy_lost) {
+                    usable += (*b).min(line.loss_ceiling());
+                    fits &= line.pre_grouping_used <= *b;
+                    *b = (*b - line.pre_grouping_used).max(Decimal::ZERO);
+                } else {
+                    *b = Decimal::ZERO;
+                }
             }
             let room = round2(r.income_before_losses * Decimal::new(75, 2));
-            fits &= lost || r.sbr_applied || r.pre_grouping_used >= round2(usable.min(room));
-            if !fits {
+            fits &= r.sbr_applied || r.pre_grouping_used >= round2(usable.min(room));
+            let (interest, interest_fits) = corporate_tax::interest_through(r, &c.interest, p.end);
+            if !fits || !interest_fits {
                 c.changed.push(p.start.to_string());
             }
-            (c.pool, c.rd, c.interest) = (pool, corporate_tax::rd_through(r, &c.rd, p.end), r.interest_after.clone());
+            (c.pool, c.rd, c.interest) = (pool, corporate_tax::rd_through(r, &c.rd, p.end), interest);
             if r.taxable_person {
                 c.prior.push(PriorPeriod { start: p.start, end: p.end, revenue: r.revenue });
             }
             continue;
         }
+        let election = tg
+            .realisation_history
+            .iter()
+            .chain(tg.realisation.as_ref())
+            .rev()
+            .find(|r| v::parse_date(&r.from).is_some_and(|from| from <= p.start));
+        if election.is_some_and(|r| r.option == "fair_value") && ms.iter().any(|x| x.profile.bank_or_insurer) {
+            return Err(AppError::conflict(
+                "bank_capital_only",
+                "A Tax Group with a bank or insurer must change or withdraw a fair value election with FTA approval.",
+            ));
+        }
         let mut inputs = Vec::with_capacity(ms.len());
-        let elim = consolidation::eliminated_pl(&sides, kind, p.start, p.end);
+        let mut elim = consolidation::eliminated_pl(&sides, kind, p.start, p.end);
+        for x in stock.entries(Some(p.start), p.end) {
+            elim[x.member].1 -= x.cost + x.margin;
+        }
         let mut continuity = true;
         for (i, m) in ms.iter().enumerate() {
             let (mut adj, choices) = filings::ct_choices(st, &m.ctx, p.start).await?;
@@ -742,9 +924,20 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             if i == l.parent {
                 continuity = choices.loss_continuity.unwrap_or(true);
             }
+            // CTGTGR1 §8.4.5. Even the decision not to elect binds every joining member.
+            let mut profile = m.profile.clone();
+            profile.realisation = election.cloned();
+            profile.realisation_history.clear();
+            let other_holdings: Vec<_> = ms
+                .iter()
+                .filter(|other| other.id != m.id)
+                .flat_map(|other| &other.profile.participations)
+                .filter(|x| x.issuer_ref.is_some())
+                .collect();
             let (mut input, _) = corporate_tax::period_input(
                 &books[i],
-                &m.profile,
+                &profile,
+                &other_holdings,
                 p.start,
                 p.end,
                 false,
@@ -755,9 +948,48 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
                 vec![],
                 vec![],
             );
+            // The group and each member use external interest only. Netting the
+            // two sides is insufficient when allocating a cap or excluding a bank.
+            let internal: Vec<_> = postings[i]
+                .iter()
+                .filter(|x| {
+                    x.date >= p.start && x.date <= p.end && x.source_id.is_some_and(|id| ic[i].contains_key(&id))
+                })
+                .cloned()
+                .collect();
+            if !internal.is_empty() {
+                let pl = books[i].pl(&internal, p.start, p.end, Basis::Accrual);
+                let (expense, income) = corporate_tax::interest(&books[i], &pl, &m.profile.interest_accounts);
+                input.accrual.interest_expense -= expense;
+                input.accrual.interest_income -= income;
+                input.accrual.net_interest -= expense - income;
+                let codes = books[i].depreciation_codes();
+                input.accrual.depreciation -=
+                    pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum::<Decimal>();
+            }
             if let Some(claim) = &mut input.rd {
                 claim.projects.retain(|x| rd_projects[i].contains(&x.project_id));
             }
+            let pre_grouping = c.balances.get(&m.id).copied().unwrap_or_default();
+            let pre_grouping_continuity = if m.profile.listed {
+                true
+            } else if let Some(kept) = choices.loss_continuity {
+                kept
+            } else if pre_grouping > Decimal::ZERO
+                && let Some(s) = &m.settings
+            {
+                let since = match origins.get(&m.id) {
+                    Some(&date) => date,
+                    None => {
+                        let date = filings::pre_grouping_since(st, &m.ctx, s, &m.profile, all[0].start).await?;
+                        origins.insert(m.id, date);
+                        date
+                    }
+                };
+                crate::registers::continuity_keeps(st, &m.ctx, &[since], p.end).await?[0].unwrap_or(true)
+            } else {
+                true
+            };
             inputs.push(MemberIn {
                 company: m.id,
                 figures: input.accrual,
@@ -769,7 +1001,8 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
                 )
                 .unrounded(),
                 foreign_tax: input.foreign_tax,
-                pre_grouping: c.balances.get(&m.id).copied().unwrap_or_default(),
+                pre_grouping,
+                pre_grouping_continuity,
                 mne_member: m.profile.mne_member,
                 interest_excluded: m.profile.bank_or_insurer,
                 rd: input.rd,
@@ -779,7 +1012,7 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
         if late && !inputs.iter().any(|m| m.rd.as_ref().is_some_and(|c| c.accepted_late)) {
             inputs.iter_mut().for_each(|m| m.rd = None);
         }
-        let first = l.settings.ct_first.is_some_and(|(a, _)| a == p.start);
+        let first = l.settings.ct_irregular(p.start);
         let (r, lines) = compute(
             p.start,
             p.end,
@@ -790,13 +1023,13 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             continuity,
             c.interest.clone(),
             c.rd.clone(),
-        );
+        )?;
         c.rd = r.rd_after.clone();
         if r.taxable_person {
             (c.pool, c.interest) = (r.losses_after.clone(), r.interest_after.clone());
             for l in &lines {
                 let b = c.balances.entry(l.company).or_default();
-                *b = if continuity { *b - l.pre_grouping_used } else { Decimal::ZERO };
+                *b = if l.pre_grouping_continuity == Some(false) { Decimal::ZERO } else { *b - l.pre_grouping_used };
             }
             c.prior.push(PriorPeriod { start: p.start, end: p.end, revenue: r.revenue });
         }
@@ -857,7 +1090,7 @@ async fn report(
     // A filed return shows its schedule as filed.
     let schedule = match c.filed.as_ref().and_then(|f| f.schedule.clone()) {
         Some(s) => s,
-        None => group_schedule(&st, ms, &p).await?,
+        None => group_schedule(&st, &l, &p).await?,
     };
     let summary = crate::ct_schedule::summary(&c.result, &AddBacks::default());
     // The version shown with the figures marking it filed keeps (`file_period`).
@@ -909,29 +1142,49 @@ fn kept(c: &Computed, schedule: &Value) -> Value {
 /// The group's aggregated accounting schedule (B117; FTA Decision 7/2025 Art. 3): the members' statements line by line,
 /// their pre-tax profits (Art. 3(4)(f)), with the income, costs and balances of their documents with each other taken
 /// out as the consolidation eliminates them (Art. 3(4)(a)); investments and the equity they mirror stay (Art. 3(3)(d)).
-async fn group_schedule(st: &AppState, ms: &[Member], p: &Period) -> AppResult<Value> {
+async fn group_schedule(st: &AppState, l: &Loaded, p: &Period) -> AppResult<Value> {
+    let ms = &l.ms;
+    let from = v::parse_date(&l.tg.effective_from);
     let mut books = Vec::with_capacity(ms.len());
     for m in ms {
         books.push(Books::load(st, &m.ctx).await?);
     }
     let trns: Vec<Option<String>> = ms.iter().map(|m| m.trn.clone()).collect();
+    let postings: Vec<_> = books.iter().map(|b| b.postings(Basis::Accrual)).collect();
+    let ic: Vec<_> = books.iter().enumerate().map(|(i, b)| consolidation::intercompany(b, i, &trns)).collect();
+    let stock = stock_adjustments(st, l, &books, &postings, &ic, p.end).await?;
     let (mut pnl, mut position) = (BTreeMap::new(), BTreeMap::new());
     let mut employees = Decimal::ZERO;
     for (i, (m, b)) in ms.iter().zip(&books).enumerate() {
-        let postings = b.postings(Basis::Accrual);
-        let ic = consolidation::intercompany(b, i, &trns);
+        let postings = &postings[i];
+        let ic = &ic[i];
         let skip = |x: &Posting, l: &crate::ledger::PostLine| {
-            x.source_id.is_some_and(|id| ic.contains_key(&id))
-                && consolidation::eliminated(&l.account, b.account(&l.account).kind)
+            let kind = b.account(&l.account).kind;
+            // Keep historical earnings. An outstanding intra-group balance is still eliminated.
+            let prior_profit = from.is_some_and(|d| x.date < d)
+                && matches!(kind, crate::ledger::AccountType::Income | crate::ledger::AccountType::Expense);
+            !prior_profit
+                && x.source_id.is_some_and(|id| ic.contains_key(&id))
+                && consolidation::eliminated(&l.account, kind)
         };
         let interest = |a: &crate::ledger::Account| corporate_tax::is_interest(a, &m.profile.interest_accounts);
-        for (k, v) in b.emaratax_pnl(&postings, (p.start, p.end), interest, skip) {
+        for (k, v) in b.emaratax_pnl(postings, (p.start, p.end), interest, skip) {
             *pnl.entry(k).or_insert(Decimal::ZERO) += v;
         }
-        for (k, v) in b.by_subtype(&postings, p.end, skip) {
+        for (k, v) in b.by_subtype(postings, p.end, skip) {
             *position.entry(k).or_insert(Decimal::ZERO) += v;
         }
         employees += crate::ct_schedule::employees(st, &m.ctx, p.start, p.end).await?;
+    }
+    // The balance sheet includes every earlier deferral still outstanding.
+    // by_subtype records its balancing difference with the opposite sign to the matrix.
+    for x in stock.entries(None, p.end) {
+        if x.date >= p.start {
+            *pnl.entry("cost_of_revenue".to_owned()).or_default() += x.cost + x.margin;
+        }
+        *position.entry("current").or_default() -= x.margin;
+        *position.entry("retained_earnings").or_default() -= x.cost + x.margin;
+        *position.entry("difference").or_default() += x.cost;
     }
     Ok(crate::ct_schedule::assemble(&pnl, Some(&position), employees))
 }
@@ -984,7 +1237,7 @@ async fn file_period(
             ));
         }
     }
-    let schedule = group_schedule(&st, &l.ms, &p).await?;
+    let schedule = group_schedule(&st, &l, &p).await?;
     let read = consolidation::version(&l.g);
     consolidation::unchanged(&auth, &req.revision, &read, Some(&kept(&c, &schedule)))?;
     let schedule = Some(schedule);
@@ -1002,10 +1255,12 @@ async fn file_period(
     // Written only over the group it was worked out from (`update_locked`): of two requests marking the same return
     // filed, or one changing the group's dates meanwhile, the second gets 409.
     let (g, ()) = consolidation::update_locked(&st, &auth, gid, &read, |g| {
-        let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
+        let tg = g.tax_group.as_ref().ok_or_else(AppError::not_found)?;
         if tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(p.start)) {
             return Err(AppError::conflict("already_filed", "This group return is already marked filed"));
         }
+        l.g.check_tax_group(g)?;
+        let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
         tg.filed.push(filing);
         tg.filed.sort_by(|a, b| a.start.cmp(&b.start));
         Ok(())
@@ -1027,7 +1282,10 @@ async fn pre_grouping_changed(st: &AppState, l: &Loaded) -> AppResult<Vec<Value>
         if m.settings.is_none() {
             continue;
         }
-        let Some((pool, _)) = filings::ct_carried_in(st, &m.ctx, first).await? else { continue };
+        let Some(crate::disclosures::Carried { losses: pool, .. }) = filings::ct_carried_in(st, &m.ctx, first).await?
+        else {
+            continue;
+        };
         let (now, declared) = (
             round2(pool.iter().map(|b| b.amount).sum()),
             round2(l.tg.pre_grouping_losses.get(&m.id).copied().unwrap_or_default()),
@@ -1060,36 +1318,47 @@ fn group_corrected(
 ) -> (corporate_tax::Result, Vec<MemberOut>, BTreeMap<Uuid, Decimal>) {
     let (filed, _, lines) = base;
     let mut lines = named(lines, ms.iter().map(|m| m.id));
-    let mut usable = Vec::with_capacity(lines.len());
     for line in &mut lines {
+        line.pre_grouping_continuity.get_or_insert(!filed.lost_all());
         let change: Decimal = rows.iter().filter(|r| r.company == line.company).map(|r| r.amount).sum();
         line.standalone_income += change;
         line.contribution += change;
         if let Some(b) = carry.and_then(|c| c.balances.get(&line.company)) {
             line.pre_grouping_available = *b;
         }
-        usable.push(line.pre_grouping_available.min(line.standalone_income.max(Decimal::ZERO)));
     }
     let delta: Decimal = rows.iter().map(|r| r.amount).sum();
-    let carried = carry.map(|c| (c.pool.clone(), c.rd.clone()));
-    let after =
-        crate::disclosures::ct_corrected(&figures_of(filed), (delta, &[]), end, carried, Some(usable.iter().sum()));
+    let carried = carry.map(|c| crate::disclosures::Carried {
+        losses: c.pool.clone(),
+        rd: c.rd.clone(),
+        interest: c.interest.clone(),
+        prior_high: false,
+    });
+    let after = crate::disclosures::ct_corrected(
+        &figures_of(filed),
+        (delta, &[], Decimal::ZERO),
+        end,
+        carried,
+        Some(&mut lines),
+    );
     let mut r: corporate_tax::Result =
         serde_json::from_value(after["ct_result"].clone()).unwrap_or_else(|_| filed.clone());
-    let kept = !r.lost_all();
-    if !kept {
-        // The pre-grouping losses are lost with the pool (Art. 39, 42(5)).
-        let available: Decimal = lines.iter().map(|l| l.pre_grouping_available).sum();
-        r.losses_forfeited = round2(r.losses_available + available);
+    // Split the forfeitures on legacy disclosures, which recorded only a total.
+    if r.continuity_failed && r.pre_grouping_forfeited.is_zero() {
+        r.losses_forfeited = r.losses_available;
     }
-    // The 75% cap (Art. 37(2)) is shared: members use it in their order, as `compute` does.
-    let (mut left, mut balances) = (r.pre_grouping_used, BTreeMap::new());
-    for (line, u) in lines.iter_mut().zip(usable) {
-        line.pre_grouping_used = u.min(left);
-        left -= line.pre_grouping_used;
-        let balance = if kept { line.pre_grouping_available - line.pre_grouping_used } else { Decimal::ZERO };
-        balances.insert(line.company, round2(balance));
-    }
+    member_losses(&mut r, &mut lines);
+    let balances = lines
+        .iter()
+        .map(|line| {
+            let balance = if line.pre_grouping_continuity == Some(false) {
+                Decimal::ZERO
+            } else {
+                line.pre_grouping_available - line.pre_grouping_used
+            };
+            (line.company, round2(balance))
+        })
+        .collect();
     (r, lines, balances)
 }
 
@@ -1417,7 +1686,7 @@ async fn put_loss_transfer(
         (Some(d), Some(a), Some(b)) => {
             let (pa, pb) = (ct_period(a, d), ct_period(b, d));
             // The financial years end on the same day (Art. 38(1)(g)): the two periods end together.
-            if pb.start != d || pa.end != pb.end {
+            if !a.ct_started(pa.start) || !b.ct_started(pb.start) || pb.start != d || pa.end != pb.end {
                 e.add("period_start", "not_period_start");
             }
             Some((pa, pb))
@@ -1501,6 +1770,7 @@ fn table(names: &[(Uuid, String)], tg: &TaxGroup, c: &Computed) -> (Vec<String>,
         "Intercompany costs removed",
         "Contribution",
         "Pre-grouping losses used",
+        "Attributable income",
     ]
     .map(String::from)
     .to_vec();
@@ -1520,6 +1790,7 @@ fn table(names: &[(Uuid, String)], tg: &TaxGroup, c: &Computed) -> (Vec<String>,
                 l.eliminated_costs.to_string(),
                 l.contribution.to_string(),
                 l.pre_grouping_used.to_string(),
+                l.attributable_income.unwrap_or(l.standalone_income).to_string(),
             ]
         })
         .collect();
@@ -1565,6 +1836,7 @@ mod tests {
             eliminated_add_backs: Decimal::ZERO,
             foreign_tax: vec![],
             pre_grouping: d(pre),
+            pre_grouping_continuity: true,
             mne_member: false,
             interest_excluded: false,
             rd: None,
@@ -1606,13 +1878,40 @@ mod tests {
             m
         };
         let (start, end) = (date!(2026 - 01 - 01), date!(2026 - 12 - 31));
-        let run = |ms: &[MemberIn]| compute(start, end, false, ms, vec![], vec![], true, vec![], Default::default()).0;
+        let run = |ms: &[MemberIn]| {
+            compute(start, end, false, ms, vec![], vec![], true, vec![], Default::default()).unwrap().0
+        };
         let r = run(&[with("12000000", "0", false), with("0", "0", false)]);
         assert!(!r.warnings.contains(&"interest_limitation_applies".to_string()), "exactly AED 12m");
         let r = run(&[with("12000000.01", "0", false), with("500000", "500000", false)]);
         assert!(r.warnings.contains(&"interest_limitation_applies".to_string()));
         let r = run(&[with("12000000.01", "0", true), with("0", "0", false)]);
         assert!(!r.warnings.contains(&"interest_limitation_applies".to_string()), "a bank's interest is left out");
+    }
+
+    /// CTGTGR1 example 32. Net interest recipients do not dilute the
+    /// allocation to the members with positive net interest expenditure.
+    #[test]
+    fn only_positive_net_interest_shares_the_deduction() {
+        let mut lines: Vec<MemberOut> =
+            [("30000000", "100000000"), ("20000000", "100000000"), ("100000000", "-100000000")]
+                .into_iter()
+                .map(|(income, net)| MemberOut {
+                    standalone_income: d(income),
+                    contribution: d(income),
+                    net_interest: d(net),
+                    pre_grouping_available: d("100000000"),
+                    ..Default::default()
+                })
+                .collect();
+        let mut cap =
+            corporate_tax::InterestCap { net: d("100000000"), deductible: d("90000000"), ..Default::default() };
+        attribute_interest(&mut lines, Some(&cap));
+        assert_eq!(lines[1].loss_ceiling(), d("75000000"));
+        assert_eq!(lines[2].loss_ceiling(), d("100000000"));
+        cap.deductible = cap.net;
+        attribute_interest(&mut lines, Some(&cap));
+        assert_eq!(lines[1].loss_ceiling(), d("20000000"));
     }
 
     fn facts() -> Facts {
@@ -1649,7 +1948,7 @@ mod tests {
     fn one_band_and_intercompany_removed() {
         let (s, e) = (date!(2026 - 01 - 01), date!(2026 - 12 - 31));
         let ms = [member("600000", "5000000", "100000", "0", "0"), member("300000", "2000000", "0", "100000", "0")];
-        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default());
+        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default()).unwrap();
         assert_eq!(r.income_before_losses, d("900000.00"), "profit is unchanged when both sides booked it");
         assert_eq!((r.taxable_income, r.tax), (d("900000.00"), d("47250.00")));
         assert_eq!((lines[0].contribution, lines[1].contribution), (d("500000.00"), d("400000.00")));
@@ -1659,7 +1958,7 @@ mod tests {
         // The Subsidiary has not booked the bill yet: the sale is still removed from the group.
         let ms = [member("600000", "5000000", "100000", "0", "0"), member("400000", "2000000", "0", "0", "0")];
         assert_eq!(
-            compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default()).0.income_before_losses,
+            compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default()).unwrap().0.income_before_losses,
             d("900000.00")
         );
 
@@ -1668,7 +1967,7 @@ mod tests {
         sub.figures.add_backs.client_entertainment = d("100000");
         sub.eliminated_add_backs = d("50000");
         let ms = [member("600000", "5000000", "100000", "0", "0"), sub];
-        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default());
+        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default()).unwrap();
         assert_eq!(r.income_before_losses, d("900000.00"));
         assert_eq!((lines[1].add_backs, lines[1].standalone_income), (d("0.00"), d("350000.00")));
 
@@ -1678,7 +1977,7 @@ mod tests {
         sub.figures.add_backs.client_entertainment = d("200.02");
         sub.eliminated_add_backs = AddBacks { client_entertainment: d("100.01"), ..Default::default() }.unrounded();
         let ms = [member("600000", "5000000", "100.01", "0", "0"), sub];
-        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default());
+        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default()).unwrap();
         assert_eq!((lines[1].add_backs, lines[1].standalone_income), (d("50.01"), d("300100.01")));
         assert_eq!(lines[1].contribution, d("300150.02"));
         assert_eq!(r.income_before_losses, d("900050.01"));
@@ -1692,7 +1991,7 @@ mod tests {
         // Group income 0.8m: the Subsidiary earns 1.2m, the Parent loses 0.4m; 1m pre-grouping loss.
         let ms = [member("-400000", "1", "0", "0", "0"), member("1200000", "1", "0", "0", "1000000")];
         let pool = vec![LossBlock { origin_end: date!(2025 - 12 - 31), amount: d("500000") }];
-        let (r, lines) = compute(s, e, false, &ms, pool.clone(), vec![], true, vec![], Default::default());
+        let (r, lines) = compute(s, e, false, &ms, pool.clone(), vec![], true, vec![], Default::default()).unwrap();
         assert_eq!((r.pre_grouping_used, r.losses_used), (d("600000.00"), d("600000.00")), "75% of 0.8m");
         assert_eq!(lines[1].pre_grouping_used, d("600000.00"));
         assert_eq!(r.losses_after, pool, "group losses wait: the cap is used up");
@@ -1700,17 +1999,18 @@ mod tests {
 
         // A member's pre-grouping losses never exceed its own income.
         let ms = [member("1000000", "1", "0", "0", "0"), member("100000", "1", "0", "0", "1000000")];
-        let (r, lines) = compute(s, e, false, &ms, pool.clone(), vec![], true, vec![], Default::default());
+        let (r, lines) = compute(s, e, false, &ms, pool.clone(), vec![], true, vec![], Default::default()).unwrap();
         assert_eq!(lines[1].pre_grouping_used, d("100000.00"));
         assert_eq!(r.losses_used, d("600000.00"), "then 500k of the group pool");
         assert_eq!(r.taxable_income, d("500000.00"));
 
-        // Continuity fails: the pre-grouping losses are forfeited with the pool (CTL Art. 39, 42(5)).
-        let (r, lines) = compute(s, e, false, &ms, pool, vec![], false, vec![], Default::default());
+        // Both the group and the subsidiary fail their own test (CTL Art. 39, 42(5)).
+        let mut ms = ms;
+        ms[1].pre_grouping_continuity = false;
+        let (r, lines) = compute(s, e, false, &ms, pool, vec![], false, vec![], Default::default()).unwrap();
         assert_eq!((r.losses_forfeited, lines[1].pre_grouping_used), (d("1500000.00"), d("0.00")));
         assert!(r.warnings.iter().any(|w| w == "losses_forfeited_continuity"));
-        let ms = [member("1000000", "1", "0", "0", "0"), member("100000", "1", "0", "0", "1000000")];
-        let (r, _) = compute(s, e, false, &ms, vec![], vec![], false, vec![], Default::default());
+        let (r, _) = compute(s, e, false, &ms, vec![], vec![], false, vec![], Default::default()).unwrap();
         assert_eq!(r.losses_forfeited, d("1000000.00"), "also when the group has no pool");
         assert!(r.warnings.iter().any(|w| w == "losses_forfeited_continuity"));
     }
@@ -1731,7 +2031,7 @@ mod tests {
         };
         let (mut a, mut b) = (member("3000000", "6000000", "0", "0", "0"), member("0", "1000000", "0", "0", "0"));
         (a.rd, b.rd) = (Some(claim("600000")), Some(claim("700000")));
-        let (r, _) = compute(s, e, false, &[a, b], vec![], vec![], true, vec![], Default::default());
+        let (r, _) = compute(s, e, false, &[a, b], vec![], vec![], true, vec![], Default::default()).unwrap();
         // 1,300,000 with 2 staff: 15% throughout (6 are needed for 35%).
         assert_eq!((r.tax, r.rd_tax_credit, r.payable), (d("236250.00"), d("195000.00"), d("41250.00")));
         // The group's return summary carries it on line 25: line 24 less 25 is 26.

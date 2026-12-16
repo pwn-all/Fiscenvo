@@ -103,7 +103,7 @@ type MovementData = { kind: 'opening' | 'receipt' | 'adjustment' | 'move' | 'val
   expense_id?: string;          // receipts: the purchase it came with
   reason?: string;              // required for adjustments and value changes
   value?: string;               // signed AED change with kind value and quantity 0
-  supplier_excise_declaration?: { per_unit: string; file: string }; // duty-paid receipts and opening stock
+  supplier_excise_declaration?: { per_unit: string; file: string; version_id?: string }; // duty-paid receipts and opening stock
   location_id?: string;         // default: the member's default location
   excise?: string;              // excise goods: 'import' | 'production' (receipts); 'input' | 'consumed' |
                                 // 'lost' | 'destroyed' (negative adjustments) — EXCISE.md "Taxable events"

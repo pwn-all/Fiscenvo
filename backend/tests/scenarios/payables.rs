@@ -272,3 +272,50 @@ async fn bills_left_unpaid_and_cash_above_the_limit() {
     let f = check_vat(u, &base, "2027-10-01", "2027-10-31", "October").await;
     assert_eq!(vat_box(&f, "9").2, dec("3625"));
 }
+
+#[tokio::test]
+async fn bank_settlement_releases_only_the_tax_of_each_eligible_line() {
+    let Some(mut co) =
+        Co::start("Omar Haddad", profile("Falcon Events LLC", "فالكون للفعاليات ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({ "vat_period_months": 1, "vat_first_period_start": "2027-01-01", "ct_year_end_month": 12 }),
+    )
+    .await;
+    // The first two lines share a ledger account but have different CT treatment.
+    let bill = document(
+        "Gulf Supplies LLC",
+        Some(TRN_GULF),
+        "AE",
+        "GS-13",
+        "2027-01-02",
+        json!({
+            "due_date": "2027-01-31", "payment_method": null, "intended_payment_method": "cash",
+            "lines": [
+                line("Client lunch", "10000", "500", "standard", json!({"category":"entertainment","recoverable_percent":"0"})),
+                line("Exhibition", "50000", "2500", "standard", json!({"account":"6500","recoverable_percent":"100"})),
+                line("Rent", "70000", "3500", "standard", json!({"category":"rent","recoverable_percent":"100"}))
+            ]
+        }),
+    );
+    let bill = id(&u.post(&p("expenses"), bill).await);
+    let jan = check_vat(u, &base, "2027-01-01", "2027-01-31", "January").await;
+    assert_eq!(vat_box(&jan, "9").1, Decimal::ZERO);
+    let t = check_books(u, &base, "2027-01-31", "January", Expect::default()).await;
+    assert_eq!((t.get("6500"), t.get("6100")), (dec("63000"), dec("73500")));
+
+    let pay = json!({ "date": "2027-02-01", "amount": "136500", "method": "bank_transfer" });
+    u.post(&p(&format!("expenses/{bill}/payments")), pay).await;
+    let feb = check_vat(u, &base, "2027-02-01", "2027-02-28", "February").await;
+    assert_eq!(vat_box(&feb, "9").2, dec("6000"));
+    let t = check_books(u, &base, "2027-02-28", "February", Expect::default()).await;
+    assert_eq!((t.get("6500"), t.get("6100")), (dec("60500"), dec("70000")));
+    let ct = u.get(&p("filings/ct/2027-01-01")).await;
+    assert_eq!(d(&ct["ct"]["add_backs"]["client_entertainment_addback"]), dec("5250"));
+}

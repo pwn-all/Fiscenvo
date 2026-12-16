@@ -52,6 +52,9 @@ pub struct Person {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Beneficial {
+    // The identity document stays in the sealed register. Never include it in suggestions or exports.
+    #[serde(skip)]
+    identity: Identity,
     pub name: String,
     pub percent: Decimal,
     /// `ownership` (25% or more), `control`, or `senior` (Art. 5(6), only when nobody else is identified).
@@ -62,15 +65,28 @@ fn dec(n: i64) -> Decimal {
     Decimal::from(n)
 }
 
-fn key_of(name: &str) -> String {
-    v::fold(name)
+/// CD 109/2023 Arts. 5, 8, 10. Only unnumbered entries fall back to a
+/// folded name. A legal person and a natural person have different identities.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Identity {
+    legal: bool,
+    numbered: bool,
+    value: String,
+}
+
+impl Person {
+    fn identity(&self) -> Identity {
+        let id = v::fold(self.id_number.as_deref().unwrap_or_default());
+        let numbered = !id.is_empty();
+        Identity { legal: self.kind == "legal", numbered, value: if numbered { id } else { v::fold(&self.name) } }
+    }
 }
 
 /// Beneficial owners of `people`, who together own 100% of the company. Legal persons are not listed:
 /// their stake is walked through `owners`. Exactly 25% counts; 24.99% does not. `warn` is set when
 /// nobody reaches 25%, nobody has control, and no senior manager was named.
 pub fn beneficial(people: &[Person]) -> (Vec<Beneficial>, bool) {
-    let mut owned: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
+    let mut owned: BTreeMap<Identity, (String, Decimal)> = BTreeMap::new();
     let mut control = BTreeMap::new();
     let mut senior = BTreeMap::new();
     for p in people {
@@ -79,14 +95,14 @@ pub fn beneficial(people: &[Person]) -> (Vec<Beneficial>, bool) {
     let mut out: Vec<Beneficial> = Vec::new();
     for (k, (name, pct)) in &owned {
         if *pct >= dec(BO_MIN) {
-            out.push(Beneficial { name: name.clone(), percent: *pct, basis: "ownership".into() });
+            out.push(Beneficial { identity: k.clone(), name: name.clone(), percent: *pct, basis: "ownership".into() });
         } else if control.contains_key(k) {
-            out.push(Beneficial { name: name.clone(), percent: *pct, basis: "control".into() });
+            out.push(Beneficial { identity: k.clone(), name: name.clone(), percent: *pct, basis: "control".into() });
         }
     }
     if out.is_empty() {
-        for (name, pct) in senior.values() {
-            out.push(Beneficial { name: name.clone(), percent: *pct, basis: "senior".into() });
+        for (k, (name, pct)) in &senior {
+            out.push(Beneficial { identity: k.clone(), name: name.clone(), percent: *pct, basis: "senior".into() });
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.basis.cmp(&b.basis)));
@@ -97,9 +113,9 @@ pub fn beneficial(people: &[Person]) -> (Vec<Beneficial>, bool) {
 fn walk(
     p: &Person,
     weight: Decimal,
-    owned: &mut BTreeMap<String, (String, Decimal)>,
-    control: &mut BTreeMap<String, String>,
-    senior: &mut BTreeMap<String, (String, Decimal)>,
+    owned: &mut BTreeMap<Identity, (String, Decimal)>,
+    control: &mut BTreeMap<Identity, String>,
+    senior: &mut BTreeMap<Identity, (String, Decimal)>,
 ) {
     let slice = weight * p.percent / dec(100);
     if let Some(rep) = &p.represented {
@@ -118,7 +134,7 @@ fn walk(
     if name.is_empty() {
         return;
     }
-    let k = key_of(&name);
+    let k = p.identity();
     let e = owned.entry(k.clone()).or_insert_with(|| (name.clone(), Decimal::ZERO));
     e.1 += slice;
     if p.control {
@@ -133,8 +149,8 @@ fn walk(
 /// lists and the part it does not explain stays with the legal person; a nominee's goes to the person represented.
 /// CT Law Art. 39(1)(a) tests "the same Person or Persons", and Art. 39(2) counts a change in the direct or the
 /// indirect ownership, so the beneficial-owner list (25% and more, natural persons only) is not the test.
-pub fn holdings(people: &[Person]) -> Vec<(String, Decimal)> {
-    fn go(p: &Person, weight: Decimal, out: &mut Vec<(String, Decimal)>) {
+fn holdings(people: &[Person]) -> Vec<(Identity, Decimal)> {
+    fn go(p: &Person, weight: Decimal, out: &mut Vec<(Identity, Decimal)>) {
         let slice = weight * p.percent / dec(100);
         if let Some(rep) = &p.represented {
             let via = Person { percent: dec(100), ..(**rep).clone() };
@@ -147,11 +163,11 @@ pub fn holdings(people: &[Person]) -> Vec<(String, Decimal)> {
             }
             let rest = slice * (dec(100) - listed.min(dec(100))) / dec(100);
             if rest > Decimal::ZERO {
-                out.push((p.name.clone(), rest));
+                out.push((p.identity(), rest));
             }
             return;
         }
-        out.push((p.name.clone(), slice));
+        out.push((p.identity(), slice));
     }
     let mut out = Vec::new();
     for p in people {
@@ -161,14 +177,13 @@ pub fn holdings(people: &[Person]) -> Vec<(String, Decimal)> {
 }
 
 /// The share the same persons held throughout `snapshots` (CT Law Art. 39(1)(a), "continuously owned"): for each
-/// person the least they held on any of them, summed. Exactly 50 keeps tax losses; 49.99 forfeits them. Identity is
-/// the folded name.
-pub fn continuity(snapshots: &[Vec<(String, Decimal)>]) -> Decimal {
-    let mut least: Option<BTreeMap<String, Decimal>> = None;
+/// person the least they held on any of them, summed. Exactly 50 keeps tax losses; 49.99 forfeits them.
+fn continuity(snapshots: &[Vec<(Identity, Decimal)>]) -> Decimal {
+    let mut least: Option<BTreeMap<Identity, Decimal>> = None;
     for snap in snapshots {
-        let mut now: BTreeMap<String, Decimal> = BTreeMap::new();
+        let mut now: BTreeMap<Identity, Decimal> = BTreeMap::new();
         for (n, p) in snap {
-            *now.entry(key_of(n)).or_default() += *p;
+            *now.entry(n.clone()).or_default() += *p;
         }
         least = Some(match least {
             None => now,
@@ -583,12 +598,29 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
     Ok(crate::io::download(crate::io::XLSX_TYPE, format!("register-{stamp}.xlsx"), crate::io::xlsx(&sheets)))
 }
 
-/// A direct shareholder whose folded name is `name`, and the percent they hold on the current register.
-pub async fn held_by_name(st: &AppState, ctx: &CompanyCtx, name: &str) -> AppResult<Option<Decimal>> {
-    let want = key_of(name);
+/// Prefer the legal identifier, falling back to the name only where the
+/// register does not give one. Do not combine a namesake with a known parent.
+pub async fn held_by_company(st: &AppState, ctx: &CompanyCtx, name: &str, id: &str) -> AppResult<Option<Decimal>> {
+    let (name, id) = (v::fold(name), v::fold(id));
     let people = rows(st, ctx, "shareholder", None).await?;
-    let sum: Decimal = people.iter().filter(|r| key_of(&r.person.name) == want).map(|r| r.person.percent).sum();
-    Ok((sum > Decimal::ZERO).then_some(sum))
+    let (mut matched, mut unnamed, mut ambiguous) = (Decimal::ZERO, Decimal::ZERO, false);
+    for r in &people {
+        let person = &r.person;
+        let key = person.identity();
+        if !key.legal || person.represented.is_some() {
+            continue;
+        }
+        if key.numbered && key.value == id {
+            matched += person.percent;
+        } else if v::fold(&person.name) == name {
+            ambiguous |= key.numbered;
+            unnamed += person.percent;
+        }
+    }
+    if matched > Decimal::ZERO {
+        return Ok(Some(matched));
+    }
+    Ok((!ambiguous && unnamed > Decimal::ZERO).then_some(unnamed))
 }
 
 /// CT Law Art. 39(1)(a) (and MD 24/2026 Art. 5(1)(a)) from each of `froms` (the start of a Tax Period a loss or credit
@@ -626,25 +658,20 @@ async fn related(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<
     ctx.require(Role::Admin)?;
     let people = rows(&st, &ctx, "shareholder", None).await?;
     let (bos, _) = beneficial(&people.iter().map(|r| r.person.clone()).collect::<Vec<_>>());
-    let mut seen = BTreeMap::new();
+    let mut seen: BTreeMap<Identity, (String, Decimal)> = BTreeMap::new();
     for r in &people {
-        if r.person.percent >= dec(CONTINUITY_MIN) {
-            seen.insert(
-                key_of(&r.person.name),
-                json!({
-                    "name": r.person.name, "percent": r.person.percent, "related_party": true, "connected_person": true,
-                }),
-            );
-        }
+        let p = &r.person;
+        seen.entry(p.identity()).or_insert_with(|| (p.name.clone(), Decimal::ZERO)).1 += p.percent;
     }
-    for b in &bos {
-        if b.percent >= dec(CONTINUITY_MIN) {
-            seen.entry(key_of(&b.name)).or_insert_with(
-                || json!({ "name": b.name, "percent": b.percent, "related_party": true, "connected_person": true }),
-            );
-        }
+    for b in bos {
+        // A direct holding may already be included in the beneficial owner's total.
+        let entry = seen.entry(b.identity).or_insert((b.name, Decimal::ZERO));
+        entry.1 = entry.1.max(b.percent);
     }
-    Ok(Json(json!({ "suggestions": seen.into_values().collect::<Vec<_>>() })))
+    let suggestions = seen.into_values().filter(|(_,pct)| *pct >= dec(CONTINUITY_MIN))
+        .map(|(name,percent)| json!({ "name": name, "percent": percent, "related_party": true, "connected_person": true }))
+        .collect::<Vec<_>>();
+    Ok(Json(json!({ "suggestions": suggestions })))
 }
 
 pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
@@ -717,8 +744,9 @@ mod tests {
 
     #[test]
     fn continuity_keeps_losses_at_exactly_fifty() {
-        let v =
-            |pairs: &[(&str, &str)]| pairs.iter().map(|(n, p)| (n.to_string(), p.parse().unwrap())).collect::<Vec<_>>();
+        let v = |pairs: &[(&str, &str)]| {
+            pairs.iter().map(|(n, p)| (pct(n, "natural", p).identity(), p.parse().unwrap())).collect::<Vec<_>>()
+        };
         let before = v(&[("A", "100")]);
         let half = v(&[("A", "50"), ("D", "50")]);
         assert_eq!(continuity(&[before.clone(), half.clone()]), Decimal::from(50));
@@ -739,7 +767,7 @@ mod tests {
         let mut b = pct("B Ltd", "legal", "40");
         b.owners = vec![pct("C", "natural", "70")];
         let got = holdings(&[n("A", 60), b]);
-        let of = |name: &str| got.iter().filter(|(n, _)| n == name).map(|(_, p)| *p).sum::<Decimal>();
+        let of = |name: &str| got.iter().filter(|(n, _)| n.value == v::fold(name)).map(|(_, p)| *p).sum::<Decimal>();
         assert_eq!((of("A"), of("C"), of("B Ltd")), (Decimal::from(60), Decimal::from(28), Decimal::from(12)));
         // The direct holder changes, the person behind it does not: X held 100% then moved the shares into H Ltd.
         let mut h = pct("H Ltd", "legal", "100");
@@ -760,7 +788,10 @@ mod tests {
         let named: Vec<(&str, Decimal)> = bos.iter().map(|b| (b.name.as_str(), b.percent)).collect();
         assert_eq!(named, [("A", Decimal::from(60)), ("Real Owner", Decimal::from(40))], "never the nominee");
         let held = holdings(&[n("A", 60), nominee]);
-        assert_eq!(held, [("A".to_string(), Decimal::from(60)), ("Real Owner".to_string(), Decimal::from(40))]);
+        assert_eq!(
+            held,
+            [(n("A", 60).identity(), Decimal::from(60)), (n("Real Owner", 40).identity(), Decimal::from(40))]
+        );
         // The nominee hands the shares to the person it held them for: the same persons hold all (CT Law Art. 39).
         assert_eq!(continuity(&[held, holdings(&[n("A", 60), n("Real Owner", 40)])]), Decimal::from(100));
         // A holder without a name is nobody's share.

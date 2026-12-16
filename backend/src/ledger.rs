@@ -1324,7 +1324,7 @@ type Schedule = Vec<(Date, Decimal)>;
 fn revenue_groups(s: &Stored, t: &crate::calc::Totals) -> Vec<(Group, Decimal)> {
     let mut out: Vec<(Group, Decimal)> = Vec::new();
     for (l, lt) in s.doc.input.lines.iter().zip(&t.lines) {
-        if l.deposit_id.is_some() || l.asset_id.is_some() || l.retention || l.retention_of.is_some() {
+        if !l.is_supply() || l.asset_id.is_some() {
             continue;
         }
         let key = (l.account.clone().unwrap_or_else(|| acct::SALES.into()), l.dims.clone());
@@ -1822,7 +1822,7 @@ pub const INPUT_VAT: &str = "input_vat";
 
 /// A bill's input VAT changes after its tax point (`StoredExpense::input_vat_changes`), accrual basis only: VAT taken
 /// back while unpaid moves from 1300 to the company's `suspended` account (1310) and back when paid; VAT the cash limit
-/// takes or gives back moves between its cost (its first line's account) and 1300. On the cash basis the books hold a
+/// takes or gives back moves between each eligible line’s cost and 1300. On the cash basis the books hold a
 /// bill's input VAT only as it is paid, so these book nothing there (the return lists them as entered).
 pub fn input_vat_postings(e: &StoredExpense, suspended: &str) -> Vec<Posting> {
     input_vat_postings_with(e, suspended, Default::default())
@@ -1832,9 +1832,6 @@ fn input_vat_postings_with(e: &StoredExpense, suspended: &str, residual: (Decima
     let d = &e.data;
     // A capital purchase's too: the register keeps the cost of its tax point (`expense_asset`), so 1500 stays equal to
     // it and a disposal clears it.
-    let first = d.parts().into_iter().next();
-    let cost = first.as_ref().map_or_else(|| d.cost_account(), |p| p.cost_account());
-    let dims = first.map(|p| p.dims).unwrap_or_default();
     let reference = d.document_number.clone().unwrap_or_default();
     e.input_vat_changes_with(residual)
         .into_iter()
@@ -1847,11 +1844,18 @@ fn input_vat_postings_with(e: &StoredExpense, suspended: &str, residual: (Decima
                 "released" => "Input VAT released: supplier and supply verified",
                 _ => "Input VAT and the cash payment limit",
             };
-            let lines = vec![
-                signed(suspended, c.suspended),
-                signed(&cost, -c.cost).with_dims(&dims),
-                signed(acct::VAT_INPUT, c.cost - c.suspended),
-            ];
+            let mut lines = vec![signed(suspended, c.suspended), signed(acct::VAT_INPUT, c.cost - c.suspended)];
+            if !c.cost.is_zero() {
+                // The cash limit takes or releases the entire eligible amount. Keep even
+                // lines on the same account separate for CT (Arts. 32 and 33).
+                for (p, vat) in d.input_vat_lines(residual) {
+                    let amount = if c.cost.is_sign_positive() { -vat } else { vat };
+                    lines.push(PostLine {
+                        deductibility: Some(p.deductibility().to_owned()),
+                        ..signed(&p.cost_account(), amount).with_dims(&p.dims)
+                    });
+                }
+            }
             entry(c.date, INPUT_VAT, e.id, &reference, &format!("{memo}: {}", d.supplier_name), lines)
         })
         .collect()
@@ -3226,6 +3230,10 @@ fn tax_summary(
     to: Date,
 ) -> TaxSummary {
     let mut out = TaxSummary::default();
+    // CT Law Arts. 20, 33. Only expenses included in profit before tax
+    // can require an add-back, irrespective of the purchase's tag.
+    let before_tax =
+        |l: &&PostLine| matches!(pl_group(&chart.get(&l.account)), Some("cost_of_sales" | "operating_expenses"));
     for p in postings.iter().filter(|p| p.date >= from && p.date <= to) {
         if !p.source_id.as_ref().is_some_and(&keep) {
             continue;
@@ -3233,13 +3241,15 @@ fn tax_summary(
         // Tax penalties booked other than by a purchase (a disclosure, a journal, a bank line) are fines, CT Law Art.
         // 33(2); a purchase keeps its own tag.
         let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else {
-            for l in p.lines.iter().filter(|l| chart.get(&l.account).role == Some(acct::TAX_PENALTIES)) {
+            for l in
+                p.lines.iter().filter(before_tax).filter(|l| chart.get(&l.account).role == Some(acct::TAX_PENALTIES))
+            {
                 *out.by_deductibility.entry("fine_penalty".into()).or_default() += l.debit - l.credit;
             }
             continue;
         };
         let mut by_tag: Vec<(&str, Decimal)> = Vec::new();
-        for l in p.lines.iter().filter(|l| chart.get(&l.account).kind == AccountType::Expense) {
+        for l in p.lines.iter().filter(before_tax) {
             let t = l.deductibility.as_deref().unwrap_or_else(|| {
                 tag.by_account.iter().find(|(a, _)| *a == l.account).map_or(tag.deductibility.as_str(), |x| &x.1)
             });
@@ -6144,6 +6154,7 @@ mod tests {
             let (input, _) = ct::period_input(
                 &books,
                 &profile,
+                &[],
                 year_start,
                 year_end,
                 false,

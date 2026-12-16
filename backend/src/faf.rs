@@ -1361,16 +1361,16 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     let mut docs: Vec<&invoices::Stored> = b
         .invoices
         .iter()
-        .filter(|s| v::parse_date(&s.doc.input.issue_date).is_some_and(within))
+        .filter(|s| v::parse_date(invoices::stock_day(s)).is_some_and(within))
         .filter(|s| s.doc.input.lines.iter().any(|l| l.item_id.is_some_and(|i| b.excise(i).is_some())))
         .collect();
-    docs.sort_by_key(|s| (s.doc.input.issue_date.clone(), s.number.clone()));
+    docs.sort_by_key(|s| (invoices::stock_day(s), s.number.clone()));
     let (mut s_value, mut s_tax, mut s_count) = (Decimal::ZERO, Decimal::ZERO, 0usize);
     out += "SuppDataStart\r\n";
     for s in &docs {
         let t = s.doc.totals();
         let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-        let day = v::parse_date(&s.doc.input.issue_date).expect("filtered");
+        let day = v::parse_date(invoices::stock_day(s)).expect("filtered");
         // Before the registration there is no excise, as in `excise::derive`.
         let kind = excise::invoice_kind(&b, s).filter(|_| b.profile.active_on(day));
         let zone = b.zone(s.doc.input.location_id.unwrap_or(main)).is_some();
@@ -1396,11 +1396,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
                 money(value),
                 money(tax),
                 excise_code(kind, zone).into(),
-                if excise::exported(s) {
-                    text(customer.map_or("", |c| c.address.country.as_str()), 50)
-                } else {
-                    String::new()
-                },
+                text(excise::destination(&b, s).unwrap_or_default(), 50),
                 if foreign { text(&s.doc.input.currency, 3) } else { "XXX".into() },
                 money(if foreign { sign * t.lines[i].net } else { Decimal::ZERO }),
                 // Excise is computed in AED; shown at the document's rate too.

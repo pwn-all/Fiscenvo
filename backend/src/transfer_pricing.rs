@@ -90,12 +90,35 @@ pub struct Party {
     pub independent: bool,
 }
 
-impl Party {
-    fn is_sale(&self, s: &Stored) -> bool {
-        let c = s.doc.customer.as_ref();
-        c.is_some_and(|c| Some(c.id) == self.customer_id)
-            || self.trn.is_some() && c.and_then(|c| c.data.trn.as_ref()) == self.trn.as_ref()
+// A registration number can belong to several parties in a VAT group.
+// A tie is a document for review, never a choice based on the order of the tags.
+fn unique<'a>(mut candidates: impl Iterator<Item = &'a Party>) -> Result<Option<&'a Party>, ()> {
+    let first = candidates.next();
+    if candidates.next().is_some() { Err(()) } else { Ok(first) }
+}
+
+fn sale_party<'a>(parties: &'a [Party], s: &Stored) -> Result<Option<&'a Party>, ()> {
+    let Some(c) = &s.doc.customer else { return Ok(None) };
+    if let Some(exact) = unique(parties.iter().filter(|p| p.customer_id == Some(c.id)))? {
+        return Ok(Some(exact));
     }
+    unique(parties.iter().filter(|p| p.trn.is_some() && p.trn == c.data.trn))
+}
+
+fn purchase_party<'a>(parties: &'a [Party], e: &StoredExpense) -> Result<Option<&'a Party>, ()> {
+    let name_matches = |p: &&Party| e.data.supplier_name.trim().eq_ignore_ascii_case(p.name.trim());
+    if let Some(trn) = &e.data.supplier_trn {
+        let by_trn = parties.iter().filter(|p| p.trn.as_ref() == Some(trn));
+        match unique(by_trn.clone()) {
+            Ok(Some(p)) => return Ok(Some(p)),
+            Err(()) => return unique(by_trn.filter(name_matches))?.map(Some).ok_or(()),
+            Ok(None) => {}
+        }
+    }
+    unique(parties.iter().filter(|p| p.is_purchase(e)))
+}
+
+impl Party {
     /// Expenses carry no supplier id: the TRN matches, else (one side has none) the exact supplier name.
     fn is_purchase(&self, e: &StoredExpense) -> bool {
         match (&self.trn, &e.data.supplier_trn) {
@@ -109,9 +132,17 @@ pub fn validate(parties: &mut [Party], e: &mut Errors) {
     if parties.len() > 500 {
         e.add("parties", "too_many");
     }
+    let mut customers = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
     for (i, p) in parties.iter_mut().enumerate() {
         if p.id.is_nil() {
             p.id = Uuid::now_v7();
+        }
+        if !ids.insert(p.id) {
+            e.add(format!("parties.{i}.id"), "duplicate");
+        }
+        if p.customer_id.is_some_and(|id| !customers.insert(id)) {
+            e.add(format!("parties.{i}.customer_id"), "duplicate");
         }
         p.trn = p.trn.take().map(|t| v::compact_upper(&t)).filter(|t| !t.is_empty());
         p.country = p.country.to_ascii_uppercase();
@@ -128,7 +159,6 @@ pub fn validate(parties: &mut [Party], e: &mut Errors) {
             e.add(format!("parties.{i}.basis"), "invalid");
         }
     }
-    let ids: Vec<Uuid> = parties.iter().map(|p| p.id).collect();
     for (i, p) in parties.iter_mut().enumerate() {
         p.related_parties.sort();
         p.related_parties.dedup();
@@ -201,6 +231,52 @@ fn default_purchase_type(e: &StoredExpense) -> &'static str {
     }
 }
 
+/// CT Law Art. 34. Compare arm's length values with the consideration actually
+/// booked. A header discount or charge is for its own VAT category (IBG-20/21).
+fn sale_amounts<'a>(s: &Stored, override_kind: Option<&'a str>) -> BTreeMap<&'a str, Decimal> {
+    let input = &s.doc.input;
+    let totals = s.doc.totals();
+    let mut amounts = BTreeMap::<_, Decimal>::new();
+    let kind = |line: &crate::invoices::Line| override_kind.unwrap_or(default_sale_type(&line.item_type));
+    for (line, t) in input.lines.iter().zip(&totals.lines) {
+        if !line.retention && line.retention_of.is_none() {
+            *amounts.entry(kind(line)).or_default() += t.net_aed - t.margin_vat_aed;
+        }
+    }
+    if input.adjustments.is_empty() {
+        return amounts;
+    }
+    let mut changes = BTreeMap::<_, Decimal>::new();
+    for (a, t) in input.adjustments.iter().zip(&totals.adjustments).filter(|(a, _)| !a.on_behalf) {
+        *changes.entry(&a.tax_category).or_default() += if a.charge { t.amount } else { -t.amount };
+    }
+    for (category, change) in changes {
+        let mut weights = BTreeMap::<_, Decimal>::new();
+        for (l, t) in input.lines.iter().zip(&totals.lines) {
+            if l.is_supply() && &l.tax_category == category && t.net > Decimal::ZERO {
+                *weights.entry(kind(l)).or_default() += t.net;
+            }
+        }
+        let aed = round2(change * s.doc.fx());
+        if weights.is_empty() {
+            // A standalone charge (e.g. delivery) can have its own VAT category.
+            *amounts.entry(override_kind.unwrap_or("services")).or_default() += aed;
+        } else {
+            let parts = crate::assembly::shares(aed, &weights.values().copied().collect::<Vec<_>>());
+            for (key, part) in weights.keys().zip(parts) {
+                *amounts.entry(key).or_default() += part;
+            }
+        }
+    }
+    // AED is rounded for the document as a whole. Leave any conversion
+    // difference with the largest type, excluding charges collected for others.
+    let rest = s.doc.booked_aed().0 - amounts.values().sum::<Decimal>();
+    if let Some(largest) = amounts.values_mut().max_by_key(|x| x.abs()) {
+        *largest += rest;
+    }
+    amounts
+}
+
 /// Transactions of the period's invoices, credit notes and expenses with tagged parties, plus the
 /// manual lines. `overrides` sets the type of a whole document.
 pub fn collect(
@@ -210,17 +286,31 @@ pub fn collect(
     overrides: &BTreeMap<Uuid, String>,
     manual: &[Manual],
 ) -> Vec<Txn> {
+    collect_checked(parties, invoices, expenses, overrides, manual).0
+}
+
+/// Also return the ids of documents whose counterparty needs confirmation.
+pub(crate) fn collect_checked(
+    parties: &[Party],
+    invoices: &[Stored],
+    expenses: &[StoredExpense],
+    overrides: &BTreeMap<Uuid, String>,
+    manual: &[Manual],
+) -> (Vec<Txn>, Vec<Uuid>) {
+    let mut ambiguous = Vec::new();
+    let mut matched = |id, found| match found {
+        Ok(p) => p,
+        Err(()) => {
+            ambiguous.push(id);
+            None
+        }
+    };
     let mut out = Vec::new();
     // A disclosed agent's invoices are its principal's transactions (Decree-Law Art. 9(1)), not ours.
     for s in invoices.iter().filter(|s| !s.doc.input.agent()) {
-        let Some(p) = parties.iter().find(|p| p.is_sale(s)) else { continue };
+        let Some(p) = matched(s.id, sale_party(parties, s)) else { continue };
         let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-        let mut by_type: BTreeMap<&str, Decimal> = BTreeMap::new();
-        for (line, t) in s.doc.input.lines.iter().zip(s.doc.totals().lines) {
-            let kind = overrides.get(&s.id).map(String::as_str).unwrap_or(default_sale_type(&line.item_type));
-            *by_type.entry(kind).or_default() += sign * (t.net_aed - t.margin_vat_aed); // as booked
-        }
-        for (kind, amount) in by_type {
+        for (kind, amount) in sale_amounts(s, overrides.get(&s.id).map(String::as_str)) {
             out.push(Txn {
                 id: Some(s.id),
                 party: p.id,
@@ -229,14 +319,14 @@ pub fn collect(
                 date: Some(s.doc.input.supply_date.clone().unwrap_or_else(|| s.doc.input.issue_date.clone())),
                 kind: kind.to_string(),
                 income: true,
-                amount: round2(amount),
+                amount: round2(sign * amount),
                 by: if overrides.contains_key(&s.id) { "document" } else { "default" },
             });
         }
     }
     // A release from customs suspension books only import VAT: its goods were counted when they arrived.
     for e in expenses.iter().filter(|e| !e.data.customs_release) {
-        let Some(p) = parties.iter().find(|p| p.is_purchase(e)) else { continue };
+        let Some(p) = matched(e.id, purchase_party(parties, e)) else { continue };
         let kind = overrides.get(&e.id).cloned().unwrap_or_else(|| default_purchase_type(e).to_string());
         out.push(Txn {
             id: Some(e.id),
@@ -261,20 +351,21 @@ pub fn collect(
         amount: round2(m.amount),
         by: "manual",
     }));
-    out
+    (out, ambiguous)
 }
 
 /// Expenses whose Connected Person flag disagrees with the tags: flagged but from no tagged
 /// Connected Person, and from a tagged Connected Person but not flagged.
 pub fn flag_mismatches(parties: &[Party], expenses: &[StoredExpense]) -> (Vec<Uuid>, Vec<Uuid>) {
-    let tagged = |e: &StoredExpense| parties.iter().any(|p| p.connected_person && p.is_purchase(e));
+    let tagged = |e: &StoredExpense| matches!(purchase_party(parties, e), Ok(Some(p)) if p.connected_person);
     let untagged = expenses.iter().filter(|e| e.data.connected_person && !tagged(e)).map(|e| e.id).collect();
     let unflagged = expenses.iter().filter(|e| !e.data.connected_person && tagged(e)).map(|e| e.id).collect();
     (untagged, unflagged)
 }
 
 /// What a return records of one schedule row (CTGTXR1 16.1.6-16.1.9, 16.2.6-16.2.7), keyed `<party>:<type>` for a
-/// Related Party row and `<party>:connected` for a Connected Person's.
+/// Related Party row and `<party>:<type>:connected` for a Connected Person's.
+/// The original `<party>:connected` key covers the person's payments together.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct TpValue {
@@ -305,7 +396,10 @@ pub fn validate_values(values: &BTreeMap<String, Option<TpValue>>, parties: &[Pa
         let f = |name: &str| format!("tp_values.{key}.{name}");
         let ok = key.split_once(':').is_some_and(|(id, kind)| {
             id.parse::<Uuid>().is_ok_and(|id| parties.iter().any(|p| p.id == id))
-                && (kind == "connected" || (TYPES.contains(&kind) && kind != "dividends"))
+                && (kind == "connected" || {
+                    let payment = kind.strip_suffix(":connected").unwrap_or(kind);
+                    TYPES.contains(&payment) && payment != "dividends"
+                })
         });
         if !ok {
             e.add(format!("tp_values.{key}"), "invalid");
@@ -347,6 +441,9 @@ pub struct Row {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ConnectedRow {
     pub party: Uuid,
+    /// Field 16.2.5 separates different types of benefits for the same recipient.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Payments and benefits to the person in the period, its Related Parties' included.
     pub value: Decimal,
     pub disclose: bool,
@@ -355,7 +452,11 @@ pub struct ConnectedRow {
     pub related: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded: Option<TpValue>,
-    /// `value` above its recorded Market Value (Art. 36(1)).
+    /// Payment to this recipient (16.2.5), when the threshold also includes
+    /// linked parties or other payment types. Absent for earlier returns which recorded only the aggregate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_payment: Option<Decimal>,
+    /// Excess still to add after the same payment's Art. 34 adjustment (Art. 36(1), (5)).
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub upward: Decimal,
 }
@@ -400,7 +501,7 @@ impl Schedule {
 pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpValue>) -> Schedule {
     let party = |id: Uuid| parties.iter().find(|p| p.id == id);
     let mut rows: BTreeMap<(Uuid, String), (Decimal, Decimal)> = BTreeMap::new();
-    let mut paid: BTreeMap<Uuid, Decimal> = BTreeMap::new();
+    let mut paid = BTreeMap::<Uuid, BTreeMap<&str, Decimal>>::new();
     for t in txns {
         let Some(p) = party(t.party) else { continue };
         if p.related_party {
@@ -409,7 +510,7 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
         }
         // Dividends are not deductible (Art. 33(4)), so outside the Art. 36 market value test.
         if !t.income && t.kind != "dividends" {
-            *paid.entry(p.id).or_default() += t.amount;
+            *paid.entry(p.id).or_default().entry(&t.kind).or_default() += t.amount;
         }
     }
     let zero = Decimal::ZERO;
@@ -429,6 +530,7 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
         (Decimal::from(TOTAL_THRESHOLD), Decimal::from(TYPE_THRESHOLD), Decimal::from(CONNECTED_THRESHOLD));
     let related_required = related_total > total || at_market > total;
     let (mut upward, mut downward, mut downward_pending) = (zero, zero, zero);
+    let mut disallowed = BTreeMap::<(Uuid, String), Decimal>::new();
     let rows: Vec<Row> = rows
         .into_iter()
         .map(|((party, kind), (income, expenditure))| {
@@ -440,6 +542,7 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
             // Income below its arm's length value and expenditure above it raise taxable income.
             let (up, down) = (i.max(zero) + (-x).max(zero), (-i).max(zero) + x.max(zero));
             upward += up;
+            disallowed.insert((party, kind.clone()), (-x).max(zero));
             if v.is_some_and(|v| v.downward_approved) {
                 downward += down
             } else {
@@ -459,29 +562,52 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
             }
         })
         .collect();
-    let connected: Vec<ConnectedRow> = parties
-        .iter()
-        .filter(|p| p.connected_person)
-        .filter_map(|p| {
-            let own = paid.get(&p.id).copied().unwrap_or_default();
-            let related: Decimal =
-                p.related_parties.iter().filter(|r| **r != p.id).filter_map(|r| paid.get(r)).copied().sum();
-            let value = own + related;
-            (!value.is_zero()).then(|| {
-                let recorded = values.get(&value_key(p.id, "connected")).cloned();
-                let up = recorded.as_ref().and_then(|v| v.market_expenditure).map_or(zero, |m| (value - m).max(zero));
-                upward += up;
-                ConnectedRow {
-                    party: p.id,
-                    value: round2(value),
-                    disclose: value > cp,
-                    related: round2(related),
-                    recorded,
-                    upward: round2(up),
-                }
-            })
-        })
-        .collect();
+    let mut connected = Vec::new();
+    let total_paid = |id: &Uuid| -> Decimal { paid.get(id).into_iter().flat_map(|x| x.values()).sum() };
+    for p in parties.iter().filter(|p| p.connected_person) {
+        let own = total_paid(&p.id);
+        let related: Decimal = p.related_parties.iter().filter(|r| **r != p.id).map(total_paid).sum();
+        let value = own + related;
+        if value.is_zero() {
+            continue;
+        }
+        let payments = paid.get(&p.id);
+        let combined = value_key(p.id, "connected");
+        // Preserve an existing combined assessment until it is explicitly cleared.
+        // Otherwise 16.2.5–7 tests each type separately. Only the threshold is pooled.
+        let separate = payments.is_some_and(|types| {
+            !values.contains_key(&combined)
+                && (types.len() > 1 || types.keys().any(|k| values.contains_key(&format!("{}:{k}:connected", p.id))))
+        });
+        let mut line = |kind: Option<&str>, amount: Decimal, already: Decimal| {
+            let key = kind.map_or_else(|| combined.clone(), |k| format!("{}:{k}:connected", p.id));
+            let recorded = values.get(&key).cloned();
+            // The same expense may already be partly disallowed under Art. 34.
+            // Neither an income shortfall nor another payment offsets this excess.
+            let up =
+                recorded.as_ref().and_then(|v| v.market_expenditure).map_or(zero, |m| (amount - m - already).max(zero));
+            upward += up;
+            connected.push(ConnectedRow {
+                party: p.id,
+                kind: kind.map(str::to_owned),
+                value: round2(value),
+                own_payment: (amount != value).then(|| round2(amount)),
+                disclose: value > cp,
+                related: round2(related),
+                recorded,
+                upward: round2(up),
+            });
+        };
+        let excess = |kind: &str| disallowed.get(&(p.id, kind.to_owned())).copied().unwrap_or_default();
+        if let Some(types) = payments.filter(|_| separate) {
+            for (&kind, &amount) in types {
+                line(Some(kind), amount, excess(kind));
+            }
+        } else {
+            let already = payments.into_iter().flat_map(|types| types.keys()).map(|k| excess(k)).sum();
+            line(None, own, already);
+        }
+    }
     Schedule {
         connected_required: connected.iter().any(|c| c.disclose),
         rows,
@@ -609,11 +735,11 @@ pub fn table(
         rows.push(vec![
             p.name.clone(),
             "Connected Person (16.2)".into(),
-            "payment or benefit".into(),
+            c.kind.clone().unwrap_or_else(|| "payment or benefit".into()),
             p.country.clone(),
             id_of(&p),
             String::new(),
-            c.value.to_string(),
+            c.own_payment.unwrap_or(c.value).to_string(),
             yes(c.disclose),
             method(&c.recorded),
             market(&c.recorded),

@@ -698,7 +698,7 @@ pub struct Event {
     pub expense_linked: bool,
     /// Which batches, serials and bins the units are (quantities positive); the rest has none.
     pub lots: Vec<LotLine>,
-    /// A landed cost: the receipt (its movement id) whose units it belongs to.
+    /// The stock this cost belongs to: a receipt for landed cost, a transfer for duty in transit.
     pub receipt: Option<Uuid>,
     /// The tracking dimension values of its cost (B115): a sale's are its invoice line's, a movement's its own.
     pub dims: crate::dimensions::Dims,
@@ -866,7 +866,21 @@ pub fn value(events: Vec<Event>, start_average: Decimal) -> Valuation {
 }
 
 pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_from: Option<Date>) -> Valuation {
-    events.sort_by_key(|e| (e.date, e.kind as u8, e.source_id));
+    // With separate cost pools the duty changes the transfer's value after dispatch and before
+    // receipt, including when both legs fall on the same day. One company-wide average keeps its order.
+    let transit_duty = |e: &Event| {
+        e.kind == EventKind::Excise && e.receipt.is_some() && per_location_from.is_some_and(|d| e.date >= d)
+    };
+    events.sort_by_key(|e| {
+        let (kind, leg) = if transit_duty(e) {
+            (EventKind::Transfer, 1)
+        } else if e.kind == EventKind::Transfer && e.quantity > Decimal::ZERO {
+            (EventKind::Transfer, 2)
+        } else {
+            (e.kind, 0)
+        };
+        (e.date, kind as u8, e.source_id, leg)
+    });
     let company = Uuid::nil();
     let mut pools: BTreeMap<Uuid, Pool> =
         BTreeMap::from([(company, Pool { avg: start_average, ..Default::default() })]);
@@ -879,7 +893,8 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
     let mut lot_info: BTreeMap<String, LotInfo> = BTreeMap::new();
     let mut history = Vec::with_capacity(events.len());
     // The receipts landed costs belong to, and which of their units are where (`Fifo`).
-    let watched: BTreeSet<Uuid> = events.iter().filter_map(|e| e.receipt).collect();
+    let watched: BTreeSet<Uuid> =
+        events.iter().filter(|e| e.kind == EventKind::Landed).filter_map(|e| e.receipt).collect();
     let mut fifo = Fifo::default();
     for e in events {
         if !split && per_location_from.is_some_and(|d| e.date >= d) {
@@ -891,7 +906,13 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
             let (q, v) = pools.values().fold((Decimal::ZERO, Decimal::ZERO), |(q, v), p| (q + p.qty, v + p.val));
             if q > Decimal::ZERO { v / q } else { pools.values().last().map_or(start_average, |p| p.avg) }
         };
-        let key = if split { e.location } else { company };
+        let key = if transit_duty(&e) {
+            e.source_id
+        } else if split {
+            e.location
+        } else {
+            company
+        };
         if !pools.contains_key(&key) {
             let avg = company_avg(&pools);
             pools.insert(key, Pool { avg, ..Default::default() });
@@ -942,7 +963,7 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
             }
             k if k.value_only() => {
                 let amount = e.unit_cost.unwrap_or_default();
-                let shares: Vec<(Uuid, Decimal)> = match e.receipt {
+                let shares: Vec<(Uuid, Decimal)> = match e.receipt.filter(|_| k == EventKind::Landed) {
                     None => vec![(key, round2(amount))],
                     Some(r) => {
                         let received: Decimal = history
@@ -1239,9 +1260,13 @@ pub struct StoredMovement {
 }
 
 pub(crate) async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
+    movements_on(&mut *st.db.acquire().await?, ctx).await
+}
+
+pub(crate) async fn movements_on(db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
     let rows = sqlx::query("SELECT id, item_id, data FROM stock_movements WHERE company_id = $1 ORDER BY id")
         .bind(ctx.id)
-        .fetch_all(&st.db)
+        .fetch_all(db)
         .await?;
     rows.iter()
         .map(|r| {
@@ -1326,7 +1351,7 @@ async fn valuations_with(
         }
     }
     for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued()) {
-        let (Some(date), Some((kind, sign))) = (v::parse_date(&s.doc.input.issue_date), stock_effect(s)) else {
+        let (Some(date), Some((kind, sign))) = (v::parse_date(invoices::stock_day(s)), stock_effect(s)) else {
             continue;
         };
         let event = |quantity: Decimal, lots: Vec<LotLine>, dims: &crate::dimensions::Dims| Event {
@@ -1653,8 +1678,9 @@ pub async fn checked_movement(
         (Some(x), Some("import" | "production"), Some(day)) => Some(crate::excise::unit_tax(x, day, true)),
         _ => None,
     };
-    if let Some(d) = &m.supplier_excise_declaration {
-        d.validate(st, ctx, item, &m).await?;
+    if let Some(mut d) = m.supplier_excise_declaration.take() {
+        d.version_id = Some(d.validate(st, ctx, item, &m).await?);
+        m.supplier_excise_declaration = Some(d);
     }
     if m.excise.is_some() && item.data.excise.is_none() {
         return Err(AppError::field("excise", "invalid")); // excise events are for excise goods
@@ -1717,6 +1743,9 @@ pub async fn insert_movement(
     m: &MovementData,
 ) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
+    if let Some(proof) = &m.supplier_excise_declaration {
+        proof.retain(db, ctx).await?;
+    }
     sqlx::query("INSERT INTO stock_movements (id, company_id, item_id, data) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(ctx.id)
@@ -2067,9 +2096,11 @@ async fn update(
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
     check_ledger_fields(&st, &ctx, std::slice::from_ref(&data)).await?;
     crate::assembly::check_components(&st, &ctx, std::slice::from_ref(&data), &[Some(id)]).await?;
-    ensure_stock_kept(&st, &ctx, &load_item(&st, &ctx, id).await?, &data).await?;
-    crate::excise::ensure_item_unchanged(&st, &ctx, id, &data).await?;
+    // An EX203D approval holds the company exclusively while checking these items.
     let mut tx = ctx.begin(&st.db).await?;
+    let before = load_item(&st, &ctx, id).await?;
+    ensure_stock_kept(&st, &ctx, &before, &data).await?;
+    crate::excise::ensure_item_unchanged(&st, &ctx, &before, &data).await?;
     crate::revisions::track(&mut tx, &ctx, "items", id, &data).await?;
     sqlx::query(
         "UPDATE items SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \

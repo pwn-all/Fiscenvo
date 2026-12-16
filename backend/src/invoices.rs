@@ -132,6 +132,13 @@ pub struct Line {
     pub dims: crate::dimensions::Dims,
 }
 
+impl Line {
+    /// An advance deduction or retention moves a balance without supplying more goods or services.
+    pub(crate) fn is_supply(&self) -> bool {
+        self.deposit_id.is_none() && !self.retention && self.retention_of.is_none()
+    }
+}
+
 /// A line of a sales order (or of a standalone delivery note): the document's id and the line's index.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OrderLine {
@@ -334,6 +341,9 @@ pub struct InvoiceInput {
     pub issue_date: String,
     pub due_date: Option<String>,
     pub supply_date: Option<String>,
+    /// Actual dispatch from stock, independent of the invoice's VAT tax point. Frozen on issue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock_release_date: Option<String>,
     pub currency: String,
     pub exchange_rate: Option<Decimal>,
     pub transaction_flags: String,
@@ -443,6 +453,7 @@ impl Default for InvoiceInput {
             issue_date: String::new(),
             due_date: None,
             supply_date: None,
+            stock_release_date: None,
             currency: "AED".into(),
             exchange_rate: None,
             transaction_flags: "00000000".into(),
@@ -509,7 +520,7 @@ pub fn withheld(r: &Retention, base: Decimal) -> Decimal {
 fn certified(lines: &[Line], t: &[calc::LineTotals]) -> Vec<(String, Decimal)> {
     let mut out: Vec<(String, Decimal)> = Vec::new();
     for (l, lt) in lines.iter().zip(t) {
-        if l.deposit_id.is_some() || l.retention || l.retention_of.is_some() {
+        if !l.is_supply() {
             continue;
         }
         match out.iter_mut().find(|(c, _)| *c == l.tax_category) {
@@ -947,7 +958,9 @@ pub fn goods_export(s: &Stored) -> bool {
     s.issued()
         && s.kind == "invoice"
         && i.debit_note.is_none()
-        && (abroad || i.flag(pint_ae::FLAG_EXPORT))
+        && (abroad
+            || i.flag(pint_ae::FLAG_EXPORT)
+            || i.delivery.as_ref().and_then(|d| d.address.as_ref()).is_some_and(|a| a.country != "AE"))
         && i.lines.iter().any(|l| l.tax_category == "Z" && l.item_type != "S")
 }
 
@@ -1587,6 +1600,9 @@ pub fn normalize(input: &mut InvoiceInput) {
     if input.kind != "invoice" {
         input.debit_note = None;
     }
+    if input.kind != "invoice" || input.debit_note.is_some() {
+        input.stock_release_date = None;
+    }
     if input.kind == "self_billed" {
         // A purchase: no stock leaves (catalogue items are for sales). A credit-note reference makes it a
         // self-billed credit note.
@@ -1785,6 +1801,7 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             e.add("due_date", "out_of_range");
         }
     }
+    opt_date(&mut e, "stock_release_date", &input.stock_release_date);
     if let (Some(supply), Some(issue)) = (opt_date(&mut e, "supply_date", &input.supply_date), issue) {
         if supply > issue {
             e.add("supply_date", "out_of_range");
@@ -2304,7 +2321,7 @@ pub async fn line_accounts(
     let mut e = Errors::default();
     for (i, l) in input.lines.iter_mut().enumerate() {
         let item = l.item_id.and_then(|id| items.get(&id));
-        let revenue = l.deposit_id.is_none() && l.asset_id.is_none() && !l.retention && l.retention_of.is_none();
+        let revenue = l.is_supply() && l.asset_id.is_none();
         let mirror = copied(l);
         if !revenue {
             l.account = None;
@@ -2532,6 +2549,27 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     issue_in_series(st, ctx, id, None).await
 }
 
+/// Excise Decree-Law Art. 10: stock and Excise follow physical release, which can precede
+/// both delivery to the buyer and invoicing. Credit notes take goods back on their own date.
+/// Issued invoices without a recorded release keep the old issue-day stock entry.
+pub(crate) fn stock_day(s: &Stored) -> &str {
+    let i = &s.doc.input;
+    if s.kind == "invoice" && i.debit_note.is_none() {
+        if let Some(day) = &i.stock_release_date {
+            return day;
+        }
+        if !s.issued() {
+            return i
+                .delivery
+                .as_ref()
+                .and_then(|d| d.date.as_deref())
+                .or(i.supply_date.as_deref())
+                .unwrap_or(&i.issue_date);
+        }
+    }
+    &i.issue_date
+}
+
 /// All dates a document reaches, shared by issuing and restoring issued invoices.
 pub(crate) fn posting_dates(s: &Stored) -> Vec<Date> {
     [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
@@ -2539,6 +2577,9 @@ pub(crate) fn posting_dates(s: &Stored) -> Vec<Date> {
         .flat_map(|b| crate::ledger::invoice_postings(s, b))
         .map(|p| p.date)
         .chain(crate::filings::tax_date(s))
+        // An issued document carries a frozen dispatch. On issue, resolve_invoice
+        // checks the actual movement once it knows which items are stock-tracked.
+        .chain(s.doc.input.stock_release_date.as_deref().filter(|_| s.issued()).and_then(v::parse_date))
         .collect()
 }
 
@@ -2838,12 +2879,14 @@ pub(crate) async fn issue_loaded(
         s.doc.input.location_id = Some(crate::inventory::location_for(st, ctx, s.doc.input.location_id).await?);
         // Excise goods: not into a filed excise period, and not on the market without their tax stamps.
         let ids: Vec<Uuid> = s.doc.input.lines.iter().filter_map(|l| l.item_id).collect();
-        if let Some(d) = v::parse_date(&s.doc.input.issue_date) {
+        if let Some(d) = v::parse_date(stock_day(&s)) {
             crate::excise::ensure_open(st, ctx, d, &ids).await?;
         }
         crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?;
         // Which batches and serials leave (or come back), and what a kit issues: frozen on the document.
         crate::lots::resolve_invoice(st, ctx, &mut tx, &mut s).await?;
+    } else {
+        s.doc.input.stock_release_date = None;
     }
     // The establishment making the supply (Executive Regulation Art. 72(2)), frozen: its location's, else ours.
     if s.doc.input.emirate.is_none() && !self_billed {

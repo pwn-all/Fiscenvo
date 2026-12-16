@@ -260,26 +260,29 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     and tourist tax-free tags; all in **VAT registers** ([details](docs/TAX-FILING.md#bad-debt-relief)).
 - A **Corporate Tax computation** built on the ledger ([rules and sources](docs/CORPORATE-TAX.md)):
   - Accrual or cash basis per return. Prepayments are deducted over the period they cover (accrual) or when
-    paid (cash, revenue up to AED 3M).
+    paid (cash, revenue up to AED 3M). A change of basis reconciles amounts already counted and still pending.
   - Add-backs derived from expense tags: client entertainment 50% (staff 100% deductible), fines,
     donations, private use, connected persons.
   - A loss pool replayed across Tax Periods: mandatory use, 75% cap, ownership-continuity test of each loss and
     R&D credit from the period it arose in, from the shareholder register.
   - Small Business Relief: checks this and every earlier period, the exclusions and the window to
     31 Dec 2029, and shows the tax without the relief for comparison.
-  - The 0%/9% bands, a first Tax Period of 6–18 months, and natural persons above AED 1M.
+  - The 0%/9% bands, a first Tax Period of 6–18 months and transitions to a new financial year
+    that preserve filed dates. Natural persons above AED 1M use calendar years from 2024.
   - **Tax Groups**: a parent and its 95% subsidiaries computed as one return, intra-group trade
     removed, one 0% band, group and pre-grouping losses, with a per-member breakdown; a filed group return keeps
     what it carried forward, so no loss is dropped however old, and is corrected by a voluntary disclosure that works the
     group's and each member's pre-grouping losses out again. **Tax Losses moved between group companies**
     (Art. 38) into both returns, used within the receiver's 75% cap.
+    Group calculations allocate interest to members, eliminate unrealised stock margins and count
+    shared R&D staff once per cost contribution arrangement.
   - **Transfer pricing disclosure**: tag related parties and connected persons (a connected person tested with
     its related parties), aggregate their transactions by type and see whether the AED 40M / 4M / 500K schedules
     are required; record the TP method and arm's length value per row (upward adjustments taxed, downward ones once
     the FTA approved them); listed and regulated companies pay connected persons without the market value limit
     (Art. 36(6)); master file and local file test (MD 97/2023) with the local file export; CSV, XLSX, PDF.
   - **Qualifying Free Zone Persons**: revenue classified by rule or per document, the de minimis test
-    (5% / AED 5M; within it only excluded revenue is taxed at 9%), Qualifying IP by the nexus fraction, the
+    (5% / AED 5M; within it, the 9% tax, interest limits and tax loss relief apply to taxable operations), Qualifying IP by the nexus fraction, the
     yearly confirmations, and the loss of the status for the failing period and the next four. The **Free Zone
     schedule** of the return: revenue from Free Zone Persons, employees in a Free Zone, costs, outsourcing
     providers, EBITDA and salaries per emirate; a Designated Zone distributor's agreed-upon procedures date,
@@ -288,7 +291,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     due; **interest limitation** in full (Schedule 19: adjusted EBITDA, the higher of AED 12M and 30%, ten years of
     carry-forward, oldest first) and the related-party add-back.
   - **Participation exemption** register (Art. 23: each dividend or gain exempt or the failed condition shown),
-    the **foreign tax credit per source**, and the irrevocable **realisation basis** election.
+    the **foreign tax credit per source**, and the first-period **realisation basis** election.
+    Later changes require exceptional FTA approval.
   - **UAE R&D tax credit** (Cabinet Decision 215/2025, Ministerial Decision 24/2026): projects pre-approved by the
     Emirates Research and Development Council; for each project, the qualifying spend, with the hours logged and the
     purchases tagged to it as a starting point; at least AED 500,000 per project; staff costs counted at 130%; rates
@@ -645,7 +649,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   EX201/EX202A/EX202B/EX203 lines, ledger postings, digital tax stamp records with a release rule, and the Excise FAF
   with the FTA's transfer references, the stock held at registration, foreign-currency purchases and a read-back
   check. Box 5 is filled from an EX203D stockpiling schedule worked out from the stock history. A drink is taxed at a
-  lower sugar band only with a laboratory report accepted by the FTA, kept in Files ([details](docs/EXCISE.md)).
+  lower sugar band only with a laboratory report accepted by the FTA, kept in Files. Releases follow the movement
+  date and destination. Paid duty follows the goods through transfers and returns, with the supporting supplier
+  declaration version retained ([details](docs/EXCISE.md)).
 
 **Payments**
 

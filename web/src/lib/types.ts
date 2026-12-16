@@ -463,6 +463,7 @@ export type InvoiceInput = {
 	issue_date: string;
 	due_date?: string;
 	supply_date?: string;
+	stock_release_date?: string;
 	currency: string;
 	exchange_rate?: string;
 	transaction_flags: string;
@@ -931,6 +932,7 @@ export type TaxSettings = {
 	reminders: boolean;
 	ct_first_period_start?: string | null;
 	ct_first_period_end?: string | null;
+	ct_transitions?: { start: string; end: string }[];
 	/** In the Tax Refunds for Tourists Scheme: box 2 of the VAT return takes the refunds. */
 	tourist_refund_scheme?: boolean;
 	/** A domestic reverse-charge line without the buyer's declarations or a verified TRN: refused, or only flagged. */
@@ -1111,6 +1113,7 @@ export type TaxAccount = {
 /** `company`: a Corporate Tax `losses_received` row's transferor (its line of return schedule 17.2). */
 export type DisclosureRow = { box: string; amount: string; vat: string; note: string; company?: string };
 export type Disclosure = {
+	unsupported?: boolean;
 	id: string;
 	kind: TaxKind;
 	period_start: string;
@@ -1205,7 +1208,10 @@ export const CT_ADJUSTMENTS = [
 	'pension_excess',
 	'interest_specific',
 	'foreign_tax_credit',
-	'qfzp_non_qualifying_income'
+	'qfzp_non_qualifying_income',
+	'qfzp_interest_expense',
+	'qfzp_interest_income',
+	'qfzp_depreciation'
 ] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
 
@@ -1288,6 +1294,7 @@ export type CtBasis = 'accrual' | 'cash';
 export type CtInputs = {
 	basis?: CtBasis | null;
 	cash_basis_approved?: boolean;
+	basis_change_approved?: boolean;
 	loss_continuity?: boolean | null;
 	turnover?: string | null;
 	/** A Qualifying Free Zone Person's answers for the period (`QFZP_CONDITIONS` → met). */
@@ -1335,6 +1342,7 @@ export type CtFigures = {
 	first_period: boolean;
 	basis: CtBasis;
 	basis_requested: CtBasis;
+	basis_change?: { from: CtBasis; adjustment: string; approval_required: boolean };
 	revenue: string;
 	revenue_accrual: string;
 	revenue_cash: string;
@@ -1421,7 +1429,7 @@ export type CtProfile = {
 	qfzp_activities?: string[];
 	mne_group_revenue?: string | null;
 	/** The realisation basis election (Art. 20(3)): irrevocable. */
-	realisation?: { option: string; from: string; accounts: string[] } | null;
+	realisation?: { option: string; from: string; accounts: string[]; approved_ref?: string } | null;
 	participations?: Participation[];
 };
 

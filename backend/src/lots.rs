@@ -397,9 +397,19 @@ pub async fn resolve_invoice(
     if !crate::excise::moves_goods(s) {
         return Ok(());
     }
-    let (Some(location), Some(date)) = (s.doc.input.location_id, v::parse_date(&s.doc.input.issue_date)) else {
+    let (Some(location), Some(date)) = (s.doc.input.location_id, v::parse_date(invoices::stock_day(s))) else {
         return Ok(());
     };
+    let stock = s.doc.input.lines.iter().any(|l| {
+        !(sale && l.order_line.is_some())
+            && catalogue.iter().any(|i| Some(i.id) == l.item_id && (i.data.track_stock || i.data.is_kit()))
+    });
+    if stock {
+        items::ensure_after_locked(st, ctx, date).await?;
+    }
+    // A catalogue line alone does not dispatch stock. Its delivery date must
+    // neither close a period to invoicing nor create a release on restore.
+    s.doc.input.stock_release_date = (stock && sale).then(|| date.to_string());
     let sign = if s.kind == "credit_note" { Decimal::ONE } else { -Decimal::ONE };
     // A sale made offline keeps what it can; goods coming back may have been sold without a batch or serial.
     let lenient = s.doc.offline || s.kind == "credit_note";

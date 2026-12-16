@@ -1,4 +1,4 @@
-//! Participation exemption register (CT Law Art. 22-23; Ministerial Decision 116/2023). Rules: docs/CORPORATE-TAX.md,
+//! Participation exemption register (CT Law Art. 22-23; Ministerial Decisions 116/2023 and 302/2024). Rules: docs/CORPORATE-TAX.md,
 //! "Participations".
 //!
 //! A company records each holding in another juridical person once (the CT profile) and, in each return, the income
@@ -10,11 +10,12 @@
 //!   Art. 23(5)(b)); subject to a tax similar to Corporate Tax at 9% or more (Art. 23(2)(b); MD 116/2023 Art. 6),
 //!   deemed met for a Qualifying Free Zone Person or an Exempt Person (Art. 23(4)) and for a UAE resident; at least 5%
 //!   of the profits and of the liquidation proceeds (Art. 23(2)(c)); and the 50% asset test (Art. 23(2)(d)), which only
-//!   the company can confirm.
+//!   the company can confirm. For periods from 2025 the cost alternative covers the rights condition too
+//!   and the asset test applies to Related Parties (MD 302/2024 Arts. 8–10, 15–16).
 //!
 //! Not modelled: a loss on liquidation stays deductible (Art. 23(8)); the claw-back when a holding meant to be kept
-//! 12 months is sold earlier (Art. 23(10)) is flagged, not computed; holdings of a Qualifying Group aggregated (MD
-//! 116/2023 Art. 3(1)(b)) are entered as one.
+//! 12 months is sold earlier (Art. 23(10)) is flagged, not computed. A common issuer reference links the
+//! holdings of Tax Group members. Qualifying Group interests outside it need separate assessment.
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::Date;
@@ -39,6 +40,9 @@ pub struct Participation {
     pub name: String,
     /// Country of its tax residence, ISO alpha-2.
     pub country: String,
+    /// Shared legal registration reference, scoped to the country. Never identify an issuer by name alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer_ref: Option<String>,
     /// Share of its capital held, in percent.
     pub percent: Decimal,
     /// Aggregated acquisition cost in AED (MD 116/2023 Art. 8(2)), when known.
@@ -54,6 +58,9 @@ pub struct Participation {
     pub rights_5: bool,
     /// Confirmed: not more than 50% of its direct and indirect assets are holdings that would not qualify (Art. 23(2)(d)).
     pub asset_test: bool,
+    /// Only an explicit unrelated holding can dispense with the asset test from 2025.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related_party: Option<bool>,
     pub disposed_on: Option<String>,
 }
 
@@ -82,8 +89,20 @@ pub struct Line {
     pub reason: String,
 }
 
+fn held_on(p: &Participation, day: Date) -> bool {
+    v::parse_date(&p.acquired_on).is_some_and(|start| day >= start)
+        && p.disposed_on.as_deref().is_none_or(|d| v::parse_date(d).is_some_and(|end| day <= end))
+}
+
+fn held_for_year(p: &Participation, day: Date) -> bool {
+    v::parse_date(&p.acquired_on).and_then(|a| crate::sales::add_months(a, 12)).is_some_and(|full| day >= full)
+}
+
 /// Why `p` does not exempt income of `kind` dated `day` (`None`: exempt), checked in the order of Art. 23(2).
-pub fn failure(p: &Participation, kind: &str, day: Date) -> Option<&'static str> {
+fn failure(p: &Participation, kind: &str, day: Date, start: Date) -> Option<&'static str> {
+    if !held_on(p, day) {
+        return Some("outside_holding");
+    }
     if p.country == "AE" && kind == "dividend" {
         return None; // Art. 22(1)
     }
@@ -91,32 +110,63 @@ pub fn failure(p: &Participation, kind: &str, day: Date) -> Option<&'static str>
     if p.percent < Decimal::from(MIN_PERCENT) && !cost {
         return Some("ownership_below_5");
     }
-    let acquired = v::parse_date(&p.acquired_on);
-    let held = acquired.and_then(|a| crate::sales::add_months(a, 12)).is_some_and(|full| day >= full);
-    if !held && (kind == "disposal" || !p.intends_12_months) {
+    if !held_for_year(p, day) && (kind == "disposal" || !p.intends_12_months) {
         return Some("held_under_12_months");
     }
     let taxed = p.country == "AE" || p.qfzp_or_exempt || p.tax_rate.is_some_and(|r| r >= Decimal::from(MIN_RATE));
     if !taxed {
         return Some("taxed_below_9");
     }
-    if !p.rights_5 {
+    // MD 302/2024 Arts. 8–9, 15–16. It is the Tax Period's start, not the income date.
+    let revised = start.year() >= 2025;
+    if !(p.rights_5 || revised && cost) {
         return Some("rights_below_5");
     }
-    if !p.asset_test {
+    if !p.asset_test && (!revised || p.related_party != Some(false)) {
         return Some("asset_test");
     }
     None
 }
 
 /// The period's income lines, tested; a line whose holding was removed from the register is not exempt.
-pub fn lines(register: &[Participation], income: &[Income]) -> Vec<Line> {
+pub fn lines(register: &[Participation], income: &[Income], start: Date, end: Date) -> Vec<Line> {
+    lines_with_holdings(register, income, start, end, &[])
+}
+
+/// MD 302/2024 Art. 3, CTGTGR1 §8.4.2. Combine ownership and acquisition
+/// cost at the income date. Conditions on the earning holding, and its own
+/// recorded amount, remain separate from the other members' income.
+pub(crate) fn lines_with_holdings(
+    register: &[Participation],
+    income: &[Income],
+    start: Date,
+    end: Date,
+    others: &[&Participation],
+) -> Vec<Line> {
+    let combined = |p: &Participation, day: Date| {
+        let mut total = p.clone();
+        let Some(reference) = &p.issuer_ref else { return total };
+        for other in register.iter().filter(|x| x.id != p.id).chain(others.iter().copied()) {
+            if other.country == p.country
+                && other.issuer_ref.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(reference))
+                && held_on(other, day)
+                && (other.intends_12_months || held_for_year(other, day))
+            {
+                total.percent += other.percent;
+                if let Some(cost) = other.acquisition_cost {
+                    *total.acquisition_cost.get_or_insert(Decimal::ZERO) += cost;
+                }
+            }
+        }
+        total
+    };
     income
         .iter()
         .map(|i| {
             let p = register.iter().find(|p| p.id == i.participation);
             let fails = match (p, v::parse_date(&i.date)) {
-                (Some(p), Some(day)) => failure(p, &i.kind, day),
+                (_, Some(day)) if !(start..=end).contains(&day) => Some("outside_period"),
+                (Some(p), Some(day)) => failure(&combined(p, day), &i.kind, day, start),
                 _ => Some("unknown_participation"),
             };
             let reason = match (fails, p) {
@@ -167,6 +217,8 @@ pub fn validate(list: &mut [Participation], e: &mut Errors) {
             p.id = Uuid::now_v7();
         }
         p.country = p.country.to_ascii_uppercase();
+        p.issuer_ref = p.issuer_ref.take().map(|r| r.trim().to_owned()).filter(|r| !v::fold(r).is_empty());
+        e.opt_text(&f("issuer_ref"), &p.issuer_ref, 100);
         e.text(&f("name"), p.name.trim(), 1, 200);
         if !v::is_country(&p.country) {
             e.add(f("country"), "invalid");
@@ -191,21 +243,26 @@ pub fn validate(list: &mut [Participation], e: &mut Errors) {
     }
 }
 
-pub fn validate_income(list: &[Income], register: &[Participation], e: &mut Errors) {
+pub fn validate_income(list: &[Income], register: &[Participation], start: Date, end: Date, e: &mut Errors) {
     if list.len() > 200 {
         e.add("ct.participation_income", "too_many");
     }
     let max = Decimal::from(1_000_000_000_000i64);
     for (i, x) in list.iter().enumerate() {
         let f = |name: &str| format!("ct.participation_income.{i}.{name}");
-        if !register.iter().any(|p| p.id == x.participation) {
+        let holding = register.iter().find(|p| p.id == x.participation);
+        if holding.is_none() {
             e.add(f("participation"), "invalid");
         }
         if !KINDS.contains(&x.kind.as_str()) {
             e.add(f("kind"), "invalid");
         }
-        if v::parse_date(&x.date).is_none() {
-            e.add(f("date"), "invalid_date");
+        match v::parse_date(&x.date) {
+            None => e.add(f("date"), "invalid_date"),
+            Some(day) if !(start..=end).contains(&day) || holding.is_some_and(|p| !held_on(p, day)) => {
+                e.add(f("date"), "out_of_range")
+            }
+            Some(_) => {}
         }
         e.decimal(&f("amount"), x.amount, -max, max, 2);
         e.opt_text(&f("description"), &x.description, 200);
@@ -233,6 +290,53 @@ mod tests {
             asset_test: true,
             ..Default::default()
         }
+    }
+
+    fn failure(p: &Participation, kind: &str, day: Date) -> Option<&'static str> {
+        super::failure(p, kind, day, date!(2026 - 01 - 01))
+    }
+
+    #[test]
+    fn acquisition_cost_uses_period_start_even_across_new_year() {
+        let p = Participation {
+            rights_5: false,
+            acquisition_cost: Some(d("4000000")),
+            ..holding("2", "2022-01-01", "SA", "20")
+        };
+        let day = date!(2025 - 01 - 01);
+        assert_eq!(super::failure(&p, "dividend", day, date!(2024 - 12 - 31)), Some("rights_below_5"));
+        assert_eq!(super::failure(&p, "dividend", day, day), None);
+    }
+
+    #[test]
+    fn group_interest_is_measured_on_the_dividend_day() {
+        let mut own = holding("2.5", "2022-01-01", "GB", "20");
+        own.issuer_ref = Some("GB-45".into());
+        let mut other = Participation { id: Uuid::now_v7(), disposed_on: Some("2025-06-30".into()), ..own.clone() };
+        let exempt = |day: &str, second: &Participation| {
+            let item = Income {
+                participation: own.id,
+                kind: "dividend".into(),
+                date: day.into(),
+                amount: d("100"),
+                ..Default::default()
+            };
+            lines_with_holdings(
+                std::slice::from_ref(&own),
+                &[item],
+                date!(2025 - 01 - 01),
+                date!(2025 - 12 - 31),
+                &[second],
+            )[0]
+            .exempt
+        };
+        assert!(exempt("2025-06-30", &other));
+        assert!(!exempt("2025-07-01", &other));
+        other.percent = d("2.4999");
+        assert!(!exempt("2025-06-30", &other));
+        other.percent = d("3");
+        other.country = "IE".into();
+        assert!(!exempt("2025-06-30", &other));
     }
 
     /// A 5% holding bought 13 months ago in a country taxing at 9% exempts a dividend; 4%, or two months without the
@@ -294,6 +398,8 @@ mod tests {
                 inc("impairment", "-30000"),
                 Income { participation: Uuid::now_v7(), ..inc("fx", "5000") },
             ],
+            date!(2026 - 01 - 01),
+            date!(2026 - 12 - 31),
         );
         assert_eq!(
             ls.iter().map(|l| (l.exempt, l.reason.as_str())).collect::<Vec<_>>(),

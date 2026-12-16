@@ -442,3 +442,69 @@ async fn a_dubai_shop_sells_at_the_till() {
     assert_eq!(vat_box(&f, "1b").1, d(&summary["boxes"]["box1_standard"]["vat"]), "the summary and the return agree");
     assert_eq!(f["status"], "open", "not filed");
 }
+
+/// A release into the company's own stock includes duty while in transit and after receipt (IAS 2.11).
+#[tokio::test]
+async fn excise_on_a_transfer_stays_with_the_units_in_transit() {
+    let Some(mut co) = Co::start("Owner", profile("Falcon Drinks LLC", "", "100123456700003")).await else { return };
+    let base = co.base.clone();
+    co.owner
+        .put(
+            &co.p("excise/settings"),
+            json!({"registered":true,"registered_from":"2026-01-01",
+        "trn":"100234567800003","activities":["importer","warehouse_keeper"]}),
+        )
+        .await;
+    co.owner.put(&co.p("stock/options"), json!({"location_costing_from":"2026-01-01"})).await;
+    let locations = co.p("stock/locations");
+    let main = id(&co.owner.get(&locations).await["locations"][0]);
+    let zone = id(&co.owner.post(&locations, json!({"name":"Bonded","designated_zone":"DZ-0033"})).await);
+    let item=id(&co.owner.post(&co.p("items"),json!({"name":"Energy drink","item_type":"G","hs_code":"220299",
+        "unit_code":"H87","price":"10","tax_category":"S","track_stock":true,"excise":{"category":"energy","retail_price":"10"}})).await);
+    let receipts = co.p(&format!("items/{item}/movements"));
+    let transfers = co.p("stock/transfers");
+    let mut books = Expect::default();
+    for (date, received, total) in [("2026-01-01", "2026-01-02", "800"), ("2026-01-03", "2026-01-03", "1600")] {
+        co.owner.post(&receipts,json!({"kind":"receipt","date":date,"quantity":"100","unit_cost":"3","location_id":zone,"excise":"import"})).await;
+        books.unbilled += dec("300");
+        let t = co
+            .owner
+            .post(
+                &transfers,
+                json!({"from_location_id":zone,"to_location_id":main,
+            "lines":[{"item_id":item,"quantity":"100"}]}),
+            )
+            .await;
+        let tr = format!("{transfers}/{}", id(&t));
+        co.owner.post(&format!("{tr}/send"), json!({"date":date})).await;
+        let sent = check_books(&mut co.owner, &base, date, "sent", books).await;
+        assert_eq!(sent.get("1200"), dec(total));
+        assert_eq!(sent.get("5150"), Decimal::ZERO);
+        co.owner.post(&format!("{tr}/receive"), json!({"date":received})).await;
+        let arrived = check_books(&mut co.owner, &base, received, "received", books).await;
+        assert_eq!(arrived.get("1200"), dec(total));
+        assert_eq!(arrived.get("5150"), Decimal::ZERO);
+    }
+    let tb = check_books(&mut co.owner, &base, "2026-01-31", "month end", books).await;
+    assert_eq!(tb.get("2150"), dec("-1000"));
+
+    // Returning half to the zone removes its duty when those units arrive.
+    let transfer = co
+        .owner
+        .post(
+            &transfers,
+            json!({
+                "from_location_id": main, "to_location_id":zone, "lines":[{"item_id":item,"quantity":"100"}]
+            }),
+        )
+        .await;
+    let tr = format!("{transfers}/{}", id(&transfer));
+    co.owner.post(&format!("{tr}/send"), json!({"date":"2026-02-01"})).await;
+    let sent = check_books(&mut co.owner, &base, "2026-02-01", "sent to zone", books).await;
+    assert_eq!(sent.get("1200"), dec("1600"));
+    co.owner.post(&format!("{tr}/receive"), json!({"date":"2026-02-02"})).await;
+    let arrived = check_books(&mut co.owner, &base, "2026-02-02", "received in zone", books).await;
+    assert_eq!(arrived.get("1200"), dec("1100"));
+    assert_eq!(arrived.get("5150"), Decimal::ZERO);
+    assert_eq!(arrived.get("2150"), dec("-500"));
+}

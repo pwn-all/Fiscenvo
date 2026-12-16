@@ -1291,6 +1291,27 @@ async fn official_holidays_move_open_deadlines() {
     let (status, _) = owner.call("GET", &format!("{holidays}?year=1999"), None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
+    // Approval preserves CT period dates and figures. A holiday announced
+    // before filing still moves the deadline, as it does on the calendar.
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        owner.ok("POST", &format!("{ct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    owner.ok("POST", &format!("{ct}/approve"), None).await;
+    assert_eq!(due(&mut owner, &ct).await, "2026-09-30");
+    owner.ok("PUT", &format!("{holidays}/2026-09-30"), Some(json!({ "name": "Before filing" }))).await;
+    if fiscenvo::filings::today().year() == 2026 {
+        let calendar = owner.ok("GET", &format!("{base}/filings"), None).await;
+        let row = calendar["ct"].as_array().unwrap().iter().find(|p| p["period_start"] == "2025-01-01").unwrap();
+        assert_eq!(row["due_date"], "2026-10-01");
+    }
+    assert_eq!(due(&mut owner, &ct).await, "2026-10-01");
+    owner
+        .ok("POST", &format!("{ct}/mark-filed"), Some(json!({ "reference": "CT-2025","filed_at":"2026-03-01" })))
+        .await;
+    owner.ok("PUT", &format!("{holidays}/2026-10-01"), Some(json!({ "name": "After filing" }))).await;
+    assert_eq!(due(&mut owner, &ct).await, "2026-10-01");
+
     // A filed return keeps its due date; an open one moves.
     file_vat(&mut owner, &base, "2026-01-01", "2026-04-20").await;
     owner.ok("PUT", &format!("{holidays}/2026-04-28"), Some(json!({ "name": "After filing" }))).await;
