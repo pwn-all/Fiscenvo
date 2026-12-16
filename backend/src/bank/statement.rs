@@ -94,32 +94,53 @@ fn bounded(d: Decimal) -> Option<Decimal> {
 
 /// Reads `1,234.56`, `-1,234.56`, `(1,234.56)`, `1234.56-`, `1,234.56 CR`/`DR`, `AED 1,234.56`.
 pub fn amount(raw: &str, decimal_comma: bool) -> Option<Decimal> {
-    let mut s: String = raw.chars().filter(|c| !c.is_whitespace() && *c != '\u{a0}' && *c != '\'').collect();
-    s = s.to_ascii_uppercase();
-    let mut negative = false;
-    for (suffix, neg) in [("CR", false), ("DR", true), ("DB", true), ("C", false), ("D", true)] {
-        if s.len() > suffix.len() && s.ends_with(suffix) && s.as_bytes()[s.len() - suffix.len() - 1].is_ascii_digit() {
-            s.truncate(s.len() - suffix.len());
-            negative = neg;
+    signed_amount(raw, decimal_comma, None)
+}
+
+/// A sign, an accounting suffix and a directional column are evidence of the same direction.
+/// Compatible indicators reinforce one another. Contradictions require a human check.
+fn signed_amount(raw: &str, decimal_comma: bool, debit: Option<bool>) -> Option<Decimal> {
+    let mut s: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\'')
+        .map(|c| match c {
+            '−' | '﹣' | '－' | '–' => '-',
+            '＋' => '+',
+            _ => c.to_ascii_uppercase(),
+        })
+        .collect();
+    let mut direction = debit;
+    for (suffix, negative) in [("CR", false), ("DR", true), ("DB", true), ("C", false), ("D", true)] {
+        if let Some(value) = s.strip_suffix(suffix)
+            && value.as_bytes().last().is_some_and(|c| c.is_ascii_digit() || matches!(c, b')' | b'-' | b'+'))
+        {
+            if direction.is_some_and(|d| d != negative) {
+                return None;
+            }
+            s.truncate(value.len());
+            direction = Some(negative);
             break;
         }
     }
     s.retain(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '(' | ')' | '+'));
-    if s.starts_with('(') && s.ends_with(')') {
-        negative = !negative;
-        s = s[1..s.len() - 1].to_string();
+    let (digits, sign) = if let Some(n) = s.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
+        (n, Some(true))
+    } else if let Some(n) = s.strip_prefix('-').or_else(|| s.strip_suffix('-')) {
+        (n, Some(true))
+    } else if let Some(n) = s.strip_prefix('+').or_else(|| s.strip_suffix('+')) {
+        (n, Some(false))
+    } else {
+        (s.as_str(), None)
+    };
+    if digits.contains(['+', '-', '(', ')']) || sign.zip(direction).is_some_and(|(a, b)| a != b) {
+        return None;
     }
-    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_suffix('-')) {
-        negative = !negative;
-        s = rest.to_string();
-    }
-    let s = s.trim_start_matches('+');
-    let s = if decimal_comma { s.replace('.', "").replace(',', ".") } else { s.replace(',', "") };
+    let s = if decimal_comma { digits.replace('.', "").replace(',', ".") } else { digits.replace(',', "") };
     if s.is_empty() || s.matches('.').count() > 1 {
         return None;
     }
     let d = bounded(s.parse().ok()?)?;
-    Some(if negative { -d } else { d })
+    Some(if sign.or(direction) == Some(true) { -d } else { d })
 }
 
 const MONTHS: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
@@ -316,12 +337,13 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
             continue;
         };
         let num = |col| cell(row, col).map(|s| amount(s, m.decimal_comma));
-        let value = match (m.amount, num(m.debit), num(m.credit)) {
-            (Some(_), ..) => num(m.amount).flatten(),
-            (None, debit, credit) => match (debit.flatten(), credit.flatten()) {
-                (None, None) => None,
-                (dr, cr) => Some(cr.unwrap_or_default().abs() - dr.unwrap_or_default().abs()),
-            },
+        let value = if m.amount.is_some() {
+            num(m.amount).flatten()
+        } else {
+            let directional = |col, debit| {
+                cell(row, col).map_or(Some(Decimal::ZERO), |s| signed_amount(s, m.decimal_comma, Some(debit)))
+            };
+            directional(m.debit, true).zip(directional(m.credit, false)).map(|(dr, cr)| dr + cr)
         };
         let Some(value) = value.filter(|v| !v.is_zero()) else {
             out.errors.push((i, "amount".into()));
@@ -781,6 +803,26 @@ mod tests {
         assert_eq!(amount("1.234,56", true), Some(d("1234.56")));
         assert_eq!(amount("", false), None);
         assert_eq!(amount("1.2.3", false), None);
+    }
+
+    #[test]
+    fn statement_signs_are_consistent() {
+        for raw in ["−100.00", "−100.00 DR", "-100.00 DR", "100.00- DR", "(100.00) DR", "AED −100.00", "－100.00"]
+        {
+            assert_eq!(amount(raw, false), Some(d("-100")), "{raw}");
+        }
+        for raw in ["-100.00 CR", "(100)CR", "+100 DR", "100- CR", "--100", "-100-", "(-100)"] {
+            assert_eq!(amount(raw, false), None, "{raw}");
+        }
+        assert_eq!(amount("+100 CR", false), Some(d("100")));
+        let p = parse(
+            "Date,Description,Amount\n2026-12-01,Fee,−100.00\n2026-12-02,Dues,-100.00 DR\n2026-12-03,Check,-100 CR\n",
+            "csv",
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.lines.iter().map(|l| l.amount).collect::<Vec<_>>(), [d("-100"), d("-100")]);
+        assert_eq!(p.errors.len(), 1);
     }
 
     #[test]

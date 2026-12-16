@@ -371,7 +371,14 @@ mod bank {
 
     #[test]
     fn fuzz_bank_csv() {
-        fuzz("bank csv", seeds(&[CSV, CSV2]), DICT, nasty_texts(), 3000, target("csv"));
+        fuzz(
+            "bank csv",
+            seeds(&[CSV, CSV2, "Date,Description,Amount\n01/12/2026,Fee,−100.00 DR\n02/12/2026,Refund,-100 CR\n"]),
+            DICT,
+            nasty_texts(),
+            3000,
+            target("csv"),
+        );
     }
 
     #[test]
