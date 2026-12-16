@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 # 1. Build the PWA
 FROM public.ecr.aws/docker/library/node:22-alpine AS web
 WORKDIR /web
