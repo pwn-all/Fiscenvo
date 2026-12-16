@@ -2341,8 +2341,7 @@ struct InvoiceCandidate {
     due: Decimal,
     currency: String,
     issued: Date,
-    /// What names the customer's virtual account in a bank line (`virtual_accounts::identifiers`).
-    virtual_account: Vec<String>,
+    customer_id: Option<Uuid>,
 }
 
 struct ExpenseCandidate {
@@ -2357,6 +2356,8 @@ struct ExpenseCandidate {
 /// Open documents a line can be matched to.
 #[derive(Default)]
 struct Book {
+    /// Keep virtual-account owners even when their last open invoice has just been paid.
+    virtual_accounts: HashMap<Uuid, Vec<String>>,
     invoices: Vec<InvoiceCandidate>,
     expenses: Vec<ExpenseCandidate>,
     /// Approved expense claims to reimburse: claimant as `supplier`, claim number, AED total.
@@ -2381,6 +2382,7 @@ struct Book {
 /// A payment recorded on a document that a bank line may be: money in on an invoice, money out on a credit note.
 struct Receipt {
     doc: Uuid,
+    customer_id: Option<Uuid>,
     cutover: Option<Date>,
     payment: Uuid,
     number: String,
@@ -2426,13 +2428,7 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
                 due,
                 currency: s.doc.input.currency.clone(),
                 issued: v::parse_date(&s.doc.input.issue_date).unwrap_or(Date::MIN),
-                virtual_account: s
-                    .doc
-                    .input
-                    .customer_id
-                    .and_then(|c| virtual_accounts.get(&c))
-                    .cloned()
-                    .unwrap_or_default(),
+                customer_id: s.doc.input.customer_id,
             })
         })
         .collect();
@@ -2506,6 +2502,7 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
                     let account = ledger::payment_account(p).to_string();
                     Some(Receipt {
                         doc: s.id,
+                        customer_id: s.doc.input.customer_id,
                         cutover: s.imported,
                         payment: p.id,
                         number: s.number.clone().unwrap_or_default(),
@@ -2531,10 +2528,22 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
         .collect();
     let facilities = crate::facilities::expected(st, ctx).await?;
     let cheques = crate::cheques::open_for_bank(st, ctx).await?;
-    let mut book =
-        Book { invoices, expenses, claims, credit_notes, facilities, payouts, batches, receipts, legs, cheques };
+    let mut book = Book {
+        virtual_accounts,
+        invoices,
+        expenses,
+        claims,
+        credit_notes,
+        facilities,
+        payouts,
+        batches,
+        receipts,
+        legs,
+        cheques,
+    };
     // Only documents of the areas this member sees (`access.rs`): the bank area alone shows neither.
     if !ctx.reaches(Area::Sales, false) {
+        book.virtual_accounts.clear();
         book.invoices.clear();
         book.payouts.clear(); // marketplace settlements are sales
         book.receipts.clear();
@@ -2603,6 +2612,24 @@ fn suggest(
     let (flat, text_words) = (norm(&text), words(&text));
     let has_name = |name: &str| words(name).iter().any(|w| text_words.contains(w));
     let has_number = |n: &str| norm(n).len() >= 3 && flat.contains(&norm(n));
+    // Resolve the destination before scoring amounts. A named invoice or receipt for a
+    // different customer must never win over the virtual account, even for an exact amount.
+    let mut owners = book
+        .virtual_accounts
+        .iter()
+        .filter(|(_, ids)| ids.iter().any(|id| flat.contains(id.as_str())))
+        .map(|(id, _)| *id);
+    let owner = if d.amount > Decimal::ZERO { owners.next() } else { None };
+    let belongs = |customer| owner.is_none() || customer == owner;
+    if owner.is_some()
+        && (owners.next().is_some()
+            || book.invoices.iter().any(|i| !belongs(i.customer_id) && has_number(&i.number))
+            || book.receipts.iter().any(|r| {
+                !belongs(r.customer_id) && (has_number(&r.number) || r.reference.as_deref().is_some_and(has_number))
+            }))
+    {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if d.amount > Decimal::ZERO {
         // Money back from a supplier on its credit note.
@@ -2624,7 +2651,7 @@ fn suggest(
                 out.push(candidate("expense", e.id, e.supplier.clone(), e.date.to_string(), e.gross, score, reasons));
             }
         }
-        for inv in book.invoices.iter().filter(|i| i.currency == currency) {
+        for inv in book.invoices.iter().filter(|i| i.currency == currency && belongs(i.customer_id)) {
             let (mut score, mut reasons) = (0i32, Vec::new());
             if d.amount == inv.due {
                 score += 50;
@@ -2642,7 +2669,7 @@ fn suggest(
                 reasons.push("name");
             }
             // Paid into the customer's own virtual account: the bank line names it (docs/VIRTUAL-ACCOUNTS.md).
-            if inv.virtual_account.iter().any(|v| flat.contains(v.as_str())) {
+            if owner.is_some() {
                 score += 40;
                 reasons.push("virtual_account");
             }
@@ -2716,8 +2743,11 @@ fn suggest(
     // Payments already recorded (B064): a cheque or transfer typed on its invoice, a provider's charge on its clearing
     // account. Alone for the exact amount; together, those of the line's day on its own account (a provider's batch) or
     // all in hand of the 30 days before it (a deposit of the cheques received), when they add up to the line.
-    let receipts: Vec<&Receipt> =
-        book.receipts.iter().filter(|r| r.available(date, currency) && !dispute_line(d)).collect();
+    let receipts: Vec<&Receipt> = book
+        .receipts
+        .iter()
+        .filter(|r| r.available(date, currency) && !dispute_line(d) && belongs(r.customer_id))
+        .collect();
     for r in receipts.iter().filter(|r| r.amount == d.amount) {
         let (mut score, mut reasons) = (50i32, vec!["amount"]);
         let days = (date - r.date).whole_days().abs();
@@ -2860,6 +2890,9 @@ fn suggest(
                 ));
             }
         }
+    }
+    if owner.is_some() {
+        out.retain(|c| matches!(c.kind, "invoice" | "payment"));
     }
     out.sort_by_key(|c| std::cmp::Reverse(c.score));
     out.truncate(5);
@@ -5872,6 +5905,10 @@ mod tests {
 
     fn book() -> Book {
         Book {
+            virtual_accounts: HashMap::from([(
+                Uuid::from_u128(10),
+                vec!["000012345678".into(), "AE300330000000012345678".into()],
+            )]),
             invoices: vec![
                 InvoiceCandidate {
                     id: Uuid::from_u128(1),
@@ -5880,7 +5917,7 @@ mod tests {
                     due: d("1050.00"),
                     currency: "AED".into(),
                     issued: day("2026-11-01"),
-                    virtual_account: vec!["000012345678".into(), "AE300330000000012345678".into()],
+                    customer_id: Some(Uuid::from_u128(10)),
                 },
                 InvoiceCandidate {
                     id: Uuid::from_u128(2),
@@ -5889,7 +5926,7 @@ mod tests {
                     due: d("1050.00"),
                     currency: "AED".into(),
                     issued: day("2026-11-02"),
-                    virtual_account: Vec::new(),
+                    customer_id: Some(Uuid::from_u128(11)),
                 },
             ],
             expenses: vec![ExpenseCandidate {

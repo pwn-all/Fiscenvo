@@ -345,12 +345,33 @@ async fn virtual_accounts_through_the_bridge() {
         "other customers pay the company's account"
     );
 
+    // A reference naming another customer's invoice must not override this virtual account.
+    let mixed = format!(
+        "Date,Description,Reference,Amount\n{},Paid to {IBAN},{},315.00\n",
+        fiscenvo::invoices::today(),
+        plain["number"].as_str().unwrap()
+    );
+    let imported =
+        acct.ok("POST", &format!("{base}/bank/accounts/{main}/import"), Some(json!({"content":mixed}))).await;
+    assert_eq!(imported["automation"]["invoices"], 0);
+    let invoices = format!("{base}/invoices");
+    assert_eq!(
+        ceo.ok("GET", &format!("{invoices}/{}", plain["id"].as_str().unwrap()), None).await["payment_status"],
+        "unpaid"
+    );
+
     // --- A receipt naming it is matched to its invoice; the bank's statement of it names another -------------------
     acct.ok("POST", &format!("{feeds}/{feed}/sync"), None).await;
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{id}"), None).await["payment_status"], "paid");
     let second = invoice(&mut ceo, &base, &oasis, "300").await;
     let txs = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={main}"), None).await;
-    let t2 = txs["items"].as_array().unwrap().iter().find(|t| t["amount"] == "315.00").unwrap()["id"].clone();
+    let t2 = txs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["amount"] == "315.00" && t["description"] != format!("Paid to {IBAN}"))
+        .unwrap()["id"]
+        .clone();
     let before = ceo.ok("GET", &format!("{base}/bank/transactions/{}/suggestions", t2.as_str().unwrap()), None).await;
     assert!(!before.to_string().contains("virtual_account"), "{before}");
     let statement = format!("{va}/statement");

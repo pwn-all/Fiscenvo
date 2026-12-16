@@ -441,8 +441,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     purchases and before the WPS file, and never blocks anything
     ([details](docs/BANK-CONNECTORS.md#iban-verification-verify_iban));
   - **virtual accounts**: a customer's own IBAN at your bank, opened on request through the bank bridge, printed on
-    its invoices (e-invoices included) and statements; its payments are matched to its invoices by themselves, and the
-    bank's statement of it is kept as evidence ([details](docs/VIRTUAL-ACCOUNTS.md));
+    its invoices (e-invoices included) and statements; automatic matching checks the customer and leaves conflicting
+    references for manual review. The bank's statement is kept as evidence ([details](docs/VIRTUAL-ACCOUNTS.md));
   - **bank notifications**: when the bank announces a credit or a debit, a new bank line appears before the next
     statement sync; it stays marked until the statement's own line is paired with it by the bank's reference and the
     amount, so nothing is counted twice ([details](docs/BANK-CONNECTORS.md#bank-notifications));
