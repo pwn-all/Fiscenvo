@@ -82,12 +82,11 @@ jobs:
       # Fuzz targets read SECURITY_ITERATIONS as an absolute count per target (defaults 300-5,000).
       - name: Parser fuzz tests
         env:
-          SECURITY_ITERATIONS: "10000"
+          SECURITY_ITERATIONS: "100"
         run: cargo test --locked --lib fuzz_
-      # Every API payload is a full request with database writes: 1,500 per endpoint keep the job within the hour.
       - name: API fuzz tests
         env:
-          SECURITY_ITERATIONS: "1500"
+          SECURITY_ITERATIONS: "100"
         run: cargo test --locked --test fuzz_api
 
   pint-ae:

@@ -157,7 +157,7 @@ that every system builds before tagging.
 ### Making a release (vendor)
 
 1. Set the version in `backend/Cargo.toml` and `web/package.json` (then `cargo update -w`), merge to `main`,
-   and wait for CI (its security job fuzzes every API endpoint with 1,500 payloads and every parser with 10,000).
+   and wait for CI (its security job fuzzes every API endpoint and every parser with 100 payloads each).
 2. Run the workflow by hand on `main` and check its artifacts (above).
 3. Tag that commit `v<version>` and push the tag. The workflow publishes the release.
 4. Deploy the hosted service from the release image ([HOSTING.md](HOSTING.md)).
