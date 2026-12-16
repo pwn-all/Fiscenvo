@@ -301,7 +301,10 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["stock", "landed-costs", ..] => Some(Scope::In(Inventory, &[Purchases])),
         ["stock", ..] => one(Inventory),
         ["pos", ..] => one(Pos),
-        ["crm" | "contracts" | "outreach" | "calls" | "do-not-call", ..] => one(Crm),
+        // AI calls and outreach tell the customer their open invoices and send payment links for them: the sales area's
+        // records, as on the customer's timeline (creating a link also needs full sales access: calls.rs, outreach.rs).
+        ["outreach" | "calls", ..] => Some(Scope::In(Crm, &[Sales])),
+        ["crm" | "contracts" | "do-not-call", ..] => one(Crm),
         // Own time: a view of projects is enough to write it. Another member's time still needs accountant
         // (`projects::check_owner`). Creating a project stays a full write of projects.
         ["time-entries" | "timer" | "timesheet", ..] => Some(Scope::Own(Projects)),

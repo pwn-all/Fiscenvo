@@ -465,7 +465,7 @@ fn line_schema() -> Value {
 
 /// The draft `create_invoice_draft` asks for. A function of its own: the tool dispatcher's frame is deep on
 /// the stack when it issues an invoice, so its temporaries live here.
-fn invoice_draft(input: &Value, vat: bool, today: &str) -> InvoiceInput {
+fn invoice_draft(input: &Value, vat: bool, today: &str) -> AppResult<InvoiceInput> {
     let self_billed = s(input, "kind").as_deref() == Some("self_billed");
     let margin = input["margin_scheme"].as_bool() == Some(true) || s(input, "margin_scheme").as_deref() == Some("true");
     let mut draft = InvoiceInput {
@@ -477,9 +477,9 @@ fn invoice_draft(input: &Value, vat: bool, today: &str) -> InvoiceInput {
         customer_id: s(input, "customer_id").and_then(|c| c.parse().ok()),
         issue_date: s(input, "issue_date").unwrap_or_else(|| today.to_string()),
         currency: s(input, "currency").unwrap_or_else(|| "AED".into()),
-        exchange_rate: s(input, "exchange_rate").and_then(|r| r.parse().ok()),
+        exchange_rate: tool_decimal(input, "exchange_rate", "exchange_rate")?,
         notes: s(input, "notes"),
-        lines: input["lines"].as_array().into_iter().flatten().map(|l| draft_line(l, vat)).collect(),
+        lines: draft_lines(input["lines"].as_array().map_or(&[], Vec::as_slice), vat)?,
         ..Default::default()
     };
     if !self_billed && (input["ecommerce"] == true || input["ecommerce"] == "true") {
@@ -487,24 +487,29 @@ fn invoice_draft(input: &Value, vat: bool, today: &str) -> InvoiceInput {
         draft.delivery = s(input, "delivery_emirate")
             .map(|emirate| invoices::Delivery { emirate: Some(emirate), ..Default::default() });
     }
-    draft
+    Ok(draft)
 }
 
-fn draft_line(l: &Value, vat: bool) -> invoices::Line {
-    invoices::Line {
+fn draft_lines(lines: &[Value], vat: bool) -> AppResult<Vec<invoices::Line>> {
+    lines.iter().enumerate().map(|(i, l)| draft_line(l, i, vat)).collect()
+}
+
+fn draft_line(l: &Value, i: usize, vat: bool) -> AppResult<invoices::Line> {
+    let num = |key: &str| tool_decimal(l, key, &format!("lines.{i}.{key}"));
+    Ok(invoices::Line {
         description: s(l, "description").unwrap_or_default(),
         item_type: s(l, "item_type").unwrap_or_else(|| "S".into()),
         hs_code: s(l, "hs_code"),
-        quantity: s(l, "quantity").and_then(|q| q.parse().ok()).unwrap_or(Decimal::ONE),
+        quantity: num("quantity")?.unwrap_or(Decimal::ONE),
         unit_code: s(l, "unit_code").unwrap_or_else(|| "C62".into()),
-        unit_price: s(l, "unit_price").and_then(|q| q.replace(',', "").parse().ok()).unwrap_or_default(),
-        discount_percent: s(l, "discount_percent").and_then(|q| q.parse().ok()),
-        purchase_price: s(l, "purchase_price").and_then(|q| q.replace(',', "").parse().ok()),
+        unit_price: num("unit_price")?.unwrap_or_default(),
+        discount_percent: num("discount_percent")?,
+        purchase_price: num("purchase_price")?,
         tax_category: s(l, "tax_category").unwrap_or_else(|| if vat { "S".into() } else { "O".into() }),
         account: s(l, "account"),
         dims: crate::dimensions::from_json(&l["dims"]),
         ..Default::default()
-    }
+    })
 }
 
 /// Overlays `changes` on `base`: objects merge key by key, anything else replaces.
@@ -656,6 +661,11 @@ fn s(input: &Value, key: &str) -> Option<String> {
 
 /// A tool may supply a grouped amount. Commas only separate whole thousands.
 pub(crate) fn payment_amount(raw: &str) -> Option<Decimal> {
+    grouped_decimal(raw).filter(|n| n.normalize().scale() <= 2)
+}
+
+/// A non-negative number with an optional fraction, its whole part optionally grouped in thousands by commas.
+fn grouped_decimal(raw: &str) -> Option<Decimal> {
     let text = raw.trim();
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     if whole.is_empty()
@@ -671,7 +681,20 @@ pub(crate) fn payment_amount(raw: &str) -> Option<Decimal> {
             return None;
         }
     }
-    Decimal::from_str_exact(&text.replace(',', "")).ok().filter(|n| n.normalize().scale() <= 2)
+    Decimal::from_str_exact(&text.replace(',', "")).ok()
+}
+
+/// A number a tool sent, for `field`: left out (or blank) is `None`, anything else must be a number. "3 seats",
+/// "AED 1,200" or "10%" is refused, never read as the default (a wrong taxable amount on an invoice is wrong VAT).
+pub(crate) fn tool_decimal(input: &Value, key: &str, field: &str) -> AppResult<Option<Decimal>> {
+    let raw = match &input[key] {
+        Value::Null => return Ok(None),
+        Value::String(x) if x.trim().is_empty() => return Ok(None),
+        Value::String(x) => x.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    grouped_decimal(&raw).map(Some).ok_or_else(|| AppError::field(field, "invalid_decimal"))
 }
 
 /// Only omission requests the default. A present null, empty string or invalid number is an error.
@@ -751,7 +774,7 @@ async fn credit_note_tool(
     let lines = match input["lines"].as_array().filter(|l| !l.is_empty()) {
         Some(lines) => {
             let vat = ctx.profile(&st.db).await?.vat_registered;
-            Some(lines.iter().map(|l| draft_line(l, vat)).collect())
+            Some(draft_lines(lines, vat)?)
         }
         None => None,
     };
@@ -878,7 +901,7 @@ pub(crate) async fn call(
             "create_invoice_draft" => {
                 stringify_numbers(&mut input);
                 let vat = ctx.profile(&st.db).await?.vat_registered;
-                let mut invoice = invoice_draft(&input, vat, &today);
+                let mut invoice = invoice_draft(&input, vat, &today)?;
                 Box::pin(invoices::sales_fields(st, ctx, None, &mut invoice)).await?;
                 let self_billed = invoice.kind == "self_billed";
                 let (inv, customer) = Box::pin(invoices::insert_draft(st, ctx, invoice, true, creation)).await?;
@@ -985,7 +1008,7 @@ pub(crate) async fn call(
                 let mut draft: InvoiceInput = patched(&inv.doc.input, &changes)?;
                 if let Some(Value::Array(lines)) = lines {
                     let vat = ctx.profile(&st.db).await?.vat_registered;
-                    draft.lines = lines.iter().map(|l| draft_line(l, vat)).collect();
+                    draft.lines = draft_lines(&lines, vat)?;
                 }
                 // Saved against the version the changes were made to: an edit since is not overwritten (409).
                 let edit = invoices::DraftEdit { input: draft, updated_at: Some(rfc3339(inv.updated_at)) };
@@ -1901,11 +1924,43 @@ mod tests {
     #[test]
     fn sales_channel_drafts_keep_the_delivery_emirate() {
         let doc =
-            super::invoice_draft(&serde_json::json!({"ecommerce":true,"delivery_emirate":"SHJ"}), true, "2026-03-15");
+            super::invoice_draft(&serde_json::json!({"ecommerce":true,"delivery_emirate":"SHJ"}), true, "2026-03-15")
+                .unwrap();
         assert!(doc.flag(crate::pint_ae::FLAG_ECOMMERCE));
         let destination = serde_json::to_value(doc.delivery).unwrap();
         assert_eq!(destination["emirate"], "SHJ");
         assert!(destination["address"].is_null());
+    }
+
+    #[test]
+    fn malformed_line_amounts_are_refused_not_defaulted() {
+        use serde_json::json;
+        let draft = |line: serde_json::Value| super::invoice_draft(&json!({ "lines": [line] }), true, "2026-03-15");
+        let code = |r: AppResult<InvoiceInput>, field: &str| match r {
+            Err(AppError::Validation(f)) => f.into_iter().find(|(k, _)| k == field).map(|(_, c)| c),
+            _ => None,
+        };
+        let refused = |line: serde_json::Value, field: &str| {
+            assert_eq!(code(draft(line.clone()), field), Some("invalid_decimal"), "{line}");
+        };
+        refused(json!({ "description": "Seats", "quantity": "3 seats", "unit_price": "100" }), "lines.0.quantity");
+        refused(json!({ "description": "Seats", "unit_price": "AED 1,200" }), "lines.0.unit_price");
+        refused(json!({ "description": "Seats", "unit_price": "1,5" }), "lines.0.unit_price");
+        refused(
+            json!({ "description": "Seats", "unit_price": "100", "discount_percent": "10%" }),
+            "lines.0.discount_percent",
+        );
+        refused(json!({ "description": "Car", "unit_price": "100", "purchase_price": "-5" }), "lines.0.purchase_price");
+        refused(json!({ "description": "Seats", "unit_price": true }), "lines.0.unit_price");
+        let rate = super::invoice_draft(&json!({ "currency": "USD", "exchange_rate": "3.67 AED" }), true, "2026-03-15");
+        assert_eq!(code(rate, "exchange_rate"), Some("invalid_decimal"));
+        // Grouped thousands, numbers and left-out values are fine; only omission takes the default.
+        let ok =
+            draft(json!({ "description": "Seats", "quantity": 3, "unit_price": "1,200.50", "discount_percent": "" }))
+                .unwrap();
+        let l = &ok.lines[0];
+        assert_eq!((l.quantity, l.unit_price, l.discount_percent), (Decimal::from(3), Decimal::new(120050, 2), None));
+        assert_eq!(draft(json!({ "description": "Seats" })).unwrap().lines[0].quantity, Decimal::ONE);
     }
 
     #[test]

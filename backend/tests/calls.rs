@@ -51,7 +51,8 @@ fn text(v: Value) -> WsMsg {
 }
 
 /// The OpenAI Realtime side. The goal in the instructions picks the scenario: a full conversation with
-/// tools, `[barge-in]` (the caller talks over the assistant) or `[silent]` (nothing happens).
+/// tools, `[barge-in]` (the caller talks over the assistant), `[pay-link]` (the caller asks for a payment link)
+/// or `[silent]` (nothing happens).
 async fn openai(mut ws: WebSocket, seen: Seen) {
     let (mut scenario, mut started) = ("full", false);
     let delta = |audio: &str| json!({ "type": "response.output_audio.delta", "delta": audio });
@@ -72,6 +73,8 @@ async fn openai(mut ws: WebSocket, seen: Seen) {
                     "barge-in"
                 } else if rules.contains("[silent]") {
                     "silent"
+                } else if rules.contains("[pay-link]") {
+                    "pay-link"
                 } else {
                     "full"
                 };
@@ -85,6 +88,11 @@ async fn openai(mut ws: WebSocket, seen: Seen) {
                         json!({ "type": "conversation.item.input_audio_transcription.completed", "transcript": "How much do I owe?" }),
                         json!({ "type": "response.created" }),
                         call("get_account", "c1", json!({})),
+                    ]),
+                    "pay-link" => out.extend([
+                        json!({ "type": "conversation.item.input_audio_transcription.completed", "transcript": "Email me the link" }),
+                        json!({ "type": "response.created" }),
+                        call("send_payment_link", "p1", json!({ "invoice": "INV-00001" })),
                     ]),
                     "barge-in" => out.extend([
                         json!({ "type": "response.created" }),
@@ -106,6 +114,9 @@ async fn openai(mut ws: WebSocket, seen: Seen) {
                 ]),
                 Some("c2") => out.push(call("log_outcome", "c3", json!({ "outcome": "promise_to_pay" }))),
                 Some("c3") => out.extend([said("Thank you, goodbye."), json!({ "type": "response.done" }), delta(END)]),
+                Some("p1") => {
+                    out.extend([said("I could not send it."), json!({ "type": "response.done" }), delta(END)])
+                }
                 _ => {}
             },
             "response.cancel" => out.extend([json!({ "type": "response.done" }), delta(END)]),
@@ -698,6 +709,59 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
         )
         .await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("realtime_unsupported")));
+}
+
+/// An accountant whose sales access is `sales` (CRM stays full).
+async fn sales_member(s: &mut Setup, sales: &str) -> Browser {
+    let mut b = member(&s.app, &mut s.ceo, &s.base, &s.inbox, "accountant").await;
+    let id = b.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+    s.ceo.ok("PUT", &format!("{}/members/{id}/access", s.base), Some(json!({ "access": { "sales": sales } }))).await;
+    b
+}
+
+/// Calls read the customer's open invoices and send payment links for them: a member restricted in sales neither
+/// calls nor reads a call, and one who only views sales gets no payment link from the assistant.
+#[tokio::test]
+async fn calls_and_campaigns_need_the_sales_area() {
+    let Some(mut s) = setup(|c| c.calls.twilio = None).await else { return };
+    let (base, customer) = (s.base.clone(), s.customer.clone());
+    let goal = json!({ "customer_id": customer, "goal": "[pay-link] Send the payment link" });
+    let test = s.ceo.ok("POST", &format!("{base}/calls/test"), Some(goal.clone())).await;
+    let owners = test["id"].as_str().unwrap().to_string();
+
+    let mut crm_only = sales_member(&mut s, "none").await;
+    for (method, path, body) in [
+        ("POST", format!("{base}/calls/test"), Some(goal.clone())),
+        ("POST", format!("{base}/calls"), Some(json!({ "customer_id": customer, "goal": "Hi", "phone": PHONE }))),
+        ("GET", format!("{base}/calls?customer_id={customer}"), None),
+        ("GET", format!("{base}/calls/{owners}"), None),
+        ("GET", format!("{base}/outreach/campaigns"), None),
+        ("POST", format!("{base}/outreach/campaigns"), Some(json!({ "name": "Overdue", "goal": "collect_overdue" }))),
+        ("GET", format!("{base}/outreach/approvals"), None),
+    ] {
+        let (status, err) = crm_only.call(method, &path, body).await;
+        assert_eq!(
+            (status, err["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("area_restricted")),
+            "{method} {path}"
+        );
+    }
+    // The do-not-call list holds no sales records.
+    crm_only.ok("GET", &format!("{base}/do-not-call"), None).await;
+
+    // A view of sales: the assistant reads the account but makes no payment link.
+    let mut viewer = sales_member(&mut s, "view").await;
+    let test = viewer.ok("POST", &format!("{base}/calls/test"), Some(goal)).await;
+    let id: Uuid = test["id"].as_str().unwrap().parse().unwrap();
+    phone_line(s.addr, test["stream"].as_str().unwrap(), test["token"].as_str().unwrap(), true).await;
+    wait_ended(&s.db, id).await;
+    let model = take(&s.fakes.model);
+    let output = model
+        .iter()
+        .find(|v| v["item"]["type"] == "function_call_output" && v["item"]["call_id"] == "p1")
+        .unwrap_or_else(|| panic!("no tool output: {model:?}"));
+    let output: Value = serde_json::from_str(output["item"]["output"].as_str().unwrap()).unwrap();
+    assert!(output["error"].as_str().unwrap().contains("restricted"), "{output}");
 }
 
 #[tokio::test]

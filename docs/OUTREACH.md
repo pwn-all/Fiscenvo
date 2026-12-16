@@ -40,7 +40,8 @@ busy, voicemail, failed) the sequence goes on as scheduled.
 
 **Drafting.** The model gets only facts: the customer's name, their open invoices (number, dates,
 amount due, overdue or not, and an online payment link when Stripe is set up — in a collection
-campaign it is created for the invoice if needed), their last invoice date and today's date. Internal notes never reach it. It must
+campaign it is created for the invoice if needed and if the person who switched the assistant on has full sales
+access; without any sales access there are no invoices), their last invoice date and today's date. Internal notes never reach it. It must
 not invent anything. The AI disclosure and the opt-out line are appended by code, in English and
 Arabic, to every email, whatever the model or a person wrote.
 
@@ -134,7 +135,8 @@ the same model as the messenger assistant ([MESSENGERS.md](MESSENGERS.md)):
   `AGENT_KEY` alone opens nothing.
 - **Re-checked every time.** Each round re-opens the context: the grant exists under the current
   `AGENT_KEY` (fingerprint), the person who switched it on is still a member, AI and the assistant are
-  still on. The assistant acts with that person's role, capped at accountant. Agent tokens are never
+  still on. The assistant acts with that person's role, capped at accountant, and access per area. The outreach
+  routes need a view of sales: campaigns quote invoices and amounts due. Agent tokens are never
   accepted over HTTP (bearer tokens must be kind `api`), and the outreach routes take signed-in people
   only.
 - **Switching off** deletes the token and its sealed key and rotates the company key, so a copy of the

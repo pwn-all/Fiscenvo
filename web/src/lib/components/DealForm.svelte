@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { del, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { app, canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { CURRENCIES } from '#lib/types.ts';
@@ -158,12 +158,12 @@
 	</fieldset>
 
 	{#if deal}
-		{#if canWrite() && deal.customer_id && deal.stage_kind === 'open'}
+		{#if canWrite() && level('sales') !== 'none' && deal.customer_id && deal.stage_kind === 'open'}
 			<div class="row">
 				<a class="btn sm" href="/c/{cid}/customers/{deal.customer_id}?tab=calls&goal={encodeURIComponent(deal.title)}"><Icon name="phone" size={16} />{t('call.from_deal')}</a>
 			</div>
 		{/if}
-		{#if deal.stage_kind === 'won' && canWrite() && deal.customer_id}
+		{#if deal.stage_kind === 'won' && canWrite() && canWrite('sales') && deal.customer_id}
 			<section class="won stack tight">
 				{#if edited}
 					<p class="small" role="status" dir="auto">{t('crm.save_first')}</p>

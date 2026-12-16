@@ -30,6 +30,7 @@ use time::OffsetDateTime;
 use tokio_tungstenite::tungstenite;
 use uuid::Uuid;
 
+use crate::access::Area;
 use crate::ai::{self, AiSettings, Part};
 use crate::auth::Auth;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
@@ -1297,6 +1298,8 @@ async fn call_tool(
     let s = |k: &str| args[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
     match name {
         "get_account" => {
+            // The member who placed the call may have lost sight of the sales area since.
+            ctx.need(Area::Sales, false)?;
             let today = invoices::today();
             let open: Vec<Value> = open_invoices(st, ctx, live.customer)
                 .await?
@@ -1366,6 +1369,8 @@ async fn call_tool(
             Ok(json!({ "recorded": { "amount": amount, "date": date } }))
         }
         "send_payment_link" => {
+            // A payment link is a change to the invoice: as `payments/link`, it needs full sales access.
+            ctx.need(Area::Sales, true)?;
             let wanted = s("invoice").unwrap_or_default();
             let inv = invoices::load_all(st, ctx)
                 .await?

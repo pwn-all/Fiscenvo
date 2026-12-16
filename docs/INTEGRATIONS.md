@@ -120,6 +120,11 @@ Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
   Supply a decimal such as `"100.00"` for a partial application. Both this and `record_payment`
   reject null, blank or malformed amounts, currency labels and fractions smaller than one fil.
   A comma can group thousands, as in `"1,000.50"`.
+- Document lines (`create_invoice_draft`, `update_invoice_draft`, `create_credit_note_draft`, `create_quote`,
+  `create_recurring_invoice`, `create_sales_order`) take `quantity`, `unit_price`, `discount_percent`,
+  `purchase_price` and the document's `exchange_rate` as plain numbers (commas only group thousands). A value
+  left out takes its default (one unit, no discount); any other text, such as `"3 seats"`, `"AED 1,200"` or
+  `"10%"`, is refused with `validation_failed` and `lines.N.<field>: invalid_decimal`, and nothing is made.
 - A JSON-RPC batch holds at most 20 messages (more: `-32600`), and every `tools/call`, `list_companies`
   included, counts against the connection's 120 calls a minute.
 

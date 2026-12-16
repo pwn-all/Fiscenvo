@@ -36,7 +36,9 @@
 		busy = true;
 		error = '';
 		try {
-			await authenticate('/api/auth/register', { name: name.trim(), email: email.trim(), password });
+			// On a local install, everyone after its first account signs up with their invitation.
+			const invitation = sessionStorage.getItem('invite_token') || undefined;
+			await authenticate('/api/auth/register', { name: name.trim(), email: email.trim(), password, invitation });
 			await afterAuth('/onboarding');
 		} catch (err) {
 			error = errorText(err);

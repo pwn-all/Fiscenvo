@@ -262,7 +262,8 @@ async fn put_settings(
     // Stripe on demand needs the pay page to open the company without a member: a grant under PLUGIN_KEY,
     // made by an owner or admin in a session of their own (an API token leaves it as it is).
     let wants = current.provider == "stripe" && st.cfg.plugins.key.is_some();
-    let mut tx = ctx.begin(&st.db).await?;
+    // Exclusive: this may rotate the key, and upgrading `begin`'s shared lock to `team::rotate`'s would deadlock.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     sqlx::query("UPDATE companies SET payments_enc = $2 WHERE id = $1")
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, "companies-payments", ctx.id, &current))

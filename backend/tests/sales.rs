@@ -2119,3 +2119,79 @@ async fn a_pending_plan_change_moves_the_forecast_of_its_first_run() {
     assert!(runs.len() >= 2, "{f}");
     assert_eq!((runs[0].1, runs[1].1), (first, Decimal::new(157500, 2)), "{runs:?}");
 }
+
+/// An assistant or MCP client sends line amounts as text: "3 seats", "AED 1,200" or "10%" is refused with the
+/// field, never read as one unit, a zero price or no discount, and nothing is made.
+#[tokio::test]
+async fn tool_line_amounts_that_are_not_numbers_are_refused() {
+    let Some(mut co) = support::Co::start("Aisha", support::profile("Tools LLC", "أدوات", "100123456700003")).await
+    else {
+        return;
+    };
+    let cust = co.owner.post(&co.p("customers"), json!({"kind":"individual","name":"Omar","address":{"street":"SZR","city":"Dubai","country":"AE","emirate":"DXB"}})).await;
+    co.owner.put(&co.p("ai/enabled"), json!({ "enabled": true, "consent": true })).await;
+    let token = co.owner.post(&co.p("tokens"), json!({ "name": "Agent", "scope": "full", "expires_days": 30 })).await;
+    let token = token["token"].as_str().unwrap().to_string();
+    let app = co.app.clone();
+    let call = |tool: &'static str, args: Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let rpc = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", common::random_ip())
+                .body(axum::body::Body::from(rpc.to_string()))
+                .unwrap();
+            let res = tower::ServiceExt::oneshot(app, req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+    };
+    let line = |k: &str, v: &str| {
+        let mut l = json!({ "description": "Seats", "quantity": "3", "unit_price": "1200" });
+        l[k] = json!(v);
+        l
+    };
+    let (cid, db): (uuid::Uuid, _) = (co.cid.parse().unwrap(), co.db.clone());
+    let count = |table: &'static str| {
+        let db = db.clone();
+        async move {
+            let sql = format!("SELECT count(*) FROM {table} WHERE company_id = $1");
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(cid).fetch_one(&db).await.unwrap()
+        }
+    };
+    for (tool, extra) in [
+        (
+            "create_recurring_invoice",
+            json!({ "frequency": "monthly", "start_date": today().to_string(), "auto_issue": true }),
+        ),
+        ("create_quote", json!({})),
+        ("create_invoice_draft", json!({})),
+    ] {
+        for (key, value) in [("quantity", "3 seats"), ("unit_price", "AED 1,200"), ("discount_percent", "10%")] {
+            let mut args = json!({ "customer_id": cust["id"], "lines": [line(key, value)] });
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let r = call(tool, args).await;
+            assert_eq!(r["isError"], true, "{tool} {key}: {r}");
+            let field = format!("lines.0.{key}");
+            assert_eq!(r["structuredContent"]["fields"][&field], "invalid_decimal", "{tool}: {r}");
+        }
+    }
+    let r = call("create_quote", json!({ "customer_id": cust["id"], "currency": "USD", "exchange_rate": "3.67 AED", "lines": [line("quantity", "3")] })).await;
+    assert_eq!(r["structuredContent"]["fields"]["exchange_rate"], "invalid_decimal", "{r}");
+    assert_eq!(
+        (count("recurring").await, count("quotes").await, count("invoices").await),
+        (0, 0, 0),
+        "nothing was made"
+    );
+    // A grouped amount is a number: three seats at AED 1,200.50.
+    let r = call("create_quote", json!({ "customer_id": cust["id"], "lines": [line("unit_price", "1,200.50")] })).await;
+    assert_eq!(r["isError"], false, "{r}");
+    let quote =
+        co.owner.get(&co.p(&format!("quotes/{}", r["structuredContent"]["created"]["id"].as_str().unwrap()))).await;
+    assert_eq!(quote["totals"]["tax_exclusive"], "3601.50", "{quote}");
+}

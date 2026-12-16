@@ -16,8 +16,9 @@ the customer, so you can try a goal before anyone's phone rings.
 
 ## How a call runs
 
-1. A member (owner, admin or accountant) opens a customer → **Calls**, writes the goal and presses
-   **Call now**. A deal has a **Call the customer** link that opens the same form with the deal as goal.
+1. A member (owner, admin or accountant) with a view of sales opens a customer → **Calls**, writes the goal and
+   presses **Call now**. Calls read the customer's invoices, so every `calls` route needs a view of sales
+   (`403 area_restricted`, [SECURITY-MODEL.md](SECURITY-MODEL.md#access-per-area)); the do-not-call list does not. A deal has a **Call the customer** link that opens the same form with the deal as goal.
 2. The server checks the rules (number in E.164, calling hours, the customer's contact restrictions,
    do-not-call list, attempts), creates a **call token** (below) and asks Twilio to dial the number. The
    rules are checked and the call recorded under a lock per number, so two requests at once (a campaign
@@ -223,7 +224,7 @@ Tools (reads and safe writes only; nothing irreversible or critical):
 | `log_outcome` | Records the outcome (`reached`, `promise_to_pay`, `paid`, `dispute`, `callback`, `wrong_person`, `not_interested`, `opt_out`, `voicemail`, `other`) and a note. |
 | `schedule_follow_up` | A CRM task for a colleague, with a date. |
 | `record_promise_to_pay` | A "call" note and a task to check the payment on the promised date. |
-| `send_payment_link` | Creates the invoice's online payment link and emails it to the customer's address on file. |
+| `send_payment_link` | Creates the invoice's online payment link and emails it to the customer's address on file. Refused unless the member who placed the call has full sales access. |
 | `mark_do_not_call` | Adds the number to the company's do-not-call list. |
 
 The assistant cannot issue, cancel or delete documents, record payments, change settings or reach other

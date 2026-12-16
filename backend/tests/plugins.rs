@@ -1984,6 +1984,38 @@ async fn background_work_kill_switch_and_uninstall() {
     assert!(w.audit_has("plugin.killed").await && w.audit_has("plugin.uninstalled").await);
 }
 
+/// Uninstalling a plugin with a background grant rotates the key. Two uninstalls at once (a double click) both
+/// start while the grant's token is held: one removes the plugin, the other is told to reload, and neither deadlocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_uninstalls_at_once_do_not_deadlock() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let id = w.install(&probe("1.0.0", &["jobs.background"]), PROBE, &TRUSTED, &["ui.extend", "jobs.background"]).await;
+    let mut hold = w.db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    sqlx::query("SELECT 1 FROM api_tokens WHERE id IN (SELECT token_id FROM plugin_grants WHERE install_id = $1::uuid) FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let uninstall = || {
+        let (mut owner, path) = (w.owner.clone(), format!("{}/plugins/{id}", w.base));
+        tokio::spawn(async move { owner.call("DELETE", &path, None).await })
+    };
+    let (a, b) = (uninstall(), uninstall());
+    common::wait_behind(&w.db, holder, 2).await;
+    hold.commit().await.unwrap();
+    let (a, b) = (a.await.unwrap(), b.await.unwrap());
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::CONFLICT], "{a:?} {b:?}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM plugin_installs WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hello_example_runs() {
     let Some(mut w) = world(|_| {}).await else { return };

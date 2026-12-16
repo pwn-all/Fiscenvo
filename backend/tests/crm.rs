@@ -100,6 +100,86 @@ async fn deal_rate_requires_the_saved_currency_and_revision() {
     co.owner.fails(StatusCode::CONFLICT, "POST", &path, Some(req)).await;
 }
 
+/// A deal's quote or invoice is a sales document: a member whose sales access is none or view, even with full CRM
+/// access, makes neither.
+#[tokio::test]
+async fn deal_documents_need_full_sales_access() {
+    let Some(mut co) = support::Co::start("Aisha", support::profile("Pipeline LLC", "خط", "100123456700003")).await
+    else {
+        return;
+    };
+    let cust = co.owner.post(&co.p("customers"), json!({"kind":"individual","name":"Omar","address":{"street":"SZR","city":"Dubai","country":"AE","emirate":"DXB"}})).await;
+    let d = co.owner.post(&co.p("crm/deals"), json!({"title":"Design","customer_id":cust["id"],"value":"500"})).await;
+    let path = co.p(&format!("crm/deals/{}/document", support::id(&d)));
+    let (cid, db): (uuid::Uuid, _) = (co.cid.parse().unwrap(), co.db.clone());
+    let count = |table: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} WHERE company_id = $1"
+            )))
+            .bind(cid)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    for (name, sales) in [("Noor", "none"), ("Vee", "view")] {
+        let mut crm_only = co.member(name, "accountant", Some(json!({ "sales": sales }))).await;
+        for kind in ["quote", "invoice"] {
+            let body = json!({"kind": kind, "currency": "AED", "updated_at": d["updated_at"]});
+            let err = crm_only.fails(StatusCode::FORBIDDEN, "POST", &path, Some(body)).await;
+            assert_eq!(err["error"], "area_restricted", "sales {sales}, {kind}");
+        }
+    }
+    assert_eq!((count("quotes").await, count("invoices").await), (0, 0), "nothing was made");
+    let made = co.owner.post(&path, json!({"kind":"quote","currency":"AED","updated_at":d["updated_at"]})).await;
+    assert_eq!(made["document"]["kind"], "quote");
+}
+
+/// A company that is not registered for VAT charges none on a deal's quote or invoice (Decree-Law Art. 65); a
+/// registered one charges the standard rate.
+#[tokio::test]
+async fn deal_documents_follow_the_vat_registration() {
+    let mut profile = support::profile("Small Studio LLC", "استوديو", "100123456700003");
+    profile["vat_registered"] = json!(false);
+    profile.as_object_mut().unwrap().remove("trn");
+    let Some(mut co) = support::Co::start("Aisha", profile).await else { return };
+    let cust = co.owner.post(&co.p("customers"), json!({"kind":"individual","name":"Omar","address":{"street":"SZR","city":"Dubai","country":"AE","emirate":"DXB"}})).await;
+    let d = co.owner.post(&co.p("crm/deals"), json!({"title":"Design","customer_id":cust["id"],"value":"10000"})).await;
+    let path = co.p(&format!("crm/deals/{}/document", support::id(&d)));
+    let q = co.owner.post(&path, json!({"kind":"quote","currency":"AED","updated_at":d["updated_at"]})).await;
+    let quote = co.owner.get(&co.p(&format!("quotes/{}", support::id(&q["document"])))).await;
+    assert_eq!(quote["lines"][0]["tax_category"], "O", "{quote}");
+    assert_eq!(
+        (quote["totals"]["tax_total"].as_str(), quote["totals"]["tax_inclusive"].as_str()),
+        (Some("0.00"), Some("10000.00"))
+    );
+    let d = co.owner.get(&co.p(&format!("crm/deals/{}", support::id(&d)))).await;
+    let i = co.owner.post(&path, json!({"kind":"invoice","currency":"AED","updated_at":d["updated_at"]})).await;
+    let inv = co.owner.get(&co.p(&format!("invoices/{}", support::id(&i["document"])))).await;
+    assert_eq!(
+        (inv["lines"][0]["tax_category"].as_str(), inv["totals"]["tax_inclusive"].as_str()),
+        (Some("O"), Some("10000.00"))
+    );
+
+    let Some(mut vat) =
+        support::Co::start("Aisha", support::profile("Big Studio LLC", "استوديو", "100123456700003")).await
+    else {
+        return;
+    };
+    let cust = vat.owner.post(&vat.p("customers"), json!({"kind":"individual","name":"Omar","address":{"street":"SZR","city":"Dubai","country":"AE","emirate":"DXB"}})).await;
+    let d =
+        vat.owner.post(&vat.p("crm/deals"), json!({"title":"Design","customer_id":cust["id"],"value":"10000"})).await;
+    let path = vat.p(&format!("crm/deals/{}/document", support::id(&d)));
+    let q = vat.owner.post(&path, json!({"kind":"quote","currency":"AED","updated_at":d["updated_at"]})).await;
+    let quote = vat.owner.get(&vat.p(&format!("quotes/{}", support::id(&q["document"])))).await;
+    assert_eq!(
+        (quote["lines"][0]["tax_category"].as_str(), quote["totals"]["tax_inclusive"].as_str()),
+        (Some("S"), Some("10500.00"))
+    );
+}
+
 #[tokio::test]
 async fn pipeline_notes_tasks_and_roles() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {

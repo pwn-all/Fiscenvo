@@ -207,7 +207,11 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   the `deliver_sales_order` and `list_deliveries_to_invoice` tools, the bell's deliveries to invoice (never
   shown to a cashier or an employee), the values endpoint of a note's custom fields and automation notices
   about notes (a payment batch's: the bank). Landed costs (`stock/landed-costs`: they list purchases and move
-  their cost into stock) need inventory and a view of purchases. Without the
+  their cost into stock) need inventory and a view of purchases. CRM reaches into sales only with sales access:
+  a deal's quote or invoice (`crm/deals/:id/document`) and customers created by a CRM import need full sales;
+  AI calls and outreach campaigns (`calls`, `outreach`: they read a customer's open invoices aloud or into drafts)
+  need a view of sales, and the payment links they send need full sales (otherwise the call's assistant is
+  refused and a campaign's drafts carry none). Without the
   team area the member list (`GET members`, for pickers) gives names only.
   Restricted members receive no management packs, and their visits do not run the company's automation,
   except an admin whose only restrictions are payroll, people or attendance (automation touches none of them).
@@ -324,13 +328,16 @@ data or keys.
 - **Email codes** are random 6-digit numbers, stored as a SHA-256 hash bound to the user and purpose,
   valid for 10 minutes and 5 attempts; at most 5 are sent per account per hour. Without SMTP, the
   steps that need one return `email_code_unavailable`: an administrator must configure email; there is
-  no single-factor fallback.
+  no single-factor fallback. The one exception is local mode on its own computer (a loopback request with no
+  proxy in front, [OPERATIONS.md](OPERATIONS.md#who-can-open-it)), where being at the computer is the second
+  proof, as it is for the data folder.
 - **Removing factors.** The last factor cannot be removed (`422 last_factor`): disabling TOTP needs a
   passkey, removing the last passkey needs TOTP. Both lock the user row, so two parallel removals cannot
   both pass the check.
 - **Audit.** `user.login` (with `method` and `mfa`), `user.totp_enabled`, `user.totp_disabled`,
-  `user.passkey_added`, `user.passkey_removed`, `user.email_code_sent`, `user.email_code_failed`,
-  `user.recovered`, `user.recover_failed`.
+  `user.totp_failed` (a right password with a wrong authenticator code: the password is known, so the user is
+  emailed and sees it in Settings → Security), `user.passkey_added`, `user.passkey_removed`,
+  `user.email_code_sent`, `user.email_code_failed`, `user.recovered`, `user.recover_failed`.
 
 ## Passwords
 

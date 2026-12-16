@@ -69,6 +69,9 @@ async fn full_business_and_security_flow() {
     let unsigned = ceo.request("GET", "/api/me", "", false);
     assert_eq!(ceo.send(unsigned).await.0, StatusCode::UNAUTHORIZED);
     ceo.ok("GET", "/api/me", None).await;
+    // A query as browsers send it (`'` percent-encoded), signed as sent: the session stays.
+    ceo.ok("GET", "/api/me?q=D%27Souza%20(Dubai)", None).await;
+    ceo.ok("GET", "/api/me", None).await;
 
     // --- Company creation with validation ------------------------------------------------------
     let mut bad = company_profile();
@@ -364,6 +367,21 @@ async fn full_business_and_security_flow() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("totp_required")));
     let (status, err) = device.login(&owner_email, "a brand new passphrase", Some(&code)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("invalid_totp")));
+    // A right password with a wrong code: whoever it is knows the password, so it is audited and the user alerted.
+    let (status, _) = device.login(&owner_email, "a brand new passphrase", Some("000000")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log a JOIN users u ON u.id = a.user_id \
+         WHERE u.email = $1 AND a.action = 'user.totp_failed'",
+    )
+    .bind(&owner_email)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(failed, 2, "both wrong codes");
+    assert_eq!(fiscenvo::alerts::find("user.totp_failed").map(|a| a.to), Some(fiscenvo::alerts::To::User));
+    let events = recovered.ok("GET", "/api/auth/security-events", None).await;
+    assert!(events.as_array().unwrap().iter().any(|e| e["action"] == "user.totp_failed"), "{events}");
 
     // --- Audit trail -----------------------------------------------------------------------------
     let log = recovered.ok("GET", &format!("{base}/audit"), None).await;

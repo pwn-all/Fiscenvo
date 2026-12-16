@@ -836,6 +836,8 @@ async fn deal_document(
     Input(req): Input<DocumentIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
+    // The quote or invoice is a sales document: a member without full sales access makes neither.
+    ctx.need(Area::Sales, true)?;
     let deal = load_deal(&st, &ctx, id).await?;
     let d = &deal.data;
     // The document is priced from the saved deal: a rate for an unsaved (or since changed) currency misvalues it.
@@ -851,6 +853,8 @@ async fn deal_document(
         return Err(AppError::field("exchange_rate", "invalid"));
     }
     let customer = d.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
+    // A person not registered for VAT charges none (Decree-Law Art. 65; Executive Regulation Art. 59).
+    let vat = ctx.profile(&st.db).await?.vat_registered;
     let today = invoices::today();
     let input = InvoiceInput {
         customer_id: Some(customer),
@@ -864,7 +868,7 @@ async fn deal_document(
             quantity: Decimal::ONE,
             unit_code: "C62".into(),
             unit_price: d.value,
-            tax_category: "S".into(),
+            tax_category: if vat { "S" } else { "O" }.into(),
             ..Default::default()
         }],
         ..Default::default()

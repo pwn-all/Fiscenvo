@@ -643,6 +643,8 @@ struct RegisterIn {
     name: String,
     email: String,
     password: String,
+    /// An invitation token for this email: on a local install, how everyone after its first account signs up.
+    invitation: Option<String>,
     #[serde(flatten)]
     device: DeviceIn,
 }
@@ -658,6 +660,18 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     password_rules(&mut e, "password", &req.password, &email);
     let device_key = req.device.check(&mut e);
     e.finish()?;
+    // A local install keeps one business's books, and may be open to the network or the internet: after its first
+    // account, only someone invited to one of its companies signs up (docs/OPERATIONS.md "Local mode").
+    if st.cfg.local.is_some() {
+        let first: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&st.db).await?;
+        if !first && !crate::team::invited(&st, req.invitation.as_deref(), &email).await {
+            return Err(AppError::new(
+                StatusCode::FORBIDDEN,
+                "invitation_required",
+                "New accounts here need an invitation: ask the owner to invite you from Team, then open the invitation link",
+            ));
+        }
+    }
 
     let salt: [u8; 16] = crypto::random_bytes();
     let keys = derive_keys(&st, &req.password, &salt, st.cfg.kdf).await?;
@@ -797,7 +811,13 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
             return Err(AppError::new(StatusCode::UNAUTHORIZED, "totp_required", "Enter your authenticator code"));
         };
         let totp_secret = crypto::decrypt(&keys.kek, &totp_aad(user.id), totp_enc)?;
-        check_totp(&st, user.id, &totp_secret, code, user.totp_last_step).await?;
+        if let Err(e) = check_totp(&st, user.id, &totp_secret, code, user.totp_last_step).await {
+            // The password was right, so whoever this is knows it: the user is told (alerts.rs).
+            if matches!(e, AppError::Api { .. }) {
+                audit(&st.db, None, Some(user.id), "user.totp_failed", json!({}), &meta.ip).await;
+            }
+            return Err(e);
+        }
         true
     } else if crate::passkeys::count(&st, user.id).await? > 0 {
         // The passkey is the second factor; a password alone never opens a full session.
@@ -1356,6 +1376,14 @@ async fn email_code(
     ip: &str,
 ) -> AppResult<()> {
     if st.mailer.is_none() {
+        // A local install without email, used on its own computer: being at that computer is the second proof, as
+        // it is for the data folder. Behind the owner's proxy every request comes from this computer, so never then.
+        let here = st.cfg.local.is_some()
+            && !st.cfg.trust_proxy
+            && ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
+        if here {
+            return Ok(());
+        }
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
             "email_code_unavailable",

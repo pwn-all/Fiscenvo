@@ -186,6 +186,10 @@ Fiscenvo shows an invitation link and, when email is configured, emails it to th
 works once and expires after 7 days. The person must sign in (or create an account) with the same email
 address, confirm the address, set up two-step sign-in, and then accept the invitation.
 
+When Fiscenvo runs on your own computer, only the first account is created freely: everyone after it creates
+their account from the invitation link (open the link, then **Create account**). Without one, sign-up says an
+invitation is needed.
+
 **Access until a date.** Fill in **Access until** to give someone access for a time only, for example temporary
 staff: their access ends after that day (UAE time). Leave it empty to keep it until you revoke it.
 
@@ -217,7 +221,8 @@ If you forget your password:
   person.
 - **An owner:** choose **Use a recovery key** instead. Enter the recovery key, a new password and the
   6-digit code Fiscenvo emails to you. Your access to that company is restored at once; other
-  companies wait for **Restore access**.
+  companies wait for **Restore access**. When Fiscenvo runs on your own computer without email, open it on that
+  computer (`http://localhost:<port>`): there no emailed code is asked for.
 
 A reset or recovery removes your passkeys and authenticator app. Set up two-step sign-in again.
 
@@ -343,6 +348,9 @@ Rules:
   restricted member receives no management packs by email, and their visits do not run the company's
   automation (recurring invoices, bank rules).
 - The dashboard needs Sales and Purchases; the FTA Audit File needs Sales, Purchases and Accounting.
+- CRM uses Sales where it touches sales records: making a quote or an invoice from a won deal, and a CRM import
+  that adds customers, need **Full** Sales; AI calls and outreach campaigns read the customer's invoices, so they
+  need at least **View only** Sales, and sending a payment link needs **Full** Sales.
 - The Accounting area shows the books of every area: journals and ledger reports include sales and bank
   postings, and payroll postings for owners, admins (even with Payroll restricted) and members given
   **Totals only**. Restrict Accounting too when an admin must not see those totals.
