@@ -833,6 +833,8 @@ async fn full_backup_round_trip() {
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "the account password confirms the export");
+    // The PINT AE release chosen (docs/E-INVOICING.md "PINT AE versions") comes back with the e-invoicing profile.
+    ceo.ok("PUT", &put("einvoicing/profile"), Some(json!({ "phase": "auto", "pint_rules": "legacy" }))).await;
     let parts = export(&mut ceo, &base, 1).await;
     assert!(parts.len() >= 3, "{} parts", parts.len());
     assert!(
@@ -1050,6 +1052,8 @@ async fn full_backup_round_trip() {
     let copy = copy.as_array().unwrap().iter().find(|i| i["number"] == issued["number"]).unwrap()["id"].clone();
     let restored_xml = bytes(&ceo, &format!("{target}/invoices/{}/xml", copy.as_str().unwrap())).await.1;
     assert_eq!(restored_xml, sent_xml, "the e-invoice handed over comes back byte for byte");
+    let rules = ceo.ok("GET", &format!("{target}/einvoicing/profile"), None).await["profile"]["pint_rules"].clone();
+    assert_eq!(rules, "legacy", "the PINT AE release");
     let (_, logo) = bytes(&ceo, &format!("{target}/logo")).await;
     assert_eq!(logo, bytes(&ceo, &format!("{base}/logo")).await.1, "logo");
     let list = ceo.ok("GET", &format!("{target}/expenses"), None).await;

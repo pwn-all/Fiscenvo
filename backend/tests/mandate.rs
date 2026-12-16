@@ -683,3 +683,83 @@ async fn debit_note_vat_follows_discovery() {
     assert_eq!(f["summary"]["supplies"]["return_vat"], "550.00");
     assert_eq!(f["summary"]["ok"], true);
 }
+
+/// The PINT AE release (docs/E-INVOICING.md "PINT AE versions"): the company's setting decides the release of the next
+/// document issued, which keeps it, so its XML stays as issued after the setting changes. Under the legacy release a
+/// service needs its service accounting code, and the readiness list names the services without one.
+#[tokio::test]
+async fn the_pint_ae_release_follows_the_setting_and_stays_with_the_document() {
+    let Some((db, mut ceo)) = setup("pint").await else { return };
+    let base = company(&mut ceo, "Falcon Trading LLC", 12).await;
+    let cid: uuid::Uuid = base.trim_start_matches("/api/companies/").parse().unwrap();
+    let buyer = customer(&mut ceo, &base, "Oasis", json!({})).await;
+    let profile = format!("{base}/einvoicing/profile");
+    let p = ceo.ok("GET", &profile, None).await;
+    assert_eq!(p["profile"]["pint_rules"], "current");
+    assert_eq!(p["pint_versions"], json!({ "current": "1.0.5", "legacy": "1.0.4" }));
+    let (status, err) = ceo.call("PUT", &profile, Some(json!({ "phase": "auto", "pint_rules": "1.0.3" }))).await;
+    assert_eq!((status, err["fields"]["pint_rules"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+
+    // Half a cent off (50% of 1.15): 1.0.5 states the percentage, 1.0.4 cannot take it (ibr-131-ae) and leaves it out.
+    let today = fiscenvo::invoices::today().to_string();
+    let lines = |code: Option<&str>| {
+        json!([{ "description": "Sample service", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                 "unit_price": "1.15", "discount_percent": "50", "tax_category": "S", "service_code": code }])
+    };
+    let stated = "<cbc:MultiplierFactorNumeric>50</cbc:MultiplierFactorNumeric>";
+    let first = issue(&mut ceo, &base, draft(&buyer, &today, None, lines(None))).await;
+    assert_eq!(first["pint_version"], "1.0.5");
+    let first_id = first["id"].as_str().unwrap().to_string();
+    let first_xml = xml(&mut ceo, &base, &first_id).await;
+    assert!(first_xml.contains(stated) && !first_xml.contains("schemeID=\"SAC\""));
+
+    ceo.ok("PUT", &profile, Some(json!({ "phase": "auto", "pint_rules": "legacy" }))).await;
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'einvoicing.profile_updated' \
+         AND details->>'pint_rules' = 'legacy'",
+    )
+    .bind(cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+    // An item of services without its code is a gap now.
+    let item = json!({ "name": "Consulting hour", "item_type": "S", "unit_code": "HUR", "price": "300", "currency": "AED",
+                       "tax_category": "S" });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await;
+    let gaps = ceo.ok("GET", &format!("{base}/einvoicing/readiness"), None).await["items"].clone();
+    assert!(
+        gaps.as_array().unwrap().iter().any(|g| g["id"] == item["id"] && g["missing"] == json!(["service_code"])),
+        "{gaps}"
+    );
+
+    // The next document follows 1.0.4: a service needs its code (ibr-185-ae) …
+    let id = ceo.ok("POST", &format!("{base}/invoices"), Some(draft(&buyer, &today, None, lines(None)))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    assert_eq!(
+        (status, err["fields"]["lines.0.service_code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "{err}"
+    );
+    let second = issue(&mut ceo, &base, draft(&buyer, &today, None, lines(Some("998313")))).await;
+    assert_eq!(second["pint_version"], "1.0.4");
+    let second_id = second["id"].as_str().unwrap().to_string();
+    let second_xml = xml(&mut ceo, &base, &second_id).await;
+    assert!(second_xml.contains("<cbc:ID schemeID=\"SAC\">998313</cbc:ID>") && !second_xml.contains(stated));
+    // … while the one issued before keeps its release, byte for byte.
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{first_id}"), None).await["pint_version"], "1.0.5");
+    assert_eq!(xml(&mut ceo, &base, &first_id).await, first_xml);
+
+    // Back to the current release: no code asked for, and the legacy document stays as issued.
+    ceo.ok("PUT", &profile, Some(json!({ "phase": "auto", "pint_rules": "current" }))).await;
+    let third = issue(&mut ceo, &base, draft(&buyer, &today, None, lines(None))).await;
+    assert_eq!(third["pint_version"], "1.0.5");
+    assert_eq!(xml(&mut ceo, &base, &second_id).await, second_xml);
+}
+
+async fn xml(b: &mut Browser, base: &str, id: &str) -> String {
+    b.call("GET", &format!("{base}/invoices/{id}/xml"), None).await.1.as_str().unwrap().to_string()
+}

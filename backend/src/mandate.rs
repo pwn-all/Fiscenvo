@@ -85,6 +85,9 @@ pub struct Profile {
     pub asp_appointed_on: Option<String>,
     pub emaratax_onboarded_on: Option<String>,
     pub participant_confirmed: bool,
+    /// The PINT AE release its e-invoices follow, `current` or `legacy` (`pint_ae::VERSIONS`): the one its provider
+    /// validates. Each document keeps the release it was issued under.
+    pub pint_rules: String,
     /// Changes of data registered with the FTA, oldest first (set by the server: `on_profile_saved`).
     pub changes: Vec<DataChange>,
 }
@@ -101,6 +104,7 @@ impl Default for Profile {
             asp_appointed_on: None,
             emaratax_onboarded_on: None,
             participant_confirmed: false,
+            pint_rules: "current".into(),
             changes: Vec::new(),
         }
     }
@@ -124,6 +128,7 @@ pub struct DataChange {
 impl Profile {
     fn normalize(&mut self) {
         self.phase = self.phase.trim().to_ascii_lowercase();
+        self.pint_rules = self.pint_rules.trim().to_ascii_lowercase();
         if self.revenue_aed.is_none() {
             (self.revenue_year_end, self.evidence) = (None, None);
         }
@@ -133,6 +138,9 @@ impl Profile {
         let mut e = Errors::default();
         if !PHASES.contains(&self.phase.as_str()) {
             e.add("phase", "invalid");
+        }
+        if !crate::pint_ae::VERSIONS.iter().any(|(k, _)| *k == self.pint_rules) {
+            e.add("pint_rules", "invalid");
         }
         if let Some(r) = self.revenue_aed {
             e.decimal("revenue_aed", r, Decimal::ZERO, Decimal::from(10_000_000_000_000_i64), 2);
@@ -159,6 +167,11 @@ impl Profile {
         e.opt_text("evidence", &self.evidence, 500);
         e.finish()
     }
+}
+
+/// The PINT AE release the company's e-invoices follow today (`Profile::pint_rules`).
+pub async fn pint_version(st: &AppState, ctx: &CompanyCtx) -> AppResult<&'static str> {
+    Ok(crate::pint_ae::version(&saved_profile(st, ctx).await?.pint_rules))
 }
 
 async fn saved_profile(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
@@ -511,6 +524,7 @@ pub async fn on_issue(
     if p.phase == "b2c_only" && business_sale(&p, s) {
         return Err(reassess());
     }
+    s.doc.pint_version = Some(crate::pint_ae::version(&p.pint_rules).into());
     let on = filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
     s.doc.input.einvoice_excluded = match (s.doc.input.einvoice_excluded.clone(), inherited) {
         (Some(reason), _) => Some(check_exclusion(st, ctx, &p, s, customer, &reason, on).await?),
@@ -856,7 +870,9 @@ async fn profile_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let mut out = json!(p);
     let changes: Vec<Value> = p.changes.iter().rev().map(|c| change_json(c, &h, today, scope.mandatory_from)).collect();
     out["changes"] = json!(changes);
-    Ok(json!({ "profile": out, "scope": scope, "threshold_aed": THRESHOLD }))
+    let versions: serde_json::Map<String, Value> =
+        crate::pint_ae::VERSIONS.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+    Ok(json!({ "profile": out, "scope": scope, "threshold_aed": THRESHOLD, "pint_versions": versions }))
 }
 
 async fn get_profile(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
@@ -891,7 +907,7 @@ async fn put_profile(
     ctx.audit(
         &st.db,
         "einvoicing.profile_updated",
-        json!({ "phase": saved.phase, "voluntary": saved.voluntary_from.is_some() }),
+        json!({ "phase": saved.phase, "voluntary": saved.voluntary_from.is_some(), "pint_rules": saved.pint_rules }),
     )
     .await;
     Ok(Json(profile_json(&st, &ctx).await?))
@@ -972,6 +988,10 @@ async fn readiness(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
                 let mut missing = Vec::new();
                 if i.data.item_type != "S" && i.data.hs_code.is_none() {
                     missing.push("hs_code");
+                }
+                // Asked of services only by PINT AE 1.0.4 (`pint_ae::check_legacy`).
+                if p.pint_rules == "legacy" && i.data.item_type != "G" && i.data.service_code.is_none() {
+                    missing.push("service_code");
                 }
                 if !v::is_unit(&i.data.unit_code) {
                     missing.push("unit");

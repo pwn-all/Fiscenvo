@@ -1,12 +1,13 @@
-//! UAE e-invoice generation: Peppol PINT AE 1.0.5 (UBL 2.1).
+//! UAE e-invoice generation: Peppol PINT AE (UBL 2.1), the current release and the previous one (`VERSIONS`).
 //!
 //! `check` reports, in form-field terms, everything the official Schematron would reject;
-//! `to_xml` renders the issued document. Rule ids (ibr-xxx-ae) refer to the PINT AE Schematron.
+//! `to_xml` renders the issued document. Rule ids (ibr-xxx-ae) refer to the PINT AE Schematron of the current release
+//! unless they say "1.0.4".
 //!
 //! Self-billed invoices and credit notes (`kind: self_billed`, a credit note with a `credit_note` reference) follow
-//! PINT AE Self-Billing 1.0.5 (https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae-sb/): the same data model with their
-//! own identifiers and type codes, the supplier as seller (AccountingSupplierParty) and the company, which issues
-//! it, as buyer.
+//! PINT AE Self-Billing of the same release (https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae-sb/): the same data model
+//! with their own identifiers and type codes, the supplier as seller (AccountingSupplierParty) and the company, which
+//! issues it, as buyer.
 
 use rust_decimal::Decimal;
 
@@ -16,6 +17,25 @@ use crate::customers::CustomerData;
 use crate::error::{AppError, AppResult};
 use crate::invoices::{InvoiceDoc, InvoiceInput, Line};
 use crate::validate::Errors;
+
+/// The PINT AE releases e-invoices follow (docs/E-INVOICING.md "PINT AE versions"): the current one, and the previous
+/// one as `legacy`, which some service providers and public validators still run. The company chooses
+/// (`mandate::Profile::pint_rules`); a document keeps the release it was issued under (`InvoiceDoc::pint_version`). A
+/// new release becomes `current` and the old current `legacy`: what reads `legacy(doc)` is the difference between them,
+/// and scripts/validate-pint-ae.sh validates the samples of each against its own artefacts.
+pub const VERSIONS: [(&str, &str); 2] = [("current", "1.0.5"), ("legacy", "1.0.4")];
+/// Documents issued before the release was kept with them were generated under 1.0.5.
+const UNSTORED: &str = "1.0.5";
+
+/// The release a company's setting (`current`, `legacy`) stands for today.
+pub fn version(rules: &str) -> &'static str {
+    VERSIONS.iter().find(|(k, _)| *k == rules).unwrap_or(&VERSIONS[0]).1
+}
+
+/// A document issued under the previous release.
+fn legacy(doc: &InvoiceDoc) -> bool {
+    doc.pint_version.as_deref().unwrap_or(UNSTORED) == VERSIONS[1].1
+}
 
 pub const CUSTOMIZATION_ID: &str = "urn:peppol:pint:billing-1@ae-1";
 pub const PROFILE_ID: &str = "urn:peppol:bis:billing";
@@ -231,6 +251,11 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
     let code = doc.type_code.as_deref().unwrap_or_default();
     let vat_document = code == "380" || code == "381";
     let mut e = Errors::default();
+    // A consumer's document is not an e-invoice: no release's rules apply to it.
+    let legacy = legacy(doc) && !doc.b2c;
+    if legacy {
+        check_legacy(doc, &mut e);
+    }
 
     // The seller's Peppol endpoint (IBT-034) is for e-invoices only.
     if seller.tin.is_none() && !doc.b2c {
@@ -300,6 +325,9 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
             None => e.add("customer.tin", "required"),
             Some((scheme, ep)) => {
                 let uae = scheme == EAS_UAE_TIN;
+                if legacy && !legacy_scheme(&scheme) {
+                    e.add("customer.peppol_endpoint", "pint_legacy");
+                }
                 // A buyer reached through a predefined endpoint is still identified, by IBT-046 or IBT-048, except on
                 // an export (ibr-135-ae): a legal registration alone does not do.
                 if uae
@@ -313,9 +341,14 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
                 if uae && !ep.starts_with('1') && !ep.starts_with('9') && buyer.legal_id.is_none() {
                     e.add("customer.legal_id", "required"); // ibr-149-ae
                 }
+                // 1.0.4's ibr-149-ae tested the buyer's TRN instead.
+                if legacy && uae && !ep.starts_with('1') && !ep.starts_with('9') && buyer.trn.is_none() {
+                    e.add("customer.trn", "required");
+                }
                 // The registration's UAE type (BTAE-16): for buyers in the UAE, and wherever ibr-180-ae asks for it
-                // (0235 endpoints but 9900000098/99); a company number abroad has none (MoF guidelines §18.2.1).
-                let reported = [ENDPOINT_NOT_ON_PEPPOL, ENDPOINT_EXPORT].contains(&ep.as_str());
+                // (0235 endpoints but 9900000098/99, which 1.0.4 did not except); a company number abroad has none (MoF
+                // guidelines §18.2.1), so under 1.0.4 the user names the type it comes closest to.
+                let reported = [ENDPOINT_NOT_ON_PEPPOL, ENDPOINT_EXPORT].contains(&ep.as_str()) && !legacy;
                 if buyer.legal_id.is_some() && buyer.legal_id_type.is_none() && (uae_buyer || (uae && !reported)) {
                     e.add("customer.legal_id_type", "required");
                 }
@@ -357,6 +390,12 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
 /// the recorded agreement must cover credit notes too.
 fn check_self_billed(doc: &InvoiceDoc, us: &CompanyProfile, supplier: &CustomerData) -> AppResult<()> {
     let mut e = Errors::default();
+    if legacy(doc) {
+        check_legacy(doc, &mut e);
+        if supplier.peppol_endpoint.as_deref().is_some_and(|p| !legacy_scheme(participant(p).0)) {
+            e.add("customer.peppol_endpoint", "pint_legacy");
+        }
+    }
     if !us.vat_registered || us.trn.is_none() {
         e.add("company.trn", "required");
     }
@@ -421,6 +460,63 @@ fn check_self_billed(doc: &InvoiceDoc, us: &CompanyProfile, supplier: &CustomerD
         }
     }
     e.finish()
+}
+
+/// What PINT AE 1.0.4 asks of a document's lines and adjustments beyond the current release.
+fn check_legacy(doc: &InvoiceDoc, e: &mut Errors) {
+    let totals = doc.totals();
+    for (i, (l, t)) in doc.input.lines.iter().zip(&totals.lines).enumerate() {
+        // The Service accounting code (BTAE-17) of services (ibr-185-ae) and of goods with services (ibr-186-ae); 1.0.5
+        // made it optional, its code list never having been published.
+        if (l.item_type == "S" || l.item_type == "B") && l.service_code.is_none() {
+            e.add(format!("lines.{i}.service_code"), "required");
+        }
+        // Its list of reverse-charge goods (ibr-006-ae) predates metal scrap (DL8.48.8.3, Cabinet Decision 153/2025).
+        if l.rc_goods_type.as_deref() == Some(crate::invoices::RC_SCRAP) {
+            e.add(format!("lines.{i}.rc_goods_type"), "pint_legacy");
+        }
+        // shortcut: a line written once per batch (`xml_lines`) is checked whole, not per part; check the parts if a
+        // fractional batch quantity ever trips ibr-147-ae.
+        if !legacy_line_ok(l, t) {
+            e.add(format!("lines.{i}.unit_price"), "pint_legacy_rounding");
+        }
+    }
+    // An exempt discount or charge needs its reason code (1.0.4's ibr-168/169-ae tested it instead of the exemption
+    // code, which the current release asks for and is written too).
+    for (i, a) in doc.input.adjustments.iter().enumerate() {
+        if a.tax_category == "E" && a.reason_code.is_none() {
+            e.add(format!("adjustments.{i}.reason_code"), "required");
+        }
+    }
+}
+
+/// An electronic address scheme 1.0.4's list (ibr-cl-25) has: 1.0.5 added 9960 (Taiwan).
+fn legacy_scheme(scheme: &str) -> bool {
+    scheme != "9960"
+}
+
+/// PINT AE 1.0.4 checked a line's net (ibr-147-ae) and a percentage discount or charge (ibr-131/146-ae) in binary
+/// floating point, as XPath numbers, against the exact result rounded half up: 347.5 × 0.35 = 121.625 is 121.62499…
+/// there, so the right 121.63 failed (fixed in 1.0.5, its Change 24). These replay that arithmetic on the amounts as
+/// written.
+fn xpath(d: Decimal) -> f64 {
+    d.to_string().parse().unwrap_or(f64::NAN)
+}
+
+/// XPath `round(x * 100) div 100` on a double.
+fn xpath_cents(x: f64) -> f64 {
+    (x * 100.0 + 0.5).floor() / 100.0
+}
+
+/// 1.0.4's ibr-147-ae on a line as `line` writes it: base quantity 1, its discount the only allowance.
+fn legacy_line_ok(l: &Line, t: &calc::LineTotals) -> bool {
+    xpath_cents(xpath(t.net)) == xpath_cents(xpath(l.quantity) * xpath(l.unit_price) - xpath(t.discount))
+}
+
+/// 1.0.4's ibr-131/146-ae: the amount is its base times its percentage, exactly or rounded to the cent.
+fn legacy_percent_ok(amount: Decimal, base: Decimal, percent: Decimal) -> bool {
+    let exact = xpath(base) * xpath(percent) / 100.0;
+    xpath(amount) == exact || xpath(amount) == xpath_cents(exact)
 }
 
 // ---------------------------------------------------------------------------
@@ -633,22 +729,26 @@ fn tax_category(x: &mut Xml, tag: &str, category: &str, exemption: Option<&str>,
 
 /// A document-level allowance (IBG-20) or charge (IBG-21) with its VAT category: an exempt one states a rate of 0 there
 /// (aligned-ibrp-e-06/07) and its exemption code (ibr-168/169-ae), an out-of-scope one no rate (aligned-ibrp-o-06/07).
-fn allowance_charge(x: &mut Xml, a: &calc::Adjustment, t: &calc::AdjustmentTotals, cur: &str) {
+/// A reverse-charge one states the rate of its lines (aligned-ibrp-ae-06/07), which 1.0.4 required to be 0. Its
+/// percentage and base go only where 1.0.4's arithmetic takes them (`legacy_percent_ok`; both optional).
+fn allowance_charge(x: &mut Xml, a: &calc::Adjustment, t: &calc::AdjustmentTotals, cur: &str, legacy: bool) {
     x.open("cac:AllowanceCharge");
     x.leaf("cbc:ChargeIndicator", if a.charge { "true" } else { "false" });
     x.leaf_opt("cbc:AllowanceChargeReasonCode", a.reason_code.as_deref());
     x.leaf_opt("cbc:AllowanceChargeReason", a.reason.as_deref());
-    if let (Some(p), Some(_)) = (a.percent, t.base) {
+    let percent = a.percent.zip(t.base).filter(|(p, base)| !legacy || legacy_percent_ok(t.amount, *base, *p));
+    if let Some((p, _)) = percent {
         x.leaf("cbc:MultiplierFactorNumeric", &p.normalize().to_string());
     }
     x.amount("cbc:Amount", cur, t.amount);
-    if let (Some(base), Some(_)) = (t.base, a.percent) {
+    if let Some((_, base)) = percent {
         x.amount("cbc:BaseAmount", cur, base);
     }
     x.open("cac:TaxCategory");
     x.leaf("cbc:ID", &a.tax_category);
     match a.tax_category.as_str() {
         "E" => x.leaf("cbc:Percent", "0"),
+        "AE" if legacy => x.leaf("cbc:Percent", "0"),
         c => x.leaf_opt("cbc:Percent", calc::display_rate(c).map(|r| r.to_string()).as_deref()),
     }
     x.leaf_opt("cbc:TaxExemptionReasonCode", a.exemption_code.as_deref());
@@ -710,7 +810,17 @@ fn xml_lines<'a>(
     out
 }
 
-fn line(x: &mut Xml, credit: bool, i: usize, l: &Line, t: &calc::LineTotals, cur: &str, lot: Option<&str>) {
+#[allow(clippy::too_many_arguments)]
+fn line(
+    x: &mut Xml,
+    credit: bool,
+    i: usize,
+    l: &Line,
+    t: &calc::LineTotals,
+    cur: &str,
+    lot: Option<&str>,
+    legacy: bool,
+) {
     let (tag, qty_tag) = if credit {
         ("cac:CreditNoteLine", "cbc:CreditedQuantity")
     } else {
@@ -721,13 +831,20 @@ fn line(x: &mut Xml, credit: bool, i: usize, l: &Line, t: &calc::LineTotals, cur
     x.leaf_attr(qty_tag, &[("unitCode", &l.unit_code)], &l.quantity.normalize().to_string());
     x.amount("cbc:LineExtensionAmount", cur, t.net);
     if !t.discount.is_zero() {
+        let percent = l.discount_percent.unwrap_or_default();
+        // Its percentage and base only where 1.0.4's arithmetic takes them (ibr-131-ae, `legacy_percent_ok`).
+        let stated = !legacy || legacy_percent_ok(t.discount, t.gross, percent);
         x.open("cac:AllowanceCharge");
         x.leaf("cbc:ChargeIndicator", "false");
         x.leaf("cbc:AllowanceChargeReasonCode", "95");
         x.leaf("cbc:AllowanceChargeReason", "Discount");
-        x.leaf("cbc:MultiplierFactorNumeric", &l.discount_percent.unwrap_or_default().normalize().to_string());
+        if stated {
+            x.leaf("cbc:MultiplierFactorNumeric", &percent.normalize().to_string());
+        }
         x.amount("cbc:Amount", cur, t.discount);
-        x.amount("cbc:BaseAmount", cur, t.gross);
+        if stated {
+            x.amount("cbc:BaseAmount", cur, t.gross);
+        }
         x.close("cac:AllowanceCharge");
     }
     x.open("cac:Item");
@@ -738,6 +855,12 @@ fn line(x: &mut Xml, credit: bool, i: usize, l: &Line, t: &calc::LineTotals, cur
         x.open("cac:StandardItemIdentification");
         x.leaf_attr("cbc:ID", &[("schemeID", "0160")], gtin);
         x.close("cac:StandardItemIdentification");
+    }
+    // The Service accounting code (BTAE-17, scheme SAC: ibr-189-ae), in either release when given.
+    if let Some(sac) = &l.service_code {
+        x.open("cac:AdditionalItemIdentification");
+        x.leaf_attr("cbc:ID", &[("schemeID", "SAC")], sac);
+        x.close("cac:AdditionalItemIdentification");
     }
     if let Some(c) = &l.origin_country {
         x.open("cac:OriginCountry");
@@ -832,6 +955,7 @@ pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppR
     let self_billed = input.kind == "self_billed";
     let cur = input.currency.as_str();
     let totals = doc.totals();
+    let legacy = legacy(doc);
     let (root, ns) = if credit { ("CreditNote", "CreditNote-2") } else { ("Invoice", "Invoice-2") };
 
     let mut x = Xml(String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
@@ -889,12 +1013,14 @@ pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppR
         x.leaf("cbc:TaxCurrencyCode", "AED");
     }
     x.leaf_opt("cbc:BuyerReference", input.buyer_reference.as_deref());
-    // The period, and how often a continuous supply is billed (IBT-008, the official Continuous supplies sample).
+    // The period, and how often a continuous supply is billed (IBT-008, the official Continuous supplies sample). 1.0.4
+    // bound the frequency to `Description` (BTAE-06) while its rules (ibr-005/160-ae) read `DescriptionCode`: both.
     if let (Some(s), Some(e)) = (&input.period_start, &input.period_end) {
         x.open("cac:InvoicePeriod");
         x.leaf("cbc:StartDate", s);
         x.leaf("cbc:EndDate", e);
         x.leaf_opt("cbc:DescriptionCode", input.billing_frequency.as_deref());
+        x.leaf_opt("cbc:Description", input.billing_frequency.as_deref().filter(|_| legacy));
         x.close("cac:InvoicePeriod");
     }
     if let (true, Some(cn)) = (credit, &input.credit_note) {
@@ -1058,7 +1184,7 @@ pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppR
     // credit note (UBL 2.1 element order).
     let adjustments = |x: &mut Xml| {
         for (a, t) in input.adjustments.iter().zip(&totals.adjustments) {
-            allowance_charge(x, a, t, cur);
+            allowance_charge(x, a, t, cur, legacy);
         }
     };
     if !credit {
@@ -1088,7 +1214,7 @@ pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppR
     x.close("cac:LegalMonetaryTotal");
     let split = seller.einvoice_batch_lines;
     for (i, (l, t, lot)) in xml_lines(&input.lines, &totals.lines, doc.fx(), split).iter().enumerate() {
-        line(&mut x, credit, i, l, t, cur, *lot);
+        line(&mut x, credit, i, l, t, cur, *lot, legacy);
     }
     x.0 += &format!("</{root}>\n");
     Ok(x.0)
@@ -1179,21 +1305,52 @@ pub mod tests {
         }
     }
 
-    /// Sample documents used by the unit tests and by `tests/pint_ae_samples.rs`
-    /// (which writes them to disk for Schematron/XSD validation).
+    /// Sample documents of the current release, used by the unit tests and written to disk by `write_samples` for
+    /// Schematron/XSD validation.
     pub fn samples() -> Vec<(&'static str, String)> {
+        samples_in(VERSIONS[0].1)
+    }
+
+    /// The samples issued under `version`: under the previous release with what it asks for beyond the current one
+    /// (`legacy_ready`).
+    pub fn samples_in(version: &'static str) -> Vec<(&'static str, String)> {
         // Built on a stack of their own: unoptimised, `build_samples` gives each of its dozens of documents and their
         // temporaries a stack slot (over 1.3 MB) and the iterator below copies the array once per adapter, more than
         // a test thread's 2 MiB. Test code only: no request builds more than a few documents at once.
         std::thread::Builder::new()
             .stack_size(8 << 20)
-            .spawn(build_samples)
+            .spawn(move || build_samples(version))
             .unwrap()
             .join()
             .unwrap_or_else(|e| std::panic::resume_unwind(e))
     }
 
-    fn build_samples() -> Vec<(&'static str, String)> {
+    /// What PINT AE 1.0.4 asks of a sample beyond the current release (`check_legacy`): a service accounting code on
+    /// services, a reason code on an exempt discount or charge, a UAE type for a buyer's registration abroad.
+    fn legacy_ready(doc: &mut InvoiceDoc) {
+        for l in doc.input.lines.iter_mut().filter(|l| l.item_type != "G" && l.service_code.is_none()) {
+            l.service_code = Some("998313".into());
+        }
+        for a in doc.input.adjustments.iter_mut().filter(|a| a.tax_category == "E" && a.reason_code.is_none()) {
+            a.reason_code = Some(if a.charge { "ABK" } else { "95" }.into());
+        }
+        let buyer = &mut doc.customer.as_mut().unwrap().data;
+        if buyer.legal_id.is_some() && buyer.legal_id_type.is_none() {
+            buyer.legal_id_type = Some("TL".into());
+            buyer.legal_id_authority = Some("Commercial registry".into());
+        }
+    }
+
+    /// `doc` as issued under `version`.
+    fn issued_under(mut doc: InvoiceDoc, version: &'static str) -> InvoiceDoc {
+        if version != VERSIONS[0].1 {
+            legacy_ready(&mut doc);
+        }
+        doc.pint_version = Some(version.into());
+        doc
+    }
+
+    fn build_samples(version: &'static str) -> Vec<(&'static str, String)> {
         let base = |kind: &str, currency: &str, lines: Vec<Line>| InvoiceDoc {
             input: InvoiceInput {
                 kind: kind.into(),
@@ -1647,6 +1804,16 @@ pub mod tests {
         government.input.payment_means = "20".into();
         government = typed(government);
 
+        // A discount on reverse-charge goods (aligned-ibrp-ae-06: its rate is the lines' 5%, 0 under 1.0.4).
+        let mut reverse_discount = reverse.clone();
+        reverse_discount.input.adjustments =
+            vec![Adjustment { reason_code: Some("95".into()), ..adjustment(false, None, Some("2"), "AE", "Volume") }];
+        // Half a cent off by 50% of 1.15: 0.575 is 0.57499… in floating point, which 1.0.4 rounded to 0.57 (its
+        // ibr-131-ae): under 1.0.4 the discount is written without its percentage.
+        let mut half_cent =
+            base("invoice", "AED", vec![l("Sample sachet", "G", Some("330499"), "1", "1.15", Some("50"), "S")]);
+        half_cent.type_code = Some("380".into());
+
         [
             ("standard-invoice", standard),
             ("deposit-final-invoice", deposit_final),
@@ -1677,6 +1844,8 @@ pub mod tests {
             ("out-of-scope-credit-note", credit_81),
             ("volume-discount-credit-note", volume),
             ("government-buyer-invoice", government),
+            ("reverse-charge-discount-invoice", reverse_discount),
+            ("half-cent-discount-invoice", half_cent),
             ("header-discount-invoice", header_discount),
             ("discount-and-charges-invoice", hotel),
             ("exempt-allowance-invoice", exempt_allowance),
@@ -1690,7 +1859,8 @@ pub mod tests {
         .into_iter()
         .chain(retention_samples())
         .map(|(name, doc)| {
-            check(&doc).unwrap_or_else(|e| panic!("{name} fails pre-issue check: {e:?}"));
+            let doc = issued_under(doc, version);
+            check(&doc).unwrap_or_else(|e| panic!("{name} fails the {version} pre-issue check: {e:?}"));
             (name, to_xml(&format!("T-{name}"), &doc).unwrap())
         })
         .chain(std::iter::once({
@@ -1707,6 +1877,7 @@ pub mod tests {
                     bytes: crate::pdf::tests_png(2, 2),
                 },
             ];
+            let prepaid = issued_under(prepaid, version);
             ("attachments-invoice", to_xml_with("T-attachments-invoice", &prepaid, &files).unwrap())
         }))
         .collect()
@@ -1962,6 +2133,11 @@ pub mod tests {
     /// validation and the pre-issue check accept, as `matrix-<flags>-<category>-<kind>-<buyer>`. The Schematron must
     /// accept them all (scripts/validate-pint-ae.sh): `check` never lets through what it refuses.
     pub fn matrix() -> Vec<(String, String)> {
+        matrix_in(VERSIONS[0].1)
+    }
+
+    /// `matrix` issued under `version`.
+    pub fn matrix_in(version: &'static str) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let abroad = CustomerData {
             kind: "business".into(),
@@ -2037,6 +2213,7 @@ pub mod tests {
                         input,
                         ..Default::default()
                     };
+                    let doc = issued_under(doc, version);
                     if check(&doc).is_ok() {
                         let name = format!("matrix-{flags}-{cat}-{kind}-{who}");
                         out.push((name.clone(), to_xml(&format!("T-{bits}"), &doc).unwrap()));
@@ -2047,14 +2224,18 @@ pub mod tests {
         out
     }
 
-    /// `PINT_AE_OUT=dir cargo test write_samples` dumps the samples and the matrix for scripts/validate-pint-ae.sh.
+    /// `PINT_AE_OUT=dir cargo test write_samples` dumps the samples and the matrix of each release, into
+    /// `dir/<version>`, for scripts/validate-pint-ae.sh.
     #[test]
     fn write_samples() {
         if let Ok(dir) = std::env::var("PINT_AE_OUT") {
-            std::fs::create_dir_all(&dir).unwrap();
-            let named = samples().into_iter().map(|(n, x)| (n.to_string(), x));
-            for (name, xml) in named.chain(matrix()) {
-                std::fs::write(format!("{dir}/{name}.xml"), xml).unwrap();
+            for (_, version) in VERSIONS {
+                let dir = format!("{dir}/{version}");
+                std::fs::create_dir_all(&dir).unwrap();
+                let named = samples_in(version).into_iter().map(|(n, x)| (n.to_string(), x));
+                for (name, xml) in named.chain(matrix_in(version)) {
+                    std::fs::write(format!("{dir}/{name}.xml"), xml).unwrap();
+                }
             }
         }
     }
@@ -2535,5 +2716,237 @@ pub mod tests {
         assert_eq!(gtin(&input), Some("invalid"));
         input.lines[0].gtin = Some("04012345123456".into());
         assert_eq!(gtin(&input), None);
+    }
+
+    /// The same document under each release (`VERSIONS`): what PINT AE 1.0.4 asks beyond 1.0.5, and what each writes.
+    fn under(mut doc: InvoiceDoc, version: &str) -> InvoiceDoc {
+        doc.pint_version = Some(version.into());
+        doc
+    }
+
+    #[test]
+    fn the_release_comes_from_the_setting_and_stays_with_the_document() {
+        assert_eq!((version("current"), version("legacy"), version("other")), ("1.0.5", "1.0.4", "1.0.5"));
+        let doc = doc_for(buyer().data, "00000000", vec![l("x", "S", None, "1", "100", None, "S")]);
+        assert!(!legacy(&doc), "issued before the release was kept: 1.0.5");
+        assert!(legacy(&under(doc.clone(), "1.0.4")) && !legacy(&under(doc, "1.0.5")));
+    }
+
+    /// 1.0.4 ibr-185/186-ae: services and goods with services carry a Service accounting code (BTAE-17); 1.0.5 does not
+    /// ask for it. Written in either release when given, under scheme SAC (ibr-189-ae).
+    #[test]
+    fn legacy_services_need_a_service_accounting_code() {
+        let lines = vec![
+            l("Installation", "S", None, "1", "100", None, "S"),
+            l("Machine with set-up", "B", Some("847989"), "1", "900", None, "S"),
+            l("Spare part", "G", Some("847990"), "1", "50", None, "S"),
+        ];
+        let doc = doc_for(buyer().data, "00000000", lines);
+        assert!(refused(&under(doc.clone(), "1.0.5")).is_empty());
+        assert_eq!(
+            refused(&under(doc.clone(), "1.0.4")),
+            ["lines.0.service_code=required", "lines.1.service_code=required"]
+        );
+        let mut coded = doc;
+        coded.input.lines[0].service_code = Some("998313".into());
+        coded.input.lines[1].service_code = Some("998719".into());
+        for v in ["1.0.5", "1.0.4"] {
+            let d = under(coded.clone(), v);
+            assert!(refused(&d).is_empty(), "{v}: {:?}", refused(&d));
+            let xml = to_xml("T-1", &d).unwrap();
+            assert!(xml.contains(
+                "<cbc:Name>Installation</cbc:Name><cac:AdditionalItemIdentification><cbc:ID schemeID=\"SAC\">998313</cbc:ID>"
+            ));
+            assert_eq!(xml.matches("AdditionalItemIdentification>").count(), 4, "{v}: two lines, open and close");
+        }
+        // A consumer's simplified tax invoice is no e-invoice.
+        let mut b2c = under(doc_for(buyer().data, "00000000", vec![l("x", "S", None, "1", "1", None, "S")]), "1.0.4");
+        b2c.b2c = true;
+        assert!(refused(&b2c).is_empty());
+    }
+
+    /// 1.0.4 ibr-180-ae: a legal registration under a 0235 endpoint has its UAE type (BTAE-16) even at 9900000098 and
+    /// 9900000099, which 1.0.5 excepts (MoF guidelines §18.2: required only for UAE-registered buyers).
+    #[test]
+    fn legacy_buyers_abroad_need_a_registration_type() {
+        let abroad = CustomerData {
+            kind: "business".into(),
+            name: "Muscat Traders".into(),
+            legal_name: Some("Muscat Traders LLC".into()),
+            foreign_tax_id: Some("OM1100123456".into()),
+            legal_id: Some("1234567".into()),
+            address: Address {
+                street: "Way 3015".into(),
+                city: "Muscat".into(),
+                country: "OM".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for flags in ["00000000", "00000001"] {
+            let doc = doc_for(abroad.clone(), flags, vec![l("x", "G", Some("080410"), "1", "100", None, "Z")]);
+            assert!(endpoint(&doc).starts_with("0235:99000000"));
+            assert!(refused(&under(doc.clone(), "1.0.5")).is_empty(), "{flags}");
+            assert_eq!(refused(&under(doc.clone(), "1.0.4")), ["customer.legal_id_type=required"], "{flags}");
+            let mut typed = under(doc, "1.0.4");
+            let data = &mut typed.customer.as_mut().unwrap().data;
+            (data.legal_id_type, data.legal_id_authority) = (Some("TL".into()), Some("Ministry of Commerce".into()));
+            assert!(refused(&typed).is_empty());
+            assert!(to_xml("T-1", &typed).unwrap().contains(
+                "<cbc:CompanyID schemeAgencyID=\"TL\" schemeAgencyName=\"Ministry of Commerce\">1234567</cbc:CompanyID>"
+            ));
+        }
+    }
+
+    /// 1.0.4 ibr-168/169-ae tested an exempt discount's or charge's reason code where 1.0.5 tests its exemption code:
+    /// under 1.0.4 it needs both, and both are written in either release.
+    #[test]
+    fn legacy_exempt_adjustments_need_a_reason_code() {
+        let mut doc = doc_for(buyer().data, "00000000", vec![l("Rent", "S", None, "1", "6000", None, "E")]);
+        doc.input.lines[0].service_code = Some("997212".into());
+        doc.input.adjustments = vec![crate::calc::Adjustment {
+            amount: Some(d("500")),
+            tax_category: "E".into(),
+            reason: Some("Early payment".into()),
+            exemption_code: Some("DL8.46.2".into()),
+            ..Default::default()
+        }];
+        assert!(refused(&under(doc.clone(), "1.0.5")).is_empty());
+        assert_eq!(refused(&under(doc.clone(), "1.0.4")), ["adjustments.0.reason_code=required"]);
+        doc.input.adjustments[0].reason_code = Some("95".into());
+        let xml = to_xml("T-1", &under(doc, "1.0.4")).unwrap();
+        assert!(xml.contains("<cbc:AllowanceChargeReasonCode>95</cbc:AllowanceChargeReasonCode>"));
+        assert!(xml.contains("<cbc:TaxExemptionReasonCode>DL8.46.2</cbc:TaxExemptionReasonCode>"));
+    }
+
+    /// aligned-ibrp-ae-06/07: a reverse-charge discount or charge states the rate, 5; 1.0.4 asked for 0. The breakdown
+    /// (aligned-ibrp-ae-08) takes no rate into account, so nothing else changes.
+    #[test]
+    fn reverse_charge_adjustment_rate_by_release() {
+        let mut doc = doc_for(
+            buyer().data,
+            "00000000",
+            vec![Line {
+                rc_goods_type: Some("DL8.48.8.2".into()),
+                gtin: Some("04012345123456".into()),
+                ..l("Phones", "G", Some("851713"), "10", "1000", None, "AE")
+            }],
+        );
+        doc.input.adjustments = vec![crate::calc::Adjustment {
+            percent: Some(d("2")),
+            tax_category: "AE".into(),
+            reason: Some("Volume".into()),
+            ..Default::default()
+        }];
+        let rate = |v: &str| {
+            let xml = to_xml("T-1", &under(doc.clone(), v)).unwrap();
+            let charge =
+                xml.split("<cac:AllowanceCharge>").nth(1).unwrap().split("</cac:AllowanceCharge>").next().unwrap();
+            charge.split("<cbc:Percent>").nth(1).unwrap().split('<').next().unwrap().to_string()
+        };
+        assert_eq!((rate("1.0.5").as_str(), rate("1.0.4").as_str()), ("5", "0"));
+    }
+
+    /// 1.0.4's list of reverse-charge goods (ibr-006-ae) has no metal scrap (DL8.48.8.3, 1.0.5 Change 7), and its
+    /// list of electronic address schemes (ibr-cl-25) no Taiwan UBN (9960).
+    #[test]
+    fn legacy_code_lists() {
+        let mut scrap = doc_for(
+            buyer().data,
+            "00000000",
+            vec![Line {
+                rc_goods_type: Some(crate::invoices::RC_SCRAP.into()),
+                ..l("Copper scrap", "G", Some("740400"), "1", "100", None, "AE")
+            }],
+        );
+        scrap.input.lines[0].gtin = Some("04012345123456".into());
+        assert!(refused(&under(scrap.clone(), "1.0.5")).is_empty(), "{:?}", refused(&under(scrap.clone(), "1.0.5")));
+        assert_eq!(refused(&under(scrap, "1.0.4")), ["lines.0.rc_goods_type=pint_legacy"]);
+
+        let taiwan = CustomerData {
+            peppol_endpoint: Some("9960:12345678".into()),
+            address: Address { country: "TW".into(), ..buyer().data.address },
+            ..buyer().data
+        };
+        let doc = doc_for(taiwan, "00000000", vec![l("x", "G", Some("847130"), "1", "100", None, "Z")]);
+        assert_eq!(endpoint(&doc), "9960:12345678");
+        assert!(refused(&under(doc.clone(), "1.0.5")).is_empty(), "{:?}", refused(&under(doc.clone(), "1.0.5")));
+        assert_eq!(refused(&under(doc, "1.0.4")), ["customer.peppol_endpoint=pint_legacy"]);
+    }
+
+    /// ibr-149-ae: a buyer at a 0235 endpoint that is neither a TIN (1…) nor predefined (9…) gives its legal
+    /// registration; 1.0.4 tested its TRN instead.
+    #[test]
+    fn legacy_odd_endpoint_needs_the_trn() {
+        let data = CustomerData { trn: None, peppol_endpoint: Some("2000000001".into()), ..buyer().data };
+        let doc = doc_for(data, "00000000", vec![l("x", "G", Some("847130"), "1", "100", None, "Z")]);
+        assert_eq!(endpoint(&doc), "0235:2000000001");
+        assert!(refused(&under(doc.clone(), "1.0.5")).is_empty());
+        assert_eq!(refused(&under(doc, "1.0.4")), ["customer.trn=required"]);
+    }
+
+    /// 1.0.4 computed line nets (ibr-147-ae) and percentage discounts (ibr-131-ae) in floating point (1.0.5 Change 24):
+    /// a line it would refuse is refused before issue, a discount it would refuse is written without its percentage.
+    #[test]
+    fn legacy_floating_point_rounding() {
+        // 347.5 × 0.35 = 121.625: 121.63, which 1.0.4 computed as 121.62.
+        let line =
+            doc_for(buyer().data, "00000000", vec![l("Cable (m)", "G", Some("854449"), "347.5", "0.35", None, "S")]);
+        assert!(refused(&under(line.clone(), "1.0.5")).is_empty());
+        assert_eq!(refused(&under(line, "1.0.4")), ["lines.0.unit_price=pint_legacy_rounding"]);
+        assert!(legacy_line_ok(
+            &l("x", "G", None, "3", "0.125", None, "S"),
+            &calc::compute(&[l("x", "G", None, "3", "0.125", None, "S")], &[], Decimal::ONE).lines[0]
+        ));
+        // 50% of 1.15 = 0.575: 0.58, which 1.0.4 computed as 0.57.
+        let half =
+            doc_for(buyer().data, "00000000", vec![l("Sachet", "G", Some("330499"), "1", "1.15", Some("50"), "S")]);
+        for (v, stated) in [("1.0.5", true), ("1.0.4", false)] {
+            let doc = under(half.clone(), v);
+            assert!(refused(&doc).is_empty(), "{v}");
+            let xml = to_xml("T-1", &doc).unwrap();
+            assert!(xml.contains("<cbc:Amount currencyID=\"AED\">0.58</cbc:Amount>"));
+            assert_eq!(xml.contains("<cbc:MultiplierFactorNumeric>50</cbc:MultiplierFactorNumeric>"), stated, "{v}");
+            assert_eq!(xml.contains("Discount</cbc:AllowanceChargeReason><cbc:Amount"), !stated, "{v}: no base either");
+        }
+        // 10% of 1000: both releases agree, so the percentage stays.
+        let ten = under(
+            doc_for(buyer().data, "00000000", vec![l("x", "G", Some("847130"), "1", "1000", Some("10"), "S")]),
+            "1.0.4",
+        );
+        assert!(to_xml("T-1", &ten).unwrap().contains("<cbc:MultiplierFactorNumeric>10</cbc:MultiplierFactorNumeric>"));
+        assert!(legacy_percent_ok(d("100"), d("1000"), d("10")) && !legacy_percent_ok(d("0.58"), d("1.15"), d("50")));
+    }
+
+    /// The frequency of billing: IBT-008 (`DescriptionCode`) in 1.0.5; 1.0.4 bound it to BTAE-06 (`Description`) but
+    /// validated `DescriptionCode` (ibr-005/160-ae), so a legacy document carries both.
+    #[test]
+    fn billing_frequency_by_release() {
+        let mut doc =
+            doc_for(buyer().data, "00001000", vec![l("Water supply", "G", Some("220190"), "1", "100", None, "S")]);
+        (doc.input.period_start, doc.input.period_end) = (Some("2027-01-01".into()), Some("2027-01-31".into()));
+        doc.input.billing_frequency = Some("MTH".into());
+        let period = |v: &str| {
+            let xml = to_xml("T-1", &under(doc.clone(), v)).unwrap();
+            xml.split("<cac:InvoicePeriod>").nth(1).unwrap().split("</cac:InvoicePeriod>").next().unwrap().to_string()
+        };
+        assert!(period("1.0.5").ends_with("<cbc:DescriptionCode>MTH</cbc:DescriptionCode>"));
+        assert!(
+            period("1.0.4")
+                .ends_with("<cbc:DescriptionCode>MTH</cbc:DescriptionCode><cbc:Description>MTH</cbc:Description>")
+        );
+    }
+
+    /// Every sample is issued under both releases (`samples_in` panics on one its release's check refuses), under 1.0.4
+    /// with what it asks for beyond 1.0.5.
+    #[test]
+    fn samples_are_issued_under_both_releases() {
+        let (current, legacy) = (samples_in("1.0.5"), samples_in("1.0.4"));
+        assert_eq!(current.len(), legacy.len());
+        let frequency = "<cbc:Description>MTH</cbc:Description></cac:InvoicePeriod>";
+        let continuous = |all: &[(&str, String)]| {
+            all.iter().any(|(n, x)| *n == "continuous-supply-invoice" && x.contains(frequency))
+        };
+        assert!(continuous(&legacy) && !continuous(&current));
     }
 }

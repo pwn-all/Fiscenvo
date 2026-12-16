@@ -71,6 +71,10 @@ pub struct Line {
     pub name: Option<String>,
     pub item_type: String,
     pub hs_code: Option<String>,
+    /// Service accounting code (PINT AE BTAE-17), from the item: required for services under PINT AE 1.0.4 only
+    /// (`pint_ae::VERSIONS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_code: Option<String>,
     pub quantity: Decimal,
     pub unit_code: String,
     pub unit_price: Decimal,
@@ -979,6 +983,10 @@ pub struct InvoiceDoc {
     /// Set on issue: the days it was issued after the VAT law's period (`mandate::issued_late`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issued_late_days: Option<u32>,
+    /// Set on issue (and on correcting a refused e-invoice): the PINT AE release its e-invoice follows, from the
+    /// company's setting (`pint_ae::VERSIONS`); none: issued before it was kept, under 1.0.5.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pint_version: Option<String>,
     /// An excluded transaction sent all the same (MD 243/2025 Art. 4(3)): an e-invoice like any other from then on.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub einvoice_voluntary: bool,
@@ -1956,6 +1964,7 @@ pub(crate) fn normalize_document(input: &mut InvoiceInput, issued: bool) {
         l.unit_code = l.unit_code.to_ascii_uppercase();
         l.hs_code = l.hs_code.take().map(|h| h.replace(['.', ' '], ""));
         trimmed(&mut l.gtin);
+        trimmed(&mut l.service_code);
         if l.unit_code.is_empty() {
             l.unit_code = "C62".into();
         }
@@ -2237,6 +2246,7 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         if l.hs_code.as_ref().is_some_and(|h| !(4..=12).contains(&h.len()) || !h.bytes().all(|b| b.is_ascii_digit())) {
             e.add(f("hs_code"), "invalid");
         }
+        e.opt_text(&f("service_code"), &l.service_code, 50);
         // A deduction of an advance and retention left off are the negative lines (EN 16931 BR-27 keeps prices positive).
         let quantity = if l.deposit_id.is_some() || l.retention { -l.quantity } else { l.quantity };
         if quantity <= Decimal::ZERO {

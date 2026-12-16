@@ -2748,6 +2748,7 @@ pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> App
             name: item.map(|x| x.data.name.clone()),
             item_type: item.map_or_else(|| "G".into(), |x| x.data.item_type.clone()),
             hs_code: item.and_then(|x| x.data.hs_code.clone()),
+            service_code: item.and_then(|x| x.data.service_code.clone()),
             quantity: qty,
             unit_code: l.unit_code.clone(),
             unit_price: item.filter(|x| x.data.currency == "AED").map(|x| x.data.price).unwrap_or_default(),

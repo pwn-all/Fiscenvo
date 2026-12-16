@@ -92,7 +92,7 @@ jobs:
         run: cargo test --locked --test fuzz_api
 
   pint-ae:
-    name: PINT AE conformance (official XSD + Schematron)
+    name: PINT AE conformance, current and legacy release (official XSD + Schematron)
     runs-on: ubuntu-latest
     steps:
       # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843).
@@ -115,7 +115,8 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: .cache/pint-ae
-          key: pint-ae-1.0.5
+          # The releases of scripts/validate-pint-ae.sh (current, legacy): each validated with its own artefacts.
+          key: pint-ae-1.0.5-1.0.4
       - run: ./scripts/validate-pint-ae.sh
 
   web:

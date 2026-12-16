@@ -41,6 +41,7 @@
 			tax_category: s.tax_category,
 			exemption_code: s.exemption_code,
 			hs_code: s.hs_code,
+			service_code: s.service_code,
 			cost: s.cost,
 			track_stock: s.track_stock,
 			reorder_level: s.reorder_level,
@@ -184,6 +185,7 @@
 			barcode: opt(d.barcode),
 			price: d.price?.trim() || '0',
 			hs_code: goods ? hsDigits(d.hs_code) || undefined : undefined,
+			service_code: d.item_type === 'G' ? undefined : opt(d.service_code),
 			cost: opt(d.cost),
 			exemption_code: d.tax_category === 'E' ? d.exemption_code : undefined,
 			track_stock: goods && d.track_stock,
@@ -245,6 +247,9 @@
 		{/if}
 		{#if d.item_type !== 'S'}
 			<Field id="it-hs" label={t('items.hs_code')} bind:value={d.hs_code} optional inputmode="numeric" dir="ltr" hint={t('items.hs_hint')} error={errors.hs_code} />
+		{/if}
+		{#if d.item_type !== 'G'}
+			<Field id="it-sac" label={t('pv.service_code')} bind:value={d.service_code} optional dir="ltr" maxlength={50} hint={t('pv.service_code_hint')} error={errors.service_code} />
 		{/if}
 		<div class="span2">
 			<Field id="it-desc" label={t('items.description')} type="textarea" rows={2} bind:value={d.description} optional maxlength={1000} hint={t('items.description_hint')} error={errors.description} />

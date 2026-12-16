@@ -212,6 +212,7 @@
 			line.exemption_code = item.tax_category === 'E' ? item.exemption_code : undefined;
 		}
 		line.hs_code = item.item_type === 'S' ? undefined : item.hs_code;
+		line.service_code = item.item_type === 'G' ? undefined : item.service_code;
 		// Its sales account and dimensions (B115, B116); the server fills them too when left out.
 		line.account = item.sales_account ?? line.account;
 		if (item.dims && Object.keys(item.dims).length && !Object.keys(line.dims ?? {}).length) line.dims = { ...item.dims };
@@ -633,6 +634,7 @@
 				description: l.description.trim(),
 				name: opt(l.name),
 				hs_code: l.item_type === 'S' ? undefined : opt(l.hs_code),
+				service_code: l.item_type === 'G' ? undefined : opt(l.service_code),
 				quantity: l.quantity.trim(),
 				unit_price: l.unit_price.trim(),
 				discount_percent: opt(l.discount_percent),
@@ -1066,6 +1068,14 @@
 									<label for="l{i}-hs">{t('line.hs_code')}</label>
 									<input id="l{i}-hs" bind:value={line.hs_code} inputmode="numeric" dir="ltr" aria-invalid={!!lineErr(i, 'hs_code')} />
 									{#if lineErr(i, 'hs_code')}<span class="err">{tc('v', lineErr(i, 'hs_code'))}</span>{/if}
+								</div>
+							{/if}
+							<!-- Asked only by the legacy PINT AE release (Settings → E-invoicing). -->
+							{#if line.item_type !== 'G'}
+								<div class="field">
+									<label for="l{i}-sac">{t('pv.service_code')}</label>
+									<input id="l{i}-sac" bind:value={line.service_code} dir="ltr" maxlength="50" aria-invalid={!!lineErr(i, 'service_code')} />
+									{#if lineErr(i, 'service_code')}<span class="err">{tc('v', lineErr(i, 'service_code'))}</span>{/if}
 								</div>
 							{/if}
 							{#if line.tax_category === 'E'}

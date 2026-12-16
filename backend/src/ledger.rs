@@ -5517,6 +5517,7 @@ mod tests {
             name: None,
             item_type: "S".into(),
             hs_code: None,
+            service_code: None,
             quantity: d("1"),
             unit_code: "C62".into(),
             unit_price: d(amount),
