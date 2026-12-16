@@ -77,8 +77,10 @@ A line is reconciled once: the match claims it before any payment is recorded, s
 payments it recorded. Matching and undoing one line never overlap: while either runs, the other gets
 the same 409. Two lines matched to the same bill or claim at once: one gets `409 already_reconciled`
 (afterwards `422 links: already_linked`), so a bill is never settled twice. A Stripe payment link a recorded payment retires is switched off at Stripe only after
-the line is released, so a slow Stripe never holds the line. Undoing a match also clears the paid date of a settled bill that is in the trash. A payment left by an interrupted match is recognised by the line id in its
-reference: undoing the line removes it, and matching again reuses it instead of adding another.
+the line is released, so a slow Stripe never holds the line. An opening bill cannot be deleted.
+Undoing a match still clears the payment if an earlier version put that bill in the trash.
+A payment left by an interrupted match is recognised by the line id in its reference, including
+after a full restore. Undoing the line removes it, and matching again reuses it.
 - **Matched to a supplier payment batch** (money out, [SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)): a
   line of exactly an approved or sent batch's total, from the batch's account, is suggested as *Payment batch*;
   accepting it (`{ links: [{ kind: "batch", id }] }`) matches the line to each bill of the batch for what the

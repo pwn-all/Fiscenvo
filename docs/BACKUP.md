@@ -167,6 +167,9 @@ be transferred safely to another company's register.
 A receipt with extra trailing zeroes, such as `105.000`, restores with its original value.
 Both backup formats reject amounts with a non-zero fraction of a fil.
 
+An invoice receipt created during a bank match keeps the link to its statement line under the
+restored id. Resetting an interrupted match removes that receipt before another match can post.
+
 For full backups made before bills had separate payments, the restore date in Dubai is the cutoff used by
 migration 0100. A planned transfer due after the purchase and still to come becomes the bill’s due date.
 A transfer due that day stays paid if an account recorded the payment. Earlier payments stay as booked.

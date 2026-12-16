@@ -1164,6 +1164,57 @@ async fn full_backup_round_trip() {
     ceo.ok("DELETE", &format!("{target}/backup/jobs/{id}"), None).await;
 }
 
+#[tokio::test]
+async fn restored_interrupted_bank_match_can_be_reset() {
+    let Some((_, mut b)) = backup_owner().await else { return };
+    let base = new_company(&mut b, "Falcon Trading LLC").await;
+    b.ok(
+        "POST",
+        &format!("{base}/customers"),
+        Some(json!({"kind":"individual","name":"Maryam",
+        "address":{"street":"Al Wasl","city":"Dubai","emirate":"DXB","country":"AE"}})),
+    )
+    .await;
+    let doc = invoice_for(&b, &base).await;
+    let draft = b.ok("POST", &format!("{base}/invoices"), Some(doc)).await;
+    let id = draft["id"].as_str().unwrap();
+    b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    let account = b.ok("POST", &format!("{base}/bank/accounts"), Some(json!({"name":"Current"}))).await;
+    let csv = "Transaction Date;Description;Ref No.;Debit;Credit\n11/12/2026;Transfer;R100;;50.00\n";
+    b.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", account["id"].as_str().unwrap()),
+        Some(json!({"content":csv,"filename":"statement"})),
+    )
+    .await;
+    let line = b.ok("GET", &format!("{base}/bank/transactions"), None).await["items"][0]["id"].clone();
+    let link = |id: &str| json!({"links":[{"kind":"invoice","id":id,"amount":"50"}]});
+    b.ok("POST", &format!("{base}/bank/transactions/{}/match", line.as_str().unwrap()), Some(link(id))).await;
+    let parts: Vec<_> = export(&mut b, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    // The receipt committed, but the statement still holds the planned link.
+    let interrupted = resign(&parts, &entry(&parts, "data/bank_transactions/"), |bytes| {
+        let mut row: Value = serde_json::from_slice(&bytes).unwrap();
+        let pid = &mut row["data"]["json"]["links"][0]["payment_id"];
+        assert!(pid.is_string());
+        *pid = Value::Null;
+        assert_eq!(row["status"], "matched");
+        format!("{row}\n").into_bytes()
+    });
+    let dest = new_company(&mut b, "Restored LLC").await;
+    let j = restore(&mut b, &dest, &interrupted, ZIP_PW, true).await;
+    assert_eq!(j["status"], "restored", "{j}");
+    let tx = b.ok("GET", &format!("{dest}/bank/transactions"), None).await["items"][0].clone();
+    let path = format!("{dest}/bank/transactions/{}", tx["id"].as_str().unwrap());
+    let copy = b.ok("GET", &format!("{dest}/invoices"), None).await[0]["id"].as_str().unwrap().to_string();
+    let invoice = format!("{dest}/invoices/{copy}");
+    b.ok("POST", &format!("{path}/reset"), None).await;
+    assert_eq!(b.ok("GET", &invoice, None).await["payments"], json!([]));
+    b.ok("POST", &format!("{path}/match"), Some(link(&copy))).await;
+    let saved = b.ok("GET", &invoice, None).await;
+    assert_eq!(saved["payments"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["totals"]["due"], "55.00");
+}
+
 /// A new invoice for the first customer of a company.
 async fn invoice_for(b: &Browser, base: &str) -> Value {
     let mut b = b.clone();

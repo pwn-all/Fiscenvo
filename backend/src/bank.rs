@@ -3800,6 +3800,17 @@ fn payment_reference(t: &Tx) -> String {
     format!("{bank} · {}", t.id).trim_start_matches(" · ").to_string()
 }
 
+/// A bare line id is translated by the backup's ordinary id remap. A bank reference
+/// can itself contain a middle dot, so only consider the final segment.
+pub(crate) fn remap_payment_reference(reference: &mut String, mapped: impl FnOnce(Uuid) -> Option<Uuid>) {
+    if let Some((bank, old)) = reference.rsplit_once(" · ")
+        && let Ok(old) = old.parse::<Uuid>()
+        && let Some(new) = mapped(old)
+    {
+        *reference = format!("{bank} · {new}");
+    }
+}
+
 fn recorded_by(p: &invoices::Payment, line: Uuid) -> bool {
     p.reference.as_deref().is_some_and(|r| r.ends_with(&line.to_string()))
 }
