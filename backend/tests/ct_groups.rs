@@ -1158,6 +1158,13 @@ async fn group_apportions_residual_input_tax_over_all_members() {
     assert_eq!(d(&f["vat_accounts"]["input"]["timing"]), "50", "only the recoverable share is outstanding");
     let faf = b.ok("GET", &format!("/api/companies/{a}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
     assert_eq!(faf["vat_accounts"]["ok"], true, "{}", faf["vat_accounts"]);
+    // The input tax change of the unpaid bill (Art. 54(2)) with the member on the cash basis and the representative on
+    // accrual: the same 50 taken back, and both the return and the audit file still reconcile.
+    let later = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-10-01"), None).await;
+    assert_eq!(d(&later["vat"]["input_vat"]["box9"]), "-50");
+    assert_eq!(later["vat_accounts"]["ok"], true, "{}", later["vat_accounts"]);
+    let faf = b.ok("GET", &format!("/api/companies/{a}/faf/check?from=2026-10-01&to=2026-12-31"), None).await;
+    assert_eq!(faf["vat_accounts"]["ok"], true, "{}", faf["vat_accounts"]);
 }
 
 /// The group's percentage reaches each member's own records (Executive Regulation Art. 12(1)(g): one taxable person):
