@@ -429,8 +429,10 @@ foreign tax credit.
   disclosure restored passes through it (`corporate_tax::rd_through`; test `rd_tax_credit_from_projects_to_the_return`:
   2026 corrected after 2027 was approved, the 11,250 restored reaches 2028), unless that return lost what it carried
   in: ownership continuity failed or a claw-back applied (`ct.rd.carried_lost`: `continuity` (the return's answer) or
-  `clawback`, recorded even when nothing was carried in then; for the shareholder register's per-period test see
-  *Ownership* below), so a credit restored since is lost there too, and after a claw-back the
+  `clawback`, recorded even when nothing was carried in then, judged on the period's first day and whether it was a
+  Qualifying Free Zone Person, as its result keeps them; results kept before that judge by the period's last day; for
+  the shareholder register's per-period test see *Ownership* below), so a credit restored since is lost there too,
+  and after a claw-back the
   credit used counts afresh (MD24 Art. 5(1), 16(2); test `rd_through_a_period_that_lost_what_it_carried`). A
   disclosure that takes credit away (more tax of its period uses more of it) while a later filed return used that
   credit lists that return (`rd_overused`: its period and the amount it used beyond what is left; *Later returns used

@@ -714,6 +714,12 @@ pub struct Result {
     /// this period, nor does one a disclosure of such a period restores since (`passes`).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "iso_date_opt")]
     pub continuity_cut: Option<Date>,
+    /// The Tax Period's first day and whether it was a Qualifying Free Zone Person, which an R&D credit a later disclosure
+    /// brings in is clawed back by (`carried_lost`). Results kept before leave them out.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "iso_date_opt")]
+    pub start: Option<Date>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub qualifying_free_zone: bool,
     pub taxable_income: Decimal,
     pub zero_rate_band: Decimal,
     pub tax: Decimal,
@@ -835,6 +841,8 @@ pub(crate) fn compute_with_attribution(
         continuity_cut: inp
             .continuity_cut
             .filter(|_| inp.loss_continuity && !inp.listed && inp.entity == Entity::Juridical),
+        start: Some(inp.start),
+        qualifying_free_zone: inp.qualifying_free_zone,
         ..Default::default()
     };
     let w = &mut out.warnings;
@@ -1230,22 +1238,18 @@ pub(crate) fn rd_before_use(r: &Result, carried: &RdCarry, end: Date) -> RdCarry
 }
 
 /// What a filed Tax Period ending `end` lost of what it carried in (`RdSchedule::carried_lost`). One kept without an R&D
-/// schedule (nothing carried in nor claimed when filed) says it by its own facts against what reaches it now: Small
-/// Business Relief applied or no longer a Taxable Person within five years of the last claim (MD 24/2026 Art. 16(2)),
-/// else its ownership continuity failed (the only answer it recorded, Art. 5(1)).
-// shortcut: without a schedule the window is tested by the period's end (its start is not kept) and a Qualifying Free
-// Zone Person's own event is not known; keep the start and the status in `Result` if a changed financial year or a
-// free zone claim needs it.
+/// schedule (nothing carried in nor claimed when filed) says it by its own facts against what reaches it now, as
+/// `rd_credit` does: no longer a Taxable Person, Small Business Relief applied or a Qualifying Free Zone Person since
+/// the last claim, in a period starting within five years of it (MD 24/2026 Art. 16(2)), else its ownership continuity
+/// failed (Art. 5(1)). Results kept before their start was tell the window by their end.
 fn carried_lost(r: &Result, carried: &RdCarry, end: Date) -> Option<String> {
     if let Some(s) = &r.rd {
         return s.carried_lost.clone();
     }
-    let window = carried.last_claim.as_ref().is_some_and(|c| end <= rd_clawback_until(c.end));
-    if (!r.taxable_person || r.sbr_applied) && window {
-        Some("clawback".into())
-    } else {
-        r.continuity_failed.then(|| "continuity".into())
-    }
+    let last = carried.last_claim.as_ref();
+    let window = last.is_some_and(|c| r.start.unwrap_or(end) <= rd_clawback_until(c.end));
+    let event = !r.taxable_person || r.sbr_applied || (r.qualifying_free_zone && last.is_some_and(|c| !c.qfzp));
+    if event && window { Some("clawback".into()) } else { r.continuity_failed.then(|| "continuity".into()) }
 }
 
 /// The R&D credits a filed Tax Period ending `end` carries out when what it carried in (`carried`) changed after it
@@ -3402,6 +3406,23 @@ mod tests {
         let r = compute(&sbr);
         assert!(r.rd.is_none() && r.sbr_applied);
         assert_eq!(rd_through(&r, &carried, e27), RdCarry::default());
+        // A Qualifying Free Zone Person since the claim, and a period starting within the five years though ending after
+        // them (a changed financial year), claw back too.
+        let mut fz = input(s27, e27, "1375000", "5000000");
+        fz.qualifying_free_zone = true;
+        let r = compute(&fz);
+        assert!(r.rd.is_none() && r.qualifying_free_zone);
+        assert_eq!(rd_through(&r, &carried, e27), RdCarry::default());
+        // The last claim's period ended 30 June 2026: the five years end on 30 June 2031.
+        let late = RdCarry { last_claim: claim(date(2026, Month::June, 30)), ..carried.clone() };
+        let (s31, e31) = year(2031);
+        let mut r = compute(&sbr);
+        r.start = Some(s31);
+        assert_eq!(rd_through(&r, &late, e31), RdCarry::default(), "starts within the five years");
+        r.start = Some(date(2031, Month::July, 1));
+        assert_eq!(rd_through(&r, &late, e31).credits.len(), 1, "starts after them");
+        r.start = None; // kept before its start was: by its end
+        assert_eq!(rd_through(&r, &late, e31).credits.len(), 1);
         // 2028 was filed with 2026's credit carried in; a 2027 claim worked out since is the last one now.
         let mut c = input(s28, e28, "400000", "5000000");
         c.rd_carried = carried.clone();
