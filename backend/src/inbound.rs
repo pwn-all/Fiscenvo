@@ -1780,7 +1780,7 @@ async fn convert_sale(
     doc.invoice_id = Some(sale.id);
     doc.confirmed = confirm.clone().filter(|_| !blocked.is_empty());
     let mut tx = ctx.begin(&st.db).await?;
-    invoices::insert_received(&mut tx, ctx, &mut sale).await?;
+    invoices::insert_received(st, &mut tx, ctx, &mut sale).await?;
     let done = sqlx::query(
         "UPDATE inbound_invoices SET status = 'converted', data = $3, updated_at = now() \
          WHERE id = $1 AND company_id = $2 AND status = 'ready'",

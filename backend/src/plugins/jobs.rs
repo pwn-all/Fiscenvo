@@ -382,12 +382,18 @@ fn event_permission(kind: &str) -> &'static str {
     }
 }
 
-/// Queues `kind` for the company's plugins that listen to it (called by `webhooks::emit`). Best effort.
-pub async fn enqueue_event(st: &AppState, company: Uuid, kind: &str, data: &Value) {
+/// Queues `kind` for the company's plugins that listen to it.
+pub(crate) async fn enqueue_event(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    company: Uuid,
+    kind: &str,
+    data: &Value,
+) -> AppResult<()> {
     if st.cfg.plugins.key.is_none() || st.cfg.plugins.policy == super::Policy::Off {
-        return;
+        return Ok(());
     }
-    let res = sqlx::query(
+    sqlx::query(
         "INSERT INTO plugin_jobs (id, install_id, company_id, kind, name, data) \
          SELECT gen_random_uuid(), i.id, i.company_id, 'event', $2, $3::jsonb FROM plugin_installs i \
          WHERE i.company_id = $1 AND i.enabled AND $2 = ANY(i.events) AND 'events.receive' = ANY(i.granted) \
@@ -397,11 +403,9 @@ pub async fn enqueue_event(st: &AppState, company: Uuid, kind: &str, data: &Valu
     .bind(kind)
     .bind(data.to_string())
     .bind(event_permission(kind))
-    .execute(&st.db)
-    .await;
-    if let Err(e) = res {
-        tracing::warn!("plugin event {kind} not queued: {e}");
-    }
+    .execute(tx)
+    .await?;
+    Ok(())
 }
 
 /// The admin-visible addresses of an install's webhooks.

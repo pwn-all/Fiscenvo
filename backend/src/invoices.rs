@@ -2928,19 +2928,17 @@ pub(crate) async fn issue_loaded(
     }
     let issued = json!({ "invoice_id": id, "number": number, "expense_id": s.doc.expense_id });
     ctx.audit_tx(&mut tx, "invoice.issued", issued).await?;
-    tx.commit().await?;
-    crate::statements::audit_check(st, ctx, s.doc.credit_check.as_ref(), s.doc.input.customer_id, id).await;
-    match &booked {
-        // A purchase, not a sale: integrations hear of the expense it booked.
-        Some(e) => crate::expenses::inserted(st, ctx, e).await,
-        None => {
-            let event = if s.kind == "credit_note" { "credit_note.issued" } else { "invoice.issued" };
-            let data = json!({ "object": s.kind, "id": id, "number": number, "status": "issued" });
-            crate::webhooks::emit(st, ctx.id, event, data).await;
-        }
-    }
     s.status = "issued".into();
     s.number = Some(number);
+    if booked.is_none() {
+        queue_issued(st, &mut tx, ctx, &s).await?;
+    }
+    tx.commit().await?;
+    crate::statements::audit_check(st, ctx, s.doc.credit_check.as_ref(), s.doc.input.customer_id, id).await;
+    // For a self-billed purchase integrations hear of the expense it booked.
+    if let Some(e) = &booked {
+        crate::expenses::inserted(st, ctx, e).await;
+    }
     // A credit note first settles what the customer still owes on the invoice it corrects; whatever
     // is left stays as credit to apply elsewhere or refund. (A self-billed one settled with its purchase above.)
     // A credit note for several invoices settles them in order, the original first, while credit is left.
@@ -3347,8 +3345,26 @@ pub async fn received_sale(
     Ok(s)
 }
 
+/// A till can issue a sale with several payments already on it. Its retry sees the issued
+/// document, so those notifications must be durable at the same time as the sale.
+async fn queue_issued(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
+    let event = if s.kind == "credit_note" { "credit_note.issued" } else { "invoice.issued" };
+    let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": "issued" });
+    crate::webhooks::emit_in(st, tx, ctx.id, event, &data).await?;
+    let tenders: Vec<_> = s.doc.payments.iter().filter(|p| p.applied_with.is_none()).map(|p| p.id).collect();
+    for (event, data) in payment_events(s, &tenders, false) {
+        crate::webhooks::emit_in(st, tx, ctx.id, event, &data).await?;
+    }
+    Ok(())
+}
+
 /// Stores a sale from `received_sale` in the caller's transaction; its number refuses the same document twice.
-pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+pub async fn insert_received(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    s: &mut Stored,
+) -> AppResult<()> {
     if let Some(id) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
         ensure_creditable(&load_in(tx, ctx, id).await?)?;
     }
@@ -3373,14 +3389,11 @@ pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &
         Err(e) => return Err(e.into()),
     }
     crate::review::consider_in(tx, ctx, "invoice", s.id, Some("import")).await?;
-    Ok(())
+    queue_issued(st, tx, ctx, s).await
 }
 
-/// After a received sale is stored: integrations hear of it, and a credit note settles the sale it corrects.
+/// After a received sale is stored, a credit note settles the sale it corrects.
 pub async fn received_booked(st: &AppState, ctx: &CompanyCtx, mut s: Stored) -> Stored {
-    let event = if s.kind == "credit_note" { "credit_note.issued" } else { "invoice.issued" };
-    let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": "issued" });
-    crate::webhooks::emit(st, ctx.id, event, data).await;
     let original = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id);
     if let Some(original) = original.filter(|_| s.kind == "credit_note") {
         let auto = ApplyIn { invoice_id: Some(original), amount: None, date: Some(s.doc.input.issue_date.clone()) };
@@ -3839,20 +3852,25 @@ async fn deposit_accounts_route(State(st): State<AppState>, ctx: CompanyCtx) -> 
 /// One payment event per entry, one settlement event for the whole write. A receipt can pay an
 /// already settled invoice again (for example a second checkout on a retired payment link).
 pub(crate) async fn emit_payments(st: &AppState, ctx: &CompanyCtx, s: &Stored, payments: &[Uuid], was_paid: bool) {
-    let Some(last) = payments.last() else { return };
+    for (event, data) in payment_events(s, payments, was_paid) {
+        crate::webhooks::emit(st, ctx.id, event, data).await;
+    }
+}
+
+fn payment_events(s: &Stored, payments: &[Uuid], was_paid: bool) -> Vec<(&'static str, Value)> {
+    let Some(last) = payments.last() else { return Vec::new() };
     let status = s.payment_status(&s.doc.totals());
     let data = |payment: &Uuid| json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": payment });
-    for payment in payments {
-        crate::webhooks::emit(st, ctx.id, "payment.recorded", data(payment)).await;
-    }
+    let mut events: Vec<_> = payments.iter().map(|p| ("payment.recorded", data(p))).collect();
     if s.kind == "invoice" {
         let event = match status {
             "paid" if !was_paid => "invoice.paid",
             "partial" => "invoice.partially_paid",
-            _ => return,
+            _ => return events,
         };
-        crate::webhooks::emit(st, ctx.id, event, data(last)).await;
+        events.push((event, data(last)));
     }
+    events
 }
 
 #[derive(Deserialize, Default)]

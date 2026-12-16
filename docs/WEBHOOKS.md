@@ -117,6 +117,8 @@ fn verify(secret: &str, header: &str, raw_body: &[u8], now: i64) -> bool {
 
 ## Delivery, retries and pausing
 
+- Issuing a sale or credit note queues its deliveries in the same transaction, including payments
+  taken at the till. A restart after issue leaves those deliveries ready for the worker.
 - Respond with any `2xx` within 10 seconds. Anything else, a timeout or a connection error is a failure.
 - Failures are retried after 1 minute, 5 minutes, 30 minutes, 2 hours, 5 hours, 10 hours, then every
   12 hours: 11 attempts over about 2.7 days, after which the delivery is marked failed.

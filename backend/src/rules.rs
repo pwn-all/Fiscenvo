@@ -567,14 +567,28 @@ pub async fn emit(
     fields: &[String],
     chain: &[Uuid],
 ) {
+    if let Err(e) = queue(&st.db, company, object, id, event, fields, chain).await {
+        tracing::warn!("automation event {object}.{event} not queued: {e:?}");
+    }
+}
+
+async fn queue(
+    db: impl sqlx::PgExecutor<'_>,
+    company: Uuid,
+    object: &str,
+    id: Uuid,
+    event: &str,
+    fields: &[String],
+    chain: &[Uuid],
+) -> AppResult<()> {
     if chain.len() >= MAX_CHAIN {
-        return;
+        return Ok(());
     }
     let mut events = vec![event.to_string()];
     if event == "updated" && !fields.is_empty() {
         events.push("field_changed".into());
     }
-    let res = sqlx::query(
+    sqlx::query(
         "INSERT INTO automation_events (id, company_id, object, record_id, event, fields, chain) \
          SELECT gen_random_uuid(), $1, $2, $3, e, $5, $6 FROM unnest($4::text[]) AS e \
          WHERE EXISTS (SELECT 1 FROM automation_rules r WHERE r.company_id = $1 AND r.active AND r.object = $2 AND r.event = e) \
@@ -587,16 +601,19 @@ pub async fn emit(
     .bind(fields)
     .bind(chain)
     .bind(MAX_QUEUE)
-    .execute(&st.db)
-    .await;
-    if let Err(e) = res {
-        tracing::warn!("automation event {object}.{event} not queued: {e}");
-    }
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
-/// The webhook events that are also rule events (called by `webhooks::emit`).
-pub async fn on_webhook_event(st: &AppState, company: Uuid, kind: &str, data: &Value) {
-    let Some(id) = data["id"].as_str().and_then(|s| s.parse::<Uuid>().ok()) else { return };
+/// The webhook events that are also rule events.
+pub(crate) async fn on_webhook_event(
+    tx: &mut sqlx::PgConnection,
+    company: Uuid,
+    kind: &str,
+    data: &Value,
+) -> AppResult<()> {
+    let Some(id) = data["id"].as_str().and_then(|s| s.parse::<Uuid>().ok()) else { return Ok(()) };
     let (object, event) = match kind {
         "invoice.issued" | "credit_note.issued" => ("invoice", "issued"),
         "invoice.paid" => ("invoice", "paid"),
@@ -606,12 +623,13 @@ pub async fn on_webhook_event(st: &AppState, company: Uuid, kind: &str, data: &V
         "expense.approved" => ("expense", "approved"),
         "customer.created" => ("customer", "created"),
         "purchase_order.sent" => ("purchase_order", "sent"),
-        _ => return,
+        _ => return Ok(()),
     };
-    emit(st, company, object, id, event, &[], &[]).await;
+    queue(&mut *tx, company, object, id, event, &[], &[]).await?;
     if kind == "expense.created" && data["status"] == "pending" {
-        emit(st, company, object, id, "submitted", &[], &[]).await;
+        queue(tx, company, object, id, "submitted", &[], &[]).await?;
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
