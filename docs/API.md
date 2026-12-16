@@ -2194,6 +2194,10 @@ A whole company at a cut-over date: chart of accounts, opening balances, custome
 documents and an archive of settled ones ([MIGRATION.md](MIGRATION.md)). API tokens and messenger
 sessions get `403`.
 
+The first opening fixes the company's cut-over, even without open documents. A different date or
+second trial balance appears in `report.blocking` and returns `409 cannot_import` on import.
+Spreadsheet open items use the same date (`409 cutover_fixed` on a mismatch).
+
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/migrate` | – | `{sources: {zoho, qbo, xero, tally}: boolean, zoho_dcs: string[], redirect_uri, current: {id, source, status} \| null, archived: number}` |

@@ -163,15 +163,36 @@ fn guard(ctx: &CompanyCtx) -> AppResult<()> {
     Ok(())
 }
 
-/// The company's cut-over: the day of the documents a move or an earlier import brought over, if any.
-async fn company_cutover(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Date>> {
-    Ok(sqlx::query_scalar(
-        "SELECT imported_cutover FROM invoices WHERE company_id = $1 AND imported_cutover IS NOT NULL \
-         UNION SELECT imported_cutover FROM expenses WHERE company_id = $1 AND imported_cutover IS NOT NULL LIMIT 1",
+/// Both connectors and spreadsheets share one opening. An opening journal can have no
+/// documents, and a spreadsheet's opening journal may have been entered by hand.
+pub(crate) async fn cutover_conflict(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    cutover: Date,
+    new_journal: bool,
+) -> AppResult<Option<String>> {
+    let day = cutover.to_string();
+    let fixed: Option<String> = sqlx::query_scalar(
+        "SELECT fixed FROM ( \
+            SELECT source_id AS fixed FROM migration_records WHERE company_id = $1 AND kind = 'opening' \
+            UNION ALL SELECT to_char(imported_cutover, 'YYYY-MM-DD') FROM invoices WHERE company_id = $1 AND imported_cutover IS NOT NULL \
+            UNION ALL SELECT to_char(imported_cutover, 'YYYY-MM-DD') FROM expenses WHERE company_id = $1 AND imported_cutover IS NOT NULL \
+         ) openings WHERE $3 OR fixed <> $2 LIMIT 1",
     )
     .bind(ctx.id)
-    .fetch_optional(&st.db)
-    .await?)
+    .bind(&day)
+    .bind(new_journal)
+    .fetch_optional(db)
+    .await?;
+    Ok(fixed.map(|date| {
+        if day == date {
+            format!(
+                "This company already has an opening on {date}. Reconcile it before bringing in another trial balance."
+            )
+        } else {
+            format!("This company's cut-over is {date}. Use that date.")
+        }
+    }))
 }
 
 /// Why open items cannot come in at `cutover` (`409`), checked again inside the import.
@@ -179,8 +200,8 @@ async fn refused(st: &AppState, ctx: &CompanyCtx, cutover: Date) -> AppResult<()
     if cutover > invoices::today() {
         return Err(AppError::field("cutover", "in_future"));
     }
-    if let Some(fixed) = company_cutover(st, ctx).await?.filter(|d| *d != cutover) {
-        return Err(AppError::conflict("cutover_fixed", format!("This company's cut-over is {fixed}: use that date")));
+    if let Some(reason) = cutover_conflict(&st.db, ctx, cutover, false).await? {
+        return Err(AppError::conflict("cutover_fixed", reason));
     }
     if filings::books_closed_until(&st.db, ctx.id).await?.is_some_and(|c| c >= cutover) {
         return Err(AppError::conflict("period_locked", "The books are closed over this cut-over"));

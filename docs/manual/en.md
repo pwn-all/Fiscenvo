@@ -1154,6 +1154,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   matched to the customer's invoices by themselves. **Bank statement** shows what the bank recorded in it and
   **Save to Files** keeps it as evidence. **Close** stops it taking payments. Details:
   [VIRTUAL-ACCOUNTS.md](../VIRTUAL-ACCOUNTS.md).
+- **Moving from another app** fixes one cut-over date for the company. Use the same source and
+  date on a retry. The opening is recorded once, even if it has no unpaid invoices or bills.
 - **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the
   cut-over**, bring in what was still open at your cut-over date from a spreadsheet, after posting the opening journal
   on that date (section 2 of [MIGRATION.md](../MIGRATION.md#open-items-from-a-spreadsheet)): they stay out of VAT

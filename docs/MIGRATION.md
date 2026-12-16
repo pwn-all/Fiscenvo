@@ -55,9 +55,14 @@ decides. "Check again" re-runs the dry run with the edited mapping. **Import** w
 database transaction, together with the move's "done" state; one import runs per company at a time
 (another gets `409 busy`), so concurrent requests cannot bring anything twice.
 
-Running the move again (a second pass after more documents were settled, or an interrupted first one)
-brings nothing twice: every imported record is remembered by its source id (`migration_records`),
-including the opening journal per cut-over date.
+The first opening fixes **one cut-over date per company**, including a move with a trial balance
+and no open documents. Repeat the move with the same source and date. The import remembers each
+source id in `migration_records` and skips the existing opening. A second trial balance from another
+connector or a different cut-over appears in `report.blocking` and cannot be applied (`409 cannot_import`).
+Spreadsheets share the date. If an old opening is wrong, reconcile the control accounts and correct
+the books in an open period. Re-importing does not replace an earlier opening or a filed return.
+Keep the source trial balance and supporting documents (Tax Procedures Executive Regulation,
+Cabinet Decision 74 of 2023, Article 2).
 
 ## Open items from a spreadsheet
 

@@ -2025,7 +2025,10 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             "the opening trial balance could not be read: retry, or pick a cut-over the source can report".into(),
         );
     }
-    if done.contains_key(&opening_key) {
+    let new_journal = !lines.is_empty() && !done.contains_key(&opening_key);
+    if let Some(reason) = crate::opening::cutover_conflict(&st.db, ctx, cutover, new_journal).await? {
+        blocking.push(reason);
+    } else if done.contains_key(&opening_key) {
         already += 1;
     } else if !lines.is_empty() {
         // A journal holds at most 100 lines: larger trial balances go in parts through a clearing
@@ -2489,6 +2492,12 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResu
         .bind(seal_doc(&ctx.dek, "ledger_settings", ctx.id, &s))
         .execute(&mut *tx)
         .await?;
+    }
+    // A spreadsheet import may have committed between planning and this transaction.
+    // Serialize the last check with it and with a second move even if the lease expired.
+    sqlx::query("SELECT id FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
+    if let Some(reason) = crate::opening::cutover_conflict(&mut *tx, ctx, p.cutover, !p.journals.is_empty()).await? {
+        return Err(AppError::conflict("cannot_import", reason));
     }
     for (id, j) in &p.journals {
         crate::review::consider_in(&mut tx, ctx, "journal", *id, Some("import")).await?;

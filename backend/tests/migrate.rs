@@ -678,6 +678,25 @@ async fn moving_from_other_apps() {
     assert_eq!(ceo.ok("GET", &format!("{base}/ledger/journals"), None).await.as_array().unwrap().len(), 2);
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30"), None).await;
     assert_eq!((tb["total_debit"].as_str(), tb["total_credit"].as_str()), (Some("5000.00"), Some("5000.00")), "{tb}");
+
+    // The opening alone fixes the day, even without any imported invoices or bills.
+    let rows = json!([{"number":"X", "date":"2026-06-01", "contact":"Oasis", "open":"1000"}]);
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/opening-items/preview"),
+            Some(json!({"cutover":"2026-07-01","kind":"invoices","rows":rows})),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cutover_fixed")), "{err}");
+    // A different connector must not add another trial balance on that day either.
+    let (other, preview) = connect(&mut ceo, &base, "xero", json!({})).await;
+    assert!(!preview["report"]["blocking"].as_array().unwrap().is_empty());
+    assert_eq!(
+        ceo.call("POST", &format!("{base}/migrate/{other}/import"), Some(json!({}))).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(ceo.ok("GET", &format!("{base}/ledger/journals"), None).await.as_array().unwrap().len(), 2);
 }
 
 /// An account added while an import waits to write the chart: the code the import planned is taken, so the import is
