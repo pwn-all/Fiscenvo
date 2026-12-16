@@ -1399,8 +1399,11 @@ whose VAT return is not filed moves that period's 1300/1310 entries: file the VA
 
 ## Tax archive
 
-When a VAT or Excise return is marked filed, and when the books are closed, Fiscenvo keeps in Files → **Tax archive** (a
-folder of the Tax area for owners and admins only, as the audit trail in it is; retained for 5 years, versions only) the period's FTA Audit File with its `.seal`, the
+When a VAT or Excise return is marked filed or the books are closed, Fiscenvo saves a copy in
+Files → **Tax archive**. Owners and admins with Tax access can open this managed folder. Retention
+lasts at least five years after the end of the latest version's UAE calendar year. Extend this
+period where needed, including for records you rely on for Corporate Tax. The folder holds the
+period's FTA Audit File with its `.seal`, the
 return's sealed files (JSON; for VAT also CSV and XLSX) and the audit trail from the period's start (FTA Requirements
 Document 3.1.3). A filled [EmaraTax offline template](#emaratax-offline-template) is kept there too, each time one is
 made. A VAT group's period a member joined or left within (a day the FTA set) has an audit file for each part of
@@ -1408,7 +1411,9 @@ the same membership (`<TRN>_FAF_<from>_<to>`), the member's own return one of it
 leaves the return's files and the audit trail archived all the same (the error is logged). Archiving again adds
 versions; nothing is deleted. Tax → Archive lists them; *Archive again* on a filed
 return makes them for one filed before the archive existed ([FILES.md](FILES.md#tax-archive)). A company with real
-estate keeps VAT records 15 years: lengthen the folder's retention.
+estate keeps VAT records 15 years. Lengthen the folder's retention for those records.
+Use the **Managed** folder. Earlier archives remain accessible in Files. Check their retention
+and access and use **Archive again** to put a new copy in the managed archive.
 
 ## Corporate Tax filing pack
 

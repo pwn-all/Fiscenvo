@@ -1008,7 +1008,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] CRM with pipeline, contracts and bank response packs; AI campaigns by email and AI phone calls
 - [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example
 - [x] Point of sale with register sessions, barcode scanning, 80 mm receipts and Z reports
-- [x] Files: folders with access and retention, versions, share links, simple e-signatures, document requests
+- [x] Files with retention from the latest version, a managed tax archive, share links, simple e-signatures and document requests
 - [x] Margin scheme, disclosed agent and self-billing PINT AE scenarios
 - [x] Native adapters for ASPs with public APIs (A-Cube, Flick Network)
 - [x] Supplier portal, supplier payments by ISO 20022 pain.001 or CSV file, credit card accounts, WooCommerce

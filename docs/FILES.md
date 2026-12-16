@@ -319,10 +319,17 @@ Files (FTA Requirements Document 3.1.3): one folder per period (`VAT 2026-01-01 
 2026-05-31`) with the FTA Audit File and its `.seal` (closing the books: the company's own, a VAT group member's too; the group's
 is kept with its return), the return's sealed files, the filled EmaraTax offline template
 (each time one is made: [TAX-FILING.md](TAX-FILING.md#emaratax-offline-template)) and the audit trail export. The folder
-is for owners and admins only (its members are the owners and admins when it is made: the audit trail is theirs to
-read), in the Tax area, and keeps its files 5 years after the year they were added
-(`409 retention` on a deletion); lengthen it for real estate. Archiving a period again adds a version to each file;
-the earlier copy stays. The archive is in the full backup like every file ([TAX-FILING.md](TAX-FILING.md#tax-archive)).
+is for current owners and admins with Tax access. It keeps records through at least five years after the end
+of the UAE calendar year of the newest version (`409 retention` on deletion). Extend it for real estate.
+Archiving a period again adds versions and keeps the earlier copies. The archive is in the full backup
+like every file ([TAX-FILING.md](TAX-FILING.md#tax-archive)).
+
+Look for **Managed**. Only the archive writer can designate these folders. Names, parents and access
+are fixed. Files in these folders stay in place while retained. A folder with the same name,
+even one copied from a template, never receives automatic copies.
+Older versions did not mark their archive folders. Existing files stay in place with their existing rules.
+Check those folders’ access and retention in Files and use **Archive again** on old filed returns to
+create protected copies. The new archive honours a longer retention on an older Tax-area archive root.
 
 **Bank files** (Tax archive → Bank files): each file the app makes for a bank, exactly as it leaves, linked to its
 record: a supplier payment batch's pain.001 or CSV at each download (`<batch number>.xml|csv`, a new version each time:
@@ -378,7 +385,7 @@ type FileItem = {
   versions: number; version_id: string; keep_until: string | null; can_write: boolean; created_at: string; updated_at: string;
 };
 type Folder = { id: string; parent_id: string | null; name: string; path: string; area: Area | null; members: string[];
-  retention_years: number | null; keep_years: number | null; can_write: boolean };
+  retention_years: number | null; keep_years: number | null; can_write: boolean; managed_archive: boolean };
 type PublicLink = { id: string; kind: "share" | "signature" | "request"; status: "open" | "received" | "accepted" | "signed";
   url: string | null /* the key: see Links */; can_write: boolean; file_id: string | null; folder_id: string | null; file_name: string | null; recipient: string | null;
   email: string | null; title: string | null; due_date: string | null; expires_at: string | null; revoked: boolean;
@@ -399,8 +406,8 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | GET | `/files/attachments` | – | `[{source: "expense" \| "inbox" \| "contract" \| "employee_document", id, name, mime, date, content, record}]` |
 | GET | `/files/folders` | – | `Folder[]` the member sees, by path |
 | POST | `/files/folders` | `{name, parent_id?, area?, members?, retention_years?}` | `201 Folder` (`403` for access or retention from a non-admin) |
-| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle; `403 owner_only` to shorten retention) |
-| DELETE | `/files/folders/:id` | – | `204` to the trash (`409 folder_not_empty`) |
+| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle, `403 owner_only` to shorten retention). A managed folder can only change retention (`409 managed_archive`). Its effective minimum is five years (`422 retention_years: out_of_range`). |
+| DELETE | `/files/folders/:id` | – | `204` to the trash (`409 folder_not_empty` or `managed_archive`) |
 | GET | `/files/links` | – | `PublicLink[]` (shares, signatures and requests the member sees) |
 | DELETE | `/files/links/:id` | – | `204` (revoked; `403 area_restricted` unless `can_write`) |
 | POST | `/files/:id/share` | `{days?: 1..365, password?}` | `PublicLink` |

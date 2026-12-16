@@ -362,6 +362,8 @@ async fn copy_folders(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppR
         let mut data: crate::files::FolderData =
             open_doc(&from.dek, "file_folders", id, r.get::<Vec<u8>, _>("data").as_slice())?;
         data.members.clear();
+        // The destination generates its own managed archive.
+        data.managed_archive = false;
         let nid = map[&id];
         let parent: Option<Uuid> = r.get("parent_id");
         let inserted=sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING")

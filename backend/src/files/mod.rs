@@ -92,9 +92,10 @@ pub struct FolderData {
     pub area: Option<Area>,
     /// Only these members see it (owners and admins always do: they manage the folders).
     pub members: Vec<Uuid>,
-    /// Files in it (and in its subfolders) cannot be deleted for this many years after the end of the year
-    /// they were added.
+    /// Full calendar years of retention after the latest version.
     pub retention_years: Option<u32>,
+    /// Set only by the archive writer. A name, even a matching path, grants no archive identity.
+    pub(crate) managed_archive: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -228,7 +229,8 @@ pub fn sees(ctx: &CompanyCtx, area: Area, write: bool) -> bool {
 }
 
 fn allowed(ctx: &CompanyCtx, d: &FolderData, write: bool) -> bool {
-    d.area.is_none_or(|a| sees(ctx, a, write))
+    (!d.managed_archive || ctx.role >= Role::Admin)
+        && d.area.is_none_or(|a| sees(ctx, a, write))
         && (d.members.is_empty() || ctx.role >= Role::Admin || d.members.contains(&ctx.auth.user_id))
 }
 
@@ -299,7 +301,13 @@ impl Tree {
 
     /// The longest retention of the folder and its ancestors.
     pub fn retention(&self, id: Option<Uuid>) -> Option<u32> {
-        self.chain(id).unwrap_or_default().iter().filter_map(|f| f.data.retention_years).max()
+        self.chain(id)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|f| {
+                f.data.retention_years.max(f.data.managed_archive.then_some(crate::return_file::ARCHIVE_YEARS))
+            })
+            .max()
     }
 
     fn path(&self, id: Option<Uuid>) -> String {
@@ -866,15 +874,9 @@ pub(crate) async fn archive_folder(st: &AppState, ctx: &CompanyCtx, path: &[&str
 async fn archive_folder_for(st: &AppState, ctx: &CompanyCtx, path: &[&str], years: u32, last: Area) -> AppResult<Uuid> {
     let mut tx = ctx.begin(&st.db).await?;
     lock_hierarchy(&mut tx, ctx).await?;
-    // Owners and admins always see a folder with members; naming them shuts everyone else out.
-    let admins: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM memberships WHERE company_id = $1 AND role IN ('owner', 'admin') ORDER BY user_id",
-    )
-    .bind(ctx.id)
-    .fetch_all(&mut *tx)
-    .await?;
     let mut parent: Option<Uuid> = None;
     for (depth, name) in path.iter().enumerate() {
+        let area = Some(if depth + 1 == path.len() { last } else { Area::Tax });
         let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
             "SELECT id, data FROM file_folders WHERE company_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL",
         )
@@ -883,10 +885,20 @@ async fn archive_folder_for(st: &AppState, ctx: &CompanyCtx, path: &[&str], year
         .fetch_all(&mut *tx)
         .await?;
         let mut found = None;
+        let mut keep = years.max(crate::return_file::ARCHIVE_YEARS);
         for (id, sealed) in rows {
-            if open_doc::<FolderData>(&ctx.dek, "file_folders", id, &sealed)?.name == *name {
+            let folder = open_doc::<FolderData>(&ctx.dek, "file_folders", id, &sealed)?;
+            if folder.name != *name {
+                continue;
+            }
+            if folder.managed_archive && folder.area == area {
                 found = Some(id);
                 break;
+            }
+            // Older versions had no marker. Preserve a longer period already
+            // chosen for the archive without adopting anyone's folder.
+            if depth == 0 && folder.area == Some(Area::Tax) {
+                keep = keep.max(folder.retention_years.unwrap_or_default());
             }
         }
         let id = match found {
@@ -895,9 +907,10 @@ async fn archive_folder_for(st: &AppState, ctx: &CompanyCtx, path: &[&str], year
                 let id = Uuid::now_v7();
                 let data = FolderData {
                     name: name.to_string(),
-                    area: Some(if depth + 1 == path.len() { last } else { Area::Tax }),
-                    members: if depth == 0 { admins.clone() } else { Vec::new() },
-                    retention_years: (depth == 0).then_some(years),
+                    area,
+                    members: Vec::new(),
+                    retention_years: (depth == 0).then_some(keep),
+                    managed_archive: true,
                 };
                 sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4)")
                     .bind(id)
@@ -930,7 +943,7 @@ pub(crate) async fn archive_file(
     // Under the archive's lock (`archive_folder`), held to the commit: two copies at once make one file, two versions.
     let mut tx = ctx.begin(&st.db).await?;
     let tree = Tree::locked(&mut tx, ctx, false).await?;
-    if !tree.live(Some(folder)) {
+    if !tree.live(Some(folder)) || tree.get(folder).is_none_or(|f| !f.data.managed_archive) {
         return Err(AppError::not_found());
     }
     let id =
@@ -977,12 +990,19 @@ pub(crate) async fn archive_bank_file(
 /// The archive's periods and their files (Tax → Archive), newest folder first; `null` before anything was archived.
 pub(crate) async fn archive_listing(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let tree = Tree::load(st, ctx, false).await?;
-    let root = tree.0.values().find(|f| f.parent_id.is_none() && f.data.name == ARCHIVE).map(|f| f.id);
+    let root = tree
+        .0
+        .values()
+        .find(|f| f.parent_id.is_none() && f.data.managed_archive && f.data.name == ARCHIVE)
+        .map(|f| f.id);
     // As Files shows it: a member the folder is closed to sees nothing of it.
     let Some(root) = root.filter(|r| tree.reaches(ctx, Some(*r), false)) else { return Ok(Value::Null) };
     let files = load_all(st, ctx).await?;
-    let mut periods: Vec<&Folder> =
-        tree.0.values().filter(|f| f.parent_id == Some(root) && tree.reaches(ctx, Some(f.id), false)).collect();
+    let mut periods: Vec<&Folder> = tree
+        .0
+        .values()
+        .filter(|f| f.parent_id == Some(root) && f.data.managed_archive && tree.reaches(ctx, Some(f.id), false))
+        .collect();
     periods.sort_by_key(|p| std::cmp::Reverse(p.id));
     let list: Vec<Value> = periods
         .iter()
@@ -1178,7 +1198,11 @@ async fn update(
         // A file under retention moves only where it is kept at least as long.
         let now = file_keep(&tree, &f, f.folder_id);
         let then = file_keep(&tree, &f, req.folder_id);
-        if let Some(until) = now.filter(|u| *u >= crate::invoices::today() && then.is_none_or(|t| t < *u)) {
+        // Moving evidence to a regular folder could expose it, or let a later
+        // policy change remove the minimum retention. Keep its original path.
+        let managed = f.folder_id.and_then(|folder| tree.get(folder)).is_some_and(|folder| folder.data.managed_archive);
+        if let Some(until) = now.filter(|u| *u >= crate::invoices::today() && (managed || then.is_none_or(|t| t < *u)))
+        {
             return Err(retained(until));
         }
     }
@@ -1363,6 +1387,7 @@ fn folder_json(tree: &Tree, ctx: &CompanyCtx, f: &Folder) -> Value {
     json!({
         "id": f.id, "parent_id": f.parent_id, "name": f.data.name, "path": tree.path(Some(f.id)),
         "area": f.data.area, "members": f.data.members, "retention_years": f.data.retention_years,
+        "managed_archive": f.data.managed_archive,
         "keep_years": tree.retention(Some(f.id)), "can_write": can_write(ctx, tree, Some(f.id)),
     })
 }
@@ -1442,8 +1467,13 @@ async fn create_folder(
         return Err(AppError::field("parent_id", "too_deep"));
     }
     let id = Uuid::now_v7();
-    let data =
-        FolderData { name: req.name, area: req.area, members: req.members, retention_years: req.retention_years };
+    let data = FolderData {
+        name: req.name,
+        area: req.area,
+        members: req.members,
+        retention_years: req.retention_years,
+        managed_archive: false,
+    };
     sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(ctx.id)
@@ -1481,6 +1511,20 @@ async fn update_folder(
     }
     let old = tree.get(id).ok_or_else(AppError::not_found)?.clone();
     check_folder(&mut tx, &ctx, &mut req, Some(&old.data)).await?;
+    if old.data.managed_archive {
+        if req.name != old.data.name
+            || req.parent_id != old.parent_id
+            || req.area != old.data.area
+            || req.members != old.data.members
+        {
+            return Err(archive_protected());
+        }
+        if (old.parent_id.is_none() && req.retention_years.is_none())
+            || req.retention_years.is_some_and(|y| y < crate::return_file::ARCHIVE_YEARS)
+        {
+            return Err(AppError::field("retention_years", "out_of_range"));
+        }
+    }
     if req.parent_id != old.parent_id {
         if !tree.reaches(&ctx, req.parent_id, true) {
             return Err(AppError::field("parent_id", "not_found"));
@@ -1501,8 +1545,13 @@ async fn update_folder(
     if after < before && ctx.role < Role::Owner {
         return Err(AppError::new(StatusCode::FORBIDDEN, "owner_only", "Only an owner can shorten a retention period"));
     }
-    let data =
-        FolderData { name: req.name, area: req.area, members: req.members, retention_years: req.retention_years };
+    let data = FolderData {
+        name: req.name,
+        area: req.area,
+        members: req.members,
+        retention_years: req.retention_years,
+        managed_archive: old.data.managed_archive,
+    };
     sqlx::query(
         "UPDATE file_folders SET parent_id = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
     )
@@ -1524,6 +1573,13 @@ async fn update_folder(
     let tree = Tree::load(&st, &ctx, false).await?;
     let f = tree.get(id).ok_or_else(AppError::not_found)?;
     Ok(Json(folder_json(&tree, &ctx, f)))
+}
+
+fn archive_protected() -> AppError {
+    AppError::conflict(
+        "managed_archive",
+        "The tax archive manages this folder. You can extend retention in its settings.",
+    )
 }
 
 /// An empty folder goes to the trash (files go one by one, each checked against retention).
@@ -1551,6 +1607,9 @@ pub(crate) async fn check_trash(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, k
     }
     if !tree.reaches(ctx, Some(id), true) {
         return Err(crate::access::restricted());
+    }
+    if tree.get(id).is_some_and(|f| f.data.managed_archive) {
+        return Err(archive_protected());
     }
     let busy: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM files WHERE folder_id = $1 AND deleted_at IS NULL) \

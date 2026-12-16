@@ -291,8 +291,8 @@ pub fn list_csv(key: &SealKey, columns: &[&str], rows: &[Value]) -> String {
 // Tax archive (B099)
 // ---------------------------------------------------------------------------
 
-/// Years the archive keeps what it holds: the VAT and Excise records' five years (Decree-Law 8/2017 Art. 78; Tax
-/// Procedures Law Art. 6). A company with real estate keeps them 15 years and lengthens the folder's retention.
+/// Minimum for ordinary VAT and Excise records (Cabinet Decision 74/2023 Art. 3(1)(a)).
+/// For longer duties, e.g. 15 years for real estate VAT, extend the folder's retention.
 pub const ARCHIVE_YEARS: u32 = 5;
 
 /// The period's audit file with its seal, the return's sealed files and the period's audit trail, kept in Files →

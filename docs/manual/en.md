@@ -1897,7 +1897,10 @@ filing before the period locks. When it reports the return rejected, reopen the 
   page and you get one reminder email.
 - A VAT or Excise return's audit file with its seal, its return files, the filled EmaraTax template (if one was made)
   and the audit trail are kept in **Files → Tax archive** (Tax → Archive lists them; owners and admins only, like the
-  audit trail). They cannot be deleted for 5 years.
+  audit trail). Look for the **Managed** label in Files. The archive keeps each file for at least five
+  years after the UAE calendar year of its latest version. You can extend that period in folder settings.
+  After an upgrade, check the access and retention of any older unmarked archive in Files. Choose
+  **Archive again** on a filed return to add a protected copy to the managed archive.
 
 **Tax → FTA account** lists every filed return and disclosure with what it owes, your **credits** (a return
 with a negative payable, an overpayment, a credit from before Fiscenvo) and your **refund applications**. The FTA

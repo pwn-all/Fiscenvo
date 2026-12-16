@@ -1304,7 +1304,7 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 	assert.deepEqual(withoutIloe(staff, docs, '2026-12-14').map((p) => p.id), ['b', 'd']);
 });
 
-import { linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
+import { folderOption, linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
 
 test('files: uploads, tags, the folder tree and link states', () => {
 	assert.equal(uploadProblem('Lease.PDF', 1000), null);
@@ -1317,6 +1317,12 @@ test('files: uploads, tags, the folder tree and link states', () => {
 	const f = (id: string, parent: string | null) => ({ id, parent_id: parent, name: id }) as Folder;
 	const all = [f('finance', null), f('2026', 'finance'), f('hr', null), f('loop', 'loop2'), f('loop2', 'loop')];
 	assert.deepEqual(folderTree(all).map((x) => `${x.depth}:${x.id}`), ['0:finance', '1:2026', '0:hr']);
+	const root = f('Tax archive', null);
+	const managed = { ...root, id: 'archive', managed_archive: true };
+	assert.deepEqual(folderTree([root, managed]).map((x) => folderOption(x, 'Managed')), [
+		{ value: root.id, label: 'Tax archive' },
+		{ value: managed.id, label: 'Tax archive (Managed)' }
+	]);
 	assert.deepEqual(folderTrail(all, '2026').map((x) => x.id), ['finance', '2026']);
 	assert.equal(folderTrail(all, 'loop').length, 12, 'a cycle stops at the depth limit');
 	assert.equal(fileLinkState({ revoked: false, expired: true, status: 'open', kind: 'share' }), 'expired');
