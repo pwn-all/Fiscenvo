@@ -141,7 +141,7 @@ pub async fn check_invoice(
             Some(crate::ledger::role_code_for(&custom, crate::ledger::acct::RETENTION_RECEIVABLE)?);
     }
     if s.kind == "credit_note" {
-        return check_credit(st, ctx, tx, s).await;
+        return check_credit(ctx, tx, s).await;
     }
     let lines = &s.doc.input.lines;
     let mut ids: Vec<Uuid> = lines.iter().filter_map(|l| l.retention_of).collect();
@@ -155,7 +155,7 @@ pub async fn check_invoice(
         .bind(&ids)
         .fetch_all(&mut *tx)
         .await?;
-    let docs = invoices::load_all(st, ctx).await?;
+    let docs = invoices::load_kinds(&mut *tx, ctx, false).await?;
     let mut e = Errors::default();
     for id in &ids {
         let field = s.doc.input.lines.iter().position(|l| l.retention_of == Some(*id)).unwrap_or_default();
@@ -195,7 +195,7 @@ pub async fn check_invoice(
 /// - its retention lines give back retention its original invoice left off and still holds, at most that;
 /// - its release lines (`retention_of`) are those of the release invoice it credits, and put the retention back in
 ///   1105 at the rate it came in at.
-async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnection, s: &mut Stored) -> AppResult<()> {
+async fn check_credit(ctx: &CompanyCtx, tx: &mut sqlx::PgConnection, s: &mut Stored) -> AppResult<()> {
     let note = s.doc.input.credit_note.clone().unwrap_or_default();
     let mut credits: Vec<Uuid> =
         note.original_invoice_id.into_iter().chain(note.references.iter().filter_map(|r| r.invoice_id)).collect();
@@ -215,14 +215,9 @@ async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnecti
             (true, false) => Ok(()),
         };
     }
-    sqlx::query("SELECT id FROM invoices WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
-        .bind(ctx.id)
-        .bind(&credits)
-        .fetch_all(&mut *tx)
-        .await?;
     for id in &credits {
-        let held = invoices::load(st, ctx, *id).await.ok().filter(|o| o.kind == "invoice");
-        if held.is_some_and(|o| !o.doc.retention_unreleased(&o.doc.totals(), Date::MAX).is_zero()) {
+        let o = invoices::load_in(tx, ctx, *id).await?;
+        if !o.doc.retention_unreleased(&o.doc.totals(), Date::MAX).is_zero() {
             return Err(AppError::conflict(
                 "retention_held",
                 "Release the invoice's retention first (undo a write-off of it to release it): a credit note cannot \
@@ -233,7 +228,7 @@ async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnecti
     if back.is_zero() && !releases {
         return Ok(());
     }
-    let docs = invoices::load_all(st, ctx).await?;
+    let docs = invoices::load_kinds(&mut *tx, ctx, false).await?;
     let original = note.original_invoice_id.and_then(|id| docs.iter().find(|o| o.id == id));
     let mut e = Errors::default();
     if !back.is_zero() {
@@ -268,12 +263,25 @@ struct EventIn {
     reason: Option<String>,
 }
 
-async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Stored, Held, Vec<Stored>)> {
-    let docs = invoices::load_all(st, ctx).await?;
-    let s = docs.iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
-    let held = state(s, &docs).ok_or_else(|| AppError::conflict("no_retention", "This invoice holds no retention"))?;
-    let s = invoices::load(st, ctx, id).await?; // read again for the write: `docs` keeps the others
+/// Lock before calculating availability. A competing release must see the event or
+/// draft reserved by the winner, even if the source invoice itself did not change.
+async fn load(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Stored, Held, Vec<Stored>)> {
+    let s = invoices::load_in(tx, ctx, id).await?;
+    let docs = invoices::load_kinds(&mut *tx, ctx, false).await?;
+    let held = state(&s, &docs).ok_or_else(|| AppError::conflict("no_retention", "This invoice holds no retention"))?;
     Ok((s, held, docs))
+}
+
+async fn save_event(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    s: &mut Stored,
+) -> AppResult<()> {
+    invoices::save_in(&mut tx, ctx, &mut [s]).await?;
+    tx.commit().await?;
+    invoices::touch_portals(st, ctx, &[s]).await;
+    Ok(())
 }
 
 /// The amount asked (default: all still held), more than nothing and at most what is held, and the event's date: valid,
@@ -317,7 +325,8 @@ async fn release(
     InputOr(req): InputOr<EventIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
-    let (mut s, held, docs) = load(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let (mut s, held, docs) = load(&mut tx, &ctx, id).await?;
     if held.vat == "upfront" {
         let (amount, date) = checked(&st, &ctx, &s, &held, &req).await?;
         let eid = Uuid::now_v7();
@@ -339,7 +348,7 @@ async fn release(
         };
         let days = moved(&before, &after).into_iter().chain(moved(&after, &before));
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await?;
-        invoices::save(&st, &ctx, &mut s).await?;
+        save_event(&st, &ctx, tx, &mut s).await?;
         ctx.audit(&st.db, "invoice.retention_released", json!({ "invoice_id": id, "event_id": eid })).await;
         return Ok(Json(with_state(s.to_json(None), &s, &docs)).into_response());
     }
@@ -350,7 +359,6 @@ async fn release(
     }
     e.finish()?;
     let input = release_input(&s, amount);
-    let mut tx = ctx.begin(&st.db).await?;
     let inv = invoices::insert_draft_in(&ctx, &mut tx, input).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "retention_of": id }))
@@ -413,7 +421,8 @@ async fn write_off(
     Input(req): Input<EventIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let (mut s, held, docs) = load(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let (mut s, held, docs) = load(&mut tx, &ctx, id).await?;
     let (amount, date) = checked(&st, &ctx, &s, &held, &req).await?;
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::BAD_DEBTS)?;
@@ -426,7 +435,7 @@ async fn write_off(
         account: Some(account),
         reason: req.reason,
     });
-    invoices::save(&st, &ctx, &mut s).await?;
+    save_event(&st, &ctx, tx, &mut s).await?;
     ctx.audit(&st.db, "invoice.retention_written_off", json!({ "invoice_id": id, "event_id": eid })).await;
     Ok(Json(with_state(s.to_json(None), &s, &docs)))
 }
@@ -438,7 +447,8 @@ async fn cancel(
     Path((_, id, event)): Path<(Uuid, Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut s = invoices::load(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut s = invoices::load_in(&mut tx, &ctx, id).await?;
     let e = s.doc.retention_events.iter().find(|e| e.id == event).ok_or_else(AppError::not_found)?;
     crate::filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&e.date).unwrap_or(Date::MIN)).await?;
     // What a release made due may be paid already: it stays due rather than leave more paid than owed.
@@ -462,7 +472,7 @@ async fn cancel(
     for day in moved(&before, &after.events).into_iter().chain(moved(&after.events, &before)) {
         crate::filings::ensure_unlocked(&st.db, ctx.id, day).await?;
     }
-    invoices::save(&st, &ctx, &mut s).await?;
+    save_event(&st, &ctx, tx, &mut s).await?;
     ctx.audit(&st.db, "invoice.retention_event_cancelled", json!({ "invoice_id": id, "event_id": event })).await;
     Ok(Json(with_state(s.to_json(None), &s, &invoices::load_all(&st, &ctx).await?)))
 }

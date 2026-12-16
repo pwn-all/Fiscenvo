@@ -198,8 +198,8 @@ defects-liability period ends) and the VAT treatment:
   the same (IFRS 15.105-107: a contract asset), so the ledger books the full revenue with the retention in 1105.
   **Release** drafts a tax invoice of its own for the amount released, with VAT, dated the day it is issued: its
   lines name the invoice (`retention_of`) and take 1105 back, at that invoice's exchange rate (a difference is an
-  exchange difference), never revenue again. Releases are checked on issue against what is still held (drafts
-  count) under a lock of the invoice.
+  exchange difference), never revenue again. Creating a release draft reserves that amount. Each release,
+  write-off and issue checks the remaining amount under a lock on the original invoice.
 
 VAT: FTA guide VATGRE1 says retention follows the continuous-supply rules of Decree-Law Art. 26(1); certification
 is not a tax point. Left off the tax invoice, the retention is a supply when its tax invoice is issued, when it falls

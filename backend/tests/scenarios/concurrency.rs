@@ -391,3 +391,39 @@ async fn journal_and_approval_share_a_snapshot() {
     co.owner.post(&co.p(&format!("ledger/journals/{id}/approve")), json!({})).await;
     assert_eq!(tb(&mut co.owner, &co.base, "2026-03-31").await.get("6900"), dec("100000"));
 }
+
+#[tokio::test]
+async fn retention_can_be_released_or_written_off_only_once() {
+    let Some((mut co, mut acc)) = company().await else { return };
+    let cust = customer(&mut acc, &co).await;
+    let now = today().to_string();
+    for (vat, action) in
+        [("on_release", "release"), ("on_release", "write-off"), ("upfront", "release"), ("upfront", "write-off")]
+    {
+        let mut input = invoice(&cust, &now, "1000");
+        input["retention"] = json!({"vat":vat,"percent":"10"});
+        let draft = acc.post(&co.p("invoices"), input).await;
+        let path = co.p(&format!("invoices/{}", id(&draft)));
+        acc.post(&format!("{path}/issue"), json!({})).await;
+        // Hold both requests at their write transaction until both tabs have started.
+        let mut gate = co.db.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM companies WHERE id=$1::uuid FOR UPDATE")
+            .bind(&co.cid)
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+        let release = format!("{path}/retention/release");
+        let other = format!("{path}/retention/{action}");
+        let (x, y, ()) = tokio::join!(
+            co.owner.call("POST", &release, Some(json!({"amount":"100"}))),
+            acc.call("POST", &other, Some(json!({"amount":"100"}))),
+            async {
+                crate::common::wait_behind(&co.db, pid, 2).await;
+                gate.commit().await.unwrap();
+            }
+        );
+        let (_, lost) = one_wins(x, y, vat);
+        assert_eq!(lost.1["fields"]["amount"], "out_of_range");
+        assert_eq!(d(&acc.get(&path).await["retention_totals"]["held"]), Decimal::ZERO);
+    }
+}
