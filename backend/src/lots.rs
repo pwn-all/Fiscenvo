@@ -377,21 +377,21 @@ pub async fn resolve_invoice(
 ) -> AppResult<()> {
     let catalogue = items::load_items(st, ctx).await?;
     let original = match s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
-        Some(id) if s.kind == "credit_note" => invoices::load(st, ctx, id).await.ok(),
+        Some(id) if s.kind == "credit_note" => Some(invoices::load_in(conn, ctx, id).await?),
         _ => None,
     };
     // Delivered goods an invoice bills left with their delivery note, which froze their lots and components
     // (`orders::check_invoice`): the invoice moves nothing.
     let sale = s.kind == "invoice";
     for l in s.doc.input.lines.iter_mut().filter(|l| !(sale && l.order_line.is_some())) {
-        let Some(kit) = l.item_id.and_then(|id| catalogue.iter().find(|i| i.id == id)).filter(|i| i.data.is_kit())
-        else {
-            continue;
+        let Some(item) = l.item_id else { continue };
+        let parts = match &original {
+            // The invoice, including a non-kit sale, wins over a changed catalogue.
+            Some(o) => o.doc.input.lines.iter().find(|x| x.item_id == Some(item)).map(|x| &x.components),
+            None => catalogue.iter().find(|i| i.id == item && i.data.is_kit()).map(|i| &i.data.components),
         };
-        let sold = original
-            .as_ref()
-            .and_then(|o| o.doc.input.lines.iter().find(|x| x.item_id == l.item_id && !x.components.is_empty()));
-        l.components = sold.map_or_else(|| kit.data.components.clone(), |x| x.components.clone());
+        let Some(parts) = parts.filter(|p| !p.is_empty()) else { continue };
+        l.components.clone_from(parts);
         l.lots.clear();
     }
     if !crate::excise::moves_goods(s) {

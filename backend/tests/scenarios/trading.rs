@@ -75,6 +75,75 @@ async fn line(u: &mut User, bank: &str, account: &str, r: &str) -> String {
         .unwrap_or_else(|| panic!("{r}: {lines}")))
 }
 
+async fn kit_component(u: &mut User, base: &str, name: &str) -> String {
+    let path = format!("{base}/items");
+    let item = id(&u
+        .post(&path, json!({"name":name,"item_type":"G","unit_code":"H87","price":"25","cost":"10","track_stock":true}))
+        .await);
+    u.post(
+        &format!("{path}/{item}/movements"),
+        json!({"kind":"opening","date":"2026-03-01","quantity":"10","unit_cost":"10"}),
+    )
+    .await;
+    item
+}
+
+async fn kit_order(u: &mut User, base: &str) -> (String, String, Value) {
+    let customer = id(&u
+        .post(
+            &format!("{base}/customers"),
+            json!({"kind":"business","name":"Oasis","legal_name":"Oasis LLC","trn":"100765432100003",
+        "address":{"street":"Khalifa St","city":"Abu Dhabi","emirate":"AUH","country":"AE"}}),
+        )
+        .await);
+    let a = kit_component(u, base, "First part").await;
+    let kit = id(&u
+        .post(
+            &format!("{base}/items"),
+            json!({"name":"Gift pack","item_type":"G","unit_code":"H87","price":"50","track_stock":false,
+        "components":[{"item_id":a,"quantity":"2"}]}),
+        )
+        .await);
+    let body = json!({"customer_id":customer,"issue_date":"2026-03-02","currency":"AED","payment_means":"30",
+        "transaction_flags":"00000000","lines":[{"item_id":kit,"description":"Gift pack","item_type":"G","hs_code":"480256","quantity":"2",
+        "unit_code":"H87","unit_price":"50","tax_category":"S"}]});
+    (a, format!("{base}/items/{kit}"), body)
+}
+
+async fn return_kits(u: &mut User, base: &str, invoice: &str, qty: &str) -> Value {
+    let mut cn = u.post(&format!("{base}/invoices/{invoice}/credit-note"), json!({})).await;
+    let path = format!("{base}/invoices/{}", id(&cn));
+    cn["issue_date"] = json!("2026-03-06");
+    cn["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    cn["lines"][0]["quantity"] = json!(qty);
+    u.put(&path, cn).await;
+    u.post(&format!("{path}/issue"), json!({})).await
+}
+
+async fn on_hand(u: &mut User, base: &str, item: &str) -> Decimal {
+    d(&u.get(&format!("{base}/items/{item}")).await["stock"]["on_hand"])
+}
+
+#[tokio::test]
+async fn returns_use_the_sold_kit_after_its_definition_is_removed() {
+    let Some(mut co) = Co::start("Ali", profile("Kit Trading LLC", "تجارة", "100123456700003")).await else {
+        return;
+    };
+    let (u, base) = (&mut co.owner, &co.base);
+    let (a, kit, mut invoice) = kit_order(u, base).await;
+    invoice["kind"] = json!("invoice");
+    let inv = id(&u.post(&format!("{base}/invoices"), invoice).await);
+    u.post(&format!("{base}/invoices/{inv}/issue"), json!({})).await;
+    assert_eq!(on_hand(u, base, &a).await, dec("6"));
+    let mut item = u.get(&kit).await;
+    item["components"] = json!([]);
+    u.put(&kit, item).await;
+    return_kits(u, base, &inv, "2").await;
+    assert_eq!(on_hand(u, base, &a).await, dec("10"));
+    let t = check_books(u, base, "2026-03-06", "kit returned after edit", Expect::default()).await;
+    assert_eq!((t.get("1200"), t.get("5000")), (dec("100"), Decimal::ZERO));
+}
+
 #[tokio::test]
 async fn trading_company_month() {
     let paid = Arc::new(Mutex::new(Vec::new()));

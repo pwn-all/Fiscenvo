@@ -497,7 +497,8 @@ their production and use are excise events, `422 components.<i>.item_id: invalid
 - **Kit** (`track_stock` off): sold as one invoice or POS line, or delivered on a delivery note, it issues its
   components from the line's (or note's) location at their average cost; the cost of sales is theirs. A
   confirmed sales order of kits reserves their components. The components are frozen on the line when the document is
-  issued (a credit note takes back those of the invoice it corrects), so editing a kit never changes a past sale.
+  issued. For a cancellation or goods return (VAT Decree-Law Art. 61(1)(a), (d)), the credit note uses
+  the original invoice's components even if the kit was later edited or its definition removed.
   Kit components carry no batch or serial tracking (their sale names none).
 - **Bill of materials** (`track_stock` on): what an **assembly order** consumes per unit. The order (`AS-00001`)
   takes the components (with their batches or serials) and produces the finished item at the components'
