@@ -498,13 +498,10 @@ async fn excise_from_import_to_filed_return() {
     assert!(content.contains(",06-10-2026,14-11-2026,Duty suspended"), "tax payment date of the release");
 }
 
-/// Two tills selling the last stamped units, a release by transfer at the same moment and two people
-/// recording the same stamp range: coverage is checked and used up one document at a time.
-#[tokio::test]
-async fn stamp_coverage_is_used_once() {
+async fn stamp_company() -> Option<(Browser, String, String, String)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
-        return;
+        return None;
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
@@ -534,6 +531,15 @@ async fn stamp_coverage_is_used_once() {
         .as_str()
         .unwrap()
         .to_string();
+    Some((ceo, base, main, zone))
+}
+
+/// Two tills selling the last stamped units, a release by transfer at the same moment and two people
+/// recording the same stamp range: coverage is checked and used up one document at a time.
+#[tokio::test]
+async fn stamp_coverage_is_used_once() {
+    let Some((mut ceo, base, main, zone)) = stamp_company().await else { return };
+    let stock = format!("{base}/stock");
     let cigs = item(
         &mut ceo,
         &base,
@@ -1257,4 +1263,85 @@ async fn stockpile_and_accepted_sugar_evidence() {
     assert_eq!(num(&lines[1]["tax"]), d("1.80"));
     req["stockpile"][0]["reason"] = json!("");
     assert_eq!(ceo.call("PUT", &jan, Some(req)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// A release and a mainland sale consume one stamp only when they move the same pack.
+#[tokio::test]
+async fn stamp_coverage_follows_the_released_batch() {
+    check_released_batch(false).await
+}
+
+#[tokio::test]
+async fn stamp_coverage_starts_on_the_application_day() {
+    check_released_batch(true).await
+}
+
+async fn check_released_batch(with_later_stamps: bool) {
+    let Some((mut ceo, base, main, zone)) = stamp_company().await else { return };
+    let goods = ceo.ok("POST",&format!("{base}/items"),Some(json!({
+        "name":"Falcon Gold","sku":"FG","item_type":"G","unit_code":"H87","price":"30","hs_code":"240220",
+        "track_stock":true,"tracking":"batch","excise":{"category":"cigarettes","retail_price":"24","content":"20","stamps":true}
+    }))).await;
+    let item = goods["id"].as_str().unwrap();
+    let lots = |name: &str| json!([{"lot":name,"quantity":"100"}]);
+    let receipt = |location: &str, name: &str| {
+        json!({"kind":"receipt","quantity":"100","unit_cost":"6",
+        "location_id":location,"date":"2026-01-02","excise":"import","lots":lots(name)})
+    };
+    let a = movement(&mut ceo, &base, item, receipt(&zone, "A")).await;
+    let b = movement(&mut ceo, &base, item, receipt(&main, "B")).await;
+    let stamps = format!("{base}/excise/stamps");
+    ceo.ok(
+        "POST",
+        &stamps,
+        Some(json!({"item_id":item,"movement_id":a,"date":"2026-01-03","first":"AE001","last":"AE100"})),
+    )
+    .await;
+    let transfers = format!("{base}/stock/transfers");
+    let tr = ceo
+        .ok(
+            "POST",
+            &transfers,
+            Some(json!({"from_location_id":zone,"to_location_id":main,
+        "lines":[{"item_id":item,"quantity":"100","lots":lots("A")}]})),
+        )
+        .await;
+    let path = format!("{transfers}/{}", tr["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{path}/send"), Some(json!({"date":"2026-01-04"}))).await;
+    ceo.ok("POST", &format!("{path}/receive"), Some(json!({"date":"2026-01-05"}))).await;
+    let buyer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({
+        "kind":"business","name":"Oasis LLC","legal_name":"Oasis LLC","trn":"100765432100003",
+        "address":{"street":"Main St","city":"Abu Dhabi","emirate":"AUH","country":"AE"}})),
+        )
+        .await;
+    if with_later_stamps {
+        let range = json!({"item_id":item,"movement_id":b,"date":"2026-01-07","first":"AE101","last":"AE200"});
+        ceo.ok("POST", &stamps, Some(range)).await;
+    }
+    let mut sell = async |name: &str, day: &str| {
+        let invoice = ceo
+            .ok(
+                "POST",
+                &format!("{base}/invoices"),
+                Some(json!({
+            "kind":"invoice","customer_id":buyer["id"],"issue_date":day,"currency":"AED",
+            "payment_means":"30","transaction_flags":"00000000","location_id":main,
+            "lines":[{"description":"Packs","item_type":"G","hs_code":"240220","quantity":"100","unit_code":"H87",
+              "unit_price":"30","tax_category":"S","item_id":item,"lots":lots(name)}]})),
+            )
+            .await;
+        ceo.call("POST", &format!("{base}/invoices/{}/issue", invoice["id"].as_str().unwrap()), None).await
+    };
+    let (status, err) = sell("B", "2026-01-06").await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("stamps_missing")));
+    let (status, _) = sell("A", "2026-01-06").await;
+    assert!(status.is_success(), "the transfer already counted the stamps on batch A");
+    if with_later_stamps {
+        let (status, _) = sell("B", "2026-01-07").await;
+        assert!(status.is_success());
+    }
 }

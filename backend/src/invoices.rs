@@ -2947,9 +2947,9 @@ pub(crate) async fn issue_loaded(
         if let Some(d) = v::parse_date(&s.doc.input.issue_date) {
             crate::excise::ensure_open(st, ctx, d, &ids).await?;
         }
-        crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?;
         // Which batches and serials leave (or come back), and what a kit issues: frozen on the document.
         crate::lots::resolve_invoice(st, ctx, &mut tx, &mut s).await?;
+        crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?;
     }
     // The establishment making the supply (Executive Regulation Art. 72(2)), frozen: its location's, else ours.
     if s.doc.input.emirate.is_none() && !self_billed {

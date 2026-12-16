@@ -849,7 +849,6 @@ async fn transfer_action(
     }
     let mut tx = ctx.begin(&st.db).await?;
     if t.status == "sent" {
-        crate::excise::check_stamps(&st, &ctx, &mut tx, t.id, crate::excise::Pending::Transfer(&t.doc)).await?;
         // The batches and serials leaving the source, frozen on the transfer.
         let date = day.expect("sent date");
         if load_locations(&st, &ctx)
@@ -879,6 +878,7 @@ async fn transfer_action(
             })
             .collect();
         crate::lots::resolve(&st, &ctx, &mut tx, t.doc.input.from_location_id, date, wants, false).await?;
+        crate::excise::check_stamps(&st, &ctx, &mut tx, t.id, crate::excise::Pending::Transfer(&t.doc)).await?;
     }
     save(&mut tx, &ctx, TRANSFERS, &t, &from).await?;
     tx.commit().await?;
