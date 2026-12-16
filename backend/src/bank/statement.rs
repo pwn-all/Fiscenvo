@@ -281,15 +281,18 @@ pub fn suggest_mapping(rows: &[Vec<String>]) -> Option<CsvMapping> {
     const PARTY: &[&str] = &["beneficiary", "payee", "counterparty", "remitter", "name"];
     for (i, row) in rows.iter().enumerate().take(40) {
         let find = |words: &[&str], skip: &[Option<usize>]| {
-            row.iter().position(|h| !h.is_empty() && has(h, words)).filter(|p| !skip.contains(&Some(*p)))
+            row.iter()
+                .enumerate()
+                .find_map(|(p, h)| (!skip.contains(&Some(p)) && !h.is_empty() && has(h, words)).then_some(p))
         };
         let date = row.iter().position(|h| has(h, DATE) && !has(h, &["value date"])).or_else(|| find(DATE, &[]));
         let Some(date) = date else { continue };
-        let balance = find(BALANCE, &[]);
-        let debit = find(DEBIT, &[balance]);
-        let credit = find(CREDIT, &[balance, debit]);
-        let amount = if debit.is_some() && credit.is_some() { None } else { find(AMOUNT, &[balance]) };
-        if amount.is_none() && (debit.is_none() || credit.is_none()) {
+        let balance = find(BALANCE, &[Some(date)]);
+        let debit = find(DEBIT, &[Some(date), balance]);
+        let credit = find(CREDIT, &[Some(date), balance, debit]);
+        // Even a single "Debit Amount" is directional. Never use it as an unsigned deposit.
+        let amount = if debit.is_none() && credit.is_none() { find(AMOUNT, &[Some(date), balance]) } else { None };
+        if amount.is_none() && debit.is_none() && credit.is_none() {
             continue;
         }
         let taken = [Some(date), amount, debit, credit, balance];
@@ -323,6 +326,16 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
         return out;
     };
     out.headers = rows.get(m.header_row).cloned().unwrap_or_default();
+    let mut columns = std::collections::HashSet::new();
+    let unique = [m.date, m.amount, m.debit, m.credit, m.balance, m.reference, m.counterparty]
+        .into_iter()
+        .flatten()
+        .chain(m.description.iter().copied())
+        .all(|i| columns.insert(i));
+    if !unique || m.date.is_none() || m.amount.is_some() == (m.debit.is_some() || m.credit.is_some()) {
+        out.errors.push((0, "mapping_required".into()));
+        return out;
+    }
     let body = || rows.iter().enumerate().skip(m.header_row.saturating_add(1));
     let format = match m.date_format.as_str() {
         "dmy" => "dmy",
@@ -823,6 +836,24 @@ mod tests {
         .unwrap();
         assert_eq!(p.lines.iter().map(|l| l.amount).collect::<Vec<_>>(), [d("-100"), d("-100")]);
         assert_eq!(p.errors.len(), 1);
+    }
+
+    #[test]
+    fn directional_amount_columns_are_not_unsigned() {
+        for (header, expected) in
+            [("Debit Amount", "-500"), ("Debit", "-500"), ("Credit Amount", "500"), ("Credit", "500")]
+        {
+            let text = format!("Date,Description,{header}\n2026-12-01,Transfer,500.00\n");
+            let p = parse(&text, "csv", None).unwrap();
+            assert_eq!(p.lines.len(), 1, "{header}");
+            assert_eq!(p.lines[0].amount, d(expected), "{header}");
+            assert!(p.mapping.unwrap().amount.is_none());
+        }
+        let text = "Date,Description,Debit Amount\n2026-12-01,Transfer,500.00\n";
+        let mapping = CsvMapping { date: Some(0), amount: Some(2), debit: Some(2), ..Default::default() };
+        let p = parse(text, "csv", Some(mapping)).unwrap();
+        assert!(p.lines.is_empty());
+        assert_eq!(p.errors[0].1, "mapping_required");
     }
 
     #[test]
