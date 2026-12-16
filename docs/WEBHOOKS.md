@@ -41,9 +41,12 @@ To get the details, the receiver calls the [HTTP API](API.md) with an [API token
 | `customer.created` | `object: "customer"`, `id` |
 | `automation.rule` | sent by an automation rule's "call a webhook" action to the endpoint it names, whatever the endpoint subscribes to: `object`, `id`, `number`, `status`, `rule_id` ([CUSTOMIZATION.md](CUSTOMIZATION.md)) |
 | `purchase_order.sent` | `object: "purchase_order"`, `id`, `number`, `status` |
-| `filing.approved`, `filing.filed` | `object: "filing"`, `kind` (`vat`, `ct`), `period_start`, `status` |
+| `filing.approved`, `filing.filed` | `object: "filing"`, `kind` (`vat`, `excise`, `ct`), `period_start`, `status` |
 | `bank.lines_imported` | `object: "bank_import"`, `id`, `account_id`, `count` |
 | `webhook.test` | sent by **Send test event** only |
+
+`filing.filed` is sent when an admin marks the return filed or an HTTP integrator confirms filing.
+A submission or a plugin answer awaiting confirmation stays silent until the return is filed.
 
 Then fetch what you need, for example `GET /api/companies/{company_id}/invoices/{id}`.
 

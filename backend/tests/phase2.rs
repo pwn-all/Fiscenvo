@@ -501,10 +501,14 @@ async fn held_ai() -> (String, Arc<Notify>, Arc<Notify>) {
             axum::routing::post(move |headers: axum::http::HeaderMap| {
                 let (a, r) = (a2.clone(), r2.clone());
                 let key = headers.get("idempotency-key").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                let filed = key.contains(":vat:2026-04-01:");
                 SUBMIT_KEYS.lock().unwrap().push(key);
                 async move {
                     a.notify_one();
                     r.notified().await;
+                    if filed {
+                        return axum::Json(json!({ "reference": "INT-2", "status": "filed" }));
+                    }
                     axum::Json(json!({ "id": "INT-1", "status": "submitted" }))
                 }
             }),
@@ -552,6 +556,8 @@ async fn stale_filing_writes_never_unlock_a_filed_period() {
     )
     .await;
     let locked = async |day: time::Date| filings::is_locked(&db, cid, Some(day)).await.unwrap();
+    let hooks = format!("{base}/webhooks");
+    let hook = ceo.ok("POST", &hooks, Some(json!({"url":ai_url,"events":["filing.filed"]}))).await;
 
     // An AI review started on the approved January return; the return is filed while the model answers.
     let jan = format!("{base}/filings/vat/2026-01-01");
@@ -641,6 +647,23 @@ async fn stale_filing_writes_never_unlock_a_filed_period() {
     .await
     .unwrap();
     assert_eq!(kept.as_deref(), Some("INT-1"));
+
+    // Both ways of filing notify subscribers once. No event for a submission alone.
+    let apr = format!("{base}/filings/vat/2026-04-01");
+    approve(&mut ceo, &apr).await;
+    release.notify_one();
+    assert_eq!(ceo.ok("POST", &format!("{apr}/submit"), None).await["status"], "filed");
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT e.data->>'period_start' FROM webhook_events e JOIN webhook_deliveries d ON d.event_id=e.id \
+         WHERE e.company_id=$1 AND e.type='filing.filed' AND e.data->>'kind'='vat' AND e.data->>'status'='filed' \
+         ORDER BY 1",
+    )
+    .bind(cid)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    ceo.ok("DELETE", &format!("{hooks}/{}", hook["endpoint"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(events, ["2026-01-01", "2026-04-01"]);
 }
 
 /// A 1×1 PNG.
