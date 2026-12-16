@@ -516,4 +516,4 @@ export type ImportReport = {
 	problems: { code: string; count: number }[];
 };
 export type ImportJob = { id: string; source: CrmSource; status: 'connecting' | 'fetching' | 'ready' | 'done' | 'failed'; error: string | null; counts: Record<string, number> | null; result: Record<string, number> | null };
-export type ImportOverview = { apis: CrmSource[]; redirect_uri: string; current: { id: string; source: CrmSource; status: ImportJob['status'] } | null; imported: Record<string, number> };
+export type ImportOverview = { unscoped?: Record<string, number>; apis: CrmSource[]; redirect_uri: string; current: { id: string; source: CrmSource; status: ImportJob['status'] } | null; imported: Record<string, number> };

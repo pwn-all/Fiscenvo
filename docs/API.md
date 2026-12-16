@@ -2179,13 +2179,15 @@ the other app's API ([CRM-IMPORT.md](CRM-IMPORT.md)). API tokens and messenger s
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| GET | `/api/companies/:cid/crm/import` | – | `{apis, redirect_uri, current: {id, source, status} \| null, imported: {app: records}}` |
-| POST | `/api/companies/:cid/crm/import` | `{source, bundle, stages?, owners?, dry_run?}` or `{job, stages?, owners?, dry_run?}` | `{dry_run: true, report}` / `{dry_run: false, result: counts}`; `409 busy`, `409 import_not_ready` |
+| GET | `/api/companies/:cid/crm/import` | – | `{apis, unscoped: {app: records}, redirect_uri, current: {id, source, status} \| null, imported: {app: records}}` |
+| POST | `/api/companies/:cid/crm/import` | `{source, namespace, bundle, stages?, owners?, adopt_legacy?, dry_run?}` or `{job, stages?, owners?, adopt_legacy?, dry_run?}` | `{dry_run: true, report}` / `{dry_run: false, result: counts}`; `409 busy`, `409 import_not_ready` |
 | POST | `…/crm/import/connect` | `{source: "hubspot"\|"pipedrive"\|"freshsales"\|"bitrix24"\|"kommo"\|"salesforce", token?, host?, client_id?, client_secret?, sandbox?}` | `201 {id, status, authorize_url}` (Salesforce only); reading continues in the background. `422` per field; 20 per company per hour |
 | POST | `…/crm/import/jobs/:id/callback` | `{state, code?, error?}` | `{id, status: "fetching"}`; `409 invalid_state`, `409 access_denied`, `502 source_error` |
 | GET / DELETE | `…/crm/import/jobs/:id` | – | `{id, source, status, error, counts, result}` / `204` |
 
-The bundle, report and counts are described in [CRM-IMPORT.md](CRM-IMPORT.md#api). Imported deals,
+File imports require a stable account `namespace` (1–200 characters). Connections use the remote
+account. If `unscoped` contains this app, pass `adopt_legacy` to link (true) or isolate (false)
+the company's earlier imports from this app. The bundle, report and counts are described in [CRM-IMPORT.md](CRM-IMPORT.md#api). Imported deals,
 notes and tasks carry `source` (`"<app>:<kind>:<id>"`).
 
 ### Moving from another app (owner/admin, session only)
