@@ -185,7 +185,7 @@
 		</dl>
 	</section>
 
-	<section class="card"><CustomFields {cid} record="purchase" bind:values={f.custom_fields} errors={errs} fresh={!order} idp="po-cf" /></section>
+	<section class="card custom"><CustomFields {cid} record="purchase" bind:values={f.custom_fields} errors={errs} fresh={!order} idp="po-cf" /></section>
 
 	<section class="card stack">
 		<Field id="po-notes" label={t('po.notes')} hint={t('po.notes_hint')} type="textarea" rows={3} bind:value={f.notes} error={errs.notes} optional dir="auto" />
@@ -215,6 +215,9 @@
 	}
 	.sums dd {
 		margin: 0;
+	}
+	.custom:empty {
+		display: none;
 	}
 	@media (max-width: 1023px) {
 		.po-line {
