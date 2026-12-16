@@ -663,7 +663,9 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   group ends, also with the group's losses, disallowed interest and R&D credits (Art. 42(7)(a)): from the group's last
   return marked filed with the member in it, as its last disclosure left it (none filed: the pre-grouping losses as
   declared). The group's last return not marked filed yet gives the warning `ct_tax_group_not_filed`. A Subsidiary
-  taken out of the group keeps the years up to the last return filed with it. Test
+  taken out of the group keeps the years of the returns filed with it, from the first to the last: one that joined
+  later keeps its own returns of the years before it joined (test
+  `a_later_subsidiary_taken_out_keeps_its_years_before_it_joined`). Test
   `a_member_leaving_a_tax_group_takes_out_only_its_pre_grouping_losses`: the Parent earns 1,000,000 and the Subsidiary
   loses 2,000,000 in 2025, the group's only year (a loss of 1,000,000 carried forward); in 2026 the Subsidiary earns
   3,000,000 and pays 236,250, (3,000,000 − 375,000) × 9%, not 56,250 with its 2025 loss used again, and the Parent uses

@@ -2739,6 +2739,39 @@ async fn a_removed_subsidiary_keeps_its_pre_grouping_losses_in_the_filed_returns
     assert!(!has_check(&ceo.ok("GET", &own("2026"), None).await, "ct_tax_group_member"));
 }
 
+/// A Subsidiary that joined a year after the group started (CT Law Art. 40(9), 41) and was then taken out of it was in
+/// the group for the returns filed with it: its own 2024 return, from before it joined, stays its own, and the 500,000 of
+/// pre-grouping losses it takes out (Art. 42(6)) arose before it joined, by 31 December 2024, not 2023.
+#[tokio::test]
+async fn a_later_subsidiary_taken_out_keeps_its_years_before_it_joined() {
+    let Some((mut ceo, _)) = owner("ctg-late-out").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    for date in ["2024-03-31", "2025-03-31"] {
+        ceo.ok("POST", &format!("/api/companies/{p}/ledger/journals"), Some(journal(date, "1010", "4000", "100000")))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, report) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { x.clone(): "500000" }, "joined_on": { x.clone(): "2025-01-01" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+
+    let own = |year: &str| format!("/api/companies/{x}/filings/ct/{year}-01-01");
+    assert!(!has_check(&ceo.ok("GET", &own("2024"), None).await, "ct_tax_group_member"));
+    assert!(has_check(&ceo.ok("GET", &own("2025"), None).await, "ct_tax_group_member"));
+    let x26 = ceo.ok("GET", &own("2026"), None).await;
+    let brought = &x26["ct"]["ct_result"]["losses_brought_in"];
+    assert_eq!(brought, &json!([{ "amount": "500000", "origin_end": "2024-12-31" }]));
+}
+
 /// A Tax Group and what it marked filed live with its companies, each copy sealed with that company's key (CT Law Art. 56:
 /// tax records are kept 7 years): the other owner of both works with it, and a password reset by email, which gives the
 /// creator a new key, loses neither the 2025 return as filed nor the 2024 disclosure once the memberships are given back.

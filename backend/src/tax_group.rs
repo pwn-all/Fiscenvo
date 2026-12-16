@@ -74,12 +74,13 @@ impl Membership {
     }
 
     /// The first day of the company's first group period and the last day of its last (none while it stays in the group):
-    /// a company taken out of the group was in it up to the last return filed with it.
+    /// a company taken out of the group was in it for the returns filed with it, its joining day left with its other
+    /// entries (`validate`).
     fn span(&self) -> Option<(Date, Option<Date>)> {
-        let since = self.tg.since(self.company)?;
         if self.companies.contains(&self.company) {
-            return Some((since, self.tg.effective_to.as_deref().and_then(v::parse_date)));
+            return Some((self.tg.since(self.company)?, self.tg.effective_to.as_deref().and_then(v::parse_date)));
         }
+        let since = self.filed().filter_map(|f| v::parse_date(&f.start)).min()?;
         Some((since, Some(self.filed().filter_map(|f| v::parse_date(&f.end)).max()?)))
     }
 
