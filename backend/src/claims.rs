@@ -252,7 +252,7 @@ impl Receipt {
     pub fn expense(&self, number: &str, claimant: &str, registered: bool) -> ExpenseData {
         let (net, vat, treatment) = if let Some(kind) = &self.treatment {
             // Decree-Law Arts. 3, 30 and 48: the registrant accounts for this tax separately.
-            (self.amount, round2(self.amount * Decimal::new(5, 2)), kind.as_str())
+            (self.amount, expenses::self_assessed_vat(self.amount, &self.currency), kind.as_str())
         } else if self.supplier_country == "AE" && self.vat_amount > Decimal::ZERO {
             (self.amount - self.vat_amount, self.vat_amount, "standard")
         } else {

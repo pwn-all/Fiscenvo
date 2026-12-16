@@ -1386,6 +1386,7 @@ type ExpenseInput = {
                                 // (FX-RATES.md); required when none can be had
   net_amount: string;           // excl. VAT, >= 0
   vat_amount: string;           // charged (standard) or self-assessed (reverse_charge/import_goods); 0 otherwise
+                                // up to 4 decimals for foreign-currency self-assessment, 2 otherwise (also on lines)
   treatment: ExpenseTreatment;
   recoverable_percent: string;  // 0..100, default 100. Suggest 0 for entertainment and vehicles (blocked input tax)
                                 // up to 2 decimals, or 12 for a marketplace credit reversing previously recovered tax

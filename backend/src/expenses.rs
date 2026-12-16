@@ -602,6 +602,13 @@ pub struct ExpenseTotals {
     pub total_aed: Decimal,
 }
 
+/// Self-assessed VAT is rounded to a fil in AED (Executive Regulation Art. 61, VATP004).
+/// Keep the exact 5% of the foreign net until `totals` applies the tax exchange rate.
+pub(crate) fn self_assessed_vat(net: Decimal, currency: &str) -> Decimal {
+    let vat = (net * Decimal::new(5, 2)).normalize();
+    if currency != "AED" && vat.scale() > 2 { vat } else { round2(vat) }
+}
+
 impl ExpenseData {
     pub fn fx(&self) -> Decimal {
         if self.currency == "AED" { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
@@ -620,6 +627,10 @@ impl ExpenseData {
     /// Import VAT the company itself accounts for in the return (reverse charge): owed to the FTA, not paid.
     pub fn self_assessed(&self) -> bool {
         self.treatment == "reverse_charge" || (self.treatment == "import_goods" && self.customs == "reverse_charge")
+    }
+
+    fn vat_precision(&self) -> u32 {
+        if self.currency != "AED" && self.self_assessed() { 4 } else { 2 }
     }
 
     /// The purchase line by line, each as a one-line purchase: the header with the line's amounts, tax, account and
@@ -1126,7 +1137,8 @@ impl ExpenseData {
             None => {}
         }
         e.decimal("net_amount", self.net_amount, Decimal::ZERO, max, 2);
-        e.decimal("vat_amount", self.vat_amount, Decimal::ZERO, max, 2);
+        let precision = parts.iter().map(Self::vat_precision).max().unwrap_or_else(|| self.vat_precision());
+        e.decimal("vat_amount", self.vat_amount, Decimal::ZERO, max, precision);
         e.opt_text("notes", &self.notes, 2000);
         let (start, end) = (self.service_start.as_deref(), self.service_end.as_deref());
         match (start.map(v::parse_date), end.map(v::parse_date)) {
@@ -1226,7 +1238,7 @@ impl ExpenseData {
         }
         e.opt(&f("account"), &self.account, is_code, "invalid");
         e.decimal(&f("net_amount"), self.net_amount, min, max, 2);
-        e.decimal(&f("vat_amount"), self.vat_amount, min, max, 2);
+        e.decimal(&f("vat_amount"), self.vat_amount, min, max, self.vat_precision());
         if (!self.claims_vat() && !self.vat_amount.is_zero())
             || (self.vat_amount.is_sign_negative() != self.net_amount.is_sign_negative() && !self.vat_amount.is_zero())
         {

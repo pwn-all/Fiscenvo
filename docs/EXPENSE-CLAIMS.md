@@ -80,6 +80,11 @@ stay abroad, for example, is an ordinary foreign receipt. For imported goods, us
 under reverse charge** only if VAT is deferred and the customs taxable amount equals what the
 employee paid. Use Purchases for separate customs adjustments or VAT paid at customs.
 
+For a foreign-currency service, use the UAE Central Bank rate for the supply date
+([VATP004](https://tax.gov.ae/DataFolder/Files/Pdf/2022/AR/04-use-of-exchange-rates.pdf#page=4)).
+The company rounds the self-assessed tax to the nearest fil after conversion. For example, USD 100.10
+at 3.6725 gives AED 18.38 of tax. Rounding the USD tax first would give AED 18.40.
+
 The company accounts for 5% separately. For AED 1,000 in services the employee is owed AED 1,000
 and Box 3 includes AED 50 of output tax. Confirm that the company retains the supplier's invoice
 (and import documents for goods) and that the purchase qualifies in full to recover the tax in
@@ -121,12 +126,13 @@ How each receipt is booked:
 | ------- | --------- | ----------- |
 | UAE seller, VAT shown, rules above met | standard: net = total − VAT | 100% (VAT 201 box 9) |
 | UAE seller, VAT shown, a rule not met | standard | 0%: the VAT is part of the cost |
-| No VAT, or a foreign seller | out of scope: net = total | none |
+| Imported service or goods marked for self-assessment | reverse charge on the amount paid | Box 10 when supported and eligible |
+| Other receipts with no UAE VAT | out of scope: net = total | none |
 
 The claim shows, per receipt, whether its VAT is recoverable before it is submitted.
 
-- The VAT return warns as usual: `expense_missing_trn` cannot happen, because a receipt without a TRN
-  never recovers.
+- A standard-rated domestic receipt needs the seller's TRN for recovery. A foreign service invoice
+  supporting self-assessment can qualify without a UAE TRN.
 - Receipts are booked as used for taxable supplies. For a company with exempt supplies, change the booked
   expense's *used for* ([TAX-FILING.md](TAX-FILING.md#partial-exemption)). Not modelled: the 6-month payment
   condition of Art. 55; change the booked expense when it applies.

@@ -49,7 +49,9 @@ the order is billed (turned into a purchase).
     sets every line);
   - VAT is rounded per category, as on the order's PDF and in its totals. Each line receives the increase
     in the rounded category tax so even a one-fils line cannot be assigned negative tax (Executive
-    Regulation Art. 61).
+    Regulation Art. 61). For foreign-currency reverse charge, Fiscenvo keeps 5% of the net to
+    four decimals until conversion and rounds the AED tax per line, including purchases from a
+    bank statement and [expense claims](EXPENSE-CLAIMS.md#imported-services-and-goods).
   - a foreign supplier's S and AE lines are reverse charge, with VAT self-assessed at 5%; its zero-rated, exempt
     and out-of-scope lines carry none. A domestic AE line is reverse charge too;
   - the duplicate check of manual entry applies (FTA checklist 2.17): a supplier invoice number already

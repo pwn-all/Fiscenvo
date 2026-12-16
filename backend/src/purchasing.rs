@@ -1206,7 +1206,11 @@ fn bill_data(po: &Po, catalogue: &[items::Item], date: String, bill: &[BilledLin
                 continue;
             }
             net += b.net;
-            let total = round2(net * Decimal::new(5, 2));
+            let total = if t == "reverse_charge" {
+                expenses::self_assessed_vat(net, &d.currency)
+            } else {
+                round2(net * Decimal::new(5, 2))
+            };
             vat[i] = total - assigned;
             assigned = total;
         }

@@ -5,7 +5,7 @@
 	import { ApiError, get, getBlob, post, put } from '#lib/api.ts';
 	import { errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { suggestVat } from '#lib/calc.ts';
+	import { selfAssessedVatAed } from '#lib/calc.ts';
 	import { today } from '#lib/format.ts';
 	import { clean, isDate, isDecimal, length, optTrn } from '#lib/validators.ts';
 	import { CURRENCIES, EXPENSE_CATEGORIES, type EmployeeBenefit } from '#lib/types.ts';
@@ -242,8 +242,8 @@
 			</div>
 			<div class:ai={hl('amount')}><Field id="rc-amount" label={t('ecl.r.amount')} bind:value={x.amount} inputmode="decimal" dir="ltr" error={errors.amount} /></div>
 			{#if x.treatment}
-				<div class="small muted">
-					{t('ecl.self_vat', { vat: suggestVat(x.amount, x.treatment), cur: x.currency })}
+				<div class="small muted" dir="auto">
+					{t('ecl.self_vat', { vat: selfAssessedVatAed(x.amount, x.currency === 'AED' ? '1' : x.tax_exchange_rate) || '—', cur: 'AED' })}
 					{#if x.treatment === 'import_goods'}{t('ecl.goods_hint')}{/if}
 				</div>
 			{:else}

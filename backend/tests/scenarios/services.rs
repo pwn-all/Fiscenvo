@@ -113,6 +113,59 @@ async fn reverse_charged_claim_keeps_the_receipt_total_and_both_vat_boxes() {
     }
 }
 
+#[tokio::test]
+async fn reverse_charge_rounds_to_fils_after_currency_conversion() {
+    let Some(mut co) = Co::start("Fatima", profile("Falcon Services LLC", "فالكون للخدمات", TRN_LOGISTICS)).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({"vat_period_months":1,"vat_first_period_start":"2026-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let claim = u.post(&p("claims"), json!({})).await;
+    let path = p(&format!("claims/{}", id(&claim)));
+    u.post(
+        &format!("{path}/receipts"),
+        json!({"date":"2026-11-12","supplier_name":"Consultant","supplier_country":"GB",
+        "category":"software","currency":"USD","exchange_rate":"3.6725","tax_exchange_rate":"3.6725",
+        "amount":"100.10","vat_document":"full","treatment":"reverse_charge","document_number":"INV-1"}),
+    )
+    .await;
+    let c = u.post(&format!("{path}/submit"), json!({})).await;
+    let approved = u.post(&format!("{path}/approve"), json!({"updated_at":c["updated_at"]})).await;
+    assert_eq!(d(&approved["total_aed"]), dec("367.62"));
+
+    let po = u.post(&p("purchase-orders"),json!({
+        "supplier":{"name":"Studio","country":"GB"},"issue_date":"2026-11-12","currency":"USD","exchange_rate":"3.6725",
+        "lines":[{"description":"Photo","quantity":"1","unit_code":"C62","unit_price":"100.10","tax_category":"S"}]
+    })).await;
+    let po = p(&format!("purchase-orders/{}", id(&po)));
+    u.post(&format!("{po}/mark-sent"), json!({})).await;
+    u.post(&format!("{po}/bill"), json!({"date":"2026-11-13","document_number":"INV-2"})).await;
+
+    let bank = u.post(&p("bank/accounts"), json!({"name":"USD","currency":"USD","exchange_rate":"3.6725"})).await;
+    u.post(&p("bank/rules"),json!({"contains":"cloud services","direction":"out","supplier":"Cloud Services","category":"software","treatment":"reverse_charge","auto":true})).await;
+    u.post(&p(&format!("bank/accounts/{}/import",id(&bank))),json!({
+        "filename":"fees","content":"Transaction Date;Description;Ref No.;Debit;Credit\n14/11/2026;CLOUD SERVICES;A1;100.10;\n"
+    })).await;
+
+    // USD 5.005 at 3.6725 is AED 18.38. Rounding first to USD 5.01 would charge AED 18.40.
+    let purchases = u.get(&p("expenses")).await;
+    let tax: Vec<_> = purchases.as_array().unwrap().iter().map(|e| d(&e["totals"]["vat_aed"])).collect();
+    assert_eq!(tax, vec![dec("18.38"); 3]);
+    let t = check_books(u, &base, "2026-11-30", "Imported services in USD", Expect::default()).await;
+    assert_eq!(t.get("2210"), dec("-367.62"));
+    let f = check_vat(u, &base, "2026-11-01", "2026-11-30", "Imported services in USD").await;
+    for b in ["3", "10"] {
+        assert_eq!((vat_box(&f, b).0, vat_box(&f, b).1), (dec("1102.86"), dec("55.14")));
+    }
+}
+
 fn line(desc: &str, qty: &str, price: &str, tax: &str) -> Value {
     let mut l = json!({ "description": desc, "item_type": "S", "quantity": qty, "unit_code": "C62", "unit_price": price,
                         "tax_category": tax });

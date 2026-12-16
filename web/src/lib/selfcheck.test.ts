@@ -156,6 +156,22 @@ test('purchase order remainders keep four decimal places without float errors', 
 	assert.equal(calculate.quantityLeft('3.0000'), '3');
 });
 
+test('foreign reverse charge keeps sub-cent VAT until conversion to dirhams', () => {
+	for (const treatment of ['reverse_charge', 'import_goods']) {
+		assert.equal(suggestVat('100.10', treatment, 'reverse_charge', 'USD'), '5.005');
+		assert.equal(suggestVat('0.09', treatment, 'reverse_charge', 'USD'), '0.0045');
+		assert.equal(calculate.purchaseVatDp('USD', treatment, 'reverse_charge'), 4);
+	}
+	assert.equal(calculate.sumPurchaseVat(['5.005', '-0.0045', '0.25']), '5.2505');
+	assert.equal(calculate.sumPurchaseVat(['0.005', '0.005']), '0.01');
+	assert.equal(calculate.selfAssessedVatAed('100.10', '3.6725'), '18.38');
+	assert.equal(calculate.selfAssessedVatAed('0.09', '3.6725'), '0.02');
+	assert.equal(calculate.selfAssessedVatAed('100.10', '1'), '5.01');
+	assert.equal(calculate.purchaseVatDp('AED', 'reverse_charge'), 2);
+	assert.equal(calculate.purchaseVatDp('USD', 'standard'), 2);
+	assert.equal(suggestVat('100.10', 'import_goods', 'paid_at_customs', 'USD'), '5.01');
+});
+
 test('expense helpers: VAT suggestion, recoverable share, sums', () => {
 	assert.equal(suggestVat('1000', 'standard'), '50.00');
 	assert.equal(suggestVat('10.10', 'reverse_charge'), '0.51'); // 0.505 → 0.51
