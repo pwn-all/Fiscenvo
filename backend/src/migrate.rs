@@ -857,6 +857,46 @@ fn source_error(message: &str) -> AppError {
     AppError::new(StatusCode::BAD_GATEWAY, "source_error", message.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum NextPage {
+    Last,
+    Required,
+    Probe,
+}
+
+fn next_page(more: Option<bool>, count: usize, page_size: usize) -> NextPage {
+    match more {
+        Some(true) => NextPage::Required,
+        None if count >= page_size => NextPage::Probe,
+        _ => NextPage::Last,
+    }
+}
+
+/// Never return a partial list. A full final page may be the exact limit, so
+/// allow one empty probe when the source has no explicit last-page marker.
+async fn collect_pages<F>(limit: usize, mut fetch: impl FnMut(usize) -> F + Send) -> AppResult<Vec<Value>>
+where
+    F: Future<Output = AppResult<(Vec<Value>, NextPage)>> + Send,
+{
+    let mut out = Vec::new();
+    let mut previous = NextPage::Probe;
+    for page in 1..=limit + 1 {
+        let (rows, more) = fetch(page).await?;
+        if (page > limit && !rows.is_empty())
+            || (page == limit && more == NextPage::Required)
+            || (rows.is_empty() && (previous == NextPage::Required || more != NextPage::Last))
+        {
+            return Err(source_error("The source list is incomplete or exceeds the page limit. Nothing was imported."));
+        }
+        out.extend(rows);
+        previous = more;
+        if more == NextPage::Last {
+            return Ok(out);
+        }
+    }
+    Err(source_error("The source list has no last page. Nothing was imported."))
+}
+
 fn auth_headers(m: &Move) -> Vec<(&'static str, String)> {
     let token = m.data.access_token.clone().unwrap_or_default();
     let mut h = vec![("Accept", "application/json".to_string())];
@@ -940,16 +980,26 @@ async fn zoho(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
     let org_id = text(&org["organization_id"]);
     let mut b = Bundle { organisation: text(&org["name"]), ..Default::default() };
     let pages = async |path: &str, key: &str, extra: &str| -> AppResult<Vec<Value>> {
-        let mut out = Vec::new();
-        for page in 1..=200 {
+        collect_pages(200, async |page| {
             let v = get_json(st, &format!("{api}/{path}?organization_id={org_id}&page={page}&per_page=200{extra}"), &h)
                 .await?;
-            out.extend(v[key].as_array().cloned().unwrap_or_default());
-            if v["page_context"]["has_more_page"] != true {
-                break;
-            }
-        }
-        Ok(out)
+            let rows = v[key].as_array().ok_or_else(|| source_error("Zoho returned an incomplete list"))?;
+            let context = match &v["page_context"] {
+                Value::Array(a) if a.len() == 1 => &a[0],
+                Value::Array(a) if a.is_empty() => &Value::Null,
+                o @ (Value::Object(_) | Value::Null) => o,
+                _ => return Err(source_error("Zoho returned invalid pagination details")),
+            };
+            let more = match context.get("has_more_page") {
+                Some(Value::Bool(more)) => Some(*more),
+                None => None,
+                _ => return Err(source_error("Zoho returned an invalid last-page marker")),
+            };
+            let size =
+                context["per_page"].as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(200);
+            Ok((rows.clone(), next_page(more, rows.len(), size)))
+        })
+        .await
     };
     for a in pages("chartofaccounts", "chartofaccounts", "").await? {
         let hint = text(&a["account_type"]);
@@ -1166,21 +1216,22 @@ async fn qbo(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
     let api = format!("{}/v3/company/{realm}", cfg.url("qbo-api", host));
     let h = auth_headers(m);
     let query = async |entity: &str, filter: &str| -> AppResult<Vec<Value>> {
-        let mut out = Vec::new();
-        let mut start = 1;
         // Bounded like the other sources (200,000 rows of one kind).
-        for _ in 0..200 {
+        collect_pages(200, async |number| {
+            let start = 1 + (number - 1) * 1000;
             let q = format!("SELECT * FROM {entity}{filter} STARTPOSITION {start} MAXRESULTS 1000");
             let v = get_json(st, &format!("{api}/query?query={}&minorversion=75", url_encode(&q)), &h).await?;
-            let page = v["QueryResponse"][entity].as_array().cloned().unwrap_or_default();
-            let n = page.len();
-            out.extend(page);
-            if n < 1000 {
-                break;
-            }
-            start += 1000;
-        }
-        Ok(out)
+            let response =
+                v["QueryResponse"].as_object().ok_or_else(|| source_error("QuickBooks returned an incomplete list"))?;
+            let rows = match response.get(entity) {
+                Some(Value::Array(rows)) => rows.clone(),
+                None => Vec::new(), // An empty QueryResponse ends a query.
+                _ => return Err(source_error("QuickBooks returned invalid query results")),
+            };
+            let more = next_page(None, rows.len(), 1000);
+            Ok((rows, more))
+        })
+        .await
     };
     let info = get_json(st, &format!("{api}/companyinfo/{realm}?minorversion=75"), &h).await.unwrap_or_default();
     let mut b = Bundle { organisation: text(&info["CompanyInfo"]["CompanyName"]), ..Default::default() };
@@ -1324,17 +1375,14 @@ async fn xero(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
     let api = cfg.url("xero-api", "https://api.xero.com/api.xro/2.0");
     let h = auth_headers(m);
     let paged = async |path: &str, key: &str, filter: &str| -> AppResult<Vec<Value>> {
-        let mut out = Vec::new();
-        for page in 1..=500 {
+        collect_pages(500, async |page| {
             let v = get_json(st, &format!("{api}/{path}?page={page}{filter}"), &h).await?;
-            let rows = v[key].as_array().cloned().unwrap_or_default();
-            let n = rows.len();
-            out.extend(rows);
-            if n < 100 {
-                break;
-            }
-        }
-        Ok(out)
+            let rows = v[key].as_array().ok_or_else(|| source_error("Xero returned an incomplete list"))?;
+            let count = v["pagination"]["pageCount"].as_u64().or_else(|| v["Pagination"]["pageCount"].as_u64());
+            let more = next_page(count.map(|last| (page as u64) < last), rows.len(), 100);
+            Ok((rows.clone(), more))
+        })
+        .await
     };
     let org = get_json(st, &format!("{api}/Organisation"), &h).await.unwrap_or_default();
     let mut b = Bundle { organisation: text(&org["Organisations"][0]["Name"]), ..Default::default() };
@@ -2712,6 +2760,27 @@ mod tests {
     #[test]
     fn url_encoding() {
         assert_eq!(url_encode("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+    }
+
+    #[tokio::test]
+    async fn a_full_page_at_the_limit_requires_proof_of_completion() {
+        let fetch = async |page| {
+            let rows = if page <= 2 { vec![json!(page)] } else { Vec::new() };
+            let state = next_page(None, rows.len(), 1);
+            Ok((rows, state))
+        };
+        assert_eq!(collect_pages(2, fetch).await.unwrap(), vec![json!(1), json!(2)]);
+        assert!(collect_pages(1, fetch).await.is_err());
+        assert!(collect_pages(1, async |_| Ok((vec![json!(1)], NextPage::Required))).await.is_err());
+        assert!(
+            collect_pages(2, async |page| Ok(if page == 1 {
+                (vec![json!(1)], NextPage::Required)
+            } else {
+                (vec![], NextPage::Last)
+            }))
+            .await
+            .is_err()
+        );
     }
 
     #[test]

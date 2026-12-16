@@ -219,6 +219,11 @@ by period and run the move once per file, which brings nothing twice).
 
 ## Limits
 
+- The importer reads up to 200 pages per list from Zoho Books or QuickBooks Online and 500 from
+  Xero. A list that continues beyond that limit or promises more data on an empty page fails
+  the move. No incomplete preview is available to import. Zoho supports both forms of
+  [page context](https://www.zoho.com/books/api/v3/invoices/).
+
 - The opening balances are taken in AED as the source's trial balance reports them. Foreign-currency
   documents keep their currency and the source's exchange rate; the receivables and payables checks
   then show any revaluation difference.

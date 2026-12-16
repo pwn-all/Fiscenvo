@@ -217,6 +217,12 @@ async fn company(ceo: &mut Browser, name: &str) -> String {
 
 /// Starts a move, signs in at the fake provider and waits until the data is read.
 async fn connect(ceo: &mut Browser, base: &str, source: &str, extra: Value) -> (String, Value) {
+    let (id, s) = fetch_move(ceo, base, source, extra).await;
+    assert_eq!(s["status"], "ready", "{s}");
+    (id, s)
+}
+
+async fn fetch_move(ceo: &mut Browser, base: &str, source: &str, extra: Value) -> (String, Value) {
     let mut body = json!({ "source": source, "cutover": "2026-06-30" });
     body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     let started = ceo.ok("POST", &format!("{base}/migrate"), Some(body)).await;
@@ -231,7 +237,6 @@ async fn connect(ceo: &mut Browser, base: &str, source: &str, extra: Value) -> (
     for _ in 0..100 {
         let s = ceo.ok("GET", &format!("{base}/migrate/{id}"), None).await;
         if s["status"] != "fetching" {
-            assert_eq!(s["status"], "ready", "{s}");
             return (id, s);
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -247,6 +252,55 @@ fn tb_row(tb: &Value, code: &str) -> (Decimal, Decimal) {
 
 fn d(s: &str) -> Decimal {
     s.parse().unwrap()
+}
+
+#[tokio::test]
+async fn zoho_reads_every_page_or_fails() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let incomplete = Arc::new(AtomicBool::new(false));
+    let flag = incomplete.clone();
+    let router = axum::Router::new().fallback(move |uri: Uri| {
+        let more = flag.load(Ordering::Relaxed);
+        async move {
+            if more && uri.path()=="/zoho-api/books/v3/contacts" {
+                return axum::Json(json!({"contacts":[{"contact_id":"z1"}],"page_context":{"has_more_page":true}}));
+            }
+            if uri.path()=="/zoho-api/books/v3/invoices" && uri.query().unwrap_or_default().split('&').any(|kv|kv=="page=1") {
+                return axum::Json(json!({"invoices":[{"invoice_id":"zi0","invoice_number":"INV-000100","date":"2026-03-01",
+                    "customer_id":"zc1","total":100,"balance":0,"status":"paid"}],"page_context":[{"has_more_page":true}]}));
+            }
+            fake(uri).await
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    let app_cfg = || Some(migrate::OAuthApp { client_id: "client".into(), client_secret: "secret".into() });
+    cfg.migrate.zoho = app_cfg();
+    cfg.migrate.test_base = Some(fake_url);
+    let app = app(AppState::new(db, cfg));
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("zoho-pages-{}@falcon.ae", uuid::Uuid::new_v4()), PW).await;
+    let base = format!("/api/companies/{}", company(&mut ceo, "Falcon Zoho LLC").await);
+    let options = json!({"zoho_dc":"eu","cutover":fiscenvo::invoices::today().to_string()});
+    let (_, ready) = connect(&mut ceo, &base, "zoho", options.clone()).await;
+    assert_eq!(ready["report"]["counts"]["archived"], 1);
+    incomplete.store(true, Ordering::Relaxed);
+    let (unfinished, failed) = fetch_move(&mut ceo, &base, "zoho", options).await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(ready["report"]["counts"]["invoices"]["count"], 1, "the open invoice is on page two");
+    assert!(failed["report"].is_null());
+    assert_eq!(
+        ceo.call("POST", &format!("{base}/migrate/{unfinished}/import"), Some(json!({}))).await.0,
+        StatusCode::CONFLICT
+    );
 }
 
 #[tokio::test]
