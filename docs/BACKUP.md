@@ -59,8 +59,8 @@ restored company's tax years, own returns, books, capital assets scheme locks an
 group as they were ([TAX-FILING.md](TAX-FILING.md#vat-groups), "Restored, registered again"). Registered in a group
 again, the shares of its days before that registration stay, in its next backup too.
 
-A Corporate Tax Group the company is or was in (`tax_group_records`: the group with its returns marked filed and their
-disclosures) comes back as the restored company's own copy under a new group id: its own Corporate Tax returns keep its
+A Corporate Tax Group the company is or was in (`tax_group_records`: the Parent's the whole group with its returns
+marked filed and their disclosures, another member's only its own part of them) comes back as the restored company's own copy under a new group id: its own Corporate Tax returns keep its
 group periods and what it took out of the group ([CONSOLIDATION.md](CONSOLIDATION.md#encryption)).
 
 Exchange rates (`fx_rates`) are not company data: public rates, fetched again when needed

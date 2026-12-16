@@ -2861,6 +2861,58 @@ async fn a_tax_group_outlives_its_creators_key() {
     assert_eq!(coo.ok("GET", &format!("{report}?start=2025-01-01"), None).await["result"], r25["result"]);
 }
 
+/// The Parent keeps the whole Tax Group and every other member only its own part (CT Law Art. 40(5), 56): the
+/// Subsidiary's record, which its admins read in its backups, holds its own lines, pre-grouping balances and disclosure
+/// rows, but nothing of the Parent's or the group's figures, which the group's returns keep as filed.
+#[tokio::test]
+async fn a_subsidiary_keeps_only_its_own_part_of_the_tax_group() {
+    let Some((mut ceo, db)) = owner("ctg-own-part").await else { return };
+    let (p, s, gid, report) = filed_group(&mut ceo, &[]).await;
+    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": p, "amount": "50000" }, { "company": s, "amount": "-20000" }],
+                     "reason": "Sales booked twice", "aware_on": "2026-11-20", "submitted_on": "2026-12-01",
+                     "reference": "VD-G-24" });
+    ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
+    let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    let recovery = ceo.ok("POST", &format!("/api/companies/{s}/recovery-key"), Some(json!({ "password": PW }))).await;
+    let row: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM tax_group_records WHERE group_id = $1::uuid AND company_id = $2::uuid")
+            .bind(&gid)
+            .bind(&s)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let mut kept = Value::Null;
+    let base = format!("/api/companies/{s}");
+    let key = recovery["recovery_key"].as_str().unwrap();
+    common::edit_sealed(&db, &base, key, "tax_group_records", &row.to_string(), |d| kept = d.clone()).await;
+    let tg = &kept["tax_group"];
+    assert_eq!(
+        (&kept["companies"], &tg["parent"], &tg["ownership"]),
+        (&json!([s]), &json!(p), &json!({ s.clone(): "100" }))
+    );
+    let filed = tg["filed"].as_array().unwrap();
+    assert_eq!(filed.len(), 2, "{tg}");
+    for f in filed.iter().map(|f| f.as_object().unwrap()) {
+        let lines = f["lines"].as_array().unwrap();
+        assert!(lines.len() == 1 && lines[0]["company"] == s.as_str(), "{lines:?}");
+        assert!(f["balances"].as_object().unwrap().keys().all(|c| *c == s));
+        assert!(!f.contains_key("schedule") && f["result"]["revenue"] == "0", "{}", f["result"]);
+    }
+    let d = &filed[0]["disclosures"][0];
+    assert_eq!(
+        (&d["rows"], &d["reference"]),
+        (&json!([{ "company": s, "amount": "-20000.00", "note": "" }]), &json!("VD-G-24"))
+    );
+    assert!(d["lines"].as_array().unwrap().iter().all(|l| l["company"] == s.as_str()));
+    // The group's own screen reads the Parent's.
+    let again = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(
+        (&again["members"], &again["result"], &again["schedule"]),
+        (&r25["members"], &r25["result"], &r25["schedule"])
+    );
+    assert!(has_check(&ceo.ok("GET", &format!("{base}/filings/ct/2025-01-01"), None).await, "ct_tax_group_member"));
+}
+
 /// Group `gid` as it was kept before its companies kept a Tax Group: `group` in its user's own copy, sealed with the user's
 /// key (from `password`).
 async fn kept_before(db: &sqlx::PgPool, uid: &str, password: &str, gid: &str, group: &Value) {

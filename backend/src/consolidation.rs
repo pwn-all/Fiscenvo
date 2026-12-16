@@ -4,8 +4,9 @@
 //! A group is the user's own view, sealed with a key derived from the user's secret. Every report
 //! opens each member company with that user's own membership key, so a group never reaches a
 //! company the user cannot already read, and the server alone can read neither. A group with a Tax
-//! Group is kept by its member companies instead (`tax_group_records`, each copy sealed with that
-//! company's key and in its backups), so what it filed outlives any one user's key (CT Law Art. 56).
+//! Group is kept by its companies instead (`tax_group_records`, sealed with each company's key and in
+//! its backups: the Parent's the whole group, the others' their own part), so what it filed outlives
+//! any one user's key (CT Law Art. 56).
 use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
@@ -107,29 +108,22 @@ async fn owned(st: &AppState, auth: &Auth) -> AppResult<Vec<Uuid>> {
 
 const RECORDS: &str = "tax_group_records";
 
-/// The group as its members keep it, from `rows` (record id, company, sealed): the copy of a current member this user
-/// owns, the Parent's first. None unless the user owns every member. A company taken out of the group keeps the copy of
-/// the returns filed with it, which is not the group's.
+/// The group as its Parent keeps it (`tax_group::kept_by`), from `rows` (record id, company, sealed). None unless the
+/// user owns every member. Another company's record is only its own part of the group.
 async fn open_kept(
     st: &AppState,
     auth: &Auth,
     rows: &[(Uuid, Uuid, Vec<u8>)],
     owned: &[Uuid],
 ) -> AppResult<Option<GroupData>> {
-    let mut found = None;
     for (id, company, data) in rows.iter().filter(|r| owned.contains(&r.1)) {
         let Ok(ctx) = CompanyCtx::load(st, auth.clone(), *company).await else { continue };
         let Ok(g) = crate::company::open_doc::<GroupData>(&ctx.dek, RECORDS, *id, data) else { continue };
-        if !g.companies.contains(company) {
-            continue;
-        }
-        let parent = g.tax_group.as_ref().is_some_and(|tg| tg.parent == *company);
-        found = Some(g);
-        if parent {
-            break;
+        if g.companies.contains(company) && g.tax_group.as_ref().is_some_and(|tg| tg.parent == *company) {
+            return Ok(Some(g).filter(|g| g.companies.iter().all(|c| owned.contains(c))));
         }
     }
-    Ok(found.filter(|g| g.companies.iter().all(|c| owned.contains(c))))
+    Ok(None)
 }
 
 pub(crate) async fn load_group(st: &AppState, auth: &Auth, id: Uuid) -> AppResult<GroupData> {
@@ -264,9 +258,9 @@ async fn lock(
     Err(AppError::not_found())
 }
 
-/// Writes the group where it lives (`lock`'s `kept` records). With a Tax Group: to every member, sealed with its key, and
-/// to every company taken out of it that this user still owns (the returns filed with it and their disclosures stay
-/// its records), in place of the user's own copy. Without: to the user's own copy.
+/// Writes the group where it lives (`lock`'s `kept` records). With a Tax Group: to the Parent whole and to every other
+/// member and every company taken out of it that this user still owns its own part (`tax_group::kept_by`), each sealed
+/// with its key, in place of the user's own copy. Without: to the user's own copy.
 async fn save(
     tx: &mut sqlx::PgConnection,
     st: &AppState,
@@ -321,11 +315,12 @@ async fn save(
         if !versions.contains(&(c, ctx.key_version)) {
             return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
         }
+        let part = tax_group::kept_by(g, c);
         let written = match kept.iter().find(|k| k.1 == c) {
             Some(&(row, _)) => {
                 sqlx::query("UPDATE tax_group_records SET data = $2, updated_at = now() WHERE id = $1")
                     .bind(row)
-                    .bind(crate::company::seal_doc(&ctx.dek, RECORDS, row, g))
+                    .bind(crate::company::seal_doc(&ctx.dek, RECORDS, row, &part))
                     .execute(&mut *tx)
                     .await?
             }
@@ -338,7 +333,7 @@ async fn save(
                 .bind(row)
                 .bind(c)
                 .bind(id)
-                .bind(crate::company::seal_doc(&ctx.dek, RECORDS, row, g))
+                .bind(crate::company::seal_doc(&ctx.dek, RECORDS, row, &part))
                 .execute(&mut *tx)
                 .await?
             }
