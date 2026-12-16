@@ -37,16 +37,6 @@ pub struct GroupData {
     pub tax_group: Option<TaxGroup>,
 }
 
-impl GroupData {
-    /// Called under the same row lock as election changes and filing.
-    pub(crate) fn check_tax_group(&self, current: &Self) -> AppResult<()> {
-        if current.companies != self.companies || current.tax_group != self.tax_group {
-            return Err(AppError::conflict("changed", "The Tax Group changed. Refresh the group and try again."));
-        }
-        Ok(())
-    }
-}
-
 fn group_key(auth: &Auth) -> Secret32 {
     crypto::hkdf32(auth.secret.as_ref(), b"einvoicing", format!("consolidation-groups:{}", auth.user_id).as_bytes())
 }
@@ -247,7 +237,6 @@ async fn update(
     // Written only over the group as read: the validated definition must not overwrite an election or filing saved
     // meanwhile.
     let (g, ()) = update_locked(&st, &auth, id, &read, |cur| {
-        old.check_tax_group(cur)?;
         let filed = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tg.filed

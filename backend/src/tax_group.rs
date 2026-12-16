@@ -655,9 +655,7 @@ async fn put_tax_group(
     // The filed returns are the group's own record, not part of its definition: kept as stored now, and within its dates
     // (later periods replay from them).
     let (from, to) = (v::parse_date(&tg.effective_from), tg.effective_to.as_deref().and_then(v::parse_date));
-    let shown = g;
     let (g, ()) = consolidation::update_locked(&st, &auth, id, &read, |g| {
-        shown.check_tax_group(g)?;
         if let Some(old) = &g.tax_group
             && let Some(end) = old.filed.iter().filter_map(|f| v::parse_date(&f.end)).max()
         {
@@ -1330,7 +1328,6 @@ async fn file_period(
         if tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(p.start)) {
             return Err(AppError::conflict("already_filed", "This group return is already marked filed"));
         }
-        l.g.check_tax_group(g)?;
         let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
         tg.filed.push(filing);
         tg.filed.sort_by(|a, b| a.start.cmp(&b.start));
