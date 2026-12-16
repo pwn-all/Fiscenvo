@@ -233,7 +233,9 @@ Field errors: `name`, `reports: required | too_many`, `reports.N: invalid`, `sta
 *Accounting → Cash-flow forecast* (B152, `forecast.rs`): from today's cash and bank balance (1000, the bank module's
 accounts and floats, money received and not yet deposited; accrual basis), the money expected in and out, week by
 week for 13 weeks (`weeks` 1–26) or month by month (`months` 1–12, the first from today to the month's end), each
-period's opening, in, out and closing balance. Nothing is posted.
+period's opening, in, out and closing balance. Payments and refunds already recorded for a future
+date enter on that date at their actual AED value. Only the remaining unpaid amount follows the
+due date, customer delay or promised date. Nothing is posted.
 
 | Source | Expected |
 | --- | --- |

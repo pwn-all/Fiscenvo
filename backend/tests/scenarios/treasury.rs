@@ -374,3 +374,41 @@ async fn forecast_uses_the_representatives_vat_return_with_customs_adjustments()
     }
     assert_eq!(tax, [dec("-5100"), dec("0")]);
 }
+
+#[tokio::test]
+async fn forecast_includes_recorded_future_cash_once_on_its_payment_date() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let day = |n| (today() + time::Duration::days(n)).to_string();
+    let (u, base) = (&mut co.owner, &co.base);
+    let buyer = id(&u
+        .post(
+            &format!("{base}/customers"),
+            json!({"kind":"business","name":"Logistics","legal_name":"Logistics LLC", "trn":"100999888700003",
+        "address":{"street":"Khalifa St","city":"Dubai","emirate":"DXB","country":"AE"}}),
+        )
+        .await);
+    let inv=id(&u.post(&format!("{base}/invoices"),json!({"kind":"invoice","customer_id":buyer,"issue_date":day(0),"currency":"EUR","exchange_rate":"4","payment_means":"30",
+        "lines":[{"description":"Freight","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"100","tax_category":"S"}]})).await);
+    u.post(&format!("{base}/invoices/{inv}/issue"), json!({})).await;
+    u.post(
+        &format!("{base}/invoices/{inv}/payments"),
+        json!({"date":day(1),"amount":"105","method":"30","rate":"4.1"}),
+    )
+    .await;
+    let bill=id(&u.post(&format!("{base}/expenses"),json!({"date":day(0),"supplier_name":"Cloud Co","description":"Hosting",
+        "category":"software","currency":"AED","net_amount":"100","vat_amount":"0","treatment":"out_of_scope","due_date":day(14)})).await);
+    u.post(&format!("{base}/expenses/{bill}/payments"), json!({"date":day(8),"amount":"70","method":"bank_transfer"}))
+        .await;
+    let f = u.get(&format!("{base}/ledger/reports/cash-forecast")).await;
+    assert_eq!(d(&f["opening"]), dec("0"));
+    let flows: Vec<_> = f["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["date"].as_str().unwrap().to_string(), d(&r["amount"])))
+        .collect();
+    assert_eq!(flows, [(day(1), dec("430.50")), (day(8), dec("-70")), (day(14), dec("-30"))]);
+    assert_eq!(d(&f["periods"][2]["closing"]), dec("330.50"));
+}

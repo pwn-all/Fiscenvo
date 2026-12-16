@@ -148,7 +148,7 @@ pub fn roll(opening: Decimal, periods: &[(Date, Date)], flows: &[Flow]) -> Vec<P
 }
 
 /// The average days a customer paid its invoices after their due date, from those paid in full.
-fn days_late(all: &[invoices::Stored]) -> HashMap<Uuid, i64> {
+fn days_late(all: &[invoices::Stored], today: Date) -> HashMap<Uuid, i64> {
     let mut sums: HashMap<Uuid, (i64, i64)> = HashMap::new();
     for s in all.iter().filter(|s| s.issued() && s.kind == "invoice" && s.imported.is_none()) {
         let t = s.doc.totals();
@@ -157,7 +157,7 @@ fn days_late(all: &[invoices::Stored]) -> HashMap<Uuid, i64> {
             continue;
         };
         let paid = s.doc.payments.iter().filter_map(|p| v::parse_date(&p.date)).max();
-        if let (true, Some(paid)) = (t.due.is_zero() && !t.paid.is_zero(), paid) {
+        if let (true, Some(paid)) = (t.due.is_zero() && !t.paid.is_zero(), paid.filter(|d| *d <= today)) {
             let e = sums.entry(c).or_default();
             *e = (e.0 + (paid - due).whole_days().max(0), e.1 + 1);
         }
@@ -166,27 +166,49 @@ fn days_late(all: &[invoices::Stored]) -> HashMap<Uuid, i64> {
 }
 
 /// The cash and bank balance today: the books' cash (1000), bank-module accounts and floats (1001-1099) and money in
-/// hand waiting to be deposited, on the accrual basis.
-async fn opening(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<Decimal> {
-    let postings = crate::ledger::postings(st, ctx, crate::ledger::Basis::Accrual).await?;
+/// hand waiting to be deposited, on the accrual basis. A later payment already reduces the
+/// document's open amount. Include its actual cash leg on its own date, outside the opening.
+async fn recorded_cash(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    books: &crate::ledger::Books,
+    today: Date,
+    to: Date,
+) -> AppResult<(Decimal, Vec<Flow>)> {
     let custom = crate::ledger::settings(st, ctx).await?.accounts;
     let cash = |c: &str| {
         c == crate::ledger::acct::CASH
             || (crate::bank::module_code(c, &custom) && c < "2000")
             || crate::ledger::in_hand(c)
     };
-    Ok(postings
-        .iter()
-        .filter(|p| p.date <= today)
-        .flat_map(|p| &p.lines)
-        .filter(|l| cash(&l.account))
-        .map(|l| l.debit - l.credit)
-        .sum())
+    let (mut opening, mut recorded) = (Decimal::ZERO, Vec::new());
+    for p in books.postings(crate::ledger::Basis::Accrual).into_iter().filter(|p| p.date <= to) {
+        let amount: Decimal = p.lines.iter().filter(|l| cash(&l.account)).map(|l| l.debit - l.credit).sum();
+        if p.date <= today {
+            opening += amount;
+        } else if !amount.is_zero() {
+            let source = match p.source {
+                "payment" | "refund" | "deposit" if ctx.reaches(crate::access::Area::Sales, false) => "receivable",
+                "expense" | "expense_payment" if ctx.reaches(crate::access::Area::Purchases, false) => "payable",
+                _ => continue,
+            };
+            // Only a remaining open balance can be moved to a promised date.
+            recorded.push(Flow { date: p.date, amount, source, label: p.memo, id: None });
+        }
+    }
+    Ok((opening, recorded))
 }
 
 /// Every expected movement from `today` to `to` (what is overdue comes in or goes out today).
-async fn flows(st: &AppState, ctx: &CompanyCtx, q: &ForecastQuery, today: Date, to: Date) -> AppResult<Vec<Flow>> {
-    let mut out = Vec::new();
+async fn flows(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    q: &ForecastQuery,
+    today: Date,
+    to: Date,
+) -> AppResult<(Decimal, Vec<Flow>)> {
+    let books = crate::ledger::Books::load(st, ctx).await?;
+    let (opening, mut out) = recorded_cash(st, ctx, &books, today, to).await?;
     let items = load_items(st, ctx).await?;
     let moved: HashMap<Uuid, Date> =
         items.iter().filter_map(|(_, i)| Some((i.document_id?, v::parse_date(&i.date)?))).collect();
@@ -194,8 +216,8 @@ async fn flows(st: &AppState, ctx: &CompanyCtx, q: &ForecastQuery, today: Date, 
         moved.get(&id).copied().unwrap_or_else(|| due.map_or(today, |d| d + Duration::days(late))).max(today)
     };
     if ctx.reaches(crate::access::Area::Sales, false) {
-        let all = invoices::load_all(st, ctx).await?;
-        let late = if q.delay { days_late(&all) } else { HashMap::new() };
+        let all = books.invoices();
+        let late = if q.delay { days_late(all, today) } else { HashMap::new() };
         for s in all.iter().filter(|s| s.issued() && ["invoice", "credit_note"].contains(&s.kind.as_str())) {
             let t = s.doc.totals();
             if t.due.is_zero() {
@@ -215,7 +237,7 @@ async fn flows(st: &AppState, ctx: &CompanyCtx, q: &ForecastQuery, today: Date, 
         }
     }
     if ctx.reaches(crate::access::Area::Purchases, false) {
-        for e in crate::expenses::load_range(st, ctx, None, None).await? {
+        for e in books.expenses() {
             if !e.is_bill() || !e.booked() || e.data.credit_note {
                 continue;
             }
@@ -290,7 +312,7 @@ async fn flows(st: &AppState, ctx: &CompanyCtx, q: &ForecastQuery, today: Date, 
     }
     out.retain(|f| f.date <= to && !f.amount.is_zero());
     out.sort_by(|a, b| a.date.cmp(&b.date).then(b.amount.cmp(&a.amount)));
-    Ok(out)
+    Ok((opening, out))
 }
 
 /// Tax the FTA will collect: what assessed returns still owe by their due dates (VAT, excise, Corporate Tax), and the
@@ -395,8 +417,7 @@ pub async fn forecast(st: &AppState, ctx: &CompanyCtx, q: &ForecastQuery) -> App
     let today = crate::filings::today();
     let periods = periods(today, q.weeks, q.months);
     let to = periods.last().map_or(today, |p| p.1);
-    let opening = opening(st, ctx, today).await?;
-    let flows = flows(st, ctx, q, today, to).await?;
+    let (opening, flows) = flows(st, ctx, q, today, to).await?;
     let mut scenarios: Vec<String> = load_items(st, ctx).await?.into_iter().filter_map(|(_, i)| i.scenario).collect();
     scenarios.sort();
     scenarios.dedup();
