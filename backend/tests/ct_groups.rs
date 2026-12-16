@@ -3509,3 +3509,92 @@ async fn transfer_pricing_shares_document_discounts_and_charges() {
     assert_eq!(tp["related_total"], "800000.00");
     assert_eq!(tp["upward"], "200000.00");
 }
+
+#[tokio::test]
+async fn the_same_payment_is_disallowed_once_across_both_schedules() {
+    let Some((mut b, _)) = owner("tp-owner").await else { return };
+    let cid = company(&mut b, "Falcon", "100123456700003").await;
+    let base = format!("/api/companies/{cid}");
+    book_member(&mut b, &cid, "2025-02-01", "1010", "4000", "1600000").await;
+    spend(&mut b, &cid, "2025-04-01", "600000", "Owner", None).await;
+    let tags = json!({"parties":[{"name":"Owner","country":"AE","basis":"owner","related_party":true,"connected_person":true}]});
+    let tags = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(tags)).await;
+    let party = tags["related_parties"][0]["id"].as_str().unwrap();
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let values = json!({"tp_values":{
+        format!("{party}:services"):{"method":"cup","market_expenditure":"450000"},
+        format!("{party}:connected"):{"market_expenditure":"450000"}
+    }});
+    b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+    let f = b.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!(tp["upward"], "150000.00");
+    assert_eq!(tp["rows"][0]["upward"], "150000.00");
+    assert_eq!(tp["connected"][0]["disclose"], true);
+    assert_eq!(f["ct"]["tax_due"], "69750.00");
+    // Its income shortfall is independent of the excess expenditure.
+    let values = json!({"tp_manual":[{"party":party,"type":"services","income":true,"amount":"50000"}],"tp_values":{
+        format!("{party}:services"):{"method":"cup","market_income":"100000","market_expenditure":"500000"}
+    }});
+    b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["transfer_pricing"]["upward"], "200000.00");
+    b.ok("PUT", &format!("{base}/ct-profile"), Some(json!({"listed":true}))).await;
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["transfer_pricing"]["upward"], "150000.00");
+}
+
+#[tokio::test]
+async fn connected_payments_are_matched_by_recipient_and_type() {
+    let Some((mut b, _)) = owner("tp-typed").await else { return };
+    let cid = company(&mut b, "Falcon", "100123456700003").await;
+    let base = format!("/api/companies/{cid}");
+    let people = format!("{base}/ct-profile/related-parties");
+    let tags = json!({"parties":[
+        {"name":"Owner","country":"AE","basis":"owner","related_party":true,"connected_person":true},
+        {"name":"Agent","country":"AE","basis":"related_to_owner_or_director","connected_person":true}
+    ]});
+    let tags = b.ok("PUT", &people, Some(tags)).await;
+    let mut parties = tags["related_parties"].clone();
+    let owner = tags["related_parties"][0]["id"].as_str().unwrap();
+    let agent = tags["related_parties"][1]["id"].as_str().unwrap();
+    parties[0]["related_parties"] = json!([agent]);
+    b.ok("PUT", &people, Some(json!({"parties":parties}))).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let classify = format!("{ct}/classification");
+    let payment = |party: &str, kind: &str, amount: &str| {
+        json!({
+            "party":party, "type":kind, "income":false, "amount":amount
+        })
+    };
+    let manual = json!([
+        payment(owner, "services", "300000"),
+        payment(owner, "goods", "100000"),
+        payment(agent, "services", "200000")
+    ]);
+    b.ok(
+        "PUT",
+        &classify,
+        Some(json!({"tp_manual":manual,"tp_values":{
+            format!("{owner}:services"):{"method":"cup","market_expenditure":"250000"},
+            format!("{agent}:connected"):{"market_expenditure":"190000"},
+        }})),
+    )
+    .await;
+    let f = b.ok("GET", &ct, None).await;
+    let rows = f["ct"]["transfer_pricing"]["connected"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows.iter().filter(|r| r["party"] == owner) {
+        assert_eq!(row["value"], "600000.00");
+        assert_eq!(row["disclose"], true);
+        assert_eq!(row["own_payment"], if row["type"] == "goods" { "100000.00" } else { "300000.00" });
+    }
+    let prices = json!({"tp_values":{
+        format!("{owner}:services:connected"):{"market_expenditure":"250000"},
+        format!("{owner}:goods:connected"):{"market_expenditure":"70000"}
+    }});
+    b.ok("PUT", &classify, Some(prices)).await;
+    // The 50k on services appears twice, the independent 30k and 10k once each.
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["transfer_pricing"]["upward"], "90000.00");
+}

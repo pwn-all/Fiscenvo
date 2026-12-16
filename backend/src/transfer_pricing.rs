@@ -315,7 +315,8 @@ pub fn flag_mismatches(parties: &[Party], expenses: &[StoredExpense]) -> (Vec<Uu
 }
 
 /// What a return records of one schedule row (CTGTXR1 16.1.6-16.1.9, 16.2.6-16.2.7), keyed `<party>:<type>` for a
-/// Related Party row and `<party>:connected` for a Connected Person's.
+/// Related Party row and `<party>:<type>:connected` for a Connected Person's.
+/// The original `<party>:connected` key covers the person's payments together.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct TpValue {
@@ -346,7 +347,10 @@ pub fn validate_values(values: &BTreeMap<String, Option<TpValue>>, parties: &[Pa
         let f = |name: &str| format!("tp_values.{key}.{name}");
         let ok = key.split_once(':').is_some_and(|(id, kind)| {
             id.parse::<Uuid>().is_ok_and(|id| parties.iter().any(|p| p.id == id))
-                && (kind == "connected" || (TYPES.contains(&kind) && kind != "dividends"))
+                && (kind == "connected" || {
+                    let payment = kind.strip_suffix(":connected").unwrap_or(kind);
+                    TYPES.contains(&payment) && payment != "dividends"
+                })
         });
         if !ok {
             e.add(format!("tp_values.{key}"), "invalid");
@@ -388,6 +392,9 @@ pub struct Row {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ConnectedRow {
     pub party: Uuid,
+    /// Field 16.2.5 separates different types of benefits for the same recipient.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Payments and benefits to the person in the period, its Related Parties' included.
     pub value: Decimal,
     pub disclose: bool,
@@ -396,7 +403,11 @@ pub struct ConnectedRow {
     pub related: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded: Option<TpValue>,
-    /// `value` above its recorded Market Value (Art. 36(1)).
+    /// Payment to this recipient (16.2.5), when the threshold also includes
+    /// linked parties or other payment types. Absent for earlier returns which recorded only the aggregate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_payment: Option<Decimal>,
+    /// Excess still to add after the same payment's Art. 34 adjustment (Art. 36(1), (5)).
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub upward: Decimal,
 }
@@ -441,7 +452,7 @@ impl Schedule {
 pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpValue>) -> Schedule {
     let party = |id: Uuid| parties.iter().find(|p| p.id == id);
     let mut rows: BTreeMap<(Uuid, String), (Decimal, Decimal)> = BTreeMap::new();
-    let mut paid: BTreeMap<Uuid, Decimal> = BTreeMap::new();
+    let mut paid = BTreeMap::<Uuid, BTreeMap<&str, Decimal>>::new();
     for t in txns {
         let Some(p) = party(t.party) else { continue };
         if p.related_party {
@@ -450,7 +461,7 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
         }
         // Dividends are not deductible (Art. 33(4)), so outside the Art. 36 market value test.
         if !t.income && t.kind != "dividends" {
-            *paid.entry(p.id).or_default() += t.amount;
+            *paid.entry(p.id).or_default().entry(&t.kind).or_default() += t.amount;
         }
     }
     let zero = Decimal::ZERO;
@@ -470,6 +481,7 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
         (Decimal::from(TOTAL_THRESHOLD), Decimal::from(TYPE_THRESHOLD), Decimal::from(CONNECTED_THRESHOLD));
     let related_required = related_total > total || at_market > total;
     let (mut upward, mut downward, mut downward_pending) = (zero, zero, zero);
+    let mut disallowed = BTreeMap::<(Uuid, String), Decimal>::new();
     let rows: Vec<Row> = rows
         .into_iter()
         .map(|((party, kind), (income, expenditure))| {
@@ -481,6 +493,7 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
             // Income below its arm's length value and expenditure above it raise taxable income.
             let (up, down) = (i.max(zero) + (-x).max(zero), (-i).max(zero) + x.max(zero));
             upward += up;
+            disallowed.insert((party, kind.clone()), (-x).max(zero));
             if v.is_some_and(|v| v.downward_approved) {
                 downward += down
             } else {
@@ -500,29 +513,52 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
             }
         })
         .collect();
-    let connected: Vec<ConnectedRow> = parties
-        .iter()
-        .filter(|p| p.connected_person)
-        .filter_map(|p| {
-            let own = paid.get(&p.id).copied().unwrap_or_default();
-            let related: Decimal =
-                p.related_parties.iter().filter(|r| **r != p.id).filter_map(|r| paid.get(r)).copied().sum();
-            let value = own + related;
-            (!value.is_zero()).then(|| {
-                let recorded = values.get(&value_key(p.id, "connected")).cloned();
-                let up = recorded.as_ref().and_then(|v| v.market_expenditure).map_or(zero, |m| (value - m).max(zero));
-                upward += up;
-                ConnectedRow {
-                    party: p.id,
-                    value: round2(value),
-                    disclose: value > cp,
-                    related: round2(related),
-                    recorded,
-                    upward: round2(up),
-                }
-            })
-        })
-        .collect();
+    let mut connected = Vec::new();
+    let total_paid = |id: &Uuid| -> Decimal { paid.get(id).into_iter().flat_map(|x| x.values()).sum() };
+    for p in parties.iter().filter(|p| p.connected_person) {
+        let own = total_paid(&p.id);
+        let related: Decimal = p.related_parties.iter().filter(|r| **r != p.id).map(total_paid).sum();
+        let value = own + related;
+        if value.is_zero() {
+            continue;
+        }
+        let payments = paid.get(&p.id);
+        let combined = value_key(p.id, "connected");
+        // Preserve an existing combined assessment until it is explicitly cleared.
+        // Otherwise 16.2.5–7 tests each type separately. Only the threshold is pooled.
+        let separate = payments.is_some_and(|types| {
+            !values.contains_key(&combined)
+                && (types.len() > 1 || types.keys().any(|k| values.contains_key(&format!("{}:{k}:connected", p.id))))
+        });
+        let mut line = |kind: Option<&str>, amount: Decimal, already: Decimal| {
+            let key = kind.map_or_else(|| combined.clone(), |k| format!("{}:{k}:connected", p.id));
+            let recorded = values.get(&key).cloned();
+            // The same expense may already be partly disallowed under Art. 34.
+            // Neither an income shortfall nor another payment offsets this excess.
+            let up =
+                recorded.as_ref().and_then(|v| v.market_expenditure).map_or(zero, |m| (amount - m - already).max(zero));
+            upward += up;
+            connected.push(ConnectedRow {
+                party: p.id,
+                kind: kind.map(str::to_owned),
+                value: round2(value),
+                own_payment: (amount != value).then(|| round2(amount)),
+                disclose: value > cp,
+                related: round2(related),
+                recorded,
+                upward: round2(up),
+            });
+        };
+        let excess = |kind: &str| disallowed.get(&(p.id, kind.to_owned())).copied().unwrap_or_default();
+        if let Some(types) = payments.filter(|_| separate) {
+            for (&kind, &amount) in types {
+                line(Some(kind), amount, excess(kind));
+            }
+        } else {
+            let already = payments.into_iter().flat_map(|types| types.keys()).map(|k| excess(k)).sum();
+            line(None, own, already);
+        }
+    }
     Schedule {
         connected_required: connected.iter().any(|c| c.disclose),
         rows,
@@ -650,11 +686,11 @@ pub fn table(
         rows.push(vec![
             p.name.clone(),
             "Connected Person (16.2)".into(),
-            "payment or benefit".into(),
+            c.kind.clone().unwrap_or_else(|| "payment or benefit".into()),
             p.country.clone(),
             id_of(&p),
             String::new(),
-            c.value.to_string(),
+            c.own_payment.unwrap_or(c.value).to_string(),
             yes(c.disclose),
             method(&c.recorded),
             market(&c.recorded),

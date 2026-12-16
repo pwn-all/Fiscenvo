@@ -2773,7 +2773,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         };
         check(&mut checks, &format!("ct_{w}"), severity, vec![w.clone()]);
     }
-    let connected_paid: Decimal = tp.connected.iter().map(|c| c.value).sum();
+    let connected_paid: Decimal = tp.connected.iter().map(|c| c.own_payment.unwrap_or(c.value)).sum();
     let connected_paid = pl.tax.connected_persons.max(connected_paid);
     let market_values =
         tp.connected.iter().any(|c| c.recorded.as_ref().is_some_and(|v| v.market_expenditure.is_some()));
@@ -5826,6 +5826,14 @@ async fn put_classification(
         e.add("qfzp", "too_many");
     }
     e.finish()?;
+    // A recipient has either assessed amounts per type or one combined market value.
+    for key in f.data.tp_values.keys() {
+        if let Some((id, _)) = key.strip_suffix(":connected").and_then(|k| k.split_once(':'))
+            && f.data.tp_values.contains_key(&format!("{id}:connected"))
+        {
+            return Err(AppError::field("tp_values", "invalid"));
+        }
+    }
     if let Some(lines) = req.tp_manual {
         f.data.tp_manual = lines
             .into_iter()

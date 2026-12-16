@@ -300,13 +300,13 @@
 								{/each}
 								{#if schedule.connected.length}
 									<tr class="group"><th colspan="6">{t('tp.connected_title')}</th></tr>
-									{#each schedule.connected as c (c.party)}
-										{@const key = `${c.party}:connected`}
+									{#each schedule.connected as c (`${c.party}:${c.type ?? ''}`)}
+										{@const key = c.type ? `${c.party}:${c.type}:connected` : `${c.party}:connected`}
 										<tr>
 											<td>{partyName(c.party)}{#if Number(c.related ?? 0)}<span class="small muted block">{t('ctx.tp_with_related', { amount: money(c.related!) })}</span>{/if}</td>
-											<td>{t('tp.value')}</td>
+											<td>{c.type ? tc('tp.type', c.type) : t('tp.value')}</td>
 											<td class="num"></td>
-											<td class="num">{money(c.value)}</td>
+											<td class="num">{money(c.own_payment ?? c.value)}</td>
 											<td>{#if c.disclose}<span class="badge warn">{t('common.yes')}</span>{:else}<span class="muted">{t('common.no')}</span>{/if}</td>
 											<td>
 												{#if Number(c.upward ?? 0)}<span class="small block over">{t('ctx.tp_up', { amount: money(c.upward!) })}</span>{/if}

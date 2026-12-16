@@ -62,7 +62,7 @@ export type TpSchedule = {
 	by_type: Record<string, string>;
 	related_total: string;
 	related_required: boolean;
-	connected: { party: string; value: string; disclose: boolean; related?: string; recorded?: TpValue | null; upward?: string }[];
+	connected: { party: string; type?: string; value: string; disclose: boolean; related?: string; own_payment?: string; recorded?: TpValue | null; upward?: string }[];
 	connected_required: boolean;
 	total_threshold: string;
 	type_threshold: string;

@@ -794,7 +794,9 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
 - **Connected Persons with their Related Parties.** A Connected Person is tested "together with its Related Parties"
   (CTGTXR1 §9.3.9 and §16.2): link a tagged Connected Person to the tagged parties that are its Related Parties
   (`related_parties` on the party); their payments are added to its own (`connected[].related`). A director paid
-  300,000 and his company 300,000: linked, 600,000 is above AED 500,000; either alone is not.
+  300,000 and his company 300,000 cross AED 500,000 together. The AED 600,000 tests the threshold (`value`).
+  Record the market value of the director's own AED 300,000 (`own_payment`) on that row, then the company's
+  on its own row (CTGTXR1 16.2.5–7). Check existing open returns with linked parties for combined market values.
 - **Market values.** The Related Party schedule is required when all transactions "recorded in the Financial
   Statements or at Market Value" exceed AED 40m (CTGTXR1 §16.1): with arm's length values recorded, the total at those
   values (`related_total_market`) is tested too, and each type likewise against AED 4m.
@@ -804,7 +806,7 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
 ### Transfer pricing values
 
 Each schedule row can record what the return asks of it (`PUT /filings/ct/:start/classification { tp_values: {
-"<party>:<type>" | "<party>:connected": TpValue | null } }`, accountants, open return): the transfer pricing method
+"<party>:<type>" | "<party>:connected" | "<party>:<type>:connected": TpValue | null } }`, accountants, open return): the transfer pricing method
 (comparable uncontrolled price, resale price, cost plus, transactional net margin, profit split or other with its
 description; Art. 34(3)-(4), field 16.1.6), the arm's length value of the income and of the expenditure (16.1.8), or a
 Connected Person's Market Value (16.2.6), and the evidence. Income below its arm's length value and expenditure above
@@ -812,7 +814,11 @@ it are **upward adjustments**, added to taxable income (`add_backs.transfer_pric
 Market Value, Art. 36(1), except for a listed or regulated company, Art. 36(6): see
 [How the CT pack computes the tax](#how-the-ct-pack-computes-the-tax)). The opposite are **downward adjustments**, nil
 unless the FTA approved them (CTGTXR1 16.1.9: tick *The FTA approved the decrease*; `ct_tp_downward_not_approved` until
-then), then deducted. Enter either these values or the manual `connected_excess` for a Connected Person, not both.
+then), then deducted. An expense can appear on both schedules. The Connected Person row adds only the excess
+still deductible after the Related Party adjustment for that recipient's expenditure (Art. 36(5)). Income
+adjustments remain separate. When the same person receives different types of payment, enter separate
+market values on the rows for those types (16.2.5–7). Clear an existing combined market value first to
+show the individual rows. Each row uses the same combined disclosure threshold. Enter either these values or the manual `connected_excess` for a Connected Person, not both.
 
 ### Master file and local file
 
@@ -824,10 +830,10 @@ schedule's transactions with the parties of MD97 Art. 2(2)-(3): non-residents (c
 Exempt Persons, residents under Small Business Relief and residents taxed at another rate (flags `exempt`, `sbr`,
 `other_rate` on the party), never a natural person or partner dealing as if independent (`independent`). A resident
 taxed like the company is left out.
-- **Consistency with the market value add-back.** The add-back for payments to Connected Persons
-  above market value (Art. 36) stays a manual adjustment. The return warns when expenses flagged
-  "connected person" come from an untagged supplier, or expenses from a tagged Connected Person are
-  not flagged, and asks for the market value review when either has payments.
+- **Consistency with the market value add-back.** Record the market value on the schedule or
+  enter any uncovered excess manually (Art. 36). The return warns when the expense's connected-person
+  flag disagrees with the supplier's tag. If there are payments but no assessment, it asks you to
+  check their market value.
 
 ## Qualifying Free Zone Persons
 

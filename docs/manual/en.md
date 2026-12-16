@@ -2243,7 +2243,9 @@ What the computation includes:
   required. Per row, **Record** the transfer pricing method and the arm's length value with its evidence: an
   increase is added to taxable income, a decrease only once you tick that the FTA approved it. Export the schedule,
   and the **local file** when the master and local files are required (revenue of AED 200 million, or a group of
-  AED 3.15 billion); CSV, Excel or PDF;
+  AED 3.15 billion); CSV, Excel or PDF. If one payment appears on both schedules, any excess above market
+  value is added back once. Use each recipient's own market value, even when linked payments count together
+  for the disclosure threshold. Check this amount in open returns with linked recipients.
 - **Tax → Tax group** (when you have several companies): a parent and its subsidiaries of 95% or more
   computed as one return, with trade between members removed and the transfer pricing values recorded in each
   member's return on its dealings outside the group added. Defining a group needs the owner role in
