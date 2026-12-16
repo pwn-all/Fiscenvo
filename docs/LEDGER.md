@@ -670,7 +670,9 @@ the one after the current close date (the start of the year when the books were 
 
 The company's own **tasks** (`PUT /close/:period_end { tasks }`: title, the member they are for, `open` or `done`;
 who marked one done and when is kept) are sealed with the company key. **Closing** (`POST /close/:period_end/close`,
-owners and admins) signs the checklist off and sets the close-the-books date; while a blocking check fails or a task is
+owners and admins) checks the blocking entries and tasks after waiting for earlier writers, then signs and sets
+the close-the-books date under the same company lock. A closed period's task list is read-only until the books are
+reopened. While a blocking check fails or a task is
 open it answers `409 close_checks_failed`, unless an **owner** gives a `reason` (3–500 characters), kept with the
 sign-off; the audit log has `ledger.close_signed` (with `override`) and `ledger.books_closed`.
 

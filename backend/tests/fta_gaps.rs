@@ -58,6 +58,42 @@ fn id(v: &Value) -> String {
 }
 
 #[tokio::test]
+async fn closing_rechecks_purchases_that_commit_while_it_waits() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let e = b
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(expense("2026-03-20", "Oasis", Some("100111222333003"), Some("INV-1"))),
+        )
+        .await;
+    let close = format!("{base}/close/2026-03-31");
+    assert_eq!(b.ok("GET", &close, None).await["ready"], true);
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    // An edit holds the company's normal writer lock and puts the bill back up for approval.
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM companies WHERE id=$1::uuid FOR KEY SHARE")
+        .bind(&base["/api/companies/".len()..])
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE expenses SET approval='pending' WHERE id=$1::uuid")
+        .bind(id(&e))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut tab = b.clone();
+    let path = format!("{close}/close");
+    let signing = tokio::spawn(async move { tab.call("POST", &path, Some(json!({}))).await });
+    common::wait_behind(&db, holder, 1).await;
+    tx.commit().await.unwrap();
+    assert_eq!(code(signing.await.unwrap()), (StatusCode::CONFLICT, Some("close_checks_failed".into())));
+    let after = b.ok("GET", &close, None).await;
+    assert_eq!(after["closed"], false);
+    assert!(after["signed"].is_null());
+}
+
+#[tokio::test]
 async fn closing_the_books_locks_every_module() {
     let Some((app, mut owner, base, run)) = setup(true).await else { return };
     let (l, bank) = (format!("{base}/ledger"), format!("{base}/bank"));
@@ -3375,6 +3411,11 @@ async fn the_tax_archive_and_the_close_checklist() {
         (c["closed"].as_bool(), c["books_closed_until"].as_str(), c["signed"]["by"].as_str()),
         (Some(true), Some("2026-05-31"), Some("admin"))
     );
+    let changed = b.call("PUT", &close, Some(json!({"tasks":[]}))).await;
+    assert_eq!(code(changed), (StatusCode::CONFLICT, Some("already_closed".into())));
+    let signed = b.ok("GET", &close, None).await;
+    assert_eq!(signed["tasks"], c["tasks"]);
+    assert_eq!(signed["signed"], c["signed"]);
     let (status, err) =
         code(b.call("POST", &format!("{base}/expenses"), Some(expense("2026-05-15", "Office Mart", None, None))).await);
     assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("period_locked")));

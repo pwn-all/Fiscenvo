@@ -2580,7 +2580,8 @@ reconciled, draft invoices, purchases waiting for approval and payroll runs not 
 and shows what to review (deliveries not invoiced, balances on clearing accounts, a payment provider's clearing account
 on 1010 from before clearing accounts got their own codes, negative stock, foreign balances not revalued, VAT and
 Excise returns not filed). Add your own tasks with who they are for, tick them done, then **Close the
-books**. With something still open only an owner can close, giving the reason. A filed Corporate Tax return offers to
+books**. The app checks again at sign-off, including purchases saved while the checklist was open.
+With something still open only an owner can close, giving the reason. Closed checklists keep their tasks as signed. A filed Corporate Tax return offers to
 close the books to the end of its year.
 
 ### 10.2 What is blocked afterwards

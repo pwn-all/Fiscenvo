@@ -1966,8 +1966,8 @@ type Disclosure = {
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/close/:period_end` | – | all | `{period_start, period_end, closed, books_closed_until, checks: [{key, count, ok, blocking, href}], tasks, ready, signed}` |
-| PUT | `/api/companies/:cid/close/:period_end` | `{tasks: [{id?, title, assignee?, status: "open" \| "done", note?}]}` | accountant+ | the checklist (`422 tasks.N.title`, `.status`, `.assignee: invalid`, `tasks: too_long` above 50) |
-| POST | `/api/companies/:cid/close/:period_end/close` | `{reason?}` | admin+ (API tokens: `full`) | closes the books to the day; `409 close_checks_failed` while a blocking check fails or a task is open, unless an owner gives `reason` (3–500); `409 already_closed` |
+| PUT | `/api/companies/:cid/close/:period_end` | `{tasks: [{id?, title, assignee?, status: "open" \| "done", note?}]}` | accountant+ | the checklist (`422 tasks.N.title`, `.status`, `.assignee: invalid`, `tasks: too_long` above 50). `409 already_closed` while the period is closed. |
+| POST | `/api/companies/:cid/close/:period_end/close` | `{reason?}` | admin+ (API tokens: `full`) | checks tasks and blockers under the closing lock and closes the books to the day. `409 close_checks_failed` while a blocking check fails or a task is open, unless an owner gives `reason` (3–500); `409 already_closed` |
 
 Check keys: `bank_unreconciled`, `draft_invoices`, `purchases_pending_approval`, `payroll_not_approved` (blocking);
 `deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `fx_not_revalued`, `returns_not_filed`.

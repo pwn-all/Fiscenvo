@@ -27,18 +27,26 @@
 	let needReason = $state(false);
 	let errors = $state<Record<string, string>>({});
 
+	let revision = 0;
 	async function load(day: string) {
+		const request = ++revision;
+		c = null;
+		needReason = false;
+		reason = '';
+		errors = {};
+		if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return;
 		try {
-			c = await get<CloseChecklist>(`/api/companies/${cid}/close/${day}`);
+			const checklist = await get<CloseChecklist>(`/api/companies/${cid}/close/${day}`);
+			if (request !== revision || day !== end) return;
+			c = checklist;
 			tasks = c.tasks.map((x) => ({ ...x }));
-			needReason = false;
 		} catch (e) {
-			toastError(e);
+			if (request === revision && day === end) toastError(e);
 		}
 	}
 	$effect(() => {
 		const day = end;
-		untrack(() => /^\d{4}-\d{2}-\d{2}$/.test(day) && load(day));
+		untrack(() => load(day));
 	});
 	$effect(() => {
 		untrack(async () => {
@@ -67,6 +75,7 @@
 		errors = {};
 		try {
 			c = await post<CloseChecklist>(`/api/companies/${cid}/close/${end}/close`, needReason ? { reason } : {});
+			tasks = c.tasks.map((x) => ({ ...x }));
 			toast(t('cl.closed', { date: date(end) }));
 			onchange();
 		} catch (e) {
@@ -88,7 +97,7 @@
 		<p class="small muted">{t('cl.hint')}</p>
 	</div>
 	<div class="grid c2">
-		<Field id="cl-end" label={t('cl.period_end')} type="date" bind:value={end} hint={c ? t('cl.covers', { from: date(c.period_start), to: date(c.period_end) }) : undefined} />
+		<Field id="cl-end" label={t('cl.period_end')} type="date" bind:value={end} disabled={!!busy} hint={c ? t('cl.covers', { from: date(c.period_start), to: date(c.period_end) }) : undefined} />
 	</div>
 	{#if c?.closed}<div class="alert ok" role="status"><Icon name="lock" size={16} /> {t('cl.closed', { date: date(c.books_closed_until ?? end) })}</div>{/if}
 	{#if c?.signed}<p class="small muted">{t('cl.signed', { name: c.signed.by, date: dateTime(c.signed.at) })}{c.signed.override_reason ? ` · ${c.signed.override_reason}` : ''}</p>{/if}
@@ -118,14 +127,14 @@
 		<h2>{t('cl.tasks')}</h2>
 		{#each tasks as task, i (i)}
 			<div class="grid c3 task">
-				<Field id="cl-task-{i}" label={t('cl.task')} bind:value={task.title} maxlength={200} readonly={!canWrite()} error={errors[`tasks.${i}.title`]} />
-				<Field id="cl-who-{i}" label={t('cl.assignee')} bind:value={task.assignee} options={[{ value: '', label: '—' }, ...members.map((m) => ({ value: m.user_id, label: m.name }))]} disabled={!canWrite()} />
-				<label class="check done"><input type="checkbox" checked={task.status === 'done'} disabled={!canWrite()} onchange={(e) => (task.status = e.currentTarget.checked ? 'done' : 'open')} /><span>{t('cl.done')}{task.done_by ? ` · ${task.done_by}` : ''}</span></label>
+				<Field id="cl-task-{i}" label={t('cl.task')} bind:value={task.title} maxlength={200} readonly={c.closed || !!busy || !canWrite()} error={errors[`tasks.${i}.title`]} />
+				<Field id="cl-who-{i}" label={t('cl.assignee')} bind:value={task.assignee} options={[{ value: '', label: '—' }, ...members.map((m) => ({ value: m.user_id, label: m.name }))]} disabled={c.closed || !!busy || !canWrite()} />
+				<label class="check done"><input type="checkbox" checked={task.status === 'done'} disabled={c.closed || !!busy || !canWrite()} onchange={(e) => (task.status = e.currentTarget.checked ? 'done' : 'open')} /><span>{t('cl.done')}{task.done_by ? ` · ${task.done_by}` : ''}</span></label>
 			</div>
 		{/each}
-		{#if canWrite()}
+		{#if canWrite() && !c.closed}
 			<div class="row wrap">
-				<button class="btn" onclick={() => (tasks = [...tasks, { title: '', assignee: null, status: 'open' }])}><Icon name="plus" size={16} />{t('cl.add_task')}</button>
+				<button class="btn" disabled={!!busy} onclick={() => (tasks = [...tasks, { title: '', assignee: null, status: 'open' }])}><Icon name="plus" size={16} />{t('cl.add_task')}</button>
 				<button class="btn" onclick={saveTasks} disabled={!!busy}>{busy === 'tasks' ? t('common.loading') : t('cl.save')}</button>
 			</div>
 		{/if}

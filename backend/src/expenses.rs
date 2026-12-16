@@ -1644,7 +1644,12 @@ pub async fn awaiting(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredEx
 }
 
 /// Ids of expenses dated in `[from, to]` that wait for approval (a filing check).
-pub async fn pending_ids(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Uuid>> {
+pub async fn pending_ids(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+) -> AppResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval = 'pending' \
          AND date >= $2 AND date <= $3 ORDER BY date",
@@ -1652,7 +1657,7 @@ pub async fn pending_ids(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) 
     .bind(ctx.id)
     .bind(from)
     .bind(to)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?)
 }
 

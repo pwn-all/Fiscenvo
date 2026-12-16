@@ -244,7 +244,7 @@ pub async fn rc_policy(db: &PgPool, company: Uuid) -> AppResult<String> {
 }
 
 /// The "close the books up to" date an owner or admin set, if any.
-pub async fn books_closed_until(db: &PgPool, company: Uuid) -> AppResult<Option<Date>> {
+pub async fn books_closed_until(db: impl sqlx::PgExecutor<'_>, company: Uuid) -> AppResult<Option<Date>> {
     Ok(sqlx::query_scalar("SELECT books_closed_until FROM companies WHERE id = $1")
         .bind(company)
         .fetch_optional(db)
@@ -598,7 +598,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
     }
     let mut expenses = expenses::load_range(st, ctx, Some(p.start), Some(p.end)).await?;
     expenses.retain(|e| e.imported.is_none()); // reported in the previous app's returns
-    let pending = expenses::pending_ids(st, ctx, p.start, p.end).await?;
+    let pending = expenses::pending_ids(&st.db, ctx, p.start, p.end).await?;
     Ok(Inputs {
         ref_companies: BTreeMap::new(),
         ecommerce: Vec::new(),
