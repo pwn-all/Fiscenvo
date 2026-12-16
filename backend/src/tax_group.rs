@@ -50,11 +50,13 @@ pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
     update: "UPDATE tax_group_records SET data = $2 WHERE id = $1",
 }];
 
-/// A group return marked filed names `company` among its members, as filed or in a disclosure.
-pub(crate) fn filed_with(tg: &TaxGroup, company: Uuid) -> bool {
+/// The companies the group returns marked filed name among their members, as filed or in a disclosure.
+pub(crate) fn filed_with(tg: &TaxGroup) -> impl Iterator<Item = Uuid> + '_ {
     tg.filed
         .iter()
-        .any(|f| f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)).any(|l| l.company == company))
+        .flat_map(|f| f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)))
+        .map(|l| l.company)
+        .filter(|c| !c.is_nil())
 }
 
 /// A Tax Group as one of its members, or a company taken out of it, keeps it.

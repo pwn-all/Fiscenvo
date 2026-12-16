@@ -290,7 +290,10 @@ async fn save(
         .await?;
         return Ok(());
     }
-    let mut companies: Vec<Uuid> = g.companies.iter().chain(kept.iter().map(|k| &k.1)).copied().collect();
+    let tg = g.tax_group.as_ref().expect("checked");
+    // A company taken out of the group before its members kept it gets its record too.
+    let filed: Vec<Uuid> = tax_group::filed_with(tg).collect();
+    let mut companies: Vec<Uuid> = g.companies.iter().chain(kept.iter().map(|k| &k.1)).chain(&filed).copied().collect();
     companies.sort();
     companies.dedup();
     // Each copy is sealed with the company key read when the request started: one rotated meanwhile is refused.
@@ -299,9 +302,8 @@ async fn save(
             .bind(&companies)
             .fetch_all(&mut *tx)
             .await?;
-    let tg = g.tax_group.as_ref().expect("checked");
     for c in companies {
-        if !g.companies.contains(&c) && !tax_group::filed_with(tg, c) {
+        if !g.companies.contains(&c) && !filed.contains(&c) {
             sqlx::query("DELETE FROM tax_group_records WHERE group_id = $1 AND company_id = $2")
                 .bind(id)
                 .bind(c)

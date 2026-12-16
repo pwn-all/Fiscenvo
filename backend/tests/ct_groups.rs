@@ -2855,36 +2855,65 @@ async fn a_tax_group_outlives_its_creators_key() {
     let g = g.unwrap();
     let legacy = json!({ "name": g["name"], "companies": g["companies"], "year_end_month": g["year_end_month"],
                          "tax_group": g["tax_group"] });
-    let (salt, params, enc): (Vec<u8>, String, Vec<u8>) =
-        sqlx::query_as("SELECT kdf_salt, kdf_params, secret_key_enc FROM users WHERE id = $1::uuid")
-            .bind(&uid)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-    let keys = fiscenvo::crypto::derive_password_keys(
-        "a new long passphrase",
-        &salt,
-        fiscenvo::crypto::KdfParams::decode(&params).unwrap(),
-    );
-    let user = uid.parse::<uuid::Uuid>().unwrap();
-    let secret = fiscenvo::crypto::decrypt(&keys.kek, &fiscenvo::auth::user_secret_aad(user), &enc).unwrap();
-    let key = fiscenvo::crypto::hkdf32(&secret, b"einvoicing", format!("consolidation-groups:{uid}").as_bytes());
-    let sealed = fiscenvo::crypto::encrypt(
-        &key,
-        format!("consolidation_groups:{gid}").as_bytes(),
-        legacy.to_string().as_bytes(),
-    );
-    sqlx::query("DELETE FROM tax_group_records WHERE group_id = $1::uuid").bind(&gid).execute(&db).await.unwrap();
-    sqlx::query("INSERT INTO consolidation_groups (id, user_id, sealed) VALUES ($1::uuid, $2::uuid, $3)")
-        .bind(&gid)
-        .bind(&uid)
-        .bind(sealed)
-        .execute(&db)
-        .await
-        .unwrap();
+    kept_before(&db, &uid, "a new long passphrase", &gid, &legacy).await;
     assert!(fresh.ok("GET", "/api/groups", None).await.as_array().unwrap().iter().any(|g| g["id"] == gid.as_str()));
     assert_eq!((stored("tax_group_records").await, stored("consolidation_groups").await), (2, 0));
     assert_eq!(coo.ok("GET", &format!("{report}?start=2025-01-01"), None).await["result"], r25["result"]);
+}
+
+/// Group `gid` as it was kept before its companies kept a Tax Group: `group` in its user's own copy, sealed with the user's
+/// key (from `password`).
+async fn kept_before(db: &sqlx::PgPool, uid: &str, password: &str, gid: &str, group: &Value) {
+    let (salt, params, enc): (Vec<u8>, String, Vec<u8>) =
+        sqlx::query_as("SELECT kdf_salt, kdf_params, secret_key_enc FROM users WHERE id = $1::uuid")
+            .bind(uid)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let keys =
+        fiscenvo::crypto::derive_password_keys(password, &salt, fiscenvo::crypto::KdfParams::decode(&params).unwrap());
+    let user = uid.parse::<uuid::Uuid>().unwrap();
+    let secret = fiscenvo::crypto::decrypt(&keys.kek, &fiscenvo::auth::user_secret_aad(user), &enc).unwrap();
+    let key = fiscenvo::crypto::hkdf32(&secret, b"einvoicing", format!("consolidation-groups:{uid}").as_bytes());
+    let sealed =
+        fiscenvo::crypto::encrypt(&key, format!("consolidation_groups:{gid}").as_bytes(), group.to_string().as_bytes());
+    sqlx::query("DELETE FROM tax_group_records WHERE group_id = $1::uuid").bind(gid).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO consolidation_groups (id, user_id, sealed) VALUES ($1::uuid, $2::uuid, $3)")
+        .bind(gid)
+        .bind(uid)
+        .bind(sealed)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// A Subsidiary taken out of a Tax Group while the group was still its user's own copy gets its record when the group
+/// moves to its companies: its own returns of the years filed with the group stay the group's (CT Law Art. 40(4)), and
+/// its later ones are its own.
+#[tokio::test]
+async fn a_subsidiary_taken_out_before_the_move_keeps_its_group_years() {
+    let Some((mut ceo, db)) = owner("ctg-moved-out").await else { return };
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let (p, s, gid, _) = filed_group(&mut ceo, &[&x]).await;
+    let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    let mut tg = groups.as_array().unwrap().iter().find(|g| g["id"] == gid.as_str()).unwrap()["tax_group"].clone();
+    tg["ownership"].as_object_mut().unwrap().remove(&x);
+    let legacy = json!({ "name": "Falcon", "companies": [p, s], "year_end_month": 12, "tax_group": tg });
+    kept_before(&db, &uid, PW, &gid, &legacy).await;
+    ceo.ok("GET", "/api/groups", None).await;
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tax_group_records WHERE group_id = $1::uuid AND company_id = $2::uuid",
+    )
+    .bind(&gid)
+    .bind(&x)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+    let own = |year: &str| format!("/api/companies/{x}/filings/ct/{year}-01-01");
+    assert!(has_check(&ceo.ok("GET", &own("2025"), None).await, "ct_tax_group_member"));
+    assert!(!has_check(&ceo.ok("GET", &own("2026"), None).await, "ct_tax_group_member"));
 }
 
 /// A Subsidiary's loss of a Tax Group year stays with the group (CT Law Art. 42(6)): the Parent earns 1,000,000 and the

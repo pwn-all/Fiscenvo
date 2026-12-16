@@ -50,7 +50,9 @@ every member's copy in one transaction under their row locks (a member whose com
 `409 key_rotated`); a company taken out of the group keeps its copy while a return marked filed names it, still updated
 by an owner of it. Removing the Tax Group (no returns marked filed) moves the group back to the user's own copy. A Tax
 Group defined before (migration `0670_tax_group_records`) moves from its user's copy to its members the next time that
-user lists the groups: the server holds neither key. One whose user no longer owns every member stays until then.
+user lists the groups: the server holds neither key. One whose user no longer owns every member stays until then. A
+company taken out of it before then that a return marked filed names gets its record in the same move (test
+`a_subsidiary_taken_out_before_the_move_keeps_its_group_years`).
 
 ## Elimination
 
