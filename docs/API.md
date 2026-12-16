@@ -1407,6 +1407,7 @@ type ExpenseInput = {
   // what the input tax is used for (TAX-FILING.md "Partial exemption"): "taxable" (default), "exempt"
   // (not recovered, part of the cost), "residual" (recovered at the VAT period's percentage)
   attribution?: "taxable" | "exempt" | "residual";
+  // Verification thresholds combine purchases with the same supplier_trn across profiles (Decision 13/2026 Art. 6).
   // the supplier profile a bill is paid to (SUPPLIERS.md): on create, one of this supplier's (else 422
   // supplier_id: invalid); left out, the one profile that fits. Edits keep it, or link again when they change the
   // supplier; an admin changes it with PUT /expenses/:id/supplier

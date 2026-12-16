@@ -1226,6 +1226,7 @@ admins.
 when you first deal with it and every 12 months, and to check each supply, before deducting its input tax; a
 supply under AED 10,000 excluding VAT needs no checks unless the supplier's supplies exceed AED 100,000 over 12
 months, and above AED 375,000 the supplier check also needs a bank's confirmation and a review of public sources.
+Replacing a supplier profile keeps turnover for the same TRN. Record fresh checks on the new profile.
 
 1. On the supplier's page, under **Supplier checks**, choose **Record a check** and answer the five steps
    (identity, place of business, risks, bank and public sources, review). Then attach the documents you checked

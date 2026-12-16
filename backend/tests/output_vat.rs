@@ -1019,3 +1019,40 @@ async fn ecommerce_corrections_reconcile_the_split_in_returns_and_disclosures() 
     assert_eq!(split(&vd["after"], "1c_online"), (json!("500000.00"), json!("25000.00")));
     assert_eq!(split(&vd["after"], "1c_other"), (json!("100.00"), json!("5.00")));
 }
+
+#[tokio::test]
+async fn supplier_turnover_survives_recreating_its_profile() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    b.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01",
+        "ct_year_end_month":12,"defer_unverified_vat":true})),
+    )
+    .await;
+    let profile = json!({"name":"Supply Co","trn":"100000000005003",
+        "address":{"street":"SZR","city":"Dubai","emirate":"DXB","country":"AE"}});
+    let path = format!("{base}/suppliers");
+    let first = id(&b.ok("POST", &path, Some(profile.clone())).await);
+    let buy = |date: &str, net: &str, vat: &str| {
+        json!({"date":date,"supplier_name":"Supply Co","supplier_trn":"100000000005003",
+        "description":"Parts","category":"cost_of_sales","currency":"AED","net_amount":net,"vat_amount":vat,
+        "treatment":"standard","payment_method":"card"})
+    };
+    let expenses = format!("{base}/expenses");
+    let old = b.ok("POST", &expenses, Some(buy("2026-08-01", "120000", "6000"))).await;
+    assert_eq!(old["supplier_id"], first);
+    b.ok("DELETE", &format!("{path}/{first}"), None).await;
+    let second = id(&b.ok("POST", &path, Some(profile)).await);
+    let new = b.ok("POST", &expenses, Some(buy("2026-10-01", "5000", "250"))).await;
+    assert_eq!(new["supplier_id"], second);
+    let check = b.ok("GET", &format!("{expenses}/{}/verification", id(&new)), None).await;
+    assert_eq!(check["previous"], "120000.00");
+    assert_eq!(check["need"], "standard");
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    // Box 9 shows the purchase gross of the hold, then removes it in adjustments.
+    let (_, claimed, adjustment) = vat_box(&f, "9");
+    assert_eq!((claimed.as_str(), adjustment.as_str()), ("250.00", "-250.00"));
+    assert_eq!(f["deferred_input_tax"], "250.00");
+    assert_eq!(check["supplier"]["state"]["previous_12m"], "120000.00");
+}
