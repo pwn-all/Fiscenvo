@@ -3316,6 +3316,42 @@ async fn the_tax_archive_and_the_close_checklist() {
     );
 }
 
+#[tokio::test]
+async fn the_tax_archive_keeps_every_audit_entry_in_sealed_parts() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let company = base.trim_start_matches("/api/companies/");
+    sqlx::query(
+        "INSERT INTO audit_log(company_id,action,created_at) \
+        SELECT $1::uuid, 'archive.entry', '2026-01-01 00:00:00+04' FROM generate_series(1,100001)",
+    )
+    .bind(company)
+    .execute(&db)
+    .await
+    .unwrap();
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    let files = archive["periods"][0]["files"].as_array().unwrap();
+    let mut parts: Vec<_> = files.iter().filter(|f| f["name"].as_str().unwrap().starts_with("audit-trail-")).collect();
+    assert!(parts.len() > 1, "the manual export limit must not truncate an archive");
+    parts.sort_by_key(|f| f["name"].as_str().unwrap());
+    let mut count = 0;
+    let mut previous = 0;
+    for file in parts {
+        let bytes = download(&b, &format!("{base}/files/{}/content", id(file))).await;
+        let encoded = format!("data:text/csv;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+        let check = b.ok("POST", &format!("{base}/filings/check-file"), Some(json!({"file":encoded}))).await;
+        assert_eq!(check["status"], "unchanged");
+        for row in std::str::from_utf8(&bytes).unwrap().lines().filter(|s| s.contains("\"archive.entry\"")) {
+            let id: i64 = row.split(',').next().unwrap().trim_matches('"').parse().unwrap();
+            assert!(id > previous);
+            previous = id;
+            count += 1;
+        }
+    }
+    assert_eq!(count, 100001);
+}
+
 /// B100: a purchase a bank line is matched to is reversed and entered again in one step, the match moving to the
 /// corrected copy; the configuration's readiness.
 #[tokio::test]

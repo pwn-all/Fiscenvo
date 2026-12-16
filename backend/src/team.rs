@@ -8,6 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::delete, routing::get, routing::post};
+use futures_util::TryStreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::{PgConnection, Row};
@@ -840,23 +841,25 @@ impl AuditQuery {
     }
 }
 
-/// The entries of the audit trail `q` selects, newest first, `limit` of them from `before` (an id) on.
-async fn audit_rows(
-    st: &AppState,
+/// One query keeps a consistent snapshot while the archive writes each part.
+/// Browsing and manual export take a limited page from the newest end instead.
+fn audit_rows<'a>(
+    st: &'a AppState,
     ctx: &CompanyCtx,
-    f: &AuditFilter,
+    f: &'a AuditFilter,
     before: Option<i64>,
-    limit: i64,
-) -> AppResult<Vec<serde_json::Value>> {
-    let rows = sqlx::query(
+    limit: Option<i64>,
+) -> impl futures_util::Stream<Item = Result<serde_json::Value, sqlx::Error>> + Unpin + 'a {
+    let order = if limit.is_some() { "DESC" } else { "ASC" };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT a.id, a.created_at, a.action, a.ip, a.details::text AS details, u.name, u.email FROM audit_log a \
          LEFT JOIN users u ON u.id = a.user_id WHERE a.company_id = $1 \
          AND ($2::timestamptz IS NULL OR a.created_at >= $2) AND ($3::timestamptz IS NULL OR a.created_at < $3) \
          AND ($4::uuid IS NULL OR a.user_id = $4) \
          AND ($5::text IS NULL OR a.action = $5 OR (right($5, 1) = '.' AND starts_with(a.action, $5))) \
          AND ($6::text IS NULL OR strpos(a.details::text, $6) > 0) AND ($7::bigint IS NULL OR a.id < $7) \
-         ORDER BY a.id DESC LIMIT $8",
-    )
+         ORDER BY a.id {order} LIMIT $8",
+    )))
     .bind(ctx.id)
     .bind(f.from)
     .bind(f.to)
@@ -865,22 +868,18 @@ async fn audit_rows(
     .bind(f.record.map(|r| r.to_string()))
     .bind(before)
     .bind(limit)
-    .fetch_all(&st.db)
-    .await?;
-    Ok(rows
-        .iter()
-        .map(|r| {
-            let details: String = r.get("details");
-            json!({
-                "id": r.get::<i64, _>("id"),
-                "at": rfc3339(r.get("created_at")),
-                "actor": r.get::<Option<String>, _>("name").map(|n| format!("{n} <{}>", r.get::<String, _>("email"))),
-                "action": r.get::<String, _>("action"),
-                "ip": r.get::<Option<String>, _>("ip"),
-                "details": serde_json::from_str::<serde_json::Value>(&details).unwrap_or_default(),
-            })
+    .map(|r: sqlx::postgres::PgRow| {
+        let details: String = r.get("details");
+        json!({
+            "id": r.get::<i64, _>("id"),
+            "at": rfc3339(r.get("created_at")),
+            "actor": r.get::<Option<String>, _>("name").map(|n| format!("{n} <{}>", r.get::<String, _>("email"))),
+            "action": r.get::<String, _>("action"),
+            "ip": r.get::<Option<String>, _>("ip"),
+            "details": serde_json::from_str::<serde_json::Value>(&details).unwrap_or_default(),
         })
-        .collect())
+    })
+    .fetch(&st.db)
 }
 
 /// The audit trail, newest first: `limit` entries (100 by default, at most 500) older than `before`, filtered by
@@ -893,7 +892,7 @@ async fn audit_log(
     ctx.require_audit_reader()?;
     let f = q.filter()?;
     let before = q.before.as_deref().map(|b| b.parse::<i64>().map_err(|_| AppError::field("before", "invalid")));
-    Ok(Json(audit_rows(&st, &ctx, &f, before.transpose()?, f.limit).await?))
+    Ok(Json(audit_rows(&st, &ctx, &f, before.transpose()?, Some(f.limit)).try_collect().await?))
 }
 
 /// The file name of an export of `what` and its dates as text.
@@ -905,15 +904,45 @@ pub(crate) fn export_name(what: &str, f: &AuditFilter) -> (String, (Option<Strin
 /// The most entries one export holds: narrow the dates beyond it.
 pub(crate) const EXPORT_MAX: i64 = 100_000;
 
-/// The audit trail of the UAE days `[from, to]`, oldest first, as the sealed CSV `audit_export` writes (the tax
-/// archive keeps one with each period: `return_file::archive`).
-pub(crate) async fn audit_csv(st: &AppState, ctx: &CompanyCtx, from: time::Date, to: time::Date) -> AppResult<String> {
-    let q = AuditQuery { from: Some(from.to_string()), to: Some(to.to_string()), limit: Some(1), ..Default::default() };
+const AUDIT_COLUMNS: &[&str] = &["id", "at", "actor", "action", "ip", "details"];
+
+/// Keep all entries of the UAE days `[from, to]` in order, even when a manual export would be too large.
+/// Each part has its own header and seal and fits in the return-file checker.
+pub(crate) async fn archive_audit(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    folder: Uuid,
+    from: time::Date,
+    to: time::Date,
+) -> AppResult<Vec<Uuid>> {
+    use crate::return_file::{list_header, list_row, seal_csv};
+    let q = AuditQuery { from: Some(from.to_string()), to: Some(to.to_string()), ..Default::default() };
     let f = q.filter()?;
-    let mut rows = audit_rows(st, ctx, &f, None, EXPORT_MAX).await?;
-    rows.reverse();
     let key = crate::return_file::key(&st.db).await?;
-    Ok(crate::return_file::list_csv(&key, &["id", "at", "actor", "action", "ip", "details"], &rows))
+    let limit = crate::files::FILE_MAX - seal_csv(&key, String::new()).len();
+    let mut entries = audit_rows(st, ctx, &f, None, None);
+    let mut ids = Vec::new();
+    let header = list_header(AUDIT_COLUMNS);
+    let mut body = header.clone();
+    let mut count = 0;
+    loop {
+        let line = entries.try_next().await?.map(|row| list_row(AUDIT_COLUMNS, &row));
+        if line.as_ref().is_some_and(|s| header.len() + s.len() > limit) {
+            return Err(AppError::conflict("too_large", "An audit entry exceeds the file size limit"));
+        }
+        if line.as_ref().is_none_or(|s| count == EXPORT_MAX || body.len() + s.len() > limit) {
+            let suffix = if ids.is_empty() { String::new() } else { format!("_part-{:04}", ids.len() + 1) };
+            let name = format!("audit-trail-{from}-{to}{suffix}.csv");
+            let csv = seal_csv(&key, body);
+            ids.push(crate::files::archive_file(st, ctx, folder, &name, csv.as_bytes(), "text/csv").await?);
+            body = header.clone();
+            count = 0;
+        }
+        let Some(line) = line else { break };
+        body += &line;
+        count += 1;
+    }
+    Ok(ids)
 }
 
 /// The audit trail of `[from, to]` as a file sealed like the return files (CSV or JSON, oldest first): an auditor's
@@ -921,16 +950,16 @@ pub(crate) async fn audit_csv(st: &AppState, ctx: &CompanyCtx, from: time::Date,
 async fn audit_export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<AuditQuery>) -> AppResult<Response> {
     ctx.require_audit_reader()?;
     let f = q.filter()?;
-    let mut rows = audit_rows(&st, &ctx, &f, None, EXPORT_MAX + 1).await?;
+    let mut rows: Vec<_> = audit_rows(&st, &ctx, &f, None, Some(EXPORT_MAX + 1)).try_collect().await?;
     if rows.len() as i64 > EXPORT_MAX {
         return Err(AppError::conflict("too_many", "More than 100,000 entries: export a shorter period"));
     }
     rows.reverse();
     let format = q.format.as_deref().unwrap_or("csv");
     let (name, dates) = export_name("audit-log", &f);
-    let columns = ["id", "at", "actor", "action", "ip", "details"];
     let dates = (dates.0.as_deref(), dates.1.as_deref());
-    let file = crate::return_file::sealed_list(&st, &ctx, (format, &name, "audit_log"), dates, &columns, rows).await?;
+    let file =
+        crate::return_file::sealed_list(&st, &ctx, (format, &name, "audit_log"), dates, AUDIT_COLUMNS, rows).await?;
     ctx.audit(&st.db, "audit.exported", json!({ "format": format })).await;
     Ok(file)
 }

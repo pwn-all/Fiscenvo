@@ -276,15 +276,23 @@ pub async fn sealed_list(
 
 /// Records as a sealed CSV: a row per record with `columns`, nested values as JSON, then the seal row.
 pub fn list_csv(key: &SealKey, columns: &[&str], rows: &[Value]) -> String {
-    let mut out = columns.iter().map(|c| csv_cell(&json!(c))).collect::<Vec<_>>().join(",") + "\n";
-    for r in rows {
-        let cell = |c: &&str| match &r[*c] {
-            v @ (Value::Object(_) | Value::Array(_)) => csv_cell(&json!(v.to_string())),
-            v => csv_cell(v),
-        };
-        out += &(columns.iter().map(cell).collect::<Vec<_>>().join(",") + "\n");
+    let mut out = list_header(columns);
+    for row in rows {
+        out += &list_row(columns, row);
     }
     seal_csv(key, out)
+}
+
+pub(crate) fn list_header(columns: &[&str]) -> String {
+    columns.iter().map(|c| csv_cell(&json!(c))).collect::<Vec<_>>().join(",") + "\n"
+}
+
+pub(crate) fn list_row(columns: &[&str], row: &Value) -> String {
+    let cell = |c: &&str| match &row[*c] {
+        v @ (Value::Object(_) | Value::Array(_)) => csv_cell(&json!(v.to_string())),
+        v => csv_cell(v),
+    };
+    columns.iter().map(cell).collect::<Vec<_>>().join(",") + "\n"
 }
 
 // ---------------------------------------------------------------------------
@@ -328,9 +336,7 @@ pub async fn archive_return(
     for (name, bytes, mime) in crate::filings::return_files(st, ctx, kind, p.start).await? {
         ids.push(crate::files::archive_file(st, ctx, folder, &name, &bytes, mime).await?);
     }
-    let audit = crate::team::audit_csv(st, ctx, p.start, crate::filings::today()).await?;
-    let name = format!("audit-trail-{}-{}.csv", p.start, crate::filings::today());
-    ids.push(crate::files::archive_file(st, ctx, folder, &name, audit.as_bytes(), "text/csv").await?);
+    ids.extend(crate::team::archive_audit(st, ctx, folder, p.start, crate::filings::today()).await?);
     ctx.audit(
         &st.db,
         "filing.archived",
@@ -398,9 +404,7 @@ pub async fn archive_books(
             crate::files::archive_file(st, ctx, folder, &format!("{name}.seal"), seal.as_bytes(), "text/plain").await?,
         );
     }
-    let audit = crate::team::audit_csv(st, ctx, from, crate::filings::today()).await?;
-    let name = format!("audit-trail-{from}-{}.csv", crate::filings::today());
-    ids.push(crate::files::archive_file(st, ctx, folder, &name, audit.as_bytes(), "text/csv").await?);
+    ids.extend(crate::team::archive_audit(st, ctx, folder, from, crate::filings::today()).await?);
     ctx.audit(
         &st.db,
         "ledger.books_archived",
