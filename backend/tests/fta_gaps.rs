@@ -4037,3 +4037,99 @@ async fn excise_faf_stock_codes_cannot_merge_products_after_truncation() {
         previous = Some(products);
     }
 }
+
+#[tokio::test]
+async fn disclosures_stop_at_five_years_but_keep_the_actual_submission_day() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    b.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({"vat_period_months":3,
+        "vat_first_period_start":"2020-07-01","ct_year_end_month":12})),
+    )
+    .await;
+    file_vat(&mut b, &base, "2020-07-01", "2020-10-15").await;
+    let list = format!("{base}/filings/vat/2020-07-01/disclosures");
+    let mut body = json!({"aware_on":"2026-10-02","reason":"Missing invoices",
+        "rows":[{"box":"1b","amount":"400000","vat":"20000","note":"Domestic sales"}]});
+    let d = b.ok("POST", &list, Some(body.clone())).await;
+    assert_eq!(d["route"], "time_barred");
+    assert!(d["deadline"].is_null());
+    let notices = b.ok("GET", &format!("{base}/filings"), None).await;
+    assert!(!notices["notices"].as_array().unwrap().iter().any(|n| n["code"] == "disclosure_due"));
+    // A timely filing that was made earlier may still be recorded with its FTA reference.
+    body["aware_on"] = json!("2025-09-24");
+    let path = format!("{base}/disclosures/{}", id(&d));
+    b.ok("PUT", &path, Some(body)).await;
+    let approved = b.ok("POST", &format!("{path}/approve"), None).await;
+    assert_eq!(approved["last_submission"], "2025-09-30");
+    for (on, status) in [("2025-10-01", StatusCode::CONFLICT), ("2025-09-30", StatusCode::OK)] {
+        let response =
+            b.call("POST", &format!("{path}/submit"), Some(json!({"reference":"VD-25","submitted_on":on}))).await;
+        assert_eq!(response.0, status);
+        if status == StatusCode::CONFLICT {
+            assert_eq!(response.1["error"], "disclosure_time_barred");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_an_overclaimed_undecided_refund_of_the_period_extends_disclosure() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    b.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({"vat_period_months":3,
+        "vat_first_period_start":"2020-07-01","ct_year_end_month":12})),
+    )
+    .await;
+    let mut input = expense("2020-07-02", "Supplier", Some("100000000005003"), Some("GEN-1"));
+    (input["net_amount"], input["vat_amount"]) = (json!("600000"), json!("30000"));
+    b.ok("POST", &format!("{base}/expenses"), Some(input)).await;
+    let ret = format!("{base}/filings/vat/2020-07-01");
+    b.ok("PUT", &ret, Some(json!({"refund_requested":true}))).await;
+    file_vat(&mut b, &base, "2020-07-01", "2020-10-15").await;
+    let account = b.ok("GET", &format!("{base}/tax-account"), None).await;
+    let request = id(&account["refunds"][0]);
+    let data = json!({"aware_on":"2026-08-01","reason":"Refund overstated","refund_id":request,
+        "rows":[{"box":"9","amount":"-400000","vat":"-20000","note":"Disallowed recovery"}]});
+    let d = b.ok("POST", &format!("{ret}/disclosures"), Some(data)).await;
+    assert_eq!(d["refund_id"], request);
+    assert_eq!(d["route"], "required");
+    let path = format!("{base}/disclosures/{}", id(&d));
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    let decision =
+        json!({"entry":"refund_decided","amount":"10000","on_date":"2026-08-12","kind":"vat","refund_id":request});
+    b.ok("POST", &format!("{base}/tax-account/entries"), Some(decision)).await;
+    let late =
+        b.call("POST", &format!("{path}/submit"), Some(json!({"reference":"VD-26","submitted_on":"2026-08-13"}))).await;
+    assert_eq!(late.1["error"], "disclosure_time_barred");
+    b.ok("POST", &format!("{path}/submit"), Some(json!({"reference":"VD-26","submitted_on":"2026-08-11"}))).await;
+}
+
+#[tokio::test]
+async fn transitional_refund_disclosure_has_a_two_year_limit() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    b.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({"vat_period_months":3, "vat_first_period_start":"2020-07-01","ct_year_end_month":12})),
+    )
+    .await;
+    file_vat(&mut b, &base, "2020-07-01", "2020-10-15").await;
+    let entries = format!("{base}/tax-account/entries");
+    let mut opening = vat_entry("opening", "30000", "2026-01-01");
+    opening["origin_end"] = json!("2020-09-30");
+    b.ok("POST", &entries, Some(opening)).await;
+    let account = b.ok("POST", &entries, Some(vat_entry("refund_requested", "30000", "2026-06-01"))).await;
+    let data = json!({"aware_on":"2026-08-01","reason":"Refund overstated","refund_id":account["refunds"][0]["id"],
+        "rows":[{"box":"1b","amount":"400000","vat":"20000","note":"Missed sales"}]});
+    let d = b.ok("POST", &format!("{base}/filings/vat/2020-07-01/disclosures"), Some(data)).await;
+    assert_eq!(d["last_submission"], "2028-06-01");
+    let path = format!("{base}/disclosures/{}", id(&d));
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    let submit = |day: &str| Some(json!({"reference":"VD-28","submitted_on":day}));
+    let refused = b.call("POST", &format!("{path}/submit"), submit("2028-06-02")).await;
+    assert_eq!(refused.1["error"], "disclosure_time_barred");
+    b.ok("POST", &format!("{path}/submit"), submit("2028-06-01")).await;
+}

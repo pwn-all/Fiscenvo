@@ -1118,14 +1118,17 @@ fn disclosure_json(
     let on = submitted.unwrap_or_else(filings::today);
     let penalty = crate::disclosures::penalty("ct", difference, p.due, on, d.audit_notified, None);
     let aware = v::parse_date(&d.aware_on).unwrap_or(on);
+    let deadline = crate::disclosures::deadline(h, aware, crate::tax_account::expiry(p.end), on);
+    let route =
+        if deadline.is_some() { crate::disclosures::route("ct", difference, &[], return_left) } else { "time_barred" };
     json!({
         "period_start": p.start.to_string(), "period_end": p.end.to_string(), "return_due": p.due.to_string(),
         "rows": d.rows, "reason": d.reason, "aware_on": d.aware_on, "audit_notified": d.audit_notified,
         "submitted_on": submitted.map(|x| x.to_string()), "reference": (!d.reference.is_empty()).then_some(&d.reference),
-        "deadline": filings::business_days_after(h, aware, 20).to_string(),
+        "deadline": deadline,
         "payment_due": submitted.map(|x| filings::business_days_after(h, x, 20).to_string()),
         "before": figures_of(before), "after": figures_of(&d.result), "lines": d.lines,
-        "difference": difference, "route": crate::disclosures::route("ct", difference, &[], return_left),
+        "difference": difference, "route": route,
         "penalty": { "months": penalty.months, "rate": penalty.rate, "rule": penalty.rule, "audit": d.audit_notified,
                      "amount": penalty.amount },
     })
@@ -1208,6 +1211,9 @@ async fn disclose(
         }
     }
     e.finish()?;
+    if let Some(submitted) = on.filter(|_| !q.preview) {
+        crate::disclosures::check_limit(submitted, crate::tax_account::expiry(p.end))?;
+    }
     // Each disclosure starts from the one submitted before it: dated earlier, it would come first.
     let last = f.disclosures.last().and_then(|d| v::parse_date(&d.submitted_on));
     if let (false, Some(x), Some(on)) = (q.preview, last, on)

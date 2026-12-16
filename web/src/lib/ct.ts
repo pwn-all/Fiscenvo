@@ -278,12 +278,12 @@ export type GroupDisclosureView = {
 	/** A preview's: sent back when recording, refused (`409 changed`) once the disclosure works out otherwise. */
 	revision?: string;
 	reference?: string | null;
-	deadline: string;
+	deadline: string | null;
 	payment_due?: string | null;
 	before: DisclosedCt;
 	after: DisclosedCt;
 	difference: string;
-	route: 'required' | 'optional' | 'next_return';
+	route: 'required' | 'optional' | 'next_return' | 'time_barred';
 	/** Later filed group returns that used R&D credit this disclosure takes away, each needing its own. */
 	rd_overused?: { period_start: string; amount: string }[];
 	penalty: { months: number; rate: string; rule: '2026' | '2021'; audit: boolean; amount: string };

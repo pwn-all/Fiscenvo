@@ -1117,6 +1117,8 @@ export type TaxAccount = {
 /** A voluntary disclosure (B095). */
 export type DisclosureRow = { box: string; online?: boolean; amount: string; vat: string; note: string };
 export type Disclosure = {
+	reporting_start?: string;
+	reporting_end?: string;
 	id: string;
 	kind: TaxKind;
 	period_start: string;
@@ -1124,7 +1126,10 @@ export type Disclosure = {
 	return_due: string;
 	status: 'draft' | 'approved' | 'submitted';
 	aware_on: string;
-	deadline: string;
+	deadline: string | null;
+	last_submission: string | null;
+	refund_id: string | null;
+	refunds: { id: string; on_date: string; reference: string | null; decided_on: string | null }[];
 	submitted_on: string | null;
 	payment_due: string | null;
 	rows: DisclosureRow[];
@@ -1137,7 +1142,7 @@ export type Disclosure = {
 	before: Record<string, unknown>;
 	after: Record<string, unknown>;
 	difference: string;
-	route: 'required' | 'optional' | 'next_return';
+	route: 'required' | 'optional' | 'next_return' | 'time_barred';
 	/** `provisional`: the 2021 rule after an audit notice, estimated to the submission until the assessment day is known. */
 	penalty: { months: number; rate: string; rule: '2026' | '2021'; audit: boolean; amount: string; provisional: boolean };
 	/** The day the FTA's tax assessment was received after the audit notice (the 2021 rule's months run to it). */

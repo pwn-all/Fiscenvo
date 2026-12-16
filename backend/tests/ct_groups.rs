@@ -3040,6 +3040,14 @@ async fn a_members_group_days_from_joining_to_leaving() {
     assert_eq!(july["reporting_end"], "2026-07-15", "{july}");
     let r = b.ok("GET", &format!("/api/companies/{copy}/filings/vat/2026-07-01"), None).await;
     assert_eq!((r["reporting_start"].as_str(), r["reporting_end"].as_str()), (Some("2026-07-01"), Some("2026-07-15")));
+    let account = b.ok("GET", &format!("/api/companies/{copy}/tax-account"), None).await;
+    let assessed =
+        account["obligations"].as_array().unwrap().iter().find(|o| o["period_start"] == "2026-07-01").unwrap();
+    assert_eq!(assessed["period_end"], "2026-07-15");
+    let body = json!({"rows":[{"box":"1b","amount":"2000","vat":"100"}],
+        "reason":"A local sale was left out", "aware_on":"2026-11-02", "book_to":"7900"});
+    let vd = b.ok("POST", &format!("/api/companies/{copy}/filings/vat/2026-07-01/disclosures"), Some(body)).await;
+    assert_eq!(vd["period_end"], "2026-07-15");
     // A restored purchase has an id of its own: found by its number.
     let listed = b.ok("GET", &format!("/api/companies/{copy}/expenses"), None).await;
     let rows = listed.as_array().or_else(|| listed["items"].as_array()).cloned().unwrap_or_default();

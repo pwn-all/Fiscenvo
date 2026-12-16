@@ -559,7 +559,7 @@
 			</div>
 			<dl class="ct">
 				<dt class="strong">{t('vd.difference')}</dt><dd class="num strong">{money(x.difference)}</dd>
-				<dt>{t('vd.deadline')}</dt><dd>{date(x.deadline)}</dd>
+				{#if x.deadline}<dt>{t('vd.deadline')}</dt><dd>{date(x.deadline)}</dd>{/if}
 				<dt>{t('vd.penalty')}</dt><dd>{t('vd.penalty_line', { months: x.penalty.months, audit: x.penalty.audit ? t('vd.penalty_audit') : '', amount: money(x.penalty.amount) })}</dd>
 			</dl>
 			<p class="small">{tc('vd.route', x.route)}</p>
@@ -573,7 +573,7 @@
 			</div>
 			<div class="row between wrap">
 				<button type="button" class="btn ghost" onclick={() => (vd!.view = null)}>{t('tg.vd_edit')}</button>
-				<button class="btn primary" type="submit" disabled={vdBusy}>{vdBusy ? t('common.loading') : vdKey === vdChecked ? t('vd.submit') : t('tg.vd_check')}</button>
+				<button class="btn primary" type="submit" disabled={vdBusy || (vdKey === vdChecked && x.route === 'time_barred')}>{vdBusy ? t('common.loading') : vdKey === vdChecked ? t('vd.submit') : t('tg.vd_check')}</button>
 			</div>
 		</form>
 	{/if}

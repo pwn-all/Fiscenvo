@@ -40,7 +40,7 @@
 							<span class="strong">{kindLabel(d.kind)} · {t('tx.period', { from: date(d.period_start), to: date(d.period_end) })}</span>
 							<span class="small muted">
 								{t('vd.difference')}: {money(d.difference)}
-								· {d.status === 'submitted' ? `${t('vd.submitted_on')} ${date(d.submitted_on ?? '')}` : `${t('vd.deadline')} ${date(d.deadline)}`}
+								· {d.status === 'submitted' ? `${t('vd.submitted_on')} ${date(d.submitted_on ?? '')}` : d.deadline ? `${t('vd.deadline')} ${date(d.deadline)}` : t('vd.closed')}
 							</span>
 						</span>
 						<span class="badge {tone[d.status]}">{tc('vd.st', d.status)}</span>

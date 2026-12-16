@@ -1269,8 +1269,9 @@ pub(crate) async fn filed_figures(
     kind: &str,
     start: Date,
 ) -> AppResult<(Value, Period)> {
-    let row: Option<(Date, Date, Vec<u8>)> = sqlx::query_as(
-        "SELECT period_end, due_date, data FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
+    let row: Option<(Date, Date, Date, Vec<u8>)> = sqlx::query_as(
+        "SELECT COALESCE(reported_from, period_start), COALESCE(reported_until, period_end), due_date, data \
+         FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
          AND status = 'filed'",
     )
     .bind(ctx.id)
@@ -1279,14 +1280,14 @@ pub(crate) async fn filed_figures(
     .fetch_optional(&st.db)
     .await?;
     let not_filed = || AppError::conflict("not_filed", "Only a filed return is corrected by a voluntary disclosure");
-    let (end, due, enc) = row.ok_or_else(not_filed)?;
+    let (from, end, due, enc) = row.ok_or_else(not_filed)?;
     let aad = filing_aad(ctx.id, kind, start);
     let plain = crate::crypto::decrypt(&ctx.dek, aad.as_bytes(), &enc)
         .map_err(|_| AppError::internal(format!("cannot decrypt {aad}")))?;
     let data: FilingData =
         serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?;
     let figures = ct_working_copy(kind, &data).ok_or_else(not_filed)?;
-    Ok((figures, Period { start, end, due }))
+    Ok((figures, Period { start: from, end, due }))
 }
 
 /// A return's approved figures to correct. Older single-amount foreign tax claims kept the foreign tax paid in
@@ -4856,22 +4857,10 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     let calendar = settings(&st.db, ctx.id).await?;
     let (registration, more) = registration_data(st, ctx, today, calendar.as_ref()).await?;
     notices.extend(more);
-    // Voluntary disclosures not submitted yet: their 20 Business Days from the day the error was found, one notice per
-    // day and kind (its key: two of them would be one item twice in the bell).
-    let open: Vec<(String, Date)> = sqlx::query_as(
-        "SELECT DISTINCT kind, aware_on FROM disclosures WHERE company_id = $1 AND status <> 'submitted' ORDER BY aware_on, kind",
-    )
-    .bind(ctx.id)
-    .fetch_all(&st.db)
-    .await?;
-    if !open.is_empty() {
-        let h = holidays(&st.db, ctx.id).await?;
-        for (kind, aware) in open {
-            let by = business_days_after(&h, aware, 20);
-            notices.push(json!({ "code": "disclosure_due", "kind": kind, "date": by.to_string(),
+    for (kind, aware, by) in crate::disclosures::open_deadlines(st, ctx, today).await? {
+        notices.push(json!({ "code": "disclosure_due", "kind": kind, "date": by.to_string(),
                                  "tone": if today > by { "danger" } else { "warn" }, "href": format!("/c/{}/tax?tab=disclosures", ctx.id),
                                  "key": format!("disclosure_due:{kind}:{aware}") }));
-        }
     }
     let Some(s) = calendar else {
         return Ok(json!({ "configured": false, "vat": [], "ct": [], "excise": excise_list, "notices": notices,

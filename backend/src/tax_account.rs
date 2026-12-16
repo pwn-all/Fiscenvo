@@ -250,6 +250,19 @@ pub struct Refund {
     taken: Vec<(usize, Decimal)>,
 }
 
+impl Refund {
+    /// Tax Procedures Law Art. 46(6). The Art. 3(1) transitional application for a
+    /// lapsed credit has its own two-year cap (Federal Decree-Law 17/2025 Art. 3(2)).
+    pub(crate) fn disclosure_until(&self, end: Date) -> Date {
+        let until = self.decided_on.or(self.paid_on).and_then(Date::previous_day).unwrap_or(Date::MAX);
+        if (TRANSITION_START..=TRANSITION_END).contains(&self.submitted_on) && expiry(end) < self.submitted_on {
+            until.min(years_after(self.submitted_on, 2))
+        } else {
+            until
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Account {
     pub obligations: Vec<Obligation>,
@@ -320,6 +333,17 @@ impl Lot {
 }
 
 impl Account {
+    /// The application actually drew on this period's credit (including an opening balance).
+    pub(crate) fn refunds_for<'a>(&'a self, kind: &'a str, start: Date, end: Date) -> impl Iterator<Item = &'a Refund> {
+        self.refunds.iter().filter(move |r| {
+            r.kind == kind
+                && r.taken.iter().any(|(i, x)| {
+                    let lot = &self.lots[*i];
+                    *x > Decimal::ZERO && (lot.period_start == Some(start) || lot.origin_end == end)
+                })
+        })
+    }
+
     /// Credit of `kind` that can still be used on `on`.
     pub fn available(&self, kind: &str, on: Date) -> Decimal {
         self.lots.iter().filter(|l| l.kind == kind && l.eligible(on, false)).map(|l| l.remaining).sum()
@@ -640,7 +664,9 @@ pub async fn assess_return(
     let id = Uuid::now_v7();
     let written = sqlx::query(
         "INSERT INTO tax_account_entries (id, company_id, kind, period_start, entry, amount, on_date, due_on, origin_end, created_by) \
-         VALUES ($1, $2, $3, $4, 'assessed', $5::numeric, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
+         VALUES ($1, $2, $3, $4, 'assessed', $5::numeric, $6, $7, \
+         COALESCE((SELECT reported_until FROM filings WHERE company_id=$2 AND kind=$3 AND period_start=$4), $8), $9) \
+         ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(ctx.id)

@@ -74,6 +74,9 @@ pub struct Data {
     pub rows: Vec<Row>,
     /// Why the return was wrong.
     pub reason: String,
+    /// The application the taxpayer confirms overstated this period's refund (TPL Art. 10(2)).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refund_id: Option<Uuid>,
     /// Made after the FTA notified a tax audit (Table 1 item 12).
     pub audit_notified: bool,
     /// The day the FTA's tax assessment was received after that notice: the 2021 rule's monthly penalty runs to it
@@ -525,8 +528,68 @@ pub fn penalty(
     Penalty { months, rate, rule, amount: round2(difference * total), provisional }
 }
 
+/// Tax Procedures Law Art. 46(6). Only a voluntary disclosure of an overclaimed
+/// refund can qualify beyond five years. A pending application alone is insufficient.
+fn last_day(d: &Stored, end: Date, difference: Decimal, account: &crate::tax_account::Account) -> Date {
+    let normal = crate::tax_account::expiry(end);
+    if difference <= Decimal::ZERO || d.data.refund_id.is_none() {
+        return normal;
+    }
+    account
+        .refunds_for(&d.kind, d.period_start, end)
+        .find(|r| Some(r.id) == d.data.refund_id && r.submitted_on <= d.aware_on)
+        .map_or(normal, |r| normal.max(r.disclosure_until(end)))
+}
+
+pub(crate) fn deadline(h: &filings::Holidays, aware: Date, last: Date, on: Date) -> Option<String> {
+    (on <= last).then(|| filings::business_days_after(h, aware, 20).min(last).to_string())
+}
+
+pub(crate) fn check_limit(on: Date, last: Date) -> AppResult<()> {
+    if on > last {
+        return Err(AppError::conflict(
+            "disclosure_time_barred",
+            "The voluntary disclosure period had ended by the submission date",
+        ));
+    }
+    Ok(())
+}
+
+/// Remind once per tax and discovery date. Most disclosures are well inside the
+/// ordinary window. Only read their corrections if a refund exception could matter.
+pub(crate) async fn open_deadlines(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    today: Date,
+) -> AppResult<Vec<(String, Date, Date)>> {
+    let open: Vec<(Uuid,String,Date,Date)> = sqlx::query_as(
+        "SELECT d.id,d.kind,d.aware_on,COALESCE(f.reported_until,f.period_end) FROM disclosures d JOIN filings f \
+         USING (company_id,kind,period_start) WHERE d.company_id=$1 AND d.status<>'submitted' ORDER BY d.aware_on,d.kind",
+    ).bind(ctx.id).fetch_all(&st.db).await?;
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    let h = filings::holidays(&st.db, ctx.id).await?;
+    let mut due = std::collections::BTreeMap::new();
+    for (id, kind, aware, end) in open {
+        let by = filings::business_days_after(&h, aware, 20);
+        let last = crate::tax_account::expiry(end);
+        let by = if by.max(today) > last {
+            let d = load_one(st, ctx, id).await?;
+            let doc = to_json(st, ctx, &d).await?;
+            let Some(day) = doc["deadline"].as_str().and_then(v::parse_date) else { continue };
+            day
+        } else {
+            by
+        };
+        let found = due.entry((aware, kind)).or_insert(by);
+        *found = (*found).min(by);
+    }
+    Ok(due.into_iter().map(|((aware, kind), by)| (kind, aware, by)).collect())
+}
+
 /// The return's approved figures and due date, or the last submitted disclosure's figures before `id`.
-async fn base(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<(Value, Date, Date)> {
+async fn base(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<(Value, filings::Period)> {
     let (approved, period) = filings::filed_figures(st, ctx, &d.kind, d.period_start).await?;
     let mut earlier = load_all(st, ctx).await?.into_iter().filter(|x| {
         x.kind == d.kind
@@ -536,7 +599,7 @@ async fn base(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<(Value, 
             && (d.status != "submitted" || (x.submitted_on, x.created_at) < (d.submitted_on, d.created_at))
     });
     let figures = earlier.next_back().and_then(|x| x.data.figures).unwrap_or(approved);
-    Ok((figures, period.due, period.end))
+    Ok((figures, period))
 }
 
 /// The losses and R&D credits a Corporate Tax disclosure's return carries in now, when a submitted disclosure of an
@@ -551,7 +614,7 @@ async fn carried_in(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Op
 /// A disclosure as the API shows it: its figures before and after, the difference and how the law routes it, the
 /// deadline, the penalty, and the payment due once submitted.
 async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value> {
-    let (before, due, end) = base(st, ctx, d).await?;
+    let (before, filings::Period { start, due, end }) = base(st, ctx, d).await?;
     let after = match (&d.data.figures, d.status.as_str()) {
         (Some(f), "submitted") => f.clone(),
         _ => corrected(&d.kind, &before, &d.data.rows, end, carried_in(st, ctx, d).await?),
@@ -567,20 +630,35 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
     let on = d.submitted_on.unwrap_or_else(filings::today);
     let assessed = d.data.assessment_on.as_deref().and_then(v::parse_date);
     let penalty = penalty(&d.kind, difference, due, on, d.data.audit_notified, assessed);
-    let paid = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, filings::today())
-        .obligations
-        .into_iter()
-        .find(|o| o.disclosure_id == Some(d.id));
+    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, filings::today());
+    let last = last_day(d, end, difference, &account);
+    let deadline = deadline(&h, d.aware_on, last, on);
+    let route = if deadline.is_none() && d.submitted_on.is_none() {
+        "time_barred"
+    } else {
+        route(&d.kind, difference, &d.data.rows, !no_return_left(st, ctx, d).await?)
+    };
+    let refunds: Vec<_> = account
+        .refunds_for(&d.kind, d.period_start, end)
+        .filter(|r| r.submitted_on <= d.aware_on && difference > Decimal::ZERO)
+        .map(|r| {
+            json!({"id":r.id, "reference":r.reference,"on_date":r.submitted_on.to_string(),
+            "decided_on":r.decided_on.map(|day|day.to_string())})
+        })
+        .collect();
+    let paid = account.obligations.into_iter().find(|o| o.disclosure_id == Some(d.id));
     Ok(json!({
         "id": d.id, "kind": d.kind, "period_start": d.period_start.to_string(), "period_end": end.to_string(),
+        "reporting_start": start.to_string(), "reporting_end": end.to_string(),
         "return_due": due.to_string(), "status": d.status, "aware_on": d.aware_on.to_string(),
-        "deadline": filings::business_days_after(&h, d.aware_on, 20).to_string(),
+        "deadline": deadline, "last_submission": (last != Date::MAX).then(||last.to_string()),
+        "refund_id":d.data.refund_id, "refunds":refunds,
         "submitted_on": d.submitted_on.map(|x| x.to_string()),
         "payment_due": d.submitted_on.map(|x| filings::business_days_after(&h, x, 20).to_string()),
         "rows": d.data.rows, "reason": d.data.reason, "audit_notified": d.data.audit_notified, "notes": d.data.notes,
         "book_to": d.data.book_to, "reference": d.data.reference,
         "approved": d.data.approved_by.as_ref().map(|by| json!({ "by": by, "at": d.data.approved_at })),
-        "before": before, "after": after, "difference": difference, "route": route(&d.kind, difference, &d.data.rows, !no_return_left(st, ctx, d).await?),
+        "before": before, "after": after, "difference": difference,  "route": route,
         "penalty": { "months": penalty.months, "rate": penalty.rate, "rule": penalty.rule, "audit": d.data.audit_notified,
                      "amount": penalty.amount, "provisional": penalty.provisional },
         "assessment_on": d.data.assessment_on,
@@ -641,7 +719,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>
     let mut out = Vec::new();
     for d in &all {
         let (Some(on), Some(after)) = (d.submitted_on, d.data.figures.as_ref()) else { continue };
-        let (before, due, _) = base(st, ctx, d).await?;
+        let (before, filings::Period { due, .. }) = base(st, ctx, d).await?;
         let difference = round2(num(&after["payable"]) - num(&before["payable"]));
         let payable = crate::tax_account::payable_account(&d.kind);
         let mut lines = Vec::new();
@@ -726,6 +804,7 @@ async fn read(
 struct DisclosureIn {
     rows: Vec<Row>,
     reason: String,
+    refund_id: Option<Uuid>,
     aware_on: String,
     audit_notified: bool,
     assessment_on: Option<String>,
@@ -803,6 +882,7 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, kind: &str, req: DisclosureIn)
     let data = Data {
         rows,
         reason: req.reason.trim().into(),
+        refund_id: req.refund_id,
         audit_notified: req.audit_notified,
         assessment_on: assessment_on.map(str::to_string),
         notes: req.notes,
@@ -1001,9 +1081,17 @@ async fn submit(
         };
         return Err(AppError::conflict("disclosure_order", message));
     }
-    let (before, _, end) = base(&st, &ctx, &d).await?;
+    let (before, filings::Period { end, .. }) = base(&st, &ctx, &d).await?;
     let after = corrected(&d.kind, &before, &d.data.rows, end, carried_in(&st, &ctx, &d).await?);
     let difference = round2(num(&after["payable"]) - num(&before["payable"]));
+    // The FTA may have decided a refund since approval. The exclusive company lock
+    // serialises this read with every account writer. Test the actual submission date.
+    let mut last = crate::tax_account::expiry(end);
+    if on > last && on >= time::macros::date!(2026 - 01 - 01) && d.data.refund_id.is_some() {
+        let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, on);
+        last = last_day(&d, end, difference, &account);
+    }
+    check_limit(on, last)?;
     // Corporate Tax: a tax paid by credits, losses used, created, carried forward or moved to or from another company
     // (Art. 37-38), R&D credits carried forward or clawed back change without a difference.
     let ct_change = d.kind == "ct"
@@ -1167,7 +1255,16 @@ async fn export(
             text("period_end"),
             d.status
         ),
-        format!("Error found on {} · disclose by {} · reason: {}", text("aware_on"), text("deadline"), d.data.reason),
+        if doc["route"] == "time_barred" {
+            format!("Error found on {} · disclosure period closed · reason: {}", text("aware_on"), d.data.reason)
+        } else {
+            format!(
+                "Error found on {} · disclose by {} · reason: {}",
+                text("aware_on"),
+                text("deadline"),
+                d.data.reason
+            )
+        },
         format!(
             "Tax difference AED {} · penalty estimate AED {}",
             doc["difference"].as_str().unwrap_or("0"),

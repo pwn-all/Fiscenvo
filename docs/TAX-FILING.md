@@ -1318,8 +1318,16 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   company's favour makes it *optional*; up to AED 10,000 a later return may correct it instead, unless no return is
   left to take it (Art. 10(1)(b)(2): the VAT registration ended and its final return is filed, or was due, when the
   error was found), when it is *required* too.
-- **Deadline.** 20 Business Days from the day the error was found (`aware_on`), official holidays skipped; a notice
-  shows it until it is submitted.
+- **Deadline.** Count 20 Business Days from discovery (`aware_on`), skipping official holidays.
+  A disclosure normally closes five years from the end of the relevant period, even when the 20 days
+  would run later (Tax Procedures Law Art. 46(6)). Only record an earlier submission with its true day
+  and FTA reference. A closed disclosure has no due notice.
+- **Overclaimed refunds.** From 1 January 2026, if this error overstated a refund, select the affected
+  application on the saved disclosure and review its deadline. The application must have drawn credit
+  from this period. The exception lasts until the FTA decides it (Arts. 10(2) and 46(6)). For lapsed
+  credits claimed under the 2026 transition, it also ends two years from the application (Federal
+  Decree-Law 17/2025 Art. 3(2)). The ordinary deadline still applies if later. Tax Procedures Executive
+  Regulation Art. 10(2) retains the correction rules for an error arising from a return.
 - **Penalty.** By the rule in force on the day of the disclosure. From 14 April 2026 (and always for Corporate Tax,
   Cabinet Decision 75/2023): 1% of the Tax Difference for each month or part from the day after the return's due date
   to the disclosure (Cabinet Decision 40/2017 Table 1 item 11 as amended by Cabinet Decision 129/2025); 15% more when
