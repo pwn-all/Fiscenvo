@@ -8,7 +8,7 @@
 	import { errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import Field from '#lib/components/Field.svelte';
 
-	type Person = { name: string; kind: string; percent: string; control?: boolean; senior?: boolean; owners?: Person[] };
+	type Person = { name: string; id_number?: string; kind: string; percent: string; control?: boolean; senior?: boolean; owners?: Person[] };
 	type Held = { id: string; effective_on: string; ended_on: string | null; person: Person };
 	type Owner = { name: string; percent: string; basis: string };
 	type Saved = { effective_on: string; due_on: string; beneficial: Owner[]; warn: boolean; filing: boolean };
@@ -68,6 +68,8 @@
 	}
 
 	const clean = (p: Person): Person => ({
+		...p,
+		id_number: p.id_number?.trim() || undefined,
 		name: p.name.trim(),
 		kind: p.kind,
 		percent: p.percent,
@@ -146,7 +148,7 @@
 			<p class="muted">{t('reg.owners_empty')}</p>
 		{:else}
 			<ul class="list">
-				{#each owners as b (b.name + b.basis)}
+				{#each owners as b, index (index)}
 					<li class="row between wrap"><span>{b.name}</span><span><bdi dir="ltr">{b.percent}%</bdi> · {tc('reg.basis', b.basis)}</span></li>
 				{/each}
 			</ul>
@@ -173,10 +175,12 @@
 
 	<form class="card stack" onsubmit={save}>
 		<Field id="reg-effective" label={t('reg.effective')} type="date" bind:value={effective} />
+		<p class="small muted">{t('reg.id_hint')}</p>
 		{#each rows as row, i (i)}
 			<fieldset class="stack tight person">
-				<div class="grid c3">
+				<div class="grid c2">
 					<Field id="reg-name-{i}" label={t('reg.name')} bind:value={row.name} />
+					<Field id="reg-id-{i}" label={t('reg.id_number')} bind:value={row.id_number} dir="ltr" />
 					<Field id="reg-kind-{i}" label={t('reg.kind')} bind:value={row.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
 					<Field id="reg-pct-{i}" label={t('reg.percent')} bind:value={row.percent} dir="ltr" inputmode="decimal" />
 				</div>
@@ -189,8 +193,9 @@
 					<div class="stack tight owners">
 						<span class="small muted">{t('reg.owners_of', { name: row.name || t('reg.kind.legal') })}</span>
 						{#each row.owners ?? [] as o, j (j)}
-							<div class="grid c3">
+							<div class="grid c2">
 								<Field id="reg-o-name-{i}-{j}" label={t('reg.name')} bind:value={o.name} />
+								<Field id="reg-o-id-{i}-{j}" label={t('reg.id_number')} bind:value={o.id_number} dir="ltr" />
 								<Field id="reg-o-kind-{i}-{j}" label={t('reg.kind')} bind:value={o.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
 								<Field id="reg-o-pct-{i}-{j}" label={t('reg.percent')} bind:value={o.percent} dir="ltr" inputmode="decimal" />
 							</div>

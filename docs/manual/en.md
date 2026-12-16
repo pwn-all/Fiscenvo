@@ -2262,6 +2262,9 @@ return as filed does not lock any period.
 
 ### 7.1 Registers of shareholders and beneficial owners
 
+Record an ID or registration number for each holder and use it across dates and ownership chains.
+The register follows the same ID through a name change. Without IDs, namesakes of the same type count as one.
+
 Owners and admins keep the register of partners or shareholders under **Compliance → Registers**
 (Cabinet Decision No. 109 of 2023). Enter each holder with their percentage; for a company that holds
 shares, add the people who own it. The app works out the **beneficial owners**: natural persons who hold

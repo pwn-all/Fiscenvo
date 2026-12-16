@@ -1906,3 +1906,27 @@ async fn migrated_loss_enters_only_after_its_origin_period() {
         }
     }
 }
+
+#[tokio::test]
+async fn register_distinguishes_namesakes_and_follows_identity_changes() {
+    let Some(mut b) = owner("ct-holder-id").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    let holders = format!("{base}/registers/shareholders");
+    let person = |name: &str, id: &str, pct: &str| json!({"name":name,"id_number":id,"kind":"natural","percent":pct});
+    let holding = |date: &str, name: &str, id: &str| json!({"effective_on":date,"people":[person(name,id,"100")]});
+    b.ok("PUT", &holders, Some(holding("2025-01-01", "Zain", "P1"))).await;
+    b.ok("PUT", &holders, Some(holding("2025-07-01", "Zain Ahmad", "P1"))).await;
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2025-04-01", "6300", "1010", "600000"))).await;
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-04-01", "1010", "4000", "1000000"))).await;
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    assert_eq!(b.ok("GET", &ct, None).await["ct"]["tax_due"], "2250.00");
+    b.ok("PUT", &holders, Some(holding("2026-03-01", "Zain Ahmad", "P2"))).await;
+    assert_eq!(b.ok("GET", &ct, None).await["ct"]["tax_due"], "56250.00");
+    let shares = json!({"effective_on":"2026-06-01","people":[person("Zain","P1","15"),person("Zain","P2","15"),person("Nora","P3","70")]});
+    let saved = b.ok("PUT", &holders, Some(shares)).await;
+    assert_eq!(saved["beneficial"].as_array().unwrap().len(), 1);
+    let same = json!({"effective_on":"2026-09-01","people":[person("Zain","P1","15"),person("Zain Ahmad","P1","15"),person("Nora","P3","70")]});
+    let saved = b.ok("PUT", &holders, Some(same)).await;
+    assert_eq!(saved["beneficial"].as_array().unwrap().len(), 2);
+}
