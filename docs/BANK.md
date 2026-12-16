@@ -161,7 +161,9 @@ margin the bank applied to a payment (to 1190). `amount` is the difference the m
 real one (`422 difference: amount`), and the account any of the chart but the VAT accounts (1300, 1310, 2100), the
 control accounts 1100, 2000 and 1160, whose documents would not show it, income accounts (consideration the VAT return
 would not show) and bank-module accounts (the line's own or another's: a transfer) (`422 difference: account`).
-Without it, allocations that do not add up are refused as before (`422 links: allocations_must_equal_amount`); expense
+An expense within 1% appears as a suggestion for manual review only. The bank debit must equal the amount paid
+to the supplier, including on an immediately paid purchase, unless you explicitly post the difference.
+Without it, allocations that do not add up are refused (`422 links: allocations_must_equal_amount`); expense
 claims, payouts, transfers, pay runs and facilities take none (`422 difference: invalid`). The difference posts from the line (`source: "bank"`, Dr the account and Cr the
 bank when less came in or more went out, else the other way), at the account's rate of the day for a foreign account;
 undoing the line takes back the payments and the difference.

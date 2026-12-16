@@ -1920,6 +1920,32 @@ async fn hidden_invoice_number_still_blocks_automatic_matching() {
 }
 
 #[tokio::test]
+async fn a_close_expense_match_requires_an_explicit_difference() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("expense-gap").await else { return };
+    let bill = json!({"date":"2026-12-04","supplier_name":"Dubai Electricity","document_number":"DEWA-99",
+        "description":"Electricity","category":"utilities","currency":"AED","net_amount":"1000","vat_amount":"50",
+        "treatment":"standard"});
+    let e = b.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let lines = statement(&mut b, &base, &acc, "04/12/2026;Dubai Electricity DEWA-99;F;1050.01;\n").await;
+    let bank = format!("{base}/bank");
+    let path = format!("{bank}/transactions/{}/match", lines["F"]["id"].as_str().unwrap());
+    assert_eq!(
+        b.ok("POST", &format!("{bank}/accept-suggestions"), Some(json!({"account_id":acc}))).await["matched"],
+        0
+    );
+    let mut links = json!({"links":[{"kind":"expense","id":e["id"]}]});
+    let (s, err) = b.call("POST", &path, Some(links.clone())).await;
+    assert_eq!(
+        (s, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount"))
+    );
+    links["difference"] = json!({"account":"7100","amount":"0.01"});
+    b.ok("POST", &path, Some(links)).await;
+    assert_eq!(balance(&mut b, &base, "2026-12-04", "1010").await, dec("-1050.01"));
+    assert_eq!(balance(&mut b, &base, "2026-12-04", "7100").await, dec("0.01"));
+}
+
+#[tokio::test]
 async fn bank_claims_receipts_before_checking_other_matches() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("claims").await else { return };
     let lines =

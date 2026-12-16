@@ -3060,7 +3060,7 @@ impl Candidate {
 
 /// A suggestion safe to accept without a person: a high-confidence top pick well ahead of the rest.
 fn clear_winner(cands: &[Candidate]) -> Option<&Candidate> {
-    let top = cands.first().filter(|c| c.confidence == "high")?;
+    let top = cands.first().filter(|c| c.confidence == "high" && !c.reasons.contains(&"amount_close"))?;
     if cands.iter().filter(|c| c.reasons.contains(&"number")).nth(1).is_some() {
         return None;
     }
@@ -3548,9 +3548,8 @@ async fn match_locked(
             .flat_map(|x| x.data.links.into_iter().map(|l| l.id))
             .collect();
         let (paid, mut settling, mut ordinary) = (-t.data.amount, Decimal::ZERO, Decimal::ZERO);
-        // Whether any bill is settled: bills and their credit notes may net to zero.
-        let mut settles = false;
-        if links.iter().any(|l| l.kind == "claim") {
+        let claims = links.iter().any(|l| l.kind == "claim");
+        if claims {
             if difference.is_some() {
                 return Err(AppError::field("difference", "invalid"));
             }
@@ -3625,19 +3624,19 @@ async fn match_locked(
                     return Err(AppError::field("links", "bill_amount_mismatch"));
                 }
                 settling += amount;
-                settles = true;
-            } else if e.data.currency == a.currency && books_on_bank(&e) {
+            } else {
+                if e.data.currency != a.currency || !books_on_bank(&e) {
+                    return Err(AppError::field("links", "allocations_must_equal_amount"));
+                }
                 let gross = round2(to_supplier(&e.data));
                 ordinary += if e.data.credit_note { -gross } else { gross };
             }
             // An expense entered on its own posts its payment to 1010 Bank: the match moves it to this line's
             // account (a card's liability, another bank account), undone with the match.
             let moved = !settle
-                && books_on_bank(&e)
                 && e.data.paid_account.as_deref().filter(|c| bank_code_ok(c)).unwrap_or(acct::BANK) != a.ledger_code;
             // A bill planned to be paid later was paid by this line: its payment moves to the line's date.
-            let early =
-                !settle && books_on_bank(&e) && e.data.paid_at.as_deref().and_then(v::parse_date) > Some(t.date);
+            let early = !settle && e.data.paid_at.as_deref().and_then(v::parse_date) > Some(t.date);
             let moved = moved || early;
             if moved {
                 // Only the entries the move changes (`record_links`) must be in open periods.
@@ -3661,10 +3660,9 @@ async fn match_locked(
                 ..Default::default()
             });
         }
-        // Settling a bill pays it out of this line: the line must be fully accounted for, by the bills
-        // and the other expenses (less supplier credits) it is matched with that book on the bank, or
-        // part of the withdrawal would vanish from the books.
-        if settles || difference.is_some() {
+        // A withdrawal must be explained in full even if every expense was paid immediately.
+        // Claims were checked together in AED above.
+        if !claims {
             diff = difference_of(settling + ordinary - paid)?;
         }
     }
