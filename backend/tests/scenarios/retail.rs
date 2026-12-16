@@ -389,6 +389,41 @@ async fn fee_credit_uses_the_linked_expense_and_its_recovery() {
     assert_eq!(err["fields"]["fee_expense_id"], "required");
 }
 
+#[tokio::test]
+async fn resumed_settlement_counts_only_the_money_actually_collected() {
+    let Some((mut co, _, cart)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let invoice = marketplace_sale(u, &base, &cart["customer_id"], "Amazon.ae order ABC-123").await;
+    let report = json!({"marketplace":"amazon","reference":"PAYOUT-34","orders_invoiced":true,
+       "rows":[{"date":"2026-03-03","kind":"sale","order":"ABC-123","amount":"105"}],
+       "payouts":[{"date":"2026-03-04","amount":"105"}]});
+    let uri = format!("{base}/marketplaces/import");
+    // A competing invoice edit commits after the plan is saved but before the payment can post.
+    let mut gate = co.db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar(
+        "UPDATE invoices SET updated_at=updated_at+interval '1 second' WHERE id=$1::uuid RETURNING pg_backend_pid()",
+    )
+    .bind(invoice.rsplit('/').next().unwrap())
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    let (interrupted, ()) = tokio::join!(u.call("POST", &uri, Some(report.clone())), async {
+        crate::common::wait_behind(&co.db, holder, 1).await;
+        gate.commit().await.unwrap();
+    });
+    assert_eq!(interrupted.0, StatusCode::CONFLICT);
+    u.post(&format!("{invoice}/payments"), json!({"date":"2026-03-02","amount":"105","method":"30"})).await;
+    let done = u.post(&uri, report.clone()).await;
+    let s = &done["settlement"];
+    assert_eq!(s["payments"], 0);
+    assert_eq!(d(&s["unbooked"]), dec("105"));
+    assert_eq!(d(&s["left"]), dec("-105"));
+    assert_eq!(u.post(&uri, report).await["settlement"]["payments"], 0);
+    let b = check_books(u, &base, "2026-03-31", "Independent settlement", Expect::default()).await;
+    assert_eq!(b.get("1160"), Decimal::ZERO);
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];

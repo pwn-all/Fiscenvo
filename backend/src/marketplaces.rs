@@ -991,7 +991,10 @@ async fn run(
                             current.get(&order.to_uppercase()).copied().flatten().is_some_and(|s| s.id == doc)
                         })
                     });
-                if linked && d.issued() && amount > Decimal::ZERO && !d.doc.payments.iter().any(ours) {
+                let recorded = if let Some(p) = d.doc.payments.iter().find(|p| ours(p)) {
+                    // The payment committed before the import checkpoint.
+                    p.amount
+                } else if linked && d.issued() && amount > Decimal::ZERO {
                     let pay = PaymentIn {
                         date: step.date.clone(),
                         amount,
@@ -999,8 +1002,18 @@ async fn run(
                         reference: Some(reference.clone()),
                         ..Default::default()
                     };
-                    invoices::record_payment(st, ctx, doc, pay).await?;
-                }
+                    invoices::record_payment_on(st, ctx, d, pay).await?;
+                    amount
+                } else {
+                    Decimal::ZERO
+                };
+                // The invoice may have been partly or fully paid elsewhere since planning. Persist
+                // the executed amount and both sides of the shortfall with this step.
+                let short = step.total - recorded;
+                s.unbooked += short;
+                s.left -= short;
+                s.steps[i].total = recorded;
+                s.steps[i].amount = recorded;
             }
             _ if step.id.is_none() => {
                 // The fees, paid by the marketplace keeping them. Input VAT only with the marketplace's tax
@@ -1069,6 +1082,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/marketplaces/import", post(import))
 }
 
+fn payments_booked(s: &Settlement) -> usize {
+    s.steps.iter().filter(|x| x.kind == "payment" && x.done && x.total > Decimal::ZERO).count()
+}
+
 fn settlement_json(s: &StoredSettlement, lines: &HashMap<Uuid, (Uuid, Date)>) -> Value {
     let d = &s.data;
     let payouts: Vec<Value> = d
@@ -1087,7 +1104,7 @@ fn settlement_json(s: &StoredSettlement, lines: &HashMap<Uuid, (Uuid, Date)>) ->
         "recoverable": d.recoverable, "fee_invoice": d.fee_invoice, "supplier_name": d.supplier_name,
         "unbooked": d.unbooked, "left": d.left, "payouts": payouts,
         "documents": d.steps.iter().filter(|x| x.kind != "payment").map(step_json).collect::<Vec<_>>(),
-        "payments": d.steps.iter().filter(|x| x.kind == "payment").count(),
+        "payments": payments_booked(d),
     })
 }
 
@@ -1227,7 +1244,7 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppRes
     save(&mut tx, ctx, id, &data, "booked").await?;
     tx.commit().await?;
     let documents = data.steps.iter().filter(|s| s.kind != "payment").count();
-    let payments = data.steps.len() - documents;
+    let payments = payments_booked(&data);
     ctx.audit(
         &st.db,
         "marketplace.settlement_imported",

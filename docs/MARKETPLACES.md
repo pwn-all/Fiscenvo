@@ -209,7 +209,9 @@ is booked with a journal once it is known.
   *Book it anyway* is ticked (`overlap_ok`). The same file mapped without its statement number is caught
   here. Consecutive reports often end and start on the same day; that is not an overlap.
 - **An interrupted import resumes.** Each document's id is saved with the settlement in the same
-  transaction that creates it, and each payment carries the settlement's reference. Importing the same
+  transaction that creates it, and each payment carries the settlement's reference. A resumed order
+  payment uses the remaining due. The settlement counts only payments actually made and puts any
+  difference into the unbooked order money and clearing balance. Importing the same
   report again continues where it stopped and never books anything twice. Imports of one company run one
   at a time (`409 busy`).
 - **Filed periods.** A report with a document or a payment (orders mode) dated in a filed VAT period or
