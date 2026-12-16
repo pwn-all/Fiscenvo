@@ -2690,3 +2690,27 @@ test('A request is signed with the path and query as fetch sends them', () => {
 	assert.equal(wirePath('/api/me', 'http://localhost:23456'), '/api/me');
 	assert.equal(wirePath('/api/x?a=1&b=%2F', 'http://localhost'), '/api/x?a=1&b=%2F', 'what is encoded stays as it is');
 });
+
+import { namesFields, problemsIn } from './refusal.ts';
+
+test('a form refused in a modal: its invalid fields listed once each, in page order, by label without "(optional)"', () => {
+	assert.ok(namesFields({ fields: { name: 'required' } }));
+	assert.ok(!namesFields({ fields: {} }) && !namesFields(new Error('x')) && !namesFields(null), 'other errors stay a toast');
+	type Fake = { id: string; textContent: string | null; classList?: { contains(n: string): boolean }; childNodes?: Fake[]; getAttribute(n: string): string | null };
+	const node = (textContent: string, cls = ''): Fake => ({ id: '', textContent, classList: { contains: (n) => n === cls }, getAttribute: () => null });
+	const control = (id: string, attrs: Record<string, string> = {}): Fake => ({ id, textContent: '', getAttribute: (n) => attrs[n] ?? null });
+	const dom: Record<string, Fake> = {
+		'label[for="hr-name"]': { ...node('Full name'), childNodes: [node('Full name  '), node('(optional)', 'opt')] },
+		'[id="hr-name-err"]': node(' Required '),
+		'label[for="hr-start"]': node('Start date'),
+		'[id="hr-start-err"]': node('Must be a date')
+	};
+	const root = (controls: Fake[]) => ({ querySelectorAll: () => controls, querySelector: (s: string) => dom[s] ?? null });
+	assert.deepEqual(problemsIn(root([control('hr-name'), control('hr-start'), control('hr-name')])), [
+		{ id: 'hr-name', label: 'Full name', message: 'Required' },
+		{ id: 'hr-start', label: 'Start date', message: 'Must be a date' }
+	]);
+	// No label element: the control's own aria-label; no message element: the label alone.
+	assert.deepEqual(problemsIn(root([control('totp', { 'aria-label': 'Digit 1 of 6' })])), [{ id: 'totp', label: 'Digit 1 of 6', message: '' }]);
+	assert.deepEqual(problemsIn(root([])), [], 'nothing marked: the summary keeps only its heading');
+});

@@ -1,8 +1,9 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { tick, untrack, type Snippet } from 'svelte';
 	import { t } from '#lib/i18n/index.svelte.ts';
-	import { ask } from '#lib/dialog.svelte.ts';
+	import { ask, modals } from '#lib/dialog.svelte.ts';
 	import { isEdit, lightDismiss } from '#lib/dismiss.ts';
+	import { problemsIn, type Problem } from '#lib/refusal.ts';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -24,13 +25,46 @@
 
 	let el: HTMLDialogElement;
 	let edited = false;
+	/** Field errors of a refused form here, listed at the top (null: none shown). */
+	let problems = $state<Problem[] | null>(null);
 
 	$effect(() => {
 		if (open && !el.open) {
 			edited = false;
+			problems = null;
 			el.showModal();
+			untrack(() => modals.open.push(el));
 		}
 		if (!open && el.open) el.close();
+	});
+	$effect(() => () => void (modals.open = modals.open.filter((d) => d !== el)));
+
+	// A form here refused with field errors (state.svelte.ts `toastError`): list them at the top, each linked to its
+	// field, and move to the first. The list follows the fields (the page clears them when it sends again).
+	let seen = modals.refused;
+	$effect(() => {
+		if (modals.refused === seen) return;
+		seen = modals.refused;
+		if (untrack(() => open && modals.open.at(-1) === el)) void tick().then(refused);
+	});
+	function refused() {
+		problems = problemsIn(el);
+		if (problems[0]) go(problems[0].id);
+	}
+	function go(id: string) {
+		const field = el.querySelector<HTMLElement>(`[id="${id}"]`);
+		field?.scrollIntoView({ block: 'center' });
+		field?.focus({ preventScroll: true });
+	}
+	$effect(() => {
+		if (!problems) return;
+		const watch = new MutationObserver(() => {
+			const now = problemsIn(el);
+			if (problems?.length && !now.length) problems = null;
+			else if (problems?.length) problems = now;
+		});
+		watch.observe(el, { subtree: true, attributes: true, attributeFilter: ['aria-invalid'] });
+		return () => watch.disconnect();
 	});
 
 	/** The user closes (backdrop, Esc, ×, swipe): unsaved work is discarded only once they agree. Code closing never asks. */
@@ -63,8 +97,10 @@
 			dismiss();
 		}
 	}}
+	onsubmit={() => (problems = null)}
 	onclose={() => {
 		open = false;
+		modals.open = modals.open.filter((d) => d !== el);
 		onclose?.();
 	}}
 >
@@ -75,7 +111,21 @@
 				<Icon name="x" />
 			</button>
 		</header>
-		<div class="body">{@render children()}</div>
+		<div class="body">
+			{#if problems}
+				<div class="alert danger summary" role="alert">
+					<strong>{t('err.validation_failed')}</strong>
+					{#if problems.length}
+						<ul>
+							{#each problems as p (p.id)}
+								<li><a href="#{p.id}" onclick={(e) => (e.preventDefault(), go(p.id))}>{p.label || p.message}</a>{#if p.label && p.message}: {p.message}{/if}</li>
+							{/each}
+						</ul>
+					{/if}
+				</div>
+			{/if}
+			{@render children()}
+		</div>
 	{/if}
 </dialog>
 
@@ -111,6 +161,17 @@
 	}
 	.body {
 		padding: var(--s2) var(--s3) var(--s3);
+	}
+	.summary {
+		margin-block-end: var(--s2);
+	}
+	.summary ul {
+		margin: 6px 0 0;
+		padding-inline-start: 20px;
+	}
+	.summary a {
+		color: inherit;
+		font-weight: 550;
 	}
 	@media (max-width: 639px) {
 		/* A bottom sheet with backdrop left above it to tap; its header is the handle to swipe it down. */

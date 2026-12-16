@@ -3,6 +3,8 @@ import { ApiError, get, onUnauthorized } from './api';
 import { areaOf, type Area, type Level } from './access';
 import { t, tc } from './i18n/index.svelte';
 import type { Company, Me } from './types';
+import { modals } from './dialog.svelte';
+import { namesFields } from './refusal';
 
 export const app = $state<{ me: Me | null; company: Company | null; online: boolean }>({
 	me: null,
@@ -61,6 +63,8 @@ export function errorText(e: unknown): string {
 }
 
 export function toastError(e: unknown) {
+	// A form refused with field errors in an open modal: the modal lists them itself, at its top.
+	if (namesFields(e) && modals.open.length) return void modals.refused++;
 	toast(errorText(e), 'err');
 }
 
