@@ -225,7 +225,9 @@ async fn margin_scheme_agent_and_self_billing_month() {
     // --- December: towing paid in 30 days, a self-billed credit note applied to it, the rest paid in a batch -----
     let (day, later) = (today().to_string(), (today() + time::Duration::days(30)).to_string());
     let bank = json!({ "name": "Mashreq Current", "iban": "AE950210000000693123456" });
-    let bank = id(&fatima.post(&p("bank/accounts"), bank).await);
+    let bank = fatima.post(&p("bank/accounts"), bank).await;
+    assert_eq!(bank["ledger_code"], "1011", "the premium journal already uses 1010");
+    let bank = id(&bank);
     let payee = json!({ "name": "Desert Recovery Services LLC", "trn": TRN_TOWING, "iban": "AE070331234567890123456" });
     fatima.post(&p("suppliers"), payee).await;
     let towing_dec = json!({ "kind": "self_billed", "customer_id": towing, "issue_date": day, "payment_means": "42",
@@ -258,9 +260,10 @@ async fn margin_scheme_agent_and_self_billing_month() {
         let e = fatima.get(&p(&format!("expenses/{}", e.as_str().unwrap()))).await;
         assert_eq!(e["paid_at"].as_str(), Some(day.as_str()), "settled together on the bank's date: {e}");
     }
-    // Earlier purchases were paid from 1010 without a statement: the line moves it by the net transfer alone.
+    // Earlier purchases and the insurer's journal remain on the built-in Bank account.
     let after = check_books(&mut fatima, &base, &day, "credit set off in a batch", Expect::default()).await;
-    assert_eq!(after.get("1010") - before.get("1010"), dec("-3150"), "4,200 paid less 1,050 back");
+    assert_eq!(after.get("1010"), before.get("1010"), "the old bank history stays separate");
+    assert_eq!(after.get("1011") - before.get("1011"), dec("-3150"), "4,200 paid less 1,050 back");
     assert_eq!(after.get("2000") - before.get("2000"), dec("3150"), "the bill and its credit note leave 2000");
 }
 
