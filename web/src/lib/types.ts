@@ -1127,6 +1127,10 @@ export type Disclosure = {
 	book_to: string | null;
 	reference: string | null;
 	approved: { by: string; at: string } | null;
+	/** The version shown, with its figures: sent back with every change (`409 disclosure_changed` once either changed). */
+	revision: string;
+	/** Approved, but its figures changed since (another disclosure of the return submitted first): approved again first. */
+	changed_since_approval: boolean;
 	before: Record<string, unknown>;
 	after: Record<string, unknown>;
 	difference: string;
@@ -1212,8 +1216,9 @@ export type ImportAdjustment = BoxFigure & { reference?: string | null; note: st
 export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; unexplained: string };
 
 export type Filing = {
-	/** The version shown: sent back with a save or an approval, which the server refuses once the return changed. */
-	updated_at?: string | null;
+	/** The version shown, with its figures: sent back with every change, which the server refuses once the return (or, for
+	 * an approval, its figures) changed (`409 filing_changed`). */
+	revision: string;
 	ref_companies?: Record<string, string>;
 	stockpile?: import('./excise.ts').Stockpile[];
 	kind: FilingKind;

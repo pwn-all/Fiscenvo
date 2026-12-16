@@ -1115,11 +1115,15 @@ stateDiagram-v2
 
 - **Checklist.** Any accountant, admin or owner can confirm each item (with a note).
 - **Unsaved edits.** On the return's screen, an edit not saved yet (an adjustment, box 2, 6 or 7, a correction, the
-  notes) is saved before *Request review*, a checklist item, *Mark handled*, the AI review or *Approve* runs, so an
-  approval covers what the screen shows and no edit is lost; a save the server refuses stops the action. A save and
-  an approval name the version the screen shows: once another member saved the return meanwhile they are refused
-  (`409 filing_changed`), so a screen opened earlier never undoes that member's inputs nor approves figures nobody
-  reviewed; reload the return. A Corporate Tax row partly filled in (an IP asset without its name, a participation's
+  notes) is saved before *Request review*, a checklist item, *Mark handled* or the AI review runs, and before
+  *Approve* asks, so its figures are on screen when the approval is confirmed and no edit is lost; a save the server
+  refuses stops the action. Every change names the version the screen shows, a return never saved too
+  ([API.md](API.md#revisions)): a save, a checklist item, a review request or a reopening once another member saved,
+  approved or reopened it meanwhile; an approval also once its figures changed (an invoice issued in the period since
+  the screen showed them); a submission or *Mark filed* once the approval shown was reopened or replaced. Each is
+  refused (`409 filing_changed`) and the screen shows the return as it is now, to review before trying again: a screen
+  opened earlier never undoes another member's inputs, approves figures nobody reviewed or files an approval it did
+  not show. A Corporate Tax row partly filled in (an IP asset without its name, a participation's
   income without its date or amount) is an edit, checked before the action, not dropped; only a row left as it was
   added is. A Free Zone classification or rule saves the pending edits first.
   - VAT items: sales complete, purchases complete, imports and reverse charge recorded, adjustments
@@ -1275,10 +1279,15 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   out_of_range`). Recording the submission shows the penalty for the day entered first (`GET …/disclosures/:id?submitted_on=`):
   an earlier day may fall under the earlier rule or other months, and that is what is booked.
 - **Workflow.** Accountants prepare and change drafts; owners and admins approve and record the submission (EmaraTax
-  reference and date): it is final from then on. *Approve* asks first and saves the form as shown, so what is approved
-  is what was on screen; an approved disclosure changed on screen is saved first (back to draft) and approved again
-  before its submission is recorded. The submission names the approval the screen showed: one changed and approved
-  again by another member meanwhile is not recorded in its place (`409 disclosure_changed`; reviewed first). Its tax is
+  reference and date): it is final from then on. *Approve* saves the form as shown first (an approved disclosure
+  changed on screen goes back to draft) and then asks, so what is approved is what was on screen. An approval keeps
+  the figures approved (before and after, the difference, the route, R&D credit later returns lose, loss transfers
+  reduced): when another disclosure of the return submitted first moves them (it starts from that one's figures), the
+  disclosure says so and is approved again before its submission is recorded, with or without the screen's revision.
+  Every change names the version the screen shows ([API.md](API.md#revisions)): a save, an approval, a submission or
+  an assessment day from a screen another member changed, approved again or assessed meanwhile is refused (`409
+  disclosure_changed`) and the disclosure is shown as it is now, to review first; of two assessments recorded at once,
+  the second is refused. Its tax is
   due 20 Business Days after the submission and goes into the [FTA account](#fta-account), where late payment then
   runs; a payment there is told apart from another disclosure of the period by its EmaraTax reference.
 - **Books.** On its submission day the disclosure books the tax difference against the account it names (an expense

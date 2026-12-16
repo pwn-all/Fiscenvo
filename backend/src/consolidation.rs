@@ -73,8 +73,28 @@ pub(crate) async fn load_group(st: &AppState, auth: &Auth, id: Uuid) -> AppResul
 
 pub(crate) fn group_json(id: Uuid, g: &GroupData) -> Value {
     json!({ "id": id, "name": g.name, "companies": g.companies, "year_end_month": g.year_end_month,
-            "tax_group": g.tax_group })
+            "tax_group": g.tax_group, "revision": version(g) })
 }
+
+/// The version of a stored group, as its members, Tax Group definition and returns marked filed stand: a change sent
+/// with an older one (`revision`) is refused (`409 group_changed`), and so is one worked out from a group that changed
+/// before it was written (`update_locked`).
+pub(crate) fn version(g: &GroupData) -> String {
+    crypto::hex(&crypto::sha256(&serde_json::to_vec(g).expect("group serialises"))[..12])
+}
+
+/// `409 group_changed` unless `sent`, the `revision` a screen showed (left out: not checked), names the group's `stored`
+/// version and, given `shown`, those figures (`v::unchanged`).
+pub(crate) fn unchanged(auth: &Auth, sent: &Option<String>, stored: &str, shown: Option<&Value>) -> AppResult<()> {
+    v::unchanged(sent.as_deref(), (group_key(auth).as_slice(), stored, shown), "group_changed", GROUP_CHANGED)
+}
+
+/// The `revision` of a group's screen showing `shown`, worked out from the group stored at `stored` (`version`).
+pub(crate) fn revision(auth: &Auth, stored: &str, shown: &Value) -> String {
+    v::revision(group_key(auth).as_slice(), stored, shown)
+}
+
+const GROUP_CHANGED: &str = "The group changed meanwhile; reload it";
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -82,6 +102,8 @@ struct GroupIn {
     name: String,
     companies: Vec<Uuid>,
     year_end_month: Option<u8>,
+    /// The `revision` the form was read at; left out: whatever is stored now.
+    revision: Option<String>,
 }
 
 /// `tax_group` is the group's current Tax Group (set through its own endpoint): it must stay valid
@@ -141,16 +163,21 @@ async fn lock(tx: &mut sqlx::PgConnection, auth: &Auth, id: Uuid) -> AppResult<G
     serde_json::from_slice(&plain).map_err(|_| AppError::not_found())
 }
 
-/// Changes the stored group under its row lock: `change` sees what is stored now, so two requests never both act on the
-/// state the other replaces (a Tax Group return marked filed twice, or a filing dropped by a stale copy).
+/// Changes the stored group under its row lock, only while it is the version `read` that the change was worked out from
+/// (`version`): two requests never both act on the state the other replaces (a Tax Group return marked filed twice, a
+/// filing dropped by a stale copy, a return marked filed while the group's dates change).
 pub(crate) async fn update_locked<T>(
     st: &AppState,
     auth: &Auth,
     id: Uuid,
+    read: &str,
     change: impl FnOnce(&mut GroupData) -> AppResult<T>,
 ) -> AppResult<(GroupData, T)> {
     let mut tx = st.db.begin().await?;
     let mut g = lock(&mut tx, auth, id).await?;
+    if version(&g) != read {
+        return Err(AppError::conflict("group_changed", GROUP_CHANGED));
+    }
     let out = change(&mut g)?;
     let sealed = crypto::encrypt(&group_key(auth), &aad(id), &serde_json::to_vec(&g).expect("group serialises"));
     sqlx::query("UPDATE consolidation_groups SET sealed = $3, updated_at = now() WHERE id = $1 AND user_id = $2")
@@ -195,13 +222,14 @@ async fn update(
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
     let old = load_group(&st, &auth, id).await?;
+    let read = version(&old);
+    unchanged(&auth, &req.revision, &read, None)?;
     let g = validate(&st, &auth, req, old.tax_group).await?;
     // A registered VAT group keeps its members; a company that joins it later is added here first (`vat_group::put`).
     if old.companies.iter().any(|c| !g.companies.contains(c)) {
         protect_members(&st, &auth, id, &old.companies).await?;
     }
-    // The Tax Group's filed returns as stored now: one marked filed meanwhile stays.
-    let (g, ()) = update_locked(&st, &auth, id, |cur| {
+    let (g, ()) = update_locked(&st, &auth, id, &read, |cur| {
         let filed = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tg.filed

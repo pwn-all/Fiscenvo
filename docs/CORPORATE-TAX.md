@@ -599,8 +599,11 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    booked an intercompany document, its side is still removed and the difference is listed for you to reconcile.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
 4. Losses are pooled at group level. A group return **marked filed** (*Mark as filed*, `POST
-   /api/groups/:id/corporate-tax/filed { start, filed_on, reference? }`; checked again under the group's row lock, so
-   of two requests at once the second gets `409 already_filed`) keeps its result, the losses and interest it
+   /api/groups/:id/corporate-tax/filed { start, filed_on, reference?, revision? }`; written under the group's row lock
+   only over the group it was worked out from, so of two requests at once, or a return marked filed while the group's
+   dates or members change, the second gets `409 group_changed`, test
+   `a_return_marked_filed_while_the_dates_change_is_refused`; with the report's `revision`, also once its figures
+   changed since the screen, test `a_tax_group_changes_only_from_the_version_shown`) keeps its result, the losses and interest it
    carried forward, the members' pre-grouping balances and its lines; it shows as filed from then on, and later periods
    replay from the latest filed one (the revenue of every filed period counts for the relief test). Without one they
    replay from the group's first period, so no loss is dropped however old (`DELETE …/filed?start=` takes the mark
@@ -636,9 +639,12 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    `a_tax_groups_dates_keep_its_filed_returns`). Once the group has ended (`effective_to`) and its last return is marked
    filed, or was due, by the day the error was found, no group return is left to correct an error in: it is disclosed
    whatever its amount (`route: required`, Executive Regulation of the Tax Procedures Law Art. 10(1)(b)(2); test
-   `an_ended_tax_groups_error_needs_a_disclosure`). The preview answers a `revision` (its rows and everything worked
-   out from them and the group's returns); sent with the record, a disclosure that no longer works out so is refused
-   with `409 changed` (test `a_group_disclosure_is_recorded_as_previewed`). Changing only R&D credit carried forward is
+   `an_ended_tax_groups_error_needs_a_disclosure`). The preview answers a `revision` (the group as stored and the whole
+   preview: figures, route, penalty, R&D credit used by later returns); sent with the record, a disclosure that no
+   longer works out so, or a group that changed since (ended meanwhile), is refused with `409 group_changed` (tests
+   `a_group_disclosure_is_recorded_as_previewed`, `an_ended_tax_groups_error_needs_a_disclosure`). Every change of the
+   group (`PUT /api/groups/:id`, its Tax Group, a filed mark taken back) takes the group's `revision` the same way
+   ([API.md](API.md#revisions)). Changing only R&D credit carried forward is
    a change to record. Like the group return,
    a disclosure books nothing: book its tax and
    penalty in the Parent's books. Test `a_group_return_is_corrected_by_a_voluntary_disclosure`: 2025 filed on 1,200,000
@@ -846,11 +852,11 @@ predates MD229.
 | GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file, sealed like every return file ([TAX-FILING.md](TAX-FILING.md#return-files)) |
 | GET | `/api/companies/:cid/filings/ct/:start/local-file?format=csv\|xlsx\|pdf` | read | the local file's transactions (MD97 Art. 2(2)-(3)), sealed |
 | GET | `/api/companies/:cid/filings/ct/:start/qfzp-evidence?format=csv\|xlsx\|pdf` | read (tax, sales, purchases) | a Designated Zone distributor's evidence, sealed |
-| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED } }`; PUT `409 tax_group_filed` when the dates leave out a return marked filed; DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
+| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED }, revision? }`; PUT `409 tax_group_filed` when the dates leave out a return marked filed, `409 group_changed` with the group's `revision` once it changed since; DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
 | GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[] }` or the file |
-| POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future); DELETE `?start=` → 204 (409 `disclosed`) |
-| POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference, revision? }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount }, rd_overused: { period_start, amount }[], revision }`; with the preview's `revision` the record is refused (`409 changed`) when it no longer works out so; a row's `company` must be a member the return was filed with; `preview=true` records nothing and needs no reference or date (a valid `submitted_on` dates the penalty, else today) |
+| POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference?, revision? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future; 409 `group_changed` when the group changed while it was worked out, or with the report's `revision` once the group or its figures changed since); DELETE `?start=&revision=` → 204 (409 `disclosed`, `group_changed`) |
+| POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference, revision? }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount }, rd_overused: { period_start, amount }[], revision }`; with the preview's `revision` the record is refused (`409 group_changed`) when the group changed or it no longer works out so (route and R&D credit used by later returns included); a row's `company` must be a member the return was filed with; `preview=true` records nothing and needs no reference or date (a valid `submitted_on` dates the penalty, else today) |
 | GET / PUT | `/api/groups/:id/loss-transfers` | owner of both companies, session | GET `?start=` → `{ period_start, transfers: { from, to, amount, ownership }[] }`; PUT `{ from, to, period_start, amount, ownership, confirmed }` (amount 0 takes it back) → the same |
 
 ```ts

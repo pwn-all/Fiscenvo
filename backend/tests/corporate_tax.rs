@@ -1111,6 +1111,40 @@ async fn disclose(b: &mut Browser, base: &str, ct: &str, amount: &str, on: &str)
     .await
 }
 
+/// An approved disclosure is submitted with the figures approved, or approved again (Tax Procedures Law Art. 10): 2026
+/// filed on 300,000 (no tax); A adds 200,000, approved at 11,250 more; B adds 100,000 and is submitted first, so A now
+/// works out from 400,000 at 18,000 more. A's approval does not cover that: its submission is refused, with the screen's
+/// revision or without one, until it is approved again at 18,000.
+#[tokio::test]
+async fn an_approved_disclosure_is_submitted_as_approved() {
+    let Some(mut ceo) = owner("ct-vd-bound").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Trading LLC", calendar).await;
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-03-15", "1010", "4000", "300000"))).await;
+    let ct26 = format!("{base}/filings/ct/2026-01-01");
+    file(&mut ceo, &ct26, "2026-12-01").await;
+    let body = json!({ "rows": [{ "box": "taxable_income", "amount": "200000" }], "reason": "Sales left out",
+                       "aware_on": "2026-12-02" });
+    let a = ceo.ok("POST", &format!("{ct26}/disclosures"), Some(body)).await;
+    let path = format!("{base}/disclosures/{}", a["id"].as_str().unwrap());
+    let approved = ceo.ok("POST", &format!("{path}/approve"), Some(json!({ "revision": a["revision"] }))).await;
+    assert_eq!(
+        (approved["difference"].as_str(), approved["changed_since_approval"].as_bool()),
+        (Some("11250.00"), Some(false))
+    );
+    disclose(&mut ceo, &base, &ct26, "100000", "2026-12-03").await;
+    let now = ceo.ok("GET", &path, None).await;
+    assert_eq!((now["difference"].as_str(), now["changed_since_approval"].as_bool()), (Some("18000.00"), Some(true)));
+    let submit = |revision: &Value| json!({ "reference": "VD-A", "submitted_on": "2026-12-04", "revision": revision });
+    for revision in [&approved["revision"], &now["revision"], &Value::Null] {
+        let (status, err) = ceo.call("POST", &format!("{path}/submit"), Some(submit(revision))).await;
+        assert_eq!((status.as_u16(), err["error"].as_str()), (409, Some("disclosure_changed")), "{err}");
+    }
+    let again = ceo.ok("POST", &format!("{path}/approve"), Some(json!({ "revision": now["revision"] }))).await;
+    let sent = ceo.ok("POST", &format!("{path}/submit"), Some(submit(&again["revision"]))).await;
+    assert_eq!((sent["status"].as_str(), sent["difference"].as_str()), (Some("submitted"), Some("18000.00")));
+}
+
 /// A Corporate Tax disclosure works its period's loss relief out again (Art. 37-39) and the corrected loss reaches
 /// later periods: 2026, filed on 500,000, corrected by -1,300,000, ends in a loss of 800,000, which 2027 uses within
 /// 75% of its 1,000,000; 2027, filed so, corrected by +400,000, uses up the loss; 2026 corrected again by +300,000

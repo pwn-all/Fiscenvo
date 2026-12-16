@@ -3548,58 +3548,116 @@ async fn the_emaratax_template_is_filled_from_the_approved_return() {
     assert_eq!((status, err["fields"]["file"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
 }
 
-/// A screen showing an older version never replaces a newer one: a return's form saved or approved from it, or a
-/// disclosure submitted from it after another member changed and approved it again, is refused (`409`); the FTA
-/// account tells two disclosures of one period apart by their references; a VAT report ending before it starts is
-/// refused, not shown empty.
+/// Every change of a tax document names the version its screen showed (`revision`: the version stored and the figures
+/// shown) and is refused (`409`) once either moved on, whatever the path: a return never saved opened on two screens, a
+/// save, a checklist item, a review request, an approval, a reopening, a submission or a filing from an older screen,
+/// an approval of figures the books changed since; a disclosure saved, approved or submitted from a screen another
+/// member changed and approved since, or one whose figures another disclosure of the return moved after approval (it
+/// is approved again first). Without a revision (an API script) a change acts on what is stored. The FTA account tells
+/// two disclosures of one period apart by their references; a VAT report ending before it starts is refused.
 #[tokio::test]
 async fn stale_screens_are_refused() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
     sell(&mut b, &base, "2026-02-10", None, "1000000").await;
     let path = format!("{base}/filings/vat/2026-01-01");
-    // A and B open the saved return; B saves a reduction, A's form from before is refused and B's stays.
-    let opened = b.ok("PUT", &path, Some(json!({ "notes": "Prepared" }))).await["updated_at"].clone();
-    assert!(opened.is_string(), "{opened}");
-    let saved = b.ok("PUT", &path, Some(json!({ "adjustments": { "1b": "-100" }, "updated_at": opened }))).await;
-    assert_ne!(saved["updated_at"], opened);
-    let stale = b.call("PUT", &path, Some(json!({ "adjustments": {}, "notes": "A", "updated_at": opened }))).await;
-    assert_eq!(code(stale), (StatusCode::CONFLICT, Some("filing_changed".into())));
-    assert_eq!(b.ok("GET", &path, None).await["adjustments"]["1b"], "-100.00");
-    // An approval names the version reviewed: each confirmation is a new one.
-    for item in fiscenvo::filings::VAT_CHECKLIST {
-        b.ok("POST", &format!("{path}/confirm"), Some(json!({ "item": item }))).await;
+    let rev = |v: &Value| v["revision"].as_str().unwrap().to_string();
+    let changed = |r: (StatusCode, Value)| code(r) == (StatusCode::CONFLICT, Some("filing_changed".into()));
+    // A and B open the return before anything was saved: its version is "new", sent back as such.
+    let a = rev(&b.ok("GET", &path, None).await);
+    assert!(a.starts_with("new."), "{a}");
+    let saved = b.ok("PUT", &path, Some(json!({ "adjustments": { "1b": "-100" }, "revision": a }))).await;
+    // Every change from A's first screen is refused, and B's reduction stays.
+    let item = fiscenvo::filings::VAT_CHECKLIST[0];
+    for (action, body) in [
+        ("", json!({ "adjustments": {}, "notes": "A" })),
+        ("/confirm", json!({ "item": item })),
+        ("/request-review", json!({})),
+        ("/approve", json!({})),
+        ("/reopen", json!({})),
+    ] {
+        let mut body = body;
+        body["revision"] = json!(a);
+        let method = if action.is_empty() { "PUT" } else { "POST" };
+        assert!(changed(b.call(method, &format!("{path}{action}"), Some(body)).await), "{action}");
     }
-    let old = json!({ "updated_at": saved["updated_at"] });
-    assert_eq!(code(b.call("POST", &format!("{path}/approve"), Some(old)).await).1.as_deref(), Some("filing_changed"));
-    let now = json!({ "updated_at": b.ok("GET", &path, None).await["updated_at"] });
-    assert_eq!(b.ok("POST", &format!("{path}/approve"), Some(now)).await["status"], "approved");
-    b.ok("POST", &format!("{path}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": "2026-04-20" }))).await;
+    assert_eq!(b.ok("GET", &path, None).await["adjustments"]["1b"], "-100.00");
+    let bad = b.call("PUT", &path, Some(json!({ "notes": "A", "revision": "yesterday" }))).await;
+    assert!(changed(bad));
+    // Each confirmation is a new version, confirmed from the screen the last one returned.
+    let mut shown = saved;
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        let body = json!({ "item": item, "revision": rev(&shown) });
+        shown = b.ok("POST", &format!("{path}/confirm"), Some(body)).await;
+    }
+    // An invoice issued in the period after the screen was shown: the stored return is the same, its figures are not;
+    // approving them unseen is refused, the figures shown again are approved.
+    sell(&mut b, &base, "2026-03-10", None, "1000").await;
+    let approve = format!("{path}/approve");
+    assert!(changed(b.call("POST", &approve, Some(json!({ "revision": rev(&shown) }))).await));
+    let fresh = b.ok("GET", &path, None).await;
+    let stored = |r: &str| r.split_once('.').unwrap().0.to_string();
+    assert_eq!((stored(&rev(&fresh)), rev(&fresh) == rev(&shown)), (stored(&rev(&shown)), false));
+    let approved = b.ok("POST", &approve, Some(json!({ "revision": rev(&fresh) }))).await;
+    assert_eq!(approved["vat"]["payable"], fresh["vat"]["payable"]);
+    // A's screen shows that approval; B reopens the return and approves it again. A's submission, filing or reopening
+    // of the approval it shows is refused: it is not the one in force.
+    let reopened = b.ok("POST", &format!("{path}/reopen"), Some(json!({ "revision": rev(&approved) }))).await;
+    let again = b.ok("POST", &approve, Some(json!({ "revision": rev(&reopened) }))).await;
+    let filed = json!({ "reference": "FTA-1", "filed_at": "2026-04-20" });
+    for (action, body) in [("/mark-filed", filed.clone()), ("/submit", json!({})), ("/reopen", json!({}))] {
+        let mut body = body;
+        body["revision"] = json!(rev(&approved));
+        assert!(changed(b.call("POST", &format!("{path}{action}"), Some(body)).await), "{action}");
+    }
+    // From the screen showing the approval in force it is filed.
+    let mut body = filed;
+    body["revision"] = json!(rev(&again));
+    assert_eq!(b.ok("POST", &format!("{path}/mark-filed"), Some(body)).await["status"], "filed");
 
-    // A approves AED 5,000; B changes it to 10,000 and approves it again; A's submission names what A saw.
+    // Disclosures: A's screen of a draft of AED 5,000; B changes it to 10,000 and approves it. A's save, approval or
+    // submission is refused.
     let list = format!("{base}/filings/vat/2026-01-01/disclosures");
-    let body = |vat: &str| {
+    let body = |vat: &str, revision: Option<&String>| {
         json!({ "rows": [{ "box": "1b", "amount": "100000", "vat": vat }], "reason": "Invoices left out",
-                "aware_on": "2026-08-03", "book_to": "7900" })
+                "aware_on": "2026-08-03", "book_to": "7900", "revision": revision })
     };
-    let vid = id(&b.ok("POST", &list, Some(body("5000"))).await);
+    let made = b.ok("POST", &list, Some(body("5000", None))).await;
+    let vid = id(&made);
+    let vd = format!("{base}/disclosures/{vid}");
     // Another draft found the same day: one deadline notice for both (two would be one bell item twice).
-    let other = id(&b.ok("POST", &list, Some(body("1"))).await);
+    let other = id(&b.ok("POST", &list, Some(body("1", None))).await);
     let notices = b.ok("GET", &format!("{base}/filings"), None).await["notices"].clone();
     let due = notices.as_array().unwrap().iter().filter(|n| n["code"] == "disclosure_due").count();
     assert_eq!(due, 1, "{notices}");
     b.ok("DELETE", &format!("{base}/disclosures/{other}"), None).await;
-    let seen = b.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await["approved"]["at"].clone();
-    b.ok("PUT", &format!("{base}/disclosures/{vid}"), Some(body("10000"))).await;
-    let again = b.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await["approved"]["at"].clone();
-    let submit = |at: &Value, reference: &str| json!({ "reference": reference, "submitted_on": "2026-08-20", "approved_at": at });
-    let stale = b.call("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit(&seen, "VD-1"))).await;
-    assert_eq!(code(stale), (StatusCode::CONFLICT, Some("disclosure_changed".into())));
-    let vd = b.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit(&again, "VD-1"))).await;
-    assert_eq!((vd["status"].as_str(), vd["difference"].as_str()), (Some("submitted"), Some("10000.00")));
-    // A second disclosure of the period, as much and due the same day: told apart by its reference.
-    let second = id(&b.ok("POST", &list, Some(body("10000"))).await);
-    let at = b.ok("POST", &format!("{base}/disclosures/{second}/approve"), None).await["approved"]["at"].clone();
-    b.ok("POST", &format!("{base}/disclosures/{second}/submit"), Some(submit(&at, "VD-2"))).await;
+    let theirs = b.ok("PUT", &vd, Some(body("10000", Some(&rev(&made))))).await;
+    let ok = b.ok("POST", &format!("{vd}/approve"), Some(json!({ "revision": rev(&theirs) }))).await;
+    let submit = |reference: &str, on: &str, revision: Option<String>| json!({ "reference": reference, "submitted_on": on, "revision": revision });
+    let vchanged = |r: (StatusCode, Value)| code(r) == (StatusCode::CONFLICT, Some("disclosure_changed".into()));
+    for (method, action, body) in [
+        ("PUT", "", body("5000", Some(&rev(&made)))),
+        ("POST", "/approve", json!({ "revision": rev(&made) })),
+        ("POST", "/submit", submit("VD-1", "2026-08-21", Some(rev(&made)))),
+    ] {
+        assert!(vchanged(b.call(method, &format!("{vd}{action}"), Some(body)).await), "{action}");
+    }
+    assert_eq!(b.ok("GET", &vd, None).await["after"]["payable"], ok["after"]["payable"]);
+    // A second disclosure of the return, submitted first, moves the first one's figures (it starts from it): the
+    // approval no longer covers them, with or without a revision, until it is approved again.
+    let second = id(&b.ok("POST", &list, Some(body("10000", None))).await);
+    b.ok("POST", &format!("{base}/disclosures/{second}/approve"), None).await;
+    b.ok("POST", &format!("{base}/disclosures/{second}/submit"), Some(submit("VD-2", "2026-08-20", None))).await;
+    let now = b.ok("GET", &vd, None).await;
+    assert_eq!((now["status"].as_str(), now["changed_since_approval"].as_bool()), (Some("approved"), Some(true)));
+    assert_ne!(now["before"]["payable"], ok["before"]["payable"]);
+    for revision in [Some(rev(&ok)), Some(rev(&now)), None] {
+        assert!(vchanged(b.call("POST", &format!("{vd}/submit"), Some(submit("VD-1", "2026-08-21", revision))).await));
+    }
+    let again = b.ok("POST", &format!("{vd}/approve"), Some(json!({ "revision": rev(&now) }))).await;
+    assert_eq!(again["changed_since_approval"], false);
+    let sent = b.ok("POST", &format!("{vd}/submit"), Some(submit("VD-1", "2026-08-21", Some(rev(&again))))).await;
+    assert_eq!((sent["status"].as_str(), sent["difference"].as_str()), (Some("submitted"), Some("10000.00")));
+    // Two disclosures of the period, as much and due the same day: told apart by their references.
     let account = b.ok("GET", &format!("{base}/tax-account"), None).await;
     let reference = |d: &str| {
         let o = account["obligations"].as_array().unwrap().iter().find(|o| o["disclosure_id"] == d).unwrap();
@@ -3648,8 +3706,33 @@ async fn an_assessment_received_after_the_submission() {
         let bad = b.call("POST", &format!("{vd}/assessment"), Some(json!({ "assessment_on": day }))).await;
         assert_eq!(refused(bad, "assessment_on").1.as_deref(), Some(field), "{day}");
     }
-    // Received 10 June: two months or part from 29 April at 4% more, 800, booked today.
-    let done = b.ok("POST", &format!("{vd}/assessment"), Some(json!({ "assessment_on": "2026-06-10" }))).await;
+    // Received 10 June: two months or part from 29 April at 4% more, 800, booked today. Two members record it at once,
+    // 10 June and 10 July, both having read it without one: the first is kept, the second is refused (it would replace
+    // a final penalty).
+    let assess = format!("{vd}/assessment");
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    sqlx::query("SELECT 1 FROM disclosures WHERE id = $1::uuid FOR UPDATE")
+        .bind(&vid)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (mut x, mut y, db_ref) = (b.clone(), b.clone(), &db);
+    let (done, second, _) = tokio::join!(
+        x.call("POST", &assess, Some(json!({ "assessment_on": "2026-06-10" }))),
+        async {
+            common::wait_behind(db_ref, holder, 1).await;
+            y.call("POST", &assess, Some(json!({ "assessment_on": "2026-07-10" }))).await
+        },
+        async move {
+            common::wait_behind(db_ref, holder, 2).await;
+            hold.rollback().await.unwrap();
+        }
+    );
+    assert_eq!(done.0, StatusCode::OK, "{}", done.1);
+    assert_eq!(code(second), (StatusCode::CONFLICT, Some("disclosure_changed".into())));
+    let done = done.1;
     let p = &done["penalty"];
     assert_eq!(
         (p["months"].as_u64(), p["amount"].as_str(), p["provisional"].as_bool()),

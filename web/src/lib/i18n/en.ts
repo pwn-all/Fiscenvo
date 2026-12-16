@@ -650,7 +650,7 @@ export const en = {
 	'err.period_locked': 'This date is in a closed period: its VAT return is filed or the books are closed up to it.',
 	'err.invoice_changed': 'This invoice was changed meanwhile. Reload it and try again.',
 	'err.exchange_rate_mismatch': 'A credit note can only be applied to an invoice with the same exchange rate.',
-	'err.filing_changed': 'This return was changed meanwhile. Reload it and try again.',
+	'err.filing_changed': 'This return or its figures changed meanwhile: it is shown as it is now. Review it and try again.',
 	'v.unsupported_for_provider': 'The selected AI provider can’t read this file type. Upload an image instead.',
 	'v.file_too_large': 'The file is larger than 5 MB',
 	'v.invalid_file': 'Use a PNG, JPEG, WebP or PDF file',

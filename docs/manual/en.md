@@ -1794,8 +1794,14 @@ Fiscenvo checks the period's data and lists what it finds:
    300 sales documents and 300 purchases: those the data checks flagged first, then the largest. The review says so
    ("The AI saw 300 of 812 purchases… AED 48,211.75 of documents were not shown to it"); the return's figures and
    data checks always use every document.
-4. **Approve** (owner or admin). Every checklist item must be confirmed first. Approval freezes a
-   snapshot of the figures and records who approved and when.
+4. **Approve** (owner or admin). Every checklist item must be confirmed first. Changes not saved yet are saved
+   before you are asked, so the figures you approve are on screen. Approval freezes a snapshot of those figures and
+   records who approved and when.
+
+Each change names the return as your screen shows it. If another member saved, approved or reopened it meanwhile,
+or the figures changed since your screen showed them (an invoice issued in the period), your change is not made:
+the return is shown as it is now, with a message, so you check it and try again. The same holds for **Submit** and
+**Mark filed**: the approval your screen shows is the one filed.
 
 If data changes after approval, the return shows "Figures changed after approval. Reopen and approve
 again before filing." An owner or admin chooses **Reopen**, and the return goes back to **Open**.
@@ -2030,13 +2036,15 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
    5% to 40% by the years since the due date, or 50% and 4% a month after an audit notice. The 4% a month runs to
    the day the FTA's tax assessment was received: enter it under **Tax assessment received on**; until then the
    penalty is marked *Estimate*.
-4. An owner or admin approves it (after a confirmation; changes not saved yet are saved first), you file it on
+4. An owner or admin approves it (changes not saved yet are saved first, then a confirmation), you file it on
    EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then choose **Record as submitted** with the
    EmaraTax reference and the day it was submitted, which shows the penalty for that day before you confirm (an
    earlier day may fall under the earlier rule; a disclosure changed after approval is saved and approved again
-   first; one another member changed and approved again meanwhile is shown again to review instead). It is final from then on: its tax is due
-   20 business days later and appears in the FTA account under its reference, the penalty is booked on 7370 Tax
-   penalties, and a later return cannot correct the same box again. An estimated penalty can still take the
+   first; one another member changed, approved again or assessed meanwhile is shown again to review instead). When
+   another disclosure of the same return is submitted first, the approved one starts from its figures: it says "The
+   figures changed since this disclosure was approved" and is approved again before it is recorded. It is final from
+   then on: its tax is due 20 business days later and appears in the FTA account under its reference, the penalty is
+   booked on 7370 Tax penalties, and a later return cannot correct the same box again. An estimated penalty can still take the
    assessment's day once it arrives (**Record the assessment**): the rest of the penalty is booked that day.
 
 A Corporate Tax disclosure that leaves less of a Tax Loss transferred to another company of the group names that
@@ -2243,8 +2251,10 @@ What the computation includes:
   it. A Tax Group with years marked filed cannot be removed, nor its dates changed to leave such a year out: take the
   filed marks back first (a year with a disclosure stays filed). Once the group has ended and its last year is filed,
   any error is disclosed, whatever its amount. If the figures change between **Work it out** and **Record as
-  submitted** (another disclosure recorded meanwhile, a changed amount or day), the disclosure is worked out again
-  and shown to check before you record it. If a member's own
+  submitted** (another disclosure recorded meanwhile, the group's dates or members changed, a changed amount or
+  day), the disclosure is worked out again and shown to check before you record it. **Mark as filed**, a filed mark
+  taken back and a change of the group's setup are made only on the group as your screen shows it: changed meanwhile
+  (in another tab, or the books moved the year's figures), the group and the year are shown again to check first. If a member's own
   return from before it joined is corrected by a disclosure, the group page says what it now brings in: update its
   pre-grouping losses in the group's setup. **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
   common ownership, both returns open, at most what the first has left after its own use): both returns show it,

@@ -652,7 +652,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.period_locked': 'هذا التاريخ يقع ضمن فترة مغلقة: أي أن الإقرار الضريبي الخاص بضريبة القيمة المضافة قد تم تقديمه أو أن الدفاتر قد أُغلقت حتى هذا التاريخ.',
 	'err.invoice_changed': 'تم تغيير هذه الفاتورة في الأثناء. أعد تحميلها وحاول مجددًا.',
 	'err.exchange_rate_mismatch': 'لا يمكن تطبيق إشعار دائن إلا على فاتورة بسعر الصرف نفسه.',
-	'err.filing_changed': 'تم تغيير هذا الإقرار في الأثناء. أعد تحميله وحاول مجددًا.',
+	'err.filing_changed': 'This return or its figures changed meanwhile: it is shown as it is now. Review it and try again.',
 	'v.unsupported_for_provider': 'لا يستطيع مزوّد الذكاء الاصطناعي المحدد قراءة هذا النوع من الملفات. ارفع صورة بدلًا منه.',
 	'v.file_too_large': 'حجم الملف أكبر من 5 ميغابايت',
 	'v.invalid_file': 'استخدم ملف PNG أو JPEG أو WebP أو PDF',

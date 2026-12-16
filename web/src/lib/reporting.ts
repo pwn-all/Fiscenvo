@@ -45,6 +45,8 @@ export type Group = {
 	companies: string[];
 	year_end_month: number;
 	tax_group?: TaxGroupDef | null;
+	/** The version stored: sent back with a change (`409 group_changed` once the group changed). */
+	revision: string;
 };
 export type Cells = { amounts: string[]; elimination: string; total: string };
 export type GroupSectionKey = PlGroup | 'assets' | 'liabilities' | 'equity' | 'accounts';

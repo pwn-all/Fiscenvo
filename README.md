@@ -693,6 +693,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Signed return files**: every return file, audit trail export and FAF seal also carries an Ed25519 signature that anyone checks offline with the installation's public key (`fiscenvo verify-seal`); a filing plugin's "filed" waits for an owner's confirmation, and the AI tax review says how many documents it saw ([details](docs/TAX-FILING.md#return-files)).
 - A purchase whose supplier and document number are already recorded is refused unless confirmed, and an
   edit of an expense, customer or item that someone else changed meanwhile is refused instead of overwriting it.
+  Tax returns, voluntary disclosures and Tax Groups go further: a save, approval, submission or filing is refused
+  once the document or the figures on screen changed since, so nothing is approved or filed unseen ([details](docs/API.md#revisions)).
 - Passwords of at least 12 characters; common and sequential ones are refused, and none of the last five can be reused.
 
 **Experience**

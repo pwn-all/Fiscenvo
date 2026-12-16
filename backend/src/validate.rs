@@ -97,6 +97,33 @@ pub fn version(s: &Option<String>) -> AppResult<Option<time::OffsetDateTime>> {
         .transpose()
 }
 
+/// What a screen showed of a tax document (a return, a disclosure, a Tax Group; docs/API.md "Revisions"):
+/// `<stored>.<digest>`, the version stored and a digest of the figures worked out from it, keyed with `key` (the
+/// company's) so that it tells nothing of figures the member is not shown.
+pub fn revision(key: &[u8], stored: &str, shown: &Value) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key");
+    mac.update(shown.to_string().as_bytes());
+    format!("{stored}.{}", crate::crypto::hex(&mac.finalize().into_bytes()[..16]))
+}
+
+/// `409 code` when `sent`, the revision a screen showed (left out: not checked), is not of `stored` or, given `shown`,
+/// not of those figures: a save from it would undo a change made since, an approval or a filing would cover figures
+/// nobody saw.
+pub fn unchanged(
+    sent: Option<&str>,
+    (key, stored, shown): (&[u8], &str, Option<&Value>),
+    code: &'static str,
+    message: &str,
+) -> AppResult<()> {
+    let Some(sent) = sent else { return Ok(()) };
+    let same = match shown {
+        Some(shown) => crate::crypto::ct_eq(sent.as_bytes(), revision(key, stored, shown).as_bytes()),
+        None => sent.split_once('.').map_or(sent, |(s, _)| s) == stored,
+    };
+    if same { Ok(()) } else { Err(AppError::conflict(code, message.to_string())) }
+}
+
 /// A code of one of the PINT AE code lists (`codelists`): the Schematron refuses any other (ibr-cl-*).
 pub fn listed(list: &str, code: &str) -> bool {
     !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphanumeric()) && list.contains(&format!(" {code} "))
@@ -405,6 +432,22 @@ mod tests {
         assert!(parse_date("2028-02-29").is_some());
         assert!(parse_date("9999-12-31").is_none() && parse_date("0001-01-01").is_none());
         assert!(parse_date("1900-01-01").is_some() && parse_date("2199-12-31").is_some());
+    }
+
+    #[test]
+    fn a_revision_names_the_version_and_its_figures() {
+        let (key, figures, other) =
+            ([7u8; 32], serde_json::json!({ "payable": "100.00" }), serde_json::json!({ "payable": "100.01" }));
+        let r = revision(&key, "new", &figures);
+        let check = |sent: Option<&str>, stored: &str, shown| unchanged(sent, (&key, stored, shown), "x_changed", "m");
+        assert!(r.starts_with("new.") && r.len() == 36, "{r}");
+        assert!(check(Some(&r), "new", Some(&figures)).is_ok() && check(Some(&r), "new", None).is_ok());
+        assert!(check(None, "17", Some(&figures)).is_ok(), "left out: not checked");
+        // Another version stored, other figures, another key, or no figures at all: refused.
+        assert!(check(Some(&r), "17", None).is_err());
+        assert!(check(Some(&r), "new", Some(&other)).is_err());
+        assert!(unchanged(Some(&r), (&[8u8; 32], "new", Some(&figures)), "x_changed", "m").is_err());
+        assert!(check(Some("new"), "new", Some(&figures)).is_err() && check(Some(""), "new", None).is_err());
     }
 
     #[test]

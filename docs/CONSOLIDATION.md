@@ -109,11 +109,14 @@ Account-level routes (no company in the path).
 
 A group can also be a Corporate Tax **Tax Group** (`tax_group`, set with `PUT /api/groups/:id/tax-group`
 by an owner of every member; see [CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)). Editing the group
-keeps it, and a change of members must leave it valid (else 422 on `companies.<i>` / `tax_group.*`).
+keeps it, and a change of members must leave it valid (else 422 on `companies.<i>` / `tax_group.*`). A group
+carries `revision`, the version stored: `PUT` with it is refused (`409 group_changed`) once the group changed since
+(a Tax Group return marked filed in another tab); without it, only one changed while the request ran is
+([API.md](API.md#revisions)).
 
 ```ts
-type GroupIn = { name: string; companies: string[]; year_end_month?: number }; // 2–20 companies
-type Group = GroupIn & { id: string; year_end_month: number; tax_group: TaxGroup | null };
+type GroupIn = { name: string; companies: string[]; year_end_month?: number; revision?: string }; // 2–20 companies
+type Group = GroupIn & { id: string; year_end_month: number; tax_group: TaxGroup | null; revision: string };
 type Cells = { amounts: string[]; elimination: string; total: string }; // amounts per member column
 type GroupReport = {
   group: Group; kind: 'pl' | 'bs' | 'tb'; basis: 'accrual' | 'cash';

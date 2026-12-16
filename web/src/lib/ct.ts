@@ -239,6 +239,8 @@ export function memberRow(m: Pick<TaxGroupMember, 'accounting_income' | 'elimina
 export type TaxGroupReport = {
 	group: { id: string; name: string; companies: string[]; year_end_month: number; tax_group?: TaxGroupDef | null };
 	period: { start: string; end: string; due: string };
+	/** The group's version with this period's figures: marking it filed sends it back (`409 group_changed`). */
+	revision: string;
 	periods: { start: string; end: string; filed?: boolean }[];
 	/** The period's group return was marked filed: its figures as computed then. */
 	filed?: { filed_on: string; reference?: string | null } | null;
@@ -275,7 +277,7 @@ export type GroupDisclosureView = {
 	reason: string;
 	aware_on: string;
 	submitted_on?: string | null;
-	/** A preview's: sent back when recording, refused (`409 changed`) once the disclosure works out otherwise. */
+	/** A preview's: sent back when recording, refused (`409 group_changed`) once the group or the disclosure works out otherwise. */
 	revision?: string;
 	reference?: string | null;
 	deadline: string;

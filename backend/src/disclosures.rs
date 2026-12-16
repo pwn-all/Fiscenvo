@@ -36,14 +36,14 @@ use crate::error::{AppError, AppResult};
 use crate::filings::{self, Correction};
 use crate::ledger::{self, PostLine, Posting};
 use crate::registry::Rotated;
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Errors, Input, InputOr};
 use crate::{AppState, rfc3339};
 
 pub const ROTATED: &[Rotated] = &[Rotated {
     column: "disclosures.data",
     aad: "disclosures",
     select: "SELECT id, data FROM disclosures WHERE company_id = $1",
-    update: "UPDATE disclosures SET data = $2, updated_at = now() WHERE id = $1",
+    update: "UPDATE disclosures SET data = $2, updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1",
 }];
 
 /// Above this tax difference for one return, a disclosure is required (Art. 10(1)); `filings::CORRECTION_LIMIT` too.
@@ -86,6 +86,8 @@ pub struct Data {
     pub book_to: Option<String>,
     pub approved_by: Option<String>,
     pub approved_at: Option<String>,
+    /// The figures approved (`reviewed`), as a digest: submitted only while they are still those (`submit`).
+    pub approved_figures: Option<String>,
     pub submitted_by: Option<String>,
     /// The FTA's reference of the submission.
     pub reference: Option<String>,
@@ -102,6 +104,8 @@ pub struct Stored {
     pub submitted_on: Option<Date>,
     pub data: Data,
     pub created_at: OffsetDateTime,
+    /// The version stored: a change is written only over it (`save`).
+    pub updated_at: OffsetDateTime,
 }
 
 fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
@@ -115,10 +119,11 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
         submitted_on: r.get("submitted_on"),
         data: open_doc(&ctx.dek, "disclosures", id, r.get::<Vec<u8>, _>("data").as_slice())?,
         created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
     })
 }
 
-const COLUMNS: &str = "id, kind, period_start, status, aware_on, submitted_on, data, created_at";
+const COLUMNS: &str = "id, kind, period_start, status, aware_on, submitted_on, data, created_at, updated_at";
 
 /// The company's disclosures, oldest first.
 pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
@@ -556,7 +561,7 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored, on: Option<Date>) 
         .obligations
         .into_iter()
         .find(|o| o.disclosure_id == Some(d.id));
-    Ok(json!({
+    let mut out = json!({
         "id": d.id, "kind": d.kind, "period_start": d.period_start.to_string(), "period_end": end.to_string(),
         "return_due": due.to_string(), "status": d.status, "aware_on": d.aware_on.to_string(),
         "deadline": filings::business_days_after(&h, d.aware_on, 20).to_string(),
@@ -572,7 +577,38 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored, on: Option<Date>) 
         "outstanding": paid.as_ref().map(|o| o.outstanding), "paid": paid.as_ref().is_some_and(|o| o.state == "paid"),
         "rd_overused": rd_overused,
         "transfers_reduced": transfers_reduced(&before, &after),
-    }))
+    });
+    // The version shown, with the figures it shows: a change sent back with it is refused once either changed.
+    let shown = reviewed(&out);
+    out["revision"] = json!(v::revision(ctx.dek.as_slice(), &stored(d), &shown));
+    let approved = d.data.approved_figures.as_deref();
+    out["changed_since_approval"] = json!(d.status == "approved" && approved != Some(&approval(&shown)));
+    Ok(out)
+}
+
+/// What an approval covers of a disclosure as `to_json` shows it: the figures before and after, the difference and how
+/// the law routes it, and what it takes from later returns and other companies. The penalty is the submission day's.
+fn reviewed(view: &Value) -> Value {
+    let keys = ["before", "after", "difference", "route", "rd_overused", "transfers_reduced"];
+    json!(keys.map(|k| &view[k]))
+}
+
+/// The digest an approval of `shown` (`reviewed`) keeps, sealed with the disclosure (not keyed: a new company key keeps
+/// the approvals).
+fn approval(shown: &Value) -> String {
+    crate::crypto::hex(&crate::crypto::sha256(shown.to_string().as_bytes()))
+}
+
+/// The version of `d` stored.
+fn stored(d: &Stored) -> String {
+    (d.updated_at.unix_timestamp_nanos() / 1000).to_string()
+}
+
+/// `409 disclosure_changed` when `sent`, the revision a screen showed (left out: not checked), is not of `d` as stored
+/// or, given `shown`, of those figures (`v::unchanged`).
+fn unchanged(ctx: &CompanyCtx, d: &Stored, sent: &Option<String>, shown: Option<&Value>) -> AppResult<()> {
+    let message = "This disclosure was changed meanwhile, or its figures did: review it again";
+    v::unchanged(sent.as_deref(), (ctx.dek.as_slice(), &stored(d), shown), "disclosure_changed", message)
 }
 
 /// Later filed Corporate Tax returns that used R&D credit that the return starting `start`, corrected to `after`, no
@@ -737,6 +773,8 @@ struct DisclosureIn {
     assessment_on: Option<String>,
     notes: Option<String>,
     book_to: Option<String>,
+    /// The `revision` the form was read at; left out: whatever is stored now.
+    revision: Option<String>,
 }
 
 /// Checks a disclosure's fields for a return of `kind`: `(aware_on, data)`.
@@ -852,11 +890,13 @@ async fn create(
     Ok((StatusCode::CREATED, Json(to_json(&st, &ctx, &d, None).await?)).into_response())
 }
 
-/// Writes `d`'s status, dates and data if it is still in status `from`.
-async fn save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, d: &Stored, from: &str) -> AppResult<()> {
-    let done = sqlx::query(
-        "UPDATE disclosures SET status = $3, aware_on = $4, submitted_on = $5, data = $6, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND status = $7",
+/// Writes `d`'s status, dates and data only over the version it was read at, and takes the new version: of two
+/// requests that read the same version (two assessments recorded at once), the second gets `409 disclosure_changed`.
+async fn save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, d: &mut Stored) -> AppResult<()> {
+    let at = sqlx::query_scalar(
+        "UPDATE disclosures SET status = $3, aware_on = $4, submitted_on = $5, data = $6, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND updated_at = $7 RETURNING updated_at",
     )
     .bind(d.id)
     .bind(ctx.id)
@@ -864,13 +904,11 @@ async fn save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, d: &Stored, from: &
     .bind(d.aware_on)
     .bind(d.submitted_on)
     .bind(seal_doc(&ctx.dek, "disclosures", d.id, &d.data))
-    .bind(from)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if done == 0 {
-        return Err(AppError::conflict("disclosure_changed", "This disclosure was changed meanwhile; reload it"));
-    }
+    .bind(d.updated_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    d.updated_at =
+        at.ok_or_else(|| AppError::conflict("disclosure_changed", "This disclosure was changed meanwhile; reload it"))?;
     Ok(())
 }
 
@@ -886,11 +924,11 @@ async fn update(
     if d.status == "submitted" {
         return Err(AppError::conflict("submitted", "A submitted disclosure cannot change: prepare another one"));
     }
+    unchanged(&ctx, &d, &req.revision, None)?;
     let (aware, data) = checked(&st, &ctx, &d.kind, req).await?;
-    let from = d.status.clone();
     (d.aware_on, d.data, d.status) = (aware, data, "draft".into());
     let mut tx = ctx.begin(&st.db).await?;
-    save(&mut tx, &ctx, &d, &from).await?;
+    save(&mut tx, &ctx, &mut d).await?;
     ctx.audit_tx(&mut tx, "disclosure.updated", json!({ "disclosure_id": id })).await?;
     tx.commit().await?;
     Ok(Json(to_json(&st, &ctx, &d, None).await?))
@@ -921,20 +959,29 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Approves the figures the approver was shown (`revision`; left out: as they work out now) and keeps them: a draft, or
+/// an approved disclosure whose figures changed since (another disclosure of the return submitted first).
 async fn approve(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    InputOr(req): InputOr<filings::RevisionIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let mut d = load_one(&st, &ctx, id).await?;
-    if d.status != "draft" {
-        return Err(AppError::conflict("conflict", "Only a draft is approved"));
+    if d.status == "submitted" {
+        return Err(AppError::conflict("conflict", "A submitted disclosure is final"));
+    }
+    let shown = reviewed(&to_json(&st, &ctx, &d, None).await?);
+    unchanged(&ctx, &d, &req.revision, Some(&shown))?;
+    if d.status == "approved" && d.data.approved_figures.as_deref() == Some(&approval(&shown)) {
+        return Err(AppError::conflict("conflict", "It is approved as it stands"));
     }
     (d.data.approved_by, d.data.approved_at) = (Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc())));
+    d.data.approved_figures = Some(approval(&shown));
     d.status = "approved".into();
     let mut tx = ctx.begin(&st.db).await?;
-    save(&mut tx, &ctx, &d, "draft").await?;
+    save(&mut tx, &ctx, &mut d).await?;
     ctx.audit_tx(&mut tx, "disclosure.approved", json!({ "disclosure_id": id })).await?;
     tx.commit().await?;
     Ok(Json(to_json(&st, &ctx, &d, None).await?))
@@ -945,8 +992,8 @@ async fn approve(
 struct SubmitIn {
     reference: String,
     submitted_on: String,
-    /// When the version the member submitted was approved (`approved.at`); left out: whatever is approved now.
-    approved_at: Option<String>,
+    /// The `revision` the member submitted from; left out: whatever is approved now.
+    revision: Option<String>,
 }
 
 /// Records the submission on EmaraTax: final from now on, booked on its day, and in the FTA account.
@@ -974,12 +1021,18 @@ async fn submit(
     // Serialize the read of the previous submission with the write of its successor.
     let mut tx = ctx.begin_exclusive(&st.db).await?;
     // The version approved now, read under the lock every change of it waits for (`update`, `approve`: `begin`): one
-    // edited and approved again since the member's screen showed it is not submitted in its place.
+    // edited and approved again since the member's screen showed it is not submitted in its place, nor one whose
+    // figures changed since they were approved (another disclosure of the return submitted first: `base`).
     d = load_one(&st, &ctx, id).await?;
-    if d.status != "approved" || req.approved_at.is_some_and(|at| d.data.approved_at.as_ref() != Some(&at)) {
+    if d.status != "approved" {
+        return Err(AppError::conflict("disclosure_changed", "This disclosure was changed meanwhile; reload it"));
+    }
+    let shown = reviewed(&to_json(&st, &ctx, &d, None).await?);
+    unchanged(&ctx, &d, &req.revision, Some(&shown))?;
+    if d.data.approved_figures.as_deref() != Some(&approval(&shown)) {
         return Err(AppError::conflict(
             "disclosure_changed",
-            "This disclosure was changed and approved again meanwhile: review it before recording the submission",
+            "The disclosure's figures changed since it was approved: review them and approve it again",
         ));
     }
     // Each disclosure starts from the one submitted before it (`base`, by date): dated earlier, it would come first.
@@ -1026,7 +1079,7 @@ async fn submit(
     (d.status, d.submitted_on) = ("submitted".into(), Some(on));
     let h = filings::holidays(&st.db, ctx.id).await?;
     filings::ensure_uncorrected(&mut tx, &ctx, &d).await?;
-    save(&mut tx, &ctx, &d, "approved").await?;
+    save(&mut tx, &ctx, &mut d).await?;
     let mut entry = crate::tax_account::NewEntry::payment(&d.kind, Some(d.period_start), Some(d.id), difference, on);
     (entry.entry, entry.due_on, entry.origin_end) =
         ("assessed", Some(filings::business_days_after(&h, on, 20)), Some(end));
@@ -1046,6 +1099,8 @@ async fn submit(
 #[serde(default)]
 struct AssessIn {
     assessment_on: String,
+    /// The `revision` the member recorded it from; left out: whatever is stored now.
+    revision: Option<String>,
 }
 
 /// The day the FTA's tax assessment was received, after a disclosure under the rule before 14 April 2026 was submitted
@@ -1070,6 +1125,7 @@ async fn assess(
     if !d.data.audit_notified || d.data.assessment_on.is_some() {
         return Err(AppError::conflict("conflict", "Its penalty is not an estimate waiting for the assessment"));
     }
+    unchanged(&ctx, &d, &req.revision, None)?;
     let today = filings::today();
     match v::parse_date(&req.assessment_on) {
         None => return Err(AppError::field("assessment_on", "invalid_date")),
@@ -1079,7 +1135,7 @@ async fn assess(
     d.data.assessed_later_on = Some(today.to_string());
     filings::ensure_unlocked(&st.db, ctx.id, today).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    save(&mut tx, &ctx, &d, "submitted").await?;
+    save(&mut tx, &ctx, &mut d).await?;
     ctx.audit_tx(&mut tx, "disclosure.assessed", json!({ "disclosure_id": id })).await?;
     tx.commit().await?;
     Ok(Json(to_json(&st, &ctx, &d, None).await?))

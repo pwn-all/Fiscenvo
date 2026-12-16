@@ -3706,6 +3706,9 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         (Some(a), true) => a.figures.clone(),
         _ => live.clone(),
     };
+    // The version shown: a change sent back with it is refused once the return or, for an approval, its figures changed
+    // (`unchanged`).
+    let revision = v::revision(ctx.dek.as_slice(), &stored(f), &shown);
     // Salaries per emirate are payroll totals: not shown from a snapshot to a member live figures leave them out for.
     if !ctx.payroll_totals {
         for row in shown.pointer_mut("/qfzp_schedule/emirates").and_then(Value::as_array_mut).into_iter().flatten() {
@@ -3760,8 +3763,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     let mut out = json!({
         "kind": f.kind, "period_start": f.period.start.to_string(), "period_end": f.period.end.to_string(),
         "due_date": f.period.due.to_string(), "status": f.status,
-        // The version shown: a save or an approval sending it back is refused once the return changed (`unchanged`).
-        "updated_at": f.read_at.map(rfc3339),
+        "revision": revision,
         "offer_close_books": open_books.then(|| f.period.end.to_string()),
         "checklist": checklist, "checks": checks, "ref_companies":ref_companies,
         "stockpile": f.data.stockpile, "adjustments": f.data.adjustments, "corrections": f.data.corrections, "ct_errors": f.data.ct_errors,
@@ -4857,26 +4859,28 @@ struct UpdateIn {
     ct: Option<corporate_tax::PeriodInputs>,
     /// CT: the errors of earlier Tax Periods corrected here, all of them (left out: unchanged).
     ct_errors: Option<Vec<CtError>>,
-    /// The version the form was read at (`render`); left out: whatever is stored now.
-    updated_at: Option<String>,
+    /// The `revision` the form was read at (`render`); left out: whatever is stored now.
+    revision: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub struct VersionIn {
-    /// The version the approver reviewed (`render`); left out: whatever is stored now.
-    pub updated_at: Option<String>,
+pub struct RevisionIn {
+    /// The `revision` the screen showed (`render`); left out: whatever is stored now.
+    pub revision: Option<String>,
 }
 
-/// `409 filing_changed` when the return changed since the member read it at `seen`: a form sent from a stale screen
-/// would undo another member's saved inputs, an approval would cover figures nobody reviewed.
-fn unchanged(f: &Ctx, seen: Option<&str>) -> AppResult<()> {
-    match seen {
-        Some(seen) if f.read_at.map(rfc3339).as_deref() != Some(seen) => {
-            Err(AppError::conflict("filing_changed", "This return was changed meanwhile; reload it"))
-        }
-        _ => Ok(()),
-    }
+/// The stored version of `f`: its row's, `new` before the return is first saved.
+fn stored(f: &Ctx) -> String {
+    f.read_at.map_or_else(|| "new".into(), |at| (at.unix_timestamp_nanos() / 1000).to_string())
+}
+
+/// `409 filing_changed` when the return, or given `shown` the figures, changed since the screen that sent `sent` read
+/// them (`v::unchanged`): a form sent from it would undo another member's saved inputs, an approval cover figures
+/// nobody reviewed, a submission or filing finalise an approval it did not show.
+fn unchanged(ctx: &CompanyCtx, f: &Ctx, sent: &Option<String>, shown: Option<&Value>) -> AppResult<()> {
+    let message = "This return was changed meanwhile; reload it";
+    v::unchanged(sent.as_deref(), (ctx.dek.as_slice(), &stored(f), shown), "filing_changed", message)
 }
 
 async fn update(
@@ -4889,7 +4893,7 @@ async fn update(
     let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
-    unchanged(&f, req.updated_at.as_deref())?;
+    unchanged(&ctx, &f, &req.revision, None)?;
     let mut e = Errors::default();
     let max = Decimal::from(1_000_000_000_000i64);
     for (k, val) in &req.adjustments {
@@ -5143,11 +5147,13 @@ pub async fn request_review(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, kind, start)): Path<(Uuid, String, String)>,
+    InputOr(req): InputOr<RevisionIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
+    unchanged(&ctx, &f, &req.revision, None)?;
     f.status = "in_review".into();
     save(&st, &ctx, &mut f).await?;
     let link = format!("{}/c/{}/tax/{kind}/{start}", st.cfg.public_url, ctx.id);
@@ -5165,6 +5171,7 @@ struct ConfirmIn {
     item: String,
     note: Option<String>,
     confirmed: Option<bool>,
+    revision: Option<String>,
 }
 
 async fn confirm(
@@ -5177,6 +5184,7 @@ async fn confirm(
     let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
+    unchanged(&ctx, &f, &req.revision, None)?;
     let review = kind == "vat" && REVIEWED_CHECKS.iter().any(|(_, item)| *item == req.item);
     if !checklist_items(&kind).contains(&req.item.as_str()) && !review {
         return Err(AppError::field("item", "invalid"));
@@ -5211,19 +5219,22 @@ pub async fn approve(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, kind, start)): Path<(Uuid, String, String)>,
-    InputOr(req): InputOr<VersionIn>,
+    InputOr(req): InputOr<RevisionIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
-    unchanged(&f, req.updated_at.as_deref())?;
+    unchanged(&ctx, &f, &req.revision, None)?;
     let missing: Vec<&&str> =
         checklist_items(&kind).iter().filter(|i| !f.data.checklist.iter().any(|c| c.item == **i)).collect();
     if !missing.is_empty() {
         return Err(AppError::conflict("checklist_incomplete", format!("Not confirmed yet: {missing:?}")));
     }
     let (live, checks, inp) = figures(&st, &ctx, &f).await?;
+    // What is approved is what the approver was shown: books changed since (an invoice issued meanwhile) are reviewed
+    // first.
+    unchanged(&ctx, &f, &req.revision, Some(&live))?;
     let unreviewed: Vec<&str> =
         review_items(&kind, &checks).into_iter().filter(|i| !f.data.checklist.iter().any(|c| c.item == *i)).collect();
     if !unreviewed.is_empty() {
@@ -5298,10 +5309,12 @@ async fn reopen(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, kind, start)): Path<(Uuid, String, String)>,
+    InputOr(req): InputOr<RevisionIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
+    unchanged(&ctx, &f, &req.revision, None)?;
     if f.status == "filed" {
         return Err(AppError::conflict(
             "conflict",
@@ -5329,6 +5342,8 @@ struct FiledIn {
     /// The approved figures were filed although the books changed since approval; the difference is corrected in a
     /// later return.
     accept_changes: bool,
+    /// The `revision` shown: the approval it showed is the one filed.
+    revision: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -5702,6 +5717,7 @@ async fn mark_filed(
     if f.status != "approved" && f.status != "submitted" {
         return Err(AppError::conflict("conflict", "Approve the filing first"));
     }
+    unchanged(&ctx, &f, &req.revision, None)?;
     let mut e = Errors::default();
     e.text("reference", &req.reference, 1, 60);
     if v::parse_date(&req.filed_at).is_none() {
@@ -6011,6 +6027,7 @@ async fn submit(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, kind, start)): Path<(Uuid, String, String)>,
+    InputOr(req): InputOr<RevisionIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let p = resolve(&st, &ctx, &kind, &start).await?;
@@ -6018,6 +6035,8 @@ async fn submit(
     if f.status != "approved" {
         return Err(AppError::conflict("conflict", "Approve the filing first"));
     }
+    // The approval the screen showed is the one sent: one reopened and approved again since is reviewed first.
+    unchanged(&ctx, &f, &req.revision, None)?;
     let provider = load_provider(&st, &ctx).await?;
     let plugin = provider.provider.strip_prefix("plugin:");
     if provider.provider != "http" && plugin.is_none() {
