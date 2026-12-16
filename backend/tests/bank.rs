@@ -615,13 +615,16 @@ async fn bank_bill_settlement_allocations() {
     ceo.ok("POST", &act("P4", "reset"), None).await;
     assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null);
 
-    // The bill goes to the trash, its line is reset, the bill comes back: unpaid.
+    // A matched opening bill must keep its settlement and its place in the opening journal.
     assert_eq!(
         ceo.ok("POST", &act("P1", "match"), Some(json!({ "links": [link(&bill, None)] }))).await["status"],
         "matched"
     );
-    let (status, _) = ceo.call("DELETE", &bill_path, None).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, err) = ceo.call("DELETE", &bill_path, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("opening_balance")));
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], "2026-12-05");
+    // An earlier version could have put it in the trash. Reset still removes that payment.
+    sqlx::query("UPDATE expenses SET deleted_at = now() WHERE id = $1::uuid").bind(&bill).execute(&db).await.unwrap();
     ceo.ok("POST", &act("P1", "reset"), None).await;
     let (status, _) = ceo.call("POST", &format!("{base}/trash/expense/{bill}/restore"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
