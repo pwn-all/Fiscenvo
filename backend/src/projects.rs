@@ -1040,27 +1040,30 @@ async fn project_rates(st: &AppState, ctx: &CompanyCtx, projects: &[&Project]) -
 // ---------------------------------------------------------------------------
 
 /// Invoice lines for unbilled time: one line per task and rate (and member, on member-rate
-/// projects), in the order the work was first done; quantities in hours.
+/// projects), in the order the work was first done. Use hours when exact.
 pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>) -> AppResult<Vec<Line>> {
     let by_member = p.data.billing == "member_rate";
     let mut sorted: Vec<&&Entry> = entries.iter().collect();
     sorted.sort_by(|a, b| a.data.date.cmp(&b.data.date).then(a.id.cmp(&b.id)));
     type Key = (Option<String>, Option<Uuid>, Decimal); // task, member, rate
-    let mut groups: Vec<(Key, u32)> = Vec::new();
+    let mut groups: Vec<(Key, u32, Decimal)> = Vec::new();
     for e in sorted {
         let key = (
             e.data.task.clone(),
             e.user_id.filter(|_| by_member),
             e.data.rate.ok_or_else(|| AppError::field("entry_ids", "missing_rate"))?,
         );
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, m)) => *m += e.data.minutes,
-            None => groups.push((key, e.data.minutes)),
+        match groups.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, m, net)) => {
+                *m += e.data.minutes;
+                *net += e.data.value();
+            }
+            None => groups.push((key, e.data.minutes, e.data.value())),
         }
     }
     Ok(groups
         .into_iter()
-        .map(|((task, member, rate), minutes)| {
+        .map(|((task, member, rate), minutes, net)| {
             let mut description = p.data.name.clone();
             if let Some(t) = task {
                 description = format!("{description} — {t}");
@@ -1068,12 +1071,24 @@ pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>
             if let Some(name) = member.and_then(|m| names.get(&m)) {
                 description = format!("{description} ({name})");
             }
+            // Price from the recorded minutes, including each entry's rounding. When even a
+            // four-decimal per-minute price changes the net, bill the group as one service.
+            let mins = Decimal::from(minutes);
+            let per_minute = (rate / Decimal::from(60)).round_dp(4);
+            let (quantity, unit_code, unit_price) = if minutes % 3 == 0 && round2(hours(minutes) * rate) == net {
+                (hours(minutes), "HUR", rate)
+            } else if round2(mins * per_minute) == net {
+                (mins, "MIN", per_minute)
+            } else {
+                description = format!("{description} — {minutes} min @ {rate}/h");
+                (Decimal::ONE, "C62", net)
+            };
             Line {
                 description,
                 item_type: "S".into(),
-                quantity: hours(minutes),
-                unit_code: "HUR".into(),
-                unit_price: rate,
+                quantity,
+                unit_code: unit_code.into(),
+                unit_price,
                 tax_category: p.data.tax_category.clone(),
                 exemption_code: p.data.exemption_code.clone(),
                 project_id: Some(p.id),
@@ -1921,10 +1936,11 @@ mod tests {
             vec![
                 ("Website".into(), d("0.50"), d("400")),
                 ("Website — Design".into(), d("2.25"), d("400")), // 90 + 45 minutes
-                ("Website — Design".into(), d("0.33"), d("500")),
+                ("Website — Design".into(), d("20"), d("8.3333")),
             ]
         );
-        assert!(lines.iter().all(|l| l.unit_code == "HUR" && l.project_id == Some(Uuid::nil())));
+        assert_eq!(lines.iter().map(|l| l.unit_code.as_str()).collect::<Vec<_>>(), ["HUR", "HUR", "MIN"]);
+        assert!(lines.iter().all(|l| l.project_id == Some(Uuid::nil())));
         // Member-rate projects also split by member and name them.
         let lines = time_lines(&project("member_rate"), &refs, &names).unwrap();
         assert_eq!(lines[1].description, "Website — Design (Aisha)");

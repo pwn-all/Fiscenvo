@@ -326,6 +326,25 @@ async fn missing_member_rate_never_consumes_the_selected_time() {
     assert_eq!(out["project"]["figures"]["draft"], "350.00");
 }
 
+#[tokio::test]
+async fn invoicing_minutes_matches_the_recorded_value_to_the_fils() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    for (rate, minutes, expected) in
+        [("600", vec![1], "10.00"), ("100", vec![1, 1, 1], "5.01"), ("123.45", vec![1439], "2960.74")]
+    {
+        let pid = hourly(&mut ceo, &base, &customer, "Design", rate).await;
+        let mut ids = Vec::new();
+        for m in minutes {
+            let time = json!({"project_id":pid,"date":"2026-03-03","minutes":m});
+            ids.push(ceo.ok("POST", &format!("{base}/time-entries"), Some(time)).await["id"].clone());
+        }
+        let path = format!("{base}/projects/{pid}");
+        assert_eq!(ceo.ok("GET", &path, None).await["figures"]["unbilled_time"], expected);
+        let bill = ceo.ok("POST", &format!("{path}/invoice"), Some(json!({"entry_ids":ids}))).await;
+        assert_eq!(bill["project"]["figures"]["draft"], expected);
+    }
+}
+
 /// Exempt projects invoice with their exemption reason, the domestic reverse charge is refused, a supplier
 /// credit note or a repeated id is never billed, a refused invoice leaves no draft behind, and time billed
 /// while it is being edited or deleted stays as billed.

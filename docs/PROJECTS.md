@@ -63,7 +63,10 @@ lives on the server, so it survives reloads, other devices and the AI assistant.
 currency:
 
 - one line per **task and rate** (on `member_rate` projects also per member), in the order the work
-  was first done, quantity in hours (2 decimals), unit `HUR`;
+  was first done. The net equals the sum of the selected entries valued in minutes and rounded to fils.
+  Lines use hours (`HUR`) when exact, otherwise minutes (`MIN`). If a four-decimal minute price would
+  change the net, one service (`C62`) states the minutes and hourly rate in its description. VAT is
+  calculated on the resulting net (VAT Executive Regulation Art. 61).
 - one line for the unbilled share of each selected expense in this project, converted from AED at `exchange_rate`
   for non-AED projects. A split purchase can be billed independently to each project. Older invoices with an
   ambiguous project still reserve the full expense. Supplier credit notes lower the project's cost but are not re-billed, nor are releases of
