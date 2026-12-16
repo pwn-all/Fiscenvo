@@ -37,7 +37,7 @@ test('Bank import only submits the file and mapping that were previewed', () => 
 	for (const change of [{ decimal_comma: true }, { date_format: 'mdy' }, { header_row: 1 }, { amount: 3 }, { description: [1, 3] }]) {
 		assert.equal(reviewedImport(preview, { ...preview, mapping: { ...mapping, ...change } }), null);
 	}
-	for (const change of [{ account: 'b' }, { content: '' }, { filename: 'new.csv' }]) {
+	for (const change of [{ account: 'b' }, { expected_currency: 'USD' }, { content: '' }, { filename: 'new.csv' }]) {
 		assert.equal(reviewedImport(preview, { ...preview, ...change }), null);
 	}
 });

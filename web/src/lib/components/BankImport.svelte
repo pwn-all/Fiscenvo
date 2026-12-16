@@ -66,7 +66,7 @@
 	}
 
 	function inputs(options: CsvMapping | undefined): BankImportReview {
-		return { account, content, filename, mapping: options };
+		return { account, content, filename, mapping: options, expected_currency: currency };
 	}
 
 	const ready = $derived(reviewedImport(reviewed, inputs(preview?.format === 'csv' ? mapping() : undefined)));
@@ -79,6 +79,7 @@
 		try {
 			const result = await post<BankPreview>(`/api/companies/${cid}/bank/accounts/${request.account}/preview`, {
 				content: request.content,
+				expected_currency: request.expected_currency,
 				mapping: request.mapping
 			});
 			preview = result;

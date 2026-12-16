@@ -561,15 +561,36 @@ async fn load_account(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Ac
     open_doc(&ctx.dek, "bank_accounts", id, &data)
 }
 
-async fn save_account(st: &AppState, ctx: &CompanyCtx, id: Uuid, a: &AccountData) -> AppResult<()> {
-    let mut tx = ctx.begin(&st.db).await?;
+/// Hold the account through each settings change and line insertion. In particular, a currency
+/// edit must see the first import, and saving its mapping must preserve all other settings.
+async fn lock_account(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<AccountData> {
+    let data: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM bank_accounts WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    open_doc(&ctx.dek, "bank_accounts", id, &data)
+}
+
+async fn save_account(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid, a: &AccountData) -> AppResult<()> {
     sqlx::query("UPDATE bank_accounts SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, "bank_accounts", id, a))
-        .execute(&mut *tx)
+        .execute(db)
         .await?;
-    tx.commit().await?;
+    Ok(())
+}
+
+fn check_destination(a: &AccountData, currency: &str) -> AppResult<()> {
+    if a.archived {
+        return Err(archived());
+    }
+    if a.currency != currency {
+        return Err(AppError::conflict("account_changed", "The account currency changed. Check the amounts again."));
+    }
     Ok(())
 }
 
@@ -1503,7 +1524,8 @@ async fn update_account(
     Input(req): Input<AccountIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut a = load_account(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut a = lock_account(&mut tx, &ctx, id).await?;
     let (currency, rate) = (a.currency.clone(), a.rate());
     if req.kind.as_deref().is_some_and(|k| k != if a.kind.is_empty() { "bank" } else { a.kind.as_str() }) {
         return Err(AppError::field("kind", "locked")); // its ledger code is of the other range
@@ -1517,7 +1539,6 @@ async fn update_account(
         return Err(AppError::field("currency", "locked"));
     }
 
-    let mut tx = ctx.begin(&st.db).await?;
     if a.rate() != rate {
         // A new rate is for lines categorised from now on: the posted ones keep theirs (those categorised before
         // lines kept it get the rate they were posted at until now), and a revaluation carries the lines matched
@@ -1530,12 +1551,7 @@ async fn update_account(
             save_line(&mut tx, &ctx, t, from).await?;
         }
     }
-    sqlx::query("UPDATE bank_accounts SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "bank_accounts", id, &a))
-        .execute(&mut *tx)
-        .await?;
+    save_account(&mut tx, &ctx, id, &a).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "bank.account_updated", json!({ "account_id": id })).await;
     Ok(Json(account_json(id, &a, &lines.iter().collect::<Vec<_>>(), None)))
@@ -1642,9 +1658,11 @@ async fn archive_account(
     Json(req): Json<ArchiveIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let mut a = load_account(&st, &ctx, id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut a = lock_account(&mut tx, &ctx, id).await?;
     a.archived = req.archived;
-    save_account(&st, &ctx, id, &a).await?;
+    save_account(&mut tx, &ctx, id, &a).await?;
+    tx.commit().await?;
     let action = if req.archived { "bank.account_archived" } else { "bank.account_unarchived" };
     ctx.audit(&st.db, action, json!({ "account_id": id })).await;
     let lines = load_txs(&st, &ctx, Some(id), None).await?;
@@ -1658,6 +1676,7 @@ async fn archive_account(
 #[derive(Deserialize)]
 struct ImportIn {
     content: String,
+    expected_currency: Option<String>,
     format: Option<String>,
     mapping: Option<CsvMapping>,
     filename: Option<String>,
@@ -1694,9 +1713,7 @@ struct Prepared {
 }
 
 async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> AppResult<Prepared> {
-    if a.archived {
-        return Err(archived());
-    }
+    check_destination(a, req.expected_currency.as_deref().unwrap_or(&a.currency))?;
     if req.content.len() > MAX_STATEMENT {
         return Err(AppError::field("content", "too_large"));
     }
@@ -1777,7 +1794,7 @@ async fn import(
     Json(req): Json<ImportIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
-    let mut a = load_account(&st, &ctx, id).await?;
+    let a = load_account(&st, &ctx, id).await?;
     let p = prepare(&st, id, &a, &req).await?;
     if p.parsed.lines.is_empty() {
         return Err(AppError::field("content", "no_lines"));
@@ -1795,11 +1812,8 @@ async fn import(
         "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
         "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
     });
-    let import_id = insert_lines(&st, &ctx, id, &fresh, &[], false, &batch).await?;
-    if p.parsed.format == "csv" && p.parsed.mapping.is_some() && a.csv != p.parsed.mapping {
-        a.csv = p.parsed.mapping.clone();
-        save_account(&st, &ctx, id, &a).await?;
-    }
+    let target = (id, a.currency.as_str(), p.parsed.mapping.as_ref());
+    let import_id = insert_lines(&st, &ctx, target, &fresh, &[], false, &batch).await?;
     ctx.audit(&st.db, "bank.imported", json!({ "account_id": id, "import_id": import_id, "lines": fresh.len() })).await;
     let data = json!({ "object": "bank_import", "id": import_id, "account_id": id, "count": fresh.len() });
     crate::webhooks::emit(&st, ctx.id, "bank.lines_imported", data).await;
@@ -1829,7 +1843,7 @@ async fn import(
 async fn insert_lines(
     st: &AppState,
     ctx: &CompanyCtx,
-    id: Uuid,
+    (id, currency, mapping): (Uuid, &str, Option<&CsvMapping>),
     fresh: &[(&Line, &Vec<u8>)],
     refkeys: &[Option<Vec<u8>>],
     provisional: bool,
@@ -1837,6 +1851,12 @@ async fn insert_lines(
 ) -> AppResult<Uuid> {
     let import_id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    let mut a = lock_account(&mut tx, ctx, id).await?;
+    check_destination(&a, currency)?;
+    if mapping.is_some() && a.csv.as_ref() != mapping {
+        a.csv = mapping.cloned();
+        save_account(&mut tx, ctx, id, &a).await?;
+    }
     if let Some(first) = fresh.iter().map(|(line, _)| line.date).min() {
         reconciliation::ensure_open_in(&mut tx, ctx, id, first).await?;
     }
@@ -1985,7 +2005,7 @@ pub(crate) async fn feed_import(
             "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
             "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
         });
-        let import_id = insert_lines(st, ctx, id, &fresh, &fresh_refs, notified, &batch).await?;
+        let import_id = insert_lines(st, ctx, (id, &a.currency, None), &fresh, &fresh_refs, notified, &batch).await?;
         let details = json!({ "account_id": id, "import_id": import_id, "lines": fresh.len(), "source": format });
         ctx.audit(&st.db, "bank.imported", details).await;
         let data = json!({ "object": "bank_import", "id": import_id, "account_id": id, "count": fresh.len() });
@@ -4765,6 +4785,7 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
         ..Default::default()
     };
     let mut tx = ctx.begin(&st.db).await?;
+    check_destination(&lock_account(&mut tx, ctx, id).await?, &a.currency)?;
     reconciliation::ensure_open_in(&mut tx, ctx, id, date).await?;
     // Its own id is its duplicate key: two entries alike are two entries.
     let updated_at: time::OffsetDateTime = sqlx::query_scalar(

@@ -536,8 +536,8 @@ All under `/api/companies/:cid/bank`.
 | POST / PUT | `/accounts[/:id]` | `{ name, kind?: "bank" \| "card" \| "clearing", bank?, iban?, bic?, currency?, exchange_rate?, opening_balance?, opening_date?, provider?, fee_vat?, fee_tax_invoice? }` (`kind` only when adding: `422 kind: locked` later). `clearing` (owner or admin): `provider` (`stripe`, `pos`, `plugin:<install>`; one account each, `422 provider: taken`; fixed, `422 provider: locked`), `fee_vat` (`reverse_charge` default for Stripe, `standard`), `opening_date` required (the switch date) | `Account` (with `kind`, `bic`, `provider`, `fee_vat`, `fee_tax_invoice`) |
 | DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while ledger entries, journal requests, payments or reconciliation statements are recorded against it; 409 `payment_batches` while a supplier payment batch pays from it) |
 | POST | `/accounts/:id/archive` | `{ archived }` | `Account` (admin) |
-| POST | `/accounts/:id/preview` | `{ content, format?, mapping? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
-| POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }` |
+| POST | `/accounts/:id/preview` | `{ content, format?, mapping?, expected_currency? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
+| POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }`. Send the reviewed currency on both requests. A currency change invalidates the import (`409 account_changed`). Saving the mapping and lines is atomic. |
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
 | GET | `/transactions?account_id&status&limit` | – | `{ total, items }`; `provisional: true` on a line from the bank's notification that its statement has not brought yet ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)) |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |

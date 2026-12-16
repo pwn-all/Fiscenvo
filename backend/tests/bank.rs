@@ -2030,6 +2030,57 @@ async fn a_bank_code_with_journal_history_cannot_be_reassigned() {
 }
 
 #[tokio::test]
+async fn the_first_import_cannot_overwrite_a_currency_change() {
+    let Some((db, mut b, base, _, acc)) = bank_fixture("account-currency").await else { return };
+    let path = format!("{base}/bank/accounts/{acc}");
+    let mut edit = db.begin().await.unwrap();
+    let row = "SELECT data FROM bank_accounts WHERE id = $1::uuid";
+    let original: Vec<u8> = sqlx::query_scalar(row).bind(&acc).fetch_one(&db).await.unwrap();
+    b.ok("PUT", &path, Some(json!({"name":"Euros","currency":"EUR","exchange_rate":"4"}))).await;
+    let euros: Vec<u8> = sqlx::query_scalar(row).bind(&acc).fetch_one(&db).await.unwrap();
+    let write = "UPDATE bank_accounts SET data = $1 WHERE id = $2::uuid";
+    sqlx::query(write).bind(&original).bind(&acc).execute(&db).await.unwrap();
+    sqlx::query("SELECT 1 FROM bank_accounts WHERE id = $1::uuid FOR UPDATE")
+        .bind(&acc)
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *edit).await.unwrap();
+    let mut tab = b.clone();
+    let import = format!("{path}/import");
+    let statement = json!({"content":"Date,Description,Amount\n2026-12-01,Incoming,1000\n"});
+    let request = statement.clone();
+    let other = tokio::spawn(async move { tab.call("POST", &import, Some(request)).await });
+    let waiting = async {
+        while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))")
+            .bind(pid).fetch_one(&db).await.unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        .await
+        .expect("import waits on the edited account");
+    sqlx::query(write).bind(&euros).bind(&acc).execute(&mut *edit).await.unwrap();
+    edit.commit().await.unwrap();
+    let (status, err) = other.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("account_changed")));
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM bank_transactions WHERE account_id=$1::uuid")
+        .bind(&acc)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    let account = &b.ok("GET", &format!("{base}/bank/accounts"), None).await["accounts"][0];
+    assert_eq!((&account["currency"], &account["name"]), (&json!("EUR"), &json!("Euros")));
+    let mut stale = statement.clone();
+    stale["expected_currency"] = json!("AED");
+    assert_eq!(b.call("POST", &format!("{path}/import"), Some(stale)).await.0, StatusCode::CONFLICT);
+    b.ok("POST", &format!("{path}/import"), Some(statement)).await;
+    let (s, err) = b.call("PUT", &path, Some(json!({"name":"Dirhams","currency":"AED"}))).await;
+    assert_eq!((s, err["fields"]["currency"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("locked")));
+}
+
+#[tokio::test]
 async fn bank_claims_receipts_before_checking_other_matches() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("claims").await else { return };
     let lines =
