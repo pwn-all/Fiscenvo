@@ -92,7 +92,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
-	'err.opening_balance': 'The opening journal holds this bill. You can update notes and payments. Use an adjusting entry to correct opening balances.',
+	'err.opening_balance': 'يحتوي دفتر اليومية الافتتاحي على هذه الفاتورة. يمكنك تحديث الملاحظات والمدفوعات. استخدم قيدًا تصحيحيًا لتصحيح الأرصدة الافتتاحية.',
 	'mig.title': 'الانتقال من Zoho Books أو QuickBooks أو Xero أو Tally',
 	'mig.intro':
 		'انقل دفاترك في تاريخ انتقال محدد: الأرصدة الافتتاحية والعملاء والأصناف والفواتير والفواتير الواردة التي لا تزال مفتوحة في ذلك التاريخ، وأرشيف للمستندات المسددة للرجوع إليه.',
@@ -173,11 +173,11 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.must_be_today': 'لا يمكن الانتقال من هذا المصدر إلا بتاريخ اليوم',
 	'v.before_cutover': 'يجب أن يكون بعد تاريخ الانتقال',
 	'v.not_restorable': 'منقول من تطبيق آخر: لا يُستعاد من نسخة احتياطية',
-	'io.field.bad_debt_notice': 'Supplier write-off notice',
-	'io.field.payments': 'Payments',
-	'io.field.approval': 'Approval status',
-	'v.full_backup_required': 'Use a full company backup to retain linked records and settlement history.',
-	'err.pending_backup_refund': 'A credit note refund is still pending. Resolve it and export again or restore a full backup.',
+	'io.field.bad_debt_notice': 'إشعار شطب المورد',
+	'io.field.payments': 'المدفوعات',
+	'io.field.approval': 'حالة الموافقة',
+	'v.full_backup_required': 'استخدم نسخة احتياطية كاملة للشركة للاحتفاظ بالسجلات المرتبطة وسجل التسويات.',
+	'err.pending_backup_refund': 'لا يزال استرداد المبلغ الوارد في إشعار الدائن معلقًا. قم بحل المشكلة ثم قم بالتصدير مرة أخرى أو استعد نسخة احتياطية كاملة.',
 	'err.opening_settlement': 'سُدّد هذا قبل الانتقال وهو جزء من الرصيد الافتتاحي.',
 	'err.busy': 'يجري استيراد آخر لهذه الشركة. حاول مرة أخرى بعد قليل.',
 	'v.not_configured': 'غير مُعدّ'

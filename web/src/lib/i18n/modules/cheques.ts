@@ -211,7 +211,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
-	'err.cheque_book_overlap': 'A leaf number is already reserved by another cheque book on this account. Check the first and last numbers.',
+	'err.cheque_book_overlap': 'رقم الصفحة محجوز بالفعل لدفتر شيكات آخر في هذا الحساب. تحقق من الرقم الأول والأخير.',
 	'chq.view_lines': 'أسطر كشف الحساب',
 	'chq.view_cheques': 'الشيكات',
 	'chq.received': 'الشيكات المستلمة',
@@ -399,7 +399,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'notice.cheque_stale': 'الشيكات المحتجزة لمدة تزيد عن ستة أشهر بعد تاريخها: {n}.',
 	'notice.cheque_bounced': 'الشيكات المرتجعة التي تنتظر استبدالها أو إرجاعها: {n}.',
 	'v.stale': 'انقضى أكثر من ستة أشهر على تاريخها: لم يعد من الممكن تقديمها',
-	'v.before_allocation': 'Choose a date on or after the latest cheque allocation, deposit or partial payment.',
+	'v.before_allocation': 'اختر تاريخًا يوافق أو يلي تاريخ آخر تخصيص للشيكات أو الإيداع أو الدفع الجزئي.',
 	'v.before_cheque_date': 'قبل تاريخ الشيك',
 	'v.before_received': 'قبل استلامها أو تسليمها',
 	'v.bill_not_payable': 'لا يمكن دفع هذه الفاتورة',

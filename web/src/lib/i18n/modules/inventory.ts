@@ -169,7 +169,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'stk.as_at': 'في تاريخ',
 	'stk.no_stock': 'لا يوجد مخزون في هذا التاريخ.',
 	'stk.valuation_note': 'متوسط التكلفة المرجح بالدرهم الإماراتي، بمتوسط واحد لكل بند في جميع المواقع. الوحدات التي تم إرسالها في عملية تحويل ولم يتم استلامها بعد تعتبر قيد النقل. المجموع يساوي حساب المخزون (1200) في الدفاتر.',
-	'err.count_changed': 'Another counter changed this sheet. Reopen it to review their count before making changes.',
+	'err.count_changed': 'قام عداد آخر بتعديل هذه الورقة. أعد فتحها لمراجعة أرقامها قبل إجراء أي تغييرات.',
 	'stk.saved': 'تم الحفظ',
 	'stk.notes': 'ملاحظات',
 	'stk.fta_reference': 'مرجع تحويل FTA',

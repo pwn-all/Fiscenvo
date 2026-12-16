@@ -95,8 +95,8 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
-	'err.profile_changed': 'The company profile changed. Reload settings before saving.',
-	'bk.err.pos_pending': 'A sale or refund is still in progress at a register. Finish it there and start the backup again.',
+	'err.profile_changed': 'تم تغيير ملف تعريف الشركة. أعد تحميل الإعدادات قبل الحفظ.',
+	'bk.err.pos_pending': 'لا تزال عملية بيع أو استرداد قيد التنفيذ في جهاز التسجيل. قم بإنهائها هناك ثم أعد تشغيل النسخ الاحتياطي مرة أخرى.',
 	'bk.export_title': 'نسخة احتياطية كاملة',
 	'bk.export_sub': 'كل شيء في هذه الشركة: كل وحدة، وإعداداتها وسجلها، والملفات (الشعار، والإيصالات، والمرفقات، والعقود، ووثائق صندوق الوارد). يتم حفظها كملفات مضغوطة مشفرة يمكنك فتحها باستخدام برامج 7-Zip أو WinZip أو Keka.',
 	'bk.left_out': 'تم استبعاد: كلمات المرور ومفاتيح الخدمات المتصلة، والأعضاء، والروابط العامة، وسجل التدقيق. يتعين عليك إدخال كلمات المرور مرة أخرى بعد إجراء عملية الاستعادة.',

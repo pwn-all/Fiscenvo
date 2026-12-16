@@ -218,7 +218,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
-	'plg.filing_unavailable': 'The filing plugin is unavailable. Check its permissions in Settings or choose another integrator.',
+	'plg.filing_unavailable': 'المكوّن الإضافي الخاص بالإيداع غير متاح. تحقق من أذوناته في «الإعدادات» أو اختر أداة تكامل أخرى.',
 	'plg.tab': 'الإضافات',
 	'plg.intro': 'تضيف الإضافات مزوّدي دفع وقنوات بيع وتقارير وأزرارًا. لا تستطيع الإضافة أن تفعل إلا ما تسمح به هنا، لكن ما تسمح به تفعله ببياناتك: ثبّت الإضافات من ناشرين تثق بهم.',
 	'plg.add': 'إضافة إضافة',
@@ -423,5 +423,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.bad_signature': 'توقيع الحزمة غير صالح: عُدّلت بعد التوقيع أو وُقّعت بمفتاح آخر.',
 	'v.not_wasm': 'لا تحتوي الحزمة على وحدة WebAssembly.',
 	'v.manifest_invalid': 'تعذّرت قراءة ملف تعريف الحزمة.',
-	'fprov.plugin': 'Through the filing plugin {name}'
+	'fprov.plugin': 'من خلال المكون الإضافي للتسجيل {name}'
 };

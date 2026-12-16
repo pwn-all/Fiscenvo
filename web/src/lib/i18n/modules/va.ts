@@ -74,7 +74,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'va.closing_note': 'يقوم البنك بإغلاقها. قم بالتحديث لمعرفة ما إذا كان قد تم إغلاقها أم لا.',
 	'va.rejected_note': 'رفض البنك ذلك ({reason}).',
 	'va.no_iban': 'لم يرسل البنك رقم IBAN صالحًا، لذا لم تتم طباعة أي رقم.',
-	'va.sandbox_disconnected': 'This test account is disconnected. New invoices and statements omit its IBAN. Reconnect the sandbox to close the test account.',
+	'va.sandbox_disconnected': 'حساب الاختبار هذا غير متصل. لا يتضمن رقم IBAN في الفواتير وكشوف الحسابات الجديدة. أعد توصيل بيئة الاختبار لإغلاق حساب الاختبار.',
 	'va.printed': 'تُطبع كبيانات الدفع على فواتير هذا العميل وكشوف حساباته.',
 	'va.number': 'رقم {number}',
 	'va.via': 'في {account} · {bank}',
@@ -93,7 +93,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.virtual_account_exists': 'هذا العميل لديه حساب افتراضي بالفعل.',
 	'err.virtual_account_pending': 'لم يقم البنك بفتحها بعد: قم بالتحديث أولاً.',
 	'err.virtual_account_open': 'هذا العميل لديه حساب افتراضي في البنك: قم بإغلاقه قبل حذف العميل.',
-	'err.virtual_statement_incomplete': 'The bank returned an incomplete statement. Try a shorter period or check the data with the bank.',
+	'err.virtual_statement_incomplete': 'أرسل البنك كشف حساب غير مكتمل. جرب تحديد فترة زمنية أقصر أو تحقق من البيانات مع البنك.',
 	'err.virtual_account_changed': 'تم تغيير الحساب الافتراضي في هذه الأثناء: أعد تحميل الصفحة وحاول مرة أخرى.',
 	'bank.reason.virtual_account': 'مدفوعة في حسابها الافتراضي'
 };
