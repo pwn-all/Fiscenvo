@@ -1,6 +1,7 @@
 // Strings of the cheque register and cheque printing (docs/BANK.md "Cheques", "Printing cheques"), receipt and payment
 // vouchers and the amount in words (docs/SALES.md "Vouchers", "Amount in words"). `ar` must cover every key of `en`.
 export const en = {
+	'err.cheque_book_overlap': 'A leaf number is already reserved by another cheque book on this account. Check the first and last numbers.',
 	'chq.view_lines': 'Statement lines',
 	'chq.view_cheques': 'Cheques',
 	'chq.received': 'Cheques received',
@@ -210,6 +211,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'err.cheque_book_overlap': 'A leaf number is already reserved by another cheque book on this account. Check the first and last numbers.',
 	'chq.view_lines': 'أسطر كشف الحساب',
 	'chq.view_cheques': 'الشيكات',
 	'chq.received': 'الشيكات المستلمة',

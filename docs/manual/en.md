@@ -936,7 +936,7 @@ The bell reminds you of cheques to deposit or to fund within a week, stale chequ
 date: they can no longer be presented) and bounced ones. The summary shows what is held per bank and what falls due by
 month.
 
-**Printing cheques.** Add the account's **Cheque book** (first and last leaf numbers). Print a **calibration page** on
+**Printing cheques.** Add the account's **Cheque book** (first and last leaf numbers). Use a separate range for each book on that bank account. Print a **calibration page** on
 plain paper, hold it against a leaf and move each field by the millimetres it is off. An issued cheque recorded from
 the book takes the next leaf; **Print** puts the date in its boxes, the payee, the amount in words (English or
 Arabic) and figures, crossed "A/C Payee Only". Printing again asks for a reason. Void a spoilt leaf with its reason.

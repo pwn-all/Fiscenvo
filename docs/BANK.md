@@ -362,7 +362,7 @@ credit note, not in the register.
 Cheque books belong to a bank account (Bank → Cheques → Cheque books): the first and last leaf numbers (their width
 kept: 000550), handed out in order and never twice; a spoilt, torn or lost leaf is **voided** with its reason (`422
 number: used` for one used or voided already; audited `cheque_book.leaf_voided`). An issued cheque recorded with its
-book takes the next leaf.
+book takes the next leaf. Ranges on one account cannot overlap, including at the endpoints. Leading zeros affect printing only. Each book reserves the numbers already used as well as those left. Voiding or issuing a leaf also checks earlier books, including numbers voided ahead.
 
 Each book has a **print layout**: a preset leaf (`standard`: 203.2 × 88.9 mm, the common 8 × 3.5 inch UAE leaf) and
 the fixed fields placed in millimetres from its top-left corner: the eight date boxes (DDMMYYYY, their width), the
@@ -584,7 +584,7 @@ The cheque register and cheque books ([API.md](API.md#cheques)):
 | POST | `/cheques/:id/{deposit,clear,bounce,partial,return,cancel,allocate}` | `{ date?, account_id?, reason?, amount?, links? }` | `Cheque`; `409 cheque_status \| cheque_unallocated \| period_locked`, `422 date: before_cheque_date \| before_allocation` |
 | POST | `/cheques/:id/replace` | `{ number?, bank?, cheque_date, date?, book_id? }` | `201` the new `Cheque` |
 | POST | `/cheques/print` | `{ ids, reprint_reason? }` | PDF; `409 reprint` |
-| GET / POST | `/bank/cheque-books` | `{ account_id, first, last, layout? }` | `{ items, presets }` / `201` book |
+| GET / POST | `/bank/cheque-books` | `{ account_id, first, last, layout? }` | `{ items, presets }` / `201` book, `409 cheque_book_overlap` |
 | PUT | `/bank/cheque-books/:id` | `{ layout }` | book; `422 layout.<field>: out_of_range` |
 | POST | `/bank/cheque-books/:id/void` | `{ number, reason }` | book |
 | GET | `/bank/cheque-books/:id/calibration` | – | PDF |
