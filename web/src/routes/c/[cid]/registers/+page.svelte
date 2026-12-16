@@ -126,7 +126,7 @@
 
 <svelte:head><title>{t('reg.title')} · {t('app.name')}</title></svelte:head>
 
-<div class="page">
+<div class="page stack">
 	<div class="page-head">
 		<div class="stack tight">
 			<h1>{t('reg.title')}</h1>
@@ -238,6 +238,14 @@
 </div>
 
 <style>
+	.page-head {
+		margin-block-end: 0;
+	}
+	@media (max-width: 639px) {
+		.page {
+			padding-block-end: calc(var(--s5) + var(--s2));
+		}
+	}
 	.person {
 		border: 0;
 		padding: 0;
