@@ -178,6 +178,10 @@ type RuleDef = {
 | `bounced` | cheque | a cheque recorded as bounced |
 | `daily`, `weekly` | all with custom fields | every record meeting the conditions, at most 50 a run: those the rule acted on least recently first, so beyond 50 each gets its turn on the following runs |
 
+After a trigger change the new schedule starts from today. Only runs of that trigger on the same
+record count toward its reminder limit in the 90-day history. For example, a daily run does not
+suppress a later overdue notice.
+
 Objects: `employee` is the payroll employee (payroll area, its record holds the pay), `person` the same
 employee as People shows it (people area, never the pay); a change in either queues both. `leave`,
 `timesheet`, `applicant`, `payment_batch` and `cheque` have no custom fields; their records read as stored (`status`,

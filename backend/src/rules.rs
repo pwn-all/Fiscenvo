@@ -1006,12 +1006,15 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         // The next scheduled day after today (a weekly rule run late keeps its weekday).
         let next = today + Duration::days(1);
         let claimed = sqlx::query(
-            "UPDATE automation_rules SET next_run = $3 WHERE id = $1 AND company_id = $2 AND next_run <= $4",
+            "UPDATE automation_rules SET next_run = $3 WHERE id = $1 AND company_id = $2 AND next_run <= $4 \
+             AND active AND event = $5 AND object = $6",
         )
         .bind(rule.id)
         .bind(ctx.id)
         .bind(next_day(&rule.def, next))
         .bind(today)
+        .bind(&rule.def.event)
+        .bind(&rule.def.object)
         .execute(&st.db)
         .await?;
         if claimed.rows_affected() == 0 {
@@ -1022,12 +1025,13 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             cache.insert(o.key, cf::all_json(st, ctx, o).await?);
         }
         let due = due_now(st, ctx, &rule.def.event).await?;
-        // When this rule last acted on each record (the run log keeps 90 days).
+        // A daily visit to an invoice cannot count as its overdue reminder after an edit.
         let last: HashMap<Uuid, time::OffsetDateTime> = sqlx::query_as(
-            "SELECT record_id, max(created_at) FROM automation_runs WHERE rule_id = $1 AND status <> 'skipped' \
+            "SELECT record_id, max(created_at) FROM automation_runs WHERE rule_id = $1 AND trigger = $2 AND status <> 'skipped' \
              AND record_id IS NOT NULL GROUP BY record_id",
         )
         .bind(rule.id)
+        .bind(&rule.def.event)
         .fetch_all(&st.db)
         .await?
         .into_iter()
@@ -1240,16 +1244,18 @@ async fn update(
     ctx.require(Role::Admin)?;
     check(&st, &ctx, &mut def).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    let ran: Option<Option<Date>> =
-        sqlx::query_scalar("SELECT next_run FROM automation_rules WHERE id = $1 AND company_id = $2 FOR UPDATE")
-            .bind(id)
-            .bind(ctx.id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some(ran) = ran else { return Err(AppError::not_found()) };
-    // A scheduled rule that already ran today (its next run is later) does not run again today for an edit.
+    let ran: Option<(Option<Date>, String, String)> = sqlx::query_as(
+        "SELECT next_run, event, object FROM automation_rules WHERE id = $1 AND company_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((ran, event, object)) = ran else { return Err(AppError::not_found()) };
+    // Keep today's claim for an edit that leaves the trigger alone.
     let today = crate::invoices::today();
-    let from = if ran.is_some_and(|d| d > today) { today + Duration::days(1) } else { today };
+    let claimed = event == def.event && object == def.object && ran.is_some_and(|d| d > today);
+    let from = if claimed { today + Duration::days(1) } else { today };
     sqlx::query(
         "UPDATE automation_rules SET created_by = $3, object = $4, event = $5, active = $6, next_run = $7, data = $8, \
          updated_at = now() WHERE id = $1 AND company_id = $2",

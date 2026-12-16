@@ -575,7 +575,8 @@ async fn automation_rules() {
     // --- A time-based rule: overdue invoices, once each --------------------------------------------------------
     let overdue = json!({ "name": "Overdue", "object": "invoice", "event": "overdue", "days": 5,
                           "actions": [{ "kind": "notify", "members": [me], "text": "{number} is {days_overdue} days late" }] });
-    let rule_d = ceo.ok("POST", &url("automation-rules"), Some(overdue)).await["id"].as_str().unwrap().to_string();
+    let rule_d =
+        ceo.ok("POST", &url("automation-rules"), Some(overdue.clone())).await["id"].as_str().unwrap().to_string();
     let mut late = invoice(&cust, None, json!({}));
     late["issue_date"] = json!("2026-01-01");
     late["due_date"] = json!("2026-01-10");
@@ -604,6 +605,25 @@ async fn automation_rules() {
     assert_eq!(ceo.call("DELETE", &url(&format!("automation-rules/{rule_b}")), None).await.0, StatusCode::NO_CONTENT);
     // Its deliveries to the closed port would come due again while `tests/webhooks.rs` counts what is sent.
     assert_eq!(ceo.call("DELETE", &url(&format!("webhooks/{hook}")), None).await.0, StatusCode::NO_CONTENT);
+
+    // The same record can be visited by the daily schedule and need a later overdue notice.
+    let daily = json!({"name":"Daily", "object":"invoice", "event":"daily",
+        "actions":[{"kind":"notify","members":[me],"text":"Check {number}"}]});
+    let changed = ceo.ok("POST", &url("automation-rules"), Some(daily)).await["id"].as_str().unwrap().to_string();
+    automation(&mut ceo, &base).await;
+    let edited = ceo.ok("PUT", &url(&format!("automation-rules/{changed}")), Some(overdue)).await;
+    let next = edited["next_run"].clone();
+    sqlx::query("UPDATE automation_rules SET next_run = current_date - 1 WHERE id=$1::uuid")
+        .bind(&changed)
+        .execute(&db)
+        .await
+        .unwrap();
+    automation(&mut ceo, &base).await;
+    let history = runs(&mut ceo, &base, &changed).await;
+    let triggers: Vec<_> =
+        history.iter().filter(|r| r["record_id"] == inv).map(|r| r["trigger"].as_str().unwrap()).collect();
+    assert_eq!(triggers, ["overdue", "daily"]);
+    assert_eq!(next, fiscenvo::invoices::today().to_string());
 }
 
 /// Rules act with the saver's access to everything they read and change (a deal's stage, stock levels, a
