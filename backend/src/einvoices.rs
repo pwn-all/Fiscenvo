@@ -296,9 +296,8 @@ fn now() -> String {
     rfc3339(OffsetDateTime::now_utc())
 }
 
-/// The provider's answer as the document's new state: what earlier answers of the same provider and environment
-/// established stays (when it was first taken and accepted, a track this answer does not mention), and a
-/// hand-over (`submitted`) joins the attempts.
+/// A check updates one transmission. A new submission after a terminal refusal starts another one,
+/// even with the same provider. Only the attempt history carries across to the new transmission.
 fn merge(
     before: &EInvoiceState,
     mut a: EInvoiceState,
@@ -307,7 +306,7 @@ fn merge(
     reporting_only: bool,
 ) -> EInvoiceState {
     let now = now();
-    let same = same_service(before, settings);
+    let same = !submitted && same_service(before, settings);
     a.provider = Some(settings.provider.clone());
     a.environment = Some(asp::environment(settings).into());
     a.updated_at = Some(now.clone());
@@ -346,15 +345,12 @@ fn merge(
 
 /// A hand-over the provider did not answer (unreachable, an unusable reply): queued for the automation run.
 fn queued(before: &EInvoiceState, settings: &AspSettings, message: &str) -> EInvoiceState {
-    let same = same_service(before, settings);
     let mut q = EInvoiceState {
         status: "queued".into(),
         message: Some(message.into()),
         updated_at: Some(now()),
         provider: Some(settings.provider.clone()),
         environment: Some(asp::environment(settings).into()),
-        sent_at: before.sent_at.clone().filter(|_| same),
-        accepted_at: before.accepted_at.clone().filter(|_| same),
         attempts: before.attempts.clone(),
         ..Default::default()
     };
@@ -1380,6 +1376,27 @@ mod tests {
         // A predefined endpoint has no buyer to deliver to.
         let reported_only = merge(&EInvoiceState::default(), answer("submitted", Some("ac-2")), &live, true, true);
         assert_eq!(reported_only.exchange.unwrap().status, "not_required");
+    }
+
+    #[test]
+    fn retries_after_terminal_refusal_start_a_new_transmission() {
+        let live = settings("acube", Some(asp::ACUBE_PRODUCTION));
+        let mut first = merge(&EInvoiceState::default(), answer("submitted", Some("first")), &live, true, false);
+        first.sent_at = Some("2025-01-01T10:00:00Z".into());
+        let mut rejection = answer("failed", Some("first"));
+        rejection.exchange = Some(Track { status: "rejected".into(), ..Default::default() });
+        let failed = merge(&first, rejection, &live, false, false);
+        assert!(correctable(&failed));
+        assert_eq!(failed.sent_at, first.sent_at);
+        for previous in [failed.clone(), queued(&failed, &live, "offline")] {
+            let retry = merge(&previous, answer("submitted", Some("second")), &live, true, false);
+            assert_ne!(retry.sent_at, first.sent_at);
+            assert_eq!(retry.sent_at, retry.updated_at);
+            assert!(retry.exchange.is_none());
+            assert_eq!(retry.attempts.len(), previous.attempts.len() + 1);
+            let accepted = merge(&retry, answer("accepted", Some("second")), &live, false, false);
+            assert_eq!(accepted.sent_at, retry.sent_at);
+        }
     }
 
     #[test]

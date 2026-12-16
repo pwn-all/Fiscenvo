@@ -692,8 +692,8 @@ pub struct EInvoiceState {
     /// `not_required`. `None`: the provider has not said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reporting: Option<Track>,
-    /// When the provider first took it, and when the buyer's side first had it: from then on it is corrected
-    /// by a credit note, never again under its number.
+    /// When the provider took this transmission and when the buyer's side first had it.
+    /// After delivery it can only be corrected by a credit note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

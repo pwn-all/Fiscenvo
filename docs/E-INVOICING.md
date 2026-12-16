@@ -939,7 +939,8 @@ terms allow a published client: implement them in [`backend/src/asp.rs`](../back
 
 What the mandate counts is an e-invoice issued and transmitted through an accredited provider (MD 243/2025
 Art. 6(5) and (7)): within the VAT timeline, and in any case within 14 business days of the transaction (Art.
-6(5) as replaced by MD 197/2026). This section is how Fiscenvo gets it there and keeps track of it.
+6(5) as replaced by MD 197/2026). After a terminal refusal, the deadline check uses the time the provider
+takes the new transmission. A status refresh keeps that time. The earlier attempts remain in the history.
 
 ### Live, test and sandbox
 

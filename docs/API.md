@@ -861,7 +861,7 @@ type EInvoice = {
   exchange?: { status: "pending" | "delivered" | "accepted" | "rejected" | "not_required"; at?: string }; // to the buyer
   reporting?: { status: "pending" | "reported" | "failed" | "not_required"; reference?: string; at?: string }; // to the FTA
                                   // (absent: the provider has not said)
-  sent_at?: string; accepted_at?: string; // first taken by the provider; first accepted on the buyer's side
+  sent_at?: string; accepted_at?: string; // provider hand-over and buyer acceptance of the current transmission
   attempts?: { at: string; outcome: string; message?: string }[]; // the latest 20 hand-overs; outcome "error": no answer
   next_at?: string | null;        // when the automation run sends it again (queued) or checks on it
 };
