@@ -666,6 +666,8 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
         }
     }
     let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
+    // Only the destination's profiles can establish identity, never an id from a file.
+    d.supplier_id = None;
     // A restored bill keeps the payments that moved money (links to other records do not survive their new ids), as
     // `add_payment` takes them: a money method, a reference of 100 characters at most, a bank account's code or cash;
     // a planned date still to come makes a bill due then, as in manual entry.
@@ -807,30 +809,37 @@ pub(crate) fn group_lines(rows: Vec<Value>) -> Vec<(usize, AppResult<Value>)> {
 /// or `{of_row}` of an earlier row of the file. Found by the rule of manual entry (`expenses::same_document`)
 /// on any date (FTA checklist 2.17).
 #[derive(Default)]
-struct Documents<T>(HashMap<(String, bool, bool), Vec<Seen<T>>>);
+pub(crate) struct Documents<T>(HashMap<(String, bool, bool), Vec<Seen<T>>>);
 
 struct Seen<T> {
+    supplier_id: Option<Uuid>,
     trn: Option<String>,
     name: String,
     at: T,
 }
 
 impl<T> Documents<T> {
-    fn add(&mut self, d: &ExpenseData, at: T) {
+    pub(crate) fn add(&mut self, d: &ExpenseData, at: T) {
         if let Some(n) = d.document_number.as_deref().filter(|n| !n.trim().is_empty()) {
             self.0.entry((v::fold(n), d.credit_note, d.debit_note)).or_default().push(Seen {
+                supplier_id: d.supplier_id,
                 trn: d.supplier_trn.clone(),
                 name: d.supplier_name.clone(),
                 at,
             });
         }
     }
-    fn find(&self, d: &ExpenseData) -> Option<&T> {
+    pub(crate) fn find(&self, d: &ExpenseData) -> Option<&T> {
         let n = d.document_number.as_deref()?;
         self.0
             .get(&(v::fold(n), d.credit_note, d.debit_note))?
             .iter()
-            .find(|s| crate::suppliers::same(d.supplier_trn.as_deref(), &d.supplier_name, s.trn.as_deref(), &s.name))
+            .find(|s| {
+                // A name-only row and a row with an alias and a TRN can
+                // still resolve to the same supplier profile.
+                (s.supplier_id.is_some() && s.supplier_id == d.supplier_id)
+                    || crate::suppliers::same(d.supplier_trn.as_deref(), &d.supplier_name, s.trn.as_deref(), &s.name)
+            })
             .map(|s| &s.at)
     }
 }

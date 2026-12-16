@@ -1186,6 +1186,36 @@ async fn opening_items_at_cutover() {
     );
     let bills =
         json!([{ "number": "GP-77", "date": day(-50), "due_date": day(-20), "contact": "Gulf Paper", "open": "700" }]);
+    let mut a = bills[0].clone();
+    a["trn"] = json!("100111222333003");
+    let mut alias = a.clone();
+    alias["contact"] = json!("Gulf Paper LLC");
+    for action in ["preview", "import"] {
+        let rows = json!([a, alias]);
+        let (status, err) =
+            ceo.call("POST", &format!("{base}/opening-items/{action}"), Some(body("bills", &rows, &cut))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        assert_eq!(err["fields"]["rows.1.number"], "duplicate");
+    }
+    // Two different registered suppliers can have both the same name and bill number.
+    let mut another = a.clone();
+    another["trn"] = json!("100222333444003");
+    let rows_bills = json!([a, another]);
+    let p = ceo.ok("POST", &format!("{base}/opening-items/preview"), Some(body("bills", &rows_bills, &cut))).await;
+    assert_eq!(p["new"], 2);
+    // Both rows resolve to one supplier, even though only one includes a TRN.
+    ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({"name":"Gulf Paper","trn":a["trn"]}))).await;
+    let rows_bills = json!([bills[0], alias]);
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/opening-items/preview"), Some(body("bills", &rows_bills, &cut))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["fields"]["rows.1.number"], "duplicate");
+    let mut cn = bills[0].clone();
+    cn["credit"] = json!(true);
+    let p = ceo
+        .ok("POST", &format!("{base}/opening-items/preview"), Some(body("bills", &json!([bills[0], cn]), &cut)))
+        .await;
+    assert_eq!(p["new"], 2, "separate bill and credit numbering");
     let b = ceo.ok("POST", &format!("{base}/opening-items/import"), Some(body("bills", &bills, &cut))).await;
     assert_eq!((b["new"].as_i64(), b["checks"]["matches"].as_bool()), (Some(1), Some(true)), "{b}");
     let (status, err) =

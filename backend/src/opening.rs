@@ -131,9 +131,8 @@ pub fn clean(cutover: Date, kind: &str, rows: &[Row], e: &mut Errors) -> Vec<Cle
         if !money_ok(total) || total < r.open {
             e.add(f("total"), "out_of_range");
         }
-        // One document once: its number with its contact (bills of two suppliers may share a number).
-        let key = if kind == "bills" { format!("{}|{}", v::fold(&contact), number) } else { number.clone() };
-        if !number.is_empty() && !seen.insert(key) {
+        // Sales use our own numbering. Check bills after resolving each supplier below.
+        if kind != "bills" && !number.is_empty() && !seen.insert(number.clone()) {
             e.add(f("number"), "duplicate");
         }
         if e.0.len() == before {
@@ -295,24 +294,13 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
         let existing: Vec<expenses::StoredExpense> =
             expenses::load_range_all(st, ctx, None, None).await?.into_iter().filter(|x| x.imported.is_some()).collect();
         let profiles = suppliers::load_all(st, ctx).await?;
+        let mut documents = io::Documents::default();
         for x in &existing {
+            documents.add(&x.data, true);
             // At the cut-over, as the opening journal holds it: later payments do not change it.
             brought += round2(crate::statements::purchase_open(x, cutover) * x.data.fx());
         }
         for (i, r) in rows.iter().enumerate() {
-            let same = |x: &&expenses::StoredExpense| {
-                x.data.document_number.as_deref() == Some(r.number.as_str())
-                    && suppliers::same(
-                        x.data.supplier_trn.as_deref(),
-                        &x.data.supplier_name,
-                        r.trn.as_deref(),
-                        &r.contact,
-                    )
-            };
-            if existing.iter().any(|x| same(&x)) {
-                already += 1;
-                continue;
-            }
             let mut d = ExpenseData {
                 date: r.date.to_string(),
                 supplier_name: r.contact.clone(),
@@ -332,6 +320,17 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
             };
             d.normalize();
             suppliers::link_to(&profiles, &mut d)?;
+            match documents.find(&d) {
+                Some(true) => {
+                    already += 1;
+                    continue;
+                }
+                Some(false) => {
+                    problems.add(format!("rows.{i}.number"), "duplicate");
+                    continue;
+                }
+                None => documents.add(&d, false),
+            }
             if d.validate().is_err() {
                 problems.add(format!("rows.{i}.number"), "invalid");
                 continue;

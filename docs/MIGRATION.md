@@ -99,7 +99,9 @@ Safeguards, because such a document never reaches a VAT return:
 - Rows are checked one by one (`422 rows.N.field`: numbers up to 60 characters, positive amounts in fils up to
   1,000,000,000,000, what is open never above the total, a known currency with a rate for any but AED, a valid TRN).
 - **Reruns add nothing**: an invoice whose number this customer already brought in at this cut-over, or a bill of the
-  same supplier and number, is counted as `already`; an invoice number used by another document is refused
+  same supplier, kind and number, is counted as `already`. Repeating a new bill in the file gives
+  `422 rows.N.number: duplicate` even with two spellings of a supplier sharing a TRN or profile.
+  An invoice number used by another document is refused
   (`422 rows.N.number: taken`).
 - Audited (`opening_items.imported`: kind, cut-over and counts).
 
