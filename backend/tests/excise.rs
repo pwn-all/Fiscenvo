@@ -1383,7 +1383,7 @@ async fn excise_follows_delivery_not_a_foreign_billing_address() {
 }
 
 impl Warehouse {
-    async fn file(&mut self, month: &str, filed: &str) -> Value {
+    async fn confirm(&mut self, month: &str) -> String {
         let path = format!("{}/filings/excise/{month}-01", self.base);
         for item in [
             "movements_complete",
@@ -1394,6 +1394,11 @@ impl Warehouse {
         ] {
             self.b.ok("POST", &format!("{path}/confirm"), Some(json!({"item":item}))).await;
         }
+        path
+    }
+
+    async fn file(&mut self, month: &str, filed: &str) -> Value {
+        let path = self.confirm(month).await;
         self.b.ok("POST", &format!("{path}/approve"), None).await;
         self.b.ok("POST", &format!("{path}/mark-filed"), Some(json!({"reference":"EX200-123","filed_at":filed}))).await
     }
@@ -1690,4 +1695,63 @@ async fn supplier_declarations_keep_the_version_that_supported_the_receipt() {
     let f = w.period("2026-01").await;
     assert_eq!(boxed(&f, "7").1, d("0"));
     assert!(f["checks"].as_array().unwrap().iter().any(|c| c["code"] == "excise_deduction_evidence_missing"));
+}
+
+#[tokio::test]
+async fn a_stockpile_only_return_protects_the_item_and_opens_from_its_snapshot() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    movement(
+        &mut w.b,
+        &w.base,
+        &w.energy,
+        json!({"kind":"receipt","quantity":"20","unit_cost":"2","date":"2025-12-31"}),
+    )
+    .await;
+    let jan = format!("{}/filings/excise/2026-01-01", w.base);
+    let body = json!({"stockpile":[{"date":"2026-01-01","item_id":w.energy,
+        "previous_duty":"4","excluded":"0","reason":"","audited":true}]});
+    w.b.ok("PUT", &jan, Some(body)).await;
+    let item = format!("{}/items/{}", w.base, w.energy);
+    let mut body = w.b.ok("GET", &item, None).await;
+    body["excise"] = Value::Null;
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let path = w.confirm("2026-01").await;
+
+    // Queue the edit behind the approval. If the check ran before the lock,
+    // both writes would succeed, breaking access to the approved schedule.
+    let mut held = db.begin().await.unwrap();
+    let holder = sqlx::query_scalar("SELECT pg_backend_pid() FROM companies WHERE id=$1::uuid FOR UPDATE")
+        .bind(w.base.trim_start_matches("/api/companies/"))
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let mut tab = w.b.clone();
+    let approve = tokio::spawn(async move { tab.ok("POST", &format!("{path}/approve"), None).await });
+    common::wait_behind(&db, holder, 1).await;
+    let mut tab = w.b.clone();
+    let (url, change) = (item.clone(), body.clone());
+    let edit = tokio::spawn(async move { tab.call("PUT", &url, Some(change)).await });
+    common::wait_behind(&db, holder, 2).await;
+    held.commit().await.unwrap();
+    assert_eq!(approve.await.unwrap()["status"], "approved");
+    let (status, error) = edit.await.unwrap();
+    assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")));
+
+    let filed =
+        w.b.ok("POST", &format!("{jan}/mark-filed"), Some(json!({"reference":"EX200-123","filed_at":"2026-02-05"})))
+            .await;
+    assert_eq!(boxed(&filed, "5").1, d("20"));
+    let (status, error) = w.b.call("PUT", &item, Some(body)).await;
+    assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")));
+
+    // A legacy archive can already lack the item. Reading and exporting still use the approved EX203D.
+    sqlx::query("DELETE FROM items WHERE id=$1")
+        .bind(w.energy.parse::<uuid::Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(w.period("2026-01").await["excise"], filed["excise"]);
+    let doc = w.b.ok("GET", &format!("{jan}/export"), None).await;
+    assert_eq!(doc["figures"]["declarations"], filed["excise"]["declarations"]);
+    assert_eq!(w.b.call("GET", &format!("{jan}/export?format=csv"), None).await.0, StatusCode::OK);
 }

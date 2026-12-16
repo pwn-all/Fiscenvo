@@ -2096,9 +2096,11 @@ async fn update(
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
     check_ledger_fields(&st, &ctx, std::slice::from_ref(&data)).await?;
     crate::assembly::check_components(&st, &ctx, std::slice::from_ref(&data), &[Some(id)]).await?;
-    ensure_stock_kept(&st, &ctx, &load_item(&st, &ctx, id).await?, &data).await?;
-    crate::excise::ensure_item_unchanged(&st, &ctx, id, &data).await?;
+    // An EX203D approval holds the company exclusively while checking these items.
     let mut tx = ctx.begin(&st.db).await?;
+    let before = load_item(&st, &ctx, id).await?;
+    ensure_stock_kept(&st, &ctx, &before, &data).await?;
+    crate::excise::ensure_item_unchanged(&st, &ctx, &before, &data).await?;
     crate::revisions::track(&mut tx, &ctx, "items", id, &data).await?;
     sqlx::query(
         "UPDATE items SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \

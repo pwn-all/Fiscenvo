@@ -707,40 +707,46 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
     let mut expenses = expenses::load_range(st, ctx, Some(p.start), Some(p.end)).await?;
     expenses.retain(|e| e.imported.is_none()); // reported in the previous app's returns
     let pending = expenses::pending_ids(st, ctx, p.start, p.end).await?;
-    Ok(Inputs {
-        ref_companies: BTreeMap::new(),
-        ecommerce: Vec::new(),
-        invoices,
-        drafts,
-        expenses,
-        pending,
-        others,
-        recovery: None,
-        residual: Default::default(),
-        income: Vec::new(),
-        corrections: Vec::new(),
-        late: Vec::new(),
-        expired: Vec::new(),
-        unverified: Vec::new(),
-        prefilled: BTreeMap::new(),
-        box7: None,
-        income_journals: Vec::new(),
-        period: *p,
-        calendar: None,
-        self_billed: Vec::new(),
-        mandatory: Default::default(),
-        zero_missing: Vec::new(),
-        missing: Default::default(),
-        history: Vec::new(),
-        einvoicing: None,
-        unreadable: Vec::new(),
-        bad_debts,
-        bad_debt_candidates,
-        rc_unmet: Vec::new(),
-        members_adjustment: None,
-        shares: Vec::new(),
-        history_days: Default::default(),
-    })
+    Ok(Inputs { invoices, drafts, expenses, pending, others, bad_debts, bad_debt_candidates, ..Inputs::empty(*p) })
+}
+
+impl Inputs {
+    fn empty(period: Period) -> Self {
+        Self {
+            ref_companies: BTreeMap::new(),
+            ecommerce: Vec::new(),
+            invoices: Vec::new(),
+            drafts: Vec::new(),
+            expenses: Vec::new(),
+            pending: Vec::new(),
+            others: Vec::new(),
+            recovery: None,
+            residual: Default::default(),
+            income: Vec::new(),
+            corrections: Vec::new(),
+            late: Vec::new(),
+            expired: Vec::new(),
+            unverified: Vec::new(),
+            prefilled: BTreeMap::new(),
+            box7: None,
+            income_journals: Vec::new(),
+            period,
+            calendar: None,
+            self_billed: Vec::new(),
+            mandatory: Default::default(),
+            zero_missing: Vec::new(),
+            missing: Default::default(),
+            history: Vec::new(),
+            einvoicing: None,
+            unreadable: Vec::new(),
+            bad_debts: Vec::new(),
+            bad_debt_candidates: Vec::new(),
+            rc_unmet: Vec::new(),
+            members_adjustment: None,
+            shares: Vec::new(),
+            history_days: Default::default(),
+        }
+    }
 }
 
 /// The e-invoicing facts of `history`'s purchases (`EinvoiceSources`).
@@ -1215,6 +1221,12 @@ pub(crate) async fn corrections_of(
 ) -> AppResult<Vec<(Date, Correction)>> {
     let stored = stored_returns(&st.db, ctx, kind, (start, end), false).await?;
     Ok(stored.into_iter().flat_map(|(to, data)| data.corrections.into_iter().map(move |c| (to, c))).collect())
+}
+
+/// Stock acquired before registration can appear only in the EX203D, without an excise event.
+pub(crate) async fn excise_stockpile_in_use(st: &AppState, ctx: &CompanyCtx, item: Uuid) -> AppResult<bool> {
+    let saved = stored_returns(&st.db, ctx, "excise", (first_of(1900 * 12), Date::MAX), false).await?;
+    Ok(saved.iter().any(|(_, data)| data.approved.is_some() && data.stockpile.iter().any(|r| r.item_id == item)))
 }
 
 /// The returns of `kind` filed for periods starting after `after`, oldest first, with their approved figures.
@@ -3321,7 +3333,19 @@ async fn resolve(st: &AppState, ctx: &CompanyCtx, kind: &str, start: &str) -> Ap
         "excise" if excise::load_profile(st, ctx).await?.registered => {
             excise::period(date, &holidays(&st.db, ctx.id).await?)
         }
-        "excise" => return Err(AppError::conflict("excise_not_registered", "Set up the excise registration first")),
+        "excise" => {
+            // A company that no longer trades in these goods still needs its archived declarations.
+            let (end, due): (Date, Date) = sqlx::query_as(
+                "SELECT period_end,due_date FROM filings WHERE company_id=$1 AND kind='excise'
+                 AND period_start=$2 AND status IN ('approved','submitted','filed')",
+            )
+            .bind(ctx.id)
+            .bind(date)
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(|| AppError::conflict("excise_not_registered", "Set up the excise registration first"))?;
+            Period { start: date, end, due }
+        }
         _ => return Err(AppError::not_found()),
     };
     if kind == "vat" {
@@ -3969,8 +3993,21 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
 }
 
 async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
-    let (live, checks, inp) = figures(st, ctx, f).await?;
     let frozen = ["approved", "submitted", "filed"].contains(&f.status.as_str());
+    // EX203D depends on the catalogue at approval. Reading an archived EX200 must work even
+    // when an older installation subsequently removed an item's excise classification.
+    let snapshot = f.data.approved.as_ref().filter(|_| frozen && f.kind == "excise");
+    let (live, checks, inp) = match snapshot {
+        Some(a) if f.status == "filed" => (a.figures.clone(), Vec::new(), Inputs::empty(f.period)),
+        _ => match figures(st, ctx, f).await {
+            Ok(calculated) => calculated,
+            Err(_) if snapshot.is_some() => {
+                // Flag it as changed. Filing still validates the live books under the company lock.
+                (Value::Null, Vec::new(), Inputs::empty(f.period))
+            }
+            Err(e) => return Err(e),
+        },
+    };
     let mut shown = match (&f.data.approved, frozen) {
         (Some(a), true) => a.figures.clone(),
         _ => live.clone(),
@@ -5583,13 +5620,16 @@ pub async fn approve(
     // underlying books stable through approval, using the same lock order as a transfer.
     let transfers = &f.data.ct.loss_transfers;
     // The first approval also freezes whether the company elected the realisation basis.
-    let ct_tx = if kind == "ct" {
+    let approval_tx = if kind == "ct" {
         let ids = transfers.iter().map(|t| t.company).collect::<Vec<_>>();
         let tx = ctx.begin_exclusive_with(&st.db, &ids).await?;
         if !transfers.is_empty() {
             check_transfer_partners(&st, &ctx, &f).await?;
         }
         Some(tx)
+    } else if kind == "excise" && !f.data.stockpile.is_empty() {
+        // Keep the catalogue stable until the stockpile schedule protects its items.
+        Some(ctx.begin_exclusive(&st.db).await?)
     } else {
         None
     };
@@ -5667,7 +5707,7 @@ pub async fn approve(
             tx.commit().await?;
         }
         None => {
-            if let Some(mut tx) = ct_tx {
+            if let Some(mut tx) = approval_tx {
                 save_in(&mut tx, &ctx, &mut f).await?;
                 ctx.audit_tx(&mut tx, "filing.approved", audit).await?;
                 tx.commit().await?;
@@ -6326,7 +6366,7 @@ async fn export_json(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Valu
         "generator": crate::version::product(),
         "generated_at": rfc3339(OffsetDateTime::now_utc()),
         "taxpayer": { "legal_name": profile.legal_name, "trn": profile.trn, "ct_trn": profile.ct_trn, "tin": profile.tin,
-                      "excise_trn": if f.kind == "excise" { excise::load_profile(st, ctx).await?.trn } else { None } },
+                      "excise_trn": figures["excise_trn"] },
         // The days the return reports: a member's own return of a period it joined or left within, its own days.
         "period": { "start": rendered.get("reporting_start").unwrap_or(&rendered["period_start"]),
                     "end": rendered.get("reporting_end").unwrap_or(&rendered["period_end"]), "due": rendered["due_date"] },

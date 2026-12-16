@@ -1191,15 +1191,25 @@ pub async fn ensure_open(st: &AppState, ctx: &CompanyCtx, date: Date, item_ids: 
 pub async fn ensure_item_unchanged(
     st: &AppState,
     ctx: &CompanyCtx,
-    item_id: Uuid,
+    item: &Item,
     new: &items::ItemData,
 ) -> AppResult<()> {
+    let item_id = item.id;
+    let taxed = |x: &Option<ExciseItem>| x.clone().map(|x| ExciseItem { stamps: false, ..x });
+    if item.data.excise.is_some()
+        && (!new.track_stock || taxed(&item.data.excise) != taxed(&new.excise))
+        && filings::excise_stockpile_in_use(st, ctx, item_id).await?
+    {
+        return Err(AppError::conflict(
+            "excise_filed",
+            "This item is in an approved stockpiling schedule. Add a new item for the new excise data.",
+        ));
+    }
     let filed = filed_periods(&st.db, ctx.id).await?;
     if filed.is_empty() {
         return Ok(());
     }
     let Some(mut b) = Books::load(st, ctx, true).await? else { return Ok(()) };
-    let taxed = |x: &Option<ExciseItem>| x.clone().map(|x| ExciseItem { stamps: false, ..x });
     // The books only hold stock-tracked excise goods.
     let old = b.items.get(&item_id).and_then(|i| taxed(&i.data.excise));
     let mut now = taxed(&new.excise).filter(|_| new.track_stock);

@@ -233,6 +233,10 @@ AED 180, tax AED 18; with 20 litres of a sweetened drink without a laboratory re
 AED 1.80; box 5 AED 240.00 and AED 19.80. A schedule replaces box 5 entered by hand (both: `422 adjustments.5:
 duplicate`); delete its rows to enter an outside computation instead.
 
+An approved EX203D protects its items’ Excise classifications even if all the stock was acquired
+before registration. Filed EX200 views and exports read the approved declarations directly. A later
+catalogue change or end of Excise registration cannot prevent access to that archive.
+
 **Sugar evidence.** A sweetened drink is taxed below the highest band only with a laboratory report the FTA accepted
 (Cabinet Decision 197/2025 Art. 13(4); FTA Decision 11/2025 Art. 1: a report of an accredited laboratory): upload it
 to Files, pick it on the item, confirm the laboratory is accredited and enter the day the FTA accepted it. From
