@@ -281,7 +281,7 @@ async fn a_binding_never_renewed_is_dropped_not_signed_out() {
     let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let key = SigningKey::from_slice(&fiscenvo::crypto::random_bytes::<32>()).unwrap();
-    let mut bound_session = async |n: u32| {
+    let bound_session = async |n: u32| {
         let email = format!("dbsc-lapse-{run}-{n}@falcon.ae");
         Browser::new(&app).register("Aisha", &email, PW).await;
         let (tab, header) = sign_in(&app, &email).await;
