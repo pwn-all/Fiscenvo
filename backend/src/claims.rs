@@ -446,8 +446,8 @@ async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Claim>
 /// edit gets a conflict instead of being overwritten).
 async fn save(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Claim, from: &str) -> AppResult<()> {
     let done = sqlx::query(
-        "UPDATE expense_claims SET status = $3, data = $4, payroll_run_id = $5, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND status = $6",
+        "UPDATE expense_claims SET status = $3, data = $4, payroll_run_id = $5, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND status = $6 AND updated_at = $7",
     )
     .bind(c.id)
     .bind(ctx.id)
@@ -455,6 +455,7 @@ async fn save(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Claim, from: 
     .bind(seal_doc(&ctx.dek, "expense_claims", c.id, &c.doc))
     .bind(c.payroll_run_id)
     .bind(from)
+    .bind(c.updated_at)
     .execute(conn)
     .await?;
     if done.rows_affected() == 0 {
@@ -565,7 +566,7 @@ async fn remove(
 /// claim that was submitted meanwhile.
 async fn lock_editable(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
     let done = sqlx::query(
-        "UPDATE expense_claims SET updated_at = now() WHERE id = $1 AND company_id = $2 AND status IN ('draft', 'rejected')",
+        "UPDATE expense_claims SET updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1 AND company_id = $2 AND status IN ('draft', 'rejected')",
     )
     .bind(id)
     .bind(ctx.id)
@@ -730,7 +731,11 @@ async fn submit(
     let from = std::mem::replace(&mut c.status, "submitted".into());
     c.doc.submitted_at = Some(now());
     let mut tx = ctx.begin(&st.db).await?;
-    lock_editable(&mut tx, &ctx, id).await?;
+    sqlx::query("SELECT id FROM expense_claims WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
     // Counted under the claim's lock: a receipt deleted meanwhile is not counted.
     let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM expense_claim_receipts WHERE claim_id = $1")
         .bind(id)
@@ -753,6 +758,7 @@ async fn submit(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct DecisionIn {
+    updated_at: Option<String>,
     comment: Option<String>,
 }
 
@@ -762,6 +768,7 @@ async fn decidable(
     ctx: &CompanyCtx,
     id: Uuid,
     approve: bool,
+    updated_at: Option<&str>,
     comment: &Option<String>,
 ) -> AppResult<Claim> {
     ctx.require(Role::Admin)?;
@@ -771,6 +778,10 @@ async fn decidable(
     }
     if !can_decide(ctx, &c) {
         return Err(AppError::conflict("own_claim", "Another admin or the owner must decide on your own claim"));
+    }
+    let seen = updated_at.ok_or_else(|| AppError::field("updated_at", "required"))?;
+    if seen != rfc3339(c.updated_at) {
+        return Err(AppError::conflict("claim_changed", "Reload the claim and review the current submission"));
     }
     let mut e = Errors::default();
     if approve {
@@ -792,8 +803,8 @@ fn decision(ctx: &CompanyCtx, approve: bool, comment: Option<String>) -> Decisio
     }
 }
 
-fn comment_of(req: DecisionIn) -> Option<String> {
-    req.comment.map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
+fn comment_of(req: &DecisionIn) -> Option<String> {
+    req.comment.as_ref().map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
 }
 
 /// Books every receipt as an approved expense paid by the employee, moving its photo onto the
@@ -804,8 +815,8 @@ async fn approve(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<DecisionIn>,
 ) -> AppResult<Json<Value>> {
-    let comment = comment_of(req);
-    let mut c = decidable(&st, &ctx, id, true, &comment).await?;
+    let comment = comment_of(&req);
+    let mut c = decidable(&st, &ctx, id, true, req.updated_at.as_deref(), &comment).await?;
     let registered = registered(&st, &ctx).await?;
     let claimant = c.claimant_name.clone().unwrap_or_default();
     let mut booked = Vec::new();
@@ -862,8 +873,8 @@ async fn reject(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<DecisionIn>,
 ) -> AppResult<Json<Value>> {
-    let comment = comment_of(req);
-    let mut c = decidable(&st, &ctx, id, false, &comment).await?;
+    let comment = comment_of(&req);
+    let mut c = decidable(&st, &ctx, id, false, req.updated_at.as_deref(), &comment).await?;
     c.doc.decision = Some(decision(&ctx, false, comment.clone()));
     c.status = "rejected".into();
     let mut tx = ctx.begin(&st.db).await?;
@@ -1041,7 +1052,7 @@ async fn settle(
         }
         doc.reimbursement = paid.cloned();
         sqlx::query(
-            "UPDATE expense_claims SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+            "UPDATE expense_claims SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1 AND company_id = $2",
         )
         .bind(id)
         .bind(ctx.id)

@@ -714,8 +714,8 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     let receipt = json!({ "date": "2026-10-12", "supplier_name": "Dubai Taxi", "amount": "105", "vat_amount": "5",
                           "vat_document": "simplified", "category": "travel" });
     raj.post(&p(&format!("claims/{claim}/receipts")), receipt).await;
-    raj.post(&p(&format!("claims/{claim}/submit")), json!({})).await;
-    fatima.post(&p(&format!("claims/{claim}/approve")), json!({})).await;
+    let submitted = raj.post(&p(&format!("claims/{claim}/submit")), json!({})).await;
+    fatima.post(&p(&format!("claims/{claim}/approve")), json!({"updated_at":submitted["updated_at"]})).await;
     fatima.put(&p(&format!("claims/{claim}/payroll")), json!({ "run_id": oct_id, "employee_id": rajesh })).await;
     fatima.b.approve_payroll(&p(&format!("payroll/runs/{oct_id}"))).await;
     let claim_status =

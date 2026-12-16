@@ -40,6 +40,8 @@ draft → submitted → approved → reimbursed, or submitted → rejected → (
 
 - Only the claimant changes a claim, and only a draft or a rejected one (`409 not_editable` otherwise).
 - Submitting needs at least one receipt (`422 receipts: required`).
+- Approve or reject with the exact `updated_at` on the submitted claim you reviewed. If someone
+  resubmitted it, reopen it to check the receipts and amount before deciding (`409 claim_changed`).
 - A claim holds at most 50 receipts.
 - Numbers are `EC-00001`, per company, and are never reused.
 
@@ -218,8 +220,8 @@ All under `/api/companies/:cid/claims`. A claim not visible to the member answer
 | GET | `/claims/:id/receipts/:rid/file` | any | The receipt photo or PDF (after approval, the expense's attachment) |
 | POST | `/claims/extract` | viewer | `{ file }` → the expense reader's `{ suggestion, confidence, notes }` (AI on) |
 | POST | `/claims/:id/submit` | claimant | draft or rejected → submitted |
-| POST | `/claims/:id/approve` | admin | `{ comment? }`; books the expenses |
-| POST | `/claims/:id/reject` | admin | `{ comment }` (required) |
+| POST | `/claims/:id/approve` | admin | `{ updated_at, comment? }` books the expenses |
+| POST | `/claims/:id/reject` | admin | `{ updated_at, comment }` (both required) |
 | PUT | `/claims/:id/payroll` | admin | `{ run_id, employee_id }`, or `{ run_id: null }` to take it out |
 
 ```ts

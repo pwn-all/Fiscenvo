@@ -192,10 +192,21 @@ async fn expense_claims_end_to_end() {
     assert_eq!(omar.call("POST", &format!("{claims}/{c1_id}/approve"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
     let count = sara.ok("GET", &format!("{claims}/count"), None).await;
     assert_eq!(count["to_decide"], 1);
-    let (status, _) = sara.call("POST", &format!("{claims}/{c1_id}/reject"), Some(json!({ "comment": " " }))).await;
+    let (status, _) = sara
+        .call(
+            "POST",
+            &format!("{claims}/{c1_id}/reject"),
+            Some(json!({ "updated_at": c1["updated_at"], "comment": " " })),
+        )
+        .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "rejecting needs a reason");
-    let c1 =
-        sara.ok("POST", &format!("{claims}/{c1_id}/reject"), Some(json!({ "comment": "Add the hotel folio" }))).await;
+    let c1 = sara
+        .ok(
+            "POST",
+            &format!("{claims}/{c1_id}/reject"),
+            Some(json!({ "updated_at": c1["updated_at"], "comment": "Add the hotel folio" })),
+        )
+        .await;
     assert_eq!(
         (c1["status"].as_str(), c1["decision"]["comment"].as_str()),
         (Some("rejected"), Some("Add the hotel folio"))
@@ -203,7 +214,7 @@ async fn expense_claims_end_to_end() {
     wait_mail(&inbox, "Add the hotel folio").await;
     assert_eq!(lina.ok("GET", &format!("{claims}/count"), None).await["rejected"], 1);
     lina.ok("PUT", &format!("{claims}/{c1_id}"), Some(json!({ "title": "Abu Dhabi client visit (with folio)" }))).await;
-    lina.ok("POST", &format!("{claims}/{c1_id}/submit"), None).await;
+    let c1 = lina.ok("POST", &format!("{claims}/{c1_id}/submit"), None).await;
 
     // An admin never decides on their own claim; the owner does.
     let c3 = sara.ok("POST", &claims, Some(json!({ "title": "Parking" }))).await;
@@ -214,12 +225,18 @@ async fn expense_claims_end_to_end() {
         Some(receipt("RTA parking", "20", "0", None, "none", "travel")),
     )
     .await;
-    sara.ok("POST", &format!("{claims}/{c3_id}/submit"), None).await;
+    let c3 = sara.ok("POST", &format!("{claims}/{c3_id}/submit"), None).await;
     let (status, err) = sara.call("POST", &format!("{claims}/{c3_id}/approve"), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_claim")));
 
     // --- Approval books the receipts: input VAT only on the valid tax invoice ---------------------
-    let c1 = sara.ok("POST", &format!("{claims}/{c1_id}/approve"), Some(json!({ "comment": "OK" }))).await;
+    let c1 = sara
+        .ok(
+            "POST",
+            &format!("{claims}/{c1_id}/approve"),
+            Some(json!({ "updated_at": c1["updated_at"], "comment": "OK" })),
+        )
+        .await;
     assert_eq!((c1["status"].as_str(), c1["total_aed"].as_str()), (Some("approved"), Some("12967.50")));
     wait_mail(&inbox, "approved your expense claim EC-00001").await;
     let booked = ceo.ok("GET", &format!("{base}/expenses"), None).await;
@@ -290,9 +307,9 @@ async fn expense_claims_end_to_end() {
     assert_eq!(lina.ok("GET", &format!("{claims}/{c1_id}"), None).await["status"], "reimbursed");
 
     // --- Reimbursed with a payroll run, outside the WPS file -------------------------------------------
-    omar.ok("POST", &format!("{claims}/{c2_id}/submit"), None).await;
-    ceo.ok("POST", &format!("{claims}/{c3_id}/approve"), Some(json!({}))).await;
-    let c2 = ceo.ok("POST", &format!("{claims}/{c2_id}/approve"), Some(json!({}))).await;
+    let c2 = omar.ok("POST", &format!("{claims}/{c2_id}/submit"), None).await;
+    ceo.ok("POST", &format!("{claims}/{c3_id}/approve"), Some(json!({"updated_at":c3["updated_at"]}))).await;
+    let c2 = ceo.ok("POST", &format!("{claims}/{c2_id}/approve"), Some(json!({"updated_at":c2["updated_at"]}))).await;
     assert_eq!(c2["total_aed"], "315.00");
     ceo.ok(
         "PUT",
@@ -485,7 +502,7 @@ async fn employee_role_only_claims() {
     let mine = eva.ok("GET", &format!("{base}/claims"), None).await;
     assert_eq!(mine.as_array().unwrap().len(), 1);
     assert_eq!(eva.ok("GET", &format!("{base}/claims/count"), None).await["to_decide"], 0);
-    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({}))).await;
+    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
     assert_eq!(eva.ok("GET", &format!("{base}/claims/{}", id(&c)), None).await["status"], "approved");
     // The booked expense stays out of reach.
     let expense = ceo.ok("GET", &format!("{base}/expenses"), None).await[0]["id"].as_str().unwrap().to_string();
@@ -525,8 +542,8 @@ async fn booked_claim_expense_keeps_what_is_owed() {
     let c = ceo.ok("POST", &format!("{base}/claims"), Some(json!({}))).await;
     let r = receipt("Office Mart", "105", "5", Some("100111222333003"), "simplified", "office");
     ceo.ok("POST", &format!("{base}/claims/{}/receipts", id(&c)), Some(r)).await;
-    ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
-    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({}))).await;
+    let c = ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
     let mut e = ceo.ok("GET", &format!("{base}/expenses"), None).await[0].clone();
     let path = format!("{base}/expenses/{}", id(&e));
 
@@ -579,8 +596,9 @@ async fn booked_claim_expense_keeps_what_is_owed() {
     let recoverable: Vec<bool> =
         c["receipts"].as_array().unwrap().iter().map(|r| r["vat_recoverable"].as_bool().unwrap()).collect();
     assert_eq!(recoverable, [true, false]);
-    ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
-    let c = ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({}))).await;
+    let c = ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    let c =
+        ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
     assert_eq!(c["total_aed"], "7938.00", "2 × USD 1,050 at the card's 3.78");
     let vat = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
     let box9 = vat["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "9").unwrap().clone();

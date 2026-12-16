@@ -14,6 +14,39 @@ const TRN_LOGISTICS: &str = "100765432100003";
 const TRN_SUPPLIER: &str = "100222333444003";
 const TRN_HOTEL: &str = "100333444555003";
 
+#[tokio::test]
+async fn claim_decision_is_for_the_submission_seen() {
+    let Some(mut co) = Co::start("Fatima", profile("Falcon Services LLC", "فالكون للخدمات", TRN_LOGISTICS)).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let mut employee = co.member("Saeed", "employee", None).await;
+    let u = &mut co.owner;
+    let id = id(&employee.post(&format!("{base}/claims"), json!({})).await);
+    let path = format!("{base}/claims/{id}");
+    let receipt =
+        |amount: &str| json!({"date":"2026-10-12","supplier_name":"Taxi","category":"travel","amount":amount});
+    let c = employee.post(&format!("{path}/receipts"), receipt("100")).await;
+    let rid = c["receipts"][0]["id"].as_str().unwrap();
+    let submit = format!("{path}/submit");
+    let seen = employee.post(&submit, json!({})).await;
+    let reject = format!("{path}/reject");
+    let decision = json!({"updated_at":seen["updated_at"],"comment":"Check amount"});
+    u.post(&reject, decision.clone()).await;
+    employee.put(&format!("{path}/receipts/{rid}"), receipt("1000")).await;
+    let current = employee.post(&submit, json!({})).await;
+    let approve = format!("{path}/approve");
+    for url in [&approve, &reject] {
+        let err = u.fails(StatusCode::CONFLICT, "POST", url, Some(decision.clone())).await;
+        assert_eq!(err["error"], "claim_changed");
+    }
+    u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &approve, Some(json!({}))).await;
+    assert!(u.get(&format!("{base}/expenses")).await.as_array().unwrap().is_empty());
+    let saved = u.post(&approve, json!({"updated_at":current["updated_at"]})).await;
+    assert_eq!(d(&saved["total_aed"]), dec("1000"));
+}
+
 fn line(desc: &str, qty: &str, price: &str, tax: &str) -> Value {
     let mut l = json!({ "description": desc, "item_type": "S", "quantity": qty, "unit_code": "C62", "unit_price": price,
                         "tax_category": tax });
@@ -357,9 +390,12 @@ async fn services_company_year() {
     ] {
         khalid.post(&format!("{c}/receipts"), r).await;
     }
-    khalid.post(&format!("{c}/submit"), json!({})).await;
+    let submitted = khalid.post(&format!("{c}/submit"), json!({})).await;
     omar.fails(StatusCode::FORBIDDEN, "POST", &format!("{c}/approve"), Some(json!({}))).await;
-    let approved = co.owner.post(&format!("{c}/approve"), json!({ "comment": "موافق" })).await;
+    let approved = co
+        .owner
+        .post(&format!("{c}/approve"), json!({ "updated_at":submitted["updated_at"], "comment": "موافق" }))
+        .await;
     let claim_total = d(&approved["total_aed"]);
     assert_eq!(claim_total, dec("1213.76"), "1,050 + 105 + 16 × 3.6725");
     let t = check_books(&mut omar, &base, "2026-11-30", "claim approved", deferred).await;
