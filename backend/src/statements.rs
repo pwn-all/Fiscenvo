@@ -1335,14 +1335,15 @@ pub struct CreditCheck {
     pub at: String,
 }
 
-/// What a customer owes now in AED: its open documents at their own rates (credit lowers it).
+/// What a customer owes now in AED: its open documents at their own rates (credit lowers it). An issued invoice is owed
+/// even dated ahead; a credit note, a payment or a write-off lowers it only from its own date.
 pub fn owed_aed(all: &[Stored], customer: Uuid) -> Decimal {
     let today = invoices::today();
     let mine = all.iter().filter(|s| {
         s.issued()
             && !s.doc.deemed
             && s.doc.input.customer_id == Some(customer)
-            && v::parse_date(&s.doc.input.issue_date).is_some_and(|date| date <= today)
+            && (s.kind != "credit_note" || v::parse_date(&s.doc.input.issue_date).is_some_and(|date| date <= today))
     });
     round2(Decimal::ZERO) + mine.map(|s| round2(invoice_open(s, today) * s.doc.fx())).sum::<Decimal>()
 }
@@ -1621,6 +1622,19 @@ mod tests {
         assert_eq!(invoice_open(&inv, date!(2026 - 08 - 01)), d("0.00"), "recovered and paid");
         assert!(invoice_item(&inv, date!(2026 - 07 - 25), false, &BUCKETS).is_none());
         assert_eq!(owed_aed(&[inv], Uuid::nil()), d("0.00"));
+    }
+
+    #[test]
+    fn exposure_counts_invoices_dated_ahead_and_credits_from_their_date() {
+        let ahead = (invoices::today() + time::Duration::days(1)).to_string();
+        let today = invoices::today().to_string();
+        let inv = |date: &str, payments: Vec<(&str, &str, bool)>| doc("invoice", "INV-1", date, None, "1000", payments);
+        // 1,050 owed tomorrow is owed now; a receipt dated tomorrow frees nothing yet.
+        assert_eq!(owed_aed(&[inv(&ahead, vec![]), inv(&ahead, vec![])], Uuid::nil()), d("2100.00"));
+        assert_eq!(owed_aed(&[inv(&ahead, vec![(ahead.as_str(), "1050", false)])], Uuid::nil()), d("1050.00"));
+        let credit = |date: &str| doc("credit_note", "CN-1", date, None, "1000", vec![]);
+        assert_eq!(owed_aed(&[inv(&today, vec![]), credit(&ahead)], Uuid::nil()), d("1050.00"));
+        assert_eq!(owed_aed(&[inv(&today, vec![]), credit(&today)], Uuid::nil()), d("0.00"));
     }
 
     #[test]

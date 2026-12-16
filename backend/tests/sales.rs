@@ -948,6 +948,30 @@ async fn future_collections_do_not_free_credit_today() {
     assert_eq!(ceo.ok("GET", &format!("{base}/customers/{c}"), None).await["credit"]["owed"], "1050.00");
 }
 
+/// An issued invoice is owed from the start: one dated ahead uses the credit today, so a second one is refused.
+#[tokio::test]
+async fn future_dated_invoices_use_credit_today() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("ahead").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block"}}))).await;
+    let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    set_customer(&mut ceo, &base, &c, json!({"credit_limit":"1050"})).await;
+    invoice(&mut ceo, &base, &c, &day(1), &day(31), "1000", false).await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/customers/{c}"), None).await["credit"]["owed"], "1050.00");
+    let next = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": c, "issue_date": day(1), "currency": "AED", "payment_means": "30",
+                         "transaction_flags": "00000000",
+                         "lines": [{ "description": "Goods", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] })),
+        )
+        .await;
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/invoices/{}/issue", next["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_limit_exceeded")));
+}
+
 #[tokio::test]
 async fn reopening_checks_only_the_unbilled_order_commitment() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("reopen").await else { return };

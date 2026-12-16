@@ -1182,7 +1182,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   left points to opening balances or journals on the account itself.
 - **Credit limits.** An owner or admin edits a customer to set a **credit limit** (AED) or put it **on credit hold**.
   Under **Settings → Payments → Credit control** choose **Warn** (the invoice is issued and keeps the warning) or
-  **Refuse** (it is refused); confirmed sales orders not invoiced yet can count too. An owner or admin may still issue or
+  **Refuse** (it is refused); confirmed sales orders not invoiced yet can count too. An invoice counts as soon as it is
+issued, even dated ahead; credit notes and payments lower what is owed from their own dates. An owner or admin may still issue or
   confirm with a reason, which stays on the document. A sale paid at the till is never held back. A recurring invoice
   held back this way stays a draft and the owners are told.
 - **Payment reminders.** Set up to six levels, before or after the due date (for example 3 days before, 7 and 30 days
