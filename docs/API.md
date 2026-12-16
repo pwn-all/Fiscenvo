@@ -1842,7 +1842,7 @@ still owing is `due`, then `overdue`); a VAT group member's own return of a peri
 the FTA set) carries `reporting_start` and `reporting_end`, the days it reports, in `GET /filings`, the filing and its
 export's `period` (the period's first day stays its address); and the overview a `registration` block:
 `{registered, from, to, supplies, expenses, upcoming, status: "required" | "expected" | "voluntary" |
-"deregistration_due" | null, since?, apply_by?}` (members reaching sales and purchases; [TAX-FILING.md](TAX-FILING.md#registration-thresholds)).
+"deregistration_due" | null, since?, apply_by?}` (includes net zero-rated bank income for the past and expected supplies tests, for members reaching sales and purchases; [TAX-FILING.md](TAX-FILING.md#registration-thresholds)).
 
 | Method | Path | Body | Who | Effect |
 | ------ | ---- | ---- | --- | ------ |

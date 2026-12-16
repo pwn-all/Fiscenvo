@@ -4376,11 +4376,22 @@ fn taxable_value(s: &Stored, registered: bool) -> Decimal {
 }
 
 impl Thresholds {
-    pub fn of(invoices: &[Stored], expenses: &[StoredExpense], registered: bool) -> Self {
+    pub fn of(
+        invoices: &[Stored],
+        expenses: &[StoredExpense],
+        income: &[crate::bank::Income],
+        registered: bool,
+    ) -> Self {
         let mut t = Thresholds::default();
         for s in invoices.iter().filter(|s| s.issued() && !s.doc.input.agent()) {
             let Some(month) = tax_date(s).map(month_index) else { continue };
             *t.supplies.entry(month).or_default() += taxable_value(s, registered);
+            t.first = Some(t.first.map_or(month, |f| f.min(month)));
+        }
+        // Art. 19 includes the signed zero-rated supplies posted directly to income (VAT201 box 4).
+        for i in income.iter().filter(|i| i.treatment == "zero") {
+            let month = month_index(i.date);
+            *t.supplies.entry(month).or_default() += i.aed;
             t.first = Some(t.first.map_or(month, |f| f.min(month)));
         }
         for e in expenses {
@@ -4514,14 +4525,16 @@ async fn registration_data(
         let from = first_of(month_index(today) - 35);
         let expenses = expenses::load_range(st, ctx, Some(from), None).await?;
         let registered = ctx.profile(&st.db).await?.vat_registered;
-        let t = Thresholds::of(&invoices, &expenses, registered);
+        let income = crate::bank::income(st, ctx).await?;
+        let t = Thresholds::of(&invoices, &expenses, &income, registered);
         // Sales dated within the next 30 days, drafts included: the expected supplies (Art. 13(1)(b)).
-        let soon = |s: &&Stored| tax_date(s).is_some_and(|d| today < d && d <= today + Duration::days(30));
+        let soon = |d: Date| today < d && d <= today + Duration::days(30);
         let upcoming: Decimal = invoices
             .iter()
             .filter(|s| (s.issued() || s.status == "draft") && !s.doc.input.agent())
-            .filter(soon)
+            .filter(|s| tax_date(s).is_some_and(soon))
             .map(|s| taxable_value(s, registered))
+            .chain(income.iter().filter(|i| i.treatment == "zero" && soon(i.date)).map(|i| i.aed))
             .sum();
         block = registration(&t, registered, upcoming, today, &h);
         notices.extend(registration_notices(&block, ctx.id));
@@ -6936,7 +6949,7 @@ mod tests {
         };
         let month = month_index(date!(2026 - 05 - 10));
         let of = |list: &[StoredExpense]| {
-            let t = Thresholds::of(&[], list, false);
+            let t = Thresholds::of(&[], list, &[], false);
             (t.supplies.get(&month).copied().unwrap_or_default(), t.expenses.get(&month).copied().unwrap_or_default())
         };
         let services = buy("reverse_charge", "reverse_charge", "200000", false, false);

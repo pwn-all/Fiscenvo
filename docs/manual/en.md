@@ -2073,7 +2073,8 @@ Tax → **Disclosures** lists them all.
 
 ### 6.14 VAT registration thresholds and deferred input VAT
 
-The **Tax** page compares your taxable supplies of the last 12 months with the VAT thresholds: above AED 375,000 a
+The **Tax** page compares your taxable supplies of the last 12 months, including zero-rated bank income less refunds,
+with the VAT thresholds: above AED 375,000 a
 company not registered must apply within 30 days, above AED 187,500 it may register voluntarily, and a registered
 company below AED 187,500 for 12 months applies to deregister within 20 business days. A notice and one email tell
 you when.

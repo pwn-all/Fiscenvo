@@ -1357,7 +1357,7 @@ Executive Regulation Art. 7, 8 and 14; penalties: Cabinet Decision 40/2017 Table
 | Registered | Taxable supplies below AED 187,500.00 and taxable expenses not above it, over 12 consecutive months the books hold | `vat_deregistration_due`: apply within 20 Business Days |
 
 Taxable supplies are the standard-rated, zero-rated, reverse-charge and margin-scheme lines of issued invoices (credit
-notes netted, capital assets sold left out: Art. 20) and the services and goods received from abroad (reverse charge
+notes netted, capital assets sold left out: Art. 20), zero-rated bank income net of refunds, and the services and goods received from abroad (reverse charge
 and imports, Art. 19(2)), supplier credit notes netted; goods under a customs suspension count when released, not
 when they arrive (Executive Regulation Art. 47(1)). A company not registered charges no VAT, so its sales carry `O`: they count, but for supplies
 made outside the State and exempt ones. AED 375,000.00 exactly is not above the threshold; 375,000.01 is.
