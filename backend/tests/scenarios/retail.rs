@@ -132,6 +132,24 @@ async fn refund_retries_require_the_same_original_and_payload() {
     assert_ne!(other["document"]["id"], recorded["document"]["id"]);
 }
 
+#[tokio::test]
+async fn a_sale_retry_cannot_move_to_the_reopened_register() {
+    let Some((mut co, first, mut order)) = shop().await else { return };
+    let pos = co.p("pos");
+    let sales = format!("{pos}/sales");
+    let u = &mut co.owner;
+    order["session_id"] = json!(first);
+    let a = u.post(&sales, order.clone()).await;
+    u.post(&format!("{pos}/sessions/{first}/close"), json!({"counted":"105"})).await;
+    u.post(&format!("{pos}/sessions"), json!({"float":"0","device":"front"})).await;
+    let replayed = u.post(&sales, order.clone()).await;
+    assert_eq!(a["document"]["id"], replayed["document"]["id"]);
+    assert_eq!(u.get(&pos).await["session"]["next_receipt"], 1);
+    order["client_id"] = json!(uuid::Uuid::now_v7());
+    u.fails(StatusCode::CONFLICT, "POST", &sales, Some(order)).await;
+    assert_eq!(u.get(&pos).await["session"]["next_receipt"], 1);
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];

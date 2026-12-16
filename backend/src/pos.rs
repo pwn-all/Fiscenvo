@@ -799,6 +799,20 @@ async fn own_session(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Sessio
     row.map(|r| decode_session(ctx, &r)).transpose()
 }
 
+async fn sale_session(st: &AppState, ctx: &CompanyCtx, original: Option<Uuid>) -> AppResult<Session> {
+    let Some(id) = original else {
+        return own_session(st, ctx).await?.ok_or_else(no_session);
+    };
+    let row = sqlx::query(session_sql!("WHERE s.company_id = $1 AND s.user_id = $2 AND s.id = $3"))
+        .bind(ctx.id)
+        .bind(ctx.auth.user_id)
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(no_session)?;
+    decode_session(ctx, &row)
+}
+
 fn no_session() -> AppError {
     AppError::conflict("no_open_session", "Open a register session first")
 }
@@ -1445,7 +1459,7 @@ async fn report_pdf(
 // Handlers: sales and refunds
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SaleLineIn {
     pub item_id: Option<Uuid>,
@@ -1488,6 +1502,8 @@ pub struct SaleIn {
     pub device: Option<String>,
     /// The till's id for this sale, the same on every retry (required offline): see `till_sale_id`.
     pub client_id: Option<Uuid>,
+    /// Original register. A retry may find its receipt here even after the cashier has opened another one.
+    pub session_id: Option<Uuid>,
     pub offline: Option<OfflineIn>,
     /// Price the cart for payment without issuing a sale. Return the quote with the final request.
     pub preview: bool,
@@ -1741,7 +1757,7 @@ async fn replay(
     id: Uuid,
     want: Option<u32>,
     refund_of: Option<Uuid>,
-    hash: Option<&str>,
+    hash: &str,
 ) -> AppResult<Option<Value>> {
     let row = sqlx::query(
         "SELECT i.status, p.refund_of, p.data FROM invoices i JOIN pos_sales p ON p.invoice_id = i.id \
@@ -1754,9 +1770,7 @@ async fn replay(
     .await?;
     let Some(row) = row else { return Ok(None) };
     let sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, row.get::<Vec<u8>, _>("data").as_slice())?;
-    if row.get::<Option<Uuid>, _>("refund_of") != refund_of
-        || sale.request_hash.as_deref().is_some_and(|h| Some(h) != hash)
-    {
+    if row.get::<Option<Uuid>, _>("refund_of") != refund_of || sale.request_hash.as_deref().is_some_and(|h| h != hash) {
         return Err(AppError::conflict("sale_conflict", "This id already belongs to a different transaction"));
     }
     if want.is_some_and(|w| sale.seq != Some(w)) {
@@ -1844,7 +1858,7 @@ async fn earlier_items(
 /// prices the till charged; differences from today's catalogue are kept on it and reported, not refused.
 async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<SaleIn>) -> AppResult<Response> {
     can_sell(&ctx)?;
-    let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
+    let session = sale_session(&st, &ctx, req.session_id).await?;
     let mut settings = load_settings(&st, &ctx).await?;
     let mut e = Errors::default();
     e.opt_text("device", &req.device, 64);
@@ -1854,13 +1868,25 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         return Err(AppError::field("client_id", "required"));
     }
     let id = req.client_id.map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
+    let hash = request_hash(&(
+        req.customer_id,
+        &req.currency,
+        &req.lines,
+        &req.payments,
+        &req.notes,
+        &req.tax_free_tag,
+        &req.quote,
+    ));
     if req.preview {
         if req.offline.is_some() || req.quote.is_some() {
             return Err(AppError::field("preview", "invalid"));
         }
         next_number(&session.data, req.device.as_deref(), None)?;
-    } else if let Some(done) = replay(&st, &ctx, &session, id, want, None, None).await? {
+    } else if let Some(done) = replay(&st, &ctx, &session, id, want, None, &hash).await? {
         return Ok(Json(done).into_response());
+    }
+    if session.status != "open" {
+        return Err(AppError::conflict("session_closed", "This register session is closed"));
     }
     let sold_at = match &req.offline {
         None => OffsetDateTime::now_utc(),
@@ -2083,7 +2109,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     if taken {
         // The same sale, sent twice at once: the first one took the lock.
         drop(tx);
-        let done = replay(&st, &ctx, &session, id, want, None, None)
+        let done = replay(&st, &ctx, &session, id, want, None, &hash)
             .await?
             .ok_or_else(|| AppError::conflict("sale_conflict", "Send the sale again"))?;
         return Ok(Json(done).into_response());
@@ -2129,6 +2155,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         sold_at: Some(rfc3339(sold_at)),
         offline: req.offline.is_some(),
         conflicts,
+        request_hash: Some(hash),
         seq: Some(seq),
         points,
         redeemed,
@@ -2344,6 +2371,8 @@ pub struct RefundIn {
     pub reason: Option<String>,
     /// The till's id for this refund, the same on every retry (as a sale's `client_id`).
     pub client_id: Option<Uuid>,
+    /// Original register. A retry may find its receipt here even after the cashier has opened another one.
+    pub session_id: Option<Uuid>,
     /// Only work out the refund (its lines and total, what a terminal is asked to pay back); nothing is kept.
     pub preview: bool,
 }
@@ -2398,15 +2427,18 @@ async fn refund(
     if !can_refund(&ctx, &load_settings(&st, &ctx).await?) {
         return Err(AppError::forbidden());
     }
-    let session = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
+    let session = sale_session(&st, &ctx, req.session_id).await?;
     // The same refund sent again (an answer lost, a restart before it was issued) finds its credit note. A
     // preview has no side effects: it never replays (which may issue an interrupted refund) and keeps nothing.
     let hash = request_hash(&req);
     let cn = req.client_id.filter(|_| !req.preview).map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
     if !req.preview {
-        if let Some(done) = replay(&st, &ctx, &session, cn, None, Some(id), Some(&hash)).await? {
+        if let Some(done) = replay(&st, &ctx, &session, cn, None, Some(id), &hash).await? {
             return Ok(Json(done).into_response());
         }
+    }
+    if session.status != "open" {
+        return Err(AppError::conflict("session_closed", "This register session is closed"));
     }
     let orig = invoices::load(&st, &ctx, id).await?;
     if !orig.issued() || orig.kind != "invoice" {
@@ -2441,7 +2473,7 @@ async fn refund(
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM invoices WHERE id = $1)").bind(cn).fetch_one(&mut *tx).await?;
     if taken {
         drop(tx);
-        let done = replay(&st, &ctx, &session, cn, None, Some(id), Some(&hash)).await?;
+        let done = replay(&st, &ctx, &session, cn, None, Some(id), &hash).await?;
         return Ok(
             Json(done.ok_or_else(|| AppError::conflict("sale_conflict", "Send the refund again"))?).into_response()
         );

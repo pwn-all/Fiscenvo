@@ -251,7 +251,9 @@ so nobody sells offline on a signed-out device (sales still queued stay sealed f
   a tab still open on it, or opened later, queues and prints nothing more for it.
 - **A sale interrupted after it took its number** (the server restarted, the connection broke) keeps its
   number, its card approvals and its draft together; sent again under its `client_id` it is issued under that
-  number. A refund carries a `client_id` the same way. The till keeps these ids (and a terminal operation's)
+  number. The till sends the original `session_id` with sales and refunds. After closing, a retry can
+  retrieve its receipt from that session and cannot post it in the new session. A refund carries a
+  `client_id` the same way. The till keeps these ids (and a terminal operation's)
   after any answer that does not say the request was refused (a network error, a 5xx, a gateway's error), so
   its retry replays the same sale or refund; only a 4xx with the server's error code starts a new one, and so
   does any change to the cart (items, quantities, discounts, customer, currency): another cart is another sale.
@@ -508,12 +510,14 @@ type SaleIn = {
   payments: Tender[];     // what the customer hands over
   currency?: string;      // AED (default) or a configured currency
   device?: string;        // the till's id; a session opened with one takes sales from that device only
+  session_id?: string;    // the session in which the till priced this sale
   client_id?: string;     // the till's id for this sale (UUID), the same on every retry; required offline
   offline?: { seq: number; sold_at: string };  // a sale made without the network: its number in the series, its time
   notes?: string;
 };
 type RefundIn = { lines: { line: number; quantity: string }[]; method: 'cash' | 'card'; reason?: string;
   terminal?: { operation: string };   // a card refund approved on a terminal (`/pos/terminal/refund`)
+  session_id?: string;                // original refund session
   client_id?: string;                 // the till's id for this refund, the same on every retry
   preview?: boolean };                // only the refund's lines and total (`{ total, lines }`); nothing kept
 type Receipt = {
@@ -557,7 +561,7 @@ Sale errors besides the invoice's own (`422 lines.N.*`, `customer.*`):
 - `currency: invalid`; `409 rate_outdated` (the rate is older than yesterday);
 - `409 other_device` (the session belongs to another till, or the request names no device), `409 out_of_order`
   (an offline sale after the register's next), `409 number_taken` (its number is already used or void),
-  `409 sale_conflict` (the same `client_id` under another number), `422 client_id: required` (offline),
+  `409 sale_conflict` (the same `client_id` under another number, payload or original receipt), `422 client_id: required` (offline),
   `422 offline.sold_at: out_of_range`, `422 customer_id: invalid` (offline: walk-in only);
 - `409 terminal_not_approved` (no approval of this session under that operation, or not for this amount and
   currency), `409 terminal_used`.

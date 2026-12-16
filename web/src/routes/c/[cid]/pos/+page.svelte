@@ -395,10 +395,12 @@
 	// The till's id for the sale in the payment window, the same on every retry (`client_id`): a sale whose
 	// answer was lost, or that went to the offline queue, is never recorded twice.
 	let saleId = $state<string | null>(null);
+	let saleSession = $state<string | undefined>();
 	// Another cart is another sale: the id kept to retry a sale whose answer was lost never records a different one.
 	$effect(() => {
 		void [cart.map((c) => [c.item.id, c.quantity, c.discount, c.lots?.map((l) => `${l.lot}:${l.quantity}`).join()]), orderDiscount, customer?.id, saleCur.code];
 		saleId = null;
+		saleSession = undefined;
 		quote = null;
 	});
 
@@ -437,11 +439,12 @@
 	async function startPay() {
 		if (busy) return;
 		const client_id = (saleId ??= crypto.randomUUID());
+		saleSession ??= session?.id;
 		if (!quote) {
 			busy = true;
 			try {
 				const priced = await post<Quote>(`${base}/sales`, {
-					preview: true, client_id, device, customer_id: customer?.id, currency: cur, lines: cartLines()
+					preview: true, client_id, session_id: saleSession, device, customer_id: customer?.id, currency: cur, lines: cartLines()
 				});
 				if (saleId !== client_id) return; // the cashier edited the cart meanwhile
 				quote = priced;
@@ -508,11 +511,15 @@
 		}
 		const body: SaleBody = {
 			customer_id: customer?.id,
-			lines: cartLines(),
+			lines: cartLines().map((line, i) => {
+				const price = quote?.lines[i];
+				return { ...line, unit_price: price?.unit_price, tax_category: price?.tax_category, exemption_code: price?.exemption_code };
+			}),
 			payments: given,
 			currency: cur,
 			device,
 			client_id: saleId,
+			session_id: saleSession,
 			quote: quote?.quote,
 			tax_free_tag: taxFree.trim() || undefined
 		};
@@ -608,6 +615,7 @@
 	);
 	let refundReason = $state('');
 	let refundError = $state('');
+	let refundSession = $state<string | undefined>();
 	let refundId = $state<string | null>(null); // the till's id for this refund, the same on every retry
 	// Each card's terminal refund of the refund under way: its id, the same while its amount is (asked again, it answers).
 	let cardOps = $state<Record<string, { id: string; amount: string }>>({});
@@ -634,7 +642,7 @@
 	const refundKey = $derived(sale ? `${sale.document.id}:${JSON.stringify(refundLines)}` : '');
 	const refundTotal = $derived(preview?.key === refundKey ? preview.total : estimate);
 	const askTotal = (key: string) =>
-		post<{ total: string }>(`${base}/sales/${sale!.document.id}/refund`, { lines: refundLines, method: refundMethod, preview: true }).then(
+		post<{ total: string }>(`${base}/sales/${sale!.document.id}/refund`, { lines: refundLines, session_id: refundSession, method: refundMethod, preview: true }).then(
 			(r) => (preview = { key, total: r.total })
 		);
 	$effect(() => {
@@ -647,6 +655,7 @@
 	function startRefund() {
 		if (refundPending || busy) return void (refundOpen = true);
 		refundId = null;
+		refundSession = session?.id;
 		refundNo = '';
 		sale = null;
 		refundReason = '';
@@ -701,7 +710,7 @@
 						rest -= share;
 					}
 				}
-				body = { lines: refundLines, method: refundMethod, terminals: back, reason: refundReason.trim() || undefined, client_id: (refundId ??= crypto.randomUUID()) };
+				body = { lines: refundLines, session_id: refundSession, method: refundMethod, terminals: back, reason: refundReason.trim() || undefined, client_id: (refundId ??= crypto.randomUUID()) };
 				sent = { sale: saleId, body };
 			}
 			const r = await post<Receipt>(`${base}/sales/${saleId}/refund`, body);
