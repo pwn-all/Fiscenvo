@@ -49,7 +49,7 @@
 	// Only a 4xx with the server's own error code says nothing was recorded; a 5xx or a gateway's error may come
 	// after the sale was issued, so its retry ids are kept and the retry replays it.
 	const refused = (e: unknown) => e instanceof ApiError && e.status >= 400 && e.status < 500 && !e.error.startsWith('http_');
-	type SaleBody = { lines: { item_id: string; quantity: string; discount_percent?: string; unit_price?: string; lots?: LotLine[] }[]; [k: string]: unknown };
+	type SaleBody = { lines: { item_id: string; quantity: string; discount_percent?: string; unit_price?: string; tax_category?: string; exemption_code?: string; lots?: LotLine[] }[]; [k: string]: unknown };
 	const lastSession = (id: string) => `pos-session:${id}`;
 
 	/** Keeps the session's records on the device: what an offline till sells from. */
@@ -546,7 +546,9 @@
 		if (!till || !session) throw new ApiError(0, 'network', t('pos.needs_network'));
 		const soldAt = new Date().toISOString();
 		const lines = quote?.lines ?? cart.map((c) => toLine(c, orderDiscount, saleCur));
-		body.lines = body.lines.map((l, i) => ({ ...l, unit_price: lines[i]!.unit_price }));
+		body.lines = body.lines.map((l, i) => ({
+			...l, unit_price: lines[i]!.unit_price, tax_category: lines[i]!.tax_category, exemption_code: lines[i]!.exemption_code
+		}));
 		// The seller as kept in the encrypted copy (the app shell offline knows only the name).
 		const profile = (await till.cache<{ profile?: CompanyProfile }>('state'))?.profile ?? app.company?.profile;
 		const { series, next_receipt } = session;

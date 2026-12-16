@@ -1452,6 +1452,9 @@ pub struct SaleLineIn {
     /// An offline sale only: the unit price (excluding VAT, in the sale's currency) the till charged from its
     /// copy of the catalogue. Online, the price always comes from the catalogue.
     pub unit_price: Option<Decimal>,
+    /// VAT printed by the offline till. Only classifications from this session's catalogue are allowed.
+    pub tax_category: Option<String>,
+    pub exemption_code: Option<String>,
     /// Batches or serials the cashier scanned (docs/ITEMS.md "Batches, serials and bins"); batches not named
     /// are taken first expiry first out.
     pub lots: Vec<crate::items::LotLine>,
@@ -1902,7 +1905,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         // The offline flag is the till's word, not proof: a cashier's offline price must be one the item had since
         // the session opened (the till's copy of the catalogue is from then), within the discount limit.
         let checked = req.offline.is_some() && limit < Decimal::ONE_HUNDRED;
-        let earlier = if checked {
+        let earlier = if req.offline.is_some() {
             let ids: Vec<Uuid> = req.lines.iter().filter_map(|l| l.item_id).collect();
             earlier_items(&st, &ctx, &ids, session.opened_at).await?
         } else {
@@ -1954,7 +1957,28 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
                     e.add(format!("lines.{i}.unit_price"), "discount_limit");
                 }
             }
-            let d = &item.data;
+            let mut d = &item.data;
+            if req.offline.is_some() {
+                let mut previous = earlier.get(&item.id).into_iter().flatten().filter(|v| !v.archived);
+                if let Some(category) = &l.tax_category {
+                    let matches =
+                        |v: &items::ItemData| v.tax_category == *category && v.exemption_code == l.exemption_code;
+                    if !matches(d) {
+                        let Some(before) = previous.find(|v| matches(v)) else {
+                            e.add(format!("lines.{i}.tax_category"), "invalid");
+                            continue;
+                        };
+                        conflicts.push(format!(
+                            "{}: sold with VAT category {}, catalogue now {}",
+                            d.name, category, d.tax_category
+                        ));
+                        d = before;
+                    }
+                } else if previous.any(|v| v.tax_category != d.tax_category || v.exemption_code != d.exemption_code) {
+                    // Older tills did not send the classification. Do not guess if it changed.
+                    e.add(format!("lines.{i}.tax_category"), "required");
+                }
+            }
             lines.push(Line {
                 description: d.description.clone().unwrap_or_else(|| d.name.clone()),
                 name: Some(d.name.clone()),
@@ -2228,7 +2252,8 @@ async fn till_items(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
                 let price = if currency == "AED" { price } else { d.price };
                 json!({ "id": i.id, "name": d.name, "description": d.description, "sku": d.sku, "barcode": d.barcode,
                         "category": d.category, "item_type": d.item_type, "unit_code": d.unit_code, "price": price,
-                        "currency": d.currency, "tax_category": d.tax_category, "on_hand": stock.get(&i.id).map(|v| v.on_hand), "tracking": d.tracking })
+                        "currency": d.currency, "tax_category": d.tax_category, "exemption_code": d.exemption_code,
+                        "on_hand": stock.get(&i.id).map(|v| v.on_hand), "tracking": d.tracking })
             })
             .collect(),
     ))

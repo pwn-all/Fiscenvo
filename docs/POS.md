@@ -223,7 +223,8 @@ so nobody sells offline on a signed-out device (sales still queued stay sealed f
   printed at once with its number and time, and queued. The till's copy of the session, catalogue and
   company and the queue are kept in IndexedDB, **encrypted** (below).
 - **Sending.** When the network is back (and every 30 seconds while something waits) the till sends the
-  queue in number order to `POST /pos/sales` with `offline: { seq, sold_at }` and the unit prices it charged.
+  queue in number order to `POST /pos/sales` with `offline: { seq, sold_at }` and the unit prices,
+  VAT categories and exemption codes on the receipt.
   The server accepts a number only if it is exactly the register's next (`409 out_of_order`; `409
   number_taken` for one already used or void), so the series stays gapless. Every sale carries the till's
   own id for it (`client_id`, required offline), from which the server derives its document id: the same
@@ -232,7 +233,9 @@ so nobody sells offline on a signed-out device (sales still queued stay sealed f
   number), so it is never taken for synced. New sales wait until the queue is through. The invoice is issued then, dated the day of the sale (Gulf time): stock, the
   ledger and the VAT return follow from it as from any sale.
 - **Conflicts.** The receipt the customer holds is a legal document, so an offline sale is recorded at the
-  price the till charged even if the catalogue price changed or the item was archived meanwhile; each
+  price and VAT treatment the till charged. The server checks the VAT category and exemption code against
+  the item and its revisions since opening. An older receipt without a classification stops for resolution
+  if that treatment has changed. A change of price or classification, or archiving the item, is reported. Each
   difference is kept on the sale (`conflicts`), shown in the sync log and counted in the Z report for the
   manager. Discount limits still apply, to the price too: the offline flag is the till's word, so a cashier's
   offline price must be within the discount limit of a price the item had since the session opened (the
@@ -499,7 +502,7 @@ type SaleIn = {
   preview?: boolean;      // with client_id: price the cart, returning { quote, total, lines, exchange_rate }
   quote?: string;         // with that client_id and cart: settle at the quoted price
   lines: { item_id: string; quantity: string; discount_percent?: string;
-           unit_price?: string }[];  // 1–200 catalogue items, not archived; unit_price only offline (what the till charged)
+           unit_price?: string; tax_category?: string; exemption_code?: string }[]; // the offline price and VAT snapshot
   payments: Tender[];     // what the customer hands over
   currency?: string;      // AED (default) or a configured currency
   device?: string;        // the till's id; a session opened with one takes sales from that device only

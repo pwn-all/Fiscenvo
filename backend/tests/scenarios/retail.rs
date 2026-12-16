@@ -79,6 +79,34 @@ async fn till_quote_binds_the_price_before_the_card_charge() {
     check_books(u, &base, &today().to_string(), "Quantity priced sale", Expect::default()).await;
 }
 
+#[tokio::test]
+async fn offline_receipt_keeps_the_tax_charged_at_the_till() {
+    let Some((mut co, _, mut sale)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let sales = format!("{base}/pos/sales");
+    let item = format!("{base}/items/{}", sale["lines"][0]["item_id"].as_str().unwrap());
+    sale["customer_id"] = Value::Null;
+    sale["offline"] = json!({"seq":1,"sold_at":fiscenvo::rfc3339(time::OffsetDateTime::now_utc())});
+    sale["lines"][0]["unit_price"] = json!("100");
+    sale["lines"][0]["tax_category"] = json!("S");
+    let mut changed = u.get(&item).await;
+    changed["tax_category"] = json!("Z");
+    u.put(&item, changed).await;
+    let paid = u.post(&sales, sale.clone()).await;
+    assert_eq!(d(&paid["document"]["totals"]["tax_total"]), dec("5"));
+    assert_eq!(d(&paid["change"]), Decimal::ZERO);
+    assert!(!paid["conflicts"].as_array().unwrap().is_empty());
+    let mut forged = sale;
+    forged["client_id"] = json!(uuid::Uuid::now_v7());
+    forged["offline"]["seq"] = json!(2);
+    forged["lines"][0]["tax_category"] = json!("E");
+    forged["lines"][0]["exemption_code"] = json!("DL8.46.2");
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &sales, Some(forged)).await;
+    assert_eq!(err["fields"]["lines.0.tax_category"], "invalid");
+    check_books(u, &base, &today().to_string(), "Offline tax snapshot", Expect::default()).await;
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];

@@ -17,6 +17,7 @@ export type PosItem = {
 	price: string;
 	currency: string;
 	tax_category: TaxCategory;
+	exemption_code?: string | null;
 	on_hand: string | null;
 	/** Batch or serial tracking: a serial item is sold one scanned serial number per unit. */
 	tracking?: Tracking;
@@ -238,6 +239,7 @@ export function toLine(c: CartLine, orderDiscount: string, sale: SaleCurrency = 
 		unit_price: priceIn(item, sale),
 		discount_percent: compound(c.discount, orderDiscount) || undefined,
 		tax_category: item.tax_category,
+		exemption_code: item.exemption_code ?? undefined,
 		item_id: item.id
 	};
 }
