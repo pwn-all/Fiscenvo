@@ -153,7 +153,7 @@ type RuleDef = {
 | `created` | all with custom fields | a new record (not one brought in by a CSV import, a backup or a move from another app) |
 | `updated` | all with custom fields | an edit; `field_changed` too when custom fields changed |
 | `field_changed` | all with custom fields | a custom field (or the chosen one) changed, also by a rule |
-| `issued`, `paid` | invoice | issued (also credit notes), paid in full (any way: recorded, bank match, online payment) |
+| `issued`, `paid` | invoice | issued (also credit notes), paid in full once per settlement, including split tenders, bank matches, online payments, cheques and applied credits |
 | `overdue` | invoice | due amount left `days` or more after the due date; once per invoice |
 | `accepted`, `converted` | quote | accepted by a member or on the customer portal; turned into an invoice |
 | `confirmed` | sales_order | confirmed (a draft becoming the customer's order) |

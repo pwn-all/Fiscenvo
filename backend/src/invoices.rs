@@ -3715,6 +3715,7 @@ async fn record_payment_to(
     if let Some(cid) = s.doc.input.customer_id {
         crate::sanctions::hold_customer(st, ctx, cid).await?;
     }
+    let was_paid = replacing.is_some() && s.payment_status(&s.doc.totals()) == "paid";
     let before = s.doc.payments.len();
     if let Some(old) = replacing {
         s.doc.payments.retain(|p| p.id != old || p.applied_with.is_some());
@@ -3815,7 +3816,7 @@ async fn record_payment_to(
         let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": old });
         crate::webhooks::emit(st, ctx.id, "payment.deleted", data).await;
     }
-    emit_payment(st, ctx, &s, pid).await;
+    emit_payments(st, ctx, &s, &[pid], was_paid).await;
     Ok((s, stale))
 }
 
@@ -3835,15 +3836,22 @@ async fn deposit_accounts_route(State(st): State<AppState>, ctx: CompanyCtx) -> 
     Ok(Json(json!(list.into_iter().map(|(code, name)| json!({ "code": code, "name": name })).collect::<Vec<_>>())))
 }
 
-/// Webhook events for a payment recorded on `s`: `payment.recorded`, and for an invoice whether it is
-/// now paid in full or in part.
-pub async fn emit_payment(st: &AppState, ctx: &CompanyCtx, s: &Stored, payment: Uuid) {
+/// One payment event per entry, one settlement event for the whole write. A receipt can pay an
+/// already settled invoice again (for example a second checkout on a retired payment link).
+pub(crate) async fn emit_payments(st: &AppState, ctx: &CompanyCtx, s: &Stored, payments: &[Uuid], was_paid: bool) {
+    let Some(last) = payments.last() else { return };
     let status = s.payment_status(&s.doc.totals());
-    let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": payment });
-    crate::webhooks::emit(st, ctx.id, "payment.recorded", data.clone()).await;
+    let data = |payment: &Uuid| json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": payment });
+    for payment in payments {
+        crate::webhooks::emit(st, ctx.id, "payment.recorded", data(payment)).await;
+    }
     if s.kind == "invoice" {
-        let event = if status == "paid" { "invoice.paid" } else { "invoice.partially_paid" };
-        crate::webhooks::emit(st, ctx.id, event, data).await;
+        let event = match status {
+            "paid" if !was_paid => "invoice.paid",
+            "partial" => "invoice.partially_paid",
+            _ => return,
+        };
+        crate::webhooks::emit(st, ctx.id, event, data(last)).await;
     }
 }
 
@@ -3929,6 +3937,8 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
     cn.doc.payments.push(for_cn);
     let stale = crate::payments::retire_stale_link(&mut inv);
     save_all(st, ctx, &mut [&mut inv, &mut cn]).await?;
+    // Both entries have the same id. The credit settles the invoice once.
+    emit_payments(st, ctx, &inv, &[pid], false).await;
     crate::payments::switch_off(st, ctx, stale).await;
     ctx.audit(
         &st.db,

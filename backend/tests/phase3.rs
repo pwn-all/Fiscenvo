@@ -174,9 +174,23 @@ async fn trash_documents_import_export() {
     assert_eq!((r["created"]["expenses"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(1)));
     // A credit note settles the invoice it corrects: one applied-credit entry links both documents.
     let iid = issued["id"].as_str().unwrap();
+    ceo.ok(
+        "POST",
+        &format!("{base}/automation-rules"),
+        Some(json!({"name":"Settled","object":"invoice","event":"paid",
+        "actions":[{"kind":"task","text":"Close account"}]})),
+    )
+    .await;
     let cn = ceo.ok("POST", &format!("{base}/invoices/{iid}/credit-note"), None).await;
     let cn = ceo.ok("POST", &format!("{base}/invoices/{}/issue", cn["id"].as_str().unwrap()), None).await;
     assert_eq!(cn["payments"][0]["applied_with"], iid);
+    let settled: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM automation_events WHERE record_id=$1::uuid AND event='paid'")
+            .bind(iid)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(settled, 1);
 
     // --- CSV export and full backup → restore into a second company --------------------------------
     let (status, csv) = ceo.call("GET", &format!("{base}/export/customers.csv"), None).await;

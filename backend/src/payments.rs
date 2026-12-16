@@ -774,6 +774,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             s.imported.is_none_or(|c| d > c) && issued.is_none_or(|i| d >= i) && d <= invoices::today()
         })
     };
+    let was_paid = !found.is_empty() && s.payment_status(&s.doc.totals()) == "paid";
     for Receipt { provider, link, reference, mut amount, mut date, authorized, payout } in found {
         let provider = canonical_provider(&provider);
         let plugin = provider.starts_with("plugin:");
@@ -869,9 +870,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     switch_off(st, ctx, stale).await;
     if !added.is_empty() {
         ctx.audit(&st.db, "payments.online_recorded", json!({ "invoice_id": s.id, "count": added.len() })).await;
-        for id in &added {
-            invoices::emit_payment(st, ctx, s, *id).await;
-        }
+        invoices::emit_payments(st, ctx, s, &added, was_paid).await;
         if overpaid(s) > Decimal::ZERO {
             // Money Stripe took beyond the total (a link paid after a manual payment): recorded, as it is in
             // the bank, and left as a credit on the customer to refund (owners and admins are emailed).
@@ -1441,7 +1440,7 @@ async fn store_refund(
                 }
                 ctx.audit(&st.db, "payments.refund_recorded", ids).await;
                 if let Some((pid, cn)) = cn {
-                    invoices::emit_payment(st, ctx, &cn, pid).await;
+                    invoices::emit_payments(st, ctx, &cn, &[pid], false).await;
                 }
             }
             Ok(_) if r.status == "failed" => ctx.audit(&st.db, "payments.refund_failed", ids).await,

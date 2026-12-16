@@ -992,6 +992,9 @@ async fn match_chargeback(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Accou
         }];
         save_line(&mut tx, ctx, t, "unmatched").await?;
         tx.commit().await?;
+        if amount > Decimal::ZERO {
+            invoices::emit_payments(st, ctx, &s, &[pid], false).await;
+        }
         invoices::touch_portals(st, ctx, &[&mut s]).await;
         ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "links": 1, "by": "dispute" })).await;
         Ok(true)

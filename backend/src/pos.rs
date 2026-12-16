@@ -1679,9 +1679,8 @@ async fn drop_pending(st: &AppState, ctx: &CompanyCtx, session: Uuid, id: Uuid) 
 async fn issue(st: &AppState, ctx: &CompanyCtx, id: Uuid, session: Uuid, number: Option<&str>) -> AppResult<Stored> {
     match invoices::issue_in_series(st, &engine(ctx), id, number).await {
         Ok(s) => {
-            for p in &s.doc.payments {
-                invoices::emit_payment(st, ctx, &s, p.id).await;
-            }
+            let payments: Vec<_> = s.doc.payments.iter().filter(|p| p.applied_with.is_none()).map(|p| p.id).collect();
+            invoices::emit_payments(st, ctx, &s, &payments, false).await;
             Ok(s)
         }
         Err(e) => {

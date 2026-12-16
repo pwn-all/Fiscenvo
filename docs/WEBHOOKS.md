@@ -31,7 +31,7 @@ To get the details, the receiver calls the [HTTP API](API.md) with an [API token
 | `invoice.issued`, `credit_note.issued` | `object`, `id`, `number`, `status: "issued"` |
 | `payment.recorded`, `payment.deleted` | `object` (`invoice` or `credit_note`), `id`, `number`, `status` (`paid`, `partial`, `unpaid`), `payment_id` |
 | `cheque.bounced` | `id` (the cheque), `direction` (`in` received, `out` issued), `status` ([BANK.md](BANK.md#cheques)) |
-| `invoice.paid`, `invoice.partially_paid` | as `payment.recorded`, sent with it for invoices |
+| `invoice.paid`, `invoice.partially_paid` | as `payment.recorded`, with the last payment ID of the batch |
 | `quote.created` | `object: "quote"`, `id`, `number`, `status: "draft"` |
 | `quote.converted` | `object: "quote"`, `id`, `number`, `status: "converted"`, `invoice_id` (or `sales_order_id`) |
 | `sales_order.created`, `sales_order.confirmed` | `object: "sales_order"`, `id`, `number`, `status` |
@@ -44,6 +44,12 @@ To get the details, the receiver calls the [HTTP API](API.md) with an [API token
 | `filing.approved`, `filing.filed` | `object: "filing"`, `kind` (`vat`, `excise`, `ct`), `period_start`, `status` |
 | `bank.lines_imported` | `object: "bank_import"`, `id`, `account_id`, `count` |
 | `webhook.test` | sent by **Send test event** only |
+
+Each tender or receipt has its own `payment.recorded`. A credit applied to an invoice also produces
+one entry, even though no cash moves. A split payment produces one invoice event for the resulting
+balance. Only a change to paid sends `invoice.paid`, including settlement by cheque. Clearing the
+cheque or receiving excess money leaves it paid. If a bounce or chargeback reopens the balance,
+settling it again sends another event.
 
 `filing.filed` is sent when an admin marks the return filed or an HTTP integrator confirms filing.
 A submission or a plugin answer awaiting confirmation stays silent until the return is filed.
