@@ -76,9 +76,10 @@ A reverse-charge line appears once, on the liability side in the period of suppl
 to the reconciliation in the period of recovery, which may be later (VAT Decree-Law Arts. 25, 48 and 55). The recoverable VAT (boxes 9 and 10 of the return) is
 part of the check, but it is not a FAF column: VATValueAED is the VAT on the document, including
 VAT that cannot be recovered. The Requirements Document has no field for the recoverable part or for
-partial exemption (test case 1, item 14), so the file is unchanged: the check adds the residual input
-tax the period's percentage recovers ([TAX-FILING.md](TAX-FILING.md#partial-exemption)) to the VAT the
-documents recover themselves, and the ledger table carries the `vat_recovery` entries (7260).
+partial exemption (test case 1, item 14), so the file is unchanged. For a range covering several VAT returns
+the check totals the recoverable VAT in each period's boxes. It compares that amount with the VAT recovered
+directly on documents plus the individual residual allocations used in the books
+([TAX-FILING.md](TAX-FILING.md#partial-exemption)). The ledger table carries the `vat_recovery` entries (7260).
 
 ### 3. Supply listing
 

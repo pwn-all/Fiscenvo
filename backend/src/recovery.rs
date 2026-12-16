@@ -965,14 +965,23 @@ impl Annual {
     }
 }
 
-/// The VAT periods of `[start, end]`.
+/// The VAT periods of `[start, end]`. Keep any partial first and last days in the requested range.
+pub(crate) fn sections(cal: &Calendar, start: Date, end: Date) -> impl Iterator<Item = (Date, Date)> {
+    periods(cal, start, end).into_iter().map(move |p| (p.start.max(start), p.end.min(end)))
+}
+
+/// Returns have one apportionment. Audit files and packs can cover several returns.
+pub(crate) fn for_range(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date) -> Vec<Figures> {
+    sections(cal, start, end).filter_map(|(a, b)| for_return(s, cal, docs, a, b)).collect()
+}
+
 fn periods(cal: &Calendar, start: Date, end: Date) -> Vec<filings::Period> {
     let mut out = Vec::new();
     let mut cursor = start;
     while cursor <= end {
         let p = filings::vat_period(cal, cursor);
         out.push(p);
-        let Some(next) = p.end.next_day() else { break };
+        let Some(next) = p.end.next_day().filter(|d| *d > cursor) else { break };
         cursor = next;
     }
     out

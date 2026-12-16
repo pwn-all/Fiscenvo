@@ -524,9 +524,8 @@ struct Inputs {
     pending: Vec<Uuid>,
     /// Issued invoices of other periods (the wash-up of a tax year reads them).
     others: Vec<Stored>,
-    /// Input tax apportionment (VAT returns of a company with exempt supplies; `vat_inputs`). Boxed: these inputs
-    /// live in futures the assistant and MCP nest deeply.
-    recovery: Option<Box<recovery::Figures>>,
+    /// One apportionment per VAT period, also for a report spanning several returns.
+    recovery: Vec<recovery::Figures>,
     residual: recovery::Residual,
     /// Income booked straight from bank lines dated in the period (`vat_inputs`).
     income: Vec<crate::bank::Income>,
@@ -641,7 +640,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         liabilities: Vec::new(),
         pending,
         others,
-        recovery: None,
+        recovery: Vec::new(),
         residual: Default::default(),
         income: Vec::new(),
         corrections: Vec::new(),
@@ -1053,7 +1052,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     };
     inp.residual = Box::pin(residual_bills(st, ctx, &s, &cal, &history)).await?;
     let docs = recovery::Docs { assigned: Some(&inp.residual), expenses: &expenses, ..history };
-    inp.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
+    inp.recovery = recovery::for_range(&s, &cal, &docs, p.start, p.end);
     // A member that left its VAT group keeps its share of the group's later wash-up (`vat_group::Share::left`): its books
     // post it on the day the group's return reports it, which this return does not (so it is in `entered`).
     let r = &inp.residual;
@@ -1061,7 +1060,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     let kept: Decimal =
         r.adjustments.iter().filter(|a| p.start <= a.on && a.on <= p.end && !pooled(a.on)).map(|a| a.amount).sum();
     if filer.is_none() && !kept.is_zero() {
-        inp.members_adjustment = Some(inp.recovery.as_ref().map_or(Decimal::ZERO, |r| r.adjustment) + kept);
+        inp.members_adjustment = Some(inp.recovery.iter().map(|r| r.adjustment).sum::<Decimal>() + kept);
     }
     Ok(inp)
 }
@@ -1476,7 +1475,7 @@ fn vat_figures(
             _ => {}
         }
     }
-    if let Some(r) = &inp.recovery {
+    for r in &inp.recovery {
         let (net9, vat9, net10, vat10) = r.period.boxes();
         add("9", net9, vat9);
         add("10", net10, vat10);
@@ -1601,7 +1600,7 @@ fn vat_figures(
     let (in9, in10) = (get("9"), get("10"));
     // The partial exemption wash-up and actual-use adjustments and the capital assets scheme go in box 9's adjustment
     // column (Executive Regulation Art. 55(9)-(11), 58(15)-(16); VATGIT1; FTA "VAT User Guide | Returns" (2021), box 9).
-    let wash_up = inp.recovery.as_ref().map_or_else(zero, |r| r.adjustment);
+    let wash_up = inp.recovery.iter().fold(zero(), |sum, r| sum + r.adjustment);
     let (in_amount, in_vat, in_adj) = (in9.0 + in10.0, in9.1 + in10.1, a("9") + wash_up + auto9 + auto10);
     push("9", Some(in9.0), Some(in9.1), Some(in_adj));
     push("10", Some(in10.0), Some(in10.1), None);
@@ -1831,7 +1830,7 @@ fn vat_figures(
     check(&mut checks, "bad_debt_recovered", "info", recovered);
     let ids =
         |f: &dyn Fn(&StoredExpense) -> bool| inp.expenses.iter().filter(|e| f(e)).map(|e| e.id.to_string()).collect();
-    if inp.recovery.as_ref().is_some_and(|r| !r.period.computed) {
+    if inp.recovery.iter().any(|r| !r.period.computed) {
         let residual = ids(&|e| !e.data.totals().residual_vat_aed.is_zero());
         check(&mut checks, "expense_recovery_percent_unknown", "warning", residual);
     }
@@ -1853,8 +1852,16 @@ fn vat_figures(
         // how the FTA is told the scheme is applied (Decree-Law Art. 43(1); VATGPM1 section 6.1).
         "profit_margin_scheme": margin_scheme,
     });
-    if let Some(r) = &inp.recovery {
-        figures["recovery"] = json!(r);
+    match inp.recovery.as_slice() {
+        [] => {}
+        [r] => figures["recovery"] = json!(r),
+        periods => {
+            figures["recovery"] = json!({
+                "periods": periods,
+                "recoverable": periods.iter().map(|r| r.period.recoverable).sum::<Decimal>(),
+                "adjustment": wash_up,
+            })
+        }
     }
     // Only when there is something: figures approved before would otherwise read as changed since approval. No names:
     // the AI review gets the figures.
@@ -3382,9 +3389,11 @@ async fn group_inputs(
     let mut all = vat_inputs(st, ctx, p, Some((ctx, me, &supplies))).await?;
     // The wash-up each member's books post at its own figures, of its own tax years only (the one that ended the day
     // before it joined: `recovery::Settings::group_year`), with the shares of those released from deferral.
-    let own = |r: &Option<Box<recovery::Figures>>| {
-        r.as_ref()
-            .map_or(Decimal::ZERO, |r| r.annual.as_ref().map_or(Decimal::ZERO, recovery::Annual::total) + r.released)
+    let own = |periods: &[recovery::Figures]| {
+        periods
+            .iter()
+            .map(|r| r.annual.as_ref().map_or(Decimal::ZERO, recovery::Annual::total) + r.released)
+            .sum::<Decimal>()
     };
     let mut members_adjustment = own(&all.recovery);
     // Whose each pooled purchase and asset is: what a member keeps of the return (`Share`).
@@ -3515,10 +3524,12 @@ async fn group_inputs(
         flag_legacy(&cal, &all.history, &filed, &mut all.residual, reports);
     }
     docs.assigned = Some(&all.residual);
-    all.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
+    all.recovery = recovery::for_range(&s, &cal, &docs, p.start, p.end);
     // The yearly adjustments the return reports, shared over the members' purchases and assets: their books post the
     // group's figures (`recovery::postings_net_of_assets`), so the reconciliation finds nothing left to explain.
-    let adjustments = recovery::group_adjustments(&s, &cal, &docs, p.start, p.end);
+    let adjustments: Vec<_> = recovery::sections(&cal, p.start, p.end)
+        .flat_map(|(a, b)| recovery::group_adjustments(&s, &cal, &docs, a, b))
+        .collect();
     // What the members of this return keep posts in the books it reads (`shares`); a member that left before it keeps
     // the share of its purchases from its days in too, which its own books post outside them (entered here, and in its
     // own return's reconciliation, `vat_inputs`).

@@ -820,10 +820,13 @@ async fn build_for(
     let return_net = box_sum(&|b| output_box(b) || b == "4" || b == "5", "amount");
     let return_vat = box_sum(&output_box, "vat");
     let return_recoverable = box_sum(&|b| b == "9" || b == "10", "vat");
-    // Residual input tax is recovered per period, not per document (docs/TAX-FILING.md "Partial exemption").
-    let residual_recovered: Decimal =
-        snap.figures["recovery"]["recoverable"].as_str().and_then(|x| x.parse().ok()).unwrap_or_default();
-    p_recoverable += residual_recovered;
+    // Independently total the allocations the books use. The return side sums
+    // the boxes of each period. A cash-blocked bill's later release is an adjustment.
+    for e in snap.expenses.iter().filter(|e| !e.data.cash_blocked()) {
+        if let Some((a, b)) = snap.residual.recovered.get(&e.id) {
+            p_recoverable += *a + *b;
+        }
+    }
     let mut warnings = Vec::new();
     if payroll_hidden(st, ctx).await? {
         warnings.push("payroll_not_included");

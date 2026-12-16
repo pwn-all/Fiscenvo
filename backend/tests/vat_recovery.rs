@@ -2520,3 +2520,20 @@ async fn cash_report_shows_actual_recovery_and_payments_through_its_end() {
         assert_eq!(row["how"]["payments"].as_array().unwrap().len(), usize::from(blocked == "0"));
     }
 }
+
+#[tokio::test]
+async fn faf_sums_recovery_at_each_vat_periods_percentage() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({"exempt_supplies":true}))).await;
+    post(&mut b, &base, purchase("2026-01-03", "2000", "100", "taxable", json!({}))).await;
+    post(&mut b, &base, purchase("2026-02-01", "20000", "1000", "residual", json!({}))).await;
+    post(&mut b, &base, purchase("2026-05-01", "2000", "100", "exempt", json!({}))).await;
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!((vat_box(&q1, "9").1, vat_box(&q2, "9").1), ("1100".to_string(), "0".to_string()));
+    let faf = b.ok("GET", &format!("{base}/faf/check?from=2026-01-01&to=2026-06-30"), None).await;
+    let p = &faf["purchases"];
+    assert_eq!([&p["recoverable_vat"], &p["return_recoverable_vat"]].map(n), ["1100", "1100"]);
+    assert_eq!(p["ok"], true);
+    assert_eq!(faf["vat_accounts"]["ok"], true);
+}
