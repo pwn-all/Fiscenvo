@@ -78,7 +78,8 @@ to the reconciliation in the period of recovery, which may be later (VAT Decree-
 part of the check, but it is not a FAF column: VATValueAED is the VAT on the document, including
 VAT that cannot be recovered. The Requirements Document has no field for the recoverable part or for
 partial exemption (test case 1, item 14), so the file is unchanged. For a range covering several VAT returns
-the check totals the recoverable VAT in each period's boxes. It compares that amount with the VAT recovered
+the check totals the recoverable VAT in each period's boxes. A partial period uses the percentage and
+rounding allocations of its full return for the purchases in the file. The check compares that amount with the VAT recovered
 directly on documents plus the individual residual allocations used in the books
 ([TAX-FILING.md](TAX-FILING.md#partial-exemption)). The ledger table carries the `vat_recovery` entries (7260).
 

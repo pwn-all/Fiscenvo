@@ -2537,3 +2537,24 @@ async fn faf_sums_recovery_at_each_vat_periods_percentage() {
     assert_eq!(p["ok"], true);
     assert_eq!(faf["vat_accounts"]["ok"], true);
 }
+
+#[tokio::test]
+async fn a_partial_faf_uses_the_whole_periods_percentage_at_both_ends() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({"exempt_supplies":true}))).await;
+    for (date, use_) in [
+        ("2026-01-03", "taxable"),
+        ("2026-02-01", "residual"),
+        ("2026-03-03", "exempt"),
+        ("2026-05-01", "residual"),
+        ("2026-06-03", "taxable"),
+    ] {
+        post(&mut b, &base, purchase(date, "20000", "1000", use_, json!({}))).await;
+    }
+    let faf = b.ok("GET", &format!("{base}/faf/check?from=2026-02-01&to=2026-05-01"), None).await;
+    let p = &faf["purchases"];
+    // The January and June bills set the rates (50% and 100%), but are outside the file.
+    assert_eq!([&p["recoverable_vat"], &p["return_recoverable_vat"]].map(n), ["1500", "1500"]);
+    assert_eq!(p["ok"], true);
+    assert_eq!(faf["vat_accounts"]["ok"], true);
+}

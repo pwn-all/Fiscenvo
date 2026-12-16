@@ -1110,6 +1110,19 @@ pub(crate) struct VatSnapshot {
 pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<VatSnapshot> {
     snapshot(st, ctx, start, end, None).await
 }
+async fn snapshot_inputs(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    p: &Period,
+    group: Option<&(crate::vat_group::Group, Vec<CompanyCtx>)>,
+) -> AppResult<Inputs> {
+    if let Some((g, members)) = group {
+        Box::pin(group_inputs(st, ctx, p, g, members)).await
+    } else {
+        Box::pin(vat_inputs(st, ctx, p, None)).await
+    }
+}
+
 pub(crate) async fn snapshot(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1118,11 +1131,43 @@ pub(crate) async fn snapshot(
     group: Option<&(crate::vat_group::Group, Vec<CompanyCtx>)>,
 ) -> AppResult<VatSnapshot> {
     let p = Period { start, end, due: end };
-    let mut inp = if let Some((g, members)) = group {
-        Box::pin(group_inputs(st, ctx, &p, g, members)).await?
-    } else {
-        Box::pin(vat_inputs(st, ctx, &p, None)).await?
-    };
+    let mut inp = Box::pin(snapshot_inputs(st, ctx, &p, group)).await?;
+    // A file can start or end inside a return. The percentage and the allocation
+    // of rounding differences are still those for the entire VAT period (ER Art. 55).
+    if let Some(cal) = &inp.calendar {
+        for r in &mut inp.recovery {
+            let (Some(a), Some(b)) = (v::parse_date(&r.period.start), v::parse_date(&r.period.end)) else { continue };
+            let whole = vat_period(cal, a);
+            if (a, b) == (whole.start, whole.end) {
+                continue;
+            }
+            let purchases: Vec<_> = inp
+                .expenses
+                .iter()
+                .filter(|e| {
+                    e.data.tax_point().is_some_and(|d| a <= d && d <= b) && e.data.residual_by_box() != [zero(); 2]
+                })
+                .collect();
+            if purchases.is_empty() {
+                continue;
+            }
+            let full = Box::pin(snapshot_inputs(st, ctx, &whole, group)).await?;
+            let Some(rate) = full.recovery.first().map(|r| &r.period) else { continue };
+            r.period.percent = rate.percent;
+            r.period.computed = rate.computed;
+            r.period.recoverable = zero();
+            r.period.recoverable_box10 = zero();
+            for e in purchases {
+                if let Some(&(nine, ten)) = full.residual.recovered.get(&e.id) {
+                    inp.residual.recovered.insert(e.id, (nine, ten));
+                    if !e.data.cash_blocked() {
+                        r.period.recoverable += nine + ten;
+                        r.period.recoverable_box10 += ten;
+                    }
+                }
+            }
+        }
+    }
     let stored = stored_returns(&st.db, ctx, "vat", (start, end), true).await?;
     let mut corrections: Vec<(Date, Correction)> =
         stored.iter().flat_map(|(to, data)| data.corrections.iter().map(|c| (*to, c.clone()))).collect();
