@@ -883,6 +883,26 @@ async fn draft(ceo: &mut Browser, base: &str, cust: &str, price: &str) -> String
     d["id"].as_str().unwrap().to_string()
 }
 
+#[tokio::test]
+async fn future_collections_do_not_free_credit_today() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("dated").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block"}}))).await;
+    let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    set_customer(&mut ceo, &base, &c, json!({"credit_limit":"1050"})).await;
+    let (inv, _) = invoice(&mut ceo, &base, &c, &day(0), &day(30), "1000", false).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{inv}/payments"),
+        Some(json!({"date":day(1),"amount":"1050","method":"30"})),
+    )
+    .await;
+    let next = draft(&mut ceo, &base, &c, "0.01").await;
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{next}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_limit_exceeded")));
+    assert_eq!(ceo.ok("GET", &format!("{base}/customers/{c}"), None).await["credit"]["owed"], "1050.00");
+}
+
 /// B073 and B074: credit limits and holds on invoices and sales orders (warn, block, override, two at once), the
 /// recurring invoice they hold back; dunning levels before and after the due date, one letter per customer with the
 /// statement, pauses, escalation to a hold, overlapping runs.
