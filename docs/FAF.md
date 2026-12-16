@@ -8,7 +8,8 @@ registered for excise can also download the [Excise Tax FAF](#excise-tax-faf).
 Go to **Tax → FTA Audit File (FAF)**, choose the period, and **Check**. When the summary reconciles,
 **Download** the file. Owners, admins and accountants can export; viewers cannot. Each download is
 recorded in the audit log as `faf.exported`, with the period and whether the file reconciled.
-Checking without downloading is not recorded.
+Checking without downloading is not recorded. Changing the company, file type or dates discards
+the previous check and seal. A pending response for the old selection will not start a download.
 
 ## Sources
 
