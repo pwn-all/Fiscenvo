@@ -2518,7 +2518,11 @@ async fn linked_original(
 
 /// A document in another currency without a rate takes the Central Bank's for its date of supply; returns
 /// where its rate came from (docs/FX-RATES.md). A credit note keeps its invoice's rate, given by the caller.
-async fn vat_rate(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> AppResult<Option<crate::fx::Source>> {
+pub(crate) async fn vat_rate(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    input: &mut InvoiceInput,
+) -> AppResult<Option<crate::fx::Source>> {
     if input.credit() {
         return Ok(None);
     }

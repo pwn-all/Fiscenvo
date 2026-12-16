@@ -1822,6 +1822,9 @@ async fn bank_zero_rated_income_after_golive_needs_an_einvoice() {
         (Some("issued"), Some("0.00"), Some("900.00"))
     );
     assert!(inv["einvoice_due"].is_string(), "queued for transmission: {inv}");
+    assert_eq!(inv["issue_date"], fiscenvo::invoices::today().to_string());
+    assert_eq!(inv["supply_date"], "2026-12-11");
+    assert_eq!(inv["payments"][0]["date"], "2026-12-11");
     // Reset removes the receipt. A retry resumes the issued sale even when its match is missing.
     ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("Z2")), None).await;
     let changed = json!({ "customer_id": customer["id"], "description": "Different service" });
@@ -1837,6 +1840,37 @@ async fn bank_fixture(who: &str) -> Option<(sqlx::PgPool, Browser, String, Value
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (b, base, customer, acc) = falcon(&app, who).await;
     Some((db, b, base, customer, acc))
+}
+
+#[tokio::test]
+async fn bank_invoice_uses_the_supply_rate_and_the_receipt_keeps_the_bank_rate() {
+    let Some((db, mut owner, base, customer, _)) = bank_fixture("receipt-rate").await else { return };
+    let bank = format!("{base}/bank");
+    let eur = owner
+        .ok(
+            "POST",
+            &format!("{bank}/accounts"),
+            Some(json!({"name":"Euro account","currency":"EUR","exchange_rate":"4"})),
+        )
+        .await;
+    sqlx::query(
+        "INSERT INTO fx_rates (provider, date, base, currency, rate)
+                 VALUES ('cbuae', '2026-03-19', 'EUR', 'AED', 4.2) ON CONFLICT DO NOTHING",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let lines = statement(&mut owner, &base, eur["id"].as_str().unwrap(), "19/03/2026;Export;EX;;100.00\n").await;
+    let path = format!("{bank}/transactions/{}/invoice/issue", lines["EX"]["id"].as_str().unwrap());
+    let sale = owner.ok("POST", &path, Some(json!({"customer_id":customer["id"],"description":"Export"}))).await;
+    let inv = owner.ok("GET", &format!("{base}/invoices/{}", sale["invoice_id"].as_str().unwrap()), None).await;
+    assert_eq!(inv["exchange_rate"], "4.2");
+    assert_eq!(inv["fx_source"]["date"], "2026-03-19");
+    assert_eq!(inv["payments"][0]["rate"], "4");
+    let day = &fiscenvo::invoices::today().to_string();
+    assert_eq!(balance(&mut owner, &base, day, "4000").await, dec("-420"));
+    assert_eq!(balance(&mut owner, &base, day, "7300").await, dec("20"));
+    assert_eq!(balance(&mut owner, &base, day, "1100").await, dec("0"));
 }
 
 #[tokio::test]

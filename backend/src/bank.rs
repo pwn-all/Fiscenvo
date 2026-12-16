@@ -4787,7 +4787,7 @@ struct InvoiceFromLineIn {
 
 /// "Create invoice from this line" (B065): money in that is a zero-rated supply gets its tax invoice (Decree-Law Art.
 /// 65(1)) and, after the go-live, its e-invoice (MD 243/2025 Art. 3): a draft of one zero-rated service line for the
-/// line's amount, dated the line's day, issued (queued for transmission when e-invoicing applies) and matched.
+/// line's amount, issued today (queued for transmission when e-invoicing applies) and matched.
 async fn invoice_from_line(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -4828,9 +4828,14 @@ async fn issue_for_line(
     let description = if description.is_empty() { t.data.description.as_str() } else { description };
     // A credit transfer names the payee's IBAN (PINT AE ibr-192-ae): without one in the profile, the means stays open.
     let iban = ctx.profile(&st.db).await?.bank.is_some_and(|b| b.iban.is_some());
+    // IBT-002 is today. Earlier payment fixes the supply date (Decree-Law Art. 25,
+    // MoF e-invoicing guidelines §12.2(23)), and the match keeps the bank date.
+    let today = invoices::today();
+    let bank_day = t.date.to_string();
     let input: invoices::InvoiceInput = serde_json::from_value(json!({
-        "kind": "invoice", "customer_id": req.customer_id, "issue_date": t.date.to_string(), "currency": a.currency,
-        "exchange_rate": a.exchange_rate, "payment_means": if iban { "30" } else { "1" }, "transaction_flags": "00000000",
+        "kind": "invoice", "customer_id": req.customer_id, "issue_date": today.to_string(), "currency": a.currency,
+        "supply_date": (t.date < today).then_some(&bank_day),
+        "payment_means": if iban { "30" } else { "1" }, "transaction_flags": "00000000",
         "lines": [{ "description": description.chars().take(500).collect::<String>(), "item_type": "S", "quantity": "1",
                     "unit_code": "C62", "unit_price": t.data.amount.to_string(), "tax_category": "Z" }],
     }))
@@ -4843,15 +4848,31 @@ async fn issue_for_line(
         },
         None => None,
     };
-    let draft = if let Some(saved) = saved {
+    let draft = if let Some(mut saved) = saved {
         let original = &saved.doc.input;
         if original.customer_id != input.customer_id
             || original.currency != input.currency
-            || original.issue_date != input.issue_date
+            || original.supply_date.as_ref().is_some_and(|d| d != &bank_day)
+            || (saved.issued() && original.supply_date.is_none() && original.issue_date > bank_day)
             || saved.doc.totals().tax_inclusive != t.data.amount
             || !matches!(original.lines.as_slice(), [l] if l.tax_category == "Z" && l.description == input.lines[0].description)
         {
             return Err(AppError::conflict("invoice_changed", "Check the invoice already created from this line"));
+        }
+        // An interrupted issue may have left yesterday's draft or one dated on receipt.
+        // Reuse the same version under issue_loaded's conditional write. Never redate an issued invoice.
+        if !saved.issued() {
+            let d = &mut saved.doc.input;
+            d.issue_date = input.issue_date;
+            d.supply_date = input.supply_date;
+            d.issue_date_reason = None;
+            if d.due_date.as_ref().is_some_and(|due| due < &d.issue_date) {
+                d.due_date = None;
+            }
+            // Older drafts inherited the bank rate. It belongs on the match alone.
+            d.reset_rate(None);
+            saved.doc.fx_source = invoices::vat_rate(st, ctx, d).await?;
+            invoices::validate(d)?;
         }
         saved
     } else {

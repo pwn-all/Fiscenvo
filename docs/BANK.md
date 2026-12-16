@@ -238,10 +238,12 @@ MD 243/2025 Art. 4(1) (`financial_services`, `sovereign`, `airline_ticket`, `air
 `tax_group` from 1 January 2027 through 31 December 2028). The line keeps it and the audit log has `bank.zero_rated_without_einvoice`. Exempt income (deposit
 interest, Executive Regulation Art. 42) and out-of-scope income need none. **Create invoice from this line** (`POST
 /transactions/:id/invoice/issue { customer_id, description }`, sales area; API tokens: `full`) issues an invoice of one
-zero-rated service line for the line's amount on its date (credit transfer when the profile has an IBAN), queued for
-e-invoicing, and matches the line to it. Concurrent requests for the same line return `409 already_reconciled`
+zero-rated service line for the amount received (credit transfer when the profile has an IBAN). It uses today's
+issue date and the bank date for the payment and any earlier supply (VAT Decree-Law Art. 25). For a foreign
+receipt, the invoice uses the Central Bank rate for the supply date (Art. 69). The match keeps the bank
+rate and posts any exchange difference to 7300. It queues the invoice for e-invoicing and matches the line to it. Concurrent requests for the same line return `409 already_reconciled`
 while the first runs. The line keeps its invoice ID through reset. Retrying with the same customer and description
-on an unmatched line resumes the draft or matches the existing issued invoice. Check the original invoice if the
+on an unmatched line dates the saved draft on actual issue or matches the existing issued invoice unchanged. Check the original invoice if the
 details differ (`409 invoice_changed`). Deleting a draft left that way lets the line create a new one.
 
 The VAT return lists such lines that record no reason (booked before this
