@@ -272,7 +272,9 @@ A session must pass **all** of these checks on every request:
    network (`SESSION_IP_BINDING`: `strict` = same IP, `subnet` = same /24 or /48, `off`) recorded at login.
 5. **Lifetime:** absolute TTL (`SESSION_TTL_HOURS`, default 12) and idle timeout
    (`SESSION_IDLE_MINUTES`, default 60).
-6. **Device-bound sessions** (B163; W3C Device Bound Session Credentials, Chrome 146 on Windows first): the
+6. **Device-bound sessions** (B163; W3C Device Bound Session Credentials, Chrome 146 on Windows first). **Off by
+   default** (`DBSC=on` turns them on) until they are verified with a real Chrome's refreshes: off, the server offers no
+   registration and asks no session for the bound cookie, so sessions bound while it was on go on without it. On, the
    response that makes a session full (a sign-in with a second factor, a passkey sign-in, a first factor
    enrolled) carries `Secure-Session-Registration: (ES256);path="/api/auth/dbsc/register";challenge=…;
    authorization=…`. A browser that supports it registers a key kept in the device's TPM with a `dbsc+jwt` proof
@@ -286,7 +288,10 @@ A session must pass **all** of these checks on every request:
    rate-limited per session, a proof from another key revokes the session like a bad signature
    (`session.revoked_suspicious`, reason `dbsc`), and a session that signed out answers `{continue: false}`. The
    bound cookie is an extra credential beside `__Host-einv_sid`, which alone carries the session key the server
-   never stores. Malware that copies the browser profile takes both cookies but not the TPM key. Browsers without
+   never stores. Malware that copies the browser profile takes both cookies but not the TPM key. A bound session
+   whose cookie lapsed is never let go on the WebCrypto device signature alone (a profile copy carries that key's
+   records too): it keeps answering `401 dbsc_refresh_required` until the browser renews the cookie or the person
+   signs in again. Browsers without
    DBSC, and local http mode, work as before. Tested with simulated requests only (`tests/dbsc.rs`): the Chromium
    that tests the UI (Chrome for Testing 160 on Linux) registers no session, with or without
    `--enable-features=DeviceBoundSessions` (15 December 2026, a local server asking with both header names); a check
@@ -1020,6 +1025,7 @@ own decompression).
 
 - Metadata listed under [Non-goals](#non-goals-read-this-before-deploying) is plaintext in the
   database; protect it with disk encryption of the database volume and backups.
-- Device Bound Session Credentials (DBSC) are used where the browser supports them (Chrome on Windows first);
-  the custom request signatures stay for every browser.
+- Device Bound Session Credentials (DBSC) are off by default (`DBSC=on`) until verified with a real Chrome's
+  refreshes; on, they are used where the browser supports them (Chrome on Windows first). The custom request
+  signatures stay for every browser.
 - A self-hosted operator can modify the server. Choose an operator you trust, or host it yourself.

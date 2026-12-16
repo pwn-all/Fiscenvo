@@ -324,17 +324,10 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
         return Err(AppError::unauthorized("session_binding_mismatch"));
     }
     // A session Chrome bound to the device's key (DBSC, B163): its short-lived cookie too, which only that key renews.
-    // A browser that registered but never renewed it before it lapsed does not run DBSC refreshes here: the binding is
-    // dropped (once the device signature below proves the key) instead of signing the person out. A session that has
-    // renewed at least once, or whose cookie is still current, must keep presenting it.
-    let mut unbind = false;
-    if row.get::<bool, _>("dbsc") && !crate::dbsc::bound(&parts.headers, &row, now) {
-        let never_renewed = row.get::<Option<Vec<u8>>, _>("dbsc_cookie_prev").is_none();
-        let lapsed = row.get::<Option<OffsetDateTime>, _>("dbsc_until").is_none_or(|until| until <= now);
-        if !(never_renewed && lapsed) {
-            return Err(AppError::unauthorized("dbsc_refresh_required"));
-        }
-        unbind = true;
+    // Never dropped on the device signature alone: a copied browser profile carries that key. With `DBSC` off the
+    // cookie is not asked for.
+    if st.cfg.dbsc && row.get::<bool, _>("dbsc") && !crate::dbsc::bound(&parts.headers, &row, now) {
+        return Err(AppError::unauthorized("dbsc_refresh_required"));
     }
 
     // Proof of possession of the device key.
@@ -359,9 +352,6 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
     }
     if !st.guard.fresh_signature(&sig.to_bytes(), ts).await? {
         return Err(AppError::unauthorized("bad_signature"));
-    }
-    if unbind {
-        crate::dbsc::unbind(st, &id_hash, user_id, &ip).await?;
     }
     let mfa: bool = row.get("mfa");
     // An owner or admin asked for a new password (`team::require_password_change`): nothing else until then, not

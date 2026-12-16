@@ -4,7 +4,8 @@
 //! then on every request needs the short-lived bound cookie (`__Host-einv_bound`) next to the session cookie, which the
 //! browser keeps fresh by signing a new challenge every few minutes. Malware that copies the browser profile takes the
 //! cookies but not the key. Browsers that never register keep working as before (the WebCrypto device signature and the
-//! binding stay for everyone); local http mode sends no header (`__Host-` cookies need https).
+//! binding stay for everyone); local http mode sends no header (`__Host-` cookies need https). Off unless `DBSC=on`
+//! (`Config::dbsc`): then nothing is offered and the bound cookie is not asked for, so sessions bound earlier go on.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -42,9 +43,9 @@ fn attributes() -> String {
 
 /// `Secure-Session-Registration` for a session that just became full (a sign-in with a second factor, a passkey sign-in,
 /// a first factor enrolled): a registration challenge and a single-use authorization token, both bound to the session.
-/// None in local http mode.
+/// None with `DBSC` off (the default) and in local http mode.
 pub async fn registration(st: &AppState, session_hash: &[u8]) -> AppResult<Option<HeaderValue>> {
-    if !st.cfg.secure_cookie() {
+    if !st.cfg.dbsc || !st.cfg.secure_cookie() {
         return Ok(None);
     }
     let (challenge, authorization) =
@@ -160,20 +161,6 @@ pub(crate) fn bound(headers: &HeaderMap, row: &sqlx::postgres::PgRow, now: Offse
             && row.get::<Option<OffsetDateTime>, _>(until).is_some_and(|u| now < u)
     };
     fresh("dbsc_cookie", "dbsc_until") || fresh("dbsc_cookie_prev", "dbsc_prev_until")
-}
-
-/// Drops a session's device binding: Chrome registered it but never renewed the bound cookie before it lapsed, so the
-/// session goes on with the device signature alone (audited as `session.dbsc_dropped`).
-pub(crate) async fn unbind(st: &AppState, session_hash: &[u8], user: uuid::Uuid, ip: &str) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE sessions SET dbsc_id = NULL, dbsc_key = NULL, dbsc_cookie = NULL, dbsc_until = NULL, \
-         dbsc_cookie_prev = NULL, dbsc_prev_until = NULL WHERE id_hash = $1",
-    )
-    .bind(session_hash)
-    .execute(&st.db)
-    .await?;
-    crate::audit(&st.db, None, Some(user), "session.dbsc_dropped", serde_json::json!({}), ip).await;
-    Ok(())
 }
 
 /// The request's address and User-Agent against the session's binding (as `auth::authenticate` checks them).

@@ -890,7 +890,7 @@ The full design is in [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md). In short
   - sessions are bound to the fingerprint, `User-Agent` and network;
   - signatures cannot be replayed;
   - a mismatch burns the session immediately.
-- **Device-bound sessions (DBSC)** where the browser supports them (Chrome on Windows first): the session is also bound to a key in the computer's TPM, so copied browser files do not carry it elsewhere.
+- **Device-bound sessions (DBSC)**, off until verified with a real Chrome (`DBSC=on`), where the browser supports them (Chrome on Windows first): the session is also bound to a key in the computer's TPM, so copied browser files do not carry it elsewhere.
 - **Breached passwords refused**: the 100,000 passwords most found in breach data are checked offline, whole and as the word inside a longer password.
 - **Optional malware scan** (ClamAV, set by the operator) of every file from outside: CVs, supplier portal invoices, request links, employees' documents and bills by email.
 - **More:** TOTP codes usable once; rate limiting and timing-safe login; a strict CSP with

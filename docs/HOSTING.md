@@ -105,6 +105,7 @@ Set these on every instance (secrets from the secret store):
 | `RESIDENCY_ALLOWED_HOSTS` | the exact in-country host names the service may call: the mail relay, the ASP endpoints your customers use, an in-country AI gateway if you offer AI |
 | `PLUGINS` | `verified` and no extra `PLUGIN_TRUSTED_KEYS`: only plugins signed by the vendor run |
 | `LOG_FORMAT` | `json` |
+| `DBSC` | `off` (the default): device-bound sessions stay off until verified with a real Chrome's refreshes ([SECURITY-MODEL.md → Session protection](SECURITY-MODEL.md#session-protection-cookie-theft)) |
 | Messengers, phone calls, bank bridge, outreach | leave their variables empty unless their hosts are in the UAE and allowed |
 
 With `DATA_RESIDENCY=ae`, every outbound call to a host that is not in `RESIDENCY_ALLOWED_HOSTS` fails
