@@ -671,10 +671,10 @@ struct Book {
     leaves: Vec<Leave>,
     sheets: Vec<Sheet>,
     /// Absent days of every approved month, per employee: only for balances (`with_absences`).
-    absences: HashMap<Uuid, u32>,
+    absences: HashMap<Uuid, Vec<Date>>,
     /// Payroll's facts the balances need (`with_absences`): days encashed by approved runs per employee, and the
     /// full-time week part-time leave is a share of.
-    encashed: HashMap<Uuid, Decimal>,
+    encashed: crate::payroll::Encashments,
     full_time: Decimal,
     now: OffsetDateTime,
 }
@@ -699,7 +699,10 @@ impl Book {
     /// leave balances need.
     async fn with_absences(mut self, st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>) -> AppResult<Self> {
         for x in load_sheets(st, ctx, employee, None).await? {
-            *self.absences.entry(x.employee_id).or_default() += x.data.totals.absent_days;
+            self.absences
+                .entry(x.employee_id)
+                .or_default()
+                .extend(x.data.days.iter().filter(|day| day.absent).filter_map(|day| v::parse_date(&day.date)));
         }
         (self.full_time, self.encashed) = crate::payroll::leave_facts(st, ctx).await?;
         Ok(self)
@@ -724,20 +727,31 @@ impl Book {
 
     /// Annual leave (Decree-Law Art. 29) and this service year's sick leave (Art. 31), as of `as_of`.
     fn balances(&self, e: &Employee, as_of: Date) -> Value {
+        self.leave_balances(e, as_of).0
+    }
+
+    fn leave_balances(&self, e: &Employee, as_of: Date) -> (Value, AnnualBalance) {
         let person = self.settings.person(e.id);
         let mine: Vec<&Leave> = self.leaves.iter().filter(|l| l.employee_id == e.id).collect();
         let sum = |kind: &str, status: &str| -> u32 {
             mine.iter().filter(|l| l.doc.kind == kind && l.status == status).map(|l| l.days(&self.settings)).sum()
         };
-        // Unpaid leave is not service (Art. 33(2)); unpaid absence likewise (`calc::annual_accrued`).
-        let unpaid = sum("unpaid", "approved") + self.absences.get(&e.id).copied().unwrap_or(0);
         let joining = v::parse_date(&e.data.joining_date).unwrap_or(as_of);
         let until = e.data.end_date.as_deref().and_then(v::parse_date).map_or(as_of, |end| end.min(as_of));
+        // Art. 33(2) excludes unpaid leave from service. Count it and approved absences only
+        // inside the service interval used to earn this balance, even on a later approval.
+        let leave = leave_by_day(&self.leaves, e, &person);
+        let service = joining..=until;
+        let unpaid = leave.iter().filter(|(d, l)| service.contains(d) && l.kind == "unpaid").count();
+        let absent = self.absences.get(&e.id).into_iter().flatten().filter(|d| service.contains(d)).count();
+        let unpaid = (unpaid + absent) as u32;
         // A part-time worker's leave is their hours' share (Executive Regulation Art. 18).
         let ratio = crate::payroll::provisions::ratio(e.data.hours_per_week, self.full_time);
         let accrued = calc::annual_accrued(joining, until, unpaid, ratio);
         // Days paid in cash instead (Executive Regulation Art. 19(1)), by approved payroll runs.
-        let encashed = self.encashed.get(&e.id).copied().unwrap_or_default();
+        let payouts = self.encashed.get(&e.id).into_iter().flatten();
+        let encashed: Decimal = payouts.clone().map(|(_, days)| days).sum();
+        let later: Decimal = payouts.filter(|(on, _)| *on > as_of).map(|(_, days)| days).sum();
         let taken = Decimal::from(sum("annual", "approved"));
         // Approved annual leave after `as_of`: taken from the balance already, still unused on that day.
         let ahead: u32 = mine
@@ -745,22 +759,36 @@ impl Book {
             .filter(|l| l.doc.kind == "annual" && l.status == "approved")
             .map(|l| l.days_from(&self.settings, as_of.next_day().expect("a day")))
             .sum();
-        let year = calc::service_year(joining, as_of);
-        let leave = leave_by_day(&self.leaves, e, &person);
+        let year = calc::service_year(joining, until);
         let sick = |pay: Pay| {
             leave
                 .iter()
-                .filter(|(d, l)| l.kind == "sick" && l.pay == pay && calc::service_year(joining, **d) == year)
+                .filter(|(d, l)| {
+                    service.contains(d) && l.kind == "sick" && l.pay == pay && calc::service_year(joining, **d) == year
+                })
                 .count()
         };
-        json!({
+        let available = round2(accrued + person.annual_adjustment - taken - encashed);
+        let settlement = available + Decimal::from(ahead);
+        let annual = AnnualBalance { available, settlement, unused: settlement + later };
+        let report = json!({
             "annual": { "accrued": accrued, "adjustment": person.annual_adjustment, "taken": taken, "encashed": encashed,
                         "pending": sum("annual", "pending"), "ahead": ahead,
-                        "balance": round2(accrued + person.annual_adjustment - taken - encashed),
+                        "balance": available,
                         "counts": self.settings.policy.annual_leave_days },
             "sick": { "full": sick(Pay::Full), "half": sick(Pay::Half), "unpaid": sick(Pay::Unpaid), "max": 90 },
-        })
+        });
+        (report, annual)
     }
+}
+
+/// Approved future leave and payouts reserve days, but do not reduce a prior provision.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AnnualBalance {
+    pub available: Decimal,
+    pub unused: Decimal,
+    // A leaver will never take future leave. Still reserve every approved payout.
+    settlement: Decimal,
 }
 
 /// Annual leave days not taken at `as_of`, for a leaver's final settlement (`payroll::settlement`; leave approved
@@ -772,7 +800,7 @@ pub(crate) async fn annual_balance(
     e: &Employee,
     as_of: Date,
 ) -> AppResult<Option<Decimal>> {
-    Ok(annual_balances(st, ctx, std::slice::from_ref(e), as_of).await?.and_then(|b| b.get(&e.id).map(|x| x.1)))
+    Ok(annual_balances(st, ctx, std::slice::from_ref(e), as_of).await?.and_then(|b| b.get(&e.id).map(|x| x.settlement)))
 }
 
 /// The same for several employees, with the days still unused on `as_of` (the balance and the approved leave after
@@ -782,7 +810,7 @@ pub(crate) async fn annual_balances(
     ctx: &CompanyCtx,
     employees: &[Employee],
     as_of: Date,
-) -> AppResult<Option<HashMap<Uuid, (Decimal, Decimal)>>> {
+) -> AppResult<Option<HashMap<Uuid, AnnualBalance>>> {
     let used: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM attendance_settings WHERE company_id = $1)")
         .bind(ctx.id)
         .fetch_one(&st.db)
@@ -793,12 +821,7 @@ pub(crate) async fn annual_balances(
     let first = as_of.replace_day(1).expect("day 1");
     let one = (employees.len() == 1).then(|| employees[0].id);
     let book = Book::load(st, ctx, one, first).await?.with_absences(st, ctx, one).await?;
-    let balance = |e: &Employee| -> (Decimal, Decimal) {
-        let a = &book.balances(e, as_of)["annual"];
-        let balance: Decimal = a["balance"].as_str().and_then(|b| b.parse().ok()).unwrap_or_default();
-        (balance, balance + Decimal::from(a["ahead"].as_u64().unwrap_or(0)))
-    };
-    Ok(Some(employees.iter().map(|e| (e.id, balance(e))).collect()))
+    Ok(Some(employees.iter().map(|e| (e.id, book.leave_balances(e, as_of).1)).collect()))
 }
 
 async fn employees(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {

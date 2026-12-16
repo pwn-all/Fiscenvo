@@ -168,7 +168,8 @@ warns instead of refusing in these cases:
   - 2 days for each month of service from six months to a year;
   - after a year, 30 days a year, the last part-year pro rata (30 × days of service / 365).
 - **What reduces it.**
-  - Unpaid leave is not service (Art. 33(2)).
+  - Unpaid leave is excluded from service (Art. 33(2)). Unpaid days and approved absences count
+    only from joining through the balance date or last service day, whichever is earlier.
   - Unpaid absence (absent days of approved timesheets) is treated the same way. The law has no express
     rule for leave; Art. 51(4) excludes it for the gratuity.
 - **Part-time workers** (Payroll: contracted hours a week against the full-time week) earn their hours' share of the
@@ -177,7 +178,8 @@ warns instead of refusing in these cases:
 - **Balance** = earned + adjustment − approved annual leave − days encashed by approved payroll runs (`encashed`:
   leave paid in cash by agreement, Executive Regulation Art. 19(1); [PAYROLL.md](PAYROLL.md#leave-salary-and-air-tickets)).
   Approved leave counts as soon as it is approved; `ahead` gives its days after the date, still unused on it (the
-  leave salary provision counts them).
+  leave salary provision counts them). Future approved cash payouts also reserve days immediately.
+  They reduce the provision on their posting date.
   - The per-person **adjustment** carries in leave from before the app, or corrects the balance.
   - Leave carried forward needs the employer's approval and is limited to half the year's leave
     (Art. 29(5), Executive Regulation Art. 19(1)). The app does not expire carried leave.

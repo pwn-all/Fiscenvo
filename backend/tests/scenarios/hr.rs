@@ -878,6 +878,44 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
 }
 
 #[tokio::test]
+async fn annual_provision_uses_service_only_through_the_pay_date() {
+    let Some(co) = Co::start("Fatima", profile("Al Noor LLC", "النور", "100123456700003")).await else { return };
+    let (base, mut u) = (co.base, co.owner);
+    let p = |t: &str| format!("{base}/{t}");
+    u.put(&p("payroll/settings"), json!({"employer_id":"330894","routing_code":"203526101"})).await;
+    let employee = u
+        .post(
+            &p("employees"),
+            json!({"name":"Arun","person_id":"303","nationality":"IN",
+        "joining_date":"2025-01-01","routing_code":"803320101","iban":"AE070331234567890123456","basic":"9000"}),
+        )
+        .await;
+    let staff = id(&employee);
+    let hours = json!({"start":"08:00","end":"17:00","break_minutes":60});
+    u.put(
+        &p("attendance/settings"),
+        json!({"version":null,"policy":{"annual_leave_days":"calendar"},"exceptions":[],
+        "schedules":[{"name":"Office","days":[hours,hours,hours,hours,hours,null,null]}]}),
+    )
+    .await;
+    u.post(&p("attendance/leave"), json!({"employee_id":staff,"kind":"unpaid","from":"2026-01-01","to":"2026-01-01"}))
+        .await;
+    let sheet = p(&format!("attendance/timesheets/{staff}"));
+    let balance = u.get(&format!("{sheet}?month=2025-12")).await;
+    assert_eq!(d(&balance["balances"]["annual"]["accrued"]), dec("30"));
+    u.post(&format!("{sheet}/approve"), json!({"month":"2026-01"})).await;
+    let jan_run = u.post(&p("payroll/runs"), json!({"month":"2026-01"})).await;
+    let jan = p(&format!("payroll/runs/{}", id(&jan_run)));
+    u.put(&jan, json!({"lines":[{"employee_id":staff,"leave_encashment_days":"1"}]})).await;
+    u.b.approve_payroll(&jan).await;
+    let dec_run = u.post(&p("payroll/runs"), json!({"month":"2025-12"})).await;
+    let run = u.b.approve_payroll(&p(&format!("payroll/runs/{}", id(&dec_run)))).await;
+    assert_eq!(d(&run["lines"][0]["provision"]["leave_days"]), dec("30"));
+    let t = check_books(&mut u, &base, "2025-12-31", "Annual leave provision", Expect::default()).await;
+    assert_eq!(t.get("2330"), dec("-9000"));
+}
+
+#[tokio::test]
 async fn final_salary_carries_its_share_of_the_months_pension() {
     let Some(co) = Co::start(
         "Fatima Al Hashemi",

@@ -841,20 +841,19 @@ pub(crate) async fn cost_by_employee(
         .collect())
 }
 
+pub(crate) type Encashments = std::collections::HashMap<Uuid, Vec<(Date, Decimal)>>;
+
 /// What annual leave balances need from payroll (`attendance`): the full-time week, and per employee the days
 /// approved and paid runs encashed.
-pub(crate) async fn leave_facts(
-    st: &AppState,
-    ctx: &CompanyCtx,
-) -> AppResult<(Decimal, std::collections::HashMap<Uuid, Decimal>)> {
-    let mut encashed = std::collections::HashMap::new();
+pub(crate) async fn leave_facts(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Decimal, Encashments)> {
+    let mut encashed = Encashments::new();
     for r in load_runs(st, ctx).await?.iter().filter(|r| r.status != "draft") {
         if let Some(s) = &r.data.settlement {
-            *encashed.entry(s.employee_id).or_default() += s.leave_days;
+            encashed.entry(s.employee_id).or_default().push((r.booked_on(), s.leave_days));
         }
         for l in &r.data.lines {
             if let Some(x) = &l.leave_encashment {
-                *encashed.entry(l.employee_id).or_default() += x.days;
+                encashed.entry(l.employee_id).or_default().push((r.booked_on(), x.days));
             }
         }
     }
@@ -1408,11 +1407,11 @@ async fn measure_provisions(
     for (i, l) in run.data.lines.iter_mut().enumerate() {
         let encashed = l.leave_encashment.as_ref().map_or(Decimal::ZERO, |x| x.days);
         let left = balances.as_ref().map(|b| b.get(&l.employee_id).copied().unwrap_or_default());
-        if encashed > Decimal::ZERO && left.is_some_and(|(b, _)| encashed > b) {
+        if encashed > Decimal::ZERO && left.is_some_and(|b| encashed > b.available) {
             e.add(format!("lines.{i}.leave_encashment_days"), "exceeds_leave_balance");
         }
         // Leave approved for later months is still unused at this month end.
-        let days = left.map(|(_, unused)| round2((unused - encashed).max(Decimal::ZERO)));
+        let days = left.map(|b| round2((b.unused - encashed).max(Decimal::ZERO)));
         let leave = days.map(|d| settlement::days_of(if gross { l.fixed } else { l.basic }, d));
         let employee = employees.iter().find(|x| x.id == l.employee_id).ok_or_else(AppError::not_found)?;
         l.service = employee.data.service();
@@ -2313,7 +2312,7 @@ async fn update_run(
         e.decimal(&f("air_ticket"), input.air_ticket, Decimal::ZERO, Decimal::from(1_000_000), 2);
         let days = input.leave_encashment_days;
         e.decimal(&f("leave_encashment_days"), days, Decimal::ZERO, Decimal::from(365), 2);
-        if balances.as_ref().is_some_and(|b| days > b.get(&line.employee_id).map_or(Decimal::ZERO, |x| x.0)) {
+        if balances.as_ref().is_some_and(|b| days > b.get(&line.employee_id).map_or(Decimal::ZERO, |x| x.available)) {
             e.add(f("leave_encashment_days"), "exceeds_leave_balance");
         }
         line.leave_encashment =
