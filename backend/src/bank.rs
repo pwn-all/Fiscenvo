@@ -83,8 +83,10 @@ struct AccountData {
     opening_rate: Option<Decimal>,
     /// Secret salt of the duplicate-detection hashes (kept inside the encrypted record).
     salt: String,
-    /// Column mapping of the last CSV import, reused next time.
+    /// Only reuse a mapping when the bank's columns, including their order, are unchanged.
     csv: Option<CsvMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    csv_header: Option<Vec<u8>>,
     /// Out of use: hidden from pickers, imports and matching; its lines, postings and history stay. The
     /// way out for an account that cannot be deleted (`lines_kept`).
     archived: bool,
@@ -1737,6 +1739,10 @@ fn dedupe_keys(salt: &str, lines: &[Line]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn csv_header(headers: &[String]) -> Vec<u8> {
+    crypto::sha256(&serde_json::to_vec(headers).expect("CSV headers serialise")).to_vec()
+}
+
 struct Prepared {
     parsed: statement::Parsed,
     keys: Vec<Vec<u8>>,
@@ -1758,7 +1764,11 @@ async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> Ap
         AppError::field("content", if e == "mixed_statement" { "mixed_statement" } else { "unreadable" })
     })?;
     // A remembered mapping that no longer fits (a different layout) falls back to detection.
-    if format == "csv" && req.mapping.is_none() && parsed.lines.is_empty() && a.csv.is_some() {
+    if format == "csv"
+        && req.mapping.is_none()
+        && a.csv.is_some()
+        && (parsed.lines.is_empty() || a.csv_header.as_ref() != Some(&csv_header(&parsed.headers)))
+    {
         parsed = statement::parse(&req.content, format, None).map_err(|_| AppError::field("content", "unreadable"))?;
     }
     let keys = dedupe_keys(&a.salt, &parsed.lines);
@@ -1844,7 +1854,7 @@ async fn import(
         "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
         "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
     });
-    let target = (id, a.currency.as_str(), p.parsed.mapping.as_ref());
+    let target = (id, a.currency.as_str(), Some(&p.parsed));
     let import_id = insert_lines(&st, &ctx, target, &fresh, &[], false, &batch).await?;
     ctx.audit(&st.db, "bank.imported", json!({ "account_id": id, "import_id": import_id, "lines": fresh.len() })).await;
     let data = json!({ "object": "bank_import", "id": import_id, "account_id": id, "count": fresh.len() });
@@ -1875,7 +1885,7 @@ async fn import(
 async fn insert_lines(
     st: &AppState,
     ctx: &CompanyCtx,
-    (id, currency, mapping): (Uuid, &str, Option<&CsvMapping>),
+    (id, currency, parsed): (Uuid, &str, Option<&statement::Parsed>),
     fresh: &[(&Line, &Vec<u8>)],
     refkeys: &[Option<Vec<u8>>],
     provisional: bool,
@@ -1885,9 +1895,13 @@ async fn insert_lines(
     let mut tx = ctx.begin(&st.db).await?;
     let mut a = lock_account(&mut tx, ctx, id).await?;
     check_destination(&a, currency)?;
-    if mapping.is_some() && a.csv.as_ref() != mapping {
-        a.csv = mapping.cloned();
-        save_account(&mut tx, ctx, id, &a).await?;
+    if let Some(csv) = parsed.filter(|p| p.format == "csv" && p.mapping.is_some()) {
+        let header = Some(csv_header(&csv.headers));
+        if a.csv_header != header || a.csv != csv.mapping {
+            a.csv_header = header;
+            a.csv.clone_from(&csv.mapping);
+            save_account(&mut tx, ctx, id, &a).await?;
+        }
     }
     if let Some(first) = fresh.iter().map(|(line, _)| line.date).min() {
         reconciliation::ensure_open_in(&mut tx, ctx, id, first).await?;

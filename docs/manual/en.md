@@ -1542,6 +1542,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 ### 5.9.1 Bank reconciliation, cash floats and bank facilities
 
 - After changing a CSV column, date format or decimal separator, choose **Update preview** and check the amounts.
+  The app reuses your mapping only for the same headers in the same order. Map each column to one role.
+  A debit column alone is sufficient for withdrawals. Correct rows with conflicting signs in the source file.
 - Moving the Stripe opening date earlier brings in older transactions on the next sync. Resetting a fee
   match keeps the purchase. Sync again to reconnect it, then check any fee that remains unmatched.
 - Sync Stripe at least an hour after the last sale on month end. Compare its balance in Bank and investigate

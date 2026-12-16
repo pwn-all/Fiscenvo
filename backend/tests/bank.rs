@@ -2081,6 +2081,31 @@ async fn the_first_import_cannot_overwrite_a_currency_change() {
 }
 
 #[tokio::test]
+async fn remembered_columns_require_the_same_header() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("csv-header").await else { return };
+    let path = format!("{base}/bank/accounts/{acc}");
+    let initial = json!({"content":"Date,Amount,Balance\n2026-12-01,100.00,5100.00\n"});
+    b.ok("POST", &format!("{path}/import"), Some(initial)).await;
+    let swapped = json!({"content":"Date,Balance,Amount\n2026-12-02,5000.00,-100.00\n"});
+    let p = b.ok("POST", &format!("{path}/preview"), Some(swapped.clone())).await;
+    assert_eq!(p["mapping"]["amount"], 2);
+    assert_eq!(p["lines"][0]["amount"], "-100.00");
+    b.ok("POST", &format!("{path}/import"), Some(swapped)).await;
+    let current = b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await;
+    assert!(current["items"].as_array().unwrap().iter().any(|l| l["amount"] == "-100.00"));
+    let custom = json!({"content":"Day,Value,Closing\n03/12/2026,1.00,5001.00\n",
+                        "mapping":{"header_row":0,"date":0,"amount":1,"balance":2,"date_format":"dmy"}});
+    b.ok("POST", &format!("{path}/import"), Some(custom)).await;
+    let same_header = json!({"content":"Day,Value,Closing\n04/12/2026,2.00,5003.00\n"});
+    let p = b.ok("POST", &format!("{path}/preview"), Some(same_header)).await;
+    assert_eq!(p["lines"][0]["amount"], "2.00");
+    let changed = json!({"content":"Day,Closing,Value\n04/12/2026,5003.00,2.00\n"});
+    let p = b.ok("POST", &format!("{path}/preview"), Some(changed)).await;
+    assert_eq!(p["new"], 0);
+    assert_eq!(p["errors"][0]["problem"], "mapping_required");
+}
+
+#[tokio::test]
 async fn bank_claims_receipts_before_checking_other_matches() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("claims").await else { return };
     let lines =
