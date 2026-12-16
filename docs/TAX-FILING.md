@@ -169,6 +169,10 @@ change of the period length, the first day or the first period's end is refused 
 books are closed, and while the company is in a VAT group (`409`/`422 period_locked`, `vat_group_history`); so is a
 last day of registration inside a closed period.
 
+The dashboard estimates VAT for the current period only. With no current return available, it
+shows VAT on this month's sales. A filed return with an outstanding balance remains on the
+deadline card when it is the next payment due.
+
 Due dates:
 - **VAT:** 28 days after the period ends.
 - **Corporate Tax:** the last day of the 9th month after the year end.

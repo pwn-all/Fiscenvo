@@ -1865,6 +1865,8 @@ filing before the period locks. When it reports the return rejected, reopen the 
 
 ### 6.7 After filing
 
+- The dashboard's VAT estimate follows the current period. The deadline card shows the earliest
+  unpaid return and the amount still outstanding after payments and credits.
 - The VAT period is locked (section 10).
 - A filed return cannot be reopened, by anyone.
 - Corrections go into a later period: a net difference up to AED 10,000 in a later return, above that

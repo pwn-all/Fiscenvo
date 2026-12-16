@@ -5,6 +5,7 @@
 	import { app, errorText, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
+	import { dashboardPeriods } from '#lib/dates.ts';
 	import type { Dashboard, Filing, FilingsOverview, FilingSummary } from '#lib/types.ts';
 	import CashflowChart from '#lib/components/CashflowChart.svelte';
 	import AgingGauge from '#lib/components/AgingGauge.svelte';
@@ -18,6 +19,7 @@
 	let data = $state<Dashboard | null>(null);
 	let error = $state('');
 	let filings = $state<FilingsOverview | null>(null);
+	let deadline = $state<FilingSummary>();
 	let vat = $state<Filing | null>(null);
 	let range = $state<6 | 12>(Number(localStorage.getItem('dash_range')) === 12 ? 12 : 6);
 	let feed = $state<'all' | 'invoices' | 'expenses'>('all');
@@ -30,12 +32,18 @@
 			data = null;
 			error = '';
 			filings = null;
+			deadline = undefined;
 			vat = null;
 			// Deadlines and the VAT estimate are bonus cards: a failure there must not hide the dashboard.
 			get<FilingsOverview>(`/api/companies/${id}/filings`).then(async (f) => {
+				if (id !== cid) return;
 				filings = f;
-				const p = next(f.vat);
-				if (p) vat = await get<Filing>(`/api/companies/${id}/filings/vat/${p.period_start}`).catch(() => null);
+				const periods = dashboardPeriods(f);
+				deadline = periods.deadline;
+				if (periods.estimate) {
+					const current = await get<Filing>(`/api/companies/${id}/filings/vat/${periods.estimate.period_start}`).catch(() => null);
+					if (id === cid) vat = current;
+				}
 			}, () => {});
 			forecast = null;
 			if (level('accounting') !== 'none') get<typeof forecast>(`/api/companies/${id}/ledger/reports/cash-forecast`).then((f) => (forecast = f), () => {});
@@ -61,9 +69,6 @@
 		}
 	}
 
-	// Earliest open period of a kind.
-	const next = (list: FilingSummary[]) => list.filter((f) => f.state !== 'done').sort((a, b) => a.due_date.localeCompare(b.due_date))[0];
-	const deadline = $derived(filings ? [next(filings.vat), next(filings.ct)].filter((f): f is FilingSummary => !!f).sort((a, b) => a.due_date.localeCompare(b.due_date))[0] : undefined);
 	// Share of the time from period start to the due date that has passed: the card fills like a progress bar.
 	const elapsed = $derived.by(() => {
 		if (!deadline) return 0;
@@ -215,6 +220,9 @@
 								{#if deadline.days_left > 0}{deadline.days_left}<span class="unit">{t('dash.days')}</span>{:else if deadline.days_left === 0}<span class="unit">{t('tx.due_today')}</span>{:else}<span class="late">{-deadline.days_left}</span><span class="unit">{t('dash.days_late')}</span>{/if}
 							</div>
 							<span class="small muted">{t('tx.due', { date: date(deadline.due_date) })}</span>
+							{#if deadline.status === 'filed' && Number(deadline.outstanding) > 0}
+								<span class="small strong">{t('vd.unpaid', { amount: money(deadline.outstanding) })}</span>
+							{/if}
 						</a>
 					{:else}
 						<a class="card stat rise" href="/c/{cid}/{filings && !filings.configured ? 'settings?tab=tax' : 'tax'}" style="--i: 3">

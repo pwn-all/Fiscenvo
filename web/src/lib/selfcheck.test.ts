@@ -2009,7 +2009,18 @@ test('return checks open what they list: bank lines, earlier excise months, purc
 });
 
 import { debitCounts, dueTotal, plan, type DdCollection } from './directdebits.ts';
-import { quarterStart, uaeToday } from './dates.ts';
+import { dashboardPeriods, quarterStart, uaeToday } from './dates.ts';
+import type { FilingSummary } from './types.ts';
+
+test('the current VAT estimate and the earliest unpaid deadline can refer to different returns', () => {
+	const prior: FilingSummary = { kind: 'vat', period_start: '2026-01-01', period_end: '2026-03-31', due_date: '2026-04-28', days_left: -2, status: 'filed', state: 'overdue', outstanding: '1000.00' };
+	const current: FilingSummary = { kind: 'vat', period_start: '2026-04-01', period_end: '2026-06-30', due_date: '2026-07-28', days_left: 89, status: 'open', state: 'current' };
+	for (const vat of [[prior, current], [current, prior]]) {
+		assert.deepEqual(dashboardPeriods({ vat, ct: [] }), { estimate: current, deadline: prior });
+	}
+	assert.equal(dashboardPeriods({ vat: [prior], ct: [] }).estimate, undefined);
+	assert.equal(dashboardPeriods({ vat: [{ ...prior, state: 'done' }, current], ct: [] }).deadline, current);
+});
 import { localParts } from './notify.ts';
 
 test('UAE payment day changes at 20:00 UTC, including year end', () => {
