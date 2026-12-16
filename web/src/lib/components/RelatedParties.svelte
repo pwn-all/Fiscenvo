@@ -2,14 +2,14 @@
 	// Related parties and connected persons, and the transfer pricing disclosure of a CT period
 	// (docs/CORPORATE-TAX.md). Tags live in the CT profile; document types and manual lines in the return.
 	import { untrack } from 'svelte';
-	import { downloadBlob, get, getBlob, put } from '#lib/api.ts';
+	import { ApiError, downloadBlob, get, getBlob, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { isDecimal } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
-	import { TP_BASES, TP_METHODS, TP_TYPES, type Classification, type Party, type TpManual, type TpSchedule, type TpValue } from '#lib/ct.ts';
+	import { sameCtVersion, classificationVersion, periodLoader, TP_BASES, TP_METHODS, TP_TYPES, type Classification, type Party, type TpManual, type TpSchedule, type TpValue } from '#lib/ct.ts';
 	import type { CtProfile, Customer, Filing, FilingSummary } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import CountrySelect from './CountrySelect.svelte';
@@ -22,17 +22,21 @@
 	let parties = $state<Party[] | null>(null);
 	let customers = $state<Customer[]>([]);
 	let start = $state('');
-	let schedule = $state<TpSchedule | null>(null);
-	let docs = $state<Classification | null>(null);
+	type Loaded = { url: string; filing: Filing; classification: Classification };
+	let loaded = $state<Loaded | null>(null);
+	let loadError = $state('');
+	const current = $derived(loaded?.url === base && loaded.filing.period_start === start && loaded.classification.period_start === start ? loaded : null);
+	const docs = $derived(current?.classification ?? null);
+	const schedule: TpSchedule | null = $derived(current?.filing.ct?.transfer_pricing ?? null);
+	const documentation = $derived(current?.filing.ct?.tp_documentation ?? null);
 	let busy = $state(false);
-	// Master file and local file required for the period (MD 97/2023 Art. 2(1)): why.
-	let documentation = $state<string | null>(null);
 
 	$effect(() => {
 		const b = base;
 		untrack(async () => {
 			try {
 				const [p, c] = await Promise.all([get<CtProfile>(`${b}/ct-profile`), get<Customer[]>(`${b}/customers`)]);
+				if (base !== b) return;
 				parties = p.related_parties;
 				customers = c;
 			} catch (e) {
@@ -43,25 +47,34 @@
 	$effect(() => {
 		if (!start && periods.length) start = periods[0].period_start;
 	});
-	async function loadPeriod(s: string) {
-		if (!s) return;
-		try {
-			const [f, c] = await Promise.all([get<Filing>(`${base}/filings/ct/${s}`), get<Classification>(`${base}/filings/ct/${s}/classification`)]);
-			if (s !== start) return;
-			schedule = f.ct?.transfer_pricing ?? null;
-			documentation = f.ct?.tp_documentation ?? null;
-			docs = c;
-		} catch (e) {
-			toastError(e);
-		}
+	const readPeriod = periodLoader<Loaded>(
+		(r) => { loaded = r; },
+		(e) => { loadError = errorText(e); }
+	);
+	function loadPeriod(s: string) {
+		const url = base;
+		loadError = '';
+		valueKey = null;
+		return readPeriod(s ? async () => {
+			const path = `${url}/filings/ct/${s}`;
+			const [filing, classification] = await Promise.all([get<Filing>(path), get<Classification>(`${path}/classification`)]);
+			if (filing.period_start !== s || !sameCtVersion(filing, classification)) throw new Error(t('err.filing_changed'));
+			return { url, filing, classification };
+		} : null);
 	}
 	$effect(() => {
 		const s = start;
-		untrack(() => loadPeriod(s));
+		base;
+		untrack(() => {
+			manual = { party: '', type: 'interest', income: false, amount: '', description: '' };
+			direction = 'expenditure';
+			manualErr = '';
+			void loadPeriod(s);
+		});
 	});
 
 	const partyName = (id: string) => parties?.find((p) => p.id === id)?.name ?? t('rp.unknown');
-	const editable = $derived(canWrite() && !!docs && (docs.status === 'open' || docs.status === 'in_review'));
+	const editable = $derived(canWrite() && !!classificationVersion(docs, start));
 
 	// --- Tags ------------------------------------------------------------------------------------
 	let editing = $state<number | null>(null);
@@ -99,8 +112,7 @@
 			downward_approved: !!value.downward_approved
 		};
 		const empty = !v.method && !v.market_income && !v.market_expenditure && !v.evidence;
-		await classify({ tp_values: { [valueKey!]: empty ? null : v } });
-		valueKey = null;
+		if (valueKey) await classify({ tp_values: { [valueKey]: empty ? null : v } });
 	}
 	const recorded = (key: string) => docs?.tp_values?.[key];
 	let customerPick = $state('');
@@ -156,12 +168,20 @@
 
 	// --- Document types and manual lines ---------------------------------------------------------
 	async function classify(body: Record<string, unknown>) {
+		const expected = classificationVersion(docs, start);
+		const shown = current;
+		if (busy || !canWrite() || !shown || !expected) return false;
 		busy = true;
 		try {
-			docs = await put<Classification>(`${base}/filings/ct/${start}/classification`, body);
-			schedule = (await get<Filing>(`${base}/filings/ct/${start}`)).ct?.transfer_pricing ?? null;
+			const path = `${shown.url}/filings/ct/${expected.period_start}`;
+			await put<Classification>(`${path}/classification`, { ...body, expected });
+			if (shown !== current) return false;
+			await loadPeriod(expected.period_start);
+			return current?.url === shown.url && start === expected.period_start;
 		} catch (e) {
+			if (shown === current && e instanceof ApiError && e.error === 'filing_changed') await loadPeriod(expected.period_start);
 			toastError(e);
+			return false;
 		} finally {
 			busy = false;
 		}
@@ -169,17 +189,20 @@
 	let manual = $state<TpManual>({ party: '', type: 'interest', income: false, amount: '', description: '' });
 	let direction = $state<'income' | 'expenditure'>('expenditure');
 	let manualErr = $state('');
-	function addManual(e: SubmitEvent) {
+	async function addManual(e: SubmitEvent) {
 		e.preventDefault();
-		manualErr = isDecimal(manual.amount, 2, false) ? '' : 'invalid_decimal';
+		manualErr = isDecimal(decimalInput(manual.amount), 2, false) ? '' : 'invalid_decimal';
 		if (manualErr || !manual.party || !docs) return;
-		classify({ tp_manual: [...docs.tp_manual, { ...manual, income: direction === 'income' }] });
-		manual = { ...manual, amount: '', description: '' };
+		if (await classify({ tp_manual: [...docs.tp_manual, { ...manual, amount: decimalInput(manual.amount), income: direction === 'income' }] })) {
+			manual = { ...manual, amount: '', description: '' };
+		}
 	}
 
 	async function exportAs(format: 'csv' | 'xlsx' | 'pdf', what: 'transfer-pricing' | 'local-file' = 'transfer-pricing') {
+		if (!docs) return;
+		const period = docs.period_start;
 		try {
-			downloadBlob(await getBlob(`${base}/filings/ct/${start}/${what}?format=${format}`), `${what === 'local-file' ? 'tp-local-file' : 'tp-disclosure'}-${start}.${format}`);
+			downloadBlob(await getBlob(`${base}/filings/ct/${period}/${what}?format=${format}`), `${what === 'local-file' ? 'tp-local-file' : 'tp-disclosure'}-${period}.${format}`);
 		} catch (e) {
 			toastError(e);
 		}
@@ -241,7 +264,12 @@
 			<div class="period">
 				<Field id="tp-period" label={t('tp.period')} bind:value={start} options={periods.map((p) => ({ value: p.period_start, label: `${date(p.period_start)} – ${date(p.period_end)}` }))} />
 			</div>
-			{#if !schedule || !docs}
+			{#if loadError}
+				<div class="alert danger row between wrap" role="alert">
+					{loadError}
+					<button class="btn sm" onclick={() => loadPeriod(start)}>{t('common.retry')}</button>
+				</div>
+			{:else if !schedule || !docs}
 				<div class="skeleton" style="height: 160px"></div>
 			{:else}
 				{#if docs.tp_ambiguous?.length}

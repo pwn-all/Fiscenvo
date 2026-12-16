@@ -157,6 +157,7 @@ export type QfzpResult = {
 };
 /** Documents behind the QFZP split and the transfer pricing schedule of one CT return. */
 export type Classification = {
+	updated_at?: string | null;
 	period_start: string;
 	period_end: string;
 	status: string;
@@ -167,6 +168,19 @@ export type Classification = {
 	tp_manual: TpManual[];
 	tp_values: Record<string, TpValue>;
 };
+
+type CtVersion = Pick<Classification, 'period_start' | 'updated_at' | 'status'>;
+
+/** Two parallel reads can straddle another member's save. */
+export function sameCtVersion(a: CtVersion, b: CtVersion) {
+	return a.period_start === b.period_start && a.status === b.status && (a.updated_at ?? null) === (b.updated_at ?? null);
+}
+
+/** A manual transaction list replaces the whole list for this version of one return. */
+export function classificationVersion(docs: CtVersion | null, start: string) {
+	if (!docs || docs.period_start !== start || !['open', 'in_review'].includes(docs.status)) return null;
+	return { period_start: docs.period_start, updated_at: docs.updated_at ?? null };
+}
 
 /** A holding in another juridical person (CT Law Art. 23, MD 116/2023 and MD 302/2024) and income from it in one return. */
 export type Participation = {

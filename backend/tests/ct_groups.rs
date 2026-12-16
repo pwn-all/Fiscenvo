@@ -3654,3 +3654,26 @@ async fn a_customer_link_beats_a_shared_trn_without_guessing() {
     assert_eq!(f["ct"]["transfer_pricing"]["related_total"], "25.00");
     assert!(has_check(&f, "ct_tp_ambiguous_party"));
 }
+
+#[tokio::test]
+async fn stale_classifications_cannot_replace_manual_transactions() {
+    let Some((mut b, _)) = owner("tp-save").await else { return };
+    let cid = company(&mut b, "Falcon", "100123456700003").await;
+    let base = format!("/api/companies/{cid}");
+    let tags = json!({"parties":[{"name":"East","country":"AE","related_party":true,"basis":"control"}]});
+    let tags = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(tags)).await;
+    let party = &tags["related_parties"][0]["id"];
+    let path = format!("{base}/filings/ct/2025-01-01/classification");
+    let empty = b.ok("GET", &path, None).await;
+    let save = json!({"tp_manual":[{"party":party,"type":"services","amount":"2000000"}]});
+    let saved = b.ok("PUT", &path, Some(save)).await;
+    let remove =
+        |start: &str, v: &Value| json!({"expected":{"period_start":start,"updated_at":v["updated_at"]},"tp_manual":[]});
+    for stale in [remove("2024-01-01", &saved), remove("2025-01-01", &empty)] {
+        let (status, error) = b.call("PUT", &path, Some(stale)).await;
+        assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("filing_changed")));
+        assert_eq!(b.ok("GET", &path, None).await["tp_manual"][0]["amount"], "2000000.00");
+    }
+    let fresh = b.ok("PUT", &path, Some(remove("2025-01-01", &saved))).await;
+    assert_eq!(fresh["tp_manual"], json!([]));
+}

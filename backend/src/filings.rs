@@ -5757,6 +5757,7 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
     };
     Ok(json!({
         "period_start": f.period.start.to_string(), "period_end": f.period.end.to_string(), "status": f.status,
+        "updated_at": f.read_at.map(rfc3339),
         "qualifying_free_zone": profile.qualifying_free_zone, "revenue": revenue,
         "related": related, "tp_ambiguous": ambiguous, "tp_manual": f.data.tp_manual, "tp_values": f.data.tp_values,
     }))
@@ -5772,9 +5773,17 @@ async fn get_classification(
     Ok(Json(classification(&st, &ctx, &f).await?))
 }
 
+#[derive(Deserialize)]
+struct ClassificationVersion {
+    period_start: String,
+    updated_at: Option<String>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ClassifyIn {
+    /// The version shown before editing. A null date means the period was still empty.
+    expected: Option<ClassificationVersion>,
     /// Document id → class; `null` goes back to the rules.
     qfzp: BTreeMap<Uuid, Option<String>>,
     /// Document id → transfer pricing type; `null` goes back to the default.
@@ -5796,6 +5805,14 @@ async fn put_classification(
     let p = resolve(&st, &ctx, "ct", &start).await?;
     let mut f = load(&st, &ctx, "ct", p).await?;
     editable(&f)?;
+    if let Some(expected) = req.expected
+        && (expected.period_start != p.start.to_string() || expected.updated_at != f.read_at.map(rfc3339))
+    {
+        return Err(AppError::conflict(
+            "filing_changed",
+            "Reload the selected return before changing the classification.",
+        ));
+    }
     let mut e = Errors::default();
     for (id, class) in &req.qfzp {
         if class.as_deref().is_some_and(|c| !qfzp::CLASSES.contains(&c)) {

@@ -807,6 +807,11 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
 - **Export.** CSV, XLSX or PDF of the schedule (from the approved snapshot once approved), with the method, the
   arm's length or market value, the adjustments and the evidence recorded.
 
+When changing a classification, send `expected` with the period start and `updated_at` returned on read
+(null for a new return). The server rejects a period or version mismatch with `409 filing_changed`.
+The Related parties screen waits for both the schedule and the classification before enabling edits.
+A new list of manual transactions replaces the previous list in full.
+
 ### Transfer pricing values
 
 Each schedule row can record what the return asks of it (`PUT /filings/ct/:start/classification { tp_values: {
@@ -946,8 +951,8 @@ predates MD229.
 | PUT | `/api/companies/:cid/ct-profile/related-parties` | accountant | `{ parties: Party[] }` → `Profile` |
 | PUT | `/api/companies/:cid/ct-profile/qfzp-rules` | accountant | `{ rules: { by: "item"\|"customer"\|"item_type"\|"account", key, class: "qualifying"\|"non_qualifying"\|"excluded"\|"qualifying_ip" }[] }` → `Profile` |
 | PUT | `/api/companies/:cid/ct-profile/participations` | accountant | `{ participations: Participation[] }` → `Profile` |
-| GET | `/api/companies/:cid/filings/ct/:start/classification` | read | `{ revenue: QfzpLine[], related: TpTxn[], tp_ambiguous: UUID[], tp_manual, status, … }` |
-| PUT | `/api/companies/:cid/filings/ct/:start/classification` | accountant, open return | `{ qfzp?: { <doc id>: class \| null }, tp?: { <doc id>: type \| null }, tp_manual?: Manual[] }`; `null` takes the document's choice back |
+| GET | `/api/companies/:cid/filings/ct/:start/classification` | read | `{ revenue: QfzpLine[], related: TpTxn[], tp_ambiguous: UUID[], tp_manual, status, updated_at, … }` |
+| PUT | `/api/companies/:cid/filings/ct/:start/classification` | accountant, open return | `{ expected?: {period_start, updated_at}, qfzp?: { <doc id>: class \| null }, tp?: { <doc id>: type \| null }, tp_manual?: Manual[] }`; `null` takes the document's choice back |
 | GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file, sealed like every return file ([TAX-FILING.md](TAX-FILING.md#return-files)) |
 | GET | `/api/companies/:cid/filings/ct/:start/local-file?format=csv\|xlsx\|pdf` | read | the local file's transactions (MD97 Art. 2(2)-(3)), sealed |
 | GET | `/api/companies/:cid/filings/ct/:start/qfzp-evidence?format=csv\|xlsx\|pdf` | read (tax, sales, purchases) | a Designated Zone distributor's evidence, sealed |

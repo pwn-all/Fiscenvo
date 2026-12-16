@@ -2240,7 +2240,9 @@ What the computation includes:
   Enter the approval reference and the first day of the open period it covers.
 - **Tax → Related parties**: transactions with related parties and payments to connected persons (a connected
   person counted together with the related parties you link to it), and whether the transfer pricing disclosure is
-  required. Per row, **Record** the transfer pricing method and the arm's length value with its evidence: an
+  required. After a period change, wait for the documents to load before editing. If loading fails, use
+  **Try again**. If someone changed the return, check the refreshed list before saving.
+  Per row, **Record** the transfer pricing method and the arm's length value with its evidence: an
   increase is added to taxable income, a decrease only once you tick that the FTA approved it. Export the schedule,
   and the **local file** when the master and local files are required (revenue of AED 200 million, or a group of
   AED 3.15 billion); CSV, Excel or PDF. If one payment appears on both schedules, any excess above market

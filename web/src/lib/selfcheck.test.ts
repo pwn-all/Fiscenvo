@@ -11,7 +11,7 @@ import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } fro
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
-import { ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
+import { classificationVersion, sameCtVersion, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
@@ -29,6 +29,20 @@ import type { Line } from './types.ts';
 
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
+});
+
+test('a classification edit uses the version of the displayed CT period', () => {
+	const a = { period_start: '2024-01-01', updated_at: '2025-07-01T00:00:00Z', status: 'open' };
+	const b = '2025-01-01';
+	assert.equal(sameCtVersion(a, { ...a }), true);
+	assert.equal(sameCtVersion(a, { ...a, updated_at: null }), false);
+	assert.equal(sameCtVersion(a, { ...a, status: 'approved' }), false);
+	assert.equal(sameCtVersion(a, { ...a, period_start: b }), false);
+	assert.equal(classificationVersion(null, b), null);
+	assert.equal(classificationVersion(a, b), null);
+	assert.equal(classificationVersion({ ...a, status: 'approved' }, a.period_start), null);
+	assert.deepEqual(classificationVersion(a, a.period_start), { period_start: a.period_start, updated_at: a.updated_at });
+	assert.deepEqual(classificationVersion({ period_start: b, status: 'in_review' }, b), { period_start: b, updated_at: null });
 });
 
 test('a failed period switch hides the old filing and discards late results', async () => {
