@@ -787,7 +787,18 @@ mod small {
     fn fuzz_dates_and_identifiers() {
         fuzz(
             "dates and identifiers",
-            seeds(&["2026-12-01", "12:30", "AE070331234567890123456", "100111222333003", "0088:5790000435951"]),
+            seeds(&[
+                "2026-12-01",
+                "12:30",
+                "AE070331234567890123456",
+                "100111222333003",
+                "0088:5790000435951",
+                "1,000.01",
+                "1,00",
+                "1.0,1",
+                "AED 100",
+                "999.999",
+            ]),
             DICT,
             nasty_texts(),
             5000,
@@ -807,6 +818,9 @@ mod small {
                 let _ = crate::bank::statement::date(&s, "dmy");
                 let _ = crate::bank::statement::amount(&s, true);
                 let _ = crate::bank::statement::amount(&s, false);
+                if let Some(amount) = crate::agent::payment_amount(&s) {
+                    assert!(amount.normalize().scale() <= 2);
+                }
                 let _ = crate::suppliers::is_bic(&s);
             },
         );
@@ -1835,6 +1849,7 @@ mod purchases {
     fn fuzz_purchase_lines() {
         let s = seeds(&[
             r#"[{"date":"2026-04-02","supply_date":"2026-03-31","supplier_name":"Parts","document_number":"IMP-1","net_amount":"400","import_value":"900","vat_amount":"45","treatment":"import_goods"},{"date":"2026-04-02","supplier_name":"Parts","document_number":"IMP-1","net_amount":"300","import_value":"400","vat_amount":"20","treatment":"import_goods"}]"#,
+            r#"[{"date":"2026-03-01","supplier_name":"Atlas","document_number":"12","credit_note":true},{"date":"2026-03-01","supplier_name":"Atlas","document_number":"12","currency":"AED"},{"date":"2026-03-01","supplier_name":"Atlas","document_number":"12","currency":"USD"}]"#,
             r#"[{"date":"2026-11-20","supplier_name":"Gulf","document_number":"GS-1","description":"Rent","net_amount":"1000","vat_amount":"50","treatment":"standard"},{"date":"2026-11-20","supplier_name":"Gulf","document_number":"GS-1","description":"Insurance","net_amount":"500","vat_amount":"0","treatment":"exempt","account":"6450"}]"#,
             r#"[{"date":"2026-11-20","supplier_name":"Gulf","description":"Bill","lines":[{"description":"a","net_amount":"-5","vat_amount":"-0.25"},{"description":"b","net_amount":"10","vat_amount":"0.5"}]}]"#,
             r#"{"lines":[{"description":"Paper","net_amount":"1,000.00","vat_amount":"50","treatment":"standard","category":"office"},{"description":"x","net_amount":"1","vat_amount":null,"treatment":"zero","category":"employee_benefits"}]}"#,
@@ -1863,6 +1878,7 @@ mod purchases {
             firsts.dedup();
             assert!(grouped.len() <= n && firsts.len() == grouped.len() && firsts.iter().all(|i| *i < n));
             for (_, row) in grouped {
+                let Ok(row) = row else { continue };
                 let Ok(mut d) = serde_json::from_value::<crate::expenses::ExpenseData>(row) else { continue };
                 d.normalize();
                 if d.validate().is_ok() && !d.lines.is_empty() {

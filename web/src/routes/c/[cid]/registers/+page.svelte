@@ -5,7 +5,7 @@
 	import { downloadBlob, getBlob } from '#lib/api.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, today } from '#lib/format.ts';
-	import { errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import Field from '#lib/components/Field.svelte';
 
 	type Person = {
@@ -28,6 +28,9 @@
 	let effective = $state(today());
 	let asOf = $state('');
 	let jurisdiction = $state('mainland');
+	let endError = $state('');
+	let dissolvedOn = $state('');
+	let savedEnd = $state('');
 	let saved = $state<Saved | null>(null);
 	let error = $state('');
 	let busy = $state(false);
@@ -39,13 +42,15 @@
 			const q = asOf ? `?as_of=${asOf}` : '';
 			const [list, cfg, bos] = await Promise.all([
 				get<{ people: Held[] }>(`${base}/shareholders${q}`),
-				get<{ jurisdiction: string }>(`${base}/settings`),
+				get<{ jurisdiction: string; dissolved_on?: string | null }>(`${base}/settings`),
 				get<{ beneficial: Owner[]; warn: boolean }>(`${base}/beneficial${q}`)
 			]);
 			people = list.people;
 			owners = bos.beneficial;
 			warn = bos.warn;
 			jurisdiction = cfg.jurisdiction || 'mainland';
+			endError = '';
+			dissolvedOn = savedEnd = cfg.dissolved_on ?? '';
 			// A change starts from the register in force: edit what moved rather than typing everyone again.
 			if (!asOf) rows = list.people.length ? list.people.map((p) => ({ ...blank(), ...p.person, percent: String(p.person.percent), owners: (p.person.owners ?? []).map((o) => ({ ...blank(), ...o, percent: String(o.percent) })) })) : [blank()];
 			error = '';
@@ -62,11 +67,16 @@
 	async function saveSettings() {
 		busy = true;
 		try {
-			await put(`${base}/settings`, { jurisdiction });
+			endError = '';
+			await put(`${base}/settings`, {
+				jurisdiction,
+				dissolved_on: dissolvedOn === savedEnd ? undefined : dissolvedOn || null
+			});
 			toast(t('reg.save_settings'));
 			await load();
 		} catch (e) {
-			toastError(e);
+			endError = fieldErrors(e).dissolved_on ?? '';
+			if (!endError) toastError(e);
 		} finally {
 			busy = false;
 		}
@@ -146,6 +156,7 @@
 		<div class="grid c2">
 			<Field id="reg-asof" label={t('reg.as_of')} type="date" bind:value={asOf} />
 			<Field id="reg-jur" label={t('reg.jurisdiction')} bind:value={jurisdiction} options={kinds.map((k) => ({ value: k, label: tc('reg.jurisdiction', k) }))} />
+			<Field id="reg-end" label={t('reg.end')} type="date" optional bind:value={dissolvedOn} max={today()} error={endError} hint={t('reg.end_hint')} />
 		</div>
 		<div class="row end">
 			<button class="btn" type="button" onclick={load}>{t('reg.as_of')}</button>
@@ -196,7 +207,7 @@
 	</section>
 
 	<form class="card stack" onsubmit={save}>
-		<Field id="reg-effective" label={t('reg.effective')} type="date" bind:value={effective} />
+		<Field id="reg-effective" label={t('reg.effective')} type="date" bind:value={effective} max={savedEnd || undefined} />
 		<p class="small muted">{t('reg.id_hint')}</p>
 		{#each rows as row, i (i)}
 			<fieldset class="stack tight person">

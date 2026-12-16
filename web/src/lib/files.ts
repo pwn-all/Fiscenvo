@@ -126,6 +126,7 @@ export type Folder = {
 	area: Area | null;
 	members: string[];
 	retention_years: number | null;
+	managed_archive: boolean;
 	keep_years: number | null;
 	can_write: boolean;
 };
@@ -196,6 +197,12 @@ export function kindOf(mime: string): 'pdf' | 'image' | 'doc' | 'sheet' | 'text'
 /** Folders as an indented tree under `parent` (the order the server gives within a level: by path). */
 export function tree(folders: Folder[], parent: string | null = null, depth = 0): (Folder & { depth: number })[] {
 	return folders.filter((f) => f.parent_id === parent).flatMap((f) => [{ ...f, depth }, ...(depth < 12 ? tree(folders, f.id, depth + 1) : [])]);
+}
+
+/** A user folder can have the same name as a managed archive. */
+export function folderOption(f: Folder & { depth: number }, managed: string) {
+	const label = f.managed_archive ? `${f.name} (${managed})` : f.name;
+	return { value: f.id, label: '\u00a0\u00a0'.repeat(f.depth) + label };
 }
 
 /** The folders from the top down to `id` (breadcrumbs). */

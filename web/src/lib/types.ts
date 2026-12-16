@@ -178,6 +178,7 @@ export type Company = {
 	key_version: number;
 	created_at: string;
 	profile: CompanyProfile;
+	profile_version: string;
 	/** What this member reaches in each area (owners: everything). Missing in a till's offline copy. */
 	access?: Partial<Record<Area, Level>>;
 	/** This member clocks in as one of the company's employees (docs/ATTENDANCE.md). */
@@ -923,6 +924,8 @@ export type Expense = ExpenseInput & {
 	decision?: { status: 'approved' | 'rejected'; by_name: string; at: string; comment?: string | null } | null;
 	/** The supplier profile a bill is paid to (docs/SUPPLIERS.md); an admin changes it (PayeePicker). */
 	supplier_id?: string | null;
+	/** An imported bill keeps the amount in the opening journal. */
+	imported_cutover?: string | null;
 	/** Posted while "corrections by adjusting entries only" is on: only notes, project, payment, Corporate Tax tags,
 	 * custom fields and the file change; corrections reverse it (docs/LEDGER.md "Corrections by adjusting entries"). */
 	adjusting_only?: boolean;
@@ -1539,7 +1542,7 @@ export type ImportResult = {
 	skipped: number;
 	/** Purchases whose supplier document is already recorded (`date`) or on an earlier row (`of_row`); counted in `skipped`. */
 	duplicates?: { row: number; date?: string; of_row?: number }[];
-	errors: { row: number; fields: Record<string, string> }[];
+	errors: { section?: string; row: number; fields: Record<string, string> }[];
 };
 
 // Phase 4: online payments, AI agent ---------------------------------------------------------------

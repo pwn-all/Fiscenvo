@@ -18,6 +18,7 @@
 		seesLink,
 		signedBy,
 		size,
+		folderOption,
 		tree,
 		uploadProblem,
 		type FileDetail,
@@ -114,7 +115,10 @@
 		custom = { ...(f.custom_fields ?? {}) };
 	}
 
-	const places = $derived([{ value: '', label: t('fl.top_level') }, ...tree(folders).filter((f) => f.can_write || f.id === file?.folder_id).map((f) => ({ value: f.id, label: `${'  '.repeat(f.depth)}${f.name}` }))]);
+	const places = $derived([
+		{ value: '', label: t('fl.top_level') },
+		...tree(folders).filter((f) => f.can_write || f.id === file?.folder_id).map((f) => folderOption(f, t('fl.managed')))
+	]);
 
 	async function save(patch: Partial<{ archived: boolean; links: RecordLink[] }> = {}) {
 		if (!file) return;
@@ -296,6 +300,7 @@
 	const purchases = $derived(level('purchases') === 'full');
 	// Still kept by its folder's retention: the server refuses to delete it.
 	const kept = $derived(!!file?.keep_until && file.keep_until >= today());
+	const currentFolder = $derived(folders.find((folder) => folder.id === file?.folder_id));
 	const stateTone: Record<string, string> = { open: 'info', received: 'ok', accepted: 'accent', signed: 'ok', revoked: '', expired: 'warn' };
 </script>
 
@@ -381,7 +386,14 @@
 				{#if f.archived}<span class="badge">{t('fl.archived')}</span>{/if}
 				<Field id="file-name" label={t('fl.name')} bind:value={name} maxlength={200} readonly={!f.can_write} error={errors.name} />
 				<div class="grid c2">
-					<Field id="file-folder" label={t('fl.folder')} bind:value={folderId} options={places} disabled={!f.can_write} error={errors.folder_id} />
+					{#if currentFolder?.managed_archive && kept}
+						<div class="stack tight" id="file-folder">
+							<span class="row small muted">{t('fl.folder')} <span class="badge info"><bdi>{t('fl.managed')}</bdi></span></span>
+							<bdi>{currentFolder.name}</bdi>
+						</div>
+					{:else}
+						<Field id="file-folder" label={t('fl.folder')} bind:value={folderId} options={places} disabled={!f.can_write || (kept && !currentFolder)} error={errors.folder_id} />
+					{/if}
 					<Field id="file-date" label={t('fl.date')} type="date" bind:value={docDate} readonly={!f.can_write} hint={t('fl.date_hint')} error={errors.date} />
 				</div>
 				<Field id="file-expires" label={t('fl.expires_on')} type="date" bind:value={expires} readonly={!f.can_write} error={errors.expires_on} />

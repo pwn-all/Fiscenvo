@@ -135,6 +135,17 @@ async fn bank_payment_justification() {
     assert!(en.contains("due from Oasis Retail LLC") && !en.contains("received"), "{en}");
     assert!(!f["letter_ar"].as_str().unwrap().contains("مستلمة"));
 
+    // Applying a credit on issue clears both documents without a receipt or refund.
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{}/credit-note", open["id"].as_str().unwrap()), None).await;
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{}/issue", cn["id"].as_str().unwrap()), None).await;
+    for doc in [&open, &cn] {
+        let f = ceo.ok("POST", &format!("{base}/justification"), Some(json!({ "invoice_id": doc["id"] }))).await;
+        let (en, ar) = (f["letter_en"].as_str().unwrap(), f["letter_ar"].as_str().unwrap());
+        assert!(en.contains("credit applied") && !en.contains(" due ") && !en.contains("received"), "{en}");
+        assert!(!ar.contains("المستحقة") && !ar.contains("مستلمة"), "{ar}");
+        assert_eq!(f["invoices"][0]["due"], "0.00");
+    }
+
     // --- Invoice without a contract: the customer's contracts are offered -------------------------------
     let pdf = {
         let req = ceo.request("GET", &format!("{base}/invoices/{invoice_id}/pdf"), "", true);

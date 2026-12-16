@@ -8,7 +8,7 @@ const zapier = require('zapier-platform-core');
 const schema = require('zapier-platform-schema');
 
 const App = require('../index');
-const { verify } = require('../lib');
+const { verify, day } = require('../lib');
 
 const appTester = zapier.createAppTester(App);
 const SERVER = 'https://books.example.ae';
@@ -130,6 +130,29 @@ describe('REST hook triggers', () => {
 });
 
 describe('actions and search', () => {
+  it('uses the UAE day for instants and keeps calendar inputs unchanged', () => {
+    assert.equal(day('2026-03-31T19:59:59Z'), '2026-03-31');
+    assert.equal(day('2026-03-31T20:00:00Z'), '2026-04-01');
+    assert.equal(day('2026-04-01T00:30:00+05:30'), '2026-03-31');
+    assert.equal(day('2026-03-31'), '2026-03-31');
+    assert.equal(day('2026-03-31T23:59:59'), '2026-03-31');
+    assert.equal(day(), undefined);
+  });
+
+  it('defaults the draft to today in the UAE and converts its due date', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-03-31T21:00:00Z') });
+    let sent;
+    api()
+      .post(`${BASE}/invoices`, (b) => (sent = b))
+      .reply(201, { id: 'draft', status: 'draft' });
+    await appTester(App.creates.create_invoice.operation.perform, {
+      authData,
+      inputData: { customer_id: 'c1', due_date: '2026-04-30T22:00:00Z' },
+    });
+    assert.equal(sent.issue_date, '2026-04-01');
+    assert.equal(sent.due_date, '2026-05-01');
+  });
+
   it('creates an invoice draft with decimal strings and defaults', async () => {
     let sent;
     api()

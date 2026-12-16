@@ -1935,21 +1935,32 @@ pub async fn pending_ids(
     .await?)
 }
 
-/// The same supplier document: the same number (case and surrounding spaces aside) from the same supplier,
-/// by TRN when both have one, else by name. `(trn, name, number)`; shared by manual entry and received
-/// e-invoices (FTA checklist 2.17).
-pub fn same_document(a: (Option<&str>, &str, Option<&str>), b: (Option<&str>, &str, Option<&str>)) -> bool {
-    // Folded: the same bill typed with a decomposed accent or a zero-width space is still the same bill.
-    let norm = v::fold;
-    matches!((a.2, b.2), (Some(x), Some(y)) if !x.trim().is_empty() && norm(x) == norm(y))
-        && match (a.0, b.0) {
-            (Some(x), Some(y)) => x == y,
-            _ => norm(a.1) == norm(b.1),
-        }
+/// A bill, credit note and debit note can use separate numbering series.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Document<'a> {
+    pub trn: Option<&'a str>,
+    pub name: &'a str,
+    pub number: Option<&'a str>,
+    pub credit: bool,
+    pub debit: bool,
 }
 
-fn document_of(d: &ExpenseData) -> (Option<&str>, &str, Option<&str>) {
-    (d.supplier_trn.as_deref(), &d.supplier_name, d.document_number.as_deref())
+/// Shared by manual entry, imports and received e-invoices (FTA checklist 2.17).
+pub(crate) fn same_document(a: Document<'_>, b: Document<'_>) -> bool {
+    a.credit == b.credit
+        && a.debit == b.debit
+        && matches!((a.number, b.number), (Some(x), Some(y)) if !x.trim().is_empty() && v::fold(x) == v::fold(y))
+        && crate::suppliers::same(a.trn, a.name, b.trn, b.name)
+}
+
+pub(crate) fn document_of(d: &ExpenseData) -> Document<'_> {
+    Document {
+        trn: d.supplier_trn.as_deref(),
+        name: &d.supplier_name,
+        number: d.document_number.as_deref(),
+        credit: d.credit_note,
+        debit: d.debit_note,
+    }
 }
 
 pub(crate) fn same_purchase(a: &ExpenseData, b: &ExpenseData) -> bool {
@@ -2040,7 +2051,7 @@ fn out(e: &StoredExpense, residual: (Decimal, Decimal), locked: bool, frozen: bo
         o.insert("open_balance".into(), json!(e.open_balance())); // what is left to apply
     }
     o.insert("locked".into(), json!(locked));
-    o.insert("adjusting_only".into(), json!(frozen && e.booked()));
+    o.insert("adjusting_only".into(), json!(e.imported.is_some() || (frozen && e.booked())));
     o.insert("imported_cutover".into(), json!(e.imported.map(|d| d.to_string())));
     o.insert("approval".into(), json!(e.approval));
     o.insert("ever_booked".into(), json!(e.ever_booked || e.approval.is_none())); // also right after an approval
@@ -2432,7 +2443,9 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     }
     // A posted purchase under "adjusting entries only" keeps its dimensions as posted (B115): not filled again from
     // today's defaults, compared as sent below.
-    let frozen = e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?;
+    // The opening journal holds this principal. An imported bill posts only later
+    // settlements, so a change of principal could never reach the control account.
+    let frozen = e.imported.is_some() || (e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?);
     let sent: Vec<crate::dimensions::Dims> =
         std::iter::once(data.dims.clone()).chain(data.lines.iter().map(|l| l.dims.clone())).collect();
     if !frozen {
@@ -2535,6 +2548,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
             l.dims.clone_from(dims);
         }
         if data.posted() != e.data.posted() {
+            ensure_not_opening(&e)?;
             return Err(filings::adjusting_entries_only("purchase"));
         }
     }
@@ -3001,10 +3015,20 @@ async fn save_locked(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, after: &mut 
     Ok(())
 }
 
+fn ensure_not_opening(e: &StoredExpense) -> AppResult<()> {
+    if e.imported.is_some() {
+        return Err(AppError::conflict(
+            "opening_balance",
+            "This bill was brought over with the opening balances: correct it with a journal",
+        ));
+    }
+    Ok(())
+}
+
 /// `409 bill_has_payments` while payments or applied credit are recorded on it: they would leave the books with it (a
 /// reversal or a deletion), the other document of an application still counting it. Remove them first.
 fn ensure_no_payments(e: &StoredExpense) -> AppResult<()> {
-    if e.is_bill() && e.imported.is_none() && !e.data.paid().is_empty() || e.data.has_application() {
+    if e.is_bill() && !e.data.paid().is_empty() || e.data.has_application() {
         return Err(AppError::conflict(
             "bill_has_payments",
             "Payments or credit are recorded on this purchase: remove them (or undo their bank match) first",
@@ -3360,14 +3384,14 @@ pub(crate) async fn apply_in(
     amount: Option<Decimal>,
     advance_only: bool,
 ) -> AppResult<(StoredExpense, Uuid)> {
-    let today = crate::invoices::today().to_string();
+    let today = crate::invoices::today();
     let pid = Uuid::now_v7();
     lock_unbatched(tx, ctx, &[id, credit_id]).await?;
     let credit =
         load_locked(tx, ctx, credit_id, false).await.map_err(|_| AppError::field("credit_note_id", "invalid"))?;
     let advance = credit.data.category == "supplier_advance";
     let bill = load_locked(tx, ctx, id, false).await?;
-    ensure_payable(&bill)?;
+    ensure_payable_on(&bill, today)?;
     let (b, c) = (&bill.data, &credit.data);
     let same_supplier = match (b.supplier_id, c.supplier_id) {
         (Some(x), Some(y)) => x == y,
@@ -3387,6 +3411,11 @@ pub(crate) async fn apply_in(
     {
         return Err(AppError::field("credit_note_id", "not_applicable"));
     }
+    // An ordinary advance is paid on purchase. Imported credits, like imported
+    // bills, settle only after their opening journal's date.
+    if !advance {
+        ensure_payable_on(&credit, today)?;
+    }
     let most = bill.open_balance().min(credit.open_balance());
     let amount = amount.map(round2).unwrap_or(most);
     if amount <= Decimal::ZERO || amount > most {
@@ -3401,7 +3430,7 @@ pub(crate) async fn apply_in(
     };
     let on_bill = BillPayment {
         id: pid,
-        date: today.clone(),
+        date: today.to_string(),
         amount,
         method: if advance { "advance" } else { "credit_note" }.into(),
         cash_funded: advance && c.cash_share(None) > Decimal::ZERO,
@@ -3628,6 +3657,7 @@ pub async fn remove(
         return Err(crate::ledger::already_reversed("purchase"));
     }
     ensure_independent(&st, &ctx, id).await?;
+    ensure_not_opening(&e)?;
     if e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await? {
         return Err(filings::adjusting_entries_only("purchase"));
     }
@@ -3814,12 +3844,7 @@ async fn ensure_reversible_as(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense
     if e.approval.is_some() {
         return Err(AppError::conflict("not_posted", "This purchase is not in the books: edit or delete it instead"));
     }
-    if e.imported.is_some() {
-        return Err(AppError::conflict(
-            "opening_balance",
-            "This bill was brought over with the opening balances: correct it with a journal",
-        ));
-    }
+    ensure_not_opening(e)?;
     crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
     ensure_no_payments(e)?;
     // A matched purchase is reversed with its corrected copy, the match moving to it (`rematch`), or after the line is

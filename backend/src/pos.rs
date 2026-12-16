@@ -1795,12 +1795,7 @@ async fn drop_pending(st: &AppState, ctx: &CompanyCtx, session: Uuid, id: Uuid) 
 /// dropped with what it held (`drop_pending`), so it neither lingers as a draft nor counts in the session.
 async fn issue(st: &AppState, ctx: &CompanyCtx, id: Uuid, session: Uuid, number: Option<&str>) -> AppResult<Stored> {
     match invoices::issue_in_series(st, &engine(ctx), id, number).await {
-        Ok(s) => {
-            for p in &s.doc.payments {
-                invoices::emit_payment(st, ctx, &s, p.id).await;
-            }
-            Ok(s)
-        }
+        Ok(s) => Ok(s),
         Err(e) => {
             if drop_pending(st, ctx, session, id).await? {
                 return Err(e);

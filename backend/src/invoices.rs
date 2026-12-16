@@ -1176,6 +1176,20 @@ impl InvoiceDoc {
             self.input.flag(pint_ae::FLAG_SUMMARY) && (self.input.credit() || self.input.debit_note.is_some());
     }
 
+    /// A legacy restore can leave both documents detached. The UUID in
+    /// their issued buyer snapshots still identifies the original customer.
+    pub(crate) fn same_customer(&self, other: &Self) -> bool {
+        match (self.input.customer_id, other.input.customer_id) {
+            (Some(a), Some(b)) => !a.is_nil() && a == b,
+            (None, None) => self
+                .customer
+                .as_ref()
+                .zip(other.customer.as_ref())
+                .is_some_and(|(a, b)| !a.id.is_nil() && a.id == b.id && a.data.trn == b.data.trn),
+            _ => false,
+        }
+    }
+
     pub fn fx(&self) -> Decimal {
         if self.input.currency == "AED" { Decimal::ONE } else { self.input.exchange_rate.unwrap_or(Decimal::ONE) }
     }
@@ -2521,7 +2535,7 @@ async fn create(
     Input(mut input): Input<InvoiceInput>,
 ) -> AppResult<Response> {
     sales_fields(&st, &ctx, None, &mut input).await?;
-    let (s, customer) = insert_draft(&st, &ctx, input, true).await?;
+    let (s, customer) = insert_draft(&st, &ctx, input, true, None).await?;
     Ok((StatusCode::CREATED, Json(s.to_json(Some(&customer)))).into_response())
 }
 
@@ -2741,8 +2755,9 @@ pub async fn insert_draft(
     ctx: &CompanyCtx,
     input: InvoiceInput,
     member: bool,
+    creation: Option<&str>,
 ) -> AppResult<(Stored, Customer)> {
-    let (draft, customer, tx) = insert_draft_tx(st, ctx, input, member).await?;
+    let (draft, customer, tx) = insert_draft_tx(st, ctx, input, member, creation).await?;
     tx.commit().await?;
     draft_inserted(st, ctx, &draft).await;
     Ok((draft, customer))
@@ -2754,6 +2769,7 @@ pub(crate) async fn insert_draft_tx(
     ctx: &CompanyCtx,
     mut input: InvoiceInput,
     member: bool,
+    creation: Option<&str>,
 ) -> AppResult<(Stored, Customer, sqlx::Transaction<'static, sqlx::Postgres>)> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
@@ -2770,12 +2786,13 @@ pub(crate) async fn insert_draft_tx(
     let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), fx_source, ..Default::default() };
     let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(
-        "INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4) RETURNING created_at, updated_at",
+        "INSERT INTO invoices (id, company_id, kind, status, data, plugin_creation) VALUES ($1, $2, $3, 'draft', $4, $5) RETURNING created_at, updated_at",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(&doc.input.kind)
     .bind(seal_doc(&ctx.dek, "invoices", id, &doc))
+    .bind(creation)
     .fetch_one(&mut *tx)
     .await?;
     crate::review::consider_in(&mut tx, ctx, "invoice", id, None).await?;
@@ -3030,6 +3047,12 @@ pub(crate) async fn issue_loaded(
     let mut corrected = None;
     let mut bill = None;
     if let Some(o) = linked {
+        // Checked first: a draft moved to another buyer must not keep the status of someone else's invoice, and a
+        // restored invoice detached from its buyer is matched by its frozen buyer (`same_customer`).
+        if !o.doc.same_customer(&s.doc) {
+            let field = if credit { "credit_note.original_invoice_id" } else { "debit_note.original_invoice_id" };
+            return Err(AppError::field(field, "invalid"));
+        }
         if let Some(day) = s.doc.input.debit_note.as_ref().and_then(|n| n.event_date.as_deref())
             && day < o.doc.input.issue_date.as_str()
         {
@@ -3349,19 +3372,17 @@ pub(crate) async fn issue_loaded(
     if let Some(request) = approval {
         request.finish(&mut tx, ctx, true).await?;
     }
-    tx.commit().await?;
-    crate::statements::audit_check(st, ctx, s.doc.credit_check.as_ref(), s.doc.input.customer_id, id).await;
-    match &booked {
-        // A purchase, not a sale: integrations hear of the expense it booked.
-        Some(e) => crate::expenses::inserted(st, ctx, e).await,
-        None => {
-            let event = if s.kind == "credit_note" { "credit_note.issued" } else { "invoice.issued" };
-            let data = json!({ "object": s.kind, "id": id, "number": number, "status": "issued" });
-            crate::webhooks::emit(st, ctx.id, event, data).await;
-        }
-    }
     s.status = "issued".into();
     s.number = Some(number);
+    if booked.is_none() {
+        queue_issued(st, &mut tx, ctx, &s).await?;
+    }
+    tx.commit().await?;
+    crate::statements::audit_check(st, ctx, s.doc.credit_check.as_ref(), s.doc.input.customer_id, id).await;
+    // For a self-billed purchase integrations hear of the expense it booked.
+    if let Some(e) = &booked {
+        crate::expenses::inserted(st, ctx, e).await;
+    }
     // A credit note first settles what the customer still owes on the invoice it corrects; whatever
     // is left stays as credit to apply elsewhere or refund. (A self-billed one settled with its purchase above.)
     // A credit note for several invoices settles them in order, the original first, while credit is left.
@@ -3479,7 +3500,7 @@ async fn credit_references(
             || o.kind != "invoice"
             || o.doc.input.debit_note.is_some()
             || o.doc.input.deposit
-            || o.doc.input.customer_id != s.doc.input.customer_id
+            || !o.doc.same_customer(&s.doc)
             || !o.doc.input.same_principal(&s.doc.input)
             || o.doc.input.currency != s.doc.input.currency
             || o.doc.fx() != s.doc.fx()
@@ -3794,8 +3815,26 @@ pub async fn received_sale(
     Ok(s)
 }
 
+/// A till can issue a sale with several payments already on it. Its retry sees the issued
+/// document, so those notifications must be durable at the same time as the sale.
+async fn queue_issued(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
+    let event = if s.kind == "credit_note" { "credit_note.issued" } else { "invoice.issued" };
+    let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": "issued" });
+    crate::webhooks::emit_in(st, tx, ctx.id, event, &data).await?;
+    let tenders: Vec<_> = s.doc.payments.iter().filter(|p| p.applied_with.is_none()).map(|p| p.id).collect();
+    for (event, data) in payment_events(s, &tenders, false) {
+        crate::webhooks::emit_in(st, tx, ctx.id, event, &data).await?;
+    }
+    Ok(())
+}
+
 /// Stores a sale from `received_sale` in the caller's transaction; its number refuses the same document twice.
-pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+pub async fn insert_received(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    s: &mut Stored,
+) -> AppResult<()> {
     credits::check(tx, ctx, s).await?;
     let sealed = crate::chain::seal(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
     let r = sqlx::query(
@@ -3818,14 +3857,11 @@ pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &
         Err(e) => return Err(e.into()),
     }
     crate::review::consider_in(tx, ctx, "invoice", s.id, Some("import")).await?;
-    Ok(())
+    queue_issued(st, tx, ctx, s).await
 }
 
-/// After a received sale is stored: integrations hear of it, and a credit note settles the sale it corrects.
+/// After a received sale is stored, a credit note settles the sale it corrects.
 pub async fn received_booked(st: &AppState, ctx: &CompanyCtx, mut s: Stored) -> Stored {
-    let event = if s.kind == "credit_note" { "credit_note.issued" } else { "invoice.issued" };
-    let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": "issued" });
-    crate::webhooks::emit(st, ctx.id, event, data).await;
     let original = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id);
     if let Some(original) = original.filter(|_| s.kind == "credit_note") {
         let auto = ApplyIn { invoice_id: Some(original), ..Default::default() };
@@ -3943,7 +3979,7 @@ async fn credit_note(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
     let orig = load_any(&st, &ctx, id, true).await?;
-    let (s, customer) = note_draft(&st, &ctx, orig, false, None, None, None).await?;
+    let (s, customer) = note_draft(&st, &ctx, orig, false, NoteDetails::default()).await?;
     Ok((StatusCode::CREATED, Json(s.to_json(customer.as_ref()))).into_response())
 }
 
@@ -3954,7 +3990,7 @@ async fn debit_note(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
-    let (s, customer) = note_draft(&st, &ctx, load(&st, &ctx, id).await?, true, None, None, None).await?;
+    let (s, customer) = note_draft(&st, &ctx, load(&st, &ctx, id).await?, true, NoteDetails::default()).await?;
     Ok((StatusCode::CREATED, Json(s.to_json(customer.as_ref()))).into_response())
 }
 
@@ -3968,8 +4004,18 @@ pub async fn credit_note_draft(
     lines: Option<Vec<Line>>,
     reason_code: Option<String>,
     reason: Option<String>,
+    creation: Option<&str>,
 ) -> AppResult<(Stored, Option<Customer>)> {
-    note_draft(st, ctx, load(st, ctx, id).await?, false, lines, reason_code, reason).await
+    let details = NoteDetails { lines, reason_code, reason, creation };
+    note_draft(st, ctx, load(st, ctx, id).await?, false, details).await
+}
+
+#[derive(Default)]
+struct NoteDetails<'a> {
+    lines: Option<Vec<Line>>,
+    reason_code: Option<String>,
+    reason: Option<String>,
+    creation: Option<&'a str>,
 }
 
 /// A draft credit note or (`debit`) debit note for the issued invoice `orig` (a self-billed credit note for a
@@ -3979,15 +4025,14 @@ async fn note_draft(
     ctx: &CompanyCtx,
     orig: Stored,
     debit: bool,
-    lines: Option<Vec<Line>>,
-    reason_code: Option<String>,
-    reason: Option<String>,
+    details: NoteDetails<'_>,
 ) -> AppResult<(Stored, Option<Customer>)> {
     ctx.require(Role::Accountant)?;
     let id = orig.id;
     if !orig.issued() || !["invoice", "self_billed"].contains(&orig.kind.as_str()) || orig.doc.input.credit() {
         return Err(AppError::conflict("conflict", "Credit and debit notes can only be created from issued invoices"));
     }
+    let NoteDetails { lines, reason_code, reason, creation } = details;
     let mut input = note_input(&orig, debit, lines, reason_code, reason);
     let kind = input.kind.clone();
     normalize(&mut input);
@@ -4002,12 +4047,13 @@ async fn note_draft(
     };
     let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(
-        "INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4) RETURNING created_at, updated_at",
+        "INSERT INTO invoices (id, company_id, kind, status, data, plugin_creation) VALUES ($1, $2, $3, 'draft', $4, $5) RETURNING created_at, updated_at",
     )
     .bind(new_id)
     .bind(ctx.id)
     .bind(&kind)
     .bind(seal_doc(&ctx.dek, "invoices", new_id, &doc))
+    .bind(creation)
     .fetch_one(&mut *tx)
     .await?;
     crate::review::consider_in(&mut tx, ctx, "invoice", new_id, None).await?;
@@ -4172,6 +4218,7 @@ async fn record_payment_to(
     if let Some(cid) = s.doc.input.customer_id {
         crate::sanctions::hold_customer(st, ctx, cid).await?;
     }
+    let was_paid = replacing.is_some() && s.payment_status(&s.doc.totals()) == "paid";
     let before = s.doc.payments.len();
     if let Some(old) = replacing {
         s.doc.payments.retain(|p| p.id != old || p.applied_with.is_some());
@@ -4270,7 +4317,7 @@ async fn record_payment_to(
         let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": old });
         crate::webhooks::emit(st, ctx.id, "payment.deleted", data).await;
     }
-    emit_payment(st, ctx, &s, pid).await;
+    emit_payments(st, ctx, &s, &[pid], was_paid).await;
     Ok((s, stale))
 }
 
@@ -4290,16 +4337,28 @@ async fn deposit_accounts_route(State(st): State<AppState>, ctx: CompanyCtx) -> 
     Ok(Json(json!(list.into_iter().map(|(code, name)| json!({ "code": code, "name": name })).collect::<Vec<_>>())))
 }
 
-/// Webhook events for a payment recorded on `s`: `payment.recorded`, and for an invoice whether it is
-/// now paid in full or in part.
-pub async fn emit_payment(st: &AppState, ctx: &CompanyCtx, s: &Stored, payment: Uuid) {
-    let status = s.payment_status(&s.doc.totals());
-    let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": payment });
-    crate::webhooks::emit(st, ctx.id, "payment.recorded", data.clone()).await;
-    if s.kind == "invoice" {
-        let event = if status == "paid" { "invoice.paid" } else { "invoice.partially_paid" };
+/// One payment event per entry, one settlement event for the whole write. A receipt can pay an
+/// already settled invoice again (for example a second checkout on a retired payment link).
+pub(crate) async fn emit_payments(st: &AppState, ctx: &CompanyCtx, s: &Stored, payments: &[Uuid], was_paid: bool) {
+    for (event, data) in payment_events(s, payments, was_paid) {
         crate::webhooks::emit(st, ctx.id, event, data).await;
     }
+}
+
+fn payment_events(s: &Stored, payments: &[Uuid], was_paid: bool) -> Vec<(&'static str, Value)> {
+    let Some(last) = payments.last() else { return Vec::new() };
+    let status = s.payment_status(&s.doc.totals());
+    let data = |payment: &Uuid| json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": payment });
+    let mut events: Vec<_> = payments.iter().map(|p| ("payment.recorded", data(p))).collect();
+    if s.kind == "invoice" {
+        let event = match status {
+            "paid" if !was_paid => "invoice.paid",
+            "partial" => "invoice.partially_paid",
+            _ => return events,
+        };
+        events.push((event, data(last)));
+    }
+    events
 }
 
 #[derive(Deserialize, Default)]
@@ -4343,7 +4402,7 @@ async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, 
     if !inv.issued()
         || inv.kind != "invoice"
         || a.currency != b.currency
-        || a.customer_id != b.customer_id
+        || !inv.doc.same_customer(&cn.doc)
         || !a.same_principal(b)
     {
         return Err(AppError::field("invoice_id", "invalid"));
@@ -4402,6 +4461,8 @@ async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, 
     cn.doc.payments.push(for_cn);
     let stale = crate::payments::retire_stale_link(&mut inv);
     save_all(st, ctx, &mut [&mut inv, &mut cn]).await?;
+    // Both entries have the same id. The credit settles the invoice once.
+    emit_payments(st, ctx, &inv, &[pid], false).await;
     crate::payments::switch_off(st, ctx, stale).await;
     ctx.audit(
         &st.db,

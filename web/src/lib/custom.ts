@@ -29,16 +29,30 @@ export type FieldDef = {
 };
 export type Values = Record<string, unknown>;
 
-const cache = new Map<string, Promise<FieldDef[]>>();
+export type FieldSettings = { fields: FieldDef[]; updated_at: string | null };
+const cache = new Map<string, Promise<FieldSettings>>();
 
-/** The company's field definitions, fetched once per page load (`fresh` after Settings saved them). */
-export function loadFields(cid: string, fresh = false): Promise<FieldDef[]> {
+/** The company's field definitions. Settings starts each edit with a fresh version. */
+export function loadDefinitions(cid: string, fresh = false): Promise<FieldSettings> {
 	if (fresh || !cache.has(cid)) {
-		const p = get<{ fields: FieldDef[] }>(`/api/companies/${cid}/custom-fields`).then((d) => d.fields ?? []);
-		p.catch(() => cache.delete(cid));
+		const p = get<FieldSettings>(`/api/companies/${cid}/custom-fields`);
+		p.catch(() => {
+			if (cache.get(cid) === p) cache.delete(cid);
+		});
 		cache.set(cid, p);
 	}
 	return cache.get(cid)!;
+}
+
+export async function saveDefinitions(cid: string, settings: FieldSettings): Promise<FieldSettings> {
+	const { put } = await import('./api.ts');
+	const saved = await put<FieldSettings>(`/api/companies/${cid}/custom-fields`, settings);
+	cache.set(cid, Promise.resolve(saved));
+	return saved;
+}
+
+export async function loadFields(cid: string, fresh = false): Promise<FieldDef[]> {
+	return (await loadDefinitions(cid, fresh)).fields;
 }
 
 export const fieldsOf = (defs: FieldDef[], record: RecordType | null) => defs.filter((f) => f.record === record);

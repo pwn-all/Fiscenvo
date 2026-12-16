@@ -564,6 +564,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - A **CRM** with a customer timeline (notes, calls, meetings and every quote, invoice and payment), deals
   on a pipeline with your own stages (Kanban, also right-to-left), and tasks due on a day or at a time
   ("call back in 5 hours") with an email reminder when they come due ([details](docs/CRM.md)).
+  Create a linked quote or draft invoice in the saved deal's currency.
 - A **notification bell** next to your avatar: your tasks due now and later today (done or snooze in one
   tap), licence renewal, low stock and tax deadlines, the most urgent first, with a toast and an optional
   browser alert when a task comes due ([details](docs/CRM.md#notification-bell)).
@@ -572,10 +573,12 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   app); companies, people, deals, notes and tasks keep their links, stages and owners are matched, and a
   second run brings only what is new ([details](docs/CRM-IMPORT.md)).
   Each source account has its own import history.
+  Choose the Salesforce currency for opportunities that arrive without a currency code.
 - **Contracts** on customers and suppliers, encrypted, with terms read by AI on request, linked to
   invoices and expenses, and expiry and notice reminders.
 - **"What was this payment for?"** in one click: a bank response pack with the invoice, the contract,
-  the customer's details and a cover letter in English and Arabic.
+  the customer's details and a cover letter in English and Arabic that distinguishes receipts,
+  applied credit and cheque returns.
 - **AI campaigns** with a goal (collect overdue payments, book meetings, renew contracts, qualify leads):
   the assistant writes from your books, reads the replies through your mailbox and understands paid,
   promised, meeting, not interested or opt-out, then moves the deal or sets a task. Every message waits
@@ -595,6 +598,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Move from Zoho Books, QuickBooks Online, Xero** (sign in with OAuth) **or Tally** (XML) at a cut-over
   date: opening balances, customers, items, open documents with their original numbers and an archive
   of settled ones ([details](docs/MIGRATION.md)).
+  Each company has one cut-over date and a retry skips the existing opening.
 - **Webhooks** for Zapier, Make, n8n or your own systems: signed events (invoice issued or paid, payment,
   expense, filing, bank import and more) with retries ([details](docs/WEBHOOKS.md)).
 - **Zapier and Make apps**: instant triggers (invoice issued or paid, new customer, new expense) and actions
@@ -627,6 +631,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   stay valid for weeks, and a credit note can refund the payment to the card that paid
   ([Tap](docs/plugins/tap.md), [Adyen Pay by Link](docs/plugins/adyen-paybylink.md),
   [Checkout.com](docs/plugins/checkoutcom.md), [Amazon Payment Services](docs/plugins/aps.md)).
+- Interrupted store syncs resume with the existing drafts and retry unfinished review tasks.
 - **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install
@@ -649,6 +654,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   records made by API tokens or members below accountant; an optional AML profile for dealers in precious
   metals and stones and for real-estate brokers (AED 55,000 cash threshold, linked payments, cases); and
   local sanctions screening against a list the company loads ([details](docs/COMPLIANCE.md#registers-review-aml-sanctions-and-uae-pass)).
+- Ownership registers preserve current entries and keep history for at least five years after dissolution or liquidation.
+- AML cases support legal holds and five-year retention from the latest relevant event.
 - **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS
   file and the books ([details](docs/PAYROLL.md)).
 - **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance, read
@@ -1033,7 +1040,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] CRM with pipeline, contracts and bank response packs; AI campaigns by email and AI phone calls
 - [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example
 - [x] Point of sale with register sessions, barcode scanning, 80 mm receipts and Z reports
-- [x] Files: folders with access and retention, versions, share links, simple e-signatures, document requests
+- [x] Files with retention from the latest version, a managed tax archive, share links, simple e-signatures and document requests
 - [x] Margin scheme, disclosed agent and self-billing PINT AE scenarios
 - [x] Native adapters for ASPs with public APIs (A-Cube, Flick Network)
 - [x] Supplier portal, supplier payments by ISO 20022 pain.001 or CSV file, credit card accounts, WooCommerce

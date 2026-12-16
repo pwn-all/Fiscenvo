@@ -4,12 +4,13 @@
 	import { get, put } from '#lib/api.ts';
 	import { downloadBlob, getBlob } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date } from '#lib/format.ts';
+	import { date, today } from '#lib/format.ts';
 	import { errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import Field from '#lib/components/Field.svelte';
 
 	type Settings = { profile: string; window_days: number; enabled_on: string | null };
-	type Case = { id: string; name: string | null; report_kind: string; status: string; due_on: string; goaml_ref: string | null };
+	type Retention = { ended_on: string; last_action_on: string; on_hold: boolean };
+	type Case = { id: string; name: string | null; report_kind: string; status: string; due_on: string; goaml_ref: string | null; ended_on: string | null; last_action_on: string | null; on_hold: boolean };
 
 	const cid = $derived(page.params.cid!);
 	const base = $derived(`/api/companies/${cid}/aml`);
@@ -18,6 +19,7 @@
 	let enabled = $state('');
 	let cases = $state<Case[] | null>(null);
 	let evidence = $state<Record<string, string>>({});
+	let retention = $state<Record<string, Retention>>({});
 	let error = $state('');
 	let busy = $state(false);
 	const profiles = ['none', 'dpms', 'broker'];
@@ -29,6 +31,9 @@
 			profile = s.profile;
 			enabled = s.enabled_on ?? '';
 			cases = list;
+			retention = Object.fromEntries(list.map((c) => [c.id, {
+				ended_on: c.ended_on ?? '', last_action_on: c.last_action_on ?? '', on_hold: c.on_hold
+			}]));
 			error = '';
 		} catch (e) {
 			error = errorText(e);
@@ -58,6 +63,25 @@
 		try {
 			await put(`${base}/cases/${c.id}`, { status: 'filed', evidence: (evidence[c.id] ?? '').trim() });
 			await load();
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function saveRetention(c: Case) {
+		const edit = retention[c.id]!;
+		busy = true;
+		try {
+			// A date-only edit must leave a hold from another session in place.
+			await put(`${base}/cases/${c.id}`, {
+				ended_on: edit.ended_on === (c.ended_on ?? '') ? undefined : edit.ended_on || null,
+				last_action_on: edit.last_action_on === (c.last_action_on ?? '') ? undefined : edit.last_action_on || null,
+				on_hold: edit.on_hold === c.on_hold ? undefined : edit.on_hold
+			});
+			await load();
+			toast(t('common.saved'));
 		} catch (err) {
 			toastError(err);
 		} finally {
@@ -122,6 +146,22 @@
 								<input bind:value={evidence[c.id]} />
 							</label>
 							<div class="row end"><button class="btn sm primary" type="button" disabled={busy} onclick={() => file(c)}>{t('aml.file')}</button></div>
+						{/if}
+						{#if isAdmin()}
+							<details>
+								<summary>{t('aml.retention')}{#if c.on_hold} <span class="badge warn">{t('aml.hold')}</span>{/if}</summary>
+								<div class="stack">
+									<p class="small muted">{t('aml.retain_hint')}</p>
+									{#if c.status === 'filed'}
+										<div class="grid c2">
+											<Field id="aml-end-{c.id}" type="date" max={today()} label={t('aml.end')} optional bind:value={retention[c.id]!.ended_on} />
+											<Field id="aml-action-{c.id}" type="date" max={today()} label={t('aml.action')} optional bind:value={retention[c.id]!.last_action_on} />
+										</div>
+									{/if}
+									<label class="check"><input type="checkbox" bind:checked={retention[c.id]!.on_hold} /><span>{t('aml.hold')}</span></label>
+									<div class="row end"><button type="button" class="btn sm" disabled={busy} onclick={() => saveRetention(c)}>{t('common.save')}</button></div>
+								</div>
+							</details>
 						{/if}
 					</li>
 				{/each}

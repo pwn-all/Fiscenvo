@@ -201,6 +201,15 @@ async fn till_sells_refunds_and_closes_through_the_books() {
     let sale1 = d1["id"].as_str().unwrap().to_string();
 
     // --- Sale 2, split tender: 3 mugs = 63.00; card 40 + cash 30 → 7.00 change -------------------------
+    let hooks = format!("{base}/webhooks");
+    let subscription = json!({
+        "url":"http://127.0.0.1:9/hook",
+        "events":["invoice.paid","payment.recorded","invoice.partially_paid"]
+    });
+    let hook = ceo.ok("POST", &hooks, Some(subscription)).await;
+    let rule = json!({"name":"Paid in full","object":"invoice","event":"paid",
+        "actions":[{"kind":"task","text":"Send receipt"}]});
+    ceo.ok("POST", &format!("{base}/automation-rules"), Some(rule)).await;
     let r2 = till
         .ok(
             "POST",
@@ -212,6 +221,20 @@ async fn till_sells_refunds_and_closes_through_the_books() {
         )
         .await;
     assert_eq!(r2["document"]["number"], "POS-1-0002");
+    let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE type='payment.recorded'), \
+         count(DISTINCT data->>'payment_id') FILTER (WHERE type='payment.recorded'), \
+         count(*) FILTER (WHERE type='invoice.paid'), count(*) FILTER (WHERE type='invoice.partially_paid'), \
+         (SELECT count(*) FROM automation_events WHERE company_id=$1::uuid AND record_id::text=$2 AND event='paid') \
+         FROM webhook_events WHERE company_id=$1::uuid AND data->>'id'=$2",
+    )
+    .bind(&cid)
+    .bind(r2["document"]["id"].as_str().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    ceo.ok("DELETE", &format!("{hooks}/{}", hook["endpoint"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(counts, (2, 2, 1, 0, 1), "one payment per tender, one paid invoice, one rule event");
     assert_eq!(r2["change"], "7.00");
     let tenders: Vec<(&str, &str)> = r2["tenders"]
         .as_array()

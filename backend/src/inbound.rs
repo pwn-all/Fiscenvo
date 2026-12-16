@@ -805,7 +805,7 @@ pub fn expense_from(
     // further tax invoice for an increase (Decree-Law Art. 62(1)) and a final invoice naming its advance invoice (MoF
     // e-invoicing guidelines App. 5 §17.1) are both 380 with a reference, so neither is marked; the purchase's "debit
     // note" box says which one it is.
-    let debit_note = p.kind == "invoice" && p.type_code.as_deref() == Some("383");
+    let debit_note = document_of(p).debit;
     let mut data = ExpenseData {
         date: p.issue_date.clone(),
         // A supplier credit reduces input tax when received (Decree-Law Art. 63(2)). It stays
@@ -1006,8 +1006,16 @@ pub(crate) fn line_items<'a>(
 }
 
 /// The rule a purchase entered by hand is checked with (`expenses::same_document`).
-fn same_document(p: &Parsed, trn: Option<&str>, name: &str, number: Option<&str>) -> bool {
-    expenses::same_document((p.supplier.trn.as_deref(), &p.supplier.name, Some(&p.number)), (trn, name, number))
+fn document_of(p: &Parsed) -> expenses::Document<'_> {
+    // Self-billed documents are numbered in the buyer's series.
+    let party = if self_billed(p) { &p.buyer } else { &p.supplier };
+    expenses::Document {
+        trn: party.trn.as_deref(),
+        name: &party.name,
+        number: Some(&p.number),
+        credit: p.kind == "credit_note",
+        debit: p.kind == "invoice" && p.type_code.as_deref() == Some("383"),
+    }
 }
 
 fn self_billed(p: &Parsed) -> bool {
@@ -1021,28 +1029,26 @@ fn same_inbound(p: &Parsed, q: &Parsed) -> bool {
     if self_billed(p)
         && let (Some(a), Some(b)) = (&p.buyer.tin, &q.buyer.tin)
     {
-        return a == b && (v::fold(&p.number) == v::fold(&q.number) || (p.uuid.is_some() && p.uuid == q.uuid));
+        // Bills, credit notes and debit notes keep separate series (`expenses::Document`).
+        let series = |d: expenses::Document<'_>| (d.credit, d.debit);
+        return a == b
+            && ((series(document_of(p)) == series(document_of(q)) && v::fold(&p.number) == v::fold(&q.number))
+                || (p.uuid.is_some() && p.uuid == q.uuid));
     }
     if p.uuid.is_some() && p.uuid == q.uuid {
         return true;
     }
-    // A self-billed document (389/261) is numbered in its buyer's series, not the seller's.
-    let (a, b) = if self_billed(p) { (&p.buyer, &q.buyer) } else { (&p.supplier, &q.supplier) };
-    expenses::same_document((a.trn.as_deref(), &a.name, Some(&p.number)), (b.trn.as_deref(), &b.name, Some(&q.number)))
+    expenses::same_document(document_of(p), document_of(q))
 }
 
 impl Stored {
     fn duplicate(&self, all: &[Stored], expenses: &[expenses::StoredExpense]) -> Option<Duplicate> {
         let p = self.doc.parsed.as_ref()?;
         if !self_billed(p)
-            && let Some(e) = expenses.iter().filter(|e| Some(e.id) != self.expense_id).find(|e| {
-                same_document(
-                    p,
-                    e.data.supplier_trn.as_deref(),
-                    &e.data.supplier_name,
-                    e.data.document_number.as_deref(),
-                )
-            })
+            && let Some(e) = expenses
+                .iter()
+                .filter(|e| Some(e.id) != self.expense_id)
+                .find(|e| expenses::same_document(document_of(p), expenses::document_of(&e.data)))
         {
             return Some(Duplicate { kind: "expense", id: e.id });
         }
@@ -1234,15 +1240,9 @@ pub(crate) async fn mirror(
     doc.intercompany = Some((seller, sale.id));
     let p = doc.parsed.as_ref().ok_or_else(|| AppError::field("invoice", "invalid"))?;
     let (all, expenses) = with_duplicates(st, ctx).await?;
-    if expenses.iter().any(|e| {
-        same_document(p, e.data.supplier_trn.as_deref(), &e.data.supplier_name, e.data.document_number.as_deref())
-    }) || all.iter().any(|x| {
-        x.status != "dismissed"
-            && x.doc.parsed.as_ref().is_some_and(|q| {
-                same_document(p, q.supplier.trn.as_deref(), &q.supplier.name, Some(&q.number))
-                    || p.uuid.is_some() && p.uuid == q.uuid
-            })
-    }) {
+    if expenses.iter().any(|e| expenses::same_document(document_of(p), expenses::document_of(&e.data)))
+        || all.iter().any(|x| x.status != "dismissed" && x.doc.parsed.as_ref().is_some_and(|q| same_inbound(p, q)))
+    {
         return Err(AppError::conflict("already_mirrored", "This purchase is already in the buyer's records"));
     }
     let us = Us::load(st, ctx).await?;
@@ -1862,7 +1862,7 @@ async fn convert_sale(
     doc.invoice_id = Some(sale.id);
     doc.confirmed = confirm.clone().filter(|_| !blocked.is_empty());
     let mut tx = ctx.begin(&st.db).await?;
-    invoices::insert_received(&mut tx, ctx, &mut sale).await?;
+    invoices::insert_received(st, &mut tx, ctx, &mut sale).await?;
     let done = sqlx::query(
         "UPDATE inbound_invoices SET status = 'converted', data = $3, updated_at = now() \
          WHERE id = $1 AND company_id = $2 AND status = 'ready'",
@@ -2826,6 +2826,10 @@ mod tests {
         let all = vec![copy(a), copy(b)];
         assert_eq!(all[1].duplicate(&all, &[]), Some(Duplicate { kind: "inbound", id: a }));
         assert_eq!(all[0].duplicate(&all, &[]), None);
+        let mut credit = parse_ubl(SAMPLE).unwrap();
+        credit.kind = "credit_note".into();
+        credit.uuid = None;
+        assert_eq!(stored(credit, c, 2).duplicate(&all, &[]), None, "separate credit numbering");
     }
 
     #[test]

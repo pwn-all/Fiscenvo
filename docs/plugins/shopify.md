@@ -74,7 +74,9 @@ issue, each credit note or task) is saved before the next, so a run stopped anyw
 Runs never overlap: Fiscenvo runs one at a time per install (the button answers "already running" during a
 background run, which waits its turn), and the plugin still re-reads its map before each change. Each run
 asks Shopify for orders updated since the last one it handled (`updated_at`, sorted by update time), so
-refunds of booked orders are seen when they happen.
+refunds of booked orders are seen when they happen. A search a run cannot finish (it reads 15 pages of 3
+orders) continues at Shopify's page cursor in the next run, so a bulk change of many orders in the same
+second is read to the end.
 
 ## Setup
 
@@ -106,7 +108,8 @@ refunds of booked orders are seen when they happen.
    `[[webhooks.subscriptions]]`, `topics = ["orders/paid"]`, `uri = "<address>"`, then
    `shopify app deploy`). Each call is checked against `X-Shopify-Hmac-Sha256` (HMAC-SHA256 of the raw
    body with the client secret, compared in constant time); a valid one starts a sync at once. The body
-   itself is not used, so nothing in it is trusted.
+   itself is not used, so nothing in it is trusted. A sync that fails (Shopify does not answer) fails the
+   webhook's job, which Fiscenvo tries three times.
 6. Press **Sync Shopify orders** on the dashboard. The message, and the dashboard widget, show what the
    run did and why it stopped, if it did.
 
@@ -135,8 +138,8 @@ refunds of booked orders are seen when they happen.
 - The plugin remembers 1,000 orders. Older ones are forgotten and their later refunds are not followed
   up; it never books a forgotten order again.
 - Up to 60 changes (drafts, issues, credit notes, tasks) per run; the rest follows in the next run.
-- A run stopped between making a credit note and saving its storage makes it again on the next run (a
-  duplicate draft to delete), as for the other steps.
+- After an interruption the host recognizes existing drafts by the order and refund IDs.
+  The plugin retries outstanding review tasks on the next sync.
 - Duties and Shopify Markets' cross-border fields are not handled.
 - Not checked against a live shop: there are no Shopify credentials in this project's tests; the request,
   the parsing and the signature check are tested against the documented shapes.

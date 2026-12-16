@@ -28,7 +28,6 @@
 	let dateFmt = $state<DateFormat>('DMY');
 	let file = $state<(Csv & { name: string }) | null>(null);
 	let mapping = $state<Mapping>({});
-	let report = $state<Report | null>(null);
 	let done = $state<Report | null>(null);
 	let error = $state('');
 	let rowErrors = $state<[string, string][]>([]);
@@ -37,14 +36,22 @@
 	const fields = Object.keys(SYNONYMS.opening);
 	const columnOpts = $derived([{ value: -1, label: '—' }, ...(file?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);
 	const rows = $derived(file ? file.rows.map((r) => mapOpening(r.cells, mapping, dateFmt)) : []);
+	// A preview belongs to exactly one mapped request, including the company.
+	// Replacing any input also invalidates a response still on its way.
+	const request = $derived({ cid, body: { cutover, kind, rows } });
+	let checked = $state.raw<{ request: typeof request; result: Report } | null>(null);
+	const report = $derived(checked?.request === request ? checked.result : null);
 
 	async function pick(e: Event) {
 		const input = e.currentTarget as HTMLInputElement;
 		const f = input.files?.[0];
 		input.value = '';
-		if (!f) return;
+		if (!f || busy) return;
+		busy = true;
 		error = '';
-		report = null;
+		done = null;
+		rowErrors = [];
+		checked = null;
 		try {
 			const parsed = /\.xlsx$/i.test(f.name) ? await readXlsx(await f.arrayBuffer()) : parseCsv(await f.text());
 			if (!parsed.headers.length || !parsed.rows.length) throw new Error(t('io.empty_csv'));
@@ -54,26 +61,38 @@
 		} catch (err) {
 			file = null;
 			error = err instanceof Error && err.message ? err.message : t('io.empty_csv');
+		} finally {
+			busy = false;
 		}
 	}
 
 	async function send(path: 'preview' | 'import') {
-		busy = true;
+		if (busy || (path === 'import' && !report)) return;
+		const sent = request;
+		if (path === 'preview') checked = null;
 		error = '';
-		rowErrors = [];
+		rowErrors = rows.flatMap((row, i): [string, string][] =>
+			row.credit === null
+				? [[t('ob.row_field', { line: file?.rows[i]?.line ?? i + 2, field: t('ob.field.credit') }), 'invalid']]
+				: []
+		);
+		if (rowErrors.length) return;
+		busy = true;
 		try {
-			const r = await post<Report>(`/api/companies/${cid}/opening-items/${path}`, { cutover, kind, rows });
+			const r = await post<Report>(`/api/companies/${sent.cid}/opening-items/${path}`, sent.body);
+			if (sent !== request) return;
 			if (path === 'preview') {
-				report = r;
+				checked = { request: sent, result: r };
 				step = 4;
 			} else {
 				done = r;
-				report = null;
+				checked = null;
 				file = null;
 				step = 1;
 				toast(t('ob.imported', { n: r.new }));
 			}
 		} catch (err) {
+			if (sent !== request) return;
 			error = errorText(err);
 			// Row problems point at the line of the file: rows.3.date → line 5 (the header is line 1).
 			rowErrors = Object.entries(fieldErrors(err)).map(([k, v]) => {
@@ -86,10 +105,10 @@
 	}
 
 	const steps = $derived([
-		{ label: t('ob.step_what'), done: step > 1 },
-		{ label: t('ob.step_file'), done: !!file, disabled: step < 2 },
-		{ label: t('ob.step_columns'), done: step > 3, disabled: !file },
-		{ label: t('ob.step_check'), done: false, disabled: !report }
+		{ label: t('ob.step_what'), done: step > 1, disabled: busy },
+		{ label: t('ob.step_file'), done: !!file, disabled: busy || step < 2 },
+		{ label: t('ob.step_columns'), done: step > 3, disabled: busy || !file },
+		{ label: t('ob.step_check'), done: false, disabled: busy || !report }
 	]);
 </script>
 
@@ -129,6 +148,7 @@
 		<div class="grid c2">
 			<Field
 				id="ob-date"
+				disabled={busy}
 				label={t('io.date_format')}
 				bind:value={dateFmt}
 				options={[
@@ -141,14 +161,14 @@
 		<div class="row">
 			<label class="btn primary">
 				<Icon name="upload" size={18} />{t('ob.pick')}
-				<input class="sr-only" type="file" accept=".csv,text/csv,.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onchange={pick} />
+				<input class="sr-only" type="file" accept=".csv,text/csv,.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" disabled={busy} onchange={pick} />
 			</label>
 			{#if file}<span class="small">{t('io.rows', { name: file.name, n: file.rows.length })}</span>{/if}
 		</div>
 	{:else if step === 3 && file}
 		<div class="grid c3">
 			{#each fields as f (f)}
-				<Field id="ob-map-{f}" label={tc('ob.field', f)} bind:value={mapping[f]} options={columnOpts} oninput={() => (report = null)} />
+				<Field id="ob-map-{f}" label={tc('ob.field', f)} bind:value={mapping[f]} options={columnOpts} disabled={busy} />
 			{/each}
 		</div>
 		<div class="table-wrap">
@@ -157,7 +177,7 @@
 				<tbody>
 					{#each rows.slice(0, 8) as r, i (i)}
 						<tr>
-							<td class="mono">{r.number}{#if r.credit} <span class="badge">{t('ob.credit')}</span>{/if}</td>
+							<td class="mono">{r.number}{#if r.credit === null} <span class="badge warn">{t('v.invalid')}</span>{:else if r.credit} <span class="badge">{t('ob.credit')}</span>{/if}</td>
 							<td dir="auto">{r.contact}</td>
 							<td>{r.date}</td>
 							<td>{r.due_date ?? ''}</td>
@@ -183,7 +203,7 @@
 			<p class="small muted">{t('ob.safeguards')}</p>
 		</div>
 		<div class="row end">
-			<button class="btn" onclick={() => (step = 3)}>{t('common.back')}</button>
+			<button class="btn" disabled={busy} onclick={() => (step = 3)}>{t('common.back')}</button>
 			<button class="btn primary" onclick={() => send('import')} disabled={busy || !report.new}>{busy ? t('common.loading') : t('ob.import', { n: report.new })}</button>
 		</div>
 	{/if}

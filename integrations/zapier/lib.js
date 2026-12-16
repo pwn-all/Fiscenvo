@@ -47,7 +47,13 @@ const header = (headers, name) => {
   return hit && hit[1];
 };
 
-/** `YYYY-MM-DD` from a Zapier date or datetime. */
-const day = (v) => (v ? String(v).slice(0, 10) : undefined);
+/** Choose the UAE calendar day for instants. Dates and local times already name a day. */
+const uaeDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dubai' });
+const day = (v) => {
+  if (!v) return undefined;
+  const value = String(v).trim();
+  if (typeof v === 'string' && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) return value.slice(0, 10);
+  return uaeDate.format(new Date(v));
+};
 
 module.exports = { api, verify, header, day };

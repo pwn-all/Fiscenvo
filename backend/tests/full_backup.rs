@@ -282,6 +282,101 @@ fn resign(parts: &[Vec<u8>], name: &str, edit: impl Fn(Vec<u8>) -> Vec<u8>) -> V
         .collect()
 }
 
+async fn backup_owner() -> Option<(sqlx::PgPool, Browser)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
+    b.register("Owner", &format!("restore-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    Some((db, b))
+}
+
+async fn new_company(b: &mut Browser, name: &str) -> String {
+    let c = b.ok("POST", "/api/companies", Some(json!({"profile":profile(name)}))).await;
+    format!("/api/companies/{}", c["company"]["id"].as_str().unwrap())
+}
+
+async fn sample_backup(b: &mut Browser) -> Vec<Vec<u8>> {
+    let base = new_company(b, "Falcon Trading LLC").await;
+    b.ok("GET", &format!("{base}/stock/locations"), None).await;
+    export(b, &base, 1).await.into_iter().map(|(_, b)| b).collect()
+}
+
+#[tokio::test]
+async fn register_retention_survives_a_restore() {
+    let Some((_, mut owner)) = backup_owner().await else { return };
+    let base = new_company(&mut owner, "Oasis LLC").await;
+    let policy = json!({"jurisdiction":"mainland","dissolved_on":"2025-12-31","retention_days":3000});
+    owner.ok("PUT", &format!("{base}/registers/settings"), Some(policy.clone())).await;
+    let parts: Vec<_> = export(&mut owner, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    let target = new_company(&mut owner, "Restored Oasis LLC").await;
+    let done = restore(&mut owner, &target, &parts, ZIP_PW, true).await;
+    assert_eq!(done["status"], "restored");
+    assert_eq!(owner.ok("GET", &format!("{target}/registers/settings"), None).await, policy);
+}
+
+#[tokio::test]
+async fn restore_excludes_postings_and_invalidates_old_period_checks() {
+    let Some((db, mut ceo)) = backup_owner().await else { return };
+    let parts = sample_backup(&mut ceo).await;
+    let target = new_company(&mut ceo, "Falcon Restored LLC").await;
+    ceo.ok("GET", &format!("{target}/stock/locations"), None).await;
+    // Pause just after the empty check. The company row must exclude a posting
+    // (FOR KEY SHARE), even if no invoice sequence or close date changes.
+    let dest: Uuid = target.rsplit('/').next().unwrap().parse().unwrap();
+    let seq = "SELECT filed_seq FROM companies WHERE id=$1";
+    let before: i64 = sqlx::query_scalar(seq).bind(dest).fetch_one(&db).await.unwrap();
+    let mut pause = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM stock_locations WHERE company_id=$1 FOR UPDATE")
+        .bind(dest)
+        .fetch_one(&mut *pause)
+        .await
+        .unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *pause).await.unwrap();
+    let probe = db.clone();
+    let posting = tokio::spawn(async move {
+        wait_behind(&probe, holder, 1).await;
+        let result =
+            sqlx::query("SELECT id FROM companies WHERE id=$1 FOR KEY SHARE NOWAIT").bind(dest).fetch_one(&probe).await;
+        pause.commit().await.unwrap();
+        matches!(result, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03"))
+    });
+    let done = restore(&mut ceo, &target, &parts, ZIP_PW, true).await;
+    assert_eq!(done["status"], "restored", "{done}");
+    let after: i64 = sqlx::query_scalar(seq).bind(dest).fetch_one(&db).await.unwrap();
+    assert_eq!(
+        (posting.await.unwrap(), after),
+        (true, before + 1),
+        "exclude new postings and invalidate earlier period checks"
+    );
+}
+
+#[tokio::test]
+async fn restore_keeps_configured_warehouses() {
+    let Some((_, mut ceo)) = backup_owner().await else { return };
+    let parts = sample_backup(&mut ceo).await;
+    for (name, edit_main) in [("Gulf Warehousing", false), ("Gulf Retail", true)] {
+        let dest = new_company(&mut ceo, name).await;
+        let path = format!("{dest}/stock/locations");
+        let main = ceo.ok("GET", &path, None).await["default_location_id"].as_str().unwrap().to_string();
+        let overview = format!("{dest}/backup");
+        assert_eq!(ceo.ok("GET", &overview, None).await["empty"], true);
+        let warehouse = json!({"name":"Deira", "code":"DR"});
+        if edit_main {
+            ceo.ok("PUT", &format!("{path}/{main}"), Some(warehouse)).await;
+        } else {
+            ceo.ok("POST", &path, Some(warehouse)).await;
+        }
+        assert_eq!(ceo.ok("GET", &overview, None).await["empty"], false, "configured location");
+        let job = restore(&mut ceo, &dest, &parts, ZIP_PW, false).await;
+        let run = format!("{dest}/backup/jobs/{}/run", job["id"].as_str().unwrap());
+        let (status, err) = ceo.call("POST", &run, Some(json!({"password":ZIP_PW,"dry_run":false}))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("company_not_empty")));
+        let locations = ceo.ok("GET", &path, None).await;
+        assert!(locations["locations"].as_array().unwrap().iter().any(|l| l["name"] == "Deira"));
+    }
+}
+
 #[tokio::test]
 async fn full_backup_round_trip() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -629,12 +724,33 @@ async fn full_backup_round_trip() {
     )
     .await;
     ceo.ok("POST", &put("pos/sessions"), Some(json!({ "float": "100", "device": "dev-A" }))).await;
-    ceo.ok(
+    let receipt = ceo.ok(
         "POST",
         &put("pos/sales"),
         Some(json!({ "lines": [{ "item_id": paper, "quantity": "1" }], "payments": [{ "method": "cash", "amount": "26.25" }], "device": "dev-A" })),
     )
     .await;
+    // Between the till's draft commit and issue, payments exist on an unissued document.
+    let sale = receipt["document"]["id"].as_str().unwrap();
+    sqlx::query("UPDATE invoices SET status='draft', number=NULL WHERE id=$1::uuid")
+        .bind(sale)
+        .execute(&db)
+        .await
+        .unwrap();
+    let pending = ceo
+        .ok("POST", &put("backup/export"), Some(json!({"password":PW,"zip_password":ZIP_PW,"part_size_mb":1})))
+        .await;
+    let job = pending["id"].as_str().unwrap();
+    let stopped = wait(&mut ceo, &base, job).await;
+    assert_eq!(stopped["status"], "failed");
+    assert_eq!(stopped["info"]["error"], "pos_pending");
+    ceo.ok("DELETE", &put(&format!("backup/jobs/{job}")), None).await;
+    sqlx::query("UPDATE invoices SET status='issued', number=$2 WHERE id=$1::uuid")
+        .bind(sale)
+        .bind(receipt["document"]["number"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
     ceo.ok(
         "PUT",
         &put("excise/settings"),
@@ -1061,6 +1177,76 @@ async fn full_backup_round_trip() {
     ceo.ok("DELETE", &format!("{target}/backup/jobs/{id}"), None).await;
 }
 
+#[tokio::test]
+async fn restored_interrupted_bank_match_can_be_reset() {
+    let Some((_, mut b)) = backup_owner().await else { return };
+    let base = new_company(&mut b, "Falcon Trading LLC").await;
+    b.ok(
+        "POST",
+        &format!("{base}/customers"),
+        Some(json!({"kind":"individual","name":"Maryam",
+        "address":{"street":"Al Wasl","city":"Dubai","emirate":"DXB","country":"AE"}})),
+    )
+    .await;
+    let doc = invoice_for(&b, &base).await;
+    let draft = b.ok("POST", &format!("{base}/invoices"), Some(doc)).await;
+    let id = draft["id"].as_str().unwrap();
+    b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    let account = b.ok("POST", &format!("{base}/bank/accounts"), Some(json!({"name":"Current"}))).await;
+    let csv = "Transaction Date;Description;Ref No.;Debit;Credit\n11/12/2026;Transfer;R100;;50.00\n";
+    b.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", account["id"].as_str().unwrap()),
+        Some(json!({"content":csv,"filename":"statement"})),
+    )
+    .await;
+    let line = b.ok("GET", &format!("{base}/bank/transactions"), None).await["items"][0]["id"].clone();
+    let link = |id: &str| json!({"links":[{"kind":"invoice","id":id,"amount":"50"}]});
+    b.ok("POST", &format!("{base}/bank/transactions/{}/match", line.as_str().unwrap()), Some(link(id))).await;
+    let parts: Vec<_> = export(&mut b, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    // The receipt committed, but the statement still holds the planned link.
+    let interrupted = resign(&parts, &entry(&parts, "data/bank_transactions/"), |bytes| {
+        let mut row: Value = serde_json::from_slice(&bytes).unwrap();
+        let pid = &mut row["data"]["json"]["links"][0]["payment_id"];
+        assert!(pid.is_string());
+        *pid = Value::Null;
+        assert_eq!(row["status"], "matched");
+        format!("{row}\n").into_bytes()
+    });
+    let dest = new_company(&mut b, "Restored LLC").await;
+    let j = restore(&mut b, &dest, &interrupted, ZIP_PW, true).await;
+    assert_eq!(j["status"], "restored", "{j}");
+    let tx = b.ok("GET", &format!("{dest}/bank/transactions"), None).await["items"][0].clone();
+    let path = format!("{dest}/bank/transactions/{}", tx["id"].as_str().unwrap());
+    let copy = b.ok("GET", &format!("{dest}/invoices"), None).await[0]["id"].as_str().unwrap().to_string();
+    let invoice = format!("{dest}/invoices/{copy}");
+    b.ok("POST", &format!("{path}/reset"), None).await;
+    assert_eq!(b.ok("GET", &invoice, None).await["payments"], json!([]));
+    b.ok("POST", &format!("{path}/match"), Some(link(&copy))).await;
+    let saved = b.ok("GET", &invoice, None).await;
+    assert_eq!(saved["payments"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["totals"]["due"], "55.00");
+}
+
+#[tokio::test]
+async fn restored_profile_rejects_an_earlier_settings_form() {
+    let Some((_, mut ceo)) = backup_owner().await else { return };
+    let parts = sample_backup(&mut ceo).await;
+    let target = new_company(&mut ceo, "Falcon Restored LLC").await;
+    let before_restore = ceo.ok("GET", &target, None).await;
+    let done = restore(&mut ceo, &target, &parts, ZIP_PW, true).await;
+    assert_eq!(done["status"], "restored", "{done}");
+    // Another tab still has the empty company's profile open.
+    let mut stale = before_restore["profile"].clone();
+    stale["trade_name"] = json!("New branding");
+    let change = json!({"profile":stale,"profile_version":before_restore["profile_version"]});
+    let (status, response) = ceo.call("PUT", &target, Some(change)).await;
+    assert_eq!((status, response["error"].as_str()), (StatusCode::CONFLICT, Some("profile_changed")));
+    let saved = ceo.ok("GET", &target, None).await;
+    assert_ne!(before_restore["profile_version"], saved["profile_version"]);
+    assert_eq!(saved["profile"]["legal_name"], "Falcon Trading LLC");
+}
+
 /// A new invoice for the first customer of a company.
 async fn invoice_for(b: &Browser, base: &str) -> Value {
     let mut b = b.clone();
@@ -1196,6 +1382,68 @@ async fn legacy_json_backup_rules() {
     );
     assert_eq!(r["created"]["invoices"], 1, "the issued invoice of a deleted customer is restored: {r}");
     assert_eq!(r["created"]["expenses"], 2, "same supplier and day without a number, different amounts: {r}");
+    // A scheduled purchase stays outside the books. Old JSON cannot restore the VAT
+    // evidence of a write-off or both sides of a supplier application.
+    let bill = |n: &str| {
+        json!({"id":Uuid::new_v4(),"date":"2026-01-01","due_date":"2026-04-01",
+        "supplier_name":"City Taxi","document_number":n,"category":"travel","description":"Trips",
+        "currency":"AED","net_amount":"1000","vat_amount":"0","treatment":"out_of_scope"})
+    };
+    let taxable = |n: &str| {
+        let mut d = bill(n);
+        d["supplier_trn"] = json!("100765432100003");
+        d["treatment"] = json!("standard");
+        d["vat_amount"] = json!("50");
+        d["recoverable_percent"] = json!("100");
+        d
+    };
+    let mut expected = taxable("EXPECTED");
+    expected["approval"] = json!("expected");
+    let mut noticed = taxable("NOTICE");
+    noticed["bad_debt_notice"] = json!({"date":"2026-07-10","amount":"1050"});
+    let mut advance = bill("ADV");
+    let mut settled = bill("APPLIED");
+    advance["category"] = json!("supplier_advance");
+    advance["due_date"] = Value::Null;
+    let pid = Uuid::new_v4();
+    let apply = |method: &str, other: &Value| json!([{"id":pid,"method":method,"amount":"1000","date":"2026-02-02","applied_with":other["id"]}]);
+    advance["payments"] = apply("applied", &settled);
+    settled["payments"] = apply("advance", &advance);
+    let mut offset = bill("BATCH");
+    offset["payments"] = json!([{"id":Uuid::new_v4(),"method":"set_off","amount":"1000","date":"2026-02-02"}]);
+    let mut paid = bill("SETTLED");
+    paid["payments"] = json!([{"id":Uuid::new_v4(),"method":"bank_transfer","amount":"1000.000","date":"2026-02-02"}]);
+    let mut invalid = bill("FRACTIONAL");
+    invalid["payments"] =
+        json!([{"id":Uuid::new_v4(),"method":"bank_transfer","amount":"500.001","date":"2026-02-02"}]);
+    let partial = json!({"format":"fiscenvo/backup","version":1,"expenses":[expected,noticed,advance,settled,offset,paid,invalid]});
+    for dry_run in [true, false] {
+        let report =
+            ceo.ok("POST", &format!("{b}/import/backup"), Some(json!({"backup":partial,"dry_run":dry_run}))).await;
+        assert_eq!(report["created"]["expenses"], 2, "{report}");
+        let fields: Vec<_> = report["errors"].as_array().unwrap().iter().map(|e| e["fields"].clone()).collect();
+        assert_eq!(
+            fields,
+            [
+                json!({"bad_debt_notice":"full_backup_required"}),
+                json!({"payments":"full_backup_required"}),
+                json!({"payments":"full_backup_required"}),
+                json!({"payments":"full_backup_required"}),
+                json!({"payments":"invalid"})
+            ]
+        );
+    }
+    let target: Uuid = b.rsplit('/').next().unwrap().parse().unwrap();
+    let expected_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM expenses WHERE company_id=$1 AND approval='expected'")
+            .bind(target)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(expected_count, 1);
+    let saved = ceo.ok("GET", &format!("{b}/expenses"), None).await;
+    let payment = saved.as_array().unwrap().iter().find(|e| e["document_number"] == "SETTLED").unwrap();
+    assert_eq!(payment["paid_at"], "2026-02-02");
     let list = ceo.ok("GET", &format!("{b}/invoices"), None).await;
     let restored = list.as_array().unwrap().iter().find(|i| i["status"] == "issued").unwrap();
     assert_eq!(
@@ -1203,6 +1451,37 @@ async fn legacy_json_backup_rules() {
         (Some("Gone Trading"), None),
         "{restored}"
     );
+}
+
+#[tokio::test]
+async fn concurrent_legacy_merges_record_one_purchase() {
+    let Some((db, mut ceo)) = backup_owner().await else { return };
+    let b = new_company(&mut ceo, "Falcon Trading LLC").await;
+    let target: Uuid = b.rsplit('/').next().unwrap().parse().unwrap();
+    let bill = json!({"date":"2026-01-01","supplier_name":"Falcon Paper","supplier_trn":"100765432100003",
+        "document_number":"B-1","category":"office","description":"Office supplies","currency":"AED",
+        "net_amount":"1000","vat_amount":"50","treatment":"standard"});
+    // Both merges reach their company transaction before either is allowed to insert.
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM companies WHERE id=$1 FOR UPDATE")
+        .bind(target)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let merges = [0, 1].map(|_| {
+        let mut tab = ceo.clone();
+        let path = format!("{b}/import/backup");
+        let body = json!({"backup":{"format":"fiscenvo/backup","version":1,"expenses":[bill]}});
+        tokio::spawn(async move { tab.ok("POST", &path, Some(body)).await })
+    });
+    common::wait_behind(&db, holder, 2).await;
+    hold.commit().await.unwrap();
+    let mut created = 0;
+    for merge in merges {
+        created += merge.await.unwrap()["created"]["expenses"].as_u64().unwrap();
+    }
+    assert_eq!(created, 1);
+    assert_eq!(ceo.ok("GET", &format!("{b}/expenses"), None).await.as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

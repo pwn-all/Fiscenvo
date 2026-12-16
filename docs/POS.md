@@ -270,6 +270,8 @@ sales. Sync the register before clearing any data.
   has closed the register the mark becomes permanent (it survives the shredding of the session's records), so
   a stale close attempt cannot clear it. A tab still open on the register, or opened later, queues and
   prints nothing more for it.
+- A [full backup](BACKUP.md) that sees a register draft stops with `pos_pending`. Complete or
+  retry the sale or refund on that register, keeping the same `client_id`, then export again.
 - **A sale interrupted after it took its number** (the server restarted, the connection broke) keeps its
   number, its card approvals and its draft together; sent again under its `client_id` it is issued under that
   number. The till sends the original `session_id` with sales and refunds. After closing, a retry can

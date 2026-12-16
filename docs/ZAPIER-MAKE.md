@@ -60,6 +60,9 @@ so numbering, e-invoicing and VAT, stays a decision made in Fiscenvo.
 
 ## Zapier
 
+Invoice drafts default to today's date in the UAE. Zapier converts timestamps with an offset or
+`Z` to Dubai time for invoice, due and expense dates. Dates and local times keep the day entered.
+
 Build and deploy the private integration from your machine (a Zapier account, Node.js 22):
 
 ```bash

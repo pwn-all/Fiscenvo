@@ -393,6 +393,18 @@ async fn export(
     let cols = tables::columns(&st.db).await?;
     let profile = ctx.profile(&st.db).await?;
     let mut tx = ctx.snapshot(&st.db).await?;
+    // The till commits its tenders before issue. An interrupted sale or refund must
+    // be resumed on its original register before its ids can change on restore.
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
+         WHERE p.company_id = $1 AND i.status = 'draft')",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if pending {
+        return Err(AppError::conflict("pos_pending", "Finish the pending register sale or refund before backing up"));
+    }
     let schema: i64 =
         sqlx::query_scalar("SELECT COALESCE(max(version), 0) FROM _sqlx_migrations").fetch_one(&mut *tx).await?;
     // What its VAT group's returns gave it, those in effect only: the restored company has no registration to leave a
@@ -969,12 +981,28 @@ async fn apply_rows(
     // shortcut: the old → new map stays in memory (about 64 bytes a record) and the restore is one
     // transaction; fine for an SME's books, move the map into a temporary table for very large tenants.
     let mut ids: HashMap<Uuid, Uuid> = HashMap::from([(m.company_id, ctx.id)]);
+    // Bank receipts also name their line inside a reference. Only rewrite it
+    // for the invoice the line links to, including a match interrupted at this point.
+    let mut matched = HashMap::new();
     for table in &order {
         for name in data_entries(m, table) {
             let bytes = read(reader, &name).await?;
             for row in lines(&bytes) {
-                if let Some(old) = row?.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok()) {
-                    ids.entry(old).or_insert_with(Uuid::now_v7);
+                let row = row?;
+                if let Some(old) = row.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok()) {
+                    let new = *ids.entry(old).or_insert_with(Uuid::now_v7);
+                    if *table == "bank_transactions"
+                        && let Some(links) =
+                            row.get("data").and_then(|d| d.pointer("/json/links")).and_then(Value::as_array)
+                    {
+                        for link in links {
+                            if link["kind"] == "invoice"
+                                && let Some(id) = link["id"].as_str().and_then(|s| s.parse::<Uuid>().ok())
+                            {
+                                matched.insert((id, old), new);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -982,9 +1010,10 @@ async fn apply_rows(
 
     let mut old_excise_movements = false;
     let mut old_excise_rounding = false;
-    let mut tx = ctx.begin(&st.db).await?;
-    // A second restore into the same company waits here, then finds it no longer empty.
-    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
+    // Restoring replaces the books and their filing locks. Exclude ordinary
+    // postings before checking emptiness, just as when filing a return. A second restore into the same company
+    // waits here (the company row, FOR UPDATE), then finds it no longer empty.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     if !sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(tables::emptiness_sql()))
         .bind(ctx.id)
         .fetch_one(&mut *tx)
@@ -1034,6 +1063,16 @@ async fn apply_rows(
             for row in lines(&bytes) {
                 let mut row = Value::Object(row?);
                 let key = tables::KEYED.contains(&table).then(|| row.get("id").cloned()).flatten();
+                if table == "invoices"
+                    && let Some(id) = row["id"].as_str().and_then(|s| s.parse::<Uuid>().ok())
+                    && let Some(payments) = row.pointer_mut("/data/json/payments").and_then(Value::as_array_mut)
+                {
+                    for payment in payments {
+                        if let Some(Value::String(reference)) = payment.get_mut("reference") {
+                            crate::bank::remap_payment_reference(reference, |old| matched.get(&(id, old)).copied());
+                        }
+                    }
+                }
                 remap(&mut row, &ids);
                 let Value::Object(mut row) = row else { unreachable!() };
                 // The bank knows the instruction by the id it had (or its own key, when it came from a restore too).
@@ -1180,6 +1219,8 @@ async fn apply_rows(
         .execute(&mut *tx)
         .await?;
     }
+    // Invalidate every prior period check, even when the close date is unchanged.
+    sqlx::query("UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = $1").bind(ctx.id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(done)
 }

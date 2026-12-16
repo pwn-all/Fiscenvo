@@ -3590,6 +3590,9 @@ async fn save_audited(st: &AppState, ctx: &CompanyCtx, f: &mut Ctx, action: &str
     }
     ctx.audit_tx(&mut tx, action, details).await?;
     tx.commit().await?;
+    if filed {
+        notify_filed(st, ctx, f).await;
+    }
     // Best effort, as for `mark_filed`: the return is filed whatever the archive does ("Archive again" redoes it).
     if filed && f.kind != "ct" {
         match ctx.refreshed(&st.db).await {
@@ -3598,6 +3601,12 @@ async fn save_audited(st: &AppState, ctx: &CompanyCtx, f: &mut Ctx, action: &str
         }
     }
     Ok(())
+}
+
+async fn notify_filed(st: &AppState, ctx: &CompanyCtx, f: &Ctx) {
+    let data =
+        json!({ "object": "filing", "kind": f.kind, "period_start": f.period.start.to_string(), "status": "filed" });
+    crate::webhooks::emit(st, ctx.id, "filing.filed", data).await;
 }
 
 /// What filing writes in its transaction (docs/TAX-FILING.md "FTA account"): the approved payable, as the FTA now holds
@@ -6587,8 +6596,7 @@ async fn mark_filed(
     let details = json!({ "kind": kind, "period_start": start, "accepted_changes": accepted });
     ctx.audit_tx(&mut tx, "filing.filed", details).await?;
     tx.commit().await?;
-    let data = json!({ "object": "filing", "kind": kind, "period_start": start, "status": "filed" });
-    crate::webhooks::emit(&st, ctx.id, "filing.filed", data).await;
+    notify_filed(&st, &ctx, &f).await;
     // The period's audit file and return files, kept in Files (B099); and a filed Corporate Tax return offers to
     // close the books for its year (B102).
     let fresh = ctx.refreshed(&st.db).await?;

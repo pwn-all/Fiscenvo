@@ -1,11 +1,11 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { downloadBlob, getBlob, post } from '#lib/api.ts';
-	import { canWrite, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { seesAll } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, today } from '#lib/format.ts';
-	import { autoMap, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
+	import { autoMap, INVALID_CELL, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
 	import type { ImportResult } from '#lib/types.ts';
 	import { customColumns, loadFields, type FieldDef } from '#lib/custom.ts';
 	import Field from './Field.svelte';
@@ -55,7 +55,8 @@
 				backupFile = null;
 			}
 		} catch (e) {
-			toastError(e);
+			backupResult = null;
+			backupError = errorText(e);
 		} finally {
 			busy = false;
 		}
@@ -144,7 +145,21 @@
 		try {
 			// The check always lists every possible duplicate; only the import sends the confirmed ones.
 			const allow_duplicates = dryRun ? [] : allowed;
-			csvResult = await post<ImportResult>(`/api/companies/${cid}/import/${kind}`, { rows, dry_run: dryRun, allow_duplicates });
+			const sent = rows;
+			const result = await post<ImportResult>(`/api/companies/${cid}/import/${kind}`, { rows: sent, dry_run: dryRun, allow_duplicates });
+			// A decimal that cannot be read fails before the usual field checks.
+			for (const issue of result.errors) {
+				const row = sent[issue.row];
+				if (issue.fields._ === 'invalid' && row && 'net_amount' in row) {
+					for (const key of ['net_amount', 'vat_amount'] as const) {
+						if (row[key] === INVALID_CELL) {
+							delete issue.fields._;
+							issue.fields[key] = 'invalid';
+						}
+					}
+				}
+			}
+			csvResult = result;
 			allowed = [];
 			if (!dryRun) {
 				toast(t('io.imported', { n: created(csvResult) }));
@@ -164,11 +179,17 @@
 		kind === 'customers'
 			? (['name', 'legal_name', 'trn', 'email', 'city', 'country'] as const)
 			: [
-				'date', 'supplier_name', 'document_number', 'net_amount', 'vat_amount', 'treatment',
+				'date', 'supplier_name', 'document_number', 'credit_note', 'net_amount', 'vat_amount', 'treatment',
 				...['import_value', 'customs', 'permit_no', 'supply_date', 'recoverable_percent'].filter((f) => mapping[f] >= 0)
 			]
 	);
-	const cell = (r: Record<string, any>, k: string) => (k === 'city' || k === 'country' ? (r.address?.[k] ?? '') : (r[k] ?? ''));
+	function cell(r: Record<string, any>, k: string) {
+		if (k === 'credit_note') {
+			if (typeof r.credit_note !== 'boolean') return t('v.invalid');
+			return r.credit_note ? t('exp.credit_note') : r.debit_note ? t('io.field.debit_note') : t('io.purchase');
+		}
+		return k === 'city' || k === 'country' ? (r.address?.[k] ?? '') : (r[k] ?? '');
+	}
 	const rowAt = (i: number) => (rows[i] ?? {}) as Record<string, any>;
 	const toImport = $derived(csvResult ? created(csvResult) + allowed.length : 0);
 </script>
@@ -183,10 +204,11 @@
 		{/if}
 		{#if r.errors.length}
 			<ul class="errors small">
-				{#each r.errors.slice(0, 50) as e (e.row)}
+				{#each r.errors.slice(0, 50) as e (`${e.section}:${e.row}`)}
 					<li>
+						{#if e.section && Object.keys(r.created).length > 1}{tc('io.kind', e.section)} · {/if}
 						<span class="strong">{t('io.line', { n: line(e.row) })}</span>
-						{Object.entries(e.fields).map(([f, code]) => `${tc('io.field', f.replace(/^address\./, ''))}: ${tc('v', code)}`).join(' · ')}
+						<bdi>{Object.entries(e.fields).map(([f, code]) => f === '_' ? tc('v', code) : `${tc('io.field', f.replace(/^address\./, ''))}: ${tc('v', code)}`).join(' · ')}</bdi>
 					</li>
 				{/each}
 			</ul>
@@ -213,26 +235,28 @@
 	{/if}
 
 	{#if admin}<MigrateWizard {cid} />{/if}
-	{#if admin}<OpeningItems {cid} />{/if}
+	{#if admin}{#key cid}<OpeningItems {cid} />{/key}{/if}
 
 	{#if admin}
-		<details class="card stack">
+		<details class="card">
 			<summary class="strong">{t('bk.legacy_title')}</summary>
-			<p class="small muted">{t('io.restore_sub')}</p>
-			<div class="row">
-				<label class="btn">
-					<Icon name="upload" size={18} />{t('io.pick_backup')}
-					<input class="sr-only" type="file" accept="application/json,.json" onchange={pickBackup} />
-				</label>
-				{#if backupFile}<span class="small">{backupFile.name}</span>{/if}
-			</div>
-			{#if backupError}<p class="err" role="alert">{backupError}</p>{/if}
-			{#if backupResult}
-				{@render result(backupResult, (row) => row + 1)}
-				{#if backupResult.dry_run && backupFile && created(backupResult)}
-					<div class="row end"><button class="btn primary" onclick={() => importBackup(false)} disabled={busy}>{t('io.confirm')}</button></div>
+			<div class="stack">
+				<p class="small muted">{t('io.restore_sub')}</p>
+				<div class="row">
+					<label class="btn">
+						<Icon name="upload" size={18} />{t('io.pick_backup')}
+						<input class="sr-only" type="file" accept="application/json,.json" onchange={pickBackup} />
+					</label>
+					{#if backupFile}<span class="small">{backupFile.name}</span>{/if}
+				</div>
+				{#if backupError}<p class="err" role="alert"><bdi>{backupError}</bdi></p>{/if}
+				{#if backupResult}
+					{@render result(backupResult, (row) => row + 1)}
+					{#if backupResult.dry_run && backupFile && created(backupResult)}
+						<div class="row end"><button class="btn primary" onclick={() => importBackup(false)} disabled={busy}>{t('io.confirm')}</button></div>
+					{/if}
 				{/if}
-			{/if}
+			</div>
 		</details>
 	{/if}
 

@@ -178,10 +178,10 @@ Each delivery is **stored before it is acknowledged**, encrypted under a key der
 `MESSENGER_KEY`; if the database is unavailable the webhook answers `503` and the platform retries.
 Each Telegram `update_id` and WhatsApp message id is stored once per bot (platforms retry deliveries), then
 answered in the background, and its payload is deleted once handled. Deliveries of one chat run in
-arrival order, one at a time across instances (a lease per link). A worker on every instance picks up
-deliveries not handled at once, every few seconds. A delivery interrupted mid-turn by a restart is not
-run again, because its actions may already be done; the chat gets a message asking the member to check
-before repeating it.
+arrival order, one at a time across instances. During a long turn the worker renews the delivery
+and link leases together every minute. A worker on every instance checks for waiting deliveries
+every few seconds. If a restart interrupts a turn, the chat gets a message asking the member to
+check before repeating it. The original turn may already have completed some actions.
 
 Each link is limited to 30 assistant turns per 10 minutes; a voice note counts before it is downloaded
 or transcribed, and voice notes from chats that are not linked are not downloaded at all.

@@ -290,14 +290,19 @@ fn event(ctx: &CompanyCtx, status: &str, date: Date, reason: Option<String>, amo
 /// invoices whose customers' portals change (refreshed after the commit).
 #[derive(Default)]
 pub(crate) struct Touched {
-    invoices: Vec<invoices::Stored>,
+    invoices: Vec<(invoices::Stored, Option<Uuid>)>,
     stale_links: Vec<String>,
 }
 
 impl Touched {
     pub(crate) async fn finish(self, st: &AppState, ctx: &CompanyCtx) {
-        let mut docs: Vec<invoices::Stored> = self.invoices;
-        invoices::touch_portals(st, ctx, &docs.iter_mut().collect::<Vec<_>>()).await;
+        let mut invoices = self.invoices;
+        for (s, payment) in &invoices {
+            if let Some(pid) = payment {
+                invoices::emit_payments(st, ctx, s, &[*pid], false).await;
+            }
+        }
+        invoices::touch_portals(st, ctx, &invoices.iter_mut().map(|(s, _)| s).collect::<Vec<_>>()).await;
         for link in self.stale_links {
             crate::payments::switch_off(st, ctx, Some(link)).await;
         }
@@ -349,6 +354,7 @@ async fn on_document(
             return Err(invalid("invoice_not_payable"));
         }
         let (held, ids) = live(s.doc.payments.iter().map(|p| (p.id, p.amount, p.cheque)), c.id);
+        let mut receipt = None;
         match op {
             Op::Pay { amount, date, reference, code } => {
                 // A return gives back what the cheque holds there (nothing: nothing to do).
@@ -364,8 +370,10 @@ async fn on_document(
                 } else if s.imported.is_some_and(|cut| *date <= cut) {
                     return Err(AppError::field("date", "before_cutover"));
                 }
+                let id = Uuid::now_v7();
+                receipt = (amount > Decimal::ZERO).then_some(id);
                 s.doc.payments.push(Payment {
-                    id: Uuid::now_v7(),
+                    id,
                     date: date.to_string(),
                     amount,
                     method: "20".into(), // UNTDID 4461: cheque
@@ -392,7 +400,7 @@ async fn on_document(
         }
         touched.stale_links.extend(crate::payments::retire_stale_link(&mut s));
         invoices::save_in(tx, ctx, &mut [&mut s]).await?;
-        touched.invoices.push(s);
+        touched.invoices.push((s, receipt));
         return Ok(());
     }
     if link.kind != "expense" {
@@ -1556,10 +1564,20 @@ impl Book {
         format!("{n:0width$}", width = self.data.width)
     }
 
+    /// The leaf issuance hands out next: voided leaves are skipped.
+    fn next_free(&self) -> i64 {
+        let mut n = self.next;
+        while self.data.voided.iter().any(|v| v.number == n) {
+            n += 1;
+        }
+        n
+    }
+
     fn to_json(&self) -> Value {
+        let next = self.next_free();
         json!({
             "id": self.id, "account_id": self.account_id, "first": self.format(self.first),
-            "last": self.format(self.last), "next": (self.next <= self.last).then(|| self.format(self.next)),
+            "last": self.format(self.last), "next": (next <= self.last).then(|| self.format(next)),
             "left": (self.last - self.next + 1).max(0) as usize
                 - self.data.voided.iter().filter(|v| v.number >= self.next).count(),
             "layout": self.data.layout, "voided": self.data.voided.iter().map(|v| json!({
@@ -1630,10 +1648,7 @@ async fn check_leaf(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b: &Book, n: 
 /// Hands out the book's next leaf, skipping voided ones; each number once, in order (under the book's row lock).
 async fn next_leaf(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
     let b = lock_book(tx, ctx, id).await?;
-    let mut n = b.next;
-    while b.data.voided.iter().any(|v| v.number == n) {
-        n += 1;
-    }
+    let n = b.next_free();
     if n > b.last {
         return Err(AppError::conflict("book_used_up", "Every leaf of this cheque book is used: add the next book"));
     }

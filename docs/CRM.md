@@ -40,11 +40,15 @@ deals are not converted.
 
 A won deal with a customer can become a **quote** or a **draft invoice** in one step
 (`POST /crm/deals/:id/document`): one line with the deal title and value, linked back to the deal.
-Foreign-currency deals need an `exchange_rate` for the invoice, sent with the `currency` it is for. When that is not
-the deal's saved currency (an unsaved change in the form, or another member changed it meanwhile) the answer is
-`409 deal_changed` and nothing is created; the form asks to save changes to the title, customer, value or currency
-first. The document is linked under the deal's row lock, so an edit or a stage change made meanwhile is kept.
-Nothing is issued or sent.
+Save edits first: the form offers no document while the deal has unsaved changes. Send the deal's `updated_at` and
+the `currency` the form showed with the request. An explicit `exchange_rate` is AED per unit of that currency and
+only applies to foreign currencies. Invoice drafts can also use the [rate service](FX-RATES.md) (VAT Decree-Law,
+Article 69). A missing `currency` or `updated_at` returns `422 required`, a stale version `409 deal_changed`, and a
+currency other than the deal's saved one `422 currency: invalid`; nothing is created then. The draft and its link
+commit together under the deal's row lock. A stage move during preparation is kept, and a change to the title,
+customer, amount or currency cancels the draft. An edit or a stage change of the deal keeps a document linked
+meanwhile; any other change made since the edit read the deal refuses it with `409 deal_changed`. Nothing is issued
+or sent.
 
 The board supports drag and drop and the keyboard: focus a card and use the arrow keys to move it to
 the next or previous stage (the arrows follow the reading direction, so in Arabic → moves backwards).
@@ -150,24 +154,27 @@ unless its draft names a contract; keep the value current after a change of the 
 **AI reading** (`POST /contracts/:id/read`, AI switched on and configured) sends the file to the
 company's AI provider and stores the result as a `suggestion` only. AI output is untrusted: values are
 kept only when well formed (valid dates, non-negative decimals, ISO currency, known renewal). The terms
-change only when a person saves them (`PUT`), which also clears the suggestion. Audited as
+change only when a person saves them (`PUT`), which also clears the suggestion. If someone edits
+the contract while extraction runs, the suggestion attaches to the latest terms and preserves
+those edits and the reminder schedule. Audited as
 `contract.read_by_ai`.
 
 ## Bank payment justification
 
 `POST /justification` with `{bank_tx_id}` (a bank line) or `{invoice_id, payment_id?}` (an invoice and
-one of its payments; without `payment_id` the latest payment, or the open amount) returns the facts:
+one of its settlements, defaulting to the last entry or the open amount) returns the facts:
 
 ```ts
 type Facts = {
   payment: { date: string | null; amount: string; currency: string; reference: string | null;
-             payer: string | null; description: string | null; direction: "in" | "out";
+             payer: string | null; description: string | null;
+             direction: "in" | "out" | "credit" | "cheque" | "cheque_return" | "reversal";
              recorded: boolean };   // false: an invoice with no payment yet (the open amount)
   company: { legal_name: string | null; trn: string | null };
   customer: { id: string; name: string; legal_name: string | null; trn: string | null;
               licence: string | null; licence_authority: string | null; address: string } | null;
   invoices: { id: string; number: string | null; kind: string; issue_date: string; total: string;
-              currency: string; status: string }[];
+              due: string; currency: string; status: string }[];
   contracts: { id: string; title: string; subject: string | null; start_date: string | null;
                end_date: string | null; filename: string }[];   // linked to those invoices, or in contract_ids
   candidates: { id: string; title: string; start_date: string | null; end_date: string | null }[];
@@ -183,7 +190,11 @@ linked. The template letters use only these facts; gaps stay visible as `[bracke
 the money's direction and the documents: money in is *received from* the customer, money out (a bank
 debit, or a credit note's refund) is *paid to* them, and a credit note is named as one. When no
 payment is recorded (`payment.recorded: false`, an open invoice), the letter says the amount is *due*
-and never that it was received.
+and never that it was received. `due` is the current balance, including any credit applied, returns,
+retention or write-offs. Credit applied to either document is a non-cash entry. Registered cheques
+show their entry date until cleared, then use the bank date. Returns and other reversals have a
+positive display amount and their own direction. These details come from the supporting records
+kept under Cabinet Decision 74/2023, Article 2.
 
 `POST /justification/draft` asks the AI provider for both letters from the same facts (the template
 and candidates are not sent) and returns `{letter_en, letter_ar}` for the user to edit; nothing is
@@ -231,9 +242,9 @@ All paths are under `/api/companies/:cid`.
 | PUT | `/crm/settings` | `{stages, private_notes}` | same (admin) |
 | GET | `/crm/deals` | `?customer_id&stage` | `Deal[]` |
 | POST | `/crm/deals` | `{title, customer_id?, value?, currency?, expected_close?, owner_id?, stage?, probability?, notes?}` | `201 Deal` |
-| GET, PUT, DELETE | `/crm/deals/:id` | as POST | `Deal`, `204` (trash) |
+| GET, PUT, DELETE | `/crm/deals/:id` | as POST, plus `updated_at?` for optimistic concurrency | `Deal`, `204` (trash) |
 | POST | `/crm/deals/:id/stage` | `{stage}` | `Deal` |
-| POST | `/crm/deals/:id/document` | `{kind: "quote" \| "invoice", currency?, exchange_rate?}` | `{deal, document: {kind, id}}`; `422 currency: required` (a rate without its currency), `409 deal_changed` (`currency` is not the deal's saved one) |
+| POST | `/crm/deals/:id/document` | `{kind: "quote" \| "invoice", updated_at, currency, exchange_rate?}` | `{deal, document: {kind, id}}`; `422 currency: required\|invalid`, `422 updated_at: required`, `409 deal_changed` (the deal changed since `updated_at`) |
 | POST | `/crm/notes` | `{customer_id?, deal_id?, kind?, text}` | `201 Note` |
 | PUT, DELETE | `/crm/notes/:id` | `{text, kind?}` | `Note`, `204` |
 | GET | `/crm/tasks` | `?scope=mine\|all&include_done&customer_id&deal_id` | `Task[]` |

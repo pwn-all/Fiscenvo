@@ -76,7 +76,15 @@ fn counts(v: &Value) -> [u64; 5] {
 
 /// What every app's data must come over as: the Oasis deal with its company and owner, the won and lost
 /// deals, the open task on the Oasis deal for Sara, and Layla on Oasis's timeline.
-async fn check_scenario(b: &mut Browser, base: &str, sara: &str, me: &str, source: &str, person_on_lost: bool) {
+async fn check_scenario(
+    b: &mut Browser,
+    base: &str,
+    sara: &str,
+    me: &str,
+    source: &str,
+    person_on_lost: bool,
+    currency: &str,
+) {
     let deals = b.ok("GET", &format!("{base}/crm/deals"), None).await;
     let oasis = by(&deals, "title", "Oasis POS rollout");
     assert_eq!(
@@ -86,7 +94,7 @@ async fn check_scenario(b: &mut Browser, base: &str, sara: &str, me: &str, sourc
     );
     assert_eq!(
         (d(&oasis["value"]), oasis["currency"].as_str(), oasis["stage_kind"].as_str()),
-        (Decimal::from(120_000), Some("AED"), Some("open")),
+        (Decimal::from(120_000), Some(currency), Some("open")),
         "{source}"
     );
     if source != "kommo" {
@@ -221,7 +229,7 @@ async fn file_imports_from_every_app() {
         };
         let done = ceo.ok("POST", &format!("{base}/crm/import"), Some(body(false, extra.clone()))).await;
         assert_eq!(counts(&done["result"]), expected, "{source}");
-        check_scenario(&mut ceo, &base, &sara_id, &me, source, source != "freshsales").await;
+        check_scenario(&mut ceo, &base, &sara_id, &me, source, source != "freshsales", "AED").await;
 
         // Again: nothing new, everything already there.
         let again = ceo.ok("POST", &format!("{base}/crm/import"), Some(body(false, extra))).await["result"].clone();
@@ -338,7 +346,7 @@ async fn file_imports_from_every_app() {
                 )
                 .await;
             assert_eq!(counts(&two["result"]), [0, 0, 3, 1, 1], "{two}");
-            check_scenario(&mut ceo, &base2, &sara_id, &me, source, true).await;
+            check_scenario(&mut ceo, &base2, &sara_id, &me, source, true, "AED").await;
             assert_eq!(
                 ceo.ok("GET", &format!("{base2}/customers"), None).await.as_array().unwrap().len(),
                 3,
@@ -983,7 +991,7 @@ async fn api_connections() {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let done = ceo.ok("POST", &format!("{base}/crm/import"), Some(json!({ "job": id }))).await;
         assert_eq!(counts(&done["result"]), expected, "{source}");
-        check_scenario(&mut ceo, &base, &sara_id, &me, source, person_on_lost).await;
+        check_scenario(&mut ceo, &base, &sara_id, &me, source, person_on_lost, "AED").await;
         // The connection is done: the data read is gone, and it cannot be imported twice.
         let after = ceo.ok("GET", &format!("{base}/crm/import/jobs/{id}"), None).await;
         assert_eq!((after["status"].as_str(), after["counts"].is_null()), (Some("done"), true));
@@ -1089,9 +1097,24 @@ async fn api_connections() {
     let ready = wait(&mut ceo, &base, &sid).await;
     assert_eq!(ready["status"], "ready", "{ready}");
     join(&mut ceo, &base, sara.as_mut().unwrap(), &sara_email, "accountant").await;
-    let done = ceo.ok("POST", &format!("{base}/crm/import"), Some(json!({ "job": sid }))).await;
+    // The organisation has one currency. No opportunity supplies a currency code.
+    let path = format!("{base}/crm/import");
+    let (status, err) = ceo.call("POST", &path, Some(json!({"job":sid}))).await;
+    assert_eq!(
+        (status, err["fields"]["source_currency"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let preview = ceo.ok("POST", &path, Some(json!({"job":sid, "dry_run":true}))).await;
+    assert_eq!(preview["report"]["missing_currency"], 3);
+    assert!(preview["report"]["currencies"].as_array().unwrap().contains(&json!("USD")));
+    let (status, err) = ceo.call("POST", &path, Some(json!({"job":sid, "source_currency":"dollars"}))).await;
+    assert_eq!(
+        (status, err["fields"]["source_currency"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    let done = ceo.ok("POST", &path, Some(json!({ "job": sid, "source_currency":"USD" }))).await;
     assert_eq!(counts(&done["result"]), [3, 1, 3, 2, 1], "{done}");
-    check_scenario(&mut ceo, &base, &sara_id, &me, "salesforce", false).await;
+    check_scenario(&mut ceo, &base, &sara_id, &me, "salesforce", false, "USD").await;
     let started = ceo.ok("POST", &format!("{base}/crm/import/connect"), Some(json!({ "source": "salesforce", "client_id": "sf-client", "client_secret": "sf-secret", "sandbox": true }))).await;
     let sandbox_url = started["authorize_url"].as_str().unwrap().to_string();
     let state = decode(sandbox_url.split("state=").nth(1).unwrap().split('&').next().unwrap());

@@ -99,7 +99,7 @@ fn group<'a>(all: &'a [Stored], s: &'a Stored, pid: Uuid) -> Option<Vec<(&'a Sto
     let mut out = vec![(s, p)];
     if let Some(key) = group_key(p) {
         for o in all.iter().filter(|o| o.id != s.id && o.kind == s.kind && o.issued()) {
-            if o.doc.input.currency != s.doc.input.currency || o.doc.input.customer_id != s.doc.input.customer_id {
+            if o.doc.input.currency != s.doc.input.currency || !o.doc.same_customer(&s.doc) {
                 continue;
             }
             // The same presentation of a cheque (its payments of one day: presented again after a bounce, it pays
@@ -461,7 +461,8 @@ mod tests {
     }
 
     fn invoice(id: u128, payments: Vec<Payment>) -> Stored {
-        let doc = crate::invoices::InvoiceDoc { payments, ..Default::default() };
+        let mut doc = crate::invoices::InvoiceDoc { payments, ..Default::default() };
+        doc.input.customer_id = Some(Uuid::from_u128(8));
         let now = time::OffsetDateTime::now_utc();
         Stored {
             id: Uuid::from_u128(id),
@@ -488,7 +489,7 @@ mod tests {
             cheque,
             ..Default::default()
         };
-        let all = vec![
+        let mut all = vec![
             invoice(1, vec![pay(11, "2026-07-01", "600"), pay(12, "2026-07-10", "-600"), pay(13, "2026-07-20", "600")]),
             invoice(
                 2,
@@ -502,5 +503,10 @@ mod tests {
         assert_eq!(ids(11), Some(vec![11, 21]));
         assert_eq!(ids(13), Some(vec![13, 23]));
         assert_eq!(ids(12), None);
+        for invoice in &mut all {
+            invoice.doc.input.customer_id = None;
+        }
+        let unverified = group(&all, &all[0], Uuid::from_u128(11)).unwrap();
+        assert_eq!(unverified.len(), 1, "two missing buyer identities do not identify the same buyer");
     }
 }

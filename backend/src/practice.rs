@@ -304,14 +304,7 @@ async fn copy_accounts(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> App
 
 async fn copy_fields(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppResult<()> {
     let src = crate::custom_fields::load(st, from).await?;
-    let mut dst = crate::custom_fields::load(st, to).await?;
-    for f in src.fields {
-        if dst.field(&f.record, &f.key).is_none() {
-            dst.fields.push(f);
-        }
-    }
-    crate::custom_fields::save_defs(st, to, dst).await?;
-    Ok(())
+    crate::custom_fields::add_missing(st, to, src).await
 }
 
 // Stable per source row and destination, including parent and report references. The unique index
@@ -361,21 +354,29 @@ async fn copy_folders(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppR
         map.insert(id, copy_id(to, id));
     }
     let mut tx = to.begin(&st.db).await?;
+    crate::files::lock_hierarchy(&mut tx, to).await?;
+    let mut created = Vec::new();
     for r in &rows {
         let id: Uuid = r.get("id");
         let mut data: crate::files::FolderData =
             open_doc(&from.dek, "file_folders", id, r.get::<Vec<u8>, _>("data").as_slice())?;
         data.members.clear();
+        // The destination generates its own managed archive.
+        data.managed_archive = false;
         let nid = map[&id];
         let parent: Option<Uuid> = r.get("parent_id");
-        sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING")
+        let inserted=sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING")
             .bind(nid)
             .bind(to.id)
             .bind(parent.and_then(|p| map.get(&p).copied()))
             .bind(seal_doc(&to.dek, "file_folders", nid, &data))
             .execute(&mut *tx)
             .await?;
+        if inserted.rows_affected() != 0 {
+            created.push(nid);
+        }
     }
+    crate::files::check_folder_copy(&mut tx, to, &created).await?;
     tx.commit().await?;
     Ok(())
 }

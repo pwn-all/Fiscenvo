@@ -233,45 +233,56 @@ async fn load_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Deal>
     })
 }
 
-async fn save_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: &DealData, new: bool) -> AppResult<()> {
-    if !new {
-        // An edit keeps the documents linked meanwhile (only `deal_document` links them).
-        return modify_deal(st, ctx, id, |d| {
-            let (quote_ids, invoice_ids) = (std::mem::take(&mut d.quote_ids), std::mem::take(&mut d.invoice_ids));
-            *d = DealData { quote_ids, invoice_ids, ..data.clone() };
-        })
-        .await;
+fn deal_changed() -> AppError {
+    AppError::conflict("deal_changed", "This deal changed meanwhile. Reload it and try again.")
+}
+
+async fn save_deal_in(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    data: &DealData,
+    version: OffsetDateTime,
+) -> AppResult<()> {
+    let done = sqlx::query(
+        "UPDATE crm_deals SET data = $3, updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL AND updated_at = $4",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "crm_deals", id, data))
+    .bind(version)
+    .execute(tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(deal_changed());
     }
-    let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("INSERT INTO crm_deals (id, company_id, data) VALUES ($1, $2, $3)")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "crm_deals", id, data))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
     Ok(())
 }
 
-/// Changes the stored deal under its row lock: `f` gets the current data, never a copy read before a concurrent
-/// change, so a slow writer cannot save that change away.
-async fn modify_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid, f: impl FnOnce(&mut DealData)) -> AppResult<()> {
+/// Saves `data`, an edit of `loaded`, under the deal's row lock. A document linked meanwhile is kept (only
+/// `deal_document` links them, and an edit never changes the links); any other change since `loaded` was read
+/// refuses the edit, so a slow writer cannot save that change away.
+async fn save_edit(st: &AppState, ctx: &CompanyCtx, loaded: &Deal, data: &mut DealData) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
-    let sealed: Vec<u8> = sqlx::query_scalar(
-        "SELECT data FROM crm_deals WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    let (sealed, version): (Vec<u8>, OffsetDateTime) = sqlx::query_as(
+        "SELECT data, updated_at FROM crm_deals WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
-    .bind(id)
+    .bind(loaded.id)
     .bind(ctx.id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(AppError::not_found)?;
-    let mut data: DealData = open_doc(&ctx.dek, "crm_deals", id, &sealed)?;
-    f(&mut data);
-    sqlx::query("UPDATE crm_deals SET data = $2, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(seal_doc(&ctx.dek, "crm_deals", id, &data))
-        .execute(&mut *tx)
-        .await?;
+    if version != loaded.updated_at {
+        let current: DealData = open_doc(&ctx.dek, "crm_deals", loaded.id, &sealed)?;
+        let unlinked =
+            |d: &DealData| serde_json::to_value(DealData { quote_ids: vec![], invoice_ids: vec![], ..d.clone() }).ok();
+        if unlinked(&current) != unlinked(&loaded.data) {
+            return Err(deal_changed());
+        }
+        (data.quote_ids, data.invoice_ids) = (current.quote_ids, current.invoice_ids);
+    }
+    save_deal_in(&mut tx, ctx, loaded.id, data, version).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -395,6 +406,7 @@ async fn is_member(st: &AppState, ctx: &CompanyCtx, user: Uuid) -> AppResult<boo
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct DealIn {
+    pub updated_at: Option<String>,
     pub title: String,
     pub customer_id: Option<Uuid>,
     pub value: Option<Decimal>,
@@ -633,7 +645,14 @@ pub async fn insert_deal(st: &AppState, ctx: &CompanyCtx, req: DealIn) -> AppRes
     crate::custom_fields::check(st, ctx, "deal", None, &mut d.custom_fields).await?;
     let id = Uuid::now_v7();
     deal_aml(st, ctx, id, &d, true).await?;
-    save_deal(st, ctx, id, &d, true).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO crm_deals (id, company_id, data) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "crm_deals", id, &d))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     deal_aml(st, ctx, id, &d, false).await?;
     ctx.audit(&st.db, "deal.created", json!({ "deal_id": id })).await;
     crate::rules::emit(st, ctx.id, "deal", id, "created", &[], &[]).await;
@@ -669,12 +688,17 @@ async fn update_deal(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let s = settings(&st, &ctx).await?;
-    let mut d = load_deal(&st, &ctx, id).await?.data;
+    let deal = load_deal(&st, &ctx, id).await?;
+    // A form saved over a change made since it was opened is refused.
+    if v::version(&req.updated_at)?.is_some_and(|v| v != deal.updated_at) {
+        return Err(deal_changed());
+    }
+    let mut d = deal.data.clone();
     let stage = d.stage.clone();
     apply_deal(&st, &ctx, &s, &mut d, req).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "deal", Some(id), &mut d.custom_fields).await?;
     deal_aml(&st, &ctx, id, &d, true).await?;
-    save_deal(&st, &ctx, id, &d, false).await?;
+    save_edit(&st, &ctx, &deal, &mut d).await?;
     deal_aml(&st, &ctx, id, &d, false).await?;
     ctx.audit(&st.db, "deal.updated", json!({ "deal_id": id })).await;
     crate::rules::emit(&st, ctx.id, "deal", id, "updated", &changed, &[]).await;
@@ -693,7 +717,8 @@ pub async fn set_stage(st: &AppState, ctx: &CompanyCtx, id: Uuid, stage: &str) -
 pub async fn set_stage_by(st: &AppState, ctx: &CompanyCtx, id: Uuid, stage: &str, chain: &[Uuid]) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     let s = settings(st, ctx).await?;
-    let d = load_deal(st, ctx, id).await?.data;
+    let deal = load_deal(st, ctx, id).await?;
+    let d = deal.data.clone();
     let req = DealIn {
         title: d.title.clone(),
         customer_id: d.customer_id,
@@ -709,7 +734,7 @@ pub async fn set_stage_by(st: &AppState, ctx: &CompanyCtx, id: Uuid, stage: &str
     };
     let (mut d, was) = (d.clone(), d.stage);
     apply_deal(st, ctx, &s, &mut d, req).await?;
-    save_deal(st, ctx, id, &d, false).await?;
+    save_edit(st, ctx, &deal, &mut d).await?;
     ctx.audit(&st.db, "deal.stage_changed", json!({ "deal_id": id, "stage": stage })).await;
     if d.stage != was {
         crate::rules::emit(st, ctx.id, "deal", id, "stage_changed", &[], chain).await;
@@ -758,9 +783,49 @@ async fn move_stage(
 struct DocumentIn {
     /// "quote" or "invoice".
     kind: String,
-    exchange_rate: Option<Decimal>,
+    /// The deal's `updated_at` as the form showed it.
+    updated_at: Option<String>,
     /// The currency the rate is for, as the form showed the deal.
     currency: Option<String>,
+    exchange_rate: Option<Decimal>,
+}
+
+/// Draft preparation may wait for a rate or a quote number. Merge just the link under
+/// the row lock, rolling the draft back if any of its inputs changed in the meantime.
+async fn link_document(
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    ctx: &CompanyCtx,
+    deal: &Deal,
+    kind: &str,
+    document: Uuid,
+) -> AppResult<()> {
+    let (data, version): (Vec<u8>, OffsetDateTime) = sqlx::query_as(
+        "SELECT data, updated_at FROM crm_deals WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(deal.id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(deal_changed)?;
+    let mut current: DealData = open_doc(&ctx.dek, "crm_deals", deal.id, &data)?;
+    let original = &deal.data;
+    if current.customer_id != original.customer_id
+        || current.currency != original.currency
+        || current.value != original.value
+        || current.title != original.title
+    {
+        return Err(deal_changed());
+    }
+    if kind == "quote" {
+        current.quote_ids.push(document);
+    } else {
+        current.invoice_ids.push(document);
+    }
+    save_deal_in(&mut tx, ctx, deal.id, &current, version).await?;
+    ctx.audit_tx(&mut tx, "deal.document_created", json!({"deal_id":deal.id,"kind":kind,"document_id":document}))
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// A quote or invoice draft for the deal's customer, one line for the deal value, linked to the deal.
@@ -771,22 +836,28 @@ async fn deal_document(
     Input(req): Input<DocumentIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let d = load_deal(&st, &ctx, id).await?.data;
-    let customer = d.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
+    let deal = load_deal(&st, &ctx, id).await?;
+    let d = &deal.data;
     // The document is priced from the saved deal: a rate for an unsaved (or since changed) currency misvalues it.
-    if req.exchange_rate.is_some() && req.currency.is_none() {
-        return Err(AppError::field("currency", "required"));
+    let currency = req.currency.as_deref().ok_or_else(|| AppError::field("currency", "required"))?;
+    let version = v::version(&req.updated_at)?.ok_or_else(|| AppError::field("updated_at", "required"))?;
+    if version != deal.updated_at {
+        return Err(deal_changed());
     }
-    if req.currency.as_deref().is_some_and(|c| !c.trim().eq_ignore_ascii_case(&d.currency)) {
-        return Err(AppError::conflict("deal_changed", "Save the deal first: its saved currency is different"));
+    if !currency.trim().eq_ignore_ascii_case(&d.currency) {
+        return Err(AppError::field("currency", "invalid"));
     }
+    if d.currency == "AED" && req.exchange_rate.is_some() {
+        return Err(AppError::field("exchange_rate", "invalid"));
+    }
+    let customer = d.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
     let today = invoices::today();
     let input = InvoiceInput {
         customer_id: Some(customer),
         issue_date: today.to_string(),
         due_date: (req.kind == "quote").then(|| (today + Duration::days(30)).to_string()),
         currency: d.currency.clone(),
-        exchange_rate: req.exchange_rate.filter(|_| d.currency != "AED"),
+        exchange_rate: req.exchange_rate,
         lines: vec![Line {
             description: d.title.clone(),
             item_type: "S".into(),
@@ -800,20 +871,19 @@ async fn deal_document(
     };
     let document = match req.kind.as_str() {
         "quote" => {
-            let q = sales::insert_quote(&st, &ctx, input).await?;
-            let qid: Uuid =
-                q["id"].as_str().and_then(|x| x.parse().ok()).ok_or_else(|| AppError::internal("quote id"))?;
-            modify_deal(&st, &ctx, id, |d| d.quote_ids.push(qid)).await?;
-            json!({ "kind": "quote", "id": qid })
+            let (q, tx) = sales::insert_quote_tx(&st, &ctx, input).await?;
+            link_document(tx, &ctx, &deal, &req.kind, q.id).await?;
+            sales::quote_inserted(&st, &ctx, &q).await;
+            json!({ "kind": "quote", "id": q.id })
         }
         "invoice" => {
-            let (inv, _) = invoices::insert_draft(&st, &ctx, input, false).await?;
-            modify_deal(&st, &ctx, id, |d| d.invoice_ids.push(inv.id)).await?;
+            let (inv, _, tx) = invoices::insert_draft_tx(&st, &ctx, input, false, None).await?;
+            link_document(tx, &ctx, &deal, &req.kind, inv.id).await?;
+            invoices::draft_inserted(&st, &ctx, &inv).await;
             json!({ "kind": "invoice", "id": inv.id })
         }
         _ => return Err(AppError::field("kind", "invalid")),
     };
-    ctx.audit(&st.db, "deal.document_created", json!({ "deal_id": id, "kind": req.kind })).await;
     Ok(Json(json!({ "deal": one_deal(&st, &ctx, id).await?, "document": document })))
 }
 
@@ -1014,13 +1084,22 @@ async fn check_task(st: &AppState, ctx: &CompanyCtx, req: &TaskIn) -> AppResult<
 }
 
 pub async fn insert_task(st: &AppState, ctx: &CompanyCtx, req: TaskIn) -> AppResult<Value> {
+    insert_task_with_creation(st, ctx, req, None).await
+}
+
+async fn insert_task_with_creation(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    req: TaskIn,
+    creation: Option<&str>,
+) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     let (data, (due_date, due_at), assignee) = check_task(st, ctx, &req).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
-        "INSERT INTO crm_tasks (id, company_id, assignee_id, due_date, due_at, done, data) \
-         VALUES ($1, $2, $3, $4, $5, false, $6)",
+        "INSERT INTO crm_tasks (id, company_id, assignee_id, due_date, due_at, done, data, plugin_creation) \
+         VALUES ($1, $2, $3, $4, $5, false, $6, $7)",
     )
     .bind(id)
     .bind(ctx.id)
@@ -1028,6 +1107,7 @@ pub async fn insert_task(st: &AppState, ctx: &CompanyCtx, req: TaskIn) -> AppRes
     .bind(due_date)
     .bind(due_at)
     .bind(seal_doc(&ctx.dek, "crm_tasks", id, &data))
+    .bind(creation)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1551,7 +1631,13 @@ async fn find_deal(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Uuid
     }
 }
 
-pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+pub(crate) async fn call(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    input: &Value,
+    creation: Option<&str>,
+) -> ToolResult {
     if !TOOLS.iter().any(|t| t.name == name) {
         return None;
     }
@@ -1648,7 +1734,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     None => s("due_at"),
                 };
                 let req = TaskIn { title: s("title").unwrap_or_default(), notes: s("notes"), due_date: s("due_date"), due_at, assignee_id, customer_id, deal_id, done: None };
-                let t = insert_task(st, ctx, req).await?;
+                let t = insert_task_with_creation(st, ctx, req, creation).await?;
                 Ok((json!({ "created": t }), card(format!("Task: {}", t["title"].as_str().unwrap_or_default()), format!("/c/{}/crm?tab=tasks", ctx.id))))
             }
             "list_my_tasks" => {

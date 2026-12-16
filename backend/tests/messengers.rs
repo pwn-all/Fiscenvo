@@ -37,7 +37,7 @@ fn last_user_text(body: &Value) -> Option<String> {
 
 /// One server for every outside party. The fake model calls `search_customers` for "customers",
 /// `issue_invoice` for "issue draft <id>", and otherwise answers in text.
-async fn fakes() -> (String, Seen) {
+async fn fakes(resume: Arc<tokio::sync::Notify>) -> (String, Seen) {
     let seen: Seen = Arc::default();
     let rec = |seen: &Seen, route: &str, body: Value| seen.lock().unwrap().push((route.to_string(), body));
     let (s1, s2, s3, s4, s5, s6) = (seen.clone(), seen.clone(), seen.clone(), seen.clone(), seen.clone(), seen.clone());
@@ -46,7 +46,11 @@ async fn fakes() -> (String, Seen) {
             "/v1/messages",
             post(move |Json(body): Json<Value>| {
                 rec(&s1, "ai", body.clone());
+                let resume=resume.clone();
                 async move {
+                    if last_user_text(&body).is_some_and(|s|s.contains("long request")) {
+                        resume.notified().await;
+                    }
                     let tool = |id: &str, name: &str, input: Value| {
                         json!({ "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": id, "name": name, "input": input }] })
                     };
@@ -227,7 +231,8 @@ async fn messenger_assistant() {
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let (fake, seen) = fakes().await;
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let (fake, seen) = fakes(resume.clone()).await;
     let mut cfg = test_config(url.clone());
     (cfg.ai_anthropic_url, cfg.ai_openai_url) = (fake.clone(), fake.clone());
     cfg.messengers = MessengerConfig {
@@ -455,6 +460,47 @@ async fn messenger_assistant() {
     // --- Stored work: a delivery saved but not handled (the instance stopped after acknowledging it) is
     // picked up by the worker; one interrupted mid-turn is not run again, the chat is told -------------
     use fiscenvo::messengers::{accept, work_round};
+    // Let a request keep running while the lease renewal comes due.
+    let slow = upd(35).to_string();
+    let message = tg_text(upd(35), chat(1), "long request");
+    let requests = calls(&seen, "ai").len();
+    let replies = calls(&seen, "tg:sendMessage").len();
+    assert!(accept(&state, "telegram", None, &slow, &chat(1).to_string(), &message).await.unwrap());
+    work_round(&state).await.unwrap();
+    after(&seen, "ai", requests).await;
+    sqlx::query("UPDATE messenger_updates SET lease_until=now()+interval '30 seconds' WHERE platform='telegram' AND update_key=$1")
+        .bind(&slow).execute(&db).await.unwrap();
+    let link: String = sqlx::query_scalar(
+        "UPDATE job_leases j SET until=now()+interval '30 seconds' FROM messenger_links l \
+        WHERE l.company_id=$1::uuid AND j.key='msg-link:'||l.id::text RETURNING j.key",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let mut extended = false;
+    for _ in 0..100 {
+        extended = sqlx::query_scalar(
+            "SELECT u.lease_until>now()+interval '4 minutes' AND j.until>now()+interval '9 minutes' \
+            FROM messenger_updates u,job_leases j WHERE u.platform='telegram' AND u.update_key=$1 AND j.key=$2",
+        )
+        .bind(&slow)
+        .bind(&link)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if extended {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    work_round(&state).await.unwrap();
+    resume.notify_one();
+    assert_eq!(texts(&after(&seen, "tg:sendMessage", replies).await), "You said: long request");
+    assert!(extended, "both leases must be renewed during the live turn");
     let queued = upd(31).to_string();
     let update = tg_text(upd(31), chat(1), "from the queue");
     assert!(accept(&state, "telegram", None, &queued, &chat(1).to_string(), &update).await.unwrap());

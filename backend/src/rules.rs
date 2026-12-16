@@ -567,14 +567,28 @@ pub async fn emit(
     fields: &[String],
     chain: &[Uuid],
 ) {
+    if let Err(e) = queue(&st.db, company, object, id, event, fields, chain).await {
+        tracing::warn!("automation event {object}.{event} not queued: {e:?}");
+    }
+}
+
+async fn queue(
+    db: impl sqlx::PgExecutor<'_>,
+    company: Uuid,
+    object: &str,
+    id: Uuid,
+    event: &str,
+    fields: &[String],
+    chain: &[Uuid],
+) -> AppResult<()> {
     if chain.len() >= MAX_CHAIN {
-        return;
+        return Ok(());
     }
     let mut events = vec![event.to_string()];
     if event == "updated" && !fields.is_empty() {
         events.push("field_changed".into());
     }
-    let res = sqlx::query(
+    sqlx::query(
         "INSERT INTO automation_events (id, company_id, object, record_id, event, fields, chain) \
          SELECT gen_random_uuid(), $1, $2, $3, e, $5, $6 FROM unnest($4::text[]) AS e \
          WHERE EXISTS (SELECT 1 FROM automation_rules r WHERE r.company_id = $1 AND r.active AND r.object = $2 AND r.event = e) \
@@ -587,16 +601,19 @@ pub async fn emit(
     .bind(fields)
     .bind(chain)
     .bind(MAX_QUEUE)
-    .execute(&st.db)
-    .await;
-    if let Err(e) = res {
-        tracing::warn!("automation event {object}.{event} not queued: {e}");
-    }
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
-/// The webhook events that are also rule events (called by `webhooks::emit`).
-pub async fn on_webhook_event(st: &AppState, company: Uuid, kind: &str, data: &Value) {
-    let Some(id) = data["id"].as_str().and_then(|s| s.parse::<Uuid>().ok()) else { return };
+/// The webhook events that are also rule events.
+pub(crate) async fn on_webhook_event(
+    tx: &mut sqlx::PgConnection,
+    company: Uuid,
+    kind: &str,
+    data: &Value,
+) -> AppResult<()> {
+    let Some(id) = data["id"].as_str().and_then(|s| s.parse::<Uuid>().ok()) else { return Ok(()) };
     let (object, event) = match kind {
         "invoice.issued" | "credit_note.issued" => ("invoice", "issued"),
         "invoice.paid" => ("invoice", "paid"),
@@ -606,12 +623,13 @@ pub async fn on_webhook_event(st: &AppState, company: Uuid, kind: &str, data: &V
         "expense.approved" => ("expense", "approved"),
         "customer.created" => ("customer", "created"),
         "purchase_order.sent" => ("purchase_order", "sent"),
-        _ => return,
+        _ => return Ok(()),
     };
-    emit(st, company, object, id, event, &[], &[]).await;
+    queue(&mut *tx, company, object, id, event, &[], &[]).await?;
     if kind == "expense.created" && data["status"] == "pending" {
-        emit(st, company, object, id, "submitted", &[], &[]).await;
+        queue(tx, company, object, id, "submitted", &[], &[]).await?;
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -988,12 +1006,15 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         // The next scheduled day after today (a weekly rule run late keeps its weekday).
         let next = today + Duration::days(1);
         let claimed = sqlx::query(
-            "UPDATE automation_rules SET next_run = $3 WHERE id = $1 AND company_id = $2 AND next_run <= $4",
+            "UPDATE automation_rules SET next_run = $3 WHERE id = $1 AND company_id = $2 AND next_run <= $4 \
+             AND active AND event = $5 AND object = $6",
         )
         .bind(rule.id)
         .bind(ctx.id)
         .bind(next_day(&rule.def, next))
         .bind(today)
+        .bind(&rule.def.event)
+        .bind(&rule.def.object)
         .execute(&st.db)
         .await?;
         if claimed.rows_affected() == 0 {
@@ -1004,12 +1025,13 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             cache.insert(o.key, cf::all_json(st, ctx, o).await?);
         }
         let due = due_now(st, ctx, &rule.def.event).await?;
-        // When this rule last acted on each record (the run log keeps 90 days).
+        // A daily visit to an invoice cannot count as its overdue reminder after an edit.
         let last: HashMap<Uuid, time::OffsetDateTime> = sqlx::query_as(
-            "SELECT record_id, max(created_at) FROM automation_runs WHERE rule_id = $1 AND status <> 'skipped' \
+            "SELECT record_id, max(created_at) FROM automation_runs WHERE rule_id = $1 AND trigger = $2 AND status <> 'skipped' \
              AND record_id IS NOT NULL GROUP BY record_id",
         )
         .bind(rule.id)
+        .bind(&rule.def.event)
         .fetch_all(&st.db)
         .await?
         .into_iter()
@@ -1222,16 +1244,18 @@ async fn update(
     ctx.require(Role::Admin)?;
     check(&st, &ctx, &mut def).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    let ran: Option<Option<Date>> =
-        sqlx::query_scalar("SELECT next_run FROM automation_rules WHERE id = $1 AND company_id = $2 FOR UPDATE")
-            .bind(id)
-            .bind(ctx.id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some(ran) = ran else { return Err(AppError::not_found()) };
-    // A scheduled rule that already ran today (its next run is later) does not run again today for an edit.
+    let ran: Option<(Option<Date>, String, String)> = sqlx::query_as(
+        "SELECT next_run, event, object FROM automation_rules WHERE id = $1 AND company_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((ran, event, object)) = ran else { return Err(AppError::not_found()) };
+    // Keep today's claim for an edit that leaves the trigger alone.
     let today = crate::invoices::today();
-    let from = if ran.is_some_and(|d| d > today) { today + Duration::days(1) } else { today };
+    let claimed = event == def.event && object == def.object && ran.is_some_and(|d| d > today);
+    let from = if claimed { today + Duration::days(1) } else { today };
     sqlx::query(
         "UPDATE automation_rules SET created_by = $3, object = $4, event = $5, active = $6, next_run = $7, data = $8, \
          updated_at = now() WHERE id = $1 AND company_id = $2",

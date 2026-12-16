@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { post } from '#lib/api.ts';
+	import { ApiError, post } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
 	import { app, errorText, loadMe, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -13,7 +13,7 @@
 
 	let token = $state('');
 	let preview = $state<Preview | null>(null);
-	let phase = $state<'loading' | 'missing' | 'invalid' | 'ready'>('loading');
+	let phase = $state<'loading' | 'missing' | 'invalid' | 'failed' | 'ready'>('loading');
 	let busy = $state(false);
 	let error = $state('');
 
@@ -26,19 +26,30 @@
 		}
 		token = fromHash || sessionStorage.getItem('invite_token') || '';
 		if (!token) return (phase = 'missing');
+		await open();
+	});
+
+	async function open() {
+		phase = 'loading';
+		error = '';
 		try {
 			preview = await post<Preview>('/api/invitations/preview', { token });
-			phase = 'ready';
-		} catch {
-			sessionStorage.removeItem('invite_token');
-			return (phase = 'invalid');
+		} catch (e) {
+			// Only an unknown or expired invitation (404) ends the link; a network or server failure keeps it to retry.
+			if (e instanceof ApiError && e.status === 404) {
+				sessionStorage.removeItem('invite_token');
+				return (phase = 'invalid');
+			}
+			error = errorText(e);
+			return (phase = 'failed');
 		}
+		phase = 'ready';
 		try {
 			await loadMe();
 		} catch {
 			/* not signed in: offer sign-in / registration below */
 		}
-	});
+	}
 
 	const sameUser = $derived(!!app.me && !!preview && app.me.user.email.toLowerCase() === preview.email.toLowerCase());
 
@@ -69,6 +80,8 @@
 			<div class="alert warn">{t('invp.missing')}</div>
 		{:else if phase === 'invalid'}
 			<div class="alert danger">{t('invp.invalid')}</div>
+		{:else if phase === 'failed'}
+			<div class="alert danger row between wrap" role="alert">{error}<button class="btn sm" onclick={open}>{t('common.retry')}</button></div>
 		{:else if preview}
 			<p>
 				{t('invp.body', {

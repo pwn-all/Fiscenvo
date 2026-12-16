@@ -134,6 +134,65 @@ async fn beneficial_register_keeps_particulars_and_continuous_dates() {
 }
 
 #[tokio::test]
+async fn ownership_is_kept_until_after_dissolution() {
+    let Some((db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = user(&app, "Nora", &format!("holders-{run}@books.test")).await;
+    let cid = company(&mut b, "Oasis LLC").await;
+    let base = format!("/api/companies/{cid}/registers");
+    let holders = format!("{base}/shareholders");
+    let settings = format!("{base}/settings");
+    let row = |date: &str, name: &str| json!({"effective_on":date,"people":[person(name,"natural","100")]});
+    b.ok("PUT", &holders, Some(row("2000-01-01", "A"))).await;
+    let old = b.ok("GET", &holders, None).await["people"][0]["id"].as_str().unwrap().to_string();
+    let path = format!("{holders}/{old}");
+    sqlx::query("UPDATE registers SET created_at='2000-01-01' WHERE id=$1::uuid")
+        .bind(&old)
+        .execute(&db)
+        .await
+        .unwrap();
+    let retained = async |b: &mut Browser| {
+        let (status, response) = b.call("DELETE", &path, None).await;
+        assert_eq!((status, err(&response)), (StatusCode::CONFLICT, Some("register_retained")));
+    };
+    retained(&mut b).await; // still active
+    b.ok("PUT", &holders, Some(row("2001-02-01", "B"))).await;
+    retained(&mut b).await; // history of a company still in business
+    let policy = |day: &str, days: i32| json!({"jurisdiction":"mainland","dissolved_on":day,"retention_days":days});
+    let today = fiscenvo::invoices::today();
+    // 1,825 days can end before five calendar years.
+    b.ok("PUT", &settings, Some(policy(&(today - Duration::days(1825)).to_string(), 1825))).await;
+    retained(&mut b).await;
+    for bad in ["1999-12-31".to_string(), today.next_day().unwrap().to_string()] {
+        let (status, r) = b.call("PUT", &settings, Some(policy(&bad, 1825))).await;
+        assert_eq!(
+            (status, r["fields"]["dissolved_on"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+        );
+    }
+    b.ok("PUT", &settings, Some(policy("2002-01-01", 36500))).await;
+    let (status, r) = b.call("PUT", &holders, Some(row("2003-01-01", "C"))).await;
+    assert_eq!(
+        (status, r["fields"]["effective_on"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    retained(&mut b).await;
+    let saved = b.ok("PUT", &settings, Some(json!({"jurisdiction":"mainland"}))).await;
+    assert_eq!(saved["retention_days"], 36500);
+    assert_eq!(saved["dissolved_on"], "2002-01-01");
+    let cleared = b.ok("PUT", &settings, Some(json!({"jurisdiction":"mainland","dissolved_on":null}))).await;
+    assert!(cleared["dissolved_on"].is_null());
+    retained(&mut b).await;
+    let anniversary = today
+        .replace_year(today.year() - 5)
+        .unwrap_or_else(|_| today.next_day().unwrap().replace_year(today.year() - 5).unwrap());
+    b.ok("PUT", &settings, Some(policy(&anniversary.to_string(), 1825))).await;
+    retained(&mut b).await;
+    b.ok("PUT", &settings, Some(policy(&anniversary.previous_day().unwrap().to_string(), 1825))).await;
+    assert_eq!(b.call("DELETE", &path, None).await.0, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn registers_chain_history_boundaries_and_roles() {
     let Some((_db, app)) = boot().await else { return };
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
@@ -342,16 +401,16 @@ async fn registers_chain_history_boundaries_and_roles() {
     names.sort();
     assert_eq!(names, ["Nominee Services LLC", "Real Owner"], "{related}");
     assert_eq!(acct.call("GET", &format!("{base}/registers/related-parties"), None).await.0, StatusCode::FORBIDDEN);
-    // Past its retention an entry may go.
+    // The date a historical entry was added cannot end retention for an active company.
     let k = then["people"][0]["id"].as_str().unwrap().to_string();
     sqlx::query("UPDATE registers SET created_at = now() - interval '6 years' WHERE id = $1::uuid")
         .bind(&k)
         .execute(&_db)
         .await
         .unwrap();
-    assert_eq!(admin.call("DELETE", &format!("{holders}/{k}"), None).await.0, StatusCode::NO_CONTENT);
-    let gone = admin.ok("GET", &format!("{holders}?as_of=2026-05-25"), None).await;
-    assert!(gone["people"].as_array().unwrap().iter().all(|p| p["id"] != k.as_str()), "{gone}");
+    assert_eq!(admin.call("DELETE", &format!("{holders}/{k}"), None).await.0, StatusCode::CONFLICT);
+    let history = admin.ok("GET", &format!("{holders}?as_of=2026-05-25"), None).await;
+    assert!(history["people"].as_array().unwrap().iter().any(|p| p["id"] == k.as_str()), "{history}");
 }
 
 /// CT Law Art. 39(1)(a): losses carried forward follow the register continuously, from the start of the period the
@@ -572,7 +631,7 @@ async fn role_handover_keeps_the_key_and_revocation_rotates_it() {
 
 #[tokio::test]
 async fn practice_jobs_are_created_once_and_a_template_copies() {
-    let Some((_db, app)) = boot().await else { return };
+    let Some((db, app)) = boot().await else { return };
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = user(&app, "Nora", &format!("prac-{run}@books.test")).await;
     let mut ids = Vec::new();
@@ -655,7 +714,7 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
         )
         .await;
     let me_id = me(&mut owner).await;
-    owner
+    let template_folder = owner
         .ok(
             "POST",
             &format!("/api/companies/{from}/files/folders"),
@@ -668,6 +727,34 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
     owner.ok("POST", &format!("/api/companies/{from}/report-packs"), Some(json!({
         "name":"Weekly","standard":["vat_summary"],"period":"last_month","schedule":{"every":"week","weekday":1},"members":[me_id],"formats":["xlsx"]
     }))).await;
+    // Queue a destination edit first. A template queued behind it must merge the committed definitions.
+    let path = format!("/api/companies/{to}/custom-fields");
+    let mut edit = owner.ok("PUT", &path, Some(json!({"fields":[]}))).await;
+    edit["fields"] = json!([{"key":"area","record":"customer","label":"Area","type":"text"}]);
+    let mut lock = db.begin().await.unwrap();
+    let holder: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM custom_fields WHERE company_id=$1 FOR NO KEY UPDATE")
+            .bind(to.parse::<uuid::Uuid>().unwrap())
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+    let mut tab = owner.clone();
+    let (saved, _, _) = tokio::join!(
+        tab.ok("PUT", &path, Some(edit)),
+        async {
+            common::wait_behind(&db, holder, 1).await;
+            owner.ok("POST", "/api/practice/template-copy", Some(json!({"from":from,"to":to,"parts":["fields"]}))).await
+        },
+        async {
+            common::wait_behind(&db, holder, 2).await;
+            lock.commit().await.unwrap();
+        },
+    );
+    let merged = owner.ok("GET", &path, None).await;
+    assert!(merged["fields"].as_array().unwrap().iter().any(|f| f["key"] == "area"));
+    assert_eq!(owner.call("PUT", &path, Some(saved)).await.0, StatusCode::CONFLICT);
+    assert_eq!(owner.call("PUT", &path, Some(json!({"fields":[]}))).await.0, StatusCode::CONFLICT);
+    assert_eq!(owner.ok("GET", &path, None).await, merged);
     let copied = owner
         .ok(
             "POST",
@@ -712,6 +799,23 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
         board_folder["members"].as_array().unwrap().is_empty(),
         "copied folders do not keep the template's members"
     );
+    // Re-copying a template cannot create a child in a parent since trashed at the destination.
+    let id = board_folder["id"].as_str().unwrap();
+    owner.ok("DELETE", &format!("/api/companies/{to}/files/folders/{id}"), None).await;
+    owner
+        .ok(
+            "POST",
+            &format!("/api/companies/{from}/files/folders"),
+            Some(json!({"name":"Minutes","parent_id":template_folder["id"]})),
+        )
+        .await;
+    let copy = json!({"from":from,"to":to,"parts":["folders"]});
+    let (status, err) = owner.call("POST", "/api/practice/template-copy", Some(copy.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("folder_in_trash")));
+    owner.ok("POST", &format!("/api/companies/{to}/trash/folder/{id}/restore"), None).await;
+    owner.ok("POST", "/api/practice/template-copy", Some(copy)).await;
+    let folders = owner.ok("GET", &format!("/api/companies/{to}/files/folders"), None).await;
+    assert!(folders.as_array().unwrap().iter().any(|f| f["name"] == "Minutes" && f["parent_id"] == id));
     let mut acct = user(&app, "Lina", &format!("prac-acct-{run}@books.test")).await;
     invite(&mut owner, from, &format!("prac-acct-{run}@books.test"), "accountant", &mut acct).await;
     invite(&mut owner, to, &format!("prac-acct-{run}@books.test"), "accountant", &mut acct).await;
@@ -1221,6 +1325,73 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     assert_eq!((&case["status"], &case["goaml_ref"]), (&json!("filed"), &json!("R1")));
     let (status, kept) = owner.call("DELETE", &format!("{base}/aml/cases/{id}"), None).await;
     assert_eq!((status, err(&kept)), (StatusCode::CONFLICT, Some("aml_retained")));
+    // The relationship can continue long after this report was filed.
+    sqlx::query("UPDATE aml_cases SET created_at='2000-01-01' WHERE id=$1::uuid").bind(id).execute(&db).await.unwrap();
+    let retained = async |b: &mut Browser| {
+        let (status, r) = b.call("DELETE", &path, None).await;
+        assert_eq!((status, err(&r)), (StatusCode::CONFLICT, Some("aml_retained")));
+    };
+    retained(&mut owner).await;
+    let email = format!("aml-bookkeeper-{run}@books.test");
+    let mut accountant = user(&app, "Accountant", &email).await;
+    verify_email(&mut accountant, &inbox, &email).await;
+    invite(&mut owner, &cid, &email, "accountant", &mut accountant).await;
+    for body in [json!({"on_hold":false}), json!({"ended_on":today}), json!({"last_action_on":null})] {
+        assert_eq!(accountant.call("PUT", &path, Some(body)).await.0, StatusCode::FORBIDDEN);
+    }
+    let (status, response) =
+        owner.call("PUT", &path, Some(json!({"ended_on":day.next_day().unwrap().to_string()}))).await;
+    assert_eq!(
+        (status, response["fields"]["ended_on"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    owner.ok("PUT", &path, Some(json!({"ended_on":"2002-01-01"}))).await;
+    retained(&mut owner).await; // a transaction linked to the case is more recent
+    sqlx::query("UPDATE aml_events SET occurred_on='2000-01-01' WHERE case_id=$1::uuid")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    owner.ok("PUT", &path, Some(json!({"ended_on": (day-Duration::days(1825)).to_string()}))).await;
+    retained(&mut owner).await; // five calendar years include leap days
+    owner.ok("PUT", &path, Some(json!({"ended_on":"2002-01-01","last_action_on":today}))).await;
+    retained(&mut owner).await; // a later procedure restarts the period
+    owner.ok("PUT", &path, Some(json!({"last_action_on":"2003-01-02"}))).await;
+    // The hold is committed just before the deletion obtains the case lock.
+    let mut block = db.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM aml_cases WHERE id=$1::uuid FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *block)
+        .await
+        .unwrap();
+    let (mut tab, url) = (owner.clone(), path.clone());
+    let hold = tokio::spawn(async move { tab.ok("PUT", &url, Some(json!({"on_hold":true}))).await });
+    common::wait_behind(&db, pid, 1).await;
+    let (mut tab, url) = (owner.clone(), path.clone());
+    let remove = tokio::spawn(async move { tab.call("DELETE", &url, None).await });
+    common::wait_behind(&db, pid, 2).await;
+    block.commit().await.unwrap();
+    hold.await.unwrap();
+    let (status, reply) = remove.await.unwrap();
+    assert_eq!((status, err(&reply)), (StatusCode::CONFLICT, Some("aml_retained")));
+    owner.ok("PUT", &path, Some(json!({"goaml_ref":"R1"}))).await;
+    let saved = cases(&mut owner).await;
+    let case = saved.iter().find(|c| c["id"] == id).unwrap();
+    assert_eq!((&case["on_hold"], &case["ended_on"]), (&json!(true), &json!("2002-01-01")));
+    retained(&mut owner).await;
+    owner.ok("PUT", &path, Some(json!({"on_hold":false}))).await;
+    owner.ok("PUT", &path, Some(json!({"status":"cannot_complete"}))).await;
+    retained(&mut owner).await;
+    owner.ok("PUT", &path, Some(json!({"status":"filed"}))).await;
+    retained(&mut owner).await; // reopening clears the date
+    let anniversary = day
+        .replace_year(day.year() - 5)
+        .unwrap_or_else(|_| day.next_day().unwrap().replace_year(day.year() - 5).unwrap());
+    owner.ok("PUT", &path, Some(json!({"ended_on":"2002-01-01", "last_action_on":anniversary.to_string()}))).await;
+    retained(&mut owner).await;
+    let yesterday = anniversary.previous_day().unwrap().to_string();
+    owner.ok("PUT", &path, Some(json!({"last_action_on":yesterday}))).await;
+    assert_eq!(owner.call("DELETE", &path, None).await.0, StatusCode::NO_CONTENT);
 
     // One reminder a week before the due date, a count only, never twice.
     sqlx::query("UPDATE aml_cases SET due_on = $2 WHERE company_id = $1 AND status = 'open'")

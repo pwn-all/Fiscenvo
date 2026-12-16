@@ -6,7 +6,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { fieldErrors, level, toastError } from '#lib/state.svelte.ts';
 	import { today } from '#lib/format.ts';
-	import { tree, type Folder, type PublicLink } from '#lib/files.ts';
+	import { folderOption, tree, type Folder, type PublicLink } from '#lib/files.ts';
 	import type { Member } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
@@ -47,7 +47,10 @@
 		{ value: 'member', label: t('fl.who.member') },
 		{ value: 'other', label: t('fl.who.other') }
 	];
-	const places = $derived([{ value: '', label: t('fl.top_level') }, ...tree(folders).filter((f) => f.can_write).map((f) => ({ value: f.id, label: `${'  '.repeat(f.depth)}${f.name}` }))]);
+	const places = $derived([
+		{ value: '', label: t('fl.top_level') },
+		...tree(folders).filter((f) => f.can_write).map((f) => folderOption(f, t('fl.managed')))
+	]);
 	const people = $derived(members.map((m) => ({ value: m.user_id, label: `${m.name} · ${m.email}` })));
 	const contactOptions = $derived(contacts.map((c) => ({ value: c.id, label: c.email ? `${c.name} · ${c.email}` : c.name })));
 	const chosenContact = $derived(contacts.find((c) => c.id === customer));

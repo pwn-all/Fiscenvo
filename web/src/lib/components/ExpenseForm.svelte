@@ -606,7 +606,9 @@
 <form class="stack loose" onsubmit={submit} novalidate>
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 	{#if expense?.locked}<div class="alert warn"><Icon name="lock" size={18} /> {t('exp.locked')}</div>{/if}
-	{#if frozen}<div class="alert"><Icon name="lock" size={18} /> {t('exp.adjusting_banner')}</div>{/if}
+	{#if frozen}
+		<div class="alert"><Icon name="lock" size={18} /> <bdi>{expense?.imported_cutover ? t('err.opening_balance') : t('exp.adjusting_banner')}</bdi></div>
+	{/if}
 	{#if correcting}<div class="alert warn">{t('exp.correcting_banner')}</div>{/if}
 	{#if expense?.approval === 'pending'}<div class="alert warn">{t('apr.pending_banner')}</div>{/if}
 	{#if expense?.approval === 'rejected'}

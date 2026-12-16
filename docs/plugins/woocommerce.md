@@ -57,6 +57,8 @@ before the next. Each request asks for orders modified since the last one it han
 (`modified_after`, `orderby=modified`, oldest first), starting one second earlier because WooCommerce's
 filter is exclusive and a bulk action gives many orders the same second; orders already handled are
 skipped. A refund changes its order's modified date, so refunds of booked orders are seen when they happen.
+After an interruption the host recognizes existing drafts by the order and refund IDs.
+The plugin retries outstanding review tasks on the next sync.
 The plugin asks only for the fields it books (`_fields`): no buyer names, emails, phones or addresses
 besides the delivery country and state.
 
@@ -85,8 +87,9 @@ besides the delivery country and state.
    delivery URL that address, a **Secret** of your own (copy it into the plugin's *Webhook secret*), API
    version *WP REST API Integration v3*. WooCommerce signs each delivery with `X-WC-Webhook-Signature`
    (base64 of HMAC-SHA256 over the raw body with the secret); the plugin checks it in constant time and a
-   valid one starts a sync at once. The body itself is not used, so nothing in it is trusted. WooCommerce's
-   unsigned ping when the webhook is saved is answered and ignored.
+   valid one starts a sync at once. The body itself is not used, so nothing in it is trusted. A sync that
+   fails (the store does not answer) fails the webhook's job, which Fiscenvo tries three times.
+   WooCommerce's unsigned ping when the webhook is saved is answered and ignored.
 6. Press **Sync WooCommerce orders** on the dashboard. The message, and the dashboard widget, show what
    the run did and why it stopped, if it did.
 

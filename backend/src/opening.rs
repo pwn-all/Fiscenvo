@@ -131,9 +131,8 @@ pub fn clean(cutover: Date, kind: &str, rows: &[Row], e: &mut Errors) -> Vec<Cle
         if !money_ok(total) || total < r.open {
             e.add(f("total"), "out_of_range");
         }
-        // One document once: its number with its contact (bills of two suppliers may share a number).
-        let key = if kind == "bills" { format!("{}|{}", v::fold(&contact), number) } else { number.clone() };
-        if !number.is_empty() && !seen.insert(key) {
+        // Sales use our own numbering. Check bills after resolving each supplier below.
+        if kind != "bills" && !number.is_empty() && !seen.insert(number.clone()) {
             e.add(f("number"), "duplicate");
         }
         if e.0.len() == before {
@@ -163,15 +162,36 @@ fn guard(ctx: &CompanyCtx) -> AppResult<()> {
     Ok(())
 }
 
-/// The company's cut-over: the day of the documents a move or an earlier import brought over, if any.
-async fn company_cutover(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Date>> {
-    Ok(sqlx::query_scalar(
-        "SELECT imported_cutover FROM invoices WHERE company_id = $1 AND imported_cutover IS NOT NULL \
-         UNION SELECT imported_cutover FROM expenses WHERE company_id = $1 AND imported_cutover IS NOT NULL LIMIT 1",
+/// Both connectors and spreadsheets share one opening. An opening journal can have no
+/// documents, and a spreadsheet's opening journal may have been entered by hand.
+pub(crate) async fn cutover_conflict(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    cutover: Date,
+    new_journal: bool,
+) -> AppResult<Option<String>> {
+    let day = cutover.to_string();
+    let fixed: Option<String> = sqlx::query_scalar(
+        "SELECT fixed FROM ( \
+            SELECT source_id AS fixed FROM migration_records WHERE company_id = $1 AND kind = 'opening' \
+            UNION ALL SELECT to_char(imported_cutover, 'YYYY-MM-DD') FROM invoices WHERE company_id = $1 AND imported_cutover IS NOT NULL \
+            UNION ALL SELECT to_char(imported_cutover, 'YYYY-MM-DD') FROM expenses WHERE company_id = $1 AND imported_cutover IS NOT NULL \
+         ) openings WHERE $3 OR fixed <> $2 LIMIT 1",
     )
     .bind(ctx.id)
-    .fetch_optional(&st.db)
-    .await?)
+    .bind(&day)
+    .bind(new_journal)
+    .fetch_optional(db)
+    .await?;
+    Ok(fixed.map(|date| {
+        if day == date {
+            format!(
+                "This company already has an opening on {date}. Reconcile it before bringing in another trial balance."
+            )
+        } else {
+            format!("This company's cut-over is {date}. Use that date.")
+        }
+    }))
 }
 
 /// Why open items cannot come in at `cutover` (`409`), checked again inside the import.
@@ -179,8 +199,8 @@ async fn refused(st: &AppState, ctx: &CompanyCtx, cutover: Date) -> AppResult<()
     if cutover > invoices::today() {
         return Err(AppError::field("cutover", "in_future"));
     }
-    if let Some(fixed) = company_cutover(st, ctx).await?.filter(|d| *d != cutover) {
-        return Err(AppError::conflict("cutover_fixed", format!("This company's cut-over is {fixed}: use that date")));
+    if let Some(reason) = cutover_conflict(&st.db, ctx, cutover, false).await? {
+        return Err(AppError::conflict("cutover_fixed", reason));
     }
     if filings::books_closed_until(&st.db, ctx.id).await?.is_some_and(|c| c >= cutover) {
         return Err(AppError::conflict("period_locked", "The books are closed over this cut-over"));
@@ -274,24 +294,13 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
         let existing: Vec<expenses::StoredExpense> =
             expenses::load_range_all(st, ctx, None, None).await?.into_iter().filter(|x| x.imported.is_some()).collect();
         let profiles = suppliers::load_all(st, ctx).await?;
+        let mut documents = io::Documents::default();
         for x in &existing {
+            documents.add(&x.data, true);
             // At the cut-over, as the opening journal holds it: later payments do not change it.
             brought += round2(crate::statements::purchase_open(x, cutover) * x.data.fx());
         }
         for (i, r) in rows.iter().enumerate() {
-            let same = |x: &&expenses::StoredExpense| {
-                x.data.document_number.as_deref() == Some(r.number.as_str())
-                    && suppliers::same(
-                        x.data.supplier_trn.as_deref(),
-                        &x.data.supplier_name,
-                        r.trn.as_deref(),
-                        &r.contact,
-                    )
-            };
-            if existing.iter().any(|x| same(&x)) {
-                already += 1;
-                continue;
-            }
             let mut d = ExpenseData {
                 date: r.date.to_string(),
                 supplier_name: r.contact.clone(),
@@ -311,6 +320,17 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
             };
             d.normalize();
             suppliers::link_to(&profiles, &mut d)?;
+            match documents.find(&d) {
+                Some(true) => {
+                    already += 1;
+                    continue;
+                }
+                Some(false) => {
+                    problems.add(format!("rows.{i}.number"), "duplicate");
+                    continue;
+                }
+                None => documents.add(&d, false),
+            }
             if d.validate().is_err() {
                 problems.add(format!("rows.{i}.number"), "invalid");
                 continue;

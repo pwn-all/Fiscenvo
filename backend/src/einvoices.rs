@@ -929,7 +929,7 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     // A new invoice: a value archived since (a branch closed) gives way to that dimension's defaults (docs/DIMENSIONS.md).
     let dims = crate::dimensions::load(st, ctx).await?;
     input.lines.iter_mut().for_each(|l| crate::dimensions::without_archived(&dims, &mut l.dims));
-    let (mut copy, customer) = invoices::insert_draft(st, ctx, input, false).await?;
+    let (mut copy, customer) = invoices::insert_draft(st, ctx, input, false, None).await?;
     copy.doc.replaces = Some(id);
     invoices::save(st, ctx, &mut copy).await?;
     if let Err(e) = reissued_as(st, ctx, id, Some(copy.id)).await {
@@ -937,7 +937,7 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
         return Err(e);
     }
     let reason_code = req.reason_code.unwrap_or_else(|| "DL8.61.1.A".into());
-    let issued = match invoices::credit_note_draft(st, ctx, id, None, Some(reason_code), req.reason).await {
+    let issued = match invoices::credit_note_draft(st, ctx, id, None, Some(reason_code), req.reason, None).await {
         Ok((draft, _)) => {
             let issued = invoices::issue_one(st, ctx, draft.id).await;
             if issued.is_err() {

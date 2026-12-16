@@ -269,10 +269,10 @@ single line sent is stored as the header: one-line purchases post and report exa
 - **Projects:** a line's project (else the document's) takes its net.
 - **Deductions:** a line may be negative (an advance invoiced earlier and deducted on the final bill), with VAT of
   the same sign; the document never goes below zero.
-- **Imports and reading documents:** rows of a purchase file with the same supplier, number and date become one
-  purchase with a line per row (`POST /import/expenses`, as other apps export bills; a row repeated as it was is
-  the document twice, which the duplicate rule flags), its accounts checked against the chart as in the form (a
-  restored backup too); the AI reader proposes lines when a document mixes treatments.
+- **Imports and reading documents:** rows with the same supplier, document kind, number and date become one
+  purchase with a line per row. The header details must agree across all lines. In `POST /import/expenses`
+  a repeated row prompts a duplicate warning. Both imports and restores check accounts against the chart.
+  The document reader proposes lines when a document mixes treatments.
   On an import, put supplier cost in `net_amount` and the Art. 35 VAT base in `import_value` for
   each line. Map `supplier_country`, `treatment` (`import_goods`), `customs`, `permit_no` and
   `supply_date` for the declaration. Give reverse-charge VAT in its own `vat_amount` column even

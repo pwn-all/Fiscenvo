@@ -905,6 +905,12 @@ Art. 62(1): it is numbered in the invoice series, prints as **Tax Invoice · Deb
 original invoice and the reason. Enter the date you identified the increase if earlier than issue.
 The increase goes in that period's VAT return.
 
+**Importing from Salesforce** in CRM may ask for your organisation's currency. Check it in
+Salesforce, choose it at **Match** and review the count of deals that will use it before importing.
+
+**From a won deal** in CRM, save any changes and open the deal again before creating a quote
+or draft invoice. Check the currency and the AED rate for one unit of that currency.
+
 ### 4.6 Payments
 
 Record payments received before supply as [advances](../SALES-ORDERS.md#deposits-tax-invoices-for-advances)
@@ -928,6 +934,10 @@ exchange rate provider for the day the money moved, falling back to the document
 If a day passes without an answer, an owner or admin can check the provider's dashboard and record the
 outcome with a note. Replacing a plugin link can leave the old one payable at the provider. Cancel it
 there too. The app keeps checking it for late payments until the provider confirms a final status.
+
+**Prepare bank response** uses the last settlement on the invoice. Choose a particular payment to
+explain that one instead. Check the balance and reference before sending the letter. It identifies
+credits, cheques awaiting clearance and reversals separately from cash receipts and refunds.
 
 **Card payments paid out later (Stripe, the till's card terminal).** An owner or admin adds a **Payment provider
 balance** account in **Bank → Add account**, chooses the provider, how its fees are taxed (reverse charge for Stripe,
@@ -1056,6 +1066,11 @@ Online orders carry the e-commerce flag. Shopify and WooCommerce bring in the UA
 available. If destination reporting applies and the emirate is missing (including Amazon orders), review the
 draft, enter **Delivery emirate** or a full delivery address, then issue. For marketplace settlements map the
 delivery emirate column. Each month’s sales and refunds are grouped by destination.
+
+If a sync stops after creating a draft, run it again with the same installation. Fiscenvo recognizes
+the order and refund IDs. Any outstanding review task is retried, even when the store has moved on
+to a new page of orders. Keep the installation and its order history when updating the package.
+
 WooCommerce: install the package, name your store's site in the permission dialog, then enter the store URL, a
 read-only REST API key and the customer to bill in the plugin's settings
 ([woocommerce.md](../plugins/woocommerce.md)).
@@ -1111,6 +1126,10 @@ balance). To credit such an invoice, release its retention first. Details:
 [SALES-ORDERS.md](../SALES-ORDERS.md#retention).
 
 ### 4.11 Custom fields and automation rules
+
+Practice templates add missing fields and keep the destination company's own definitions.
+If someone else changes this list while you edit it, reload **Settings → Customize** and
+apply your change to the new list.
 
 Owners and admins tailor records and routine follow-ups in **Settings → Customize** (details:
 [CUSTOMIZATION.md](../CUSTOMIZATION.md)).
@@ -1196,10 +1215,15 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   **Save to Files** keeps it as evidence. For more than 5,000 entries request shorter periods. The app refuses incomplete statements. **Close** stops new invoices from using the number. If the bank has yet to confirm closure, choose **Refresh**. Close test accounts before switching
   to a live bank. Disconnected test numbers stay off new invoices and statements. See
   [VIRTUAL-ACCOUNTS.md](../VIRTUAL-ACCOUNTS.md).
+- **Moving from another app** fixes one cut-over date for the company. Use the same source and
+  date on a retry. The opening is recorded once, even if it has no unpaid invoices or bills.
 - **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the
   cut-over**, bring in what was still open at your cut-over date from a spreadsheet, after posting the opening journal
   on that date (section 2 of [MIGRATION.md](../MIGRATION.md#open-items-from-a-spreadsheet)): they stay out of VAT
-  returns and e-invoicing and later payments clear them.
+  returns and e-invoicing and later payments clear them. For an imported purchase you can change the
+  notes or due date. Use an adjusting entry to correct its opening amount and reconcile it to the
+  original supplier statement. Map a credit flag such as **IsCredit** or the type of document.
+  **TRUE**, **Yes** and **1** mean credit. Check that the credit badge appears on those rows.
 
 ---
 
@@ -1216,6 +1240,12 @@ case due in 14 days, as
 does a wire from a business for a dealer, or a property deal's cash or virtual-asset part for a broker.
 Purchases are recorded the same way but never refused. Mark a case filed with an evidence note after you
 filed the report in goAML yourself: the app prepares a data pack and sends nothing.
+
+Under **Record retention**, leave the end date blank for an ongoing relationship. For a filed
+case, record when the relationship ended or the one-off transaction was completed. Record the
+latest account closure, completed inspection or investigation, or final judgment. Keep the case
+for at least five calendar years after the latest applicable date. Mark **Legal hold** while a
+matter is pending. Clear it only after confirming that the hold has been lifted.
 
 **Sanctions screening** (Settings → Compliance) checks customers and suppliers against a list your
 company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `dob` columns). Matching
@@ -1420,7 +1450,11 @@ For imported goods, map the supplier's net and the import VAT base separately. I
 customs treatment, permit, supply date and VAT. Enter zero explicitly if no reverse-charge tax is due.
 **Check**
 lists such rows under **Possible duplicates**, with the date of the purchase already recorded or the
-earlier line of the file, and only the rows you tick are imported.
+earlier line of the file, and only the rows you tick are imported. Bills, credit notes and debit
+notes have separate numbering. In a CSV map **Document type or credit flag** to the kind or a
+yes/no credit column. Enter amounts as positive values. Lines for the same document must agree
+on header details such as currency. The credit reduces input VAT when received (Decree-Law
+8 of 2017, Article 63(2)).
 
 **Someone else changed it.** If another user saved a change to the same expense after you opened it,
 your save is refused with "Someone else changed this purchase after you opened it". Close the expense,
@@ -2055,9 +2089,13 @@ filing before the period locks. When it reports the return rejected, reopen the 
   page and you get one reminder email.
 - A VAT or Excise return's audit file with its seal, its return files, the filled EmaraTax template (if one was made)
   and the audit trail are kept in **Files → Tax archive** (Tax → Archive lists them; owners and admins only, like the
-  audit trail). They cannot be deleted for 5 years. For a large audit trail, download the first CSV and all its
-  numbered parts. You can check the seal on each file separately. If you close more than five years at once,
-  the folder holds consecutive FTA Audit Files and their seals covering all the newly closed days.
+  audit trail). Look for the **Managed** label in Files. The archive keeps each file for at least five
+  years after the UAE calendar year of its latest version. You can extend that period in folder settings.
+  For a large audit trail, download the first CSV and all its numbered parts. You can check the seal on each
+  file separately. If you close more than five years at once, the folder holds consecutive FTA Audit Files and
+  their seals covering all the newly closed days. After an upgrade, check the access and retention of any older
+  unmarked archive in Files. Choose **Archive again** on a filed return to add a protected copy to the managed
+  archive.
 
 **Tax → FTA account** lists every filed return and disclosure with what it owes, your **credits** (a return
 with a negative payable, an overpayment, a credit from before Fiscenvo) and your **refund applications**. The FTA
@@ -2514,7 +2552,9 @@ shares, add the people who own it. The app works out the **beneficial owners**: 
 senior manager. Each save is a change on a date: the earlier register stays as history, an export
 **as of** a date shows the register then (PDF or Excel, in English or Arabic), and a task reminds you to
 file the change with the registrar within 15 days (not for DIFC, ADGM or other financial free zones, or a
-company wholly owned by government). Register rows cannot be deleted for five years.
+company wholly owned by government). Leave **Dissolution or liquidation date** blank while the
+company is active. The current register stays. Keep history for at least five calendar years after
+the company dissolves or is liquidated, and longer if the company policy requires it.
 
 Open **Owner details** for each individual, including those who own shares through another company. Enter their
 nationality, birth date and place, residence or notice address, and the country of issue and issue and expiry dates of
@@ -2895,11 +2935,19 @@ providers, mail server, bank feeds, phone, API tokens, webhooks, messenger bots,
 address), the members, public share and portal links, or the audit log, which stays on the server. Each
 backup is recorded in the audit log as `data.exported`.
 
+If a till is still issuing a sale or refund, finish that transaction on the till and start a
+fresh backup. The export stops while a register still has an unissued document.
+
 **CSV exports** (accountant and above): customers, invoices and expenses, readable in Excel.
+
+**Spreadsheet imports.** Check the preview before importing. A cell such as `1.2E+4` means
+12,000.00. Use one number per amount cell. Correct any `#VALUE!` entries in the source file
+and check the mapping again.
 
 ### 11.2 Restoring from a backup
 
 A backup is restored into a **new, empty company**, never over a company in use.
+Leave the main stock location unchanged and add no warehouses until the restore has finished.
 
 1. Create a new company (it gets its own recovery key: keep it safe, 2.7).
 2. In the new company open **Settings → Import / Export** and find **Restore a full backup** (owner).
@@ -2908,6 +2956,9 @@ A backup is restored into a **new, empty company**, never over a company in use.
    is missing, and that no file was changed or damaged (each file's SHA-256 and the manifest's signature).
    It then shows what the backup holds per module and what is not in it.
 5. Choose **Restore into this company**.
+
+Settings reloads when the restore completes. If another tab still has the old profile open,
+reload it before saving. An outdated profile cannot overwrite the restored one from Settings.
 
 The restored company has every record and file of the backup, with the same document numbers, frozen
 details and XML; the ledger and the VAT figures are the same as in the original. Numbering continues
@@ -2927,8 +2978,15 @@ earlier version**: customers, invoices and expenses are added, and records the c
 (an invoice with the same number, a draft with the same source ID, a customer with the same TRN or name,
 an expense with the same
 supplier, document number and date, or without a document number the same amounts and description) are
-skipped. Every expense of the file comes back as it was, two purchases with the same supplier and
-document number on different dates included; restoring the same file twice adds nothing. An issued invoice whose customer was deleted keeps the buyer printed on it.
+skipped. Two purchases with the same supplier and document number on different dates can both
+come back. Restoring the same file twice adds nothing. Expected purchases stay out of the books
+until confirmed. Use a full backup for a supplier write-off notice, an applied advance or credit, a set-off,
+a loan or a retention payment. The JSON merge reports these purchases as errors.
+An issued invoice whose customer was deleted keeps the buyer printed on it.
+If both documents have lost their customer link, they must have the same saved buyer ID and
+matching tax registration details to apply a credit.
+An online refund in progress against a credit note blocks the whole JSON merge. Resolve it at the
+source and export again, or use a full company backup so the refund still reserves the credit.
 Look in the trash for missing drafts. Check drafts from earlier imports by hand if they were restored before
 Fiscenvo kept the source ID. Nothing can be imported into a filed VAT period, payments included.
 
@@ -2977,7 +3035,8 @@ period, and compare the figures with what was filed.
 | Real estate records required for VAT | 15 years after the end of the Tax Period they relate to | Cabinet Decision No. 52 of 2017, Article 71(2) (as amended by Cabinet Decision No. 100 of 2024) |
 | Capital asset records (VAT) | At least 10 years | Federal Decree-Law No. 8 of 2017, Article 60(2) |
 | Corporate Tax records | 7 years following the end of the Tax Period they relate to | Federal Decree-Law No. 47 of 2022, Article 56(1) |
-| Register of partners or shareholders and beneficial owners | Kept up to date while the company exists, and at least 5 years from its dissolution or liquidation (the app refuses to delete a register row within 1,825 days of entering it, or a longer period an admin sets) | Cabinet Decision No. 109 of 2023, Articles 11(8) and 15(1) |
+| Register of partners or shareholders and beneficial owners | Keep the current register up to date. Keep history through the fifth anniversary of dissolution or liquidation or the longer period set by an admin. | Cabinet Decision No. 109 of 2023, Articles 11(8) and 15(1) |
+| AML cases and due diligence records | At least 5 years from the latest applicable event, including the end of the relationship, completion of a one-off transaction, account closure, completion of an inspection or investigation, or final judgment. Keep records longer if a hold applies. | Cabinet Resolution No. 134 of 2025, Article 25(1)–(2) |
 | Electronic invoices, electronic credit notes and associated data | The Tax Procedures Law period | Ministerial Decision No. 243 of 2025, Article 11 (as described in the MoF Electronic Invoicing Guidelines, section 5.4) |
 
 Longer periods apply in some cases (Cabinet Decision No. 74 of 2023, Article 3(2)):
@@ -3056,9 +3115,9 @@ expenses, employees, projects, deals and contracts, which show the file on that 
 - **Who sees a folder**: an owner or admin can limit a folder to members who reach one area (for example
   payroll) or to named members. Owners and admins always see every folder unless an area closes it to them.
 - **Keep files for**: an owner or admin sets 5, 7, 10 or 15 years (12.1). A file cannot be deleted, or
-  moved to a folder that keeps it for less time, until the end of the year it was added plus those years.
-  The law counts from the end of the tax period: if your financial year or a VAT quarter ends after
-  31 December, choose one more year. Only an owner can shorten the period.
+  moved to a folder that keeps it for less time, through the end of the UAE calendar year of its
+  newest version plus those years. A signed copy also counts. The law counts from the end of the tax
+  period. If your period ends later, choose a longer retention. Only an owner can shorten the period.
 - **Share by link**: with an expiry, an optional password and a download count; revoke it any time. Only
   members who can change the file or folder see and copy its links. Moving a file or folder to the trash
   revokes its links. A folder link leaves out files linked to an employee or an applicant: share those one by one.
@@ -3082,6 +3141,8 @@ expenses, employees, projects, deals and contracts, which show the file on that 
 - **Request a document**: ask a member, a customer or supplier, or anyone with an email address, to upload a
   document by a deadline. They get an upload link and a reminder two days before; the files arrive in the
   folder you chose. Requests addressed to you appear in the notification bell.
+  If a folder with restricted access or retention went to Trash before an upload appeared,
+  restore it to collect the file. The same applies to a file awaiting a signed copy.
 
 ---
 

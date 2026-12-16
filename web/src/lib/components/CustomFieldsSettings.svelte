@@ -2,11 +2,10 @@
 	// Settings → Customize → Custom fields (owners and admins; docs/CUSTOMIZATION.md): one card per record type
 	// with its fields, and a dialog to add or change one. Every save sends the whole list.
 	import { untrack } from 'svelte';
-	import { put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
-	import { LINKS, loadFields, labelOf, PRINTED, RECORDS, TYPES, type FieldDef, type RecordType } from '#lib/custom.ts';
+	import { LINKS, loadDefinitions, saveDefinitions, labelOf, PRINTED, RECORDS, TYPES, type FieldDef, type RecordType } from '#lib/custom.ts';
 	import SetupCard from './SetupCard.svelte';
 	import Modal from './Modal.svelte';
 	import Field from './Field.svelte';
@@ -15,16 +14,23 @@
 
 	let { cid }: { cid: string } = $props();
 	let fields = $state<FieldDef[] | null>(null);
+	let version = $state<string | null>(null);
 	let open = $state<Record<string, boolean>>(Object.fromEntries(RECORDS.map((r) => [r, false])));
 	let error = $state('');
 
 	$effect(() => {
 		const c = cid;
+		fields = null;
+		editing = false;
+		error = '';
 		untrack(async () => {
 			try {
-				fields = await loadFields(c, true);
+				const settings = await loadDefinitions(c, true);
+				if (c !== cid) return;
+				fields = settings.fields;
+				version = settings.updated_at;
 			} catch (e) {
-				error = errorText(e);
+				if (c === cid) error = errorText(e);
 			}
 		});
 	});
@@ -57,12 +63,14 @@
 	}
 
 	async function store(list: FieldDef[], at: number) {
+		const c = cid;
 		busy = true;
 		errs = {};
 		try {
-			const saved = await put<{ fields: FieldDef[] }>(`/api/companies/${cid}/custom-fields`, { fields: list });
+			const saved = await saveDefinitions(c, { fields: list, updated_at: version });
+			if (c !== cid) return;
 			fields = saved.fields;
-			await loadFields(cid, true);
+			version = saved.updated_at;
 			toast(t('cf.saved'));
 			editing = false;
 		} catch (e) {

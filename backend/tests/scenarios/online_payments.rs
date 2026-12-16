@@ -583,6 +583,13 @@ async fn stripe_disputes_follow_their_charges() {
             "status": "complete", "amount_total": 10_500, "currency": "aed", "payment_intent": intent,
             "created": at(&ago(12)) + n as i64 }));
     }
+    co.owner
+        .post(
+            &co.p("automation-rules"),
+            json!({"name":"Paid in full","object":"invoice","event":"paid",
+        "actions":[{"kind":"task","text":"Send receipt"}]}),
+        )
+        .await;
     assert_eq!(co.owner.post(&co.p("payments/sync"), json!({})).await["recorded"], 3);
     // The second invoice's extra payment is refunded as an overpayment.
     let inv = co.owner.get(&invoices[1]).await;
@@ -604,6 +611,20 @@ async fn stripe_disputes_follow_their_charges() {
     }
     assert_eq!(co.owner.post(&co.p("payments/balance-sync"), json!({})).await["disputes"], 2);
     assert_eq!(due(&mut co, &invoices[0]).await, Decimal::ZERO, "taken back and paid again");
+    // The first invoice was settled twice. The second had two receipts in one sync.
+    let mut settlements = Vec::new();
+    for path in &invoices {
+        settlements.push(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM automation_events WHERE record_id=$1::uuid AND event='paid'",
+            )
+            .bind(path.rsplit('/').next().unwrap())
+            .fetch_one(&co.db)
+            .await
+            .unwrap(),
+        );
+    }
+    assert_eq!(settlements, [2, 1]);
     let won = check_books(&mut co.owner, &base, &end, "dispute won", Expect::default()).await;
     assert_eq!((won.get("1100"), won.get("1011")), (before.get("1100"), before.get("1011")));
 

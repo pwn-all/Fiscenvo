@@ -13,7 +13,7 @@
 use base64::Engine;
 use fiscenvo_plugin_sdk::{self as fiscenvo, FnResult, Json, extism_pdk, plugin_fn};
 use fiscenvo_sales::{
-    Action, Book, Config, FollowUp, Live, MAX_WRITES, Order, Sale, Tally, aed, dubai_date, dubai_midnight, fils,
+    Action, Book, Config, FollowUp, Host, Live, MAX_WRITES, Order, Sale, Tally, aed, dubai_date, dubai_midnight, fils,
     hs_code,
 };
 use hmac::{Hmac, Mac};
@@ -295,44 +295,73 @@ fn run(book: &mut Book, t: &mut Tally) -> Result<(), String> {
         .and_then(|s| shop_host(&s))
         .ok_or("Set the shop domain (your-store.myshopify.com) in this plugin's settings")?;
     let customer = fiscenvo_sales::customer_id(&mut Live, &cfg.customer)?;
+    book.resume_reviews(&mut Live, &customer, t)?;
     let token = token(&shop)?;
-    let since = match book.cursor.as_str() {
-        Some(c) => c.to_string(),
-        None => dubai_midnight(&cfg.start).unwrap_or_default(),
+    pull(
+        &mut Live,
+        &mut |q: &str, after: Option<&str>| graphql(&shop, &token, &request(q, after)),
+        &cfg,
+        &customer,
+        book,
+        t,
+    )
+}
+
+/// Books the orders updated since the book's cursor, `PAGES` pages a run. The cursor is the last update
+/// handled, or, while a search is unfinished, its start and Shopify's page cursor: that orders equal update
+/// times too, so a bulk change of more orders than a run reads cannot stall the sync.
+fn pull(
+    host: &mut impl Host,
+    fetch: &mut impl FnMut(&str, Option<&str>) -> Result<Value, String>,
+    cfg: &Config,
+    customer: &str,
+    book: &mut Book,
+    t: &mut Tally,
+) -> Result<(), String> {
+    let (since, mut after) = match &book.cursor {
+        Value::String(c) => (c.clone(), None),
+        Value::Object(c) => {
+            (c["since"].as_str().unwrap_or_default().to_string(), c["after"].as_str().map(str::to_string))
+        }
+        _ => (dubai_midnight(&cfg.start).unwrap_or_default(), None),
     };
     let q = search(&since);
-    let mut after: Option<String> = None;
+    let mut last = since.clone();
     for _ in 0..PAGES {
-        let v = graphql(&shop, &token, &request(&q, after.as_deref()))?;
+        let v = fetch(&q, after.as_deref())?;
         let page = &v["data"]["orders"];
         for node in page["nodes"].as_array().into_iter().flatten() {
-            book.post(&mut Live, &cfg, &customer, &parse(node)?, t)?;
-            // Sorted by update time: the next run starts at the last order handled.
-            book.cursor = node["updatedAt"].clone();
+            book.post(host, cfg, customer, &parse(node)?, t)?;
+            last = node["updatedAt"].as_str().unwrap_or(&last).to_string();
             if t.writes >= MAX_WRITES {
+                // This page again next time: the orders already handled are skipped.
+                book.cursor = json!({ "since": since, "after": after });
                 return Ok(());
             }
         }
         if page["pageInfo"]["hasNextPage"] != true {
-            break;
+            // Sorted by update time: the next search starts at the last order handled.
+            book.cursor = json!(last);
+            return Ok(());
         }
         after = page["pageInfo"]["endCursor"].as_str().map(str::to_string);
+        book.cursor = json!({ "since": since, "after": after });
     }
     Ok(())
 }
 
-fn sync() -> String {
+fn sync() -> Result<String, String> {
     fiscenvo_sales::sync(run)
 }
 
 #[plugin_fn]
 pub fn action(Json(_input): Json<Value>) -> FnResult<Json<Value>> {
-    Ok(Json(json!({ "message": sync() })))
+    Ok(Json(json!({ "message": sync().unwrap_or_else(|status| status) })))
 }
 
 #[plugin_fn]
 pub fn on_schedule(Json(_input): Json<Value>) -> FnResult<()> {
-    sync();
+    sync().map_err(extism_pdk::Error::msg)?;
     Ok(())
 }
 
@@ -344,7 +373,8 @@ pub fn on_webhook(Json(input): Json<Value>) -> FnResult<()> {
         fiscenvo::log("warn", "rejected a webhook call with a missing or wrong Shopify signature");
         return Ok(());
     }
-    sync();
+    // A failed sync (the store unavailable) fails the job, so Fiscenvo runs it again later.
+    sync().map_err(extism_pdk::Error::msg)?;
     Ok(())
 }
 
@@ -491,6 +521,65 @@ mod tests {
         let mut usd = node();
         usd["currencyCode"] = json!("USD");
         assert!(parse(&usd).unwrap_err().contains("USD"));
+    }
+
+    /// Fiscenvo as the booking sees it: each draft totals what the buyer paid.
+    #[derive(Default)]
+    struct Fake {
+        stored: Value,
+        drafts: Vec<String>,
+    }
+
+    impl Host for Fake {
+        fn read(&mut self, _op: &str, _input: Value) -> fiscenvo::Result<Value> {
+            unreachable!("the customer is known")
+        }
+        fn write(&mut self, op: &str, input: Value) -> fiscenvo::Result<Value> {
+            assert_eq!(op, "create_invoice_draft");
+            self.drafts.push(input["external_id"].as_str().unwrap().to_string());
+            Ok(json!({ "created": { "id": format!("d-{}", self.drafts.len()), "total": "220.00" } }))
+        }
+        fn load(&mut self) -> fiscenvo::Result<Value> {
+            Ok(self.stored.clone())
+        }
+        fn save(&mut self, book: &Book) -> fiscenvo::Result<()> {
+            self.stored = json!(book);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_bulk_change_of_more_orders_than_a_run_reads_does_not_stall() {
+        // Every order updated in the same second, one more than a run reads.
+        let n = (PAGE * PAGES) as usize + 1;
+        let orders: Vec<Value> = (0..n)
+            .map(|i| {
+                let mut o = node();
+                o["legacyResourceId"] = json!(i.to_string());
+                o["refunds"] = json!([]);
+                o
+            })
+            .collect();
+        let mut fetch = |_: &str, after: Option<&str>| {
+            let from = after.map_or(0, |a| a.parse::<usize>().unwrap());
+            let to = (from + PAGE as usize).min(n);
+            let page = json!({ "nodes": orders[from..to], "pageInfo": { "hasNextPage": to < n, "endCursor": to.to_string() } });
+            Ok(json!({ "data": { "orders": page } }))
+        };
+        let cfg = Config {
+            customer: "x".into(),
+            start: "2026-12-01".into(),
+            hs_code: None,
+            vat_registered: true,
+            issue: false,
+        };
+        let (mut host, mut book) = (Fake::default(), Book::default());
+        for _ in 0..2 {
+            pull(&mut host, &mut fetch, &cfg, "c-1", &mut book, &mut Tally::default()).unwrap();
+        }
+        assert_eq!(host.drafts.len(), n, "each order booked once");
+        assert_eq!(host.drafts.last().unwrap(), &(n - 1).to_string());
+        assert_eq!(book.cursor, "2026-12-06T08:00:00Z", "the search finished: the next one starts at the last update");
     }
 
     #[test]

@@ -114,7 +114,18 @@ pub fn find(name: &str) -> Option<&'static Tool> {
 /// Each module's future is boxed: inline, debug builds keep a stack slot for every one of them, and every
 /// tool call (a messenger's included) would need that much stack.
 pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> AppResult<ToolOutput> {
-    if let Some(r) = Box::pin(agent::call(st, ctx, name, input)).await {
+    call_with_creation(st, ctx, name, input, None).await
+}
+
+/// Only the plugin host supplies a creation digest. Tool input cannot choose another install's identity.
+pub(crate) async fn call_with_creation(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    input: &Value,
+    creation: Option<&str>,
+) -> AppResult<ToolOutput> {
+    if let Some(r) = Box::pin(agent::call(st, ctx, name, input, creation)).await {
         return r;
     }
     if let Some(r) = Box::pin(ledger::call(st, ctx, name, input)).await {
@@ -162,7 +173,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
     if let Some(r) = Box::pin(budgets::call(st, ctx, name, input)).await {
         return r;
     }
-    if let Some(r) = Box::pin(crm::call(st, ctx, name, input)).await {
+    if let Some(r) = Box::pin(crm::call(st, ctx, name, input, creation)).await {
         return r;
     }
     if let Some(r) = Box::pin(contracts::call(st, ctx, name, input)).await {

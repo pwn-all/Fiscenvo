@@ -96,7 +96,7 @@ const createInvoice = {
         dynamic: 'customer_list.id.name',
         search: 'find_customer.id',
       },
-      { key: 'issue_date', label: 'Issue date', type: 'datetime', helpText: 'Defaults to today.' },
+      { key: 'issue_date', label: 'Issue date', type: 'datetime', helpText: 'Defaults to today in the UAE.' },
       { key: 'due_date', label: 'Due date', type: 'datetime' },
       { key: 'currency', label: 'Currency', default: 'AED' },
       { key: 'exchange_rate', label: 'Exchange rate to AED', helpText: 'Required when the currency is not AED.' },
@@ -137,7 +137,7 @@ const createInvoice = {
       return post(z, bundle, '/invoices', {
         kind: 'invoice',
         customer_id: d.customer_id,
-        issue_date: day(d.issue_date) || new Date().toISOString().slice(0, 10),
+        issue_date: day(d.issue_date || new Date()),
         due_date: day(d.due_date),
         currency: d.currency || 'AED',
         exchange_rate: money(d.exchange_rate),

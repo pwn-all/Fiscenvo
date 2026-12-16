@@ -16,12 +16,17 @@ messenger assistant cannot. (The CSV mapping in the same tab remains for spreads
 | Contacts | Customers (matched on TRN, then name; existing ones are reused). Suppliers stay as names on their bills. |
 | Items | Items (matched on name). Stock quantities are not moved. |
 | Invoices and credit notes **open** at the cut-over | Issued documents with their **original numbers**, lines, VAT categories and the customer snapshot. Whatever was already paid before the cut-over is carried as one prior payment, so the amount due matches the source **as of the cut-over** to the fils (Xero and QuickBooks report today's balance; what was paid or credited after the cut-over is added back). |
-| Bills and supplier credits **open** at the cut-over | Unpaid purchases (expenses) for the open amount, out of VAT scope. |
+| Bills and supplier credits **open** at the cut-over | Unpaid purchases (expenses) for the open amount, out of VAT scope. Bills keep the source due date for ageing and the cash forecast. |
 | Documents **settled** by the cut-over | A read-only, encrypted **archive** (Settings → Import / Export, search by number or name). Not in the books, not in VAT. |
 | Documents dated **after** the cut-over | Nothing; they are counted in the report. Keep using the old app until the cut-over, then switch. |
 
 Tax codes map to the UAE VAT categories S (standard 5%), Z (zero-rated), E (exempt) and O (out of
 scope). The wizard suggests a category from the code's name and rate; the user reviews it.
+
+Discounts on imported sales documents keep their sign. The lines including mapped VAT must add
+up to the source total and the balance cannot exceed it. Check the source and mapping if the
+preview blocks a mismatch. A document without lines carries the source total as a single line.
+The only prior payment recorded is the difference between the source total and the amount open.
 
 ### How imported documents behave
 
@@ -34,6 +39,13 @@ a document entered here, so it cannot be used to keep a document out of VAT.
   of a credit note Dr receivables / Cr bank, a bill paid Dr payables / Cr bank). A payment or paid
   date on or before the cut-over is refused (`before_cutover`), and the carried prior payment cannot
   be deleted (`409 opening_settlement`).
+- **Credit and advances.** Apply them strictly after the cut-over of both the bill and any
+  imported supplier credit. This includes credit applied by a payment batch. An application on the
+  cut-over date returns `422 date: before_cutover`.
+- **Corrections.** An imported purchase keeps its posted details even before any payment. You can
+  change notes and due dates and record payments. Deleting, reversing or changing its principal
+  would leave the opening journal out of step with payables. Reconcile any correction with the
+  source records and enter an adjustment in an open period.
 - **Bank.** Matching a bank line dated after the cut-over to an open imported bill sets its paid date
   (bank transfer), so the payment posts; undoing the match clears it again. The line must pay the
   whole bill in its currency; part payments of imported bills are not supported.
@@ -55,9 +67,14 @@ decides. "Check again" re-runs the dry run with the edited mapping. **Import** w
 database transaction, together with the move's "done" state; one import runs per company at a time
 (another gets `409 busy`), so concurrent requests cannot bring anything twice.
 
-Running the move again (a second pass after more documents were settled, or an interrupted first one)
-brings nothing twice: every imported record is remembered by its source id (`migration_records`),
-including the opening journal per cut-over date.
+The first opening fixes **one cut-over date per company**, including a move with a trial balance
+and no open documents. Repeat the move with the same source and date. The import remembers each
+source id in `migration_records` and skips the existing opening. A second trial balance from another
+connector or a different cut-over appears in `report.blocking` and cannot be applied (`409 cannot_import`).
+Spreadsheets share the date. If an old opening is wrong, reconcile the control accounts and correct
+the books in an open period. Re-importing does not replace an earlier opening or a filed return.
+Keep the source trial balance and supporting documents (Tax Procedures Executive Regulation,
+Cabinet Decision 74 of 2023, Article 2).
 
 ## Open items from a spreadsheet
 
@@ -66,6 +83,13 @@ cut-over** brings in the customers' invoices and credit notes, or the suppliers'
 the cut-over, from the old app's aged receivables or payables export (CSV or XLSX, mapped in the browser: number, date,
 due date, customer or supplier, TRN, currency, exchange rate, total, what is still open, a type column for credit
 notes). Step by step: what and when, the file, the columns, then a check before the import.
+
+Map a credit flag such as `IsCredit` or a document type. `TRUE`, `Yes`, `1`, `Credit Note`, `CN`,
+`Credit Memo` and `Return` all reduce the balance. `FALSE`, `No`, `0`, `Invoice`, `Bill` and a blank
+cell leave a positive amount as debt. A negative open amount also denotes a credit. The preview
+flags unrecognised values by line so you can correct the file or choose the right column.
+If you change the document type, cut-over date, file, date format or column mapping, run the
+check again. The confirmation applies to the rows and opening account in the latest check.
 
 They behave exactly as the documents a move brings over (above): issued with their numbers and `imported_cutover`,
 posting nothing (the opening journal holds them), out of VAT returns and e-invoicing; statements, ageing, reminders and
@@ -89,7 +113,9 @@ Safeguards, because such a document never reaches a VAT return:
 - Rows are checked one by one (`422 rows.N.field`: numbers up to 60 characters, positive amounts in fils up to
   1,000,000,000,000, what is open never above the total, a known currency with a rate for any but AED, a valid TRN).
 - **Reruns add nothing**: an invoice whose number this customer already brought in at this cut-over, or a bill of the
-  same supplier and number, is counted as `already`; an invoice number used by another document is refused
+  same supplier, kind and number, is counted as `already`. Repeating a new bill in the file gives
+  `422 rows.N.number: duplicate` even with two spellings of a supplier sharing a TRN or profile.
+  An invoice number used by another document is refused
   (`422 rows.N.number: taken`).
 - Audited (`opening_items.imported`: kind, cut-over and counts).
 
@@ -106,7 +132,10 @@ future. Enter everything up to that day in the old app first; after it, enter ne
 For **Zoho Books** the cut-over is always today: its lists report today's balances without settlement
 dates, so an earlier day cannot be reconstructed (`must_be_today`). Xero and QuickBooks can move as of
 an earlier day: payments, applied credits and allocations dated after it are added back to each open
-document's balance. Tally works from the vouchers in the export.
+document's balance. Xero [invoices](https://developer.xero.com/documentation/api/accounting/invoices)
+and [credits](https://developer.xero.com/documentation/api/accounting/creditnotes) must have
+`AUTHORISED` or `PAID` status. Documents awaiting approval (`SUBMITTED`) and unknown statuses
+are skipped. Tally works from the vouchers in the export.
 
 ## Security
 
@@ -194,13 +223,22 @@ by period and run the move once per file, which brings nothing twice).
 - Groups map to account types through Tally's primary groups; ledgers become accounts. Party ledgers
   under Sundry Debtors and Sundry Creditors become contacts, and their balances roll into receivables
   and payables.
-- Opening balances are the ledgers' opening balances plus every voucher up to the cut-over.
+- Opening balances are the ledgers' opening balances plus posted vouchers up to the cut-over.
+  Cancelled and [optional vouchers](https://help.tallysolutions.com/create-optional-voucher/)
+  do not affect balances, documents or settlements.
 - Sales and Credit Note vouchers become invoices and credit notes, Purchase and Debit Note vouchers
   bills and supplier credits.
-- Open amounts come from **bill-wise details** (New Ref against Agst Ref). Without them every document
+- Open amounts come from **bill-wise details** (New Ref against Agst Ref). When a purchase
+  [splits into several references](https://help.tallysolutions.com/credit-purchases/), the importer
+  nets each reference separately for that party and adds the remainders. Without them every document
   goes to the archive and the report warns that receivables come over as one balance.
 
 ## Limits
+
+- The importer reads up to 200 pages per list from Zoho Books or QuickBooks Online and 500 from
+  Xero. A list that continues beyond that limit or promises more data on an empty page fails
+  the move. No incomplete preview is available to import. Zoho supports both forms of
+  [page context](https://www.zoho.com/books/api/v3/invoices/).
 
 - The opening balances are taken in AED as the source's trial balance reports them. Foreign-currency
   documents keep their currency and the source's exchange rate; the receivables and payables checks

@@ -147,7 +147,18 @@ async fn received_and_issued_pdcs_through_their_life() {
         (Some("bounced"), Some("Insufficient funds (code 01)"))
     );
     assert_eq!(due(u, &base, &invoice).await, "26250.00");
+    let f = u.post(&p("justification"), json!({"invoice_id":invoice})).await;
+    let en = f["letter_en"].as_str().unwrap();
+    assert!(en.contains("cheque reversal") && !en.contains("received") && !en.contains("AED -"), "{en}");
+    assert_eq!(f["invoices"][0]["due"], "26250.00");
     let inv = u.get(&p(&format!("invoices/{invoice}"))).await;
+    let first = inv["payments"].as_array().unwrap().iter().find(|p| p["cheque"] == ids[0]).unwrap();
+    let f = u.post(&p("justification"), json!({"invoice_id":invoice, "payment_id":first["id"]})).await;
+    assert_eq!(f["payment"]["date"], "2026-07-02");
+    assert_eq!(f["payment"]["direction"], "in");
+    let held = inv["payments"].as_array().unwrap().iter().find(|p| p["cheque"] == ids[3]).unwrap();
+    let f = u.post(&p("justification"), json!({"invoice_id":invoice, "payment_id":held["id"]})).await;
+    assert_eq!(f["payment"]["direction"], "cheque");
     let returned: Vec<&Value> =
         inv["payments"].as_array().unwrap().iter().filter(|p| p["amount"] == "-26250.00").collect();
     assert_eq!(returned.len(), 1, "the return is its own entry, the receipt stays: {inv}");
@@ -292,10 +303,26 @@ async fn a_cheque_cleared_by_hand_still_bounces() {
     let base = co.base.clone();
     let p = |t: &str| format!("{base}/{t}");
     let u = &mut co.owner;
+    u.post(
+        &p("automation-rules"),
+        json!({"name":"Paid in full","object":"invoice","event":"paid",
+        "actions":[{"kind":"task","text":"Send receipt"}]}),
+    )
+    .await;
+    let settled = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM automation_events WHERE object='invoice' AND event='paid' AND record_id=$1::uuid",
+        )
+        .bind(&invoice)
+        .fetch_one(&co.db)
+        .await
+        .unwrap()
+    };
     let cheque = json!({ "direction": "in", "number": "000301", "bank": "RAKBANK", "contact_id": customer,
                          "amount": "105000", "date": "2026-06-05", "cheque_date": "2026-07-01", "links": [{ "id": invoice }] });
     let c = id(&u.post(&p("cheques"), cheque).await);
     u.post(&p(&format!("cheques/{c}/clear")), json!({ "date": "2026-07-02", "account_id": account })).await;
+    assert_eq!(settled().await, 1, "taking the cheque pays the invoice once, clearing does not pay it again");
     let t = tb(u, &base, "2026-07-31").await;
     assert_eq!((t.get("1010"), t.get("1120")), (dec("105000"), dec("0")));
     assert_eq!(tb_basis(u, &base, "2026-07-31", "cash").await.get("4000"), dec("-100000"));
@@ -316,6 +343,7 @@ async fn a_cheque_cleared_by_hand_still_bounces() {
     let r = json!({ "number": "000302", "cheque_date": "2026-08-01", "date": "2026-07-07" });
     let r = id(&u.post(&p(&format!("cheques/{c}/replace")), r).await);
     u.post(&p(&format!("cheques/{r}/clear")), json!({ "date": "2026-08-02", "account_id": account })).await;
+    assert_eq!(settled().await, 2, "replacement after the bounce settles the invoice again");
     u.put(&p("ledger/settings"), json!({ "books_closed_until": "2026-08-31" })).await;
     let err = u
         .fails(StatusCode::CONFLICT, "POST", &p(&format!("cheques/{r}/bounce")), Some(json!({ "date": "2026-09-03" })))
@@ -1014,7 +1042,11 @@ async fn cheque_books_skip_voided_leaves_and_run_out() {
     assert_eq!((voided["next"].as_str(), voided["left"].as_u64()), (Some("000100"), Some(2)), "{voided}");
     let issue = json!({ "direction": "out", "party": "Delta Supplies", "amount": "500", "date": "2026-06-05",
                         "cheque_date": "2026-07-01", "account_id": account, "book_id": book });
-    let numbers = [u.post(&p("cheques"), issue.clone()).await, u.post(&p("cheques"), issue.clone()).await];
+    let first = u.post(&p("cheques"), issue.clone()).await;
+    // The book shows the leaf the next cheque takes, past the voided one.
+    let listed = u.get(&p("bank/cheque-books")).await;
+    assert_eq!((listed["items"][0]["next"].as_str(), listed["items"][0]["left"].as_u64()), (Some("000102"), Some(1)));
+    let numbers = [first, u.post(&p("cheques"), issue.clone()).await];
     assert_eq!(numbers.map(|c| c["number"].as_str().unwrap().to_string()), ["000100", "000102"]);
     let err = u.fails(StatusCode::CONFLICT, "POST", &p("cheques"), Some(issue)).await;
     assert_eq!(err["error"], "book_used_up");

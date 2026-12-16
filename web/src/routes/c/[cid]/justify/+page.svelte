@@ -30,6 +30,17 @@
 	let previewOpen = $state(false);
 	let aiReady = $state(false);
 
+	function entryLabel(p: Facts['payment']) {
+		if (!p.recorded) return t('tot.due');
+		switch (p.direction) {
+			case 'credit': return t('cr.applied_entry');
+			case 'cheque': return t('chq.cheque');
+			case 'cheque_return': return t('chq.returned_entry');
+			case 'reversal': return t('lg.reversal');
+			default: return tc('jf.direction', p.direction);
+		}
+	}
+
 	async function load(keepLetters = false) {
 		error = '';
 		try {
@@ -134,11 +145,13 @@
 	{:else}
 		<div class="grid c2">
 			<section class="card stack tight">
-				<span class="section-title">{t('jf.payment')} · {tc('jf.direction', facts.payment.direction)}</span>
+				<span class="section-title">{t('jf.payment')} · {entryLabel(facts.payment)}</span>
 				<p class="amount num">{money(facts.payment.amount, facts.payment.currency)}</p>
-				<p class="small muted">
-					{facts.payment.date ? date(facts.payment.date) : t('jf.no_date')}{#if facts.payment.reference} · {t('jf.reference')} <span class="mono">{facts.payment.reference}</span>{/if}
-				</p>
+				{#if facts.payment.date}
+					<p class="small muted">
+						{date(facts.payment.date)}{#if facts.payment.reference} · {t('jf.reference')} <span class="mono">{facts.payment.reference}</span>{/if}
+					</p>
+				{/if}
 				{#if facts.payment.payer}<p class="small">{t('jf.payer')}: {facts.payment.payer}</p>{/if}
 				{#if facts.payment.description}<p class="small muted desc">{facts.payment.description}</p>{/if}
 			</section>

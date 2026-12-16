@@ -498,8 +498,26 @@ async fn read_with_ai(
     let prompt = Part::Text("Extract the contract's key terms.".into());
     let raw =
         ai::json_call(&st, &ctx, &settings, "contract_read", READ_SYSTEM, vec![part, prompt], read_schema()).await?;
+    // The provider may take minutes. Lock only now and merge into the latest terms, leaving
+    // the expiry, notice and reminder columns entirely under the control of the editor.
+    let mut tx = ctx.begin(&st.db).await?;
+    let data: Vec<u8> = sqlx::query_scalar(
+        "SELECT data FROM contracts WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    c.data = open_doc(&ctx.dek, "contracts", id, &data)?;
     c.data.suggestion = Some(sanitize(&raw));
-    save(&st, &ctx, &c).await?;
+    sqlx::query("UPDATE contracts SET data = $3, updated_at = clock_timestamp() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "contracts", id, &c.data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "contract.read_by_ai", json!({ "contract_id": id })).await;
     Ok(Json(out(&c, &names(&st, &ctx).await?, invoices::today())))
 }
@@ -627,9 +645,8 @@ pub async fn facts(st: &AppState, ctx: &CompanyCtx, req: &JustifyIn) -> AppResul
     for (id, payment) in &links {
         let s = invoices::load(st, ctx, *id).await?;
         if pay.get("date").is_none() {
-            // No bank line: the chosen payment, else the latest one.
-            let p =
-                s.doc.payments.iter().filter(|p| p.applied_with.is_none()).rfind(|p| payment.is_none_or(|x| p.id == x));
+            // The latest entry may be clearing or a reversal, even if an earlier receipt exists.
+            let p = s.doc.payments.iter().rfind(|p| payment.is_none_or(|x| p.id == x));
             if payment.is_some() && p.is_none() {
                 return Err(AppError::field("payment_id", "invalid"));
             }
@@ -637,13 +654,27 @@ pub async fn facts(st: &AppState, ctx: &CompanyCtx, req: &JustifyIn) -> AppResul
             let direction = if s.kind == "credit_note" { "out" } else { "in" };
             pay = match p {
                 Some(p) => {
-                    json!({ "date": p.date, "amount": p.amount, "currency": s.doc.input.currency, "reference": p.reference,
+                    let (direction, date) = if p.applied_with.is_some() {
+                        ("credit", &p.date)
+                    } else if p.amount < Decimal::ZERO {
+                        (if p.cheque.is_some() { "cheque_return" } else { "reversal" }, &p.date)
+                    } else if p.cheque.is_some() {
+                        p.deposit.as_ref().map_or(("cheque", &p.date), |d| (direction, &d.date))
+                    } else {
+                        (direction, &p.date)
+                    };
+                    json!({ "date": date, "amount": p.amount.abs(), "currency": s.doc.input.currency, "reference": p.reference,
                                    "payer": null, "description": null, "direction": direction, "recorded": true })
                 }
-                None => json!({ "date": null, "amount": s.doc.totals().tax_inclusive, "currency": s.doc.input.currency,
+                None => json!({ "date": null, "amount": s.doc.totals().due, "currency": s.doc.input.currency,
                                 "reference": null, "payer": null, "description": null, "direction": direction,
                                 "recorded": false }),
             };
+        } else if pay["direction"] == "out"
+            && s.doc.payments.iter().any(|p| Some(p.id) == *payment && p.amount < Decimal::ZERO)
+        {
+            // A chargeback matched on a statement reverses a receipt, without issuing a refund.
+            pay["direction"] = json!("reversal");
         }
         invs.push(s);
     }
@@ -684,8 +715,9 @@ pub async fn facts(st: &AppState, ctx: &CompanyCtx, req: &JustifyIn) -> AppResul
     let inv_json: Vec<Value> = invs
         .iter()
         .map(|s| {
+            let totals = s.doc.totals();
             json!({ "id": s.id, "number": s.number, "kind": s.kind, "issue_date": s.doc.input.issue_date,
-                         "total": s.doc.totals().tax_inclusive, "currency": s.doc.input.currency, "status": s.status })
+                         "total": totals.tax_inclusive, "due": totals.due, "currency": s.doc.input.currency, "status": s.status })
         })
         .collect();
     let con_json: Vec<Value> = chosen
@@ -705,12 +737,9 @@ pub async fn facts(st: &AppState, ctx: &CompanyCtx, req: &JustifyIn) -> AppResul
 fn letter(f: &Value) -> (String, String) {
     let s = |v: &Value| v.as_str().map(str::to_string).filter(|x| !x.is_empty());
     let p = &f["payment"];
-    let amount = p["amount"]
-        .as_str()
-        .map(str::to_string)
-        .or_else(|| p["amount"].as_f64().map(|x| x.to_string()))
-        .unwrap_or_default();
-    let amount = money(amount.parse().unwrap_or_default(), p["currency"].as_str().unwrap_or("AED"));
+    let currency = p["currency"].as_str().unwrap_or("AED");
+    let value = |v: &Value| v.as_str().and_then(|x| x.parse::<Decimal>().ok()).unwrap_or_default();
+    let amount = money(value(&p["amount"]), currency);
     let date = s(&p["date"]).unwrap_or_else(|| "[date]".into());
     let reference = s(&p["reference"]).map(|r| format!(" (reference {r})")).unwrap_or_default();
     let reference_ar = s(&p["reference"]).map(|r| format!(" (المرجع {r})")).unwrap_or_default();
@@ -821,16 +850,52 @@ fn letter(f: &Value) -> (String, String) {
     } else {
         ("our customer", "عميل لدينا")
     };
+    let entry = match p["direction"].as_str() {
+        Some("credit") => Some(("credit applied", "تطبيق رصيد دائن")),
+        Some("cheque") => Some(("cheque recorded", "تسجيل شيك")),
+        Some("cheque_return") => Some(("cheque reversal", "عكس قيد شيك")),
+        Some("reversal") => Some(("payment reversal", "عكس قيد دفعة")),
+        _ => None,
+    };
+    let (subject_en, subject_ar, body_en, body_ar) = if let Some((en, ar)) = entry {
+        let balance = money(value(&f["invoices"][0]["due"]), currency);
+        (
+            format!("Settlement record for {amount}"),
+            format!("قيد تسوية بقيمة {amount}"),
+            format!(
+                "Our records show a {en} for {amount} on {date}{reference} against {invoices_en}{under_en}. The current balance is {balance}."
+            ),
+            format!(
+                "تُظهر سجلاتنا {ar} بقيمة {amount} بتاريخ {date}{reference_ar} مقابل {invoices_ar}{under_ar}. الرصيد الحالي {balance}."
+            ),
+        )
+    } else if !recorded && value(&p["amount"]).is_zero() {
+        (
+            "No balance due".into(),
+            "لا يوجد رصيد مستحق".into(),
+            format!("There is no balance due on {invoices_en}{under_en}."),
+            format!("لا يوجد رصيد مستحق على {invoices_ar}{under_ar}."),
+        )
+    } else {
+        (
+            format!("Payment of {amount}{when_en}"),
+            format!("دفعة بقيمة {amount}{when_ar}"),
+            format!(
+                "We confirm that the payment of {amount}{when_en}{with_en} is {purpose_en} {invoices_en}{under_en}."
+            ),
+            format!("نؤكد أن الدفعة البالغة {amount}{when_ar}{with_ar} هي {purpose_ar} {invoices_ar}{under_ar}."),
+        )
+    };
     let en = format!(
-        "To the Compliance Department\nDate: {today}\nSubject: Payment of {amount}{when_en}\n\nDear Sir or Madam,\n\n\
-         We confirm that the payment of {amount}{when_en}{with_en} is {purpose_en} {invoices_en}{under_en}.\n\n\
+        "To the Compliance Department\nDate: {today}\nSubject: {subject_en}\n\nDear Sir or Madam,\n\n\
+         {body_en}\n\n\
          {party}{ids} is {role_en}.\n\n{enclosed_en}\n\nYours faithfully,\n{company}{company_trn}",
         today = invoices::today(),
         ids = if ids_en.is_empty() { String::new() } else { format!(" ({ids_en})") },
     );
     let ar = format!(
-        "إلى إدارة الامتثال\nالتاريخ: {today}\nالموضوع: دفعة بقيمة {amount}{when_ar}\n\nالسادة المحترمون،\n\n\
-         نؤكد أن الدفعة البالغة {amount}{when_ar}{with_ar} هي {purpose_ar} {invoices_ar}{under_ar}.\n\n\
+        "إلى إدارة الامتثال\nالتاريخ: {today}\nالموضوع: {subject_ar}\n\nالسادة المحترمون،\n\n\
+         {body_ar}\n\n\
          {party}{ids} {role_ar}.\n\n{enclosed_ar}\n\nوتفضلوا بقبول فائق الاحترام،\n{company}{company_trn}",
         today = invoices::today(),
         ids = if ids_ar.is_empty() { String::new() } else { format!(" ({ids_ar})") },
@@ -929,7 +994,7 @@ async fn bundle_pdf(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     let (letter_en, letter_ar) = letters(&f, &req);
     let files = originals(&st, &ctx, &f).await?;
     let cover = Cover {
-        title: "Payment confirmation / تأكيد الدفعة".into(),
+        title: "Settlement details / تفاصيل التسوية".into(),
         letter_en,
         letter_ar,
         enclosures: files.iter().map(|(n, ..)| n.clone()).collect(),

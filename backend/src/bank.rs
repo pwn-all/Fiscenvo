@@ -1126,6 +1126,9 @@ async fn match_chargeback(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Accou
         }];
         save_line(&mut tx, ctx, t, "unmatched").await?;
         tx.commit().await?;
+        if amount > Decimal::ZERO {
+            invoices::emit_payments(st, ctx, &s, &[pid], false).await;
+        }
         invoices::touch_portals(st, ctx, &[&mut s]).await;
         ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "links": 1, "by": "dispute" })).await;
         Ok(true)
@@ -4083,6 +4086,17 @@ fn payment_reference(t: &Tx) -> String {
     format!("{bank} · {}", t.id).trim_start_matches(" · ").to_string()
 }
 
+/// A bare line id is translated by the backup's ordinary id remap. A bank reference
+/// can itself contain a middle dot, so only consider the final segment.
+pub(crate) fn remap_payment_reference(reference: &mut String, mapped: impl FnOnce(Uuid) -> Option<Uuid>) {
+    if let Some((bank, old)) = reference.rsplit_once(" · ")
+        && let Ok(old) = old.parse::<Uuid>()
+        && let Some(new) = mapped(old)
+    {
+        *reference = format!("{bank} · {new}");
+    }
+}
+
 fn recorded_by(p: &invoices::Payment, line: Uuid) -> bool {
     p.reference.as_deref().is_some_and(|r| r.ends_with(&line.to_string()))
 }
@@ -5247,7 +5261,7 @@ async fn issue_for_line(
         saved
     } else {
         // Persist the association before numbering. A retry after interruption resumes this draft or its issued sale.
-        let (draft, _, mut tx) = invoices::insert_draft_tx(st, ctx, input, false).await?;
+        let (draft, _, mut tx) = invoices::insert_draft_tx(st, ctx, input, false, None).await?;
         t.data.created_invoice = Some(draft.id);
         save_line(&mut tx, ctx, &mut t, "unmatched").await?;
         tx.commit().await?;
