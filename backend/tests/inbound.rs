@@ -614,6 +614,40 @@ async fn received_from_the_provider_and_checked_before_booking() {
         (done["expense"]["currency"].as_str(), done["expense"]["exchange_rate"].as_str()),
         (Some("USD"), Some("3.6725"))
     );
+
+    // Rounding each line separately produces 3.68 VAT and 77.14 payable. Reconcile both AED totals.
+    let pair = [("Nickel", "10", "S"), ("Zinc", "10", "S")];
+    let usd = sale(&mut ceo, &seller, ours, "2027-01-27", "USD", &pair).await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": usd }))).await;
+    let done =
+        ceo.ok("POST", &format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap()), Some(json!({}))).await;
+    let totals = &done["expense"]["totals"];
+    assert_eq!(totals["vat_aed"], "3.67");
+    assert_eq!(totals["recoverable_vat_aed"], "3.67");
+    assert_eq!(totals["net_aed"], "73.45");
+    assert_eq!(totals["total_aed"], "77.12");
+    let stored = ceo.ok("GET", &format!("{buyer}/expenses/{}", done["expense"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(stored["totals"], *totals);
+    let single = sale(&mut ceo, &seller, ours, "2027-01-27", "USD", &pair[..1]).await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":single}))).await;
+    let done =
+        ceo.ok("POST", &format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap()), Some(json!({}))).await;
+    assert_eq!(done["expense"]["totals"]["total_aed"], "38.56");
+    assert_eq!(done["expense"]["totals"]["recoverable_vat_aed"], "1.84");
+    for (from, to) in [
+        (">3.67</cbc:TaxAmount>", ">3.68</cbc:TaxAmount>"),
+        (">77.12</cbc:DocumentDescription>", ">77.14</cbc:DocumentDescription>"),
+        ("aedtotal-incl-vat", "other"),
+    ] {
+        let usd = sale(&mut ceo, &seller, ours, "2027-01-28", "USD", &pair).await;
+        let xml = usd.replacen(from, to, 1);
+        assert_ne!(xml, usd);
+        let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": xml }))).await;
+        let path = format!("{buyer}/inbound/{}", up["id"].as_str().unwrap());
+        assert_eq!(ceo.ok("GET", &path, None).await["totals_match"], false);
+        let (status, err) = ceo.call("POST", &format!("{path}/convert"), Some(json!({}))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("totals_mismatch")));
+    }
 }
 
 #[tokio::test]

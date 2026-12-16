@@ -109,7 +109,12 @@ Transmission](E-INVOICING.md#transmission)).
 - **Choices.** A VAT treatment or category given for the conversion applies to every line (*As on the
   document*: line by line); entertainment and vehicles default to 0% recoverable VAT.
 - **Amounts.** The supplier, TRN, country, number, date and currency are taken from the document; the header
-  holds the lines' totals.
+  holds the lines' totals. The preview shows unit prices to four decimal places. For foreign-currency
+  PINT AE documents it also shows the supplier's AED tax and gross totals alongside the invoice currency.
+  Both are checked against the exchange rate (IBR-175-AE, VAT in IBT-111 and gross in BTAE-20).
+  Missing or inconsistent totals need a reason before
+  booking. Conversion rounds the running gross and supplier VAT so the last fils is included once across the
+  purchase, VAT return and audit file. Earlier purchases keep the amounts already booked.
 - **Category.** Suggested per line from keywords in its description (rent, utilities, software,
   professional fees, and so on). It falls back to `other`.
 - **Received date.** The day the document reached the company (its `received_at`, in UAE time) is the

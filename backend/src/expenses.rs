@@ -521,6 +521,13 @@ pub struct ExpenseData {
     /// printed (B087, `vouchers.rs`); set by the server only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voucher: Option<String>,
+    /// Purchases converted from foreign-currency invoices round supplier VAT and gross once per
+    /// document (PINT AE IBT-111 and BTAE-20). Older purchases retain their line-by-line amounts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) document_fx: bool,
+    /// Supplier gross and VAT preceding this line in document currency, set only by `split`.
+    #[serde(skip)]
+    pub(crate) fx_before: (Decimal, Decimal),
     /// A line as `parts` splits a document: the document's cash limit is in its recoverable share already.
     #[serde(skip)]
     pub(crate) part: bool,
@@ -586,6 +593,8 @@ impl Default for ExpenseData {
             bad_debt_notice: None,
             late_recovery: None,
             voucher: None,
+            document_fx: false,
+            fx_before: Default::default(),
             part: false,
         }
     }
@@ -635,12 +644,32 @@ impl ExpenseData {
         parts
     }
 
+    fn supplier_tax(&self) -> Decimal {
+        if self.self_assessed() || !self.claims_vat() { Decimal::ZERO } else { self.vat_amount }
+    }
+
+    /// The difference of rounded running totals assigns each residual fils once. Recipient VAT
+    /// never enters the supplier's totals and stays with its own line.
+    fn amounts_aed(&self) -> (Decimal, Decimal) {
+        let fx = self.fx();
+        if !self.document_fx {
+            return (round2(self.net_amount * fx), round2(self.vat_amount * fx));
+        }
+        let delta = |prior: Decimal, value: Decimal| round2((prior + value) * fx) - round2(prior * fx);
+        let supplier_tax = self.supplier_tax();
+        let gross = delta(self.fx_before.0, self.net_amount + supplier_tax);
+        let tax = delta(self.fx_before.1, supplier_tax);
+        let vat = if self.self_assessed() { round2(self.vat_amount * fx) } else { tax };
+        (gross - tax, vat)
+    }
+
     /// `parts` before the cash limit.
     fn split(&self) -> Vec<ExpenseData> {
         if self.lines.is_empty() {
             return vec![ExpenseData { part: true, ..self.clone() }];
         }
         let head = ExpenseData { lines: Vec::new(), payments: None, part: true, ..self.clone() };
+        let mut before = (Decimal::ZERO, Decimal::ZERO);
         self.lines
             .iter()
             .map(|l| ExpenseData {
@@ -659,6 +688,15 @@ impl ExpenseData {
                 dims: if l.dims.is_empty() { self.dims.clone() } else { l.dims.clone() },
                 ..head.clone()
             })
+            .map(|mut line| {
+                if self.document_fx {
+                    line.fx_before = before;
+                    let tax = line.supplier_tax();
+                    before.0 += line.net_amount + tax;
+                    before.1 += tax;
+                }
+                line
+            })
             .collect()
     }
 
@@ -671,7 +709,7 @@ impl ExpenseData {
         let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         let percent = if self.cash_blocked() { Decimal::ZERO } else { self.recoverable_percent };
         if self.claims_vat() {
-            round2(sign * round2(self.vat_amount * self.fx()) * percent / Decimal::ONE_HUNDRED)
+            round2(sign * self.amounts_aed().1 * percent / Decimal::ONE_HUNDRED)
         } else {
             round2(Decimal::ZERO)
         }
@@ -698,6 +736,9 @@ impl ExpenseData {
 
     /// The VAT-exclusive value of the document in AED (Decree-Law Art. 34(1): the consideration less the tax).
     fn value_aed(&self) -> Decimal {
+        if self.document_fx {
+            return self.split().iter().map(|p| p.amounts_aed().0).sum();
+        }
         let fx = self.fx();
         if self.lines.is_empty() {
             round2(self.net_amount * fx)
@@ -807,8 +848,8 @@ impl ExpenseData {
             });
         }
         let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-        let net_aed = sign * round2(self.net_amount * self.fx());
-        let vat_aed = sign * round2(self.vat_amount * self.fx());
+        let (net, vat) = self.amounts_aed();
+        let (net_aed, vat_aed) = (sign * net, sign * vat);
         let claimable = self.claimable_vat_aed();
         let (recoverable_vat_aed, residual_vat_aed) = match self.attribution.as_str() {
             "exempt" => (round2(Decimal::ZERO), round2(Decimal::ZERO)),
@@ -828,7 +869,7 @@ impl ExpenseData {
         self.split()
             .iter()
             .map(|p| {
-                let vat = if p.self_assessed() || !p.claims_vat() { Decimal::ZERO } else { p.vat_amount };
+                let vat = p.supplier_tax();
                 if p.customs_release { vat } else { p.net_amount + vat }
             })
             .sum()
@@ -1991,6 +2032,7 @@ async fn paid_from_float(
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<ExpenseIn>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
+    data.document_fx = false;
     data.normalize();
     let float = data.paid_account.take();
     data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
@@ -2068,6 +2110,7 @@ pub async fn update(
     // supplier's bad-debt notice.
     (data.payments, data.bad_debt_notice) = (e.data.payments.clone(), e.data.bad_debt_notice.clone());
     data.late_recovery = e.data.late_recovery.clone();
+    data.document_fx = e.data.document_fx;
     if e.imported.is_some() {
         data.paid_at = e.data.paid_at.clone();
     }

@@ -42,6 +42,7 @@ export type InboundParsed = {
 	tax: string;
 	tax_aed?: string;
 	tax_inclusive: string;
+	tax_inclusive_aed?: string;
 	prepaid: string;
 	payable: string;
 	checks: string[];

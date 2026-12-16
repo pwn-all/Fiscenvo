@@ -144,6 +144,9 @@ pub struct Parsed {
     pub tax: Decimal,
     /// VAT in AED for foreign-currency invoices (PINT AE requires it).
     pub tax_aed: Option<Decimal>,
+    /// BTAE-20, before payment rounding and prepayments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tax_inclusive_aed: Option<Decimal>,
     pub tax_inclusive: Decimal,
     pub prepaid: Decimal,
     /// What the supplier rounded the amount payable by (IBT-114, `PayableRoundingAmount`; MoF e-invoicing guidelines
@@ -314,6 +317,9 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
             tax_aed = amount(total);
         }
     }
+    let tax_inclusive_aed = els(root, CAC, "AdditionalDocumentReference")
+        .find(|n| text(at(*n, "cbc:DocumentTypeCode")).as_deref() == Some("aedtotal-incl-vat"))
+        .and_then(|n| amount(at(n, "cbc:DocumentDescription")));
     let allowance_charges: Vec<DocCharge> = els(root, CAC, "AllowanceCharge")
         .map(|a| DocCharge {
             charge: text(at(a, "cbc:ChargeIndicator")).is_some_and(|c| c.eq_ignore_ascii_case("true")),
@@ -397,6 +403,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
         tax_exclusive,
         tax,
         tax_aed,
+        tax_inclusive_aed,
         tax_inclusive,
         prepaid,
         rounding,
@@ -786,6 +793,7 @@ pub fn expense_from(
         category,
         currency: p.currency.clone(),
         exchange_rate: if p.currency == "AED" { None } else { exchange_rate.or(p.exchange_rate) },
+        document_fx: p.currency != "AED",
         net_amount: round2(p.tax_exclusive),
         vat_amount: round2(p.tax),
         treatment,
@@ -814,7 +822,18 @@ pub fn expense_from(
 pub(crate) fn reconcile(p: &Parsed, data: &ExpenseData) -> AppResult<()> {
     // Recipient VAT on a reverse charge is not part of the supplier's gross; the payable's rounding is a line of it.
     let rounding = round2(p.rounding);
-    if data.net_amount != round2(p.tax_exclusive) + rounding || data.gross() != round2(p.tax_inclusive) + rounding {
+    // PINT AE IBR-175-AE requires both IBT-111 and BTAE-20. Other UBL profiles can omit them.
+    let matches_aed = |stated: Option<Decimal>, amount: Decimal| {
+        stated.map_or_else(
+            || !p.profile.as_deref().is_some_and(|c| c.contains("@ae-1")),
+            |aed| amount.checked_mul(data.fx()).map(round2) == Some(aed),
+        )
+    };
+    if data.net_amount != round2(p.tax_exclusive) + rounding
+        || data.gross() != round2(p.tax_inclusive) + rounding
+        || (p.currency != "AED"
+            && (!matches_aed(p.tax_aed, p.tax) || !matches_aed(p.tax_inclusive_aed, p.tax_inclusive)))
+    {
         return Err(AppError::conflict(
             "totals_mismatch",
             "The purchase lines do not match the supplier's totals. Check the treatment or record the purchase manually.",
@@ -870,6 +889,7 @@ impl InboundDoc {
         let later = |p: &Parsed| {
             (p.lines.iter().all(|l| l.rc_goods_type.is_none()) && self.xml.contains("NatureCode"))
                 || (p.rounding.is_zero() && self.xml.contains("PayableRoundingAmount"))
+                || (p.tax_inclusive_aed.is_none() && self.xml.contains("aedtotal-incl-vat"))
                 // Read before every item classification was: its code may sit in a later one.
                 || p.lines.iter().any(|l| {
                     (l.item_type.is_none() && self.xml.contains("CommodityCode"))

@@ -337,6 +337,7 @@
 					<dt>{t('inb.vat')}</dt><dd class="num">{money(p.tax, p.currency)}</dd>
 					{#if p.tax_aed && p.currency !== 'AED'}<dt>{t('inb.vat_aed')}</dt><dd class="num">{money(p.tax_aed)}</dd>{/if}
 					<dt>{t('inb.total_incl')}</dt><dd class="num">{money(p.tax_inclusive, p.currency)}</dd>
+					{#if p.tax_inclusive_aed && p.currency !== 'AED'}<dt>{t('inb.total_incl')} (AED)</dt><dd class="num">{money(p.tax_inclusive_aed)}</dd>{/if}
 					<dt class="strong">{t('inb.payable')}</dt><dd class="num strong">{money(p.payable, p.currency)}</dd>
 				</dl>
 

@@ -575,7 +575,7 @@ mod xml {
             // Line by line: never a panic, never more lines than a purchase holds.
             let e = crate::inbound::expense_from(&p, None, None, None, None);
             assert!(e.lines.len() <= crate::expenses::MAX_LINES, "{}", e.lines.len());
-            let _ = (e.validate(), e.totals());
+            let _ = (e.validate(), e.totals(), crate::inbound::reconcile(&p, &e));
             let _ = serde_json::to_string(&p).unwrap();
             assert!(e.supplier_name.chars().count() <= 200);
         }
@@ -603,7 +603,13 @@ mod xml {
         );
         // A tax invoice a customer raised for us under self-billing (389, the supplier party is the company).
         let raised = UBL.replace(">380<", ">389<").replace("100111222333003", "100123456700003");
-        fuzz("inbound ubl", seeds(&[UBL, &cn, &sbd, &mixed, &raised]), DICT, nasty_texts(), 3000, ubl_target);
+        let aed = mixed.replace(
+            "</Invoice>",
+            r#"<cac:AdditionalDocumentReference>
+            <cbc:DocumentTypeCode>aedtotal-incl-vat</cbc:DocumentTypeCode>
+            <cbc:DocumentDescription>77.12</cbc:DocumentDescription></cac:AdditionalDocumentReference></Invoice>"#,
+        );
+        fuzz("inbound ubl", seeds(&[UBL, &cn, &sbd, &mixed, &raised, &aed]), DICT, nasty_texts(), 3000, ubl_target);
     }
 
     fn tally_target(b: &[u8]) {
