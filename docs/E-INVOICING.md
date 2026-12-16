@@ -386,7 +386,10 @@ e-invoicing system.
   credit transfer to a supplier whose profile has no IBAN (`payment_means: no_supplier_iban`: the payee is the
   supplier, see [payment means](#payment-means) above), for reverse-charge lines and for flags other than summary
   invoice and continuous supply.
-- **Numbering:** a series of its own, `SB-00001`, `SB-00002`, …
+- **Numbering:** a series of its own, `SB-00001`, `SB-00002`, … (Executive Regulation Art. 59(1)(d)).
+  `SB-` and `SBCN-` followed by digits are reserved for self-billing. Imports move the counters past
+  matching numbers of any document type. An occupied number from an older import or backup advances
+  the fixed series on issue without changing any issued document.
 - **XML:** PINT AE Self-Billing 1.0.5: `CustomizationID urn:peppol:pint:selfbilling-1@ae-1`, `ProfileID
   urn:peppol:bis:selfbilling`, `InvoiceTypeCode 389`, the supplier as `AccountingSupplierParty` and us as
   `AccountingCustomerParty` (BIS section 1.1: "The customer and invoice sender are the same entity"), as in

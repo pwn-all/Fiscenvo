@@ -40,6 +40,13 @@ pub const SELF_BILLING_PREFIX: &str = "SB-";
 /// Number prefix of self-billed credit notes, a series of their own like other credit notes.
 pub const SELF_BILLING_CREDIT_PREFIX: &str = "SBCN-";
 
+/// A normal series with this prefix plus a numeric counter could generate a self-bill number.
+pub fn self_billing_series(prefix: &str) -> bool {
+    [SELF_BILLING_PREFIX, SELF_BILLING_CREDIT_PREFIX]
+        .iter()
+        .any(|p| prefix.strip_prefix(p).is_some_and(|tail| tail.bytes().all(|c| c.is_ascii_digit())))
+}
+
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
@@ -3033,8 +3040,36 @@ pub(crate) async fn issue_loaded(
     let number = match given {
         Some(n) => n,
         None => {
+            if !self_billed && self_billing_series(&prefix) {
+                return Err(AppError::conflict(
+                    "conflict",
+                    "This prefix is reserved for self-billing. Change it in company settings",
+                ));
+            }
             let seq: i64 = sqlx::query_scalar(next_number).bind(ctx.id).fetch_one(&mut *tx).await?;
-            format!("{prefix}{seq:05}")
+            let mut candidate = format!("{prefix}{seq:05}");
+            // An older import or backup may have left these fixed series behind an occupied number.
+            // Repair it under the counter lock before booking the purchase or allocating a chain entry.
+            if self_billed
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM invoices WHERE company_id = $1 AND number = $2)",
+                )
+                .bind(ctx.id)
+                .bind(&candidate)
+                .fetch_one(&mut *tx)
+                .await?
+            {
+                let taken: Vec<String> =
+                    sqlx::query_scalar("SELECT number FROM invoices WHERE company_id = $1 AND number LIKE $2")
+                        .bind(ctx.id)
+                        .bind(format!("{prefix}%"))
+                        .fetch_all(&mut *tx)
+                        .await?;
+                crate::io::advance_sequences(&mut tx, ctx.id, seller, taken.iter().map(String::as_str)).await?;
+                let seq: i64 = sqlx::query_scalar(next_number).bind(ctx.id).fetch_one(&mut *tx).await?;
+                candidate = format!("{prefix}{seq:05}");
+            }
+            candidate
         }
     };
     let booked = match s.kind.as_str() {

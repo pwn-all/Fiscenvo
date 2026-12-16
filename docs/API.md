@@ -507,6 +507,7 @@ type CompanyProfile = {
   phone?: string;                  // E.164, e.g. +97143001234
   email?: string;
   website?: string;                // https URL
+  // Neither prefix may be SB- or SBCN-, including either followed only by digits.
   invoice_prefix: string;          // default "INV-"
   credit_note_prefix: string;      // default "CN-"
   payment_terms_days: number;      // 0..365, default 30

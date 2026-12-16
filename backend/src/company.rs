@@ -669,7 +669,11 @@ impl CompanyProfile {
         e.opt(&format!("{p}phone"), &self.phone, v::is_phone, "invalid_phone");
         e.opt(&format!("{p}email"), &self.email, v::is_email, "invalid_email");
         e.opt(&format!("{p}website"), &self.website, v::is_https_url, "invalid_url");
-        let prefix_ok = |s: &str| s.len() <= 10 && s.chars().all(|c| c.is_ascii_alphanumeric() || "-/_".contains(c));
+        let prefix_ok = |s: &str| {
+            s.len() <= 10
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || "-/_".contains(c))
+                && !crate::invoices::self_billing_series(s)
+        };
         if !prefix_ok(&self.invoice_prefix) {
             e.add(format!("{p}invoice_prefix"), "invalid");
         }

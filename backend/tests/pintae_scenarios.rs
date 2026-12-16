@@ -1697,6 +1697,57 @@ async fn external_self_bill(b: &mut Browser, base: &str, customer: &str, number:
 }
 
 #[tokio::test]
+async fn imported_numbers_and_normal_series_cannot_stall_self_billing() {
+    let Some((_app, mut ceo, base)) = company("sbimports").await else { return };
+    ceo.ok(
+        "POST",
+        &format!("{base}/ledger/journals"),
+        Some(json!({"date":"2026-03-01","memo":"Opening balances",
+        "lines":[{"account":"1100","debit":"15"},{"account":"3000","credit":"15"}]})),
+    )
+    .await;
+    let row = |number: &str, credit: bool| {
+        json!({"number":number,"credit":credit,"date":"2026-02-01","due_date":"2026-02-28",
+        "contact":"East","trn":"100999888700003","open":if credit {"5"} else {"10"}})
+    };
+    ceo.ok(
+        "POST",
+        &format!("{base}/opening-items/import"),
+        Some(json!({"kind":"invoices","cutover":"2026-03-01",
+        "rows":[row("SB-00001",false),row("SB-00009",false),row("SBCN-00004",true)]})),
+    )
+    .await;
+    let mut supplier = contact("Copper Recyclers", Some("100765432100003"));
+    supplier["self_billing_agreed"] = json!("2026-01-01");
+    let id = add_contact(&mut ceo, &base, supplier).await;
+    supplier_profile(&mut ceo, &base, "100765432100003").await;
+    let (sb, _) = self_billed_invoice(&mut ceo, &base, &id, "2026-06-01").await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{sb}"), None).await["number"], "SB-00010");
+    let (cn, _) = self_billed_credit(&mut ceo, &base, &sb, "2026-06-02").await;
+    assert_eq!(cn["number"], "SBCN-00005");
+    // A backup made before imports advanced these counters restores a stale sequence.
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    sqlx::query("UPDATE companies SET self_billing_seq=0, self_billing_credit_seq=4 WHERE id=$1")
+        .bind(base.rsplit('/').next().unwrap().parse::<uuid::Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let (next, _) = self_billed_invoice(&mut ceo, &base, &id, "2026-06-03").await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{next}"), None).await["number"], "SB-00011");
+    let (next_cn, _) = self_billed_credit(&mut ceo, &base, &next, "2026-06-04").await;
+    assert_eq!(next_cn["number"], "SBCN-00006");
+    for (field, prefix) in [("invoice_prefix", "SB-"), ("credit_note_prefix", "SBCN-"), ("invoice_prefix", "SB-0")] {
+        let mut profile = ceo.ok("GET", &base, None).await["profile"].clone();
+        profile[field] = json!(prefix);
+        let (status, err) = ceo.call("PUT", &base, Some(json!({"profile":profile}))).await;
+        assert_eq!(
+            (status, err["fields"][format!("profile.{field}")].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn self_billed_numbers_keep_their_distinguishing_suffix() {
     let Some((_app, mut ceo, base)) = company("sbseries").await else { return };
     let mut buyer = contact("East", Some("100765432100003"));

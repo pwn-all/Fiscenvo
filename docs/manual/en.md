@@ -592,8 +592,9 @@ document. Corrections then require a credit note."
 **Numbering.** Invoices and credit notes have separate number series per company, for example
 `INV-00001` and `CN-00001`. A number is given only at issue, and the counter and the issue are saved
 together, so there are no gaps. Two documents can never share a number: if a number is already in use
-(for example after an import), Fiscenvo refuses to issue and asks you to change the prefix in
-**Settings → Company**.
+in an ordinary series, Fiscenvo asks you to change the prefix in **Settings → Company**.
+`SB-` and `SBCN-` are reserved for self-billing. Those counters automatically skip numbers already
+used by imported documents.
 
 **Printed tax invoice.** Choose **Print** or **Download PDF**. The document is bilingual (English and
 Arabic) and shows the particulars of a tax invoice (Executive Regulation of the VAT Decree-Law,
