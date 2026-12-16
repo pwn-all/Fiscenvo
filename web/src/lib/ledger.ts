@@ -55,6 +55,7 @@ export type Journal = {
 	lines: JournalLine[];
 	reverses?: string;
 	reversed: boolean;
+	reversal_pending?: boolean;
 	created_at: string;
 	/** Not in the books while it waits for approval, or once rejected (docs/PURCHASING.md "Approvals"). */
 	posted?: boolean;

@@ -3999,16 +3999,29 @@ fn journal_json(j: &Journal) -> Value {
 async fn list_journals(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     let mut all = all_journals(&st.db, &ctx).await?;
     all.sort_by(|a, b| b.data.date.cmp(&a.data.date).then(b.created_at.cmp(&a.created_at)));
-    let reversed: Vec<Uuid> = all.iter().filter_map(|j| j.data.reverses).collect();
     let requests = crate::approvals::latest(&st, &ctx, &["journal"]).await?;
+    let approval = |j: &Journal| {
+        requests.get(&j.id).or_else(|| j.data.reverses.filter(|_| j.data.auto_reversal).and_then(|r| requests.get(&r)))
+    };
+    // Rejected attempts leave the original available, pending ones reserve it without cancelling it.
+    let reversals: HashMap<_, _> = all
+        .iter()
+        .filter_map(|j| {
+            let original = j.data.reverses?;
+            match approval(j).map(|r| r.status.as_str()) {
+                Some("rejected") => None,
+                Some("pending") => Some((original, "pending")),
+                _ => Some((original, "posted")),
+            }
+        })
+        .collect();
     Ok(Json(
         all.iter()
             .map(|j| {
                 let mut out = journal_json(j);
-                out["reversed"] = json!(reversed.contains(&j.id));
-                let own = requests
-                    .get(&j.id)
-                    .or_else(|| j.data.reverses.filter(|_| j.data.auto_reversal).and_then(|r| requests.get(&r)));
+                out["reversed"] = json!(reversals.get(&j.id) == Some(&"posted"));
+                out["reversal_pending"] = json!(reversals.get(&j.id) == Some(&"pending"));
+                let own = approval(j);
                 out["approval"] = json!(own.map(|r| r.summary()));
                 out["posted"] = json!(own.is_none_or(|r| r.status == "approved"));
                 out

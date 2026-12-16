@@ -2460,7 +2460,7 @@ Fiscenvo is built so that the record of what happened is not overwritten:
 | Record | How to correct it |
 | ------ | ----------------- |
 | Issued invoice or credit note | Never edited or deleted. Issue a credit note, or a new invoice. |
-| Manual journal entry | Never edited or deleted. Choose **Reverse**: Fiscenvo posts the opposite entry; then post the correct one. **Reverse and re-enter** does both: it reverses the entry and opens a copy to correct and save. Both must be dated in an open period. |
+| Manual journal entry | Choose **Reverse and re-enter** to cancel the entry and open a copy to correct and save. If approval is required, wait for the reversal to post, then choose **Copy** on the original. If the reversal is rejected, the original stays in the books. Both entries must be dated in an open period. |
 | Filed VAT return | Never reopened. Correct in a later return or by voluntary disclosure. |
 | Approved return | A snapshot is kept. Later changes are flagged as "changed since approval". |
 | Expense | Can be edited until its VAT period is filed. Each change is kept in its History: who, when, and the previous and new values. With **Corrections by adjusting entries only** on (below), a posted expense is corrected by **Reverse and re-enter** or a supplier credit or debit note instead. |

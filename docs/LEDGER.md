@@ -471,7 +471,9 @@ Balanced manual entries (opening balances, accruals, corrections). They are neve
 **Reverse** posts the opposite entry, so the audit trail stays complete (once: a second reversal, also
 one sent at the same moment, gets `409 already_reversed`). Neither a journal nor its
 reversal can be dated in a filed VAT period (`409 period_locked`). **Reverse and re-enter** in the
-journal list reverses the entry and opens a copy of it to correct and save as a new journal.
+journal list opens a copy to correct and save once the reversal posts. While a reversal waits for approval,
+the original stays in the books (`reversal_pending: true`, `reversed: false`). After approval, choose **Copy**
+on the original to enter the correction. Rejection makes **Reverse** available again.
 
 A manual journal (also one the assistant posts) cannot touch the VAT accounts 1300 and 2100 (`422
 lines.N.account: vat_account`): the VAT return reads documents, so VAT booked by a journal would be in the books
