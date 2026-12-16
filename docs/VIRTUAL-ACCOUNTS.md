@@ -43,7 +43,10 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
   answer is lost, it stays **Being opened**: **Refresh** asks the bank about the same key, and sends the request
   again with that key only when the bank never received it.
 - Opened in a bank's sandbox, it is reached only through a sandbox connection: switched to the live bank, its test
-  number is never refreshed, closed or asked for a statement there (`409 bank_not_supported`).
+  number is never refreshed, closed or asked for a statement there (`409 bank_not_supported`). If the sandbox
+  mapping disappears, cannot be verified or shares the same account with a live route, the test number is
+  excluded from new payment instructions and receipt matching. The customer panel warns that it is disconnected.
+  Restore the sandbox mapping to close it. Issued invoices retain their original payment details.
 - A bank that refuses the request leaves nothing behind (the error is shown); a bank that has the service off for
   the company answers `not_supported`, and the feature is hidden for that connection for a day, or until its accounts are loaded again.
 - An IBAN is printed only when its check digits are valid; an open virtual account without one shows a warning.

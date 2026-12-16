@@ -679,6 +679,26 @@ async fn a_corrected_e_invoice_keeps_the_virtual_account() {
     let corrected = ceo.ok("POST", &format!("{base}/invoices/{id}/einvoice/correct"), Some(json!({}))).await;
     assert_ne!(corrected["uuid"], inv["uuid"], "corrected and handed over again: {corrected}");
     assert_eq!(payee(&mut ceo, &base, &corrected).await, IBAN, "still the virtual account");
+
+    // Replacing a sandbox connection with a live one leaves issued documents alone, but no
+    // further payment instructions may direct funds to the old test number.
+    let (live_url, live_fake) = fake_bridge(&db, false).await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: live_url, token: TOKEN.into() });
+    let live = fiscenvo::app(AppState::new(db.clone(), cfg));
+    let mut again = Browser::new(&live);
+    assert_eq!(
+        again.login_mfa(&format!("va-correct-{run}@falcon.ae"), "correct horse battery staple").await.0,
+        StatusCode::OK
+    );
+    let new = invoice(&mut again, &base, &oasis, "20").await;
+    assert_eq!(payee(&mut again, &base, &new).await, "AE070331234567890123456");
+    let path = format!("{base}/customers/{oasis}/statement?to={}", fiscenvo::invoices::today());
+    assert!(again.ok("GET", &path, None).await["party"]["pay_to"].is_null());
+    let path = format!("{base}/customers/{oasis}/virtual-account");
+    assert_eq!(again.ok("GET", &path, None).await["virtual_account"]["sandbox_disconnected"], true);
+    assert_eq!(payee(&mut again, &base, &corrected).await, IBAN);
+    assert!(live_fake.lock().unwrap().calls.is_empty());
 }
 
 /// Two statements of one virtual account asked at once, the bank naming another reference in each: both references are

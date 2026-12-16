@@ -231,12 +231,32 @@ pub(crate) fn statement_lines(v: &Value) -> Vec<VaLine> {
 // What other modules read
 // ---------------------------------------------------------------------------
 
+fn reaches(va: &Va, route: &PayRoute) -> bool {
+    Some(route.bank_account_id) == va.data.bank_account_id
+        && route.provider == va.data.provider
+        && route.sandbox == va.data.sandbox
+}
+
+/// A test IBAN may name a real recipient at the live bank. Only include test records
+/// while the same provider still offers the mapped account exclusively in its sandbox.
+async fn usable_accounts(st: &AppState, ctx: &CompanyCtx, mut records: Vec<Va>) -> AppResult<Vec<Va>> {
+    if records.iter().any(|va| va.data.sandbox) {
+        let routes = bankfeeds::pay_routes(st, ctx, FEATURE).await?;
+        records.retain(|va| {
+            !va.data.sandbox
+                || (routes.iter().any(|o| reaches(va, o))
+                    && !routes.iter().any(|o| Some(o.bank_account_id) == va.data.bank_account_id && !o.sandbox))
+        });
+    }
+    Ok(records)
+}
+
 /// Per customer, what names its virtual account in a bank line (normalised as `bank::norm`): the number, the IBAN and
 /// the references of its statement's lines, six characters or more. Closed ones still name their customer; one that
 /// several customers' accounts name (a test bank's fixed answers, a bridge's mistake) names none of them.
 pub(crate) async fn identifiers(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Vec<String>>> {
     let mut owner: HashMap<String, Option<Uuid>> = HashMap::new();
-    for va in load_all(st, ctx).await? {
+    for va in usable_accounts(st, ctx, load_all(st, ctx).await?).await? {
         let d = va.data;
         for id in d.number.iter().chain(&d.iban).chain(&d.refs).map(|s| norm(s)).filter(|s| s.chars().count() >= 6) {
             let c = owner.entry(id).or_insert(Some(va.customer_id));
@@ -280,7 +300,8 @@ pub(crate) async fn payee(
     currency: &str,
     own: Option<&Bank>,
 ) -> AppResult<Option<Bank>> {
-    let Some(va) = latest(st, ctx, customer).await?.filter(|va| va.status == "active") else { return Ok(None) };
+    let active = latest(st, ctx, customer).await?.filter(|va| va.status == "active");
+    let Some(va) = usable_accounts(st, ctx, active.into_iter().collect()).await?.pop() else { return Ok(None) };
     let Some(iban) = va.data.iban.filter(|_| va.data.currency.as_deref().is_none_or(|c| c == currency)) else {
         return Ok(None);
     };
@@ -293,10 +314,10 @@ pub(crate) async fn payee(
 
 /// The IBAN and currency a customer's statement asks to be paid to, per customer.
 pub(crate) async fn pay_to(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Value>> {
-    Ok(load_all(st, ctx)
+    let active = load_all(st, ctx).await?.into_iter().filter(|va| va.status == "active").collect();
+    Ok(usable_accounts(st, ctx, active)
         .await?
         .into_iter()
-        .filter(|va| va.status == "active")
         .filter_map(|va| Some((va.customer_id, json!({ "iban": va.data.iban?, "currency": va.data.currency }))))
         .collect())
 }
@@ -346,7 +367,15 @@ async fn read(
             })
             .collect()
     };
-    Ok(Json(json!({ "virtual_account": va.map(|v| out(&v, &banks)), "offers": offers })))
+    let mut details = va.as_ref().map(|v| out(v, &banks));
+    if live
+        && let (Some(va), Some(details)) = (va, &mut details)
+        && va.data.sandbox
+        && usable_accounts(&st, &ctx, vec![va]).await?.is_empty()
+    {
+        details["sandbox_disconnected"] = json!(true);
+    }
+    Ok(Json(json!({ "virtual_account": details, "offers": offers })))
 }
 
 #[derive(Deserialize)]
@@ -475,11 +504,7 @@ async fn route(st: &AppState, ctx: &CompanyCtx, va: &Va) -> AppResult<PayRoute> 
         .await?
         .into_iter()
         // A test environment's account never through a live connection (its number may be a real one there).
-        .find(|o| {
-            Some(o.bank_account_id) == va.data.bank_account_id
-                && o.provider == va.data.provider
-                && o.sandbox == va.data.sandbox
-        })
+        .find(|o| reaches(va, o))
         .ok_or_else(|| AppError::conflict("bank_not_supported", "No bank connection reaches this virtual account now"))
 }
 

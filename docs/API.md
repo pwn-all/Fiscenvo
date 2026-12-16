@@ -630,6 +630,7 @@ type VirtualAccount = {
   number: string | null; iban: string | null;   // iban only with valid check digits
   currency: string | null; bank_account_id: string | null; bank_account: string | null; // the account it pays into
   provider: string; sandbox: boolean;            // a bank's test environment: no real money
+  sandbox_disconnected?: boolean;                // GET warns when the test mapping is no longer available
   reason: string | null;                         // the bank's reason code, or `bank_unavailable` while its answer is unknown
   created_at: string; updated_at: string;
 };

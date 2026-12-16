@@ -24,6 +24,7 @@
 		bank_account: string | null;
 		provider: string;
 		sandbox: boolean;
+		sandbox_disconnected?: boolean;
 		reason: string | null;
 	};
 	type Offer = { bank_account_id: string; name: string; currency: string; provider: string; sandbox: boolean };
@@ -123,7 +124,9 @@
 		</div>
 
 		{#if va && va.status !== 'closed' && va.status !== 'rejected'}
-			{#if va.iban}
+			{#if va.sandbox_disconnected}
+				<p class="alert warn" role="status">{t('va.sandbox_disconnected')}</p>
+			{:else if va.iban}
 				<p class="iban mono strong"><bdi dir="ltr">{grouped(va.iban)}</bdi></p>
 			{/if}
 			<p class="small muted">
@@ -133,9 +136,9 @@
 				<p class="small">{va.reason === 'bank_unavailable' ? t('va.lost_note') : t('va.pending_note')}</p>
 			{:else if va.status === 'closing'}
 				<p class="small">{t('va.closing_note')}</p>
-			{:else if va.iban}
+			{:else if va.iban && !va.sandbox_disconnected}
 				<p class="small muted">{t('va.printed')}</p>
-			{:else}
+			{:else if !va.iban}
 				<p class="small warn-text">{t('va.no_iban')}</p>
 			{/if}
 		{:else}
@@ -146,7 +149,7 @@
 		{/if}
 
 		<div class="row end wrap">
-			{#if va?.iban && va.status === 'active'}
+			{#if va?.iban && va.status === 'active' && !va.sandbox_disconnected}
 				<button class="btn sm ghost" onclick={() => copy(va!.iban!)}><Icon name="copy" size={16} />{t('va.copy')}</button>
 			{/if}
 			{#if va?.number && canWrite()}
