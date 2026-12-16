@@ -1139,3 +1139,20 @@ async fn margin_cost_excludes_a_fee_recovered_by_the_sale_date() {
     let sold = b.ok("POST", &format!("{path}/{draft}/issue"), None).await;
     assert_eq!(sold["totals"]["margin_vat"], "10000.00");
 }
+
+#[tokio::test]
+async fn a_purchase_used_for_a_margin_sale_cannot_be_rewritten() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let car = id(&b.ok("POST", &format!("{base}/expenses"), Some(margin_purchase("Used car", "42000"))).await);
+    issued(&mut b, &base, margin_sale(&buyer, "52500", json!([car]))).await;
+    let path = format!("{base}/expenses/{car}");
+    for (verb, url, body) in [
+        ("PUT", path.clone(), Some(margin_purchase("Used car", "31500"))),
+        ("DELETE", path.clone(), None),
+        ("POST", format!("{path}/reverse"), Some(json!({}))),
+    ] {
+        let (status, err) = b.call(verb, &url, body).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("margin_source_used")));
+    }
+}

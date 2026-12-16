@@ -102,6 +102,7 @@ pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid
         return Err(AppError::not_found());
     }
     if kind == "expense" {
+        crate::vat_records::ensure_margin_source_kept(&mut tx, ctx, id).await?;
         crate::ledger::ensure_not_sold_id(&mut tx, ctx, id).await?;
     }
     // After its row is locked by the update: a virtual account being opened for it either committed first and is

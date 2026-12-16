@@ -606,6 +606,26 @@ pub(crate) async fn margin_prices(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx,
     e.finish()
 }
 
+/// Called after an update has locked the purchase, before it commits. Issue takes
+/// the same row lock before pricing the sale. Never rewrite a stock book source.
+pub(crate) async fn ensure_margin_source_kept(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+) -> AppResult<()> {
+    let used = invoices::load_kinds(&mut *tx, ctx, false)
+        .await?
+        .iter()
+        .any(|s| s.issued() && s.doc.input.lines.iter().any(|l| l.margin_sources.contains(&id)));
+    if used {
+        return Err(AppError::conflict(
+            "margin_source_used",
+            "An issued margin sale uses this purchase. Correct the sale and the purchase with linked notes.",
+        ));
+    }
+    Ok(())
+}
+
 /// The invoice the company issues itself for goods bought for the scheme from a person who is not registered
 /// (Art. 29(6)(b)): its name, address and TRN, the seller's name and address, the date, the goods, the consideration,
 /// and a line for the seller's signature.

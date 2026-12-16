@@ -692,7 +692,10 @@ goods' purchase too (`no_purchase`), and one purchase backs one sale (`already_s
 come back with a credit note). Each linked purchase represents a whole lot. If several lines of one invoice
 name the same purchase, they share its cost in proportion to the units sold. The app rounds cumulative
 allocations so the cost is counted exactly once. Record separate purchases for lots sold on separate invoices.
-Lines without links keep the price typed.
+Lines without links keep the price typed. Once issued, a sale protects the goods and costs it used from
+edits, deletion and reversal (`margin_source_used`). Record correcting notes referring to the original
+documents and link any replacement sale to the corrected purchase. The original sale and its evidence stay
+in the stock book.
 
 For a price reduction, keep the line description and item of the original goods. The app calculates the
 reduction in VAT on the remaining positive margin when you issue the credit. Earlier credits count even

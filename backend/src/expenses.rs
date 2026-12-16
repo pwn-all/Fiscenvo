@@ -2296,6 +2296,7 @@ pub async fn update(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(changed)?;
+    crate::vat_records::ensure_margin_source_kept(&mut tx, &ctx, id).await?;
     if e.data.capitalize || data.capitalize {
         let kept = data.capitalize && approval.is_none();
         crate::ledger::check_purchase_asset(&mut tx, &ctx, id, kept.then_some(&next)).await?;
@@ -3528,6 +3529,7 @@ pub(crate) async fn reverse_tx(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(changed)?;
+    crate::vat_records::ensure_margin_source_kept(tx, ctx, e.id).await?;
     if e.data.capitalize {
         crate::ledger::ensure_not_sold_id(tx, ctx, e.id).await?;
     }
