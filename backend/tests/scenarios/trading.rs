@@ -175,6 +175,43 @@ async fn returns_follow_each_kit_delivery_on_a_combined_invoice() {
 }
 
 #[tokio::test]
+async fn same_day_transfers_carry_cost_in_execution_order() {
+    let Some(mut co) = Co::start("Ali", profile("Stock LLC", "مخزون", "100123456700003")).await else { return };
+    let (u, base) = (&mut co.owner, &co.base);
+    let locations = format!("{base}/stock/locations");
+    let a = id(&u.get(&locations).await["locations"][0]);
+    let b = id(&u.post(&locations, json!({"name":"Shop"})).await);
+    let c = id(&u.post(&locations, json!({"name":"Outlet"})).await);
+    u.put(&format!("{base}/stock/options"), json!({"location_costing_from":"2026-03-01"})).await;
+    let item = id(&u
+        .post(
+            &format!("{base}/items"),
+            json!({"name":"Part","item_type":"G","unit_code":"H87","price":"300","track_stock":true}),
+        )
+        .await);
+    let moves = format!("{base}/items/{item}/movements");
+    for (loc, cost) in [(&a, "200"), (&b, "100")] {
+        u.post(&moves, json!({"kind":"opening","location_id":loc,"date":"2026-03-01","quantity":"1","unit_cost":cost}))
+            .await;
+    }
+    u.post(&moves, json!({"kind":"adjustment","location_id":b,"date":"2026-03-02","quantity":"-1","reason":"Damaged"}))
+        .await;
+    let transfers = format!("{base}/stock/transfers");
+    let draft = |from: &str, to: &str| json!({"from_location_id":from,"to_location_id":to,"lines":[{"item_id":item,"quantity":"1"}]});
+    let bc = id(&u.post(&transfers, draft(&b, &c)).await);
+    let ab = id(&u.post(&transfers, draft(&a, &b)).await);
+    for tr in [&ab, &bc] {
+        for step in ["send", "receive"] {
+            u.post(&format!("{transfers}/{tr}/{step}"), json!({"date":"2026-03-03"})).await;
+        }
+    }
+    let val = u.get(&format!("{base}/stock/valuation?date=2026-03-03&location={c}")).await;
+    assert_eq!(d(&val["total_value"]), dec("200"));
+    let t = check_books(u, base, "2026-03-03", "two same-day transfers", Expect::default()).await;
+    assert_eq!((t.get("1200"), t.get("5000"), t.get("5100")), (dec("200"), Decimal::ZERO, dec("100")));
+}
+
+#[tokio::test]
 async fn trading_company_month() {
     let paid = Arc::new(Mutex::new(Vec::new()));
     let stripe = fake_stripe(paid.clone()).await;

@@ -645,6 +645,11 @@ pub struct TransferDoc {
     pub sent_date: Option<String>,
     /// …and reach the destination on this one; in between they are in transit.
     pub received_date: Option<String>,
+    /// Commit order of each leg on its business date. Older transfers replay in draft order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_order: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received_order: Option<i64>,
     pub created_by: Option<String>,
 }
 
@@ -714,10 +719,10 @@ pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     for t in list.iter().filter(|t| t.status == "sent" || t.status == "received") {
         let d = &t.doc;
         let legs = [
-            (d.sent_date.as_deref(), d.input.from_location_id, -Decimal::ONE),
-            (d.received_date.as_deref(), d.input.to_location_id, Decimal::ONE),
+            (d.sent_date.as_deref(), d.input.from_location_id, -Decimal::ONE, d.sent_order),
+            (d.received_date.as_deref(), d.input.to_location_id, Decimal::ONE, d.received_order),
         ];
-        for (date, location, sign) in legs {
+        for (date, location, sign, transfer_order) in legs {
             let Some(date) = date.and_then(v::parse_date) else { continue };
             for l in &d.input.lines {
                 // The units arrive as they left (same batches and serials), into the destination bin.
@@ -728,6 +733,7 @@ pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
                 let e = Event {
                     date,
                     kind: EventKind::Transfer,
+                    transfer_order,
                     quantity: sign * l.quantity,
                     unit_cost: None,
                     location,
@@ -882,6 +888,16 @@ async fn transfer_action(
             })
             .collect();
         crate::lots::resolve(&st, &ctx, &mut tx, t.doc.input.from_location_id, date, wants, false).await?;
+    }
+    if matches!(t.status.as_str(), "sent" | "received") {
+        // The next leg waits for this transaction to commit. A later reference edit cannot reorder it.
+        let sequence: i64 = sqlx::query_scalar("UPDATE companies SET stock_transfer_leg_seq = stock_transfer_leg_seq + 1 WHERE id = $1 RETURNING stock_transfer_leg_seq")
+            .bind(ctx.id).fetch_one(&mut *tx).await?;
+        if t.status == "sent" {
+            t.doc.sent_order = Some(sequence);
+        } else {
+            t.doc.received_order = Some(sequence);
+        }
     }
     save(&mut tx, &ctx, TRANSFERS, &t, &from).await?;
     tx.commit().await?;
@@ -2033,6 +2049,7 @@ mod tests {
             reference: String::new(),
             expense_linked: false,
             lots: vec![],
+            transfer_order: None,
             receipt: None,
             dims: Default::default(),
         };

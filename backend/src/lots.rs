@@ -937,6 +937,7 @@ mod tests {
             source_id: Uuid::now_v7(),
             reference: String::new(),
             expense_linked: false,
+            transfer_order: None,
             receipt: None,
             dims: Default::default(),
             lots,

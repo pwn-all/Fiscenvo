@@ -1660,7 +1660,8 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   actually delivered, earliest delivery first. With stock tracking, an **assembly order** consumes the components
   and adds the finished goods at their cost plus any labour you enter; a disassembly does the reverse.
 - **Average cost per location.** An admin can choose, from a date, an average cost per location instead of one
-  for the company (Inventory → Locations → Settings). The date cannot be in a closed period.
+  for the company (Inventory → Locations → Settings). The date cannot be in a closed period. Record each
+  transfer’s dispatch and arrival in the order they happen so the right cost follows the stock on the same day.
 
 If you use the cash basis, each part payment of a supplier bill clears the same fraction of the stock
 or landed cost. The unpaid share stays in payables.

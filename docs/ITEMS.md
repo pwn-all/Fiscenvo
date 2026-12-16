@@ -293,7 +293,9 @@ date (not before the sent date). In between they are **in transit**: still the c
 value, at no location. Transfers have no ledger effect. Negative stock is allowed, as for invoices.
 Lines may name batches, serials and source bins (`lots`) and a destination bin (`to_bin`); sending resolves
 and freezes them (named ones must be at the source, `422 lines.<i>.lots.<j>.lot: short | not_in_stock`) and
-the same units arrive. With per-location costing they carry the cost they left with, and a transfer dated in
+the same units arrive. For movements on one date, each send and receipt is valued in the order it was recorded,
+independently of when the draft was made. Existing legs retain their previous order. With per-location costing
+they carry the cost they left with (IAS 2.25, 2.27), and a transfer dated in
 a closed period is refused (`409 period_locked`).
 
 | Method | Path | Role | |

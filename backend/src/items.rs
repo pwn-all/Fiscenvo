@@ -724,6 +724,8 @@ pub struct LandedReceipt {
 #[derive(Clone, Debug)]
 pub struct Event {
     pub date: Date,
+    /// A transfer's send or receipt sequence. Older legs and other sources sort by source id.
+    pub transfer_order: Option<i64>,
     pub kind: EventKind,
     pub quantity: Decimal,
     pub unit_cost: Option<Decimal>,
@@ -894,7 +896,7 @@ impl Valuation {
 /// Weighted moving average (IAS 2.25, 2.27): one average per item for the whole company, or from
 /// `per_location_from` on, one per location (docs/ITEMS.md "Valuation"). Same-day events apply opening →
 /// receipts → transfers → bin moves → assemblies → value-only costs → adjustments → returns → sales, each kind
-/// in the order its sources were created (ids are UUIDv7), whatever order they were read in. `start_average`
+/// in the order its sources were created (ids are UUIDv7), except transfers in the order of the actual legs. `start_average`
 /// (the catalogue cost) values sales made before the first receipt.
 pub fn value(events: Vec<Event>, start_average: Decimal) -> Valuation {
     value_with(events, start_average, None)
@@ -910,7 +912,7 @@ fn value_pools(
     per_location_from: Option<Date>,
     largest_remainder: bool,
 ) -> Valuation {
-    events.sort_by_key(|e| (e.date, e.kind as u8, e.source_id));
+    events.sort_by_key(|e| (e.date, e.kind as u8, e.transfer_order, e.source_id));
     let company = Uuid::nil();
     let mut pools: BTreeMap<Uuid, Pool> =
         BTreeMap::from([(company, Pool { avg: start_average, ..Default::default() })]);
@@ -1367,6 +1369,7 @@ async fn valuations_with(
             source_id: m.id,
             reference: m.data.reason.clone().unwrap_or_default(),
             expense_linked: m.data.expense_id.is_some() || !m.data.receipt_bills.is_empty(),
+            transfer_order: None,
             receipt: None,
             lots,
             dims: m.data.dims.clone(),
@@ -1393,6 +1396,7 @@ async fn valuations_with(
             source_id: s.id,
             reference: s.number.clone().unwrap_or_default(),
             expense_linked: false,
+            transfer_order: None,
             receipt: None,
             lots,
             dims: dims.clone(),
@@ -2484,6 +2488,7 @@ mod tests {
             source_id: Uuid::now_v7(),
             reference: String::new(),
             expense_linked: false,
+            transfer_order: None,
             receipt: None,
             dims: Default::default(),
             lots: Vec::new(),

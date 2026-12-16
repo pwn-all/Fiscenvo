@@ -258,6 +258,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "pos_seq",
     "pos_session_seq",
     "stock_transfer_seq",
+    "stock_transfer_leg_seq",
     "stock_count_seq",
     "stock_assembly_seq",
     "stock_landed_seq",

@@ -556,6 +556,7 @@ pub async fn delivery_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
             source_id: n.id,
             reference: n.number.clone(),
             expense_linked: false,
+            transfer_order: None,
             receipt: None,
             dims: dims.clone(),
             lots,
