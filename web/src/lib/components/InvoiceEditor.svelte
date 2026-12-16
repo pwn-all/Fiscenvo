@@ -804,11 +804,12 @@
 						id="cn-number"
 						label={t('cn.original_number')}
 						bind:value={inv.credit_note.original_number}
+						readonly={!!inv.credit_note.original_invoice_id}
 						optional={inv.credit_note.reason_code === 'VD'}
 						dir="ltr"
 						error={errors['credit_note.original_number']}
 					/>
-					<Field id="cn-date" label={t('cn.original_date')} type="date" bind:value={inv.credit_note.original_issue_date} optional error={errors['credit_note.original_issue_date']} />
+					<Field id="cn-date" label={t('cn.original_date')} type="date" bind:value={inv.credit_note.original_issue_date} readonly={!!inv.credit_note.original_invoice_id} optional error={errors['credit_note.original_issue_date']} />
 				</div>
 				<div class="grid c2">
 					<Field
@@ -850,8 +851,8 @@
 				<p class="small muted">{t('dn.hint')}</p>
 				<div class="grid c3">
 					<Field id="dn-reason" label={t('dn.reason_code')} bind:value={inv.debit_note.reason_code} options={opts(DEBIT_REASONS, 'cr')} />
-					<Field id="dn-number" label={t('dn.original_number')} bind:value={inv.debit_note.original_number} dir="ltr" error={errors['debit_note.original_number']} />
-					<Field id="dn-date" label={t('dn.original_date')} type="date" bind:value={inv.debit_note.original_issue_date} error={errors['debit_note.original_issue_date']} />
+					<Field id="dn-number" label={t('dn.original_number')} bind:value={inv.debit_note.original_number} readonly={!!inv.debit_note.original_invoice_id} dir="ltr" error={errors['debit_note.original_number']} />
+					<Field id="dn-date" label={t('dn.original_date')} type="date" bind:value={inv.debit_note.original_issue_date} readonly={!!inv.debit_note.original_invoice_id} error={errors['debit_note.original_issue_date']} />
 				</div>
 				<Field id="dn-text" label={t('dn.reason')} bind:value={inv.debit_note.reason} optional />
 			</section>

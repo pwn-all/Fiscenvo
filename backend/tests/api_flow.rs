@@ -537,8 +537,18 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
     )
     .await;
     cn["exchange_rate"] = json!("4");
+    cn["credit_note"]["original_number"] = json!("ANOTHER-SALE");
+    cn["credit_note"]["original_issue_date"] = json!("2026-11-28");
     ceo.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(cn)).await;
     let cn = ceo.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
+    assert_eq!(cn["credit_note"]["original_number"], issued["number"]);
+    assert_eq!(cn["credit_note"]["original_issue_date"], issued["issue_date"]);
+    let xml = ceo.ok("GET", &format!("{base}/invoices/{cn_id}/xml"), None).await;
+    let reference = format!(
+        "<cac:InvoiceDocumentReference><cbc:ID>{}</cbc:ID><cbc:IssueDate>2026-12-01</cbc:IssueDate>",
+        issued["number"].as_str().unwrap()
+    );
+    assert!(xml.as_str().unwrap().contains(&reference));
     assert_eq!(cn["payments"], json!([]), "its invoice was already paid: the credit stays open");
     let other = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("EUR", Some("4.2")))).await;
     let other_id = other["id"].as_str().unwrap().to_string();

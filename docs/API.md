@@ -766,6 +766,8 @@ type Invoice = {
                                   // its credit notes
   beneficiary?: { name?: string; id: string }; // free-zone beneficiary (BTAE-01) when not the buyer; dropped without
                                   // flag 1; flag 1 without any identifier: 422 beneficiary.id: required
+  // For a linked credit or debit note the server takes the original number and issue date
+  // from the issued document identified by original_invoice_id, including on issue.
   credit_note?: { original_invoice_id?: string; original_number?: string; original_issue_date?: string;
                   reason_code: "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E" | "VD";
                   reason?: string;

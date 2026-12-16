@@ -1365,6 +1365,11 @@ impl Stored {
         })
     }
 
+    /// On a customer-issued sale the legal number excludes our internal TRN prefix.
+    fn original_number(&self) -> Option<String> {
+        self.doc.raised_by_buyer.as_ref().map(|r| r.number.clone()).or_else(|| self.number.clone())
+    }
+
     pub fn customer_name<'a>(&'a self, customers: &'a HashMap<Uuid, Customer>) -> &'a str {
         self.doc
             .customer
@@ -2429,6 +2434,43 @@ pub async fn insert_draft_in(
     Ok(id)
 }
 
+/// The preceding document in the XML and printed note must be the one settled
+/// (Executive Regulation Art. 60(1)(g)). A draft can still be moved between buyers,
+/// but a mismatched reference cannot be issued or supply another buyer's details.
+async fn linked_original(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    input: &mut InvoiceInput,
+    issuing: bool,
+) -> AppResult<Option<Stored>> {
+    let credit = input.credit();
+    let note = if credit { &mut input.credit_note } else { &mut input.debit_note };
+    let Some(note) = note else { return Ok(None) };
+    let Some(id) = note.original_invoice_id else { return Ok(None) };
+    let self_billed = input.kind == "self_billed";
+    let kind = if self_billed { "self_billed" } else { "invoice" };
+    match fetch(st, ctx, id, self_billed).await {
+        Ok(o)
+            if o.issued()
+                && o.kind == kind
+                && !o.doc.input.credit()
+                && o.doc.input.customer_id == input.customer_id =>
+        {
+            note.original_number = o.original_number();
+            note.original_issue_date = Some(o.doc.input.issue_date.clone());
+            Ok(Some(o))
+        }
+        Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {
+            if !issuing {
+                return Ok(None);
+            }
+            let field = if credit { "credit_note.original_invoice_id" } else { "debit_note.original_invoice_id" };
+            Err(AppError::field(field, "invalid"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// A document in another currency without a rate takes the Central Bank's for its date of supply; returns
 /// where its rate came from (docs/FX-RATES.md). A credit note keeps its invoice's rate, given by the caller.
 async fn vat_rate(st: &AppState, ctx: &CompanyCtx, input: &mut InvoiceInput) -> AppResult<Option<crate::fx::Source>> {
@@ -2464,6 +2506,7 @@ pub(crate) async fn insert_draft_tx(
     normalize(&mut input);
     need_purchases(ctx, &input.kind, true)?;
     need_assets(ctx, &input)?;
+    linked_original(st, ctx, &mut input, false).await?;
     let fx_source = vat_rate(st, ctx, &mut input).await?;
     validate(&input)?;
     let customer = customers::load(&st.db, ctx, input.customer_id.unwrap())
@@ -2521,6 +2564,8 @@ pub async fn update(
     ctx.require(Role::Accountant)?;
     let (mut input, version) = (edit.input, v::version(&edit.updated_at)?);
     normalize(&mut input);
+    need_purchases(&ctx, &input.kind, true)?;
+    linked_original(&st, &ctx, &mut input, false).await?;
     let fx_source = vat_rate(&st, &ctx, &mut input).await?;
     validate(&input)?;
     let mut s = load_any(&st, &ctx, id, true).await?;
@@ -2691,29 +2736,14 @@ pub(crate) async fn issue_loaded(
     // A self-billed credit note corrects a self-billed invoice of the same supplier, and books against its purchase.
     let credit = s.doc.input.credit();
     let self_billed = s.kind == "self_billed";
-    let reference = if credit { &s.doc.input.credit_note } else { &s.doc.input.debit_note };
-    let original = reference.as_ref().and_then(|c| c.original_invoice_id);
+    let linked = linked_original(st, ctx, &mut s.doc.input, true).await?;
+    let original = linked.as_ref().map(|o| o.id);
     let mut inherited_b2c = None;
     let mut inherited_deemed = None;
     let mut inherited_exclusion = None;
     let mut inherited_intra = None;
     let mut bill = None;
-    if let Some(original) = original {
-        let field = if credit { "credit_note.original_invoice_id" } else { "debit_note.original_invoice_id" };
-        let invalid = || AppError::field(field, "invalid");
-        let o = match fetch(st, ctx, original, self_billed).await {
-            Err(AppError::Api { code: "not_found", .. }) => return Err(invalid()),
-            other => other?,
-        };
-        // Checked first: a draft moved to another buyer must not keep the status of someone else's invoice.
-        let invoice = if self_billed { "self_billed" } else { "invoice" };
-        if !o.issued()
-            || o.kind != invoice
-            || o.doc.input.credit()
-            || o.doc.input.customer_id != s.doc.input.customer_id
-        {
-            return Err(invalid());
-        }
+    if let Some(o) = linked {
         // A sale our customer self-bills: while its agreement covers them, the customer issues the notes correcting it
         // too (Executive Regulation Art. 59(9), 60(4)-(5): one we issued would be no tax invoice or tax credit note).
         if o.doc.raised_by_buyer.is_some()
@@ -3137,7 +3167,7 @@ async fn credit_references(
         {
             return Err(invalid());
         }
-        let number = o.doc.raised_by_buyer.as_ref().map(|r| r.number.clone()).or(o.number.clone()).unwrap_or_default();
+        let number = o.original_number().unwrap_or_default();
         out.push(InvoiceRef { invoice_id: Some(o.id), number, issue_date: o.doc.input.issue_date.clone() });
     }
     Ok(out)
@@ -3664,8 +3694,7 @@ pub fn note_input(
     let o = &orig.doc.input;
     let reference = CreditNoteRef {
         original_invoice_id: Some(orig.id),
-        // A sale our customer raised names its number, not ours with the buyer's TRN added.
-        original_number: orig.doc.raised_by_buyer.as_ref().map(|r| r.number.clone()).or(orig.number.clone()),
+        original_number: orig.original_number(),
         original_issue_date: Some(o.issue_date.clone()),
         reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
         reason,
