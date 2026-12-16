@@ -338,12 +338,16 @@ wage due counts as unpaid.
   loan instalments are left out; `under_85_lawful`: below it only when they count. Readings of how lawful
   deductions count differ, so both are shown, and the approval answer lists them as `warnings`.
 - **Bell**: owners and admins who reach payroll see wages due within 3 days, or late, while the month's regular run
-  is not paid (once the company runs payroll here, for months with someone employed), and final settlements due
+  is not paid (once the company runs payroll here, for months with outstanding regular pay), and final settlements due
   within 3 days or late.
+  The calendar and bell exclude days covered by an approved or paid final settlement from regular
+  pay. The calendar counts workers still needing regular pay, or the workers on the approved run.
+  A partial settlement leaves the earlier days due. Unpaid settlements keep their own deadlines.
 - **Email**: the hourly housekeeping emails owners and admins three days before payday and on payday while the
   month's run is not paid (companies that ran payroll in the last three months), and once for each settlement 3
   days before its due date. It holds no company key: the email is built from the runs' plaintext month, kind,
-  status and due date and names no one and no amount; each stage is sent once (`payroll_reminders`).
+  status and due date and names no one and no amount. Without a run it can only ask to check any
+  remaining wages. Each stage is sent once (`payroll_reminders`).
 - **WPS calendar** (`GET /payroll/wps-compliance?year=`): per month the due date, the run's status, payment date,
   days late or overdue and the workers below 85%; the year's settlements likewise. Months before the first
   regular run are not counted as overdue. When the bank was asked for the ministry's WPS status ([Through the

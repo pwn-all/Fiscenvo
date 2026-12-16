@@ -14,7 +14,7 @@ use sqlx::Row;
 use time::{Date, Duration, Month};
 use uuid::Uuid;
 
-use super::{Run, load_employees, load_runs, month_bounds, month_key};
+use super::{Employee, Run, load_employees, load_runs, month_bounds, month_key, salary_period};
 use crate::AppState;
 use crate::access::Area;
 use crate::company::{CompanyCtx, Role};
@@ -35,6 +35,19 @@ fn months_due(today: Date) -> Vec<Date> {
     [previous, this].into_iter().filter(|m| today + Duration::days(AHEAD) >= payday(*m)).collect()
 }
 
+/// A final settlement carries its own deadline. Check the same remaining days as a regular run.
+fn regular_workers<'a>(employees: &'a [Employee], runs: &'a [Run], month: Date) -> impl Iterator<Item = &'a Employee> {
+    let (from, to) = month_bounds(month);
+    employees.iter().filter(move |e| salary_period(e, runs, from, to).is_some())
+}
+
+fn regular_unpaid(run: Option<&Run>, due: impl FnOnce() -> bool) -> bool {
+    match run {
+        Some(r) if r.status != "draft" => r.status != "paid",
+        _ => due(),
+    }
+}
+
 /// The bell: wages of a month whose regular run is not paid when payday is near or passed (once payroll runs here),
 /// and final settlements not paid near or after their due date.
 fn due_notices(cid: Uuid, runs: &[Run], employed: impl Fn(Date) -> bool, today: Date) -> Vec<Value> {
@@ -49,7 +62,7 @@ fn due_notices(cid: Uuid, runs: &[Run], employed: impl Fn(Date) -> bool, today: 
     let uses = runs.iter().any(|r| r.kind == "regular");
     for month in months_due(today) {
         let run = runs.iter().find(|r| r.kind == "regular" && r.month == month);
-        if run.is_some_and(|r| r.status == "paid") || (run.is_none() && !(uses && employed(month))) {
+        if !regular_unpaid(run, || uses && employed(month)) {
             continue;
         }
         let due = payday(month);
@@ -69,10 +82,7 @@ pub(crate) async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Va
         return Ok(Vec::new());
     }
     let (runs, employees) = (load_runs(st, ctx).await?, load_employees(st, ctx).await?);
-    let employed = |m: Date| {
-        let (from, to) = month_bounds(m);
-        employees.iter().any(|e| e.data.validate().is_ok() && e.data.active_in(from, to).is_some())
-    };
+    let employed = |m| regular_workers(&employees, &runs, m).any(|e| e.data.validate().is_ok());
     Ok(due_notices(ctx.id, &runs, employed, crate::invoices::today()))
 }
 
@@ -101,12 +111,14 @@ async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query
         if month > today {
             break;
         }
-        let (from, to) = month_bounds(month);
-        let employed = employees.iter().filter(|e| e.data.active_in(from, to).is_some()).count();
         let run = runs.iter().find(|r| r.kind == "regular" && r.month == month);
+        let employed = match run {
+            Some(r) if r.status != "draft" => r.data.lines.len(),
+            _ => regular_workers(&employees, &runs, month).count(),
+        };
         let due = payday(month);
         let late = run.and_then(|r| r.data.paid_on.as_ref().map(|_| r.late_days()));
-        let open = run.map_or(employed > 0 && first.is_some_and(|f| month >= f), |r| r.status != "paid");
+        let open = regular_unpaid(run, || employed > 0 && first.is_some_and(|f| month >= f));
         let overdue = open && today > due;
         let (under, lawful) = run.map(Run::under_85).unwrap_or_default();
         months.push(json!({
@@ -161,12 +173,19 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
             let pay = payday(month);
             let stage = if today >= pay { 0 } else { AHEAD };
             let m = format!("{:02}/{}", u8::from(month.month()), month.year());
-            let text = format!(
-                "Under the Wage Protection System (Ministerial Resolution No. 340 of 2026), the wages of {} {} must be paid \
+            // Housekeeping cannot read sealed employee dates or final salary coverage.
+            let text = if status.is_none() {
+                format!(
+                    "Please check any regular wages still due for {m} by {pay}. Exclude wages already settled on departure.\nيرجى التحقق من أي أجور متبقية لشهر {m} بحلول {pay}، باستثناء الأجور التي سُوّيت عند انتهاء الخدمة."
+                )
+            } else {
+                format!(
+                    "Under the Wage Protection System (Ministerial Resolution No. 340 of 2026), the wages of {} {} must be paid \
                  on {pay}. The pay run is not marked as paid yet.\nبموجب نظام حماية الأجور (القرار الوزاري رقم 340 لعام 2026)، يجب دفع أجور {m} في {pay}. لم يتم وضع علامة «مدفوع» على دفعة الأجور هذه بعد.",
-                month.month(),
-                month.year(),
-            );
+                    month.month(),
+                    month.year(),
+                )
+            };
             due.entry(company).or_default().push((format!("payday:{}:{stage}", month_key(month)), text));
         }
     }

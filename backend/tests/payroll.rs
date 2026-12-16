@@ -2516,6 +2516,49 @@ async fn gratuity_corrections_start_in_the_next_open_run() {
 }
 
 #[tokio::test]
+async fn wps_omits_salary_covered_by_the_final_settlement() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let this = fiscenvo::invoices::today().replace_day(1).unwrap();
+    let prev = this.previous_day().unwrap().replace_day(1).unwrap();
+    let earlier = prev.previous_day().unwrap().replace_day(1).unwrap();
+    let month = &prev.to_string()[..7];
+    let last = prev.replace_day(15).unwrap().to_string();
+    let e = w.ceo.ok("POST", &p("employees"), Some(person("Riya", "331", "IN", "2024-01-01", "9000", "0", None))).await;
+    approved_run(&mut w.ceo, &base, &earlier.to_string()[..7]).await;
+    let salary = json!({ "employee_id": e["id"], "last_day": last, "reason": "resignation", "leave_days": "0", "salary_days":15 });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(salary)).await;
+    let path = p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()));
+    w.ceo.approve_payroll(&path).await;
+    w.ceo.ok("POST", &format!("{path}/paid"), Some(json!({"date":last}))).await;
+    let report = p(&format!("payroll/wps-compliance?year={}", prev.year()));
+    let calendar = w.ceo.ok("GET", &report, None).await;
+    let i = u8::from(prev.month()) as usize - 1;
+    assert_eq!(calendar["months"][i]["overdue_days"], 0);
+    assert_eq!(calendar["months"][i]["employees"], 0);
+    assert_eq!(calendar["settlements"][0]["status"], "paid");
+    let wages = |bell: &Value| {
+        bell["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["key"].as_str().is_some_and(|k| k.starts_with(&format!("payroll:{month}:"))))
+    };
+    assert!(!wages(&w.ceo.ok("GET", &p("notifications?notices=true"), None).await));
+
+    // Another employee with one day remaining still needs a regular run.
+    let x =
+        w.ceo.ok("POST", &p("employees"), Some(person("Raj", "332", "IN", &prev.to_string(), "9000", "0", None))).await;
+    let salary =
+        json!({"employee_id":x["id"],"last_day":last,"reason":"resignation","leave_days":"0","salary_days":14});
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(salary)).await;
+    w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()))).await;
+    assert_eq!(w.ceo.ok("GET", &report, None).await["months"][i]["employees"], 1);
+    assert!(wages(&w.ceo.ok("GET", &p("notifications?notices=true"), None).await));
+}
+
+#[tokio::test]
 async fn settlement_releases_only_provisions_already_posted() {
     let Some(mut w) = Wps::new().await else { return };
     let base = company(&mut w.ceo).await;
