@@ -912,6 +912,8 @@ export type Expense = ExpenseInput & {
 	decision?: { status: 'approved' | 'rejected'; by_name: string; at: string; comment?: string | null } | null;
 	/** The supplier profile a bill is paid to (docs/SUPPLIERS.md); an admin changes it (PayeePicker). */
 	supplier_id?: string | null;
+	/** An imported bill keeps the amount in the opening journal. */
+	imported_cutover?: string | null;
 	/** Posted while "corrections by adjusting entries only" is on: only notes, project, payment, Corporate Tax tags,
 	 * custom fields and the file change; corrections reverse it (docs/LEDGER.md "Corrections by adjusting entries"). */
 	adjusting_only?: boolean;

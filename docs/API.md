@@ -1491,6 +1491,9 @@ use the boolean fields `credit_note` and `debit_note`. Flat rows with the same s
 number and date become lines of one purchase. Conflicting header details, including currency or
 due date, reject the group with `inconsistent_header` in the row errors.
 
+An expense with `imported_cutover` has `adjusting_only: true`. Changing its posted fields, deleting
+it or reversing it returns `409 opening_balance`. Notes, due dates and settlements remain editable.
+
 **Concurrent edits.** `PUT /expenses/:id` with the `updated_at` the expense was read with is refused with
 `409 expense_changed` when someone changed it since; without it the version the request itself read is
 used.

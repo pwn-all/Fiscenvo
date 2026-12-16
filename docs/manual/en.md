@@ -1159,7 +1159,9 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
 - **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the
   cut-over**, bring in what was still open at your cut-over date from a spreadsheet, after posting the opening journal
   on that date (section 2 of [MIGRATION.md](../MIGRATION.md#open-items-from-a-spreadsheet)): they stay out of VAT
-  returns and e-invoicing and later payments clear them.
+  returns and e-invoicing and later payments clear them. For an imported purchase you can change the
+  notes or due date. Use an adjusting entry to correct its opening amount and reconcile it to the
+  original supplier statement.
 
 ---
 

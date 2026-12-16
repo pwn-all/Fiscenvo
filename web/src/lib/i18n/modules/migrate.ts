@@ -1,5 +1,6 @@
 // Strings for moving a company from another app (Settings → Import / Export). `ar` must cover every key of `en`.
 export const en = {
+	'err.opening_balance': 'The opening journal holds this bill. You can update notes and payments. Use an adjusting entry to correct opening balances.',
 	'mig.title': 'Move from Zoho Books, QuickBooks, Xero or Tally',
 	'mig.intro':
 		'Bring your books over at a cut-over date: the opening balances, customers, items, invoices and bills still open on that date, and an archive of settled documents for reference.',
@@ -86,6 +87,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'err.opening_balance': 'The opening journal holds this bill. You can update notes and payments. Use an adjusting entry to correct opening balances.',
 	'mig.title': 'الانتقال من Zoho Books أو QuickBooks أو Xero أو Tally',
 	'mig.intro':
 		'انقل دفاترك في تاريخ انتقال محدد: الأرصدة الافتتاحية والعملاء والأصناف والفواتير والفواتير الواردة التي لا تزال مفتوحة في ذلك التاريخ، وأرشيف للمستندات المسددة للرجوع إليه.',

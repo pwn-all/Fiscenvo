@@ -3,6 +3,7 @@
 //! (B006). After each phase both trial balances balance, 2000 equals the open bills and the VAT return equals what
 //! the ledger booked in 1300 and 2100 (with the FAF's own check).
 
+use axum::http::StatusCode;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
@@ -29,6 +30,52 @@ fn document(supplier: &str, trn: Option<&str>, country: &str, number: &str, date
         e[k] = v.clone();
     }
     e
+}
+
+async fn opening_bill(u: &mut User, base: &str, cut: &str) -> Value {
+    u.post(
+        &format!("{base}/ledger/journals"),
+        json!({"date":cut,"memo":"Opening balances",
+            "lines":[{"account":"3000","debit":"1000","credit":"0"},{"account":"2000","debit":"0","credit":"1000"}]
+        }),
+    )
+    .await;
+    let result = u
+        .post(
+            &format!("{base}/opening-items/import"),
+            json!({"cutover":cut,"kind":"bills",
+                "rows":[{"number":"G-10","date":cut,"due_date":cut,"contact":"Gulf","trn":TRN_GULF,"open":"1000"}]
+            }),
+        )
+        .await;
+    assert_eq!(result["checks"]["matches"], true);
+    u.get(&format!("{base}/expenses")).await[0].clone()
+}
+
+#[tokio::test]
+async fn an_opening_bill_keeps_its_principal_and_payments() {
+    let Some(mut co) = Co::start("Owner", profile("Falcon Trading LLC", "", "100123456700003")).await else { return };
+    let u = &mut co.owner;
+    let day = today().to_string();
+    let mut bill = opening_bill(u, &co.base, &(today() - time::Duration::days(1)).to_string()).await;
+    let path = format!("{}/expenses/{}", co.base, id(&bill));
+    // Notes and settlement terms remain editable.
+    bill["notes"] = json!("Pay in full");
+    bill["due_date"] = json!(day);
+    let mut edit = u.put(&path, bill).await;
+    assert_eq!(edit["notes"], "Pay in full");
+    edit["net_amount"] = json!("1300");
+    let changed = u.call("PUT", &path, Some(edit)).await;
+    u.post(&format!("{path}/payments"), json!({"date":day,"amount":"1000","method":"cash"})).await;
+    let removed = u.call("DELETE", &path, None).await;
+    assert_eq!((changed.0, removed.0), (StatusCode::CONFLICT, StatusCode::CONFLICT));
+    assert_eq!(changed.1["error"], "opening_balance");
+    assert_eq!(removed.1["error"], "opening_balance");
+    let tb = check_books(u, &co.base, &day, "settled opening payable", Expect::default()).await;
+    assert_eq!(tb.get("2000"), Decimal::ZERO);
+    let paid = u.get(&format!("{}/expenses", co.base)).await[0].clone();
+    assert_eq!(d(&paid["open_balance"]), Decimal::ZERO);
+    assert_eq!(paid["payments"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

@@ -282,7 +282,7 @@
 					<!-- Goods for the profit margin scheme bought from a person who is not registered (Executive Regulation Art. 29(6)(b)). -->
 					<button class="btn sm ghost" onclick={() => marginInvoice(editing!)}>{t('mg.purchase_invoice')}</button>
 				{/if}
-				{#if editing.adjusting_only && !correcting && canWrite() && !editing.locked}
+				{#if editing.adjusting_only && !editing.imported_cutover && !correcting && canWrite() && !editing.locked}
 					<button class="btn sm" onclick={() => (correcting = true)}>{t('exp.reenter')}</button>
 					<button class="btn sm ghost" onclick={() => reverseOnly(editing!)}>{t('exp.reverse')}</button>
 				{/if}

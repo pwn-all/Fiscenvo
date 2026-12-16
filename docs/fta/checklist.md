@@ -321,7 +321,9 @@ made through adjusting the journal entries?"**
   re-enter** (a reversal dated as the original entries, so the purchase stays in its VAT period, plus a
   linked corrected copy), journals by a reversal and a new journal, anything in a filed period by an entry
   dated in an open one. Edits and deletions of posted purchases are refused (`409 adjusting_entries_only`);
-  notes, tags, files and payments stay editable. With the setting off, expenses of a period not yet filed
+  notes, tags, files and payments stay editable. The opening journal holds the principal of imported
+  purchases, so both modes require an adjusting entry for those (`409 opening_balance`). With the
+  setting off, other expenses of a period not yet filed
   are edited in place and each edit keeps who, when and the previous and new values ([Gap 8](#gaps)). A company
   created as VAT-registered in the web app starts with the setting on; Tax → Archive → *Certification readiness*
   shows a configuration with it off as not conforming. A purchase matched to a bank line is reversed and entered

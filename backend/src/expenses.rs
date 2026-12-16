@@ -1755,7 +1755,7 @@ fn out(e: &StoredExpense, residual: (Decimal, Decimal), locked: bool, frozen: bo
         o.insert("open_balance".into(), json!(e.open_balance())); // what is left to apply
     }
     o.insert("locked".into(), json!(locked));
-    o.insert("adjusting_only".into(), json!(frozen && e.booked()));
+    o.insert("adjusting_only".into(), json!(e.imported.is_some() || (frozen && e.booked())));
     o.insert("imported_cutover".into(), json!(e.imported.map(|d| d.to_string())));
     o.insert("approval".into(), json!(e.approval));
     o.insert("ever_booked".into(), json!(e.ever_booked || e.approval.is_none())); // also right after an approval
@@ -2085,7 +2085,9 @@ pub async fn update(
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
     // A posted purchase under "adjusting entries only" keeps its dimensions as posted (B115): not filled again from
     // today's defaults, compared as sent below.
-    let frozen = e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?;
+    // The opening journal holds this principal. An imported bill posts only later
+    // settlements, so a change of principal could never reach the control account.
+    let frozen = e.imported.is_some() || (e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?);
     let sent: Vec<crate::dimensions::Dims> =
         std::iter::once(data.dims.clone()).chain(data.lines.iter().map(|l| l.dims.clone())).collect();
     if !frozen {
@@ -2152,6 +2154,7 @@ pub async fn update(
             l.dims.clone_from(dims);
         }
         if data.posted() != e.data.posted() {
+            ensure_not_opening(&e)?;
             return Err(filings::adjusting_entries_only("purchase"));
         }
     }
@@ -2565,12 +2568,20 @@ pub(crate) async fn change_settlement(
     Ok((before, after))
 }
 
+fn ensure_not_opening(e: &StoredExpense) -> AppResult<()> {
+    if e.imported.is_some() {
+        return Err(AppError::conflict(
+            "opening_balance",
+            "This bill was brought over with the opening balances: correct it with a journal",
+        ));
+    }
+    Ok(())
+}
+
 /// `409 bill_has_payments` while payments or applied credit are recorded on it: they would leave the books with it (a
 /// reversal or a deletion), the other document of an application still counting it. Remove them first.
 fn ensure_no_payments(e: &StoredExpense) -> AppResult<()> {
-    if e.is_bill() && e.imported.is_none() && !e.data.paid().is_empty()
-        || e.data.paid().iter().any(|p| p.applied_with.is_some())
-    {
+    if e.is_bill() && !e.data.paid().is_empty() || e.data.paid().iter().any(|p| p.applied_with.is_some()) {
         return Err(AppError::conflict(
             "bill_has_payments",
             "Payments or credit are recorded on this purchase: remove them (or undo their bank match) first",
@@ -3191,6 +3202,7 @@ pub async fn remove(
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
+    ensure_not_opening(&e)?;
     if e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await? {
         return Err(filings::adjusting_entries_only("purchase"));
     }
@@ -3368,12 +3380,7 @@ async fn ensure_reversible_as(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense
     if e.approval.is_some() {
         return Err(AppError::conflict("not_posted", "This purchase is not in the books: edit or delete it instead"));
     }
-    if e.imported.is_some() {
-        return Err(AppError::conflict(
-            "opening_balance",
-            "This bill was brought over with the opening balances: correct it with a journal",
-        ));
-    }
+    ensure_not_opening(e)?;
     crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
     ensure_no_payments(e)?;
     // A matched purchase is reversed with its corrected copy, the match moving to it (`rematch`), or after the line is
