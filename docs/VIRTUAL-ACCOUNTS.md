@@ -27,7 +27,7 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
   customer after their last open invoice has been paid. A number, IBAN or reference that
   several customers' virtual accounts name (a test bank's fixed answers) names none of them.
 - **The bank's statement as evidence.** Accountants fetch the bank's own statement of the virtual account for a
-  period (at most 366 days, up to today); **Save to Files** keeps it as a PDF in Files, linked to the customer. The
+  period (at most 366 days, up to today). **Save to Files** keeps it as a PDF linked to the customer. Missing or malformed lines, a further page or over 5,000 rows prevent saving a partial statement. Request shorter intervals or check the source with the bank (Cabinet Decision 74/2023, Arts. 2 and 4). The
   references of its lines are remembered for the matching above. A closing changes the account's status only, so
   references a statement stores meanwhile stay.
 - **Close** records **Being closed** before contacting the bank. New invoices and customer statements stop using the IBAN

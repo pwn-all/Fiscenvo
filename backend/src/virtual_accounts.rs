@@ -204,15 +204,27 @@ pub(crate) struct VaLine {
     reference: Option<String>,
 }
 
-/// The lines of the bridge's statement answer; lines without an id, a date, an amount or a currency are left out.
-pub(crate) fn statement_lines(v: &Value) -> Vec<VaLine> {
+/// A PDF is the evidence for the entire requested period (CD 74/2023, Arts. 2 and 4). Reject a partial
+/// or malformed response before it supplies either a matching reference or a document.
+pub(crate) fn statement_lines(v: &Value) -> AppResult<Vec<VaLine>> {
+    let incomplete = || {
+        AppError::new(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "virtual_statement_incomplete",
+            "Request a shorter period or check the bank's statement data",
+        )
+    };
+    let lines = v["lines"].as_array().ok_or_else(incomplete)?;
+    if lines.len() > crate::reports::MAX_ROWS
+        || (!v["next_cursor"].is_null() && v["next_cursor"] != "")
+        || v["has_more"] == true
+    {
+        return Err(incomplete());
+    }
     let cut = |s: &str, n: usize| s.chars().filter(|c| !c.is_control()).take(n).collect::<String>();
-    v["lines"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(5000)
-        .filter_map(|l| {
+    lines
+        .iter()
+        .map(|l| {
             let s = |k: &str| l[k].as_str().map(str::trim).filter(|x| !x.is_empty());
             let currency = s("currency").filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()))?;
             Some(VaLine {
@@ -224,7 +236,8 @@ pub(crate) fn statement_lines(v: &Value) -> Vec<VaLine> {
                 reference: s("reference").map(|r| cut(r, 100)),
             })
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(incomplete)
 }
 
 // ---------------------------------------------------------------------------
@@ -675,7 +688,7 @@ async fn statement(
     let body = json!({ "action": "statement", "account": va.data.account, "id": number,
                        "from": from.to_string(), "to": to.to_string() });
     let v = bankfeeds::capability(&st, &ctx, offer.feed, FEATURE, FEATURE, body, false).await?;
-    let lines = statement_lines(&v);
+    let lines = statement_lines(&v)?;
     let refs: Vec<String> = lines.iter().filter_map(|l| l.reference.clone()).filter(|r| norm(r).len() >= 6).collect();
     if refs.iter().any(|r| !va.data.refs.contains(r)) {
         // Added to the references as stored now, under the row's lock: a statement asked meanwhile keeps its own.
@@ -782,7 +795,8 @@ mod tests {
             { "id": "c", "booking_date": "2026-12-01", "amount": "x", "currency": "AED" },
             { "booking_date": "2026-12-01", "amount": "1", "currency": "AED" },
             { "id": "d", "booking_date": "2026-12-01", "amount": "1", "currency": "aed" }] });
-        let lines = statement_lines(&v);
+        assert!(statement_lines(&v).is_err());
+        let lines = statement_lines(&json!({"lines":[v["lines"][0]]})).unwrap();
         assert_eq!(lines.len(), 1);
         assert_eq!((lines[0].amount, lines[0].reference.as_deref()), (Decimal::new(10000, 2), Some("TT2612010000417")));
         assert_eq!(norm("AE30 0330-0000"), "AE3003300000");

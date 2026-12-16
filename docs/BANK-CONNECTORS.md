@@ -337,7 +337,7 @@ id of it) and name the payer ([VIRTUAL-ACCOUNTS.md](VIRTUAL-ACCOUNTS.md)). One `
 | `create` | `reference` (the payer's id at the company, 1–105 characters), `name?` (shown at the bank, up to 105), `idempotency_key` | `virtual_account` |
 | `status` | `idempotency_key` (of a `create`) | `virtual_account`; `status: "not_found"` only when the bank says it never received it (any answer without the request is `pending`): `create` may be sent again with the same key |
 | `close` | `id` (the virtual account's number), `idempotency_key` | `virtual_account` (`closed`, or `pending` while the bank works); safe to repeat with the same key |
-| `statement` | `id`, `from`, `to` | `{ lines }`, statement lines as `/v1/statements` gives them (money in positive): the bank's own record of the virtual account; `provider_unavailable` with `retry_after` while the bank prepares it |
+| `statement` | `id`, `from`, `to` | `{ lines }`, one complete list of at most 5,000 valid statement lines as `/v1/statements` gives them (money in positive): the bank's own record of the virtual account; `provider_unavailable` with `retry_after` while the bank prepares it |
 
 `virtual_account` is `{ id?, iban?, currency?, status: "pending" | "active" | "rejected" | "closed" | "not_found",
 reason? }`: `id` once the bank has numbered it, `iban` only with valid check digits, `reason` a bank code (never free

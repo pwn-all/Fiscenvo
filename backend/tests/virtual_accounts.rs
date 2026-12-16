@@ -32,6 +32,7 @@ struct Fake {
     interrupt_close: Option<String>,
     /// The references of the next statements' first line, one per statement (then the usual one).
     refs: Vec<&'static str>,
+    next_statement: Option<Value>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -136,13 +137,13 @@ fn answer(fake: &Shared, b: &Value) -> (u16, Value) {
         "status" => (200, json!({ "virtual_account": { "status": "not_found" } })),
         "close" if f.mode == "refused" => (400, json!({"error":"invalid_request","message":"refused"})),
         "close" => (200, json!({ "virtual_account": { "id": b["id"], "status": "closed" } })),
+        "statement" if f.next_statement.is_some() => (200, f.next_statement.take().unwrap()),
         "statement" => (
             200,
             json!({ "lines": [
                             { "id": "v1", "booking_date": "2026-12-01", "amount": "315.00", "currency": "AED",
                               "description": "Transfer",
-                              "reference": if f.refs.is_empty() { "TT2612010000417" } else { f.refs.remove(0) } },
-                            { "id": "v2", "booking_date": "bad", "amount": "1", "currency": "AED" }] }),
+                              "reference": if f.refs.is_empty() { "TT2612010000417" } else { f.refs.remove(0) } }] }),
         ),
         _ => (400, json!({ "error": "invalid_request", "message": "action" })),
     };
@@ -393,7 +394,7 @@ async fn virtual_accounts_through_the_bridge() {
     let (status, err) = acct.call("POST", &statement, Some(json!({ "from": "2026-12-02", "to": "2026-12-01" }))).await;
     assert_eq!((status, err["fields"]["to"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
     let s = acct.ok("POST", &statement, Some(json!({ "from": "2026-12-01", "to": "2026-12-01", "save": true }))).await;
-    assert_eq!(s["lines"].as_array().unwrap().len(), 1, "a malformed line is left out: {s}");
+    assert_eq!(s["lines"].as_array().unwrap().len(), 1);
     assert_eq!(s["lines"][0]["reference"], "TT2612010000417");
     let file = s["file_id"].as_str().unwrap();
     let linked = ceo.ok("GET", &format!("{base}/files?link=customer:{oasis}"), None).await;
@@ -757,13 +758,10 @@ async fn a_corrected_e_invoice_keeps_the_virtual_account() {
     assert!(live_fake.lock().unwrap().calls.is_empty());
 }
 
-/// Two statements of one virtual account asked at once, the bank naming another reference in each: both references are
-/// kept, so a receipt naming either is suggested for the customer's invoice.
-#[tokio::test]
-async fn overlapping_statements_keep_both_references() {
+async fn statement_account() -> Option<(sqlx::PgPool, Browser, Shared, String, String, String, Value)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
-        return;
+        return None;
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
@@ -788,6 +786,38 @@ async fn overlapping_statements_keep_both_references() {
     let oasis = customer(&mut ceo, &base, "Oasis Retail").await;
     let va = format!("{base}/customers/{oasis}/virtual-account");
     let opened = ceo.ok("POST", &va, Some(json!({ "bank_account_id": main }))).await;
+    Some((db, ceo, fake, base, main, oasis, opened))
+}
+
+#[tokio::test]
+async fn virtual_statements_refuse_incomplete_evidence() {
+    let Some((_, mut ceo, fake, base, _, oasis, _)) = statement_account().await else { return };
+    let path = format!("{base}/customers/{oasis}/virtual-account/statement");
+    let range = |save: bool| json!({"from":"2026-12-01","to":"2026-12-01","save":save});
+    let records = |n: usize| json!({"lines": (0..n).map(|id| json!({"id":format!("L{id}"),"booking_date":"2026-12-01","amount":"1.00","currency":"AED"})).collect::<Vec<_>>()});
+    fake.lock().unwrap().next_statement = Some(records(5000));
+    let full = ceo.ok("POST", &path, Some(range(false))).await;
+    assert_eq!(full["lines"].as_array().unwrap().len(), 5000);
+    for (answer, save) in [
+        (records(5001), false),
+        (json!({"next_cursor":"more","lines":[]}), true),
+        (json!({"lines":[{"id":"bad","currency":"AED"}]}), true),
+        (json!({}), true),
+    ] {
+        fake.lock().unwrap().next_statement = Some(answer);
+        let (status, err) = ceo.call("POST", &path, Some(range(save))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("virtual_statement_incomplete")));
+    }
+    let linked = ceo.ok("GET", &format!("{base}/files?link=customer:{oasis}"), None).await;
+    assert!(!linked.to_string().contains("Virtual account"));
+}
+
+/// Two statements of one virtual account asked at once, the bank naming another reference in each: both references are
+/// kept, so a receipt naming either is suggested for the customer's invoice.
+#[tokio::test]
+async fn overlapping_statements_keep_both_references() {
+    let Some((db, mut ceo, fake, base, main, oasis, opened)) = statement_account().await else { return };
+    let va = format!("{base}/customers/{oasis}/virtual-account");
     let invoices = [invoice(&mut ceo, &base, &oasis, "300").await, invoice(&mut ceo, &base, &oasis, "400").await];
     fake.lock().unwrap().refs = vec!["RA0000001", "RB0000002"];
     // Both have the bank's answer before either writes it.

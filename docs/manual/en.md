@@ -1147,7 +1147,7 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   arrive in, check whether it says **Sandbox** (test data) or **Live**, and confirm. Once the bank has opened it, its
   IBAN is printed on that customer's invoices (also in the e-invoice) and statements, and payments into it are
   matched to the customer's invoices by themselves. **Bank statement** shows what the bank recorded in it and
-  **Save to Files** keeps it as evidence. **Close** stops new invoices from using the number. If the bank has yet to confirm closure, choose **Refresh**. Close test accounts before switching
+  **Save to Files** keeps it as evidence. For more than 5,000 entries request shorter periods. The app refuses incomplete statements. **Close** stops new invoices from using the number. If the bank has yet to confirm closure, choose **Refresh**. Close test accounts before switching
   to a live bank. Disconnected test numbers stay off new invoices and statements. See
   [VIRTUAL-ACCOUNTS.md](../VIRTUAL-ACCOUNTS.md).
 - **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the

@@ -2916,14 +2916,24 @@ fn fuzz_virtual_account_answers() {
     let lines = r#"{"lines":[{"id":"v1","booking_date":"2026-12-01","amount":"315.00","currency":"AED","description":"Transfer","reference":"TT2612010000417"}]}"#;
     const D: &[&[u8]] =
         &[b"\"status\"", b"\"active\"", b"\"not_found\"", b"\"iban\"", b"\"lines\"", b"\"amount\"", b"[", b"{"];
-    fuzz("virtual account answers", seeds(&[account, lines]), D, nasty_texts(), 1500, |b| {
-        let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
-        if let Some(a) = crate::virtual_accounts::answer(&v) {
-            assert!(a.iban.as_deref().is_none_or(crate::validate::is_iban));
-        }
-        assert!(crate::virtual_accounts::statement_lines(&v).len() <= 5000);
-    });
+    fuzz(
+        "virtual account answers",
+        seeds(&[account, lines, r#"{"lines":[],"next_cursor":"more"}"#]),
+        D,
+        nasty_texts(),
+        1500,
+        |b| {
+            let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+            if let Some(a) = crate::virtual_accounts::answer(&v) {
+                assert!(a.iban.as_deref().is_none_or(crate::validate::is_iban));
+            }
+            if let Ok(rows) = crate::virtual_accounts::statement_lines(&v) {
+                assert!(rows.len() <= 5000);
+                assert_eq!(rows.len(), v["lines"].as_array().unwrap().len());
+            }
+        },
+    );
     let many = json!({ "lines": (0..6000).map(|i| json!({ "id": format!("l{i}"), "booking_date": "2026-12-01",
                                                           "amount": "1", "currency": "AED" })).collect::<Vec<_>>() });
-    assert_eq!(crate::virtual_accounts::statement_lines(&many).len(), 5000);
+    assert!(crate::virtual_accounts::statement_lines(&many).is_err());
 }
