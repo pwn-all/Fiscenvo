@@ -62,6 +62,11 @@ export type SavedMapping = {
 };
 export type Profile = { supplier_name?: string | null; supplier_trn?: string | null; orders_invoiced: boolean; mapping?: SavedMapping | null };
 export type Overview = { settlements: Settlement[]; profiles: Record<Marketplace, Profile>; amazon_plugin: boolean };
+/** Evidence and approval belong to one file. Only the mapping and supplier profile are reusable. */
+export function settlementForm() {
+	return { feeInvoice: '', feeExpense: '', overlapOk: false };
+}
+
 export type ImportBody = {
 	marketplace: Marketplace;
 	reference?: string;

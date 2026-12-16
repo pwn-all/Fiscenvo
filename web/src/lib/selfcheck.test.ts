@@ -1005,6 +1005,16 @@ test('marketplace presets map the synthetic noon and Amazon reports', () => {
 	}
 });
 
+test('marketplace import starts each report without previous evidence or overlap approval', async () => {
+	const { settlementForm } = await import('./marketplaces.ts');
+	const first = settlementForm();
+	first.feeInvoice = 'F1';
+	first.feeExpense = 'first';
+	first.overlapOk = true;
+	const next = settlementForm();
+	assert.deepEqual([next.feeInvoice, next.feeExpense, next.overlapOk], ['', '', false]);
+});
+
 test('settlement mapping: types, fee signs, payout rows, currencies and dates', () => {
 	assert.equal(parseCsv('a\tb\n1\t2\n').headers[1], 'b', 'tab-separated');
 	assert.equal(presetKind('Order / ItemPrice / Tax', 'amazon_v2'), 'sale');

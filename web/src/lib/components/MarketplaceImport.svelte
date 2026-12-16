@@ -6,7 +6,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date as day, money, today } from '#lib/format.ts';
 	import { mapSettlement, normDecimal, parseCsv, presetKind, readXlsx, ROW_KINDS, SETTLEMENT_KINDS, settlementMapping, type Csv, type Marketplace, type SettlementMapping, type SettlementPayout } from '#lib/importers.ts';
-	import { MARKETPLACES, presetsFor, restoreMapping, saveMapping, type ImportBody, type Overview, type Settlement, type SettlementPlan } from '#lib/marketplaces.ts';
+	import { MARKETPLACES, settlementForm, presetsFor, restoreMapping, saveMapping, type ImportBody, type Overview, type Settlement, type SettlementPlan } from '#lib/marketplaces.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Modal from './Modal.svelte';
@@ -27,11 +27,9 @@
 	// Check step
 	let supplierName = $state('');
 	let supplierTrn = $state('');
-	let feeInvoice = $state('');
-	let feeExpense = $state('');
+	let form = $state(settlementForm());
 	let ordersInvoiced = $state(false);
 	let payouts = $state<SettlementPayout[]>([]);
-	let overlapOk = $state(false);
 	let plan = $state<SettlementPlan | null>(null);
 	let planError = $state('');
 	let busy = $state(false);
@@ -56,13 +54,14 @@
 		fileError = '';
 		plan = null;
 		planError = '';
-		overlapOk = false;
+		form = settlementForm();
 	}
 	$effect(() => {
 		if (!open) reset();
 	});
 
 	function pickMarketplace(m: string) {
+		form = settlementForm();
 		marketplace = m as Marketplace;
 		preset = presetsFor(marketplace)[0]!;
 		if (file) applyMapping();
@@ -82,6 +81,7 @@
 		const picked = input.files?.[0];
 		input.value = '';
 		if (!picked) return;
+		form = settlementForm();
 		fileError = '';
 		plan = null;
 		try {
@@ -128,12 +128,12 @@
 			reference: mapped?.reference,
 			rows: mapped?.rows ?? [],
 			payouts: payouts.map((p) => ({ ...p, amount: normDecimal(p.amount) ?? p.amount })).filter((p) => p.date && Number(p.amount) !== 0),
-			fee_invoice: feeInvoice.trim() || undefined,
-			fee_expense_id: feeCredit && feeExpense ? feeExpense : undefined,
+			fee_invoice: form.feeInvoice.trim() || undefined,
+			fee_expense_id: feeCredit && form.feeExpense ? form.feeExpense : undefined,
 			supplier_name: supplierName.trim() || undefined,
 			supplier_trn: supplierTrn.replace(/\s/g, '') || undefined,
 			orders_invoiced: ordersInvoiced,
-			overlap_ok: overlapOk,
+			overlap_ok: form.overlapOk,
 			mapping: file ? saveMapping(mapping, file.headers, preset) : undefined
 		};
 	}
@@ -144,11 +144,15 @@
 	}
 
 	async function check() {
+		const checking = form;
+		const request = body();
 		busy = true;
 		planError = '';
 		try {
-			plan = await post<SettlementPlan>(`${base}/preview`, body());
+			const result = await post<SettlementPlan>(`${base}/preview`, request);
+			if (checking === form && JSON.stringify(request) === JSON.stringify(body())) plan = result;
 		} catch (e) {
+			if (checking !== form) return;
 			plan = null;
 			planError = explain(e);
 		} finally {
@@ -174,7 +178,7 @@
 
 	const locked = $derived((plan?.warnings ?? []).filter((w) => w.startsWith('period_locked:')));
 	const bookedAlready = $derived(plan?.duplicate?.status === 'booked');
-	const ready = $derived(!!plan && !locked.length && !bookedAlready && (!plan.overlaps.length || overlapOk || !!plan.duplicate));
+	const ready = $derived(!!plan && !locked.length && !bookedAlready && (!plan.overlaps.length || form.overlapOk || !!plan.duplicate));
 	const warning = (w: string) => (w.startsWith('period_locked:') ? t('mkt.w.period_locked', { date: day(w.slice(14)) }) : tc('mkt.w', w));
 	const canNext = $derived(step === 1 ? !!file : step === 2 ? mapping.date.length > 0 && mapping.amounts.length > 0 && !!mapped?.rows.length : true);
 	function jump(n: number) {
@@ -284,10 +288,10 @@
 			<div class="grid c3">
 				<Field id="mkt-supplier" label={t('mkt.supplier')} bind:value={supplierName} hint={t('mkt.supplier_hint')} maxlength={200} oninput={changed} />
 				<Field id="mkt-trn" label={t('mkt.supplier_trn')} bind:value={supplierTrn} inputmode="numeric" maxlength={20} optional oninput={changed} />
-				<Field id="mkt-fee-invoice" label={t('mkt.fee_invoice')} bind:value={feeInvoice} maxlength={100} optional oninput={changed} />
+				<Field id="mkt-fee-invoice" label={t('mkt.fee_invoice')} bind:value={form.feeInvoice} maxlength={100} optional oninput={changed} />
 			</div>
 			{#if feeCredit}
-				<Picker id="mkt-fee-expense" label={t('mkt.fee_expense')} bind:value={feeExpense} options={feeOptions} onchange={changed} />
+				<Picker id="mkt-fee-expense" label={t('mkt.fee_expense')} bind:value={form.feeExpense} options={feeOptions} onchange={changed} />
 				<p class="small muted">{t('mkt.fee_expense_hint')}</p>
 			{:else}
 				<p class="small muted">{t('mkt.fee_invoice_hint')}</p>
@@ -325,7 +329,7 @@
 					{:else if plan.overlaps.length}
 						<div class="alert warn stack tight">
 							<span>{t('mkt.overlap', { periods: plan.overlaps.map((o) => `${o.reference ?? ''} ${day(o.start)} – ${day(o.end)}`.trim()).join(', ') })}</span>
-							<label class="check"><input type="checkbox" bind:checked={overlapOk} /><span>{t('mkt.overlap_ok')}</span></label>
+							<label class="check"><input type="checkbox" bind:checked={form.overlapOk} /><span>{t('mkt.overlap_ok')}</span></label>
 						</div>
 					{/if}
 					{#each plan.warnings.filter((w) => w !== 'no_payout' || !payouts.length) as w (w)}

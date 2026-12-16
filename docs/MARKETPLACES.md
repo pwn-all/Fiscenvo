@@ -27,7 +27,8 @@ UI: **Sales → Marketplace settlements** (`/c/:cid/marketplaces`). Code: `backe
 4. **Check and book.** The server shows what will be booked: the documents with their totals, warnings,
    and what stays in the clearing account. Here you enter:
    - the company that bills the fees and its TRN;
-   - the number of the marketplace's tax invoice for the fees;
+   - the number of the marketplace's tax invoice for the fees in this file. Choosing another file or
+     marketplace clears the invoice evidence, original fee selection and overlap confirmation.
    - whether the orders are already invoices in Fiscenvo;
    - the payouts.
 
