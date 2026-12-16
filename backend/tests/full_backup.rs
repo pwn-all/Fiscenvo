@@ -1421,6 +1421,37 @@ async fn legacy_json_backup_rules() {
 }
 
 #[tokio::test]
+async fn concurrent_legacy_merges_record_one_purchase() {
+    let Some((db, mut ceo)) = backup_owner().await else { return };
+    let b = new_company(&mut ceo, "Falcon Trading LLC").await;
+    let target: Uuid = b.rsplit('/').next().unwrap().parse().unwrap();
+    let bill = json!({"date":"2026-01-01","supplier_name":"Falcon Paper","supplier_trn":"100765432100003",
+        "document_number":"B-1","category":"office","description":"Office supplies","currency":"AED",
+        "net_amount":"1000","vat_amount":"50","treatment":"standard"});
+    // Both merges reach their company transaction before either is allowed to insert.
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM companies WHERE id=$1 FOR UPDATE")
+        .bind(target)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let merges = [0, 1].map(|_| {
+        let mut tab = ceo.clone();
+        let path = format!("{b}/import/backup");
+        let body = json!({"backup":{"format":"fiscenvo/backup","version":1,"expenses":[bill]}});
+        tokio::spawn(async move { tab.ok("POST", &path, Some(body)).await })
+    });
+    common::wait_behind(&db, holder, 2).await;
+    hold.commit().await.unwrap();
+    let mut created = 0;
+    for merge in merges {
+        created += merge.await.unwrap()["created"]["expenses"].as_u64().unwrap();
+    }
+    assert_eq!(created, 1);
+    assert_eq!(ceo.ok("GET", &format!("{b}/expenses"), None).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn backup_before_recorded_bill_payments() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();

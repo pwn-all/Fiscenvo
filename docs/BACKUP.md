@@ -198,7 +198,9 @@ The JSON backup of earlier versions (`format: "fiscenvo/backup"`, `version: 1`) 
 expenses, merged with duplicates skipped. There "duplicate" means a record the company already has: an invoice
 with the same number, a customer with the same TRN or name, an expense with the same supplier, kind, document number
 and date (without a number, the same amounts and description), each matched once. Every expense of the file
-that passes validation comes back, the same supplier document on two dates included, and restoring a file twice adds nothing.
+that passes validation comes back, the same supplier document on two dates included. Purchase matching
+and insertion take the same lock as manual entry and CSV import, so even simultaneous merges of the
+same purchase record it only once.
 Expected purchases remain unposted until confirmed. Use a full backup for purchases with a supplier
 write-off notice (VAT Decree-Law Art. 64(2)) or a credit, advance, set-off, loan or retention settlement. A legacy merge
 refuses those rows because omitting a notice or either side of the application changes the books.

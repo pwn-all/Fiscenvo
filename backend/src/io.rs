@@ -968,6 +968,23 @@ async fn import_customers(
     ))
 }
 
+// Validate the rows before calling this. The import needs no other connection
+// while it holds the document lock. Previews only read.
+async fn purchase_import(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    dry_run: bool,
+) -> AppResult<(Option<sqlx::Transaction<'static, sqlx::Postgres>>, Vec<expenses::StoredExpense>)> {
+    let mut tx = if dry_run { None } else { Some(ctx.begin(&st.db).await?) };
+    let mut existing = match tx.as_deref_mut() {
+        Some(tx) => expenses::documents_locked(tx, ctx).await?,
+        None => expenses::load_range_all(st, ctx, None, None).await?,
+    };
+    // Include pending, expected and rejected expenses. A reversed purchase is out of the books.
+    existing.retain(|e| e.data.reversal.is_none());
+    Ok((tx, existing))
+}
+
 async fn import_expenses(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1012,17 +1029,7 @@ async fn import_expenses(
         }
         rows.push((i, d, date));
     }
-    // The import checks and inserts under the lock manual entry takes, in one transaction: a purchase typed in at
-    // the same moment either is seen here or sees these rows. The lock ends with the transaction, on every path.
-    // A preview only reads.
-    let mut tx = if req.dry_run { None } else { Some(ctx.begin(&st.db).await?) };
-    let existing = match tx.as_deref_mut() {
-        Some(tx) => expenses::documents_locked(tx, &ctx).await?,
-        None => expenses::load_range_all(&st, &ctx, None, None).await?,
-    };
-    // Pending and rejected expenses count too: importing a file twice before approval adds nothing. A reversed
-    // purchase is out of the books: its document can be entered again.
-    let existing: Vec<_> = existing.into_iter().filter(|e| e.data.reversal.is_none()).collect();
+    let (tx, existing) = purchase_import(&st, &ctx, req.dry_run).await?;
     let mut documents = Documents::default();
     for e in &existing {
         documents.add(&e.data, json!({ "date": e.data.date }));
@@ -1351,14 +1358,6 @@ async fn import_backup(
         }
     }
 
-    // Expenses: every row of the file is restored as it was, the same supplier document on two dates (a confirmed
-    // duplicate) included. A row is skipped only for a purchase already here with the same key (pending and
-    // rejected ones too), each matched once, so restoring a file twice adds nothing.
-    let mut here: HashMap<ExpenseKey, usize> = HashMap::new();
-    // A reversed purchase here is out of the books: a row of the file is not it.
-    for e in expenses::load_range_all(&st, &ctx, None, None).await?.into_iter().filter(|e| e.data.reversal.is_none()) {
-        *here.entry(expense_key(&e.data)).or_default() += 1;
-    }
     let mut new_expenses = Vec::new();
     for (i, row) in raw_expenses.into_iter().enumerate() {
         if row["imported_cutover"].is_string() {
@@ -1389,18 +1388,27 @@ async fn import_backup(
             report.skipped += 1;
             continue;
         }
-        match here.get_mut(&expense_key(&d)).filter(|n| **n > 0) {
-            Some(n) => {
-                *n -= 1;
-                report.skipped += 1;
-            }
-            None => new_expenses.push((d, date, approval)),
-        }
+        new_expenses.push((d, date, approval));
     }
 
-    if !req.dry_run {
-        let profile = ctx.profile(&st.db).await?;
-        let mut tx = ctx.begin(&st.db).await?;
+    // Match each existing purchase just once. A confirmed duplicate in the file
+    // survives, and a second merge (even one already running) adds nothing.
+    let profile = ctx.profile(&st.db).await?;
+    let (tx, existing) = purchase_import(&st, &ctx, req.dry_run).await?;
+    let mut here: HashMap<ExpenseKey, usize> = HashMap::new();
+    for e in existing {
+        *here.entry(expense_key(&e.data)).or_default() += 1;
+    }
+    new_expenses.retain(|(d, ..)| {
+        if let Some(n) = here.get_mut(&expense_key(d)).filter(|n| **n > 0) {
+            *n -= 1;
+            report.skipped += 1;
+            return false;
+        }
+        true
+    });
+
+    if let Some(mut tx) = tx {
         insert_customers(&st, &ctx, &new_customers, &mut tx).await?;
         for (id, kind, status, number, doc) in &new_invoices {
             crate::review::consider_in(&mut tx, &ctx, "invoice", *id, Some("import")).await?;
