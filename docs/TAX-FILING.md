@@ -32,6 +32,9 @@ What the app does today:
    `Idempotency-Key: <company>:<kind>:<period start>:<approval id>` (each approval is its own submission: a return reopened and approved again is sent as new; approvals stored before this key existed keep `<company>:<kind>:<period start>`). The body is the same JSON as the export. The reply
    `{ "id", "status": "submitted" | "filed" | "rejected", "reference", "message" }` updates the filing.
    The same SSRF protections apply as for e-invoicing endpoints.
+3. **Filing plugin.** An owner or admin can select an enabled integrator with the `tax.file` permission
+   in *Settings → Tax & filing*. Submit the approved return, then confirm the plugin's filing reference
+   against EmaraTax. Disabling the plugin or withdrawing permission removes the submission option.
 
 ## Return files
 

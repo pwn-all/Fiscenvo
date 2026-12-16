@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { filingInstalled, type FilingPlugin } from '#lib/plugins.ts';
 	import { page } from '$app/state';
 	import { ApiError, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
@@ -76,6 +77,8 @@
 	let tourist = $state(false);
 	let aiEnabled = $state(false);
 	let provider = $state<FilingProvider['provider']>('manual');
+	let integrators = $state<FilingPlugin[]>([]);
+	const canSubmit = $derived(provider === 'http' || filingInstalled(provider, integrators));
 
 	let confirming = $state<string | null>(null);
 	let confirmNote = $state('');
@@ -140,6 +143,8 @@
 		const path = base;
 		untrack(async () => {
 			f = null;
+			provider = 'manual';
+			integrators = [];
 			error = '';
 			try {
 				apply(await get<Filing>(path));
@@ -148,7 +153,15 @@
 			}
 			// Optional context: hide AI / integrator actions when these can't be read.
 			get<AiSettings>(`/api/companies/${cid}/ai`).then((s) => (aiEnabled = s.ai_enabled && s.provider !== 'none'), () => {});
-			get<FilingProvider>(`/api/companies/${cid}/filing-provider`).then((s) => (provider = s.provider), () => {});
+			if (isAdmin()) get<FilingProvider>(`/api/companies/${cid}/filing-provider`).then(async (s) => {
+				const choices = s.provider.startsWith('plugin:')
+					? await get<FilingPlugin[]>(`/api/companies/${cid}/plugins/providers?kind=filing`).catch(() => [])
+					: [];
+				if (path === base) {
+					integrators = choices;
+					provider = s.provider;
+				}
+			}, () => {});
 			get<TaxSettings>(`/api/companies/${cid}/tax-settings`).then((s) => (tourist = !!s.tourist_refund_scheme), () => {});
 		});
 	});
@@ -758,7 +771,7 @@
 							<Icon name="check" size={18} />{t('fw.approve')}
 						</button>
 					{/if}
-					{#if isAdmin() && f.status === 'approved' && provider === 'http'}
+					{#if isAdmin() && f.status === 'approved' && canSubmit}
 						<button class="btn primary" onclick={submit} disabled={!!busy || f.changed_since_approval || periodOpen}>
 							<Icon name="send" size={18} />{t('fw.submit')}
 						</button>
@@ -784,6 +797,9 @@
 				{/if}
 				{#if isAdmin() && (f.status === 'open' || f.status === 'in_review') && !allConfirmed}
 					<p class="hint" id="approve-hint">{t('fw.approve_hint')}</p>
+				{/if}
+				{#if f.status === 'approved' && provider.startsWith('plugin:') && !canSubmit}
+					<p class="alert warn">{t('plg.filing_unavailable')}</p>
 				{/if}
 				{#if f.status === 'approved' && provider === 'manual' && !periodOpen}<p class="small muted">{t('fw.manual_hint')}</p>{/if}
 			</section>

@@ -9,6 +9,7 @@
 	import { dateTime, today } from '#lib/format.ts';
 	import { clean, isDate, length } from '#lib/validators.ts';
 	import { type Company, type CompanyProfile, type FilingProvider, type Session, type TaxSettings } from '#lib/types.ts';
+	import { filingInstalled, type FilingPlugin } from '#lib/plugins.ts';
 	import Field from '#lib/components/Field.svelte';
 	import StepLegal from '#lib/components/StepLegal.svelte';
 	import StepTax from '#lib/components/StepTax.svelte';
@@ -122,6 +123,7 @@
 	let tax = $state<TaxSettings | null>(null);
 	let taxErrs = $state<Record<string, string>>({});
 	let fprov = $state<FilingProvider | null>(null);
+	let integrators = $state<FilingPlugin[]>([]);
 	let fprovEndpoint = $state('');
 	let fprovKey = $state('');
 	let fprovErrs = $state<Record<string, string>>({});
@@ -130,9 +132,10 @@
 	async function loadTax() {
 		taxFailed = '';
 		try {
-			[tax, fprov] = await Promise.all([
+			[tax, fprov, integrators] = await Promise.all([
 				get<TaxSettings>(`/api/companies/${cid}/tax-settings`),
-				get<FilingProvider>(`/api/companies/${cid}/filing-provider`)
+				get<FilingProvider>(`/api/companies/${cid}/filing-provider`),
+				manageTax ? get<FilingPlugin[]>(`/api/companies/${cid}/plugins/providers?kind=filing`).catch(() => []) : []
 			]);
 			if (!tax.vat_first_period_start) tax.vat_first_period_start = `${today().slice(0, 4)}-01-01`;
 			fprovEndpoint = fprov.endpoint_url ?? '';
@@ -176,7 +179,7 @@
 			fprov = await put<FilingProvider>(`/api/companies/${cid}/filing-provider`, {
 				provider: fprov.provider,
 				endpoint_url: fprov.provider === 'http' ? fprovEndpoint.trim() : undefined,
-				api_key: fprovKey ? fprovKey : undefined
+				api_key: fprov.provider === 'http' && fprovKey ? fprovKey : undefined
 			});
 			fprovKey = '';
 			toast(t('ts.provider_saved'));
@@ -400,7 +403,16 @@
 							{#each ['manual', 'http'] as const as p (p)}
 								<label class="check"><input type="radio" name="fprov" value={p} bind:group={fprov.provider} /><span>{tc('fprov', p)}</span></label>
 							{/each}
+							{#each integrators as p (p.install)}
+								<label class="check">
+									<input type="radio" name="fprov" value={`plugin:${p.install}`} bind:group={fprov.provider} />
+									<bdi>{p.name}</bdi>
+								</label>
+							{/each}
 						</fieldset>
+						{#if manageTax && fprov.provider.startsWith('plugin:') && !filingInstalled(fprov.provider, integrators)}
+							<p class="alert warn">{t('plg.filing_unavailable')}</p>
+						{/if}
 						{#if fprov.provider === 'http'}
 							<div class="grid c2">
 								<Field id="fprov-endpoint" label={t('einv.endpoint')} type="url" bind:value={fprovEndpoint} dir="ltr" placeholder="https://" hint={residency.mode === 'ae' ? t('res.endpoint_hint') : undefined} error={fprovErrs.endpoint_url} disabled={!manageTax} />

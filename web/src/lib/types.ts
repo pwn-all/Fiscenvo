@@ -948,7 +948,7 @@ export type TaxSettings = {
 };
 /** An official holiday of the Federal Government as this company's deadlines see it (`/tax-settings/holidays`). */
 export type PublicHoliday = { day: string; name: string; holiday: boolean; own: boolean; confirmed: boolean; source: string };
-export type FilingProvider = { provider: 'manual' | 'http'; endpoint_url?: string; has_api_key: boolean };
+export type FilingProvider = { provider: 'manual' | 'http' | `plugin:${string}`; endpoint_url?: string; has_api_key: boolean };
 /** Input tax apportionment settings (`/tax-settings/recovery`). */
 export type VatRecoverySettings = {
 	ecommerce?: { exceeded_on: string; taxable: string; qualifying: boolean }[];
