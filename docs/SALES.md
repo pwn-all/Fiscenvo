@@ -84,7 +84,7 @@ attachment; filename="INV-00004.pdf"`), any member. Draft invoices render with a
 is rendered on the server from the decrypted document while serving the request (`backend/src/pdf.rs`,
 A4, English and Arabic labels like the printed view) and is never stored. Long line descriptions and printed
 item fields continue on a new page under the same line number. The quantities and amounts appear once.
-A debit note prints as
+An exempt or out-of-scope advance uses *Invoice · Advance Payment*. A taxable debit note prints as
 *Tax Invoice · Debit Note* with the invoice it raises ([E-INVOICING.md](E-INVOICING.md#debit-notes)). The font is IBM Plex Sans
 Arabic (Latin and Arabic glyphs, SIL OFL 1.1), embedded in the binary from `backend/assets/fonts/`.
 

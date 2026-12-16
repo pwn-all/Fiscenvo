@@ -755,6 +755,21 @@ test('expense claim: a scanned receipt becomes the total paid and a guessed tax 
 	assert.deepEqual([abroad.amount, abroad.vat_amount, abroad.vat_document], ['100.00', '0.00', 'none'], 'self-assessed VAT is not what was paid');
 });
 
+import * as sales from './sales.ts';
+
+test('commercial titles agree across receipts, refunds and advances', () => {
+	const sale = { kind: 'invoice', b2c: true, type_code: '480', lines: [{ tax_category: 'O' }] };
+	const title = (extra: object, registered = false) => sales.documentTitle({ ...sale, ...extra } as never, registered);
+	assert.equal(title({}), 'p.invoice_out_of_scope');
+	assert.equal(title({ kind: 'credit_note', type_code: '81' }), 'p.credit_note_out_of_scope');
+	assert.equal(title({ deposit: true }), 'p.deposit_out_of_scope');
+	assert.equal(title({ type_code: null }), 'p.invoice_out_of_scope');
+	assert.equal(title({ type_code: null }, true), 'p.invoice_out_of_scope');
+	assert.equal(title({ type_code: null, lines: [{ tax_category: 'Z' }] }, true), 'p.simplified_tax_invoice');
+	assert.equal(title({ type_code: '380', deposit: true }, true), 'p.deposit_simplified');
+	assert.equal(title({ type_code: '381', kind: 'credit_note' }, true), 'p.credit_note');
+});
+
 test('point of sale: compounded discounts, shelf prices and the cart as the invoice computes them', () => {
 	assert.equal(compound('10', '5'), '14.50'); // 100 − 90 × 95 / 100
 	assert.equal(compound('12.5', '7.5'), '19.06'); // 19.0625 → 19.06

@@ -842,7 +842,18 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
 
 /// The document's title in English and Arabic.
 fn title(d: &Doc) -> (&'static str, &'static str) {
-    match (d.kind.as_str(), d.type_code.as_deref()) {
+    // Drafts have no frozen document type. Use the same exempt/out-of-scope test as issue.
+    let code = d.type_code.as_deref().or_else(|| {
+        if !matches!(d.kind.as_str(), "invoice" | "credit_note") {
+            return None;
+        }
+        if !d.seller.vat_registered || matches!(crate::pint_ae::type_code(&d.input), "480" | "81") {
+            Some(if d.kind == "credit_note" { "81" } else { "480" })
+        } else {
+            None
+        }
+    });
+    match (d.kind.as_str(), code) {
         // A request for payment before the supply, never a tax invoice (Executive Regulation Art. 59).
         ("quote" | "sales_order", _) if d.proforma => ("Proforma Invoice", "الفاتورة الأولية"),
         ("quote", _) => ("Quotation", "عرض سعر"),
@@ -2796,6 +2807,14 @@ mod tests {
         let mut advance = doc.clone();
         advance.input.deposit = true;
         assert_eq!(title(&advance).0, "Tax Invoice · Advance Payment");
+        let mut outside = Doc { type_code: None, draft: true, ..advance.clone() };
+        for l in &mut outside.input.lines {
+            l.tax_category = "O".into();
+        }
+        assert_eq!(title(&outside).0, "Invoice · Advance Payment");
+        outside.input.deposit = false;
+        outside.kind = "credit_note".into();
+        assert_eq!(title(&outside).0, "Credit Note");
         assert_eq!(title(&Doc { type_code: Some("480".into()), ..advance }).0, "Invoice · Advance Payment");
         // Executive Regulation Art. 59(9)(d).
         assert_eq!(title(&Doc { kind: "self_billed".into(), ..doc.clone() }).0, "Tax Invoice raised by buyer");

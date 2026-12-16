@@ -92,10 +92,13 @@ The limit applies to the **combined discount of each line**. Line and order disc
   the scheme left out ([TAX-FILING.md](TAX-FILING.md#tax-free-tags)).
 - **Discounts** reduce the value of the supply (Decree-Law Art. 39). The till applies an order discount to each line.
 - **Walk-in customer (default).** An individual with no TRN, TIN or Peppol endpoint, at the shop's
-  address, created on first use. A sale to it is a **simplified tax invoice** (Executive Regulation
+  address, created on first use. A taxable sale to it is a **simplified tax invoice** (Executive Regulation
   Art. 59(2), see [E-INVOICING.md](E-INVOICING.md#sales-to-consumers-b2c)). It is not an e-invoice and is
   never sent to the ASP.
-- **A chosen customer.** A business buyer, or an individual with a TRN, gets a full **tax invoice**, which
+- **Commercial receipts.** Sales consisting only of exempt or out-of-scope items, including those by
+  nonregistered sellers, print as **Invoice**. Their refunds print as **Credit Note**. This applies to
+  the till, offline sales and thermal printing (VAT Decree-Law Arts. 65 and 70, Executive Regulation Arts. 59 and 60).
+- **A chosen customer.** On a taxable sale a business buyer, or an individual with a TRN, gets a full **tax invoice**, which
   is an e-invoice. The usual buyer checks apply (`422 customer.*`). Submit it to the ASP from the invoice
   page, like any other invoice.
 - **Numbering (decision): a series per register.** Each register session numbers its receipts in its own

@@ -1,6 +1,25 @@
 // Types and helpers for quotes, recurring invoices, customer email and share links.
 import type { CompanyProfile, Invoice, InvoiceInput } from './types.ts';
 
+/** Bilingual A4 and receipt printers follow the issued type (VAT Executive Regulation Arts. 59 and 60).
+ * Drafts and offline receipts have no type yet. Apply the same category test as pint_ae::type_code. */
+export function documentTitle(d: Invoice, registered: boolean, proforma = false) {
+	const kind = d.kind as string;
+	if (kind === 'quote' || kind === 'sales_order') return proforma ? 'pf.title' : kind === 'sales_order' ? 'p.sales_order' : 'p.quote';
+	if (kind === 'self_billed' || d.type_code === '389' || d.type_code === '261') {
+		return d.credit_note || d.type_code === '261' ? 'p.self_billed_credit' : 'p.self_billed';
+	}
+	const untaxed = (l: { tax_category: string }) => l.tax_category === 'E' || l.tax_category === 'O';
+	const commercial = d.type_code
+		? d.type_code === '480' || d.type_code === '81'
+		: !registered || (d.lines.every(untaxed) && (d.adjustments ?? []).every(untaxed));
+	if (kind === 'credit_note') return commercial ? 'p.credit_note_out_of_scope' : 'p.credit_note';
+	if (d.deposit) return commercial ? 'p.deposit_out_of_scope' : d.b2c ? 'p.deposit_simplified' : 'p.deposit';
+	if (d.transaction_flags?.[1] === '1') return 'p.deemed';
+	if (d.debit_note) return commercial ? 'p.debit_note_out_of_scope' : d.b2c ? 'p.debit_note_simplified' : 'p.debit_note';
+	return commercial ? 'p.invoice_out_of_scope' : d.b2c ? 'p.simplified_tax_invoice' : 'p.tax_invoice';
+}
+
 export type QuoteStatus = 'draft' | 'sent' | 'accepted' | 'declined' | 'expired' | 'converted';
 
 /** A quote has the shape of an invoice (the document view renders both); `due_date` is "valid until". */

@@ -39,6 +39,7 @@
 </script>
 
 <script lang="ts">
+	import { documentTitle } from '#lib/sales.ts';
 	import { bi, type Key } from '#lib/i18n/index.svelte.ts';
 	import { sumAmounts } from '#lib/calc.ts';
 	import { lineGross, type Receipt } from '#lib/pos.ts';
@@ -48,8 +49,7 @@
 	const d = $derived(receipt.document);
 	const seller = $derived(d.seller);
 	const credit = $derived(d.kind === 'credit_note');
-	// The words the law asks for: "Tax Invoice" (simplified to a consumer: Executive Regulation Art. 59(2)), or "Tax Credit Note".
-	const title = $derived(credit ? bi('p.credit_note') : d.b2c ? bi('p.simplified_tax_invoice') : bi('p.tax_invoice'));
+	const title = $derived(bi(documentTitle(d, seller.vat_registered)));
 	const n2 = new Intl.NumberFormat('en-AE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 	const nq = new Intl.NumberFormat('en-AE', { maximumFractionDigits: 4 });
 	const amt = (v?: string | null) => n2.format(Number(v ?? 0));

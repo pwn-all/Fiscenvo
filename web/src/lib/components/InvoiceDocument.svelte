@@ -3,6 +3,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { bi, tc, type Key } from '#lib/i18n/index.svelte.ts';
+	import { documentTitle } from '#lib/sales.ts';
 	import { fmtCents, parseDec } from '#lib/calc.ts';
 	import { display, fieldsOf, linkNames, loadFields, type FieldDef } from '#lib/custom.ts';
 	import type { Address, CompanyProfile, Invoice } from '#lib/types.ts';
@@ -53,25 +54,7 @@
 	const deemed = $derived(invoice.transaction_flags?.[1] === '1');
 	const beneficiary = $derived(invoice.transaction_flags?.[0] === '1' ? invoice.beneficiary : undefined);
 	const delivery = $derived(invoice.delivery?.address || invoice.delivery?.party_name ? invoice.delivery : undefined);
-	const title = $derived(
-		isQuote
-			? bi(proforma ? 'pf.title' : isOrder ? 'p.sales_order' : 'p.quote')
-			: invoice.deposit && invoice.kind === 'invoice'
-				? bi(invoice.b2c ? 'p.deposit_simplified' : 'p.deposit') // still a tax invoice (Decree-Law Art. 25(7))
-			: deemed && invoice.kind === 'invoice'
-				? bi('p.deemed') // Decree-Law Art. 11, MoF guidelines §10.4 scenario 2
-			: selfBilled || invoice.type_code === '389' || invoice.type_code === '261' // also our sale a customer raised
-				? bi(invoice.credit_note ? 'p.self_billed_credit' : 'p.self_billed') // Executive Regulation Art. 60(4)(d), 59(9)(d)
-				: invoice.kind === 'credit_note'
-				? bi(invoice.type_code === '81' ? 'p.credit_note_out_of_scope' : 'p.credit_note')
-				: invoice.debit_note
-					? bi(invoice.type_code === '480' ? 'p.debit_note_out_of_scope' : invoice.b2c ? 'p.debit_note_simplified' : 'p.debit_note')
-					: invoice.type_code === '480'
-					? bi('p.invoice_out_of_scope')
-					: invoice.b2c
-						? bi('p.simplified_tax_invoice')
-						: bi('p.tax_invoice')
-	);
+	const title = $derived(bi(documentTitle(invoice, seller.vat_registered, proforma)));
 	// What a credit note corrects or a debit note adds to.
 	const ref = $derived(invoice.kind === 'credit_note' || selfBilled ? invoice.credit_note : invoice.debit_note);
 	// A self-billed invoice is the supplier's: the supplier heads it and we are billed.
