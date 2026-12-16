@@ -7,7 +7,7 @@
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, num, today } from '#lib/format.ts';
-	import { PO_TONE, receiptQuantities, type PurchaseOrder } from '#lib/purchasing.ts';
+	import { PO_TONE, supplierCategory, receiptQuantities, type PurchaseOrder } from '#lib/purchasing.ts';
 	import { countryName } from '#lib/countries.ts';
 	import { i18n } from '#lib/i18n/index.svelte.ts';
 	import PoForm from '#lib/components/PoForm.svelte';
@@ -341,7 +341,7 @@
 										<td class="num" class:done={Number(l.received) >= Number(l.quantity)}>{num(l.received ?? '0')}</td>
 										<td class="num" class:done={Number(l.billed ?? 0) === Number(l.quantity)} class:over={Number(l.billed ?? 0) > Number(l.quantity)}>{num(l.billed ?? '0')}</td>
 										<td class="num">{money(l.unit_price, po.currency)}</td>
-										<td>{tc('tax', l.tax_category)}</td>
+										<td>{tc('tax', supplierCategory(l.tax_category, po.supplier.country))}</td>
 										<td class="num">{money(lineNet(l.quantity, l.unit_price), po.currency)}</td>
 									</tr>
 								{/each}

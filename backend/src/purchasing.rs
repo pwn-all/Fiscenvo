@@ -330,6 +330,12 @@ pub struct SupplierAck {
 }
 
 impl PoInput {
+    /// VAT Decree-Law Art. 48(1). The buyer accounts for reverse charge.
+    /// Use the same category on the supplier's documents and on the bill.
+    pub(crate) fn supplier_category<'a>(&self, line: &'a PoLine) -> &'a str {
+        if self.supplier.country != "AE" && line.tax_category == "S" { "AE" } else { &line.tax_category }
+    }
+
     fn fx(&self) -> Decimal {
         if self.currency == "AED" { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
     }
@@ -411,22 +417,14 @@ pub struct PoTotals {
     pub received_net: Decimal,
 }
 
-/// VAT rounded once per category, as on the order's PDF and on an invoice (`calc::compute`).
-fn vat_of(lines: &[PoLine], qty: impl Fn(&PoLine) -> Decimal) -> Decimal {
-    calc::CATEGORIES
-        .iter()
-        .map(|c| {
-            let taxable: Decimal = lines.iter().filter(|l| l.tax_category == *c).map(|l| l.net(qty(l))).sum();
-            round2(taxable * calc::charged_rate(c) / Decimal::ONE_HUNDRED)
-        })
-        .sum()
-}
-
 impl PoDoc {
     pub fn totals(&self) -> PoTotals {
         let lines = &self.input.lines;
         let net: Decimal = lines.iter().map(|l| l.net(l.quantity)).sum();
-        let vat = vat_of(lines, |l| l.quantity);
+        // Only standard-rated lines carry supplier VAT. Round the category once, as on the PDF.
+        let standard: Decimal =
+            lines.iter().filter(|l| self.input.supplier_category(l) == "S").map(|l| l.net(l.quantity)).sum();
+        let vat = round2(standard * calc::charged_rate("S") / Decimal::ONE_HUNDRED);
         PoTotals {
             net,
             vat,
@@ -695,7 +693,7 @@ fn pdf_doc(po: &Po, us: crate::company::CompanyProfile) -> crate::pdf::Doc {
             quantity: l.quantity,
             unit_code: l.unit_code.clone(),
             unit_price: l.unit_price,
-            tax_category: l.tax_category.clone(),
+            tax_category: i.supplier_category(l).into(),
             ..Default::default()
         })
         .collect();
@@ -1185,20 +1183,19 @@ fn bill_lines(po: &Po, req: &[BillLineIn]) -> AppResult<Vec<BilledLine>> {
 /// due on the supplier's terms (`bill_po`).
 fn bill_data(po: &Po, catalogue: &[items::Item], date: String, bill: &[BilledLine]) -> ExpenseData {
     let d = &po.doc.input;
-    let foreign = d.supplier.country != "AE";
     let item = |l: &PoLine| l.item_id.and_then(|id| catalogue.iter().find(|i| i.id == id));
     let stock = |l: &PoLine| item(l).is_some_and(|i| i.data.track_stock);
     let billed: Vec<(&PoLine, &BilledLine)> = bill.iter().map(|b| (&d.lines[b.line], b)).collect();
-    let treatment = |c: &str| match (foreign, c) {
-        (true, "S" | "AE") | (false, "AE") => "reverse_charge",
-        (false, "S") => "standard",
-        (_, "Z") => "zero",
-        (_, "E") => "exempt",
+    let treatment = |l: &PoLine| match d.supplier_category(l) {
+        "AE" => "reverse_charge",
+        "S" => "standard",
+        "Z" => "zero",
+        "E" => "exempt",
         _ => "out_of_scope",
     };
     let mut vat: Vec<Decimal> = vec![Decimal::ZERO; billed.len()];
     for t in ["standard", "reverse_charge"] {
-        let idx: Vec<usize> = (0..billed.len()).filter(|&i| treatment(&billed[i].0.tax_category) == t).collect();
+        let idx: Vec<usize> = (0..billed.len()).filter(|&i| treatment(billed[i].0) == t).collect();
         let Some(&last) = idx.last() else { continue };
         let total = round2(idx.iter().map(|&i| billed[i].1.net).sum::<Decimal>() * Decimal::new(5, 2));
         for &i in &idx {
@@ -1220,7 +1217,7 @@ fn bill_data(po: &Po, catalogue: &[items::Item], date: String, bill: &[BilledLin
             dims: item(l).map(|i| i.data.dims.clone()).unwrap_or_default(),
             net_amount: b.net,
             vat_amount: vat,
-            treatment: treatment(&l.tax_category).into(),
+            treatment: treatment(l).into(),
             ..Default::default()
         })
         .collect();
@@ -2373,6 +2370,24 @@ mod tests {
         // A received line whose quantity is so small its price overflows: its amount is the price, never a panic.
         let tiny = l(Some("1"), "A4 paper", "0.0000000000000000000000000001", "10000000000000");
         assert_eq!(map_lines(&po.doc, &[tiny]).0[0].unit_price, d("10000000000000"));
+    }
+
+    #[test]
+    fn foreign_order_excludes_the_buyers_vat() {
+        let mut po = order(vec![line("1", "1000", "S")]);
+        assert_eq!(po.doc.totals().total, d("1050"));
+        po.doc.input.supplier.country = "GB".into();
+        po.doc.input.currency = "USD".into();
+        po.doc.input.exchange_rate = Some(d("3.6725"));
+        let t = po.doc.totals();
+        assert_eq!((t.vat, t.total, t.total_aed), (d("0"), d("1000"), d("3672.50")));
+        let pdf = pdf_doc(&po, Default::default());
+        assert_eq!((pdf.totals.tax_total, pdf.totals.tax_inclusive), (d("0"), t.total));
+        assert_eq!(pdf.input.lines[0].tax_category, "AE");
+        assert!(compose("Trading", &po, None).1.contains("Total: USD 1,000.00"));
+        let mut bill = bill_data(&po, &[], "2026-12-05".into(), &po.doc.billable());
+        bill.normalize();
+        assert_eq!((bill.vat_amount, bill.gross(), bill.totals().total_aed), (d("50"), t.total, t.total_aed));
     }
 
     #[test]

@@ -1385,7 +1385,8 @@ their order's matching (5.5).
 3. When goods arrive, confirm the quantities delivered. Leave any goods still to come blank or set their quantities to zero.
    **Receive** needs at least one quantity. Stock items go into stock.
 4. When the supplier's bill arrives, bill the order. Fiscenvo creates the purchase (expense). A
-   foreign supplier is booked as reverse charge.
+   standard-rated service from a foreign supplier is booked as reverse charge. On a service of AED 1,000,
+   the order and amount owed are AED 1,000. You account for AED 50 VAT on the purchase.
 
 A purchase order does not affect VAT or Corporate Tax until it is billed. Only drafts can be edited.
 

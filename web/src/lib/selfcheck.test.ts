@@ -6,7 +6,14 @@ import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, li
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
-import { editPurchaseLine, purchaseLineInput, receiptQuantities } from './purchasing.ts';
+import { editPurchaseLine, purchaseLineInput, receiptQuantities, supplierCategory } from './purchasing.ts';
+
+test('Foreign orders exclude reverse charge from the amount to pay', () => {
+	const total = (country: string) => computeTotals([line({ quantity: '1', unit_price: '1000', tax_category: supplierCategory('S', country) })]).tax_inclusive;
+	assert.equal(total('AE'), '1050.00');
+	assert.equal(total('GB'), '1000.00');
+	assert.equal(supplierCategory('Z', 'GB'), 'Z');
+});
 
 test('Purchase edits keep each line’s VAT use, tax treatment and supporting details', () => {
 	const standard = { description: 'Printed material', category: 'office', treatment: 'standard', net_amount: '100', vat_amount: '5',

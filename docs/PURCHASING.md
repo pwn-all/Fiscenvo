@@ -49,8 +49,9 @@ the order is billed (turned into a purchase).
     sets every line);
   - VAT is rounded once per category, as on the order's PDF and in its totals; the category's last line takes
     the rounding;
-  - a foreign supplier's S and AE lines are reverse charge, with VAT self-assessed at 5%; its zero-rated, exempt
-    and out-of-scope lines carry none. A domestic AE line is reverse charge too;
+  - a foreign supplier's standard-rated line (`S`) is shown as reverse charge (`AE`). The editor, approval
+    threshold, PDF, email and portal use only VAT owed to the supplier. The buyer self-assesses 5% on the
+    purchase (VAT Decree-Law Art. 48(1)). Zero-rated, exempt and out-of-scope lines carry none.
   - the duplicate check of manual entry applies (FTA checklist 2.17): a supplier invoice number already
     recorded for the supplier answers `409 duplicate` (the message names the purchase) unless the request says
     `allow_duplicate: true` after the user confirmed it;

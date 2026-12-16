@@ -59,6 +59,11 @@ export const PO_TONE: Record<PoStatus, string> = {
 };
 export type PoLineCategory = 'S' | 'Z' | 'E' | 'O';
 
+/** A foreign standard-rated purchase is self-assessed on the bill. */
+export function supplierCategory(category: PoLineCategory, country: string) {
+	return country !== 'AE' && category === 'S' ? 'AE' : category;
+}
+
 export type Supplier = { lead_time_days?: number; safety_days?: number; name: string; trn?: string | null; email?: string | null; country: string; address?: string | null; };
 export type PoLine = {
 	item_id?: string | null;
