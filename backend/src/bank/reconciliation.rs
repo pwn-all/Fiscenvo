@@ -383,11 +383,11 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQ
     Ok(Json(json!(list?)))
 }
 
-async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Uuid, String, Statement)> {
+async fn load(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Uuid, String, Statement)> {
     let r = sqlx::query("SELECT account_id, status, data FROM bank_reconciliations WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
-        .fetch_optional(&st.db)
+        .fetch_optional(db)
         .await?
         .ok_or_else(AppError::not_found)?;
     let s = open_doc(&ctx.dek, "bank_reconciliations", id, r.get::<Vec<u8>, _>("data").as_slice())?;
@@ -406,7 +406,7 @@ async fn one(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Query(q): Query<FormatQuery>,
 ) -> AppResult<Response> {
-    let (account, status, s) = load(&st, &ctx, id).await?;
+    let (account, status, s) = load(&st.db, &ctx, id).await?;
     let Some(format) = q.format else { return Ok(Json(row_json(id, account, &status, &s)).into_response()) };
     let money = |d: Decimal| d.round_dp(2).to_string();
     let row = |date: &str, what: &str, item: &Item| {
@@ -449,7 +449,9 @@ async fn reopen(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Owner)?;
-    let (account, status, mut s) = load(&st, &ctx, id).await?;
+    // Keep the company key version pinned through the read and the sealed write.
+    let mut tx = ctx.begin(&st.db).await?;
+    let (account, status, mut s) = load(&mut *tx, &ctx, id).await?;
     if status != "locked" {
         return Err(AppError::conflict("not_locked", "This reconciliation is already reopened"));
     }
@@ -461,11 +463,12 @@ async fn reopen(
     .bind(id)
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "bank_reconciliations", id, &s))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
     if n.rows_affected() == 0 {
         return Err(AppError::conflict("not_locked", "This reconciliation is already reopened"));
     }
+    tx.commit().await?;
     ctx.audit(&st.db, "bank.reconciliation_reopened", json!({ "reconciliation_id": id, "account_id": account })).await;
     Ok(Json(row_json(id, account, "reopened", &s)))
 }

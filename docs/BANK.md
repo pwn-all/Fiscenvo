@@ -223,7 +223,8 @@ statement_balance }` **signs it off** (accountant), sealed with who and when, af
 not_after_last`). The account's lines dated on or before a signed-off statement are then locked: matching, categorising,
 ignoring, undoing, removing or adding them, and undoing an import that holds them, answer `409 reconciliation_locked`
 until an **owner reopens** it (`POST /reconciliations/:id/reopen`, audited `bank.reconciliation_reopened`; API tokens
-need `full`). Sign-off and removal of manual entries run one at a time. An account with a signed or reopened
+need `full`). If the company key changed while reopening, reload the signed statement and retry
+after `409 key_rotated`. Sign-off and removal of manual entries run one at a time. An account with a signed or reopened
 statement can be archived but deletion returns `409 lines_kept`; the database refuses it too (a deletion straight in
 SQL fails while the account has statements; deleting the whole company removes both). This preserves supporting
 records under Cabinet Decision 74/2023, Arts. 2–3. Statements are listed at `GET /reconciliations?account_id`, and each comes as PDF, XLSX or CSV for

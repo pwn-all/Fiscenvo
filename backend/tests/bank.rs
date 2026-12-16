@@ -1712,6 +1712,25 @@ async fn bank_reconciliation_statements_are_signed_off() {
     let list = ceo.ok("GET", &format!("{bank}/reconciliations?account_id={acc}"), None).await;
     assert_eq!((list[0]["outstanding"].as_u64(), list[0]["status"].as_str()), (Some(1), Some("locked")));
     let reopen = format!("{bank}/reconciliations/{}/reopen", saved["id"].as_str().unwrap());
+    // Rotation has the company lock, but has not written this statement yet.
+    // Reopening with the earlier key must stop before it can replace the record.
+    let mut hold = db.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM bank_reconciliations WHERE id=$1 FOR UPDATE")
+        .bind(saved["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap())
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (mut owner, path) = (ceo.clone(), format!("{base}/rotate-key"));
+    let rotate = tokio::spawn(async move { owner.ok("POST", &path, None).await });
+    common::wait_behind(&db, pid, 1).await;
+    let (mut tab, path) = (ceo.clone(), reopen.clone());
+    let attempt = tokio::spawn(async move { tab.call("POST", &path, None).await });
+    common::wait_behind(&db, pid, 2).await;
+    hold.commit().await.unwrap();
+    rotate.await.unwrap();
+    let (status, err) = attempt.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("key_rotated")));
+    assert_eq!(ceo.ok("GET", reopen.trim_end_matches("/reopen"), None).await["status"], "locked");
     let r = ceo.ok("POST", &reopen, None).await;
     assert_eq!((r["status"].as_str(), r["reopened_by"].as_str()), (Some("reopened"), Some("Aisha")));
     let audited: i64 = sqlx::query_scalar(
