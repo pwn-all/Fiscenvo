@@ -1198,15 +1198,17 @@ fn bill_data(po: &Po, catalogue: &[items::Item], date: String, bill: &[BilledLin
     };
     let mut vat: Vec<Decimal> = vec![Decimal::ZERO; billed.len()];
     for t in ["standard", "reverse_charge"] {
-        let idx: Vec<usize> = (0..billed.len()).filter(|&i| treatment(&billed[i].0.tax_category) == t).collect();
-        let Some(&last) = idx.last() else { continue };
-        let total = round2(idx.iter().map(|&i| billed[i].1.net).sum::<Decimal>() * Decimal::new(5, 2));
-        for &i in &idx {
-            vat[i] = if i == last {
-                total - idx.iter().filter(|&&j| j != last).map(|&j| vat[j]).sum::<Decimal>()
-            } else {
-                round2(billed[i].1.net * Decimal::new(5, 2))
-            };
+        // Allocate differences of rounded running totals. Rounding each line independently can
+        // overdraw the category's VAT before a small final line (Executive Regulation Art. 61).
+        let (mut net, mut assigned) = (Decimal::ZERO, Decimal::ZERO);
+        for (i, (line, b)) in billed.iter().enumerate() {
+            if treatment(&line.tax_category) != t {
+                continue;
+            }
+            net += b.net;
+            let total = round2(net * Decimal::new(5, 2));
+            vat[i] = total - assigned;
+            assigned = total;
         }
     }
     let lines = billed
@@ -2264,6 +2266,19 @@ mod tests {
     }
 
     #[test]
+    fn small_order_lines_never_get_a_negative_vat_residual() {
+        let mut po = order(vec![line("1", "0.10", "S"), line("1", "0.10", "S"), line("1", "0.01", "S")]);
+        for country in ["AE", "DE"] {
+            po.doc.input.supplier.country = country.into();
+            let mut bill = bill_data(&po, &[], "2026-12-05".into(), &po.doc.billable());
+            bill.normalize();
+            assert_eq!(bill.lines.iter().map(|l| l.vat_amount).collect::<Vec<_>>(), [d("0.01"), d("0"), d("0")]);
+            assert_eq!(bill.vat_amount, d("0.01"));
+            assert!(bill.validate().is_ok());
+        }
+    }
+
+    #[test]
     fn totals_and_bill() {
         let mut po = order(vec![line("10", "2.50", "S"), line("1", "100", "Z")]);
         let t = po.doc.totals();
@@ -2300,7 +2315,7 @@ mod tests {
         let po = order(vec![line("1", "1.10", "S"), line("1", "1.10", "S")]);
         assert_eq!((po.doc.totals().vat, po.doc.totals().total), (d("0.11"), d("2.31")));
         let e = bill(&po);
-        assert_eq!((e.vat_amount, lines(&e)[1].2), (d("0.11"), d("0.05")), "the last line takes the rounding");
+        assert_eq!((e.vat_amount, lines(&e)[1].2), (d("0.11"), d("0.05")), "the category rounds to eleven fils");
     }
 
     #[test]

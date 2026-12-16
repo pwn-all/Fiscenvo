@@ -45,8 +45,9 @@ the order is billed (turned into a purchase).
     and E lines bills into one purchase whose lines land in their own boxes; one line is the purchase itself;
   - lines of stock-tracked items get category `cost_of_sales`, the others `other` (`category` in the request
     sets every line);
-  - VAT is rounded once per category, as on the order's PDF and in its totals; the category's last line takes
-    the rounding;
+  - VAT is rounded per category, as on the order's PDF and in its totals. Each line receives the increase
+    in the rounded category tax so even a one-fils line cannot be assigned negative tax (Executive
+    Regulation Art. 61).
   - a foreign supplier's S and AE lines are reverse charge, with VAT self-assessed at 5%; its zero-rated, exempt
     and out-of-scope lines carry none. A domestic AE line is reverse charge too;
   - the duplicate check of manual entry applies (FTA checklist 2.17): a supplier invoice number already
