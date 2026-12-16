@@ -2697,11 +2697,8 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     let mut issued = false;
     if data.auto_issue {
         // The company's approval rules apply to a run as to the member it runs for: the draft then waits.
-        let mut attempt = match crate::approvals::gate_invoice(st, ctx, inv, None).await {
-            Ok(Some(_)) => Ok(false),
-            Ok(None) => invoices::issue_one(st, ctx, inv).await.map(|_| true),
-            Err(e) => Err(e),
-        };
+        let mut attempt =
+            Box::pin(invoices::issue_or_submit(st, ctx, inv, Default::default())).await.map(|s| s.issued());
         // An e-invoice is dated the day it is issued (`invoices::issue_in_series`): a run made late after the go-live is
         // issued today, its own day the date of supply (the VAT period stays the schedule's), due by the terms from today.
         if let Err(AppError::Validation(f)) = &attempt
@@ -2715,7 +2712,8 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
             }
             (i.issue_date, i.due_date) = (today.to_string(), Some(due_from(today).to_string()));
             invoices::save(st, ctx, &mut draft).await?;
-            attempt = invoices::issue_one(st, ctx, inv).await.map(|_| true);
+            let request = invoices::IssueIn { updated_at: Some(rfc3339(draft.updated_at)), ..Default::default() };
+            attempt = Box::pin(invoices::issue_or_submit(st, ctx, inv, request)).await.map(|s| s.issued());
         }
         match attempt {
             Ok(done) => issued = done,

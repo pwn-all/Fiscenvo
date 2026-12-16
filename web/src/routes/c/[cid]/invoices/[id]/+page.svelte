@@ -104,14 +104,17 @@
 	}
 
 	async function issue(confirm = true) {
+		if (!inv) return;
+		const { id: draft, updated_at } = inv;
+		const path = base;
 		const ok = !confirm || (await ask({ title: t('view.issue_title'), body: t('view.issue_body'), confirm: t('view.issue') }));
-		if (!ok) return;
+		if (!ok || inv?.id !== draft || base !== path) return;
 		busy = 'issue';
 		problems = [];
 		try {
 			// Past the customer's credit limit or hold an owner or admin may go ahead with a reason (docs/STATEMENTS.md).
 			const prompt = { title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('view.issue') };
-			const issued = await overCredit((reason) => post<Invoice>(`${base}/issue`, reason ? { credit_override_reason: reason } : undefined), isAdmin(), prompt);
+			const issued = await overCredit((reason) => post<Invoice>(`${path}/issue`, { updated_at, credit_override_reason: reason }), isAdmin(), prompt);
 			if (!issued) return;
 			await setInv(issued);
 			// Still a draft: the company's rules sent it for approval; its number comes when it is approved.

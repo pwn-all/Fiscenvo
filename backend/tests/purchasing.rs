@@ -869,8 +869,16 @@ async fn document_approvals() {
         b.ok("POST", &invoices, Some(inv)).await["id"].as_str().unwrap().to_string()
     };
     // (1) An accountant issuing 60,000 (above 50,000): 202, waiting, no number used.
-    let big = draft(&mut omar, "57142.86").await;
-    let (status, out) = omar.call("POST", &format!("{invoices}/{big}/issue"), None).await;
+    let big = draft(&mut omar, "100").await;
+    let path = format!("{invoices}/{big}");
+    let mut edited = omar.ok("GET", &path, None).await;
+    let reviewed = json!({ "updated_at": edited["updated_at"] });
+    edited["lines"][0]["unit_price"] = json!("57142.86");
+    let latest = omar.ok("PUT", &path, Some(edited)).await;
+    let (status, err) = omar.call("POST", &format!("{path}/issue"), Some(reviewed)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")));
+    let (status, out) =
+        omar.call("POST", &format!("{path}/issue"), Some(json!({"updated_at": latest["updated_at"]}))).await;
     assert_eq!(
         (status, out["number"].clone(), out["status"].as_str()),
         (StatusCode::ACCEPTED, Value::Null, Some("draft"))

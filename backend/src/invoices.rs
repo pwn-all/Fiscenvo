@@ -2566,6 +2566,8 @@ pub async fn remove(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct IssueIn {
+    /// Revision displayed when asking the user to confirm.
+    pub updated_at: Option<String>,
     /// An owner's or admin's reason to issue past the customer's credit limit or hold.
     pub credit_override_reason: Option<String>,
 }
@@ -2578,14 +2580,27 @@ pub async fn issue(
     Path((_, id)): Path<(Uuid, Uuid)>,
     crate::validate::InputOr(req): crate::validate::InputOr<IssueIn>,
 ) -> AppResult<(StatusCode, Json<Value>)> {
-    let reason = req.credit_override_reason.as_deref();
-    if let Some(draft) = crate::approvals::gate_invoice(&st, &ctx, id, reason).await? {
-        let mut out = draft.to_json(None);
+    let invoice = Box::pin(issue_or_submit(&st, &ctx, id, req)).await?;
+    let mut out = invoice.to_json(None);
+    if !invoice.issued() {
         out["approval"] = crate::approvals::state_of(&st, &ctx, "invoice", id).await?;
         return Ok((StatusCode::ACCEPTED, Json(out)));
     }
-    // Boxed: issuing is a large future, and the assistant calls this deep inside its own (messenger turns).
-    Ok((StatusCode::OK, Json(Box::pin(issue_with(&st, &ctx, id, None, reason, None)).await?.to_json(None))))
+    Ok((StatusCode::OK, Json(out)))
+}
+
+/// The approval threshold and the final write both use the same draft.
+pub(crate) async fn issue_or_submit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: IssueIn) -> AppResult<Stored> {
+    ctx.require(Role::Accountant)?;
+    let draft = load_any(st, ctx, id, true).await?;
+    if v::version(&req.updated_at)?.is_some_and(|version| version != draft.updated_at) {
+        return Err(changed());
+    }
+    let reason = req.credit_override_reason.as_deref();
+    if crate::approvals::gate_invoice(st, ctx, &draft, reason).await? {
+        return Ok(draft);
+    }
+    Box::pin(issue_loaded(st, ctx, draft, None, reason, None)).await
 }
 
 /// Freezes a draft into a legal document: PINT AE checks, gapless number, UUID, snapshots.

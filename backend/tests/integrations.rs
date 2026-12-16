@@ -531,6 +531,18 @@ async fn tokens_oauth_mcp_and_confirmations() {
     assert_eq!(cancelled["messages"][1]["pending"][0]["state"], "cancelled");
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{d3}"), None).await["status"], "draft");
 
+    // A confirmation covers only the price shown to the user.
+    let chat = ceo.ok("POST", &format!("{base}/chats"), Some(json!({ "message": format!("Issue {d3}") }))).await;
+    let p = &chat["messages"][1]["pending"][0];
+    let action = format!("{base}/chats/{}/actions/{}", chat["id"].as_str().unwrap(), p["id"].as_str().unwrap());
+    let path = format!("{base}/invoices/{d3}");
+    let mut edit = ceo.ok("GET", &path, None).await;
+    edit["lines"][0]["unit_price"] = json!("1000");
+    ceo.ok("PUT", &path, Some(edit)).await;
+    let decided = ceo.ok("POST", &action, Some(json!({ "confirm": true }))).await;
+    assert_eq!(decided["messages"][2]["actions"][0]["ok"], false);
+    assert_eq!(ceo.ok("GET", &path, None).await["status"], "draft");
+
     // A schedule that issues and emails on its own: the card itself says to whom, how often, how much
     // and exactly what runs unattended.
     let repeat = format!("Repeat {}", customer["id"].as_str().unwrap());
