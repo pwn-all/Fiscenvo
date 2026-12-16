@@ -410,7 +410,9 @@ Staff clock in and out on **Time** (`/c/:cid/time`), on a phone or a computer.
    - under **People**, link each employee to the member who clocks in as them (the same link as
      self-service in **People**). Give staff who only clock in and claim expenses the **employee** role.
 3. Employees tap **Clock in**, **Start break**, **End break** and **Clock out**. They ask for corrections
-   and leave on the same page; nothing changes until an owner or admin approves it on **Time → Today**.
+   and leave on the same page. An owner or admin decides on **Time → Today**. Keep each break when correcting
+   a shift. A supervisor’s correction supersedes the pending request. **Removed shifts** shows the earlier
+   punches, corrections and removal reason. Sick leave starts a new service year on the joining anniversary.
 4. After the month ends, approve each employee's month in **Time → Timesheets**. The approved month is
    locked. Export it to CSV or Excel.
 5. In the payroll run, choose **Add to the run** under "From approved timesheets" to add overtime, unpaid
@@ -465,7 +467,9 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    schedule, then mark the run paid, or match the WPS
    transfer on the bank statement to the run in **Bank**. With a bank connection that verifies IBANs, check each
    employee's salary IBAN on their page (**Verify with your bank**); the run, from its draft on, warns about
-   employees whose IBAN the bank did not confirm.
+   employees whose IBAN the bank did not confirm. A WPS transfer settles wages only. Match separate transfers to
+   the employee’s expense claims. Use **Mark as paid** on a run with reimbursements only when you paid those too.
+   Record salary returns and replacement payments in date order, including a replacement returned by the bank.
 4. **Final settlement**: for a leaver, choose the last working day and the reason. Gratuity, unused leave,
    notice pay, the ticket home and outstanding loans are worked out; approve and pay it within 14 days. Download
    the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
@@ -474,7 +478,7 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    Salary in the settlement carries its share of pension contributions.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
    payment dates, late payments and workers paid below 85% of their wage; the bell and an email remind you
-   before payday.
+   before payday. Where a final settlement covers the whole salary period, no regular run is due for that person.
 6. **Salary slips**: on an approved run, download each employee's bilingual salary slip, or **Email the salary
    slips** (each employee gets an encrypted link to their own). Employees linked to their record find them in
    **My profile**.
@@ -968,7 +972,9 @@ AED excluding VAT). On the schedule's page:
   the issued invoice for that period. Check both drafts in the plan history if some categories go up and others
   go down. Enter changes in date order, up to the next billing period. For a backdated change, review any
   later invoices separately.
-- **Cancel subscription** stops the invoices from a day, with the reason.
+- **Cancel subscription** stops invoices from the date you enter and keeps the reason. Reload the schedule
+  if another editor changed it. Revenue and the customer portal reflect the last service period, including
+  when a fixed number of runs ends.
 
 **Recurring → Subscriptions** shows MRR and ARR at each month's end, the active subscriptions and what moved MRR
 (new, upgrades, downgrades, churn), and downloads as CSV, Excel or PDF. Customers see their subscriptions in their
@@ -1149,6 +1155,9 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
 
 ---
 
+The credit check uses what the customer owes today in the UAE. A payment with a future date frees credit on
+that day. When you reopen an order, its unbilled balance counts against the limit again.
+
 ### 4.12 AML and sanctions screening (optional)
 
 Only for a dealer in precious metals and stones or a real-estate broker: an owner or admin turns the
@@ -1173,16 +1182,39 @@ contact never lifts a hold.
   point and, optionally, how many months points last. A customer chosen at the till earns points and can pay with
   them (**Points**); a refund takes back the points the sale earned, or refunds the money **As points**. The value of
   points earned waits as a liability (account 2400) until they are used or expire. Offline sales and the walk-in
-  customer do not earn or spend points.
+  customer do not earn or spend points. Points apply to AED sales and refunds. Earlier awards keep their
+  expiry terms. A pending refund can reserve points until you resolve it.
 - **Two cards on one sale.** A refund to card of a sale paid on two terminal cards asks each card's terminal in
   turn for its own share, never more than that card paid less its earlier refunds.
 - **A card refund not recorded yet** (approved on a terminal, or still waiting for its answer, at any register) holds
   its amount: the same sale cannot be refunded again in cash or by hand until that refund is recorded. A register
   closes only once its terminal answered every payment and refund (**Check status**); an admin can close anyway with
   a reason, and a card refund left that way keeps holding its sale.
-- **Price lists** at the till: see 4.1.1.
+- **Price lists** at the till are described in 4.1.1. Check the calculated total before charging a card.
+  If the connection drops after payment, retry the same sale or refund. A queued receipt keeps its number and
+  tax treatment. Check the sync log before closing. Offline selling requires working local storage.
 
 Details: [POS.md](../POS.md#loyalty-points).
+
+### 4.14 Marketplace settlements
+
+Start a fresh import for each report. Check the currency, the marketplace’s fee invoice and any overlap
+before booking. Select the original fee expense for a partial credit or when more than one matches. In orders
+mode, use a unique reference such as `Amazon.ae order ABC-123` on the invoice. After a retry, check the amount
+still to book before reconciling the payout. See [Marketplace settlements](../MARKETPLACES.md).
+
+### 4.15 Projects and time
+
+Time keeps the rates recorded when you entered it. Choose **Use current billing and cost rates** to reprice
+an entry. Supply any missing rates before invoicing. Review the selected minutes and billable purchase lines
+for each project. If someone edits a selection, reload and check it again. A draft restored from the trash
+must still have the same work available. See [Projects and time tracking](../PROJECTS.md).
+
+### 4.16 Moving CRM records
+
+Identify the **Source account** for file imports and reuse that name for files from the same organisation.
+Use a different name for each separate account. Link earlier unassigned imports only if they all came from
+the selected account. See [CRM import](../CRM-IMPORT.md) for matching a connected account.
 
 ## 5. Purchases
 
@@ -1372,7 +1404,8 @@ always, admins above the amount, the owner never). Then:
 - a journal waits and is not in the books until approved.
 
 The **Documents** tab lists what waits, with **Approve** and **Reject** (a reason is required), and the bills held by
-their order's matching (5.5).
+their order's matching (5.5). If another admin changes the rules while you edit, reload before saving.
+Changing a matched bill can require another decision before it can join a payment batch.
 
 **Expense claims.** Enter the amount paid to the supplier on each receipt. For standard-rated
 services imported by a VAT-registered business and taxable in the UAE, choose **Reverse charge
@@ -1390,6 +1423,9 @@ total before approving. If a claim changes, reopen it to check the resubmission.
    foreign supplier is booked as reverse charge.
 
 A purchase order does not affect VAT or Corporate Tax until it is billed. Only drafts can be edited.
+When recording a partial delivery or bill, check the remaining quantities. The form accepts four decimal places.
+The supplier portal shows the original bill total and the balance still owed. Payment vouchers document money
+paid. Withholding retention or applying an earlier advance creates no new payment voucher.
 
 **Several bills.** A supplier may bill an order in parts. **Bill order** shows each line with what was ordered,
 received and billed, and what this bill charges (the supplier's quantities and prices; set a line to 0 when the bill
@@ -2789,6 +2825,10 @@ The English texts are unofficial translations; the Arabic text is authoritative.
 the current text before you rely on these periods.
 
 ### 12.5 Keeping documents in Files
+
+Review the file before requesting a signature. If a replacement arrives, open the new version and check it
+before creating another request. A file request remains open for reminders when every submitted file fails
+its checks. Only accepted documents count as received.
 
 **Files** (top menu) keeps the company's documents: folders, uploads (PDF, images, Word, Excel,
 PowerPoint, CSV, text; 5 MB each), versions, tags, and links to customers and suppliers, invoices,
