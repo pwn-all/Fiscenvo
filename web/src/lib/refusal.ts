@@ -28,16 +28,25 @@ export function problemsIn(root: Root): Problem[] {
 	return out;
 }
 
+/** Lower-case words of a field name or control id (`air_ticket.every_months`, `emp-ticket-every`). */
+const parts = (s: string) => s.toLowerCase().split(/[^a-z]+/).filter((w) => w.length > 1);
+
+/** How many words of a refused field's name the control's id carries, one abbreviated (`desc` of `description`). */
+function likeness(name: string, id: string): number {
+	const ids = parts(id);
+	return parts(name).filter((w) => ids.some((x) => x.startsWith(w) || w.startsWith(x))).length;
+}
+
 /** The refused fields no control here shows (a hidden section, a field not rendered): by their name, after the shown
- * ones. A field counts as shown while a shown problem carries its message. */
+ * ones. Each shown problem accounts for one refused field with its message: the one whose name its id carries most
+ * (`emp-name` shows `name`, not `air_ticket.every_months`), so a hidden field refused for the same reason is still
+ * listed and a shown one is not listed twice. */
 export function hiddenProblems(fields: Record<string, string>, shown: Problem[], message: (code: string) => string): Problem[] {
-	const left = shown.map((p) => p.message);
-	const out: Problem[] = [];
-	for (const [name, code] of Object.entries(fields)) {
-		const m = words(message(code));
-		const i = left.indexOf(m);
-		if (i >= 0) left.splice(i, 1);
-		else out.push({ id: '', label: name.split('.').map((s) => s.replace(/_/g, ' ')).join(' › '), message: m });
+	const left = Object.entries(fields).map(([name, code]) => ({ name, message: words(message(code)) }));
+	for (const p of shown) {
+		const same = left.filter((f) => f.message === p.message);
+		const best = same.reduce<(typeof same)[number] | undefined>((b, f) => (!b || likeness(f.name, p.id) > likeness(b.name, p.id) ? f : b), undefined);
+		if (best) left.splice(left.indexOf(best), 1);
 	}
-	return out;
+	return left.map((f) => ({ id: '', label: f.name.split('.').map((s) => s.replace(/_/g, ' ')).join(' › '), message: f.message }));
 }
