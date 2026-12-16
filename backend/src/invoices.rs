@@ -504,33 +504,32 @@ pub fn withheld(r: &Retention, base: Decimal) -> Decimal {
     r.cap.map_or(amount, |c| amount.min(round2(c))).max(round2(Decimal::ZERO))
 }
 
-/// The work a document certifies per tax category: the net of its lines, advance deductions, retention left off and
-/// retention released not counted.
-fn certified(lines: &[Line], t: &[calc::LineTotals]) -> Vec<(String, Decimal)> {
-    let mut out: Vec<(String, Decimal)> = Vec::new();
+/// Net work certified per tax category and exemption reason. Keep a representative line
+/// for each treatment, excluding advances, retention deductions and releases.
+fn certified<'a>(lines: &'a [Line], t: &[calc::LineTotals]) -> Vec<(&'a Line, Decimal)> {
+    let mut out: Vec<(&Line, Decimal)> = Vec::new();
     for (l, lt) in lines.iter().zip(t) {
         if l.deposit_id.is_some() || l.retention || l.retention_of.is_some() {
             continue;
         }
-        match out.iter_mut().find(|(c, _)| *c == l.tax_category) {
+        match out.iter_mut().find(|(c, _)| c.tax_category == l.tax_category && c.exemption_code == l.exemption_code) {
             Some((_, b)) => *b += lt.net,
-            None => out.push((l.tax_category.clone(), lt.net)),
+            None => out.push((l, lt.net)),
         }
     }
     out
 }
 
-/// The lines that leave on-release retention off a tax invoice: one per tax category, in proportion to the work it
-/// certifies there, rounding cumulative shares to the exact contractual amount.
+/// Leave on-release retention off a tax invoice in proportion to each treatment's
+/// certified work, rounding cumulative shares to the exact contractual amount.
 fn retention_lines(lines: &[Line], r: &Retention) -> Vec<Line> {
     let t = calc::compute(lines, &[], Decimal::ONE);
-    let parts: Vec<(String, Decimal)> =
-        certified(lines, &t.lines).into_iter().filter(|(_, b)| *b > Decimal::ZERO).collect();
+    let parts: Vec<_> = certified(lines, &t.lines).into_iter().filter(|(_, b)| *b > Decimal::ZERO).collect();
     let base: Decimal = parts.iter().map(|(_, b)| *b).sum();
     let total = withheld(r, base);
     let mut share = calc::running_shares(total, base);
     let mut out = Vec::new();
-    for (category, b) in parts {
+    for (line, b) in parts {
         let amount = share(b);
         if amount > Decimal::ZERO {
             out.push(Line {
@@ -539,11 +538,8 @@ fn retention_lines(lines: &[Line], r: &Retention) -> Vec<Line> {
                 quantity: Decimal::NEGATIVE_ONE,
                 unit_code: "C62".into(),
                 unit_price: amount,
-                exemption_code: lines
-                    .iter()
-                    .find(|l| l.tax_category == category)
-                    .and_then(|l| l.exemption_code.clone()),
-                tax_category: category,
+                exemption_code: line.exemption_code.clone(),
+                tax_category: line.tax_category.clone(),
                 retention: true,
                 ..Default::default()
             });

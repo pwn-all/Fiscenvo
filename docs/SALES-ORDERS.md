@@ -195,8 +195,8 @@ defects-liability period ends) and the VAT treatment:
   is not in the invoice's *due* (reminders, statements, payment links ask for the rest) and is stated in the
   e-invoice's payment terms (IBT-020), which keeps the whole amount. **Release** makes it due on its date
   (Dr 1100 / Cr 1105, no VAT: it was charged on the invoice).
-- **`on_release`**: the retention is left off the tax invoice as a negative line in each tax category (in
-  proportion, rounding cumulative shares to keep the total exact), so VAT is on the rest. The work certified is earned all
+- **`on_release`**: the tax invoice deducts retention separately for each tax category and exemption
+  reason. It rounds cumulative shares to keep the total exact, so VAT is on the rest. The work certified is earned all
   the same (IFRS 15.105-107: a contract asset), so the ledger books the full revenue with the retention in 1105.
   **Release** drafts a tax invoice of its own for the amount released, with VAT, dated the day it is issued: its
   lines name the invoice (`retention_of`) and take 1105 back, at that invoice's exchange rate (a difference is an

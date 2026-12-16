@@ -1974,6 +1974,8 @@ test('retention is withheld per tax category as the server does (B151)', () => {
 	assert.equal(fmtCents(capped[0]!.cents), '50.00');
 	const tiny = retentionParts([line('2500.05', 'S'), line('2500.05', 'Z'), line('2500.05', 'E'), line('0.01', 'O')], { percent: '10' });
 	assert.deepEqual(tiny.map((p) => fmtCents(p.cents)), ['250.01', '250.00', '250.01']);
+	const exempt = retentionParts([line('500', 'E', { exemption_code: 'DL8.46.2' }), line('500', 'E', { exemption_code: 'DL8.46.3' })], { percent: '10' });
+	assert.deepEqual(exempt.map((p) => fmtCents(p.cents)), ['50.00', '50.00']);
 });
 
 test('R&D claim: a line per pre-approved project, blanks as 0, nothing when all blank (Cabinet Decision 215/2025)', () => {

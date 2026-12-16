@@ -225,7 +225,7 @@
 	// Left off the tax invoice: its lines, as the server will make them, are in the totals.
 	const retentionLines = $derived(
 		mode === 'invoice' && inv.retention?.vat === 'on_release'
-			? retained.map((p) => ({ description: '', item_type: 'S' as const, quantity: '-1', unit_code: 'C62', unit_price: fmtCents(p.cents), tax_category: p.category, retention: true }))
+			? retained.map((p) => ({ description: '', item_type: 'S' as const, quantity: '-1', unit_code: 'C62', unit_price: fmtCents(p.cents), tax_category: p.category, exemption_code: p.exemption_code, retention: true }))
 			: []
 	);
 	const totals = $derived(computeTotals([...inv.lines, ...retentionLines], [], inv.exchange_rate, inv.currency, adjustable ? (inv.adjustments ?? []) : []));
