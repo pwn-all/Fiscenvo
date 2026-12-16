@@ -195,6 +195,18 @@ export function sumAmounts(values: (string | null | undefined)[]): string {
 	return fmtCents(values.reduce((acc, v) => acc + round2(parseDec(v) ?? ZERO), 0n));
 }
 
+/** Twelve budget amounts in fils, with any remainder in the final month. */
+export function spreadAnnual(input: string): string[] | null {
+	const total = parseDec(input);
+	if (!total || total.s > 2) return null;
+	const fils = round2(total);
+	const each = fils / 12n;
+	const last = fils - each * 11n;
+	const limit = 100_000_000_000_000n; // Same monthly limit as budgets.rs.
+	if (last < -limit || last > limit) return null;
+	return Array.from({ length: 12 }, (_, i) => fmtCents(i === 11 ? last : each));
+}
+
 /** Suggested VAT for a purchase: 5% when charged or self-assessed (reverse charge, imports), otherwise 0. Goods
  * under a customs suspension carry no VAT until released. */
 export function suggestVat(net: string, treatment: string, customs = 'reverse_charge'): string {

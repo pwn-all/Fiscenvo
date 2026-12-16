@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { automaticAdjustment, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
+import { automaticAdjustment, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
@@ -1115,6 +1115,14 @@ test('decimal input: commas are thousands separators and dropped, only "." is th
 	assert.equal(decimalInput('١٬٠٠٠٫٥٠'), '1000.50', 'Arabic-Indic digits and separators');
 	assert.equal(decimalInput('100.00'), '100.00');
 	assert.equal(sumAmounts(['2,000.00', '-60.00']), '1940.00', 'cash count difference');
+});
+
+test('annual budget spreads formatted totals exactly and rejects invalid input', () => {
+	assert.deepEqual(spreadAnnual('12,000.00'), Array(12).fill('1000.00'));
+	assert.deepEqual(spreadAnnual('١٢٬٠٠٠٫٠١'), [...Array(11).fill('1000.00'), '1000.01']);
+	assert.deepEqual(spreadAnnual('-0.01'), [...Array(11).fill('0.00'), '-0.01']);
+	assert.deepEqual(spreadAnnual('0'), Array(12).fill('0.00'));
+	for (const bad of ['', 'twelve', '1.333', '1e3', '12,000,000,000,000.01']) assert.equal(spreadAnnual(bad), null);
 });
 
 import { AREAS, areaOf, areasOf, choices, seesAll, type Area, type Level } from './access.ts';

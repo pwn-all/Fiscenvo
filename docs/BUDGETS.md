@@ -13,6 +13,8 @@ Code: `backend/src/budgets.rs`, migration `0017_reporting.sql`, UI `Accounting â
   end in Tax settings. Months are counted from that day, so a year from April has April as month 1.
 - **Amounts.** Amounts are positive for income and for costs, like the P&L. Only income and expense
   accounts can be budgeted. Accounts left at zero in every month are dropped.
+  Enter a year total such as `12,000.01` to spread it across twelve months. The final month
+  takes the remaining fils. Invalid totals leave the existing monthly amounts intact.
 - **Several budgets per year.** One per year is the default (the first one, until another is made
   default). The Budgets tab and the AI assistant open the default budget of the current year.
 - **Draft from last year.** Every account's monthly actual figures for the previous financial year,

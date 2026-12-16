@@ -7,6 +7,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, monthLabel, today } from '#lib/format.ts';
+	import { decimalInput, spreadAnnual, sumAmounts } from '#lib/calc.ts';
 	import { accountName, toCsv, type Account, type Basis, type PlGroup } from '#lib/ledger.ts';
 	import type { Budget, BudgetReport, BudgetTotalKey, BudgetView, Variance } from '#lib/reporting.ts';
 	import type { TaxSettings } from '#lib/types.ts';
@@ -141,7 +142,6 @@
 		adding = addable[0]?.code ?? '';
 		editing = true;
 	}
-	const rowTotal = (code: string) => lines[code].reduce((s, v) => s + (Number(v) || 0), 0);
 	function addAccount() {
 		if (!adding) return;
 		lines[adding] = Array(12).fill('0');
@@ -152,17 +152,18 @@
 		const v = lines[focus.code][focus.i];
 		for (let i = focus.i + 1; i < 12; i++) lines[focus.code][i] = v;
 	}
-	/** Spreads a year total over 12 months in fils, the rounding in the last month. */
-	function spread(code: string, total: string) {
-		const fils = Math.round((Number(total) || 0) * 100);
-		const each = Math.trunc(fils / 12);
-		lines[code] = Array.from({ length: 12 }, (_, i) => ((i === 11 ? fils - each * 11 : each) / 100).toFixed(2));
+	function spread(code: string, input: HTMLInputElement) {
+		const amounts = spreadAnnual(input.value);
+		if (amounts) lines[code] = amounts;
+		else toast(t('v.invalid_decimal'), 'err');
+		input.value = sumAmounts(lines[code]);
 	}
 	async function saveEditor() {
 		if (!budget) return;
 		editErrs = {};
 		try {
-			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name, start: budget.start, is_default: budget.is_default, lines, value_id: budget.value_id });
+			const months = Object.fromEntries(Object.entries(lines).map(([code, values]) => [code, values.map(decimalInput)]));
+			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name, start: budget.start, is_default: budget.is_default, lines: months, value_id: budget.value_id });
 			editing = false;
 			toast(t('bud.saved'));
 			await loadList();
@@ -411,7 +412,7 @@
 				<table class="table sheet">
 					<thead>
 						<tr>
-							<th>{t('bud.account')}</th>
+							<th class="acct">{t('bud.account')}</th>
 							{#each Array(12) as _, i (i)}<th class="num" title={monthName(budget.start, i)}>{monthLabel(ym(budget.start, i))}</th>{/each}
 							<th class="num">{t('bud.year_total')}</th>
 							<th></th>
@@ -425,7 +426,7 @@
 								{#each lines[code] as _, i (i)}
 									<td><input class="cell" aria-label="{a ? accountName(a) : code} {monthName(budget.start, i)}" inputmode="decimal" dir="ltr" bind:value={lines[code][i]} aria-invalid={!!editErrs[`lines.${code}.${i}`]} onfocus={() => (focus = { code, i })} /></td>
 								{/each}
-								<td><input class="cell total-cell" aria-label="{t('bud.spread_prompt', { account: a ? accountName(a) : code })}" inputmode="decimal" dir="ltr" value={rowTotal(code).toFixed(2)} onchange={(e) => spread(code, e.currentTarget.value)} /></td>
+								<td><input class="cell total-cell" aria-label="{t('bud.spread_prompt', { account: a ? accountName(a) : code })}" inputmode="decimal" dir="ltr" value={sumAmounts(lines[code])} onchange={(e) => spread(code, e.currentTarget)} /></td>
 								<td><button type="button" class="btn ghost icon sm" aria-label={t('bud.remove_account')} onclick={() => delete lines[code]}><Icon name="x" size={16} /></button></td>
 							</tr>
 						{:else}
@@ -612,6 +613,14 @@
 		min-inline-size: 180px;
 		text-align: start;
 		font-weight: 500;
+	}
+	@media (max-width: 600px) {
+		.sheet .acct {
+			min-inline-size: 112px;
+			max-inline-size: 112px;
+			white-space: normal;
+			overflow-wrap: anywhere;
+		}
 	}
 	.cell {
 		inline-size: 104px;
