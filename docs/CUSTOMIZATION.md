@@ -15,6 +15,13 @@ Owners and admins set both up under **Settings → Customize**. Code: `backend/s
 
 ## Custom fields
 
+**Settings → Customize** saves the whole list. Keep the `updated_at` returned by the last
+read or save and send it back with the next edit. Before the first save it is null. A concurrent
+edit returns `409 fields_changed`. Reload and apply your changes to the current list.
+
+A practice template adds missing record and key pairs to the destination while its list is locked.
+It preserves locally defined fields, including fields added while the template was being copied.
+
 ### Record types
 
 | Record type | Fields appear on | Area |
@@ -146,7 +153,7 @@ type RuleDef = {
 | `created` | all with custom fields | a new record (not one brought in by a CSV import, a backup or a move from another app) |
 | `updated` | all with custom fields | an edit; `field_changed` too when custom fields changed |
 | `field_changed` | all with custom fields | a custom field (or the chosen one) changed, also by a rule |
-| `issued`, `paid` | invoice | issued (also credit notes), paid in full (any way: recorded, bank match, online payment) |
+| `issued`, `paid` | invoice | issued (also credit notes), paid in full once per settlement, including split tenders, bank matches, online payments, cheques and applied credits |
 | `overdue` | invoice | due amount left `days` or more after the due date; once per invoice |
 | `accepted`, `converted` | quote | accepted by a member or on the customer portal; turned into an invoice |
 | `confirmed` | sales_order | confirmed (a draft becoming the customer's order) |
@@ -170,6 +177,10 @@ type RuleDef = {
 | `maturing` | cheque | a cheque received and held, or issued and not yet paid, `days` or fewer before the date written on it (or past it); once per cheque ([BANK.md](BANK.md#cheques)) |
 | `bounced` | cheque | a cheque recorded as bounced |
 | `daily`, `weekly` | all with custom fields | every record meeting the conditions, at most 50 a run: those the rule acted on least recently first, so beyond 50 each gets its turn on the following runs |
+
+After a trigger change the new schedule starts from today. Only runs of that trigger on the same
+record count toward its reminder limit in the 90-day history. For example, a daily run does not
+suppress a later overdue notice.
 
 Objects: `employee` is the payroll employee (payroll area, its record holds the pay), `person` the same
 employee as People shows it (people area, never the pay); a change in either queues both. `leave`,
@@ -249,8 +260,8 @@ All under `/api/companies/:cid`.
 
 | Method | Path | Who | Body → result |
 | --- | --- | --- | --- |
-| GET | `/custom-fields` | any member | `{fields: FieldDef[]}` |
-| PUT | `/custom-fields` | owner, admin (settings area; tokens: full scope) | `{fields: FieldDef[]}` (the whole list) → `{fields}`; `422 fields.N.<setting>: invalid \| required \| too_many \| locked \| not_supported`, `fields.<record>: too_many` |
+| GET | `/custom-fields` | any member | `{fields: FieldDef[], updated_at: string \| null}` |
+| PUT | `/custom-fields` | owner, admin (settings area, full scope for tokens) | `{fields: FieldDef[], updated_at}` (the whole list) → `{fields, updated_at}`. `409 fields_changed`, `422 fields.N.<setting>: invalid \| required \| too_many \| locked \| not_supported`, `fields.<record>: too_many` |
 | PUT | `/custom-fields/values/:object/:id` | the record's write role and areas (a file: its folder, `403 area_restricted` when the member only reads it; `404` for objects without fields) | `{values: {key: value \| null}}` → `{custom_fields}`; `422 custom_fields.<key>: invalid \| required \| invalid_choice \| invalid_number \| invalid_date \| invalid_email \| invalid_url \| too_long \| out_of_range \| not_found \| locked` |
 | GET | `/automation-rules` | owner, admin | `{rules: Rule[], runs: Run[]}` (the company's last 50 runs) |
 | POST | `/automation-rules` | owner, admin | `RuleDef` → `201 Rule`; `409 too_many` past 50 |

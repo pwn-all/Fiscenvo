@@ -165,18 +165,35 @@ returns, refuses them).
    beside the record (migration 0316) has the form read out of its sealed record at the next visit of a member;
    until then nothing in that company's trash is purged, so the payer's signed form is never lost.
 
+If a register has recorded tenders and is still issuing the sale or refund, the export stops with
+`pos_pending`. Finish the transaction on its register, then start a new backup. A paid draft cannot
+be transferred safely to another company's register.
+
+A receipt with extra trailing zeroes, such as `105.000`, restores with its original value.
+Both backup formats reject amounts with a non-zero fraction of a fil.
+
+An invoice receipt created during a bank match keeps the link to its statement line under the
+restored id. Resetting an interrupted match removes that receipt before another match can post.
+
 For full backups made before bills had separate payments, the restore date in Dubai is the cutoff used by
 migration 0100. A planned transfer due after the purchase and still to come becomes the bill’s due date.
 A transfer due that day stays paid if an account recorded the payment. Earlier payments stay as booked.
 Newer backups keep their own cutoff. The original purchase and any filed return stay intact
 (Cabinet Decision 74 of 2023, Arts. 2 and 4, accounting records and supporting documents).
 
-**Only into an empty company.** A restore never merges into a company in use: the server refuses with
+After a successful restore, Settings reloads the restored company and its forms. A profile still
+open in another tab will be refused on save (`409 profile_changed`). Reload that tab to edit.
+
+**Only into an empty company.** The final check and restore hold the same exclusive company lock
+as filing a return. A posting checked against the earlier books must reload and retry, so it
+cannot change a restored filing (Cabinet Decision 74 of 2023, Articles 2 and 4). The server refuses with
 `company_not_empty` when the company has any record. So nothing in it is a duplicate of something already
 there, and every row of the backup comes back as it was, without the duplicate checks of manual entry and
 imports: two purchases with the same supplier and document number on different dates (a duplicate the user
 confirmed, FTA checklist 2.17) are both restored. Rows a new company gets on first use (module
-settings, the main stock location, deadline reminders sent) are replaced; its own history is kept.
+settings, the untouched main stock location and deadline reminders sent) are replaced. Its own
+history is kept. Adding a warehouse or editing the main location makes a company non-empty, even
+before any stock movement.
 References to people the restoring member shares no company with are cleared (for example who decided an
 approval, when that person is on another server or never worked with them): keeping any account the file
 names would let a file probe which accounts exist and show their names in the history.
@@ -185,10 +202,18 @@ The JSON backup of earlier versions (`format: "fiscenvo/backup"`, `version: 1`) 
 `POST /import/backup` (Settings → Import / Export → Backup file from an earlier version): customers, invoices and
 expenses, merged with duplicates skipped. There "duplicate" means a record the company already has: an invoice
 with the same number, a draft with the same source UUID, a customer with the same TRN or name,
-an expense with the same supplier, document number
+an expense with the same supplier, kind, document number
 and date (without a number, the same amounts and description), each matched once. Every expense of the file
-comes back, the same supplier document on two dates included, and restoring a file twice adds nothing. Those files do not hold deleted customers, so an issued document
-whose customer was deleted comes back with its frozen buyer and no customer link; rows whose kind differs
+that passes validation comes back, the same supplier document on two dates included. Purchase matching
+and insertion take the same lock as manual entry and CSV import, so even simultaneous merges of the
+same purchase record it only once.
+Expected purchases remain unposted until confirmed. Use a full backup for purchases with a supplier
+write-off notice (VAT Decree-Law Art. 64(2)) or a credit, advance, set-off, loan or retention settlement. A legacy merge
+refuses those rows because omitting a notice or either side of the application changes the books.
+Those files do not hold deleted customers, so an issued document
+whose customer was deleted comes back with its frozen buyer and no customer link. A credit can still be
+applied between two such documents if their frozen customer IDs and TRNs agree. The check uses the
+recipient recorded at issue (VAT Executive Regulation Art. 60(1)(c)). Rows whose kind differs
 from their document, payments on drafts, and payments dated in a filed VAT period of the company are
 refused row by row.
 
@@ -196,6 +221,10 @@ A draft must carry its source `id` (UUID). Two identical drafts with distinct ID
 first import keeps that ID alongside the new invoice so even issuing it or moving it to the trash cannot make
 the original draft import again. Check the trash before restoring a missing draft. Old imports that discarded
 the source ID cannot be matched reliably. Check their drafts before importing an older file again.
+
+A pending online refund against a credit note blocks the whole legacy merge, including its preview.
+Resolve it at the source and make a fresh backup, or restore a full backup. A partial merge could
+otherwise make the reserved credit available to spend while the refund is in progress.
 
 ## Jobs, memory and storage
 

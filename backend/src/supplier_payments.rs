@@ -523,9 +523,10 @@ async fn set_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b
         return Ok(());
     }
     // Settled today: never in closed books, as a cancel (`unset_off`) could not take it back there.
-    crate::filings::ensure_unlocked(&st.db, ctx.id, invoices::today()).await?;
+    let day = invoices::today();
+    crate::filings::ensure_unlocked(&st.db, ctx.id, day).await?;
     expenses::lock_rows(&mut *tx, ctx, &ids).await?;
-    let today = invoices::today().to_string();
+    let today = day.to_string();
     for e2e in &covered {
         let of = |credit: bool| -> Vec<(Uuid, Decimal)> {
             let items = b.data.items.iter().filter(mine).filter(|i| i.end_to_end == *e2e);
@@ -563,6 +564,7 @@ async fn set_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b
                         if p.amount > e.open_balance() || !e.booked() {
                             return Err(batch_changed());
                         }
+                        expenses::ensure_payable_on(e, day)?;
                         p.rate = rate.filter(|r| *r != e.data.fx());
                         rate = Some(e.data.fx());
                         list.push(p);

@@ -59,7 +59,7 @@ Each module documents its own endpoints and behaviour:
 | AI outreach campaigns (email, calls, replies) | [OUTREACH.md](OUTREACH.md) (endpoints below) |
 | Plugins: packages, consent, actions, widgets, providers, webhooks in (`/plugins`, `/api/plugin-hooks`; session only) | [PLUGINS.md](PLUGINS.md#api) |
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
-| Registers of shareholders and beneficial owners (personal particulars, dated exports and Corporate Tax loss continuity), review queue, AML for dealers and brokers, sanctions screening, UAE PASS settings | [COMPLIANCE.md](COMPLIANCE.md#api) (`/registers/{settings,shareholders,shareholders/:id,beneficial,export,related-parties}`, `/review`, `/review/count`, `/review/:kind/:id`, `/aml/settings`, `/aml/cases`, `/aml/cases/:id`, `/aml/cases/:id/{goaml.xml,pack}`, `/screening/lists`, `/screening/hits`, `/screening/hits/:id`, `/uaepass/settings`; token writes need the `full` scope) |
+| Registers of shareholders and beneficial owners (personal particulars, dated exports, Corporate Tax loss continuity and retention after `dissolved_on`), review queue, AML for dealers and brokers (case retention dates and legal holds), sanctions screening, UAE PASS settings | [COMPLIANCE.md](COMPLIANCE.md#api) (`/registers/{settings,shareholders,shareholders/:id,beneficial,export,related-parties}`, `/review`, `/review/count`, `/review/:kind/:id`, `/aml/settings`, `/aml/cases`, `/aml/cases/:id`, `/aml/cases/:id/{goaml.xml,pack}`, `/screening/lists`, `/screening/hits`, `/screening/hits/:id`, `/uaepass/settings`; token writes need the `full` scope) |
 | Custom fields and automation rules (custom fields on sales documents and orders, delivery notes, purchases, supplier profiles, employees in Payroll and People, files…; rule events of every module) | [CUSTOMIZATION.md](CUSTOMIZATION.md#api) (`GET/PUT /custom-fields`, `PUT /custom-fields/values/:object/:id`, `/automation-rules`, `/automation-rules/:id`, `POST /automation-rules/test`, `DELETE /notifications/:id`) |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices, bills and
@@ -463,7 +463,7 @@ Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `files`, `ba
 | ------ | ---- | ---- | -------- |
 | POST | `/api/companies` | `{profile, logo?}` | `201 {company, recovery_key}` |
 | GET | `/api/companies/:cid` | – | `Company` |
-| PUT | `/api/companies/:cid` | `{profile}` | `Company` |
+| PUT | `/api/companies/:cid` | `{profile, profile_version?}` | `Company`. Send the version read with the profile. A stale save returns `409 profile_changed`, including after a restore or key rotation. |
 | GET | `/api/companies/:cid/logo` | – | image bytes (`image/png`, `image/jpeg` or `image/webp`), 404 if none |
 | PUT | `/api/companies/:cid/logo` | `{logo: dataUrl \| null}` | `204` |
 | GET | `/api/lookup/lei/:lei` | – | `{lei, legal_name, status, country, registration_status}` (GLEIF) |
@@ -526,7 +526,7 @@ type CompanyProfile = {
   taan?: string;
 };
 
-type Company = { id: string; role: Role; key_version: number; created_at: string; profile: CompanyProfile;
+type Company = { id: string; role: Role; key_version: number; created_at: string; profile: CompanyProfile; profile_version: string;
                  access: Record<Area, Level> }; // what this member reaches per area (see Roles → Access per area)
 ```
 
@@ -907,7 +907,7 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | POST | `/api/companies/:cid/invoices/:id/debit-note` | – | `201 Invoice` (draft debit note from an issued invoice: its customer, currency, rate and lines, reason `DL8.61.1.C`; cut the lines down to the increase, then issue it). `409 conflict` unless the source is an issued invoice |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?, account?, rate?}` | `Invoice` (a payment on an invoice, `422 date: advance_required` for a receipt before its tax point; a refund on a credit note; up to `due`). `account`: where the money went, one of `GET /invoices/deposit-accounts` (`422 account: invalid`; docs/BANK.md "Recorded receipts"). `rate`: AED per unit of a foreign-currency document's currency when paid (default: the day's rate of the company's provider, else the document's; `422 rate: invalid` on an AED document, `rate: out_of_range \| invalid_decimal` above 100,000 or with more than six decimals); the difference from the document's rate is a realised exchange difference (docs/LEDGER.md "Exchange differences") |
 | GET | `/api/companies/:cid/invoices/deposit-accounts` | – | `[{ code, name }]`: the accounts a payment can be recorded into: bank and payment-provider accounts (not cards, not archived), 1000 Cash, the undeposited funds account (1170, or the company's code of that role) |
-| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer and currency, no money moves. At another exchange rate the invoice books the difference on `date` (docs/LEDGER.md "Exchange differences"). The defaults are the corrected invoice, the most both allow and today. A date before either document's issue date returns `422 date: out_of_range`. `422 date: before_cutover` when either document was brought over at a migration cut-over on or after `date` |
+| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer and currency. No money moves. With no customer link on either document, the frozen buyer IDs must be present, nonzero and equal and the frozen TRNs must match. At another exchange rate the invoice books the difference on `date` (docs/LEDGER.md "Exchange differences"). The defaults are the corrected invoice, the most both allow and today. A date before either document's issue date returns `422 date: out_of_range`. `422 date: before_cutover` when either document was brought over at a migration cut-over on or after `date` |
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents). `409 payment_linked` when a bank line recorded, moved or deposited the payment. [Undo the bank match](BANK.md#recorded-receipts) first. `409 online_payment` for a payment or refund the payment provider reported (`online: true`): that money moved, and a sync would record it again; refund it instead. `409 opening_settlement` when it is dated on or before the cut-over of either document. `409 overpayment_refunded` when what would be left paid beyond the invoice's total no longer covers its overpayment refunds (refunded or pending, [Online payments](#online-payments-stripe)): that money was given back, so the invoice would show paid while the customer owes it; the same refuses undoing (as a whole: nothing of the match is undone) or replacing a bank match's payment. `409 pos_payment` for a payment taken at the till (a POS sale or refund): the register's records hold it too, so it is corrected with a POS refund |
 | GET | `/api/companies/:cid/invoices/:id/xml` | `?record=<uuid>` optional | `application/xml` PINT AE UBL 2.1 (issued only). A record ID selects the exact `sent` or `attempt` XML on this invoice (otherwise `404`). The default is its current live submission, else XML generated now ([E-INVOICING.md](E-INVOICING.md#records)); `409 not_einvoice` for a B2C document |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
@@ -1522,17 +1522,28 @@ The suggested tax on a foreign document can have four decimal places.
 **Duplicates.** A new expense (also one saved from a scanned document, `POST /documents/:id/convert` with
 `{ expense: { …, allow_duplicate? } }`, and one created by the AI assistant) whose supplier document is
 already recorded by an expense not in the trash is refused with `409 duplicate`: the same
-`document_number` from the same supplier, by `supplier_trn` when both have one, otherwise by `supplier_name`,
+`document_number` and kind (bill, supplier credit or debit note) from the same supplier, by
+`supplier_trn` when both have one, otherwise by `supplier_name`,
 whatever the date. Numbers and names are compared folded: case, surrounding and repeated spaces, Unicode forms
 (composed or decomposed accents, full-width letters, no-break spaces) and invisible characters (zero-width,
 bidirectional controls) aside, so a bill typed again in another form is still caught. An edit is checked only when it changes the
-supplier or the number. Send `allow_duplicate: true` once the user confirmed it is a different document
+supplier, kind or number. Send `allow_duplicate: true` once the user confirmed it is a different document
 (a supplier that restarted its numbering); it is not stored. Received e-invoices use the same rule
 (`POST /inbound/:id/convert`, `allow_duplicate`) and so do imports (`POST /import/expenses`: the preview lists
 the rows in `duplicates`, `allow_duplicates` imports the confirmed ones). The same check applies when creating
 an expense from a bank line or with a manual bank entry, restoring an expense from Trash (optional body
 `{ allow_duplicate: true }`), and [approving employee claims](EXPENSE-CLAIMS.md) (confirm individual
 receipt IDs with `allow_duplicates`). Expenses without a document number are never checked.
+
+The purchase CSV includes `document_type` and `original_document`. For `POST /import/expenses`,
+use the boolean fields `credit_note` and `debit_note`. Flat rows with the same supplier, kind,
+number and date become lines of one purchase. Conflicting header details, including currency or
+due date, reject the group with `inconsistent_header` in the row errors.
+
+An expense with `imported_cutover` has `adjusting_only: true`. Changing its posted fields, deleting
+it or reversing it returns `409 opening_balance`. Notes, due dates and settlements remain editable.
+Apply advances and supplier credits, including a payment batch offset, only after the cut-over
+of each imported document (`422 date: before_cutover`).
 
 **Concurrent edits.** `PUT /expenses/:id` with the `updated_at` the expense was read with is refused with
 `409 expense_changed` if the version has changed. Without `updated_at` the server checks the version it
@@ -1915,7 +1926,7 @@ Includes net zero-rated bank income for the past and expected supplies tests, fo
 | POST | `…/:kind/:start/submit` | `{revision?}` | admin+ | After the reporting period ends (`409 period_not_ended`). `approved` (with `revision`, the approval the screen showed: `409 filing_changed` before anything is sent once reopened or approved again) → sends to the integrator (`http` or a filing plugin) → `submitted`/`filed` (a plugin's `filed` stays `submitted` until confirmed with `mark-filed`), keeping `filing.figures_sha256`; `manual` → `409`; Corporate Tax: `409 rd_claim_late` after the due date, as `mark-filed` (nothing is sent) |
 | POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?, accept_changes?, revision?}` | admin+ | After the reporting period ends (`409 period_not_ended`). The filing date must be after its last day and no later than today in the UAE (`422 filed_at: out_of_range`). `approved`/`submitted` → `filed` (with `revision`, the approval the screen showed: `409 filing_changed` once reopened or approved again); locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock"). VAT and Excise: holds the company row and counts the filing, so a write into the period that began before is refused (`409 period_locked`); when the books changed after approval, `409 changed_since_approval` unless `accept_changes: true` (the approved figures were filed; audited `filing.filed` with `accepted_changes`); `409 filing_changed` when the approved figures are not those an integrator was sent (`filing.figures_sha256`); Corporate Tax: `409 rd_claim_late` when `filed_at` is after the due date and the approved figures claim an R&D tax credit the FTA has not accepted late (`ct.rd.accepted_late`; CD 215/2025 Art. 9(3)). Confirms a filing plugin's `filed` answer |
 | POST | `…/:kind/:start/archive` | – | admin+ | a filed VAT or Excise return's audit file, seal, return files and complete audit trail (numbered CSV parts for large trails) kept again in Files → Tax archive (versions); answers the archive (`409 not_filed`) |
-| GET | `/api/companies/:cid/filings/archive` | – | all (Tax) | `{folder_id, retention_years, periods: [{folder_id, name, files: FileItem[]}]}`; `null` before anything was archived and for a member the folder is closed to (owners and admins only: it holds the audit trail) |
+| GET | `/api/companies/:cid/filings/archive` | – | all (Tax) | `{folder_id, retention_years, periods: [{folder_id, name, files: FileItem[]}]}`; `null` before the first managed archive and when access is denied. Current owners and admins with Tax access see the managed folders. Older unmarked folders stay in Files. |
 | POST | `/api/companies/:cid/filings/vat/:start/emaratax-template` | `{file}` (data URL of the blank VAT 201 offline template downloaded from EmaraTax, at most 2 MB decoded) | accountant+ | an approved, submitted or filed return (`409 not_approved`): the template filled from the approved figures, `VAT201-<TRN>-<start>-<end>.xlsx` ([TAX-FILING.md](TAX-FILING.md#emaratax-offline-template)); only its input cells, the refund and profit margin scheme answers and `fullCalcOnLoad` change. Kept in Files → Tax archive with the return (a new version each time) and audited `filing.template_filled` (`kind`, `period_start`, `file_id`). `422 file: invalid \| too_large \| template_unrecognised` (not the template, a layout it does not know, a VBA project, or a part name that unpacks outside its folder or over another part), `409 template_out_of_range` (a figure beyond the template's ±99,999,999,999.99, or a positive box 1 adjustment) |
 | GET | `/api/companies/:cid/filings/vat/:start/refund-documents?format=csv\|xlsx\|pdf&limit=` | – | accountant+ (Tax and Purchases) | the period's purchases with the most input tax (20 by default, at most 200), sealed: support for a refund application (VAT311) |
 | GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download); VAT also `xlsx` (the VAT 201 boxes in EmaraTax order under the taxpayer's name and TRN, the period, due date, status and the software name and version) and `xml` (the same content as `<VATReturn form="VAT201">`); excise also `xlsx` and `pdf`: the EX200 boxes and every declaration line; Corporate Tax also `xlsx` and `pdf`: the return as EmaraTax shows it, the accounting schedule and the tax summary lines 1-26 with whole dirhams ([CORPORATE-TAX.md](CORPORATE-TAX.md#the-return-as-emaratax-shows-it)). Every file of every kind is sealed (JSON `signature`, a last CSV row `"signature"`, a last XLSX row `Signature`, a last XML element `<Signature>`, a last PDF comment line `%fiscenvo-seal`: `hmac-sha256:<key id>:<hex>;ed25519:<public key id>:<signature>` over the file's content, the signature checked offline with `GET /api/seal-key`'s key, [TAX-FILING.md](TAX-FILING.md#return-files)); every file also carries the integrity chains' heads (`integrity`, `audit_chain`, `postings_chain`); the VAT CSV ends with the return's details (`form`, `taxpayer`, `trn`, `period_start`, `period_end`, `status`, `software`, `generated_at`) before the seal. With `FTA_VENDOR_NAME` and `FTA_VENDOR_REGISTRATION` set, every VAT file and every JSON export carries them (`vendor_name`, `vendor_fta_registration`) |
@@ -2104,6 +2115,10 @@ contract) or a file or an empty folder of Files **moves it to the trash**. It ca
 restored for 30 days; after that it is purged automatically (hourly job). There is no "delete forever":
 the 30 days always apply. Trashed records disappear from lists, reports and tax figures.
 
+For files and folders, `purge_at` is the earliest purge date. Pending signatures, incoming uploads
+and descendants that still need to be kept prevent a cascading deletion. Restore the folder or
+file to finish collecting an upload or a signed copy.
+
 ```ts
 type TrashItem = { type: "customer" | "invoice" | "expense" | "document" | "deal" | "note" | "task" | "contract" | "file" | "folder";
                    id: string; label: string;
@@ -2134,8 +2149,9 @@ which applies to a company, so voided records are kept as long as the company's 
 | POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense whose date, payment date or spread months lie in a closed period, as for deleting it; `409 folder_in_trash` for a file or folder whose folder is in the trash) |
 
 Files and folders of Files are listed and restored only where the member may see them (folder access,
-[FILES.md](FILES.md#access)); a file kept by its folder's retention cannot be deleted in the first place
-(`409 retention`).
+[FILES.md](FILES.md#access)). A file under retention cannot be deleted or moved to shorter retention
+(`409 retention`). The inclusive `keep_until` date counts from 31 December of the latest version’s
+UAE calendar year, including a signed copy.
 
 A record purged from the trash takes its amendment history with it.
 
@@ -2200,7 +2216,7 @@ type DocumentItem = {
 | GET | `/api/companies/:cid/export/customers.csv` \| `invoices.csv` \| `expenses.csv` | – | accountant+ | CSV download (UTF-8 with BOM for Excel). Purchases include `supply_date`, `customs`, `permit_no` and a single-line bill's separate `import_value`. One summary row per document. Use full backup to retain individual lines. |
 | POST | `/api/companies/:cid/import/customers` | `{rows: CustomerInput[], dry_run?: boolean}` | accountant+ | `ImportResult` |
 | POST | `/api/companies/:cid/import/expenses` | `{rows: ExpenseInput[], dry_run?: boolean, allow_duplicates?: number[]}` | accountant+ | `ImportResult`. A row whose supplier document is already recorded (pending and rejected purchases too) or is on an earlier row of the file, on any date (the rule of [manual entry](#expenses-purchases-input-vat)), is listed in `duplicates` and not created unless its index is in `allow_duplicates` (the user confirmed it is another document). The check and the insert run under the lock manual entry takes, so a purchase typed in at the same moment is seen by one or the other. With expense approvals on, rows follow the same rule as a manual entry: they may be created `pending` (out of the books until approved) |
-| POST | `/api/companies/:cid/import/backup` | `{backup: object, dry_run?: boolean}` | admin+ | Restores a JSON backup made by an earlier version (`version: 1`): `ImportResult` (customers, invoices, expenses), merged with duplicates skipped. Drafts require their source UUID in `id`, which is matched even after issue. Every expense of the file is restored as it was (two purchases with the same supplier document on different dates both come back); one is skipped only for an expense already in the company with the same supplier, number and date (without a number: the same amounts and description), each matched once, so restoring a file twice adds nothing. Pending and rejected expenses stay so; applied credit and credit notes keep pointing at their (restored or already present) documents. Issued documents keep their recorded VAT dates, credit-note values and allocations to margin lots. A restored margin sale links to its restored or matched purchase. A dispatch of Excise goods in a filed Excise period is refused (`stock_release_date: period_locked`), even when the invoice date is open. An issued document whose customer was deleted (deleted customers are not in the file) comes back with its frozen buyer and no customer link. Refused rows: a kind that differs from the document's (`kind: invalid`), payments on a draft or malformed (`payments: invalid`) or dated in a filed VAT period (`payments: period_locked`). Session only |
+| POST | `/api/companies/:cid/import/backup` | `{backup: object, dry_run?: boolean}` | admin+ | Restores a JSON backup made by an earlier version (`version: 1`): `ImportResult` (customers, invoices, expenses), merged with duplicates skipped. Drafts require their source UUID in `id`, which is matched even after issue. Valid purchases with the same supplier document on different dates can both come back. A duplicate is skipped only for an expense already in the company with the same supplier, kind, number and date (without a number: the same amounts and description), each matched once. Purchase matching and insertion share the manual entry lock, so concurrent merges record the purchase only once. Pending, rejected and expected purchases remain unposted. Purchases with a supplier write-off notice, an applied advance or credit, a set-off, a loan or a retention payment require a full backup (`bad_debt_notice` or `payments` field with `full_backup_required`). An unrecognised purchase approval or an invalid money payment returns a row error (`invalid`). Applied sales credits and credit notes keep pointing at their restored documents. Issued documents keep their recorded VAT dates, credit-note values and allocations to margin lots. A restored margin sale links to its restored or matched purchase. A dispatch of Excise goods in a filed Excise period is refused (`stock_release_date: period_locked`), even when the invoice date is open. An issued document whose customer was deleted (deleted customers are not in the file) comes back with its frozen buyer and no customer link. Refused rows: a kind that differs from the document's (`kind: invalid`), payments on a draft or malformed (`payments: invalid`) or dated in a filed VAT period (`payments: period_locked`). A pending online refund against a credit note blocks the whole merge or preview (`422 pending_backup_refund`). Session only |
 
 ```ts
 type ImportResult = {
@@ -2251,11 +2267,21 @@ type BackupJob = {
     progress?: number; restored?: number;
     // failed
     error?: "wrong_password" | "missing_part" | "entry_altered" | "manifest_altered" | "not_a_backup" | "mixed_backups" | "invalid_record"
-          | "unknown_part" | "newer_version" | "company_not_empty" | "key_rotated" | "too_many_parts" | "interrupted" | "internal";
+          | "unknown_part" | "newer_version" | "company_not_empty" | "key_rotated" | "too_many_parts" | "pos_pending" | "interrupted" | "internal";
     detail?: string;                              // missing part numbers, or the altered or invalid entry's name
   };
 };
 ```
+
+An export job fails with `pos_pending` when the snapshot has a till sale or refund still
+awaiting issue. Finish that transaction at the register and start a new export.
+
+The `empty` check excludes the main stock location generated on first use. Editing it or
+adding another location makes `empty` false, even without stock movements.
+
+Restore takes an exclusive company lock before the final emptiness check. A posting that used
+the previous period locks may receive `409 period_locked`. Reload the restored books and
+check the posting date before retrying.
 
 A refused check or restore is audited as `data.import_refused` with its reason; a restore as `data.imported`
 (`format: "full"`, rows and files).
@@ -2267,8 +2293,9 @@ the other app's API ([CRM-IMPORT.md](CRM-IMPORT.md)). API tokens and messenger s
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
+| POST | `/api/companies/:cid/crm/deals/:id/document` | `{kind: "quote" \| "invoice", updated_at, currency, exchange_rate?}` | `{deal, document: {kind, id}}`. Use the saved deal's timestamp and currency. `409 deal_changed` on stale input, `422 currency: required\|invalid`, `422 updated_at: required` |
 | GET | `/api/companies/:cid/crm/import` | – | `{apis, unscoped: {app: records}, redirect_uri, current: {id, source, status} \| null, imported: {app: records}}` |
-| POST | `/api/companies/:cid/crm/import` | `{source, namespace, bundle, stages?, owners?, adopt_legacy?, dry_run?}` or `{job, stages?, owners?, adopt_legacy?, dry_run?}` | `{dry_run: true, report}` / `{dry_run: false, result: counts}`; `409 busy`, `409 import_not_ready` |
+| POST | `/api/companies/:cid/crm/import` | `{source, namespace, bundle, source_currency?, stages?, owners?, adopt_legacy?, dry_run?}` or `{job, source_currency?, stages?, owners?, adopt_legacy?, dry_run?}` | `{dry_run: true, report}` / `{dry_run: false, result: counts}`. Salesforce requires `source_currency` when `report.missing_currency > 0`. `409 busy`, `409 import_not_ready` |
 | POST | `…/crm/import/connect` | `{source: "hubspot"\|"pipedrive"\|"freshsales"\|"bitrix24"\|"kommo"\|"salesforce", token?, host?, client_id?, client_secret?, sandbox?}` | `201 {id, status, authorize_url}` (Salesforce only); reading continues in the background. `422` per field; 20 per company per hour |
 | POST | `…/crm/import/jobs/:id/callback` | `{state, code?, error?}` | `{id, status: "fetching"}`; `409 invalid_state`, `409 access_denied`, `502 source_error` |
 | GET / DELETE | `…/crm/import/jobs/:id` | – | `{id, source, status, error, counts, result}` / `204` |
@@ -2283,6 +2310,10 @@ notes and tasks carry `source` (`"<app>:<kind>:<id>"`).
 A whole company at a cut-over date: chart of accounts, opening balances, customers, items, open
 documents and an archive of settled ones ([MIGRATION.md](MIGRATION.md)). API tokens and messenger
 sessions get `403`.
+
+The first opening fixes the company's cut-over, even without open documents. A different date or
+second trial balance appears in `report.blocking` and returns `409 cannot_import` on import.
+Spreadsheet open items use the same date (`409 cutover_fixed` on a mismatch).
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
@@ -2540,7 +2571,7 @@ Errors as above, with the fields named `target_url` and `event`; `403 insufficie
 | GET | `/api/practice` | – | `{companies: PracticeRow[], total, truncated}` (first 200 companies) |
 | POST | `/api/practice/jobs` | `{companies: uuid[], kinds: ("vat"\|"ct"\|"excise"\|"wps"\|"gpssa"\|"reconciliation"\|"close"\|"pack")[]}` | `{tasks: [{id, company_id, kind, due_date, source}]}`: one task per company and kind for the next unfiled period (accountant in each company). A second call returns the same tasks |
 | GET | `/api/practice/board` | – | `{companies: [{id, name, available, tasks?}]}`: the practice tasks, each company read with that membership's key (`available: false` without a key) |
-| POST | `/api/practice/template-copy` | `{from, to, parts: ("accounts"\|"fields"\|"rules"\|"folders"\|"packs")[]}` | `{copied}` copies onto the target and re-seals with its key (admin of both, audited in both). The copy skips existing account codes including bank and card accounts, and existing custom fields. Copied rules arrive switched off |
+| POST | `/api/practice/template-copy` | `{from, to, parts: ("accounts"\|"fields"\|"rules"\|"folders"\|"packs")[]}` | `{copied}` copies onto the target and re-seals with its key (admin of both, audited in both). The copy skips existing account codes including bank and card accounts, and existing custom fields. Restore a trashed destination folder before copying new subfolders into it (`409 folder_in_trash`). [Field edits](CUSTOMIZATION.md#custom-fields) require the current `updated_at` after a merge. Copied rules arrive switched off |
 | POST | `/api/practice/requests` | `{companies: uuid[], title, message?, name?, email?}` | `{requests: [{company_id, id}]}`: the same document request in each company (admin of each), as `POST /files/requests` |
 
 ```ts

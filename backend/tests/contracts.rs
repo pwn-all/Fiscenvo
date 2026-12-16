@@ -12,14 +12,20 @@ use fiscenvo::{AppState, app, contracts};
 use serde_json::{Value, json};
 
 /// Fake Anthropic provider that reads any contract the same way and records what it was sent.
-async fn fake_reader() -> (String, Arc<Mutex<Vec<Value>>>) {
+async fn fake_reader(
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let s = seen.clone();
     let router = axum::Router::new().route(
         "/v1/messages",
         post(move |Json(body): Json<Value>| {
             s.lock().unwrap().push(body);
+            started.notify_one();
+            let release = release.clone();
             async move {
+                release.notified().await;
                 let terms = json!({ "title": "Supply agreement", "parties": "Falcon Trading LLC and Oasis Retail LLC",
                                     "subject": "Shop fit-out works", "value": "48,000.00", "currency": "aed",
                                     "start_date": "2026-01-01", "end_date": "2026-12-31", "renewal": "auto",
@@ -43,7 +49,9 @@ async fn contracts_files_terms_and_reminders() {
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
-    let (ai_url, ai_seen) = fake_reader().await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (ai_url, ai_seen) = fake_reader(started.clone(), release.clone()).await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
     cfg.ai_anthropic_url = ai_url;
@@ -146,7 +154,32 @@ async fn contracts_files_terms_and_reminders() {
         Some(json!({ "provider": "anthropic", "api_key": "sk-test", "consent": true })),
     )
     .await;
-    let read = ceo.ok("POST", &format!("{base}/contracts/{contract}/read"), None).await;
+    // An edit committed while extraction is in flight keeps its value, expiry and reminder.
+    let mut tab = ceo.clone();
+    let path = format!("{base}/contracts/{contract}");
+    let (read, ()) = tokio::join!(async { ceo.ok("POST", &format!("{path}/read"), None).await }, async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), started.notified()).await.unwrap();
+        tab.ok("PUT", &path, Some(json!({"value":"150000","currency":"AED","end_date":"2027-12-31","notice_days":30})))
+            .await;
+        sqlx::query("UPDATE contracts SET reminded_on = CURRENT_DATE WHERE id = $1")
+            .bind(contract.parse::<uuid::Uuid>().unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        release.notify_one();
+    });
+    assert_eq!(read["value"], "150000");
+    let saved = ceo.ok("GET", &path, None).await;
+    assert_eq!(saved["end_date"], "2027-12-31");
+    assert_eq!(saved["notice_days"], 30);
+    let intact: bool = sqlx::query_scalar(
+        "SELECT notice_date = DATE '2027-12-01' AND reminded_on IS NOT NULL FROM contracts WHERE id=$1",
+    )
+    .bind(contract.parse::<uuid::Uuid>().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(intact);
     let sug = &read["suggestion"];
     assert_eq!(
         (sug["value"].as_str(), sug["currency"].as_str(), sug["notice_days"].as_u64()),

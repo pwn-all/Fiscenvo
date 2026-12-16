@@ -88,14 +88,25 @@ async fn fake(uri: Uri) -> axum::Json<Value> {
             };
             // 525 due today; 525 of it was paid after the cut-over, so 1050 was due at it.
             let mut x2 = inv("x2", "INV-0002", "2026-05-15", 2100, 525, "AUTHORISED", "ACCREC", "c-oasis");
+            let mut x1 = inv("x1", "INV-0001", "2026-03-10", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis");
+            x1["LineItems"] = json!([
+                {"Description":"Design", "Quantity":1, "LineAmount":2200, "TaxAmount":0, "TaxType":"ZERO"},
+                {"Description":"Discount", "Quantity":1, "LineAmount":-100, "TaxAmount":0, "TaxType":"ZERO"}
+            ]);
+            x1["TotalTax"] = json!(0);
             x2["Payments"] = json!([{ "DateString": "2026-05-20T00:00:00", "Amount": 1050 },
                                     { "Date": "/Date(1783641600000+0000)/", "Amount": 525 }]);
+            let mut bill = inv("b1", "B-77", "2026-06-01", 1050, 1050, "AUTHORISED", "ACCPAY", "c-gulf");
+            let due = fiscenvo::invoices::today() + time::Duration::days(21);
+            bill["DueDateString"] = json!(format!("{due}T00:00:00"));
             json!({ "Invoices": [
-                inv("x1", "INV-0001", "2026-03-10", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis"),
+                x1,
                 x2,
                 inv("x3", "INV-0003", "2026-02-01", 525, 0, "PAID", "ACCREC", "c-oasis"),
                 inv("x4", "INV-0004", "2026-07-05", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis"),
-                inv("b1", "B-77", "2026-06-01", 1050, 1050, "AUTHORISED", "ACCPAY", "c-gulf")
+                inv("x5", "INV-0005", "2026-06-02", 1000, 1000, "SUBMITTED", "ACCREC", "c-oasis"),
+                inv("x6", "INV-0006", "2026-06-02", 1000, 1000, "UNKNOWN", "ACCPAY", "c-gulf"),
+                bill
             ]})
         }
         "/xero-api/Contacts" | "/xero-api/Invoices" => json!({ "Contacts": [], "Invoices": [] }),
@@ -206,6 +217,12 @@ async fn company(ceo: &mut Browser, name: &str) -> String {
 
 /// Starts a move, signs in at the fake provider and waits until the data is read.
 async fn connect(ceo: &mut Browser, base: &str, source: &str, extra: Value) -> (String, Value) {
+    let (id, s) = fetch_move(ceo, base, source, extra).await;
+    assert_eq!(s["status"], "ready", "{s}");
+    (id, s)
+}
+
+async fn fetch_move(ceo: &mut Browser, base: &str, source: &str, extra: Value) -> (String, Value) {
     let mut body = json!({ "source": source, "cutover": "2026-06-30" });
     body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     let started = ceo.ok("POST", &format!("{base}/migrate"), Some(body)).await;
@@ -220,7 +237,6 @@ async fn connect(ceo: &mut Browser, base: &str, source: &str, extra: Value) -> (
     for _ in 0..100 {
         let s = ceo.ok("GET", &format!("{base}/migrate/{id}"), None).await;
         if s["status"] != "fetching" {
-            assert_eq!(s["status"], "ready", "{s}");
             return (id, s);
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -236,6 +252,56 @@ fn tb_row(tb: &Value, code: &str) -> (Decimal, Decimal) {
 
 fn d(s: &str) -> Decimal {
     s.parse().unwrap()
+}
+
+#[tokio::test]
+async fn zoho_reads_every_page_or_fails() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let incomplete = Arc::new(AtomicBool::new(false));
+    let flag = incomplete.clone();
+    let router = axum::Router::new().fallback(move |uri: Uri| {
+        let more = flag.load(Ordering::Relaxed);
+        async move {
+            if more && uri.path() == "/zoho-api/books/v3/contacts" {
+                return axum::Json(json!({"contacts":[{"contact_id":"z1"}],"page_context":{"has_more_page":true}}));
+            }
+            if uri.path() == "/zoho-api/books/v3/invoices"
+                && uri.query().unwrap_or_default().split('&').any(|kv| kv == "page=1")
+            {
+                return axum::Json(json!({"invoices":[{"invoice_id":"zi0","invoice_number":"INV-000100","date":"2026-03-01",
+                    "customer_id":"zc1","total":100,"balance":0,"status":"paid"}],"page_context":[{"has_more_page":true}]}));
+            }
+            fake(uri).await
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.migrate.zoho = Some(migrate::OAuthApp { client_id: "client".into(), client_secret: "secret".into() });
+    cfg.migrate.test_base = Some(fake_url);
+    let app = app(AppState::new(db, cfg));
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("zoho-pages-{}@falcon.ae", uuid::Uuid::new_v4()), PW).await;
+    let base = format!("/api/companies/{}", company(&mut ceo, "Falcon Zoho LLC").await);
+    let options = json!({"zoho_dc":"eu","cutover":fiscenvo::invoices::today().to_string()});
+    let (_, ready) = connect(&mut ceo, &base, "zoho", options.clone()).await;
+    assert_eq!(ready["report"]["counts"]["archived"], 1);
+    incomplete.store(true, Ordering::Relaxed);
+    let (unfinished, failed) = fetch_move(&mut ceo, &base, "zoho", options).await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(ready["report"]["counts"]["invoices"]["count"], 1, "the open invoice is on page two");
+    assert!(failed["report"].is_null());
+    assert_eq!(
+        ceo.call("POST", &format!("{base}/migrate/{unfinished}/import"), Some(json!({}))).await.0,
+        StatusCode::CONFLICT
+    );
 }
 
 #[tokio::test]
@@ -368,6 +434,7 @@ async fn moving_from_other_apps() {
     let report = &ready["report"];
     let counts = &report["counts"];
     assert_eq!(report["organisation"], "Falcon (Xero)");
+    assert_eq!(counts["skipped"], 2, "only posted statuses can enter the books");
     assert_eq!(
         (
             counts["invoices"]["count"].as_u64(),
@@ -402,6 +469,10 @@ async fn moving_from_other_apps() {
         "3000"
     );
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(), 0);
+    // A changed mapping that breaks the source total must not fabricate a prior payment.
+    let bad_tax = ceo
+        .ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({"dry_run":true, "taxes":{"ZERO":"S"}})))
+        .await;
     let moved = ceo
         .ok(
             "POST",
@@ -485,7 +556,12 @@ async fn moving_from_other_apps() {
     );
     assert_eq!(inv("INV-0003"), Value::Null, "settled documents go to the archive");
     assert_eq!(inv("INV-0004"), Value::Null, "nothing after the cut-over");
+    assert_eq!(inv("INV-0005"), Value::Null, "awaiting approval");
     let second = inv("INV-0002")["id"].as_str().unwrap().to_string();
+    let first = ceo.ok("GET", &format!("{base}/invoices/{}", inv("INV-0001")["id"].as_str().unwrap()), None).await;
+    assert!(first["payments"].as_array().unwrap().is_empty(), "the imported discount must leave the sale unpaid");
+    assert_eq!(first["totals"]["tax_inclusive"], "2100.00");
+    assert!(!bad_tax["report"]["blocking"].as_array().unwrap().is_empty());
     let (status, err) = ceo.call("POST", &format!("{base}/invoices/{second}/submit"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("imported")));
     let (status, err) = ceo
@@ -515,6 +591,11 @@ async fn moving_from_other_apps() {
     let bill = expenses.as_array().unwrap().iter().find(|e| e["document_number"] == "B-77").expect("open bill");
     assert_eq!((bill["net_amount"].as_str(), bill["imported_cutover"].as_str()), (Some("1050.00"), Some("2026-06-30")));
     let bill_id = bill["id"].as_str().unwrap().to_string();
+    let due = (fiscenvo::invoices::today() + time::Duration::days(21)).to_string();
+    assert_eq!(bill["due_date"], due);
+    let forecast = ceo.ok("GET", &format!("{base}/ledger/reports/cash-forecast?months=3"), None).await;
+    let payable = forecast["flows"].as_array().unwrap().iter().find(|f| f["id"] == bill_id).unwrap();
+    assert_eq!((payable["source"].as_str(), payable["date"].as_str()), (Some("payable"), Some(due.as_str())));
     // Its payments are recorded after the cut-over only (the opening balance holds what was paid before).
     let early = json!({ "date": "2026-06-30", "amount": "1050" });
     let (status, err) = ceo.call("POST", &format!("{base}/expenses/{bill_id}/payments"), Some(early)).await;
@@ -678,6 +759,25 @@ async fn moving_from_other_apps() {
     assert_eq!(ceo.ok("GET", &format!("{base}/ledger/journals"), None).await.as_array().unwrap().len(), 2);
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30"), None).await;
     assert_eq!((tb["total_debit"].as_str(), tb["total_credit"].as_str()), (Some("5000.00"), Some("5000.00")), "{tb}");
+
+    // The opening alone fixes the day, even without any imported invoices or bills.
+    let rows = json!([{"number":"X", "date":"2026-06-01", "contact":"Oasis", "open":"1000"}]);
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/opening-items/preview"),
+            Some(json!({"cutover":"2026-07-01","kind":"invoices","rows":rows})),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cutover_fixed")), "{err}");
+    // A different connector must not add another trial balance on that day either.
+    let (other, preview) = connect(&mut ceo, &base, "xero", json!({})).await;
+    assert!(!preview["report"]["blocking"].as_array().unwrap().is_empty());
+    assert_eq!(
+        ceo.call("POST", &format!("{base}/migrate/{other}/import"), Some(json!({}))).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(ceo.ok("GET", &format!("{base}/ledger/journals"), None).await.as_array().unwrap().len(), 2);
 }
 
 /// An account added while an import waits to write the chart: the code the import planned is taken, so the import is

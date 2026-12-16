@@ -97,6 +97,171 @@ fn sid(v: &Value) -> String {
     v["id"].as_str().unwrap().to_string()
 }
 
+async fn file_store() -> Option<(sqlx::PgPool, Browser, String)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut b = Browser::new(&app);
+    b.register("Owner", &format!("folders-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let company=b.ok("POST","/api/companies",Some(json!({"profile":{
+        "legal_name":"Falcon Trading LLC","legal_form":"llc","legal_id_type":"TL","legal_id":"1","legal_id_authority":"DET",
+        "vat_registered":true,"trn":"100123456700003","address":{"street":"SZR","city":"Dubai","emirate":"DXB","country":"AE"}
+    }}))).await;
+    Some((db, b, format!("/api/companies/{}/files", sid(&company["company"]))))
+}
+
+#[tokio::test]
+async fn trash_and_upload_cannot_both_claim_the_folder() {
+    let Some((db, mut owner, base)) = file_store().await else { return };
+    let id =
+        sid(&owner.ok("POST", &format!("{base}/folders"), Some(json!({"name":"Archives","retention_years":7}))).await);
+    let mut hold = db.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM file_folders WHERE id=$1 FOR UPDATE")
+        .bind(id.parse::<Uuid>().unwrap())
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (mut tab, path) = (owner.clone(), format!("{base}/folders/{id}"));
+    let remove = tokio::spawn(async move { tab.call("DELETE", &path, None).await });
+    wait_behind(&db, pid, 1).await;
+    let upload =
+        json!({"filename":"report.csv","file":data_url("text/csv",b"item,total\nOffice,105\n"),"folder_id":id});
+    let (mut second, path) = (owner.clone(), format!("{base}/requests"));
+    let link = tokio::spawn(async move {
+        second.call("POST", &path, Some(json!({"name":"Aisha","title":"Receipts","folder_id":id}))).await
+    });
+    let put = tokio::spawn(async move { owner.call("POST", &base, Some(upload)).await });
+    wait_behind(&db, pid, 3).await;
+    hold.commit().await.unwrap();
+    assert_eq!(remove.await.unwrap().0, StatusCode::NO_CONTENT);
+    let (status, err) = link.await.unwrap();
+    assert_eq!((status, err["fields"]["folder_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_found")));
+    let (status, err) = put.await.unwrap();
+    assert_eq!((status, err["fields"]["folder_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_found")));
+}
+
+#[tokio::test]
+async fn purge_preserves_a_live_file_and_its_ancestors() {
+    let Some((db, mut owner, base)) = file_store().await else { return };
+    let path = format!("{base}/folders");
+    let outer = sid(&owner.ok("POST", &path, Some(json!({"name":"Archives","retention_years":7}))).await);
+    let inner = sid(&owner.ok("POST", &path, Some(json!({"name":"Year end","parent_id":outer}))).await);
+    let file=owner.ok("POST",&base,Some(json!({"filename":"report.csv","file":data_url("text/csv",b"item,total\nOffice,105\n"),"folder_id":inner}))).await;
+    // A folder trashed while the file was being uploaded in an older version.
+    sqlx::query("UPDATE file_folders SET deleted_at=now()-interval '31 days' WHERE id IN ($1,$2)")
+        .bind(outer.parse::<Uuid>().unwrap())
+        .bind(inner.parse::<Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    fiscenvo::trash::purge(&db).await.unwrap();
+    let kept:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM files f JOIN file_versions v ON v.file_id=f.id WHERE f.id=$1 AND f.deleted_at IS NULL)")
+        .bind(sid(&file).parse::<Uuid>().unwrap()).fetch_one(&db).await.unwrap();
+    assert!(kept);
+}
+
+#[tokio::test]
+async fn pending_upload_keeps_its_folder_and_retention() {
+    let Some((db, mut owner, base)) = file_store().await else { return };
+    let folder =
+        sid(&owner.ok("POST", &format!("{base}/folders"), Some(json!({"name":"Receipts","retention_years":7}))).await);
+    let request = owner
+        .ok("POST", &format!("{base}/requests"), Some(json!({"name":"Maya","title":"Receipts","folder_id":folder})))
+        .await;
+    let link = link_of(request["url"].as_str().unwrap());
+    let contents =
+        seal(&link, &format!("files-link-upload:{}", link.id), b"{\"name\":\"june.csv\"}\nitem,total\nOffice,105\n");
+    let (status, _) = public(
+        &mut Browser::new(&owner.app),
+        "POST",
+        &format!("/api/file-links/{}/upload", link.id),
+        &link.proof,
+        None,
+        Some(contents),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    owner.ok("DELETE", &format!("{base}/folders/{folder}"), None).await;
+    sqlx::query("UPDATE file_folders SET deleted_at=now()-interval '31 days' WHERE id=$1")
+        .bind(folder.parse::<Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    fiscenvo::trash::purge(&db).await.unwrap();
+    let top = owner.ok("GET", &base, None).await;
+    assert!(names(&top).is_empty(), "a retained upload cannot fall back to the top level");
+    let company = base.strip_suffix("/files").unwrap();
+    owner.ok("POST", &format!("{company}/trash/folder/{folder}/restore"), None).await;
+    let files = owner.ok("GET", &format!("{base}?folder={folder}"), None).await;
+    assert_eq!(names(&files), ["june.csv"]);
+    assert_eq!(files[0]["keep_until"], format!("{}-12-31", fiscenvo::invoices::today().year() + 7));
+}
+
+#[tokio::test]
+async fn opposing_folder_moves_cannot_make_a_cycle() {
+    let Some((db, mut owner, base)) = file_store().await else { return };
+    let path = format!("{base}/folders");
+    let a = sid(&owner.ok("POST", &path, Some(json!({"name":"A"}))).await);
+    let b = sid(&owner.ok("POST", &path, Some(json!({"name":"B"}))).await);
+    let mut hold = db.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM file_folders WHERE id IN ($1,$2) FOR UPDATE")
+        .bind(a.parse::<Uuid>().unwrap())
+        .bind(b.parse::<Uuid>().unwrap())
+        .fetch_all(&mut *hold)
+        .await
+        .unwrap()[0];
+    let moves = [(&a, &b, "A"), (&b, &a, "B")].map(|(id, parent, name)| {
+        let (mut tab, url) = (owner.clone(), format!("{path}/{id}"));
+        let body = json!({"name":name,"parent_id":parent});
+        tokio::spawn(async move { tab.call("PUT", &url, Some(body)).await })
+    });
+    wait_behind(&db, pid, 2).await;
+    hold.commit().await.unwrap();
+    let mut statuses = Vec::new();
+    for action in moves {
+        statuses.push(action.await.unwrap().0.as_u16());
+    }
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 422]);
+    assert_eq!(names(&owner.ok("GET", &path, None).await), ["A", "B"]);
+}
+
+#[tokio::test]
+async fn retention_follows_the_latest_version_in_uae_time() {
+    let Some((db, mut owner, base)) = file_store().await else { return };
+    let folder =
+        sid(&owner.ok("POST", &format!("{base}/folders"), Some(json!({"name":"Receipts","retention_years":5}))).await);
+    let file = data_url("text/csv", b"item,total\nOffice,105\n");
+    let doc = owner.ok("POST", &base, Some(json!({"filename":"report.csv","file":file,"folder_id":folder}))).await;
+    let id = sid(&doc).parse::<Uuid>().unwrap();
+    let path = format!("{base}/{id}");
+    let mut dates = Vec::new();
+    for time in ["2019-12-31 19:59:59+00", "2019-12-31 20:00:00+00"] {
+        sqlx::query("UPDATE files SET created_at=$2::text::timestamptz WHERE id=$1")
+            .bind(id)
+            .bind(time)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE file_versions SET created_at=$2::text::timestamptz WHERE file_id=$1")
+            .bind(id)
+            .bind(time)
+            .execute(&db)
+            .await
+            .unwrap();
+        dates.push(owner.ok("GET", &path, None).await["keep_until"].clone());
+    }
+    let latest = owner.ok("POST", &format!("{path}/versions"), Some(json!({"filename":"new.csv","file":file}))).await;
+    dates.push(latest["keep_until"].clone());
+    let renewed = format!("{}-12-31", fiscenvo::invoices::today().year() + 5);
+    assert_eq!(dates, ["2024-12-31", "2025-12-31", renewed.as_str()]);
+    for (method, body) in [("PUT", Some(json!({"name":"report.csv","folder_id":null}))), ("DELETE", None)] {
+        let (status, err) = owner.call(method, &path, body).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("retention")));
+    }
+}
+
 #[tokio::test]
 async fn only_proven_unfulfilled_requests_reopen_on_upgrade() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
@@ -373,6 +538,11 @@ async fn files_workspace() {
         omar.call("PUT", &at(&format!("files/folders/{finance}")), Some(json!({ "name": "Finance" }))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "removing the retention is not an accountant's");
     sqlx::query("UPDATE files SET created_at = '2019-06-01' WHERE id = $1")
+        .bind(Uuid::parse_str(&rates_id).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE file_versions SET created_at = '2019-06-01' WHERE file_id = $1")
         .bind(Uuid::parse_str(&rates_id).unwrap())
         .execute(&db)
         .await
@@ -1070,6 +1240,15 @@ async fn links_follow_access_and_the_trash() {
         json!({ "typed_name": "Khalid", "accepted": true, "sha256": hash }).to_string().as_bytes(),
     );
     public(&mut visitor, "POST", &format!("{spath}/accept"), &sl.proof, None, Some(sealed)).await;
+    // The acceptance is evidence even in the gap before it becomes a version.
+    omar.ok("DELETE", &at(&format!("files/{png}")), None).await;
+    sqlx::query("UPDATE files SET deleted_at=now()-interval '31 days' WHERE id=$1")
+        .bind(png.parse::<Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    fiscenvo::trash::purge(&db).await.unwrap();
+    ceo.ok("POST", &at(&format!("trash/file/{png}/restore")), None).await;
     omar.ok("GET", &at("files/links"), None).await;
     let current = omar.ok("GET", &at(&format!("files/{png}")), None).await;
     assert_eq!(current["versions"], 2);

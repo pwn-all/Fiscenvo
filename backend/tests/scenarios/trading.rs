@@ -12,6 +12,38 @@ use serde_json::{Value, json};
 
 use crate::support::*;
 
+#[tokio::test]
+async fn a_second_cutover_cannot_double_the_opening() {
+    let Some(mut co) = Co::start("Owner", profile("Falcon Trading LLC", "", "100123456700003")).await else { return };
+    let u = &mut co.owner;
+    let path = format!("{}/migrate", co.base);
+    u.put(
+        &format!("{}/tax-settings", co.base),
+        json!({"vat_period_months":3, "vat_first_period_start":"2026-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let xml = r#"<ENVELOPE>
+        <LEDGER NAME="Oasis"><PARENT>Sundry Debtors</PARENT></LEDGER>
+        <LEDGER NAME="Sales"><PARENT>Sales Accounts</PARENT></LEDGER>
+        <VOUCHER VCHTYPE="Sales"><DATE>20260610</DATE><VOUCHERNUMBER>S1</VOUCHERNUMBER><PARTYLEDGERNAME>Oasis</PARTYLEDGERNAME>
+            <LEDGERENTRIES.LIST><LEDGERNAME>Oasis</LEDGERNAME><AMOUNT>-1000</AMOUNT>
+                <BILLALLOCATIONS.LIST><NAME>S1</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>-1000</AMOUNT></BILLALLOCATIONS.LIST>
+            </LEDGERENTRIES.LIST>
+            <LEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>1000</AMOUNT></LEDGERENTRIES.LIST>
+        </VOUCHER>
+    </ENVELOPE>"#;
+    for (date, expected) in [("2026-06-30", StatusCode::OK), ("2026-07-01", StatusCode::CONFLICT)] {
+        let run = id(&u.post(&path, json!({"source":"tally", "cutover":date})).await);
+        let preview = u.post(&format!("{path}/{run}/tally"), json!({"xml":xml})).await;
+        let (status, result) = u.call("POST", &format!("{path}/{run}/import"), Some(json!({}))).await;
+        let books = check_books(u, &co.base, date, "opening receivables", Expect::default()).await;
+        assert_eq!(books.get("1100"), dec("1000"));
+        assert_eq!(status, expected, "{result}");
+        assert_eq!(preview["report"]["blocking"].as_array().unwrap().is_empty(), expected == StatusCode::OK);
+    }
+    check_vat(u, &co.base, "2026-04-01", "2026-06-30", "imported sales stay out of VAT").await;
+}
+
 /// Stripe as the Payment Links flow uses it: one link, paid by the sessions in `paid`.
 async fn fake_stripe(paid: Arc<Mutex<Vec<Value>>>) -> String {
     let stripe = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {

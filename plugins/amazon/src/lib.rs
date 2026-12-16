@@ -155,6 +155,7 @@ fn token() -> Result<String, String> {
 fn run(book: &mut Book, t: &mut Tally) -> Result<(), String> {
     let cfg = Config::load()?;
     let customer = fiscenvo_sales::customer_id(&mut Live, &cfg.customer)?;
+    book.resume_reviews(&mut Live, &customer, t)?;
     let token = token()?;
     let c = book.cursor.clone();
     let mut after = c["after"].as_str().map(str::to_string).or_else(|| dubai_midnight(&cfg.start)).unwrap_or_default();
@@ -208,18 +209,18 @@ fn run(book: &mut Book, t: &mut Tally) -> Result<(), String> {
     Ok(())
 }
 
-fn sync() -> String {
+fn sync() -> Result<String, String> {
     fiscenvo_sales::sync(run)
 }
 
 #[plugin_fn]
 pub fn action(Json(_input): Json<Value>) -> FnResult<Json<Value>> {
-    Ok(Json(json!({ "message": sync() })))
+    Ok(Json(json!({ "message": sync().unwrap_or_else(|status| status) })))
 }
 
 #[plugin_fn]
 pub fn on_schedule(Json(_input): Json<Value>) -> FnResult<()> {
-    sync();
+    sync().map_err(extism_pdk::Error::msg)?;
     Ok(())
 }
 

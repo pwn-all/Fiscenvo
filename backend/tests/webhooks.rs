@@ -132,7 +132,21 @@ async fn webhooks_deliver_signed_thin_events() {
         )
         .await;
     let inv = draft["id"].as_str().unwrap().to_string();
-    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    // Pause the delivery insert at its endpoint FK. No reader should yet see
+    // an issued invoice, even if the request stops before queuing succeeds.
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM webhook_endpoints WHERE id=$1::uuid FOR UPDATE")
+        .bind(&endpoint)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (mut tab, path) = (ceo.clone(), format!("{base}/invoices/{inv}/issue"));
+    let issue = tokio::spawn(async move { tab.ok("POST", &path, None).await });
+    common::wait_behind(&db, holder, 1).await;
+    let visible: String =
+        sqlx::query_scalar("SELECT status FROM invoices WHERE id=$1::uuid").bind(&inv).fetch_one(&db).await.unwrap();
+    hold.commit().await.unwrap();
+    issue.await.unwrap();
     ceo.ok(
         "POST",
         &format!("{base}/invoices/{inv}/payments"),
@@ -140,6 +154,7 @@ async fn webhooks_deliver_signed_thin_events() {
     )
     .await;
     assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 4);
+    assert_eq!(visible, "draft", "the issue and all its deliveries must commit together");
     {
         let got = seen.lock().unwrap();
         let types: Vec<String> = got

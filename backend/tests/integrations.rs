@@ -294,6 +294,35 @@ async fn tokens_oauth_mcp_and_confirmations() {
         mcp(&app, &read2, "tools/call", json!({ "name": "search_customers", "arguments": { "query": "oasis" } })).await;
     assert_eq!(found["result"]["isError"], false);
     assert_eq!(found["result"]["structuredContent"]["customers"][0]["name"], "Oasis");
+    // Free the automatically applied credit. Only an omitted amount can mean all of it.
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{d1}/credit-note"), None).await;
+    let credit = cn["id"].as_str().unwrap();
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{credit}/issue"), None).await;
+    let entry = issued["payments"][0]["id"].as_str().unwrap();
+    ceo.ok("DELETE", &format!("{base}/invoices/{d1}/payments/{entry}"), None).await;
+    for bad in [json!("AED 100"), json!(""), json!(null), json!(false), json!("1,00"), json!("1_00"), json!("1049.999")]
+    {
+        let r = mcp(
+            &app,
+            &write,
+            "tools/call",
+            json!({"name":"apply_credit_note","arguments":{"credit_note":credit,"amount":bad}}),
+        )
+        .await;
+        assert_eq!(r["result"]["isError"], true, "{bad}");
+        assert!(r["result"]["structuredContent"]["fields"]["amount"].is_string());
+    }
+    let target = format!("{base}/invoices/{d1}");
+    assert_eq!(ceo.ok("GET", &target, None).await["totals"]["due"], "1050.00");
+    for (args, due) in [
+        (json!({"credit_note":credit,"amount":"1,000.00"}), "50.00"),
+        (json!({"credit_note":credit,"amount":10}), "40.00"),
+        (json!({"credit_note":credit}), "0.00"),
+    ] {
+        let r = mcp(&app, &write, "tools/call", json!({"name":"apply_credit_note","arguments":args})).await;
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(ceo.ok("GET", &target, None).await["totals"]["due"], due);
+    }
     let created = mcp(
         &app,
         &write,

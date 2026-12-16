@@ -278,9 +278,10 @@ first retained file marks the request received. If the entire submission is refu
 stays open for reminders and the recipient can try again with a fresh upload allowance. On upgrade, an
 active request marked received reopens only if no uploads are pending and the audit log confirms that
 every upload was refused. Requests with incomplete histories keep their existing status. Trashing the folder
-revokes the request; what arrived before lands at the top level, unless the folder (or one above it) was
-restricted to an area or to members: then it waits for the folder to be restored, and goes with it when the
-trash is purged.
+revokes the request. What already arrived lands at the top level unless the folder or an ancestor
+restricts access or has a retention period. In those cases the upload waits for the folder to be
+restored. An accepted signature also waits if the file is in the trash. The 30-day purge skips
+files and folders while they hold pending signatures or uploads.
 
 - **Email**: optional when creating; the link is always shown to copy.
 - **Reminders**: when the link was emailed, a reminder goes out when the deadline is two days away or past and
@@ -294,8 +295,13 @@ Revoking a request closes it.
 
 ## Retention
 
+Uploads, document requests, moves, new versions and trash changes recheck the folder tree in the
+same transaction as the change. A concurrent upload either keeps the folder from being trashed or
+finds that it is gone. Restore a trashed parent before copying a template that adds subfolders to it.
+Purging an old folder skips it if any file, live subfolder or subfolder still within its own 30 days remains.
+
 A folder can keep its files for **N years** (1 to 50; the folder settings offer 5, 7, 10 and 15). A file in it,
-or in a folder below it, cannot be deleted before the **end of the year it was added plus N years**
+or in a folder below it, is protected through **31 December of its latest version’s UAE year plus N years**
 (`409 retention`), and cannot move to a folder that keeps it for less time; the longest retention up the tree
 applies. Only an owner can shorten a retention or move a folder out from under a longer one (`403 owner_only`);
 both are audited (`folder.updated` with the old and new years).
@@ -309,11 +315,10 @@ Decision No. 52 of 2017, Art. 71(2)), longer during an audit or a dispute.
 
 Judgement calls, documented here and in the folder form:
 
-- The law counts from the end of the tax period a record relates to; the app does not know which period a
-  file belongs to, so it counts from the end of the calendar year the file was **added** (not its editable
-  document date, which could otherwise be moved back to shorten the period). A file is never added before its
-  period, so for calendar-year periods this keeps it at least as long as required. When the financial year or
-  a VAT quarter ends after 31 December, choose one more year: the form says so.
+- The law counts from the end of the relevant tax period. Files uses the end of the calendar year in
+  the UAE (UTC+4) of the most recent upload, including a signed copy. This protects the entire version
+  history, even on a file created years earlier. Editing the document date has no effect.
+  If the relevant tax period ends later, select a longer retention to cover it.
 - Retention blocks deletion; it does not delete anything when it ends. Files stay until a person deletes them.
 - An audit or a dispute extends the periods; raise the folder's years for as long as it lasts.
 
@@ -324,10 +329,17 @@ Files (FTA Requirements Document 3.1.3): one folder per period (`VAT 2026-01-01 
 2026-05-31`) with the FTA Audit File and its `.seal` (closing the books: the company's own, a VAT group member's too; the group's
 is kept with its return), the return's sealed files, the filled EmaraTax offline template
 (each time one is made: [TAX-FILING.md](TAX-FILING.md#emaratax-offline-template)) and the audit trail export. The folder
-is for owners and admins only (its members are the owners and admins when it is made: the audit trail is theirs to
-read), in the Tax area, and keeps its files 5 years after the year they were added
-(`409 retention` on a deletion); lengthen it for real estate. Archiving a period again adds a version to each file;
-the earlier copy stays. The archive is in the full backup like every file ([TAX-FILING.md](TAX-FILING.md#tax-archive)).
+is for current owners and admins with Tax access. It keeps records through at least five years after the end
+of the UAE calendar year of the newest version (`409 retention` on deletion). Extend it for real estate.
+Archiving a period again adds versions and keeps the earlier copies. The archive is in the full backup
+like every file ([TAX-FILING.md](TAX-FILING.md#tax-archive)).
+
+Look for **Managed**. Only the archive writer can designate these folders. Names, parents and access
+are fixed. Files in these folders stay in place while retained. A folder with the same name,
+even one copied from a template, never receives automatic copies.
+Older versions did not mark their archive folders. Existing files stay in place with their existing rules.
+Check those folders’ access and retention in Files and use **Archive again** on old filed returns to
+create protected copies. The new archive honours a longer retention on an older Tax-area archive root.
 
 **Bank files** (Tax archive → Bank files): each file the app makes for a bank, exactly as it leaves, linked to its
 record: a supplier payment batch's pain.001 or CSV at each download (`<batch number>.xml|csv`, a new version each time:
@@ -383,7 +395,7 @@ type FileItem = {
   versions: number; version_id: string; keep_until: string | null; can_write: boolean; created_at: string; updated_at: string;
 };
 type Folder = { id: string; parent_id: string | null; name: string; path: string; area: Area | null; members: string[];
-  retention_years: number | null; keep_years: number | null; can_write: boolean };
+  retention_years: number | null; keep_years: number | null; can_write: boolean; managed_archive: boolean };
 type PublicLink = { id: string; kind: "share" | "signature" | "request"; status: "open" | "received" | "accepted" | "signed";
   url: string | null /* the key: see Links */; can_write: boolean; file_id: string | null; folder_id: string | null; file_name: string | null; recipient: string | null;
   email: string | null; title: string | null; due_date: string | null; expires_at: string | null; revoked: boolean;
@@ -404,8 +416,8 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | GET | `/files/attachments` | – | `[{source: "expense" \| "inbox" \| "contract" \| "employee_document", id, name, mime, date, content, record}]` |
 | GET | `/files/folders` | – | `Folder[]` the member sees, by path |
 | POST | `/files/folders` | `{name, parent_id?, area?, members?, retention_years?}` | `201 Folder` (`403` for access or retention from a non-admin) |
-| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle or past the depth limit; `403 owner_only` to shorten retention). Folders are made and moved one at a time per company, each checked against the tree as it is then, so two moves at once cannot make a loop |
-| DELETE | `/files/folders/:id` | – | `204` to the trash (`409 folder_not_empty`) |
+| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle or past the depth limit, `403 owner_only` to shorten retention). A managed folder can only change retention (`409 managed_archive`). Its effective minimum is five years (`422 retention_years: out_of_range`). Folders are made and moved one at a time per company, each checked against the tree as it is then, so two moves at once cannot make a loop |
+| DELETE | `/files/folders/:id` | – | `204` to the trash (`409 folder_not_empty` or `managed_archive`) |
 | GET | `/files/links` | – | `PublicLink[]` (shares, signatures and requests the member sees) |
 | DELETE | `/files/links/:id` | – | `204` (revoked; `403 area_restricted` unless `can_write`) |
 | POST | `/files/:id/share` | `{days?: 1..365, password?}` | `PublicLink` |

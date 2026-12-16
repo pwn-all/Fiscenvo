@@ -298,7 +298,7 @@ async fn write_audit<'e>(
 /// A lease on `key` for up to 10 minutes: `None` when another instance (or request) holds it. Keep the
 /// returned guard alive for the critical section. Unlike an advisory lock it holds no pool connection
 /// while the work runs (many companies automating at once could otherwise exhaust the pool). Released
-/// when dropped; expires on its own if the instance dies. Work that may outlast it must stop in time.
+/// when dropped; expires on its own if the instance dies. Longer work must renew or stop in time.
 pub async fn try_lock(db: &PgPool, key: &str) -> Result<Option<Lease>, AppError> {
     let owner = Uuid::new_v4();
     let got: Option<String> = sqlx::query_scalar(
@@ -339,6 +339,17 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// Renew only this acquisition, in the same transaction as the job that owns it.
+    pub(crate) async fn renew_in(&self, tx: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+        let changed =
+            sqlx::query("UPDATE job_leases SET until = now() + interval '10 minutes' WHERE key = $1 AND owner = $2")
+                .bind(&self.key)
+                .bind(self.owner)
+                .execute(tx)
+                .await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
     /// Releases the lease now; dropping it releases it in the background.
     pub async fn release(mut self) {
         let key = std::mem::take(&mut self.key);

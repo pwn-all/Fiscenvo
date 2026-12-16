@@ -246,6 +246,10 @@ template grants one named site) or private network access, and acting as a membe
   webhook payload), and only for records the plugin may read; a received webhook body is stored encrypted
   under `PLUGIN_KEY` and deleted once handled.
 
+The worker commits a scheduled job's result and its next run together. On startup, daily and
+during a company automation run it restores missing schedules from current grants and manifests.
+An already queued run keeps its due time.
+
 ## Writing a plugin
 
 A plugin is a WebAssembly module built with the [Extism PDK](https://extism.org/docs/concepts/pdk) for
@@ -343,6 +347,9 @@ All exports take and return JSON.
 | `on_schedule` | `{ schedule }` | ignored |
 | `on_webhook` | `{ webhook, headers, body }` (the body as text) | ignored |
 | `ai_tool` | `{ tool, input }` | any JSON: the assistant receives it as untrusted data under the plugin's name |
+
+For `payment_status` and `payment_capture`, report a positive amount in whole fils.
+`105.000` is recorded as `105.00`. A value such as `105.001` fails validation.
 
 ### Clearing account payouts
 
@@ -457,6 +464,16 @@ tool's input, as MCP `tools/list` describes it), so validation, roles and the au
 | `files.read` | `list_files`, `get_file` (`{ id }` → `{ file, data_base64 }`, up to 5 MiB) |
 | `crm.read` | `list_customer_timeline`, `list_deals`, `list_my_tasks` |
 | `crm.write` | `add_customer_note`, `create_task`, `create_deal`, `move_deal_stage` |
+
+`create_invoice_draft`, `create_credit_note_draft` and `create_task` accept an optional
+`input.external_id` (1–512 characters). Use a stable order ID, or an order and refund ID together.
+The host saves a salted digest with the new record, scoped to the installation and operation.
+A replay returns the existing ID. An unchanged draft includes the original totals. Edited, issued
+and trashed documents return only the ID and `existing: true`, so the channel leaves them alone.
+Access checks still apply. A draft in the trash reserves its ID.
+Permanent deletion removes the record's protection. A new installation starts its own history.
+Use the updated host and channel package together. Older records lack this identifier, so keep
+the plugin's order map when updating. Check earlier interrupted runs against the store manually.
 
 ## API
 

@@ -21,10 +21,23 @@ async fn fake_claude() -> String {
                 *seen.lock().unwrap() += 1;
                 let last = body["messages"].as_array().unwrap().last().unwrap().clone();
                 let text = last["content"].as_str().map(str::to_string).unwrap_or_default();
-                let after_tool = last["content"].as_array().is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"));
+                let after_tool =
+                    last["content"].as_array().is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"));
+                if let Some(invoice) = text.strip_prefix("payment ") {
+                    let call = |id: &str| {
+                        json!({"type":"tool_use","id":id,"name":"record_payment",
+                        "input":{"invoice":invoice,"amount":"100","method":"30"}})
+                    };
+                    let mut numeric = call("p3");
+                    numeric["input"]["amount"] = json!(100);
+                    return Json(json!({"stop_reason":"tool_use","content":[call("p1"),call("p2"),numeric]}));
+                }
                 if text.contains("trash it") && !after_tool {
-                    return Json(json!({ "stop_reason": "tool_use", "content": [
-                        { "type": "tool_use", "id": "t1", "name": "delete_customer", "input": { "customer_id": text.split_whitespace().last().unwrap() } }] }));
+                    let call = |id: &str| {
+                        json!({"type":"tool_use","id":id,"name":"delete_customer",
+                        "input":{"customer_id":text.split_whitespace().last().unwrap()}})
+                    };
+                    return Json(json!({"stop_reason":"tool_use","content":[call("t1"),call("t2")]}));
                 }
                 if !after_tool {
                     tokio::time::sleep(Duration::from_millis(1500)).await; // a slow model
@@ -55,7 +68,7 @@ async fn a_slow_turn_does_not_undo_a_confirmation() {
     ceo.register("Aisha", &format!("race-{run}@falcon.ae"), "correct horse battery staple").await;
     let profile = json!({
         "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
-        "vat_registered": true, "trn": "100123456700003",
+        "vat_registered": true, "trn": "100123456700003", "bank": { "iban": "AE070331234567890123456" },
         "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
     });
     let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
@@ -82,10 +95,25 @@ async fn a_slow_turn_does_not_undo_a_confirmation() {
         .unwrap()
         .to_string();
 
+    // Repeated copies of a successful receipt in one turn produce one entry and one action card.
+    let d = ceo.ok("POST", &format!("{base}/invoices"), Some(json!({
+        "kind":"invoice","customer_id":customer,"issue_date":"2026-01-01","currency":"AED","payment_means":"30","transaction_flags":"00000000",
+        "lines":[{"item_type":"S","description":"Hours","quantity":"1","unit_code":"C62","unit_price":"1000","tax_category":"S"}]
+    }))).await;
+    let id = d["id"].as_str().unwrap();
+    let path = format!("{base}/invoices/{id}");
+    ceo.ok("POST", &format!("{path}/issue"), None).await;
+    for due in ["950.00", "850.00"] {
+        let chat = ceo.ok("POST", &format!("{base}/chats"), Some(json!({"message":format!("payment {id}")}))).await;
+        assert_eq!(ceo.ok("GET", &path, None).await["totals"]["due"], due);
+        assert_eq!(chat["messages"][1]["actions"].as_array().unwrap().len(), 1);
+    }
+
     // A critical action waits for Confirm.
     let chat =
         ceo.ok("POST", &format!("{base}/chats"), Some(json!({ "message": format!("trash it {customer}") }))).await;
     let chat_id = chat["id"].as_str().unwrap().to_string();
+    assert_eq!(chat["messages"][1]["pending"].as_array().unwrap().len(), 1);
     let action = chat["messages"][1]["pending"][0]["id"].as_str().unwrap().to_string();
 
     // A slow turn starts first; the Confirm lands while it waits for the model.

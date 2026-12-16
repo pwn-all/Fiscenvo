@@ -84,8 +84,10 @@ A line is reconciled once: the match claims it before any payment is recorded, s
 payments it recorded. Matching and undoing one line never overlap: while either runs, the other gets
 the same 409. Two lines matched to the same bill or claim at once: one gets `409 already_reconciled`
 (afterwards `422 links: already_linked`), so a bill is never settled twice. A Stripe payment link a recorded payment retires is switched off at Stripe only after
-the line is released, so a slow Stripe never holds the line. Undoing a match also clears the paid date of a settled bill that is in the trash. A payment left by an interrupted match is recognised by the line id in its
-reference: undoing the line removes it, and matching again reuses it instead of adding another. A match or its
+the line is released, so a slow Stripe never holds the line. An opening bill cannot be deleted.
+Undoing a match still clears the payment if an earlier version put that bill in the trash.
+A payment left by an interrupted match is recognised by the line id in its reference, including
+after a full restore. Undoing the line removes it, and matching again reuses it. A match or its
 undo holds the company's row (shared) from before its first document is written until the line is saved, so a key
 rotation, a return filed or the books closed wait for it or come before it: never between the documents and the line.
 - **Matched to a supplier payment batch** (money out, [SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)): a
@@ -242,7 +244,8 @@ the current figures. Sign-off (accountant) seals the statement with who and when
 not_after_last`). The account's lines dated on or before a signed-off statement are then locked: matching, categorising,
 ignoring, undoing, removing or adding them, and undoing an import that holds them, answer `409 reconciliation_locked`
 until an **owner reopens** it (`POST /reconciliations/:id/reopen`, audited `bank.reconciliation_reopened`; API tokens
-need `full`). Sign-off and removal of manual entries run one at a time. An account with a signed or reopened
+need `full`). If the company key changed while reopening, reload the signed statement and retry
+after `409 key_rotated`. Sign-off and removal of manual entries run one at a time. An account with a signed or reopened
 statement can be archived but deletion returns `409 lines_kept`; the database refuses it too (a deletion straight in
 SQL fails while the account has statements; deleting the whole company removes both). This preserves supporting
 records under Cabinet Decision 74/2023, Arts. 2–3. Statements are listed at `GET /reconciliations?account_id`, and each comes as PDF, XLSX or CSV for

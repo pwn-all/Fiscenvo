@@ -615,13 +615,16 @@ async fn bank_bill_settlement_allocations() {
     ceo.ok("POST", &act("P4", "reset"), None).await;
     assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null);
 
-    // The bill goes to the trash, its line is reset, the bill comes back: unpaid.
+    // A matched opening bill must keep its settlement and its place in the opening journal.
     assert_eq!(
         ceo.ok("POST", &act("P1", "match"), Some(json!({ "links": [link(&bill, None)] }))).await["status"],
         "matched"
     );
-    let (status, _) = ceo.call("DELETE", &bill_path, None).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, err) = ceo.call("DELETE", &bill_path, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("opening_balance")));
+    assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], "2026-12-05");
+    // An earlier version could have put it in the trash. Reset still removes that payment.
+    sqlx::query("UPDATE expenses SET deleted_at = now() WHERE id = $1::uuid").bind(&bill).execute(&db).await.unwrap();
     ceo.ok("POST", &act("P1", "reset"), None).await;
     let (status, _) = ceo.call("POST", &format!("{base}/trash/expense/{bill}/restore"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -1709,6 +1712,25 @@ async fn bank_reconciliation_statements_are_signed_off() {
     let list = ceo.ok("GET", &format!("{bank}/reconciliations?account_id={acc}"), None).await;
     assert_eq!((list[0]["outstanding"].as_u64(), list[0]["status"].as_str()), (Some(1), Some("locked")));
     let reopen = format!("{bank}/reconciliations/{}/reopen", saved["id"].as_str().unwrap());
+    // Rotation has the company lock, but has not written this statement yet.
+    // Reopening with the earlier key must stop before it can replace the record.
+    let mut hold = db.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM bank_reconciliations WHERE id=$1 FOR UPDATE")
+        .bind(saved["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap())
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (mut owner, path) = (ceo.clone(), format!("{base}/rotate-key"));
+    let rotate = tokio::spawn(async move { owner.ok("POST", &path, None).await });
+    common::wait_behind(&db, pid, 1).await;
+    let (mut tab, path) = (ceo.clone(), reopen.clone());
+    let attempt = tokio::spawn(async move { tab.call("POST", &path, None).await });
+    common::wait_behind(&db, pid, 2).await;
+    hold.commit().await.unwrap();
+    rotate.await.unwrap();
+    let (status, err) = attempt.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("key_rotated")));
+    assert_eq!(ceo.ok("GET", reopen.trim_end_matches("/reopen"), None).await["status"], "locked");
     let r = ceo.ok("POST", &reopen, None).await;
     assert_eq!((r["status"].as_str(), r["reopened_by"].as_str()), (Some("reopened"), Some("Aisha")));
     let audited: i64 = sqlx::query_scalar(

@@ -436,6 +436,13 @@ async fn people_and_recruitment_end_to_end() {
         )
         .await;
     assert_eq!(reminded(&waiting).await, Some(0), "a leaver's upload does not remind");
+    // The bell counts what the report lists: a leaver's documents, the waiting upload included, are in neither.
+    let report = sara.ok("GET", &p("people/documents"), None).await;
+    let report = report.as_array().unwrap();
+    assert!(report.iter().all(|d| d["employee_id"] != ravi_p["id"]), "{report:?}");
+    let waiting_in_report = report.iter().filter(|d| d["status"] == "pending").count();
+    let bell = sara.ok("GET", &p("notifications?notices=true"), None).await;
+    assert_eq!(bell["hr_documents"]["pending"].as_u64(), Some(waiting_in_report as u64));
     let mut pay = ceo.ok("GET", &p(&format!("employees/{}", id(&ravi_p))), None).await;
     pay["end_date"] = Value::Null;
     let pay = ceo.ok("PUT", &p(&format!("employees/{}", id(&ravi_p))), Some(pay)).await;

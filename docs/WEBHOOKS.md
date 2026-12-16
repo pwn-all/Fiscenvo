@@ -31,7 +31,7 @@ To get the details, the receiver calls the [HTTP API](API.md) with an [API token
 | `invoice.issued`, `credit_note.issued` | `object`, `id`, `number`, `status: "issued"` |
 | `payment.recorded`, `payment.deleted` | `object` (`invoice` or `credit_note`), `id`, `number`, `status` (`paid`, `partial`, `unpaid`), `payment_id` |
 | `cheque.bounced` | `id` (the cheque), `direction` (`in` received, `out` issued), `status` ([BANK.md](BANK.md#cheques)) |
-| `invoice.paid`, `invoice.partially_paid` | as `payment.recorded`, sent with it for invoices |
+| `invoice.paid`, `invoice.partially_paid` | as `payment.recorded`, with the last payment ID of the batch |
 | `quote.created` | `object: "quote"`, `id`, `number`, `status: "draft"` |
 | `quote.converted` | `object: "quote"`, `id`, `number`, `status: "converted"`, `invoice_id` (or `sales_order_id`) |
 | `sales_order.created`, `sales_order.confirmed` | `object: "sales_order"`, `id`, `number`, `status` |
@@ -41,9 +41,18 @@ To get the details, the receiver calls the [HTTP API](API.md) with an [API token
 | `customer.created` | `object: "customer"`, `id` |
 | `automation.rule` | sent by an automation rule's "call a webhook" action to the endpoint it names, whatever the endpoint subscribes to: `object`, `id`, `number`, `status`, `rule_id` ([CUSTOMIZATION.md](CUSTOMIZATION.md)) |
 | `purchase_order.sent` | `object: "purchase_order"`, `id`, `number`, `status` |
-| `filing.approved`, `filing.filed` | `object: "filing"`, `kind` (`vat`, `ct`), `period_start`, `status` |
+| `filing.approved`, `filing.filed` | `object: "filing"`, `kind` (`vat`, `excise`, `ct`), `period_start`, `status` |
 | `bank.lines_imported` | `object: "bank_import"`, `id`, `account_id`, `count` |
 | `webhook.test` | sent by **Send test event** only |
+
+Each tender or receipt has its own `payment.recorded`. A credit applied to an invoice also produces
+one entry, even though no cash moves. A split payment produces one invoice event for the resulting
+balance. Only a change to paid sends `invoice.paid`, including settlement by cheque. Clearing the
+cheque or receiving excess money leaves it paid. If a bounce or chargeback reopens the balance,
+settling it again sends another event.
+
+`filing.filed` is sent when an admin marks the return filed or an HTTP integrator confirms filing.
+A submission or a plugin answer awaiting confirmation stays silent until the return is filed.
 
 Then fetch what you need, for example `GET /api/companies/{company_id}/invoices/{id}`.
 
@@ -108,6 +117,8 @@ fn verify(secret: &str, header: &str, raw_body: &[u8], now: i64) -> bool {
 
 ## Delivery, retries and pausing
 
+- Issuing a sale or credit note queues its deliveries in the same transaction, including payments
+  taken at the till. A restart after issue leaves those deliveries ready for the worker.
 - Respond with any `2xx` within 10 seconds. Anything else, a timeout or a connection error is a failure.
 - Failures are retried after 1 minute, 5 minutes, 30 minutes, 2 hours, 5 hours, 10 hours, then every
   12 hours: 11 attempts over about 2.7 days, after which the delivery is marked failed.

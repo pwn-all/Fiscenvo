@@ -22,6 +22,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::Row;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -245,12 +246,23 @@ impl Defs {
     }
 }
 
-pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Defs> {
-    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM custom_fields WHERE company_id = $1")
+async fn load_defs(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Defs, Option<OffsetDateTime>)> {
+    let row = sqlx::query_as("SELECT data, updated_at FROM custom_fields WHERE company_id = $1")
         .bind(ctx.id)
         .fetch_optional(&st.db)
         .await?;
-    data.map_or(Ok(Defs::default()), |d| open_doc(&ctx.dek, "custom_fields", ctx.id, &d))
+    decode_defs(ctx, row)
+}
+
+fn decode_defs(ctx: &CompanyCtx, row: Option<(Vec<u8>, OffsetDateTime)>) -> AppResult<(Defs, Option<OffsetDateTime>)> {
+    match row {
+        Some((data, at)) => Ok((open_doc(&ctx.dek, "custom_fields", ctx.id, &data)?, Some(at))),
+        None => Ok((Defs::default(), None)),
+    }
+}
+
+pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Defs> {
+    Ok(load_defs(st, ctx).await?.0)
 }
 
 fn valid_key(k: &str) -> bool {
@@ -893,36 +905,79 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/custom-fields/values/{object}/{id}", put(put_values))
 }
 
-async fn get_defs(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Defs>> {
-    Ok(Json(load(&st, &ctx).await?))
+#[derive(Serialize, Deserialize)]
+struct Settings {
+    fields: Vec<FieldDef>,
+    updated_at: Option<String>,
+}
+
+async fn get_defs(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Settings>> {
+    let (defs, version) = load_defs(&st, &ctx).await?;
+    Ok(Json(Settings { fields: defs.fields, updated_at: version.map(crate::rfc3339) }))
+}
+
+enum Edit {
+    Replace(Settings),
+    AddMissing(Defs),
 }
 
 /// Saves every definition at once (owners and admins).
-pub async fn save_defs(st: &AppState, ctx: &CompanyCtx, mut defs: Defs) -> AppResult<Defs> {
+async fn save_defs(st: &AppState, ctx: &CompanyCtx, edit: Edit) -> AppResult<Settings> {
     ctx.require(Role::Admin)?;
     let mut tx = ctx.begin(&st.db).await?;
-    let old: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT data FROM custom_fields WHERE company_id = $1 FOR NO KEY UPDATE")
-            .bind(ctx.id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let old: Defs = old.map_or(Ok(Defs::default()), |d| open_doc(&ctx.dek, "custom_fields", ctx.id, &d))?;
+    // The settings row may not exist yet. Serialize first writes on the company too.
+    sqlx::query("SELECT id FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
+    let row = sqlx::query_as("SELECT data, updated_at FROM custom_fields WHERE company_id = $1 FOR NO KEY UPDATE")
+        .bind(ctx.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let (old, version) = decode_defs(ctx, row)?;
+    let mut defs = match edit {
+        Edit::Replace(req) => {
+            if v::version(&req.updated_at)? != version {
+                return Err(AppError::conflict("fields_changed", "Custom fields changed. Reload them before saving."));
+            }
+            Defs { fields: req.fields }
+        }
+        Edit::AddMissing(src) => {
+            let mut merged = old.clone();
+            for f in src.fields {
+                if merged.field(&f.record, &f.key).is_none() {
+                    merged.fields.push(f);
+                }
+            }
+            if merged.fields.len() == old.fields.len() {
+                return Ok(Settings { fields: old.fields, updated_at: version.map(crate::rfc3339) });
+            }
+            merged
+        }
+    };
     check_defs(&mut defs, &old)?;
-    sqlx::query(
+    let updated: OffsetDateTime = sqlx::query_scalar(
         "INSERT INTO custom_fields (company_id, data) VALUES ($1, $2) \
-         ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+         ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, \
+         updated_at = greatest(clock_timestamp(), custom_fields.updated_at + interval '1 microsecond') RETURNING updated_at",
     )
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "custom_fields", ctx.id, &defs))
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "custom_fields.updated", json!({ "fields": defs.fields.len() })).await;
-    Ok(defs)
+    Ok(Settings { fields: defs.fields, updated_at: Some(crate::rfc3339(updated)) })
 }
 
-async fn put_defs(State(st): State<AppState>, ctx: CompanyCtx, Input(defs): Input<Defs>) -> AppResult<Json<Defs>> {
-    Ok(Json(save_defs(&st, &ctx, defs).await?))
+pub(crate) async fn add_missing(st: &AppState, ctx: &CompanyCtx, src: Defs) -> AppResult<()> {
+    save_defs(st, ctx, Edit::AddMissing(src)).await?;
+    Ok(())
+}
+
+async fn put_defs(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<Settings>,
+) -> AppResult<Json<Settings>> {
+    Ok(Json(save_defs(&st, &ctx, Edit::Replace(req)).await?))
 }
 
 #[derive(Deserialize, Default)]

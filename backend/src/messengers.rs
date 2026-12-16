@@ -1178,6 +1178,37 @@ pub async fn process(st: &AppState, platform: &str, update: &str) {
 /// A claimed delivery: attempts, sealed payload, chat hash, bot.
 type Claimed = (i32, Vec<u8>, Vec<u8>, Option<Uuid>);
 
+/// A turn may need several long calls. Keep its delivery and its place in the chat together.
+/// A replacement worker increments attempts, so an old turn cannot renew its successor's claim.
+async fn renew_turn(
+    st: &AppState,
+    platform: &str,
+    update: &str,
+    attempts: i32,
+    lease: Option<&crate::Lease>,
+) -> AppResult<bool> {
+    let mut tx = st.db.begin().await?;
+    let changed = sqlx::query(
+        "UPDATE messenger_updates SET lease_until = now() + interval '5 minutes' \
+         WHERE platform = $1 AND update_key = $2 AND state = 'processing' AND attempts = $3",
+    )
+    .bind(platform)
+    .bind(update)
+    .bind(attempts)
+    .execute(&mut *tx)
+    .await?;
+    if changed.rows_affected() == 0 {
+        return Ok(false);
+    }
+    if let Some(lease) = lease
+        && !lease.renew_in(&mut tx).await?
+    {
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// One delivery. Deliveries of a chat run in arrival order, one at a time across instances (a lease
 /// per link). One interrupted mid-turn by a restart is not run again, because its actions may already
 /// be done: the chat is told instead. Returns the chat's next waiting delivery.
@@ -1199,14 +1230,18 @@ async fn process_one(st: &AppState, platform: &str, update: &str) -> AppResult<O
     let Some((attempts, sealed, chat_key, bot)) = claimed else { return Ok(None) };
     let ch = Chan { platform, bot };
     let done = async || -> AppResult<Option<String>> {
-        sqlx::query(
+        let changed = sqlx::query(
             "UPDATE messenger_updates SET state = 'done', payload = NULL, lease_until = NULL \
-             WHERE platform = $1 AND update_key = $2",
+             WHERE platform = $1 AND update_key = $2 AND state = 'processing' AND attempts = $3",
         )
         .bind(platform)
         .bind(update)
+        .bind(attempts)
         .execute(&st.db)
         .await?;
+        if changed.rows_affected() == 0 {
+            return Ok(None);
+        }
         Ok(sqlx::query_scalar(
             "SELECT update_key FROM messenger_updates WHERE platform = $1 AND chat_hash = $2 AND state = 'pending' \
              ORDER BY seen_at LIMIT 1",
@@ -1242,10 +1277,11 @@ async fn process_one(st: &AppState, platform: &str, update: &str) -> AppResult<O
             None => {
                 sqlx::query(
                     "UPDATE messenger_updates SET state = 'pending', attempts = attempts - 1, lease_until = NULL \
-                     WHERE platform = $1 AND update_key = $2",
+                     WHERE platform = $1 AND update_key = $2 AND state = 'processing' AND attempts = $3",
                 )
                 .bind(platform)
                 .bind(update)
+                .bind(attempts)
                 .execute(&st.db)
                 .await?;
                 return Ok(None);
@@ -1253,15 +1289,30 @@ async fn process_one(st: &AppState, platform: &str, update: &str) -> AppResult<O
         },
         None => None,
     };
-    match (platform, tg, wa) {
-        ("telegram", Some(tg), _) => telegram_update(st, &tg, ch, &payload).await,
-        (_, _, Some(wa)) => whatsapp_message(st, &wa, ch, &payload).await,
-        _ => {}
-    }
+    let turn = async {
+        match (platform, tg, wa) {
+            ("telegram", Some(tg), _) => telegram_update(st, &tg, ch, &payload).await,
+            (_, _, Some(wa)) => whatsapp_message(st, &wa, ch, &payload).await,
+            _ => {}
+        }
+        done().await
+    };
+    let keep_alive = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if !renew_turn(st, platform, update, attempts, lease.as_ref()).await? {
+                return Ok(None);
+            }
+        }
+    };
+    let result = tokio::select! {
+        done = Box::pin(turn) => done,
+        lost = keep_alive => lost,
+    };
     if let Some(lease) = lease {
         lease.release().await;
     }
-    done().await
+    result
 }
 
 /// Every few seconds: deliveries not handled at once (their chat was busy, or an instance restarted),

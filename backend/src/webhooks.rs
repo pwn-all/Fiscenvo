@@ -135,11 +135,30 @@ pub fn signature(secret: &str, ts: i64, body: &str) -> String {
 /// Records `kind` for every active endpoint of the company subscribed to it. Best effort, after the
 /// change committed (like `audit`). `data` holds only `object`, `id`, `number`, `status`-style fields.
 pub async fn emit(st: &AppState, company: Uuid, kind: &str, data: Value) {
+    let result = async {
+        let mut connection = st.db.acquire().await?;
+        emit_in(st, &mut connection, company, kind, &data).await
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::warn!("webhook event {kind} not recorded: {e:?}");
+    }
+}
+
+/// Queue deliveries and local listeners on the writer's connection. Workers only see committed
+/// rows and make every network call outside this transaction.
+pub(crate) async fn emit_in(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    company: Uuid,
+    kind: &str,
+    data: &Value,
+) -> AppResult<()> {
     // Plugins and automation rules hear the same events, with or without webhook endpoints.
-    crate::plugins::jobs::enqueue_event(st, company, kind, &data).await;
-    crate::rules::on_webhook_event(st, company, kind, &data).await;
+    crate::plugins::jobs::enqueue_event(st, tx, company, kind, data).await?;
+    crate::rules::on_webhook_event(tx, company, kind, data).await?;
     if st.cfg.webhooks.key.is_none() {
-        return;
+        return Ok(());
     }
     let sql = format!(
         "WITH targets AS (SELECT e.id FROM webhook_endpoints e \
@@ -149,16 +168,14 @@ pub async fn emit(st: &AppState, company: Uuid, kind: &str, data: Value) {
          INSERT INTO webhook_deliveries (id, endpoint_id, event_id) \
          SELECT gen_random_uuid(), t.id, e.id FROM targets t, event e"
     );
-    let res = sqlx::query(sqlx::AssertSqlSafe(sql))
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(Uuid::now_v7())
         .bind(company)
         .bind(kind)
         .bind(data.to_string())
-        .execute(&st.db)
-        .await;
-    if let Err(e) = res {
-        tracing::warn!("webhook event {kind} not recorded: {e}");
-    }
+        .execute(tx)
+        .await?;
+    Ok(())
 }
 
 /// Records `kind` for one active endpoint of the company (an automation rule's "call a webhook"), whatever

@@ -974,6 +974,47 @@ async fn excise_and_corporate_tax_files_are_sealed() {
     assert_eq!(check(&mut b, &pdf).await["status"], "changed");
 }
 
+/// A bill and its credit can have the same number in different series. VAT on the
+/// credit reduces input tax in the period of receipt (Decree-Law 8/2017 Art. 63(2)).
+#[tokio::test]
+async fn purchase_import_keeps_document_kinds_and_checks_headers() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let mut bill = expense("2026-03-01", "Atlas", Some("100111222333003"), Some("12"));
+    let mut credit = bill.clone();
+    credit["credit_note"] = json!(true);
+    credit["description"] = json!("Office supplies returned");
+    credit["original_document"] = json!("12");
+    let path = format!("{base}/import/expenses");
+    let rows = json!({"rows":[bill,credit]});
+    let result = b.ok("POST", &path, Some(rows.clone())).await;
+    assert_eq!(result["created"]["expenses"], 2, "{result}");
+    let docs = b.ok("GET", &format!("{base}/expenses"), None).await;
+    let docs = docs.as_array().unwrap();
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs.iter().filter(|d| d["credit_note"] == true).count(), 1);
+    assert!(docs.iter().all(|d| d["net_amount"].as_str().unwrap().parse::<rust_decimal::Decimal>() == Ok(100.into())));
+    let csv = String::from_utf8(download(&b, &format!("{base}/export/expenses.csv")).await).unwrap();
+    assert!(csv.lines().next().unwrap().contains("document_type"));
+    assert!(csv.contains("credit_note") && csv.contains("bill"));
+    let repeat = b.ok("POST", &path, Some(rows)).await;
+    assert_eq!(repeat["skipped"], 2, "{repeat}");
+    let entry = format!("{base}/expenses");
+    for row in [&mut bill, &mut credit] {
+        row["document_number"] = json!("13");
+        b.ok("POST", &entry, Some(row.clone())).await;
+    }
+    // Neither the first header nor a copied line can slip through a mixed group.
+    bill["document_number"] = json!("14");
+    let mut other = bill.clone();
+    other["description"] = json!("Second line");
+    other["currency"] = json!("USD");
+    other["exchange_rate"] = json!("3.6725");
+    let mixed = json!({"rows":[bill,bill,other]});
+    let bad = b.ok("POST", &path, Some(mixed)).await;
+    assert_eq!(bad["created"]["expenses"], 0, "{bad}");
+    assert!(!bad["errors"].as_array().unwrap().is_empty());
+}
+
 /// A file import and a purchase typed in at the same moment take the same lock (2.17): whichever takes it first
 /// records the bill, and the other sees it, so the document is recorded once.
 #[tokio::test]
@@ -3373,15 +3414,54 @@ async fn a_wash_up_share_waits_for_its_purchase_to_be_verified() {
     );
 }
 
-/// B099 and B101: filing a VAT return keeps its audit file, seal, return files and audit trail in a retained Files
-/// folder; the period-close checklist names what is open, closes with them only by an owner with a reason, and
-/// archives the closed days.
 #[tokio::test]
-async fn the_tax_archive_and_the_close_checklist() {
-    let Some((app, mut b, base, run)) = setup(true).await else { return };
+async fn archived_evidence_cannot_be_moved_to_an_unmanaged_folder() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    // Keep an older archive's longer retention without reusing its folder.
+    let legacy = json!({"name":"Tax archive", "area":"tax", "retention_years":7});
+    let old = b.ok("POST", &format!("{base}/files/folders"), Some(legacy)).await;
     sell(&mut b, &base, "2026-02-10", None, "1000").await;
     file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
     let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    assert_ne!(archive["folder_id"], old["id"]);
+    assert_eq!(archive["retention_years"], 7);
+    let evidence = &archive["periods"][0]["files"][0];
+    let target =
+        b.ok("POST", &format!("{base}/files/folders"), Some(json!({"name":"Other", "retention_years":7}))).await;
+    // Its retention can later be switched off and its access is different.
+    let to = json!({"name":evidence["name"], "folder_id":target["id"]});
+    let (status, err) = b.call("PUT", &format!("{base}/files/{}", id(evidence)), Some(to)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("retention")));
+}
+
+/// Filing a VAT return keeps its audit file, seal, return files and audit trail in a retained folder.
+/// The period-close checklist verifies what's open and archives the closed days.
+#[tokio::test]
+async fn the_tax_archive_and_the_close_checklist() {
+    let Some((app, mut b, base, run)) = setup(true).await else { return };
+    let folders = format!("{base}/files/folders");
+    let ordinary = b.ok("POST", &folders, Some(json!({"name":"Tax archive","managed_archive":true}))).await;
+    sell(&mut b, &base, "2026-02-10", None, "1000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    assert_ne!(archive["folder_id"], ordinary["id"], "an ordinary folder must never receive the archive");
+    let all = b.ok("GET", &folders, None).await;
+    let folder = |id: &Value| all.as_array().unwrap().iter().find(|f| f["id"] == *id).unwrap().clone();
+    assert!(folder(&ordinary["id"])["retention_years"].is_null());
+    assert_eq!(folder(&ordinary["id"])["managed_archive"], false);
+    let mut managed = folder(&archive["folder_id"]);
+    assert_eq!(managed["managed_archive"], true);
+    let path = format!("{folders}/{}", id(&managed));
+    let mut renamed = managed.clone();
+    renamed["name"] = json!("Public");
+    let (status, err) = b.call("PUT", &path, Some(renamed)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("managed_archive")));
+    managed["retention_years"] = json!(1);
+    let (status, err) = b.call("PUT", &path, Some(managed.clone())).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["fields"]["retention_years"], "out_of_range");
+    managed["retention_years"] = json!(15);
+    assert_eq!(b.ok("PUT", &path, Some(managed)).await["keep_years"], 15);
     let period = archive["periods"]
         .as_array()
         .unwrap()
@@ -3502,6 +3582,7 @@ async fn the_tax_archive_and_the_close_checklist() {
         code(b.call("POST", &format!("{base}/expenses"), Some(expense("2026-05-15", "Office Mart", None, None))).await);
     assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("period_locked")));
     let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    assert_eq!(archive["retention_years"], 15);
     assert!(
         archive["periods"].as_array().unwrap().iter().any(|p| p["name"] == "Books closed 2026-01-01 – 2026-05-31"),
         "{archive}"

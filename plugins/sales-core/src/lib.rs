@@ -3,7 +3,7 @@
 //!
 //! A paid marketplace order becomes one **draft invoice** through the host's `write` operations
 //! (`create_invoice_draft`, then `issue_invoice` only when the company opted in), exactly once: the
-//! plugin's storage keeps a map of the platform's order ids. Each refund or cancellation of an invoiced
+//! host remembers each creation independently of the plugin's order map. Each refund or cancellation of an invoiced
 //! order becomes one **draft credit note** (`create_credit_note_draft`); one that cannot (the invoice
 //! is still a draft, the refund cannot be placed on a VAT category) becomes a task (`create_task`).
 //! The accounting is described in docs/plugins/shopify.md and docs/plugins/amazon.md.
@@ -359,6 +359,9 @@ pub struct Entry {
     /// Follow-ups already turned into tasks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub r: Vec<String>,
+    /// A review that has yet to reach CRM: follow-up key, title and explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<(String, String, String)>,
 }
 
 /// The plugin's storage: the processed-order map, the channel's resume point and the last run.
@@ -458,7 +461,7 @@ impl Book {
     /// neither run's work is lost and booked again later. Orders below the floor stay forgotten.
     fn absorb(&mut self, other: Book) {
         self.floor = self.floor.clone().max(other.floor);
-        for (id, theirs) in other.orders.into_iter().filter(|(_, e)| e.c >= self.floor) {
+        for (id, theirs) in other.orders.into_iter().filter(|(_, e)| e.c >= self.floor || e.review.is_some()) {
             let e = self.orders.entry(id).or_insert_with(|| theirs.clone());
             if e.d.is_empty() {
                 e.d = theirs.d;
@@ -469,8 +472,27 @@ impl Book {
                     e.r.push(k);
                 }
             }
+            // A successful task write wins over the older pending copy still in storage.
+            e.review = e.review.take().or(theirs.review).filter(|(key, _, _)| !e.r.contains(key));
         }
         self.booked = self.booked.max(other.booked);
+    }
+
+    /// Retry unfinished reviews even if the store no longer returns the order on this page.
+    pub fn resume_reviews(&mut self, host: &mut impl Host, customer: &str, t: &mut Tally) -> Result<(), String> {
+        let pending: Vec<_> =
+            self.orders.iter().filter(|(_, e)| e.review.is_some()).map(|(id, _)| id.clone()).collect();
+        for id in pending {
+            self.review(host, customer, &id, t)?;
+        }
+        Ok(())
+    }
+
+    fn review(&mut self, host: &mut impl Host, customer: &str, id: &str, t: &mut Tally) -> Result<(), String> {
+        if let Some((key, title, notes)) = self.orders.get(id).and_then(|e| e.review.clone()) {
+            self.task(host, customer, id, &key, &title, notes, t)?;
+        }
+        Ok(())
     }
 
     /// Orders before the start date or forgotten by [`Book::prune`] are left alone.
@@ -489,12 +511,14 @@ impl Book {
         t: &mut Tally,
     ) -> Result<(), String> {
         if self.ignores(o, cfg) {
-            return Ok(());
+            return self.review(host, customer, &o.id, t);
         }
         // Before any write, what another run stored meanwhile (should the host's per-install lock lapse).
         let writes = match self.orders.get(&o.id) {
             None => !matches!(o.action, Action::Wait | Action::Skip),
-            Some(e) => !e.ok || (!e.d.is_empty() && o.follow_ups.iter().any(|f| !e.r.contains(&f.key))),
+            Some(e) => {
+                e.review.is_some() || !e.ok || (!e.d.is_empty() && o.follow_ups.iter().any(|f| !e.r.contains(&f.key)))
+            }
         };
         if writes {
             self.absorb(Book::load(host)?);
@@ -519,7 +543,7 @@ impl Book {
                 }
                 Action::Book => {
                     let input = json!({
-                        "customer_id": customer, "issue_date": o.date, "currency": "AED",
+                        "external_id": o.id, "customer_id": customer, "issue_date": o.date, "currency": "AED",
                         "ecommerce": true, "delivery_emirate": o.delivery_emirate,
                         "notes": format!("{} (id {}).", o.label, o.id), "lines": draft_lines(o, cfg)?,
                     });
@@ -531,7 +555,10 @@ impl Book {
                     self.booked += 1;
                     let total = fils(&made["created"]["total"]).unwrap_or_default();
                     // One fil above is the host's rounding (see net_of_vat); anything else needs a look.
-                    if (0..=1).contains(&(total - o.paid)) {
+                    if made["created"]["existing"] == true {
+                        // Already changed, issued or trashed by a member. Leave their decision alone.
+                        e.ok = true;
+                    } else if (0..=1).contains(&(total - o.paid)) {
                         e.ok = !cfg.issue;
                     } else {
                         let notes = format!(
@@ -544,12 +571,11 @@ impl Book {
                     }
                 }
             }
+            e.review = task;
             self.orders.insert(o.id.clone(), e);
             self.save(host)?;
-            if let Some((key, title, notes)) = task {
-                self.task(host, customer, &o.id, &key, &title, notes, t)?;
-            }
         }
+        self.review(host, customer, &o.id, t)?;
         // 2. Issue a draft that waits for it (now, or again after a member's confirmation).
         let e = self.orders[&o.id].clone();
         if !e.ok {
@@ -591,7 +617,9 @@ impl Book {
         // Federal Decree-Law 8/2017 Art. 61(1): a) the supply cancelled, c) its consideration altered.
         let reason_code = if f.amount.is_none() { "DL8.61.1.A" } else { "DL8.61.1.C" };
         let what: String = f.what.chars().take(500).collect();
-        let mut input = json!({ "invoice": invoice, "reason_code": reason_code, "reason": what });
+        let external_id = json!([o.id, f.key]).to_string();
+        let mut input =
+            json!({ "external_id": external_id, "invoice": invoice, "reason_code": reason_code, "reason": what });
         if let Some(paid) = f.amount.filter(|a| *a != o.paid) {
             let Some(lines) = refund_lines(o, cfg, &f.what, paid) else {
                 let notes = format!(
@@ -638,12 +666,24 @@ impl Book {
         notes: String,
         t: &mut Tally,
     ) -> Result<(), String> {
+        // Remembered before the write: a failed one is retried even when the store stops returning the order.
+        let entry = self.orders.entry(id.to_string()).or_default();
+        if entry.review.is_none() {
+            entry.review = Some((key.to_string(), title.to_string(), notes.clone()));
+            self.save(host)?;
+        }
         t.writes += 1;
         let title: String = title.chars().take(300).collect();
-        host.write("create_task", json!({ "title": title, "customer": customer, "notes": notes }))
-            .map_err(|e| describe("create_task", &e))?;
+        let external_id = json!([id, key]).to_string();
+        host.write(
+            "create_task",
+            json!({ "external_id": external_id, "title": title, "customer": customer, "notes": notes }),
+        )
+        .map_err(|e| describe("create_task", &e))?;
         t.tasks += 1;
-        self.orders.entry(id.to_string()).or_default().r.push(key.to_string());
+        let entry = self.orders.entry(id.to_string()).or_default();
+        entry.r.push(key.to_string());
+        entry.review = None;
         self.save(host)
     }
 
@@ -661,12 +701,13 @@ impl Book {
         let mut placed: Vec<&String> = self.orders.values().map(|e| &e.c).collect();
         placed.sort();
         let cut = placed[self.orders.len() - MAX_ORDERS].clone();
-        self.orders.retain(|_, e| e.c >= cut);
+        self.orders.retain(|_, e| e.c >= cut || e.review.is_some());
         self.floor = self.floor.clone().max(cut);
     }
 
-    /// Ends a run: records how it went (shown by the widget and the Sync button) and saves.
-    pub fn finish(&mut self, host: &mut impl Host, t: &Tally, outcome: Result<(), String>) -> String {
+    /// Ends a run: records how it went (shown by the widget and the Sync button) and saves. The status is an
+    /// error when the run stopped or was not saved, so a background job fails and is run again.
+    pub fn finish(&mut self, host: &mut impl Host, t: &Tally, outcome: Result<(), String>) -> Result<String, String> {
         let mut s = format!(
             "Last run: {} booked, {} issued, {} credit notes, {} tasks.",
             t.booked, t.issued, t.credits, t.tasks
@@ -679,23 +720,19 @@ impl Book {
         }
         self.status = s.chars().take(1000).collect();
         self.prune();
-        match self.save(host) {
-            Ok(()) => self.status.clone(),
-            Err(e) => format!("{} Not saved: {e}.", self.status),
+        match (self.save(host), outcome) {
+            (Ok(()), Ok(())) => Ok(self.status.clone()),
+            (Ok(()), Err(_)) => Err(self.status.clone()),
+            (Err(e), _) => Err(format!("{} Not saved: {e}.", self.status)),
         }
     }
 }
 
 /// One run of a channel with the real host: loads the book, calls `run` (which fetches orders and
-/// [`Book::post`]s them), records how it went and saves. Returns the status for the Sync button.
-pub fn sync(run: impl FnOnce(&mut Book, &mut Tally) -> Result<(), String>) -> String {
-    let mut book = match Book::load(&mut Live) {
-        Ok(b) => b,
-        Err(e) => {
-            fiscenvo::log("error", &e);
-            return e;
-        }
-    };
+/// [`Book::post`]s them), records how it went and saves. Returns the status for the Sync button, as an
+/// error when the run did not finish (see [`Book::finish`]).
+pub fn sync(run: impl FnOnce(&mut Book, &mut Tally) -> Result<(), String>) -> Result<String, String> {
+    let mut book = Book::load(&mut Live).inspect_err(|e| fiscenvo::log("error", e))?;
     let mut t = Tally::default();
     let outcome = run(&mut book, &mut t);
     if let Err(e) = &outcome {
@@ -859,6 +896,7 @@ mod tests {
         writes: Vec<(String, Value)>,
         saved: Option<Book>,
         total: Option<String>,
+        existing: bool,
         fail: Option<(&'static str, &'static str)>,
     }
 
@@ -879,6 +917,7 @@ mod tests {
             }
             self.writes.push((op.to_string(), input.clone()));
             Ok(match op {
+                "create_invoice_draft" if self.existing => json!({ "created": { "id":"d-1", "existing":true } }),
                 "create_invoice_draft" => {
                     let total = self.total.clone().unwrap_or_else(|| "105.00".into());
                     json!({ "created": { "id": format!("d-{}", self.writes.len()), "total": total } })
@@ -890,6 +929,9 @@ mod tests {
             Ok(self.saved.as_ref().map_or(Value::Null, |b| json!(b)))
         }
         fn save(&mut self, book: &Book) -> fiscenvo::Result<()> {
+            if let Some(("storage_set", code)) = self.fail {
+                return Err(err(code));
+            }
             self.saved = Some(book.clone());
             Ok(())
         }
@@ -905,6 +947,34 @@ mod tests {
     }
 
     #[test]
+    fn replay_does_not_issue_a_changed_document() {
+        let (mut host, mut t) = (Fake { existing: true, ..Default::default() }, Tally::default());
+        let o = order("order/1", vec![sale(10500, 1)]);
+        Book::default().post(&mut host, &Config { issue: true, ..cfg() }, "c-1", &o, &mut t).unwrap();
+        assert_eq!(ops(&host), ["create_invoice_draft"]);
+    }
+
+    #[test]
+    fn interrupted_writes_keep_the_same_external_identity() {
+        let (mut host, mut t) = (Fake::default(), Tally::default());
+        let mut o = order("order/1", vec![sale(10500, 1)]);
+        for refund in [None, Some("r1"), Some("r2")] {
+            if let Some(key) = refund {
+                o.follow_ups.push(FollowUp { key: key.into(), what: "Return".into(), amount: Some(1050) });
+            }
+            let start = host.writes.len();
+            host.fail = Some(("storage_set", "unavailable"));
+            assert!(Book::load(&mut host).unwrap().post(&mut host, &cfg(), "c-1", &o, &mut t).is_err());
+            host.fail = None;
+            Book::load(&mut host).unwrap().post(&mut host, &cfg(), "c-1", &o, &mut t).unwrap();
+            let external = &host.writes[start].1["external_id"];
+            assert!(external.is_string());
+            assert_eq!(external, &host.writes[start + 1].1["external_id"]);
+        }
+        assert_ne!(host.writes[2].1["external_id"], host.writes[4].1["external_id"]);
+    }
+
+    #[test]
     fn an_order_is_booked_once_and_each_refund_credited_once() {
         let (mut book, mut host, mut t) = (Book::default(), Fake::default(), Tally::default());
         let mut o = order("1001", vec![sale(10500, 1)]);
@@ -917,7 +987,7 @@ mod tests {
         assert_eq!(draft["lines"][0]["unit_price"], "100.0000");
         assert_eq!(
             host.saved.as_ref().unwrap().orders["1001"],
-            Entry { c: o.created.clone(), d: "d-1".into(), ok: true, r: vec![] }
+            Entry { c: o.created.clone(), d: "d-1".into(), ok: true, r: vec![], review: None }
         );
 
         // Seen again (an update): nothing new.
@@ -944,6 +1014,21 @@ mod tests {
         assert!(host.writes[2].1.get("lines").is_none() && host.writes[3].1.get("lines").is_none());
         assert_eq!(host.writes[3].1["reason_code"], "DL8.61.1.A");
         assert_eq!((t.booked, t.credits, t.tasks, book.booked), (1, 3, 0, 1));
+    }
+
+    #[test]
+    fn a_refund_review_retries_without_another_copy_of_the_order() {
+        let (mut book, mut host, mut t) = (Book::default(), Fake::default(), Tally::default());
+        let card = Sale { voucher: true, goods: false, ..sale(1000, 1) };
+        let mut o = order("1", vec![sale(10500, 1), card]);
+        o.follow_ups.push(FollowUp { key: "r1".into(), what: "refund of AED 21.00".into(), amount: Some(2100) });
+        host.total = Some("115.00".into());
+        host.fail = Some(("create_task", "unavailable"));
+        assert!(book.post(&mut host, &cfg(), "c-1", &o, &mut t).is_err());
+        host.fail = None;
+        Book::load(&mut host).unwrap().resume_reviews(&mut host, "c-1", &mut t).unwrap();
+        assert_eq!(ops(&host), ["create_invoice_draft", "create_task"]);
+        assert_eq!(host.saved.unwrap().orders["1"].r, ["r1"]);
     }
 
     #[test]
@@ -1060,6 +1145,66 @@ mod tests {
     }
 
     #[test]
+    fn failed_reviews_survive_a_saved_run_and_retry_once() {
+        for mismatch in [false, true] {
+            let (mut book, mut host, mut t) = (Book::default(), Fake::default(), Tally::default());
+            let mut o = order("001", vec![sale(10500, 1)]);
+            if mismatch {
+                host.total = Some("99.00".into());
+            } else {
+                o.action = Action::Review("paid in USD".into());
+            }
+            host.fail = Some(("create_task", "unavailable"));
+            let result = book.post(&mut host, &cfg(), "c-1", &o, &mut t);
+            assert!(result.is_err());
+            assert!(book.finish(&mut host, &t, result).is_err());
+            host.fail = None;
+            for _ in 0..2 {
+                let mut next = Book::load(&mut host).unwrap();
+                if mismatch {
+                    next.post(&mut host, &cfg(), "c-1", &o, &mut t).unwrap();
+                } else {
+                    // This page no longer contains the original order.
+                    next.resume_reviews(&mut host, "c-1", &mut t).unwrap();
+                }
+            }
+            assert_eq!(t.tasks, 1);
+            assert_eq!(t.booked, u32::from(mismatch));
+            let task = &host.writes.last().unwrap().1;
+            assert!(task["external_id"].is_string());
+            assert!(task["notes"].as_str().unwrap().contains(if mismatch { "99.00" } else { "USD" }));
+        }
+    }
+
+    #[test]
+    fn an_unfinished_run_fails_its_job() {
+        let (mut host, t) = (Fake::default(), Tally::default());
+        assert_eq!(Book::default().finish(&mut host, &t, Ok(())), Ok(host.saved.clone().unwrap().status));
+        let stopped = Book::default().finish(&mut host, &t, Err("Shopify: HTTP 503".into())).unwrap_err();
+        assert!(stopped.ends_with("Stopped: Shopify: HTTP 503."), "{stopped}");
+        assert_eq!(host.saved.as_ref().unwrap().status, stopped, "the widget shows it too");
+        host.fail = Some(("storage_set", "unavailable"));
+        assert!(Book::default().finish(&mut host, &t, Ok(())).unwrap_err().contains("Not saved"));
+    }
+
+    #[test]
+    fn pruning_keeps_an_unfinished_review() {
+        let (mut book, mut host, mut t) = (Book::default(), Fake::default(), Tally::default());
+        let mut o = order("old", vec![]);
+        o.action = Action::Review("currency".into());
+        host.fail = Some(("create_task", "unavailable"));
+        assert!(book.post(&mut host, &cfg(), "c-1", &o, &mut t).is_err());
+        for n in 0..MAX_ORDERS {
+            book.orders.insert(n.to_string(), Entry { c: "2027-01-01".into(), ok: true, ..Default::default() });
+        }
+        book.prune();
+        assert!(book.orders.contains_key("old"));
+        host.fail = None;
+        book.post(&mut host, &cfg(), "c-1", &o, &mut t).unwrap();
+        assert_eq!(t.tasks, 1);
+    }
+
+    #[test]
     fn a_failed_draft_stops_the_run_without_remembering_the_order() {
         let (mut book, mut t) = (Book::default(), Tally::default());
         let mut host = Fake { fail: Some(("create_invoice_draft", "validation_failed")), ..Default::default() };
@@ -1079,7 +1224,7 @@ mod tests {
         background.post(&mut host, &cfg(), "c-1", &order("2", vec![sale(10500, 1)]), &mut t).unwrap();
         assert_eq!(ops(&host), ["create_invoice_draft", "create_invoice_draft"]);
         // Whichever saves last keeps the other's orders.
-        button.finish(&mut host, &Tally::default(), Ok(()));
+        button.finish(&mut host, &Tally::default(), Ok(())).unwrap();
         let stored = host.saved.clone().unwrap();
         assert_eq!(stored.orders.keys().collect::<Vec<_>>(), ["1", "2"]);
         assert_eq!((stored.orders["1"].d.as_str(), stored.orders["2"].d.as_str()), ("d-1", "d-2"));
@@ -1119,7 +1264,7 @@ mod tests {
             Fake { saved: Some(Book { orders: back.orders.clone(), ..Default::default() }), ..Default::default() };
         let mut grown = Book::load(&mut host).unwrap();
         grown.orders.insert("new".into(), Entry { c: "2026-12-02T00:00:00Z".into(), ok: true, ..Default::default() });
-        grown.finish(&mut host, &Tally::default(), Ok(()));
+        grown.finish(&mut host, &Tally::default(), Ok(())).unwrap();
         let stored = host.saved.unwrap();
         assert_eq!((stored.orders.len(), stored.floor.as_str()), (MAX_ORDERS, "2026-12-01T00:11:00Z"));
     }

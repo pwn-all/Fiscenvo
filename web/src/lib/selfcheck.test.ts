@@ -414,6 +414,39 @@ test('row mapping: customers and expenses', () => {
 	assert.deepEqual([zero.vat_amount, zero.treatment], ['0.00', 'out_of_scope']);
 });
 
+test('CSV amounts preserve scientific notation and reject partial numbers', () => {
+	assert.equal(normDecimal('1.2E+4'), '12000.00');
+	assert.equal(normDecimal('1.25e-1'), '0.13');
+	assert.equal(normDecimal('-1.25E-1'), '-0.13');
+	assert.equal(normDecimal('9007199254740993e-2'), '90071992547409.93');
+	assert.equal(normDecimal('١٫٢E+٤'), '12000.00');
+	assert.equal(normDecimal('١٢٬٣٤٥٫٦٧'), '12345.67');
+	assert.equal(normDecimal('AED 1.2e4'), '12000.00');
+	assert.equal(normDecimal('1,2E4'), '12000.00');
+	for (const bad of ['1.2E+', '1.2e+4000000', '1e2e3', '3 units 4', '10-20', '12,3,4', '(12.50', '1.23.45']) {
+		assert.equal(normDecimal(bad), null, bad);
+	}
+	assert.equal(mapPayroll(['1.2E+4'], { basic: 0 }, 'DMY').basic, '12000.00');
+	assert.equal(mapExpense(['1.2e4'], { net: 0 }, 'DMY').net_amount, '12000.00');
+	assert.equal(mapExpense(['1.2e', '12'], { net: 0, total: 1 }, 'DMY').net_amount, '#VALUE!');
+	assert.equal(mapOpening(['1e+', '500'], { open: 0, total: 1 }, 'DMY').open, '#VALUE!');
+	assert.equal(mapExpense(['12', '1e+'], { net: 0, vat: 1 }, 'DMY').vat_amount, '#VALUE!');
+	assert.equal(mapExpense(['12', '2units'], { net: 0, total: 1 }, 'DMY').net_amount, '#VALUE!');
+	assert.equal(mapPayroll(['1.2E+'], { basic: 0 }, 'DMY').basic, '#VALUE!');
+	assert.equal(mapOpening(['12', '1.2E+'], { open: 0, total: 1 }, 'DMY').total, '#VALUE!');
+});
+
+test('purchases keep credit and debit notes distinct from bills', () => {
+	const map = autoMap(['Supplier', 'Document Type', 'Original document', 'Net'], 'expenses');
+	const mapRow = (kind: string) => mapExpense(['Atlas', kind, 'B-10', '100'], map, 'DMY');
+	assert.equal(mapRow('Bill').credit_note, false);
+	assert.equal(mapRow('Credit Note').credit_note, true);
+	assert.equal(mapRow('TRUE').credit_note, true);
+	assert.equal(mapRow('Credit Note').original_document, 'B-10');
+	assert.equal(mapRow('Debit Note').debit_note, true);
+	assert.equal(mapRow('Unrecognised').credit_note, '#VALUE!', 'blank or null fields are dropped when importing');
+});
+
 // --- On-device receipt parsing -----------------------------------------------------------------
 import { amountsIn, datesIn, normalizeDigits, parseReceiptText, statedPages, toSuggestion, trnsIn } from './receipts/parse.ts';
 
@@ -1295,6 +1328,16 @@ test('terminal: only the unpaid balance is charged, amounts compared as money', 
 // browser sends for each must be exactly the committed JSON.
 const fixture = (name: string) => readFileSync(new URL(`../../../backend/tests/fixtures/marketplaces/${name}`, import.meta.url), 'utf8');
 
+test('malformed marketplace payout amounts are flagged on the source row', () => {
+	const csv = parseCsv('Payout,Date\n1.2e+,2026-03-01\n');
+	const map = settlementMapping(csv.headers, 'amazon_v2');
+	map.payout = 0;
+	map.payout_date = 1;
+	const settled = mapSettlement(csv, map, 'amazon_v2');
+	assert.deepEqual(settled.problems, [{ line: 2, error: 'amount' }]);
+	assert.deepEqual(settled.payouts, []);
+});
+
 test('marketplace presets map the synthetic noon and Amazon reports', () => {
 	for (const [file, preset] of [['noon-statement-detail.csv', 'noon_statement'], ['amazon-v2-settlement.tsv', 'amazon_v2']] as const) {
 		const csv = parseCsv(fixture(file));
@@ -1443,6 +1486,11 @@ async function crmFiles(source: CrmSource, names: string[]): Promise<CrmFile[]> 
 }
 
 // The bundles are the backend's fixtures too (backend/tests/crm_import.rs imports them).
+test('CRM amounts use exact spreadsheet values and mark malformed grouping', () => {
+	const deals = crmFile('hubspot', 'deals.csv', parseCsv('Deal Name,Amount\nX,1.2E+4\nY,"1,2,34"\n'));
+	assert.deepEqual(toBundle([deals], 'YMD').deals.map((d) => d.amount), ['12000.00', '#VALUE!']);
+});
+
 test('CRM presets turn the synthetic exports of every app into the expected bundle', async () => {
 	const folder = (s: string) => readdirSync(new URL(`${s}/`, crmFixtures)).sort().map((n) => `${s}/${n}`);
 	const cases: [CrmSource, string[]][] = [
@@ -1668,7 +1716,7 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 	assert.deepEqual(withoutIloe(staff, docs, '2026-12-14').map((p) => p.id), ['b', 'd']);
 });
 
-import { linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, previewRequests, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
+import { folderOption, linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, previewRequests, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
 
 test('document previews discard late fetches even after reopening the same scan', () => {
 	const start = previewRequests();
@@ -1694,6 +1742,12 @@ test('files: uploads, tags, the folder tree and link states', () => {
 	const f = (id: string, parent: string | null) => ({ id, parent_id: parent, name: id }) as Folder;
 	const all = [f('finance', null), f('2026', 'finance'), f('hr', null), f('loop', 'loop2'), f('loop2', 'loop')];
 	assert.deepEqual(folderTree(all).map((x) => `${x.depth}:${x.id}`), ['0:finance', '1:2026', '0:hr']);
+	const root = f('Tax archive', null);
+	const managed = { ...root, id: 'archive', managed_archive: true };
+	assert.deepEqual(folderTree([root, managed]).map((x) => folderOption(x, 'Managed')), [
+		{ value: root.id, label: 'Tax archive' },
+		{ value: managed.id, label: 'Tax archive (Managed)' }
+	]);
 	assert.deepEqual(folderTrail(all, '2026').map((x) => x.id), ['finance', '2026']);
 	assert.equal(folderTrail(all, 'loop').length, 12, 'a cycle stops at the depth limit');
 	assert.equal(fileLinkState({ revoked: false, expired: true, status: 'open', kind: 'share' }), 'expired');
@@ -1947,14 +2001,14 @@ test('fuzz_csv_parser', async (t) => {
 });
 
 test('fuzz_import_values', async (t) => {
-	const cells = ['1,234.56', '(12.50)', 'AED -5', '5-', '٣٤٥', '2026-02-29', '31/12/2026', '45672', 'Dubai', 'AE', '', '=1+1', '1.234,56'];
+	const cells = ['Credit Note', 'TRUE', 'Debit Note', '1.2E+4', '3.2E-', '1e-999999', '١٫٢E+٤', '1,234.56', '(12.50)', 'AED -5', '5-', '٣٤٥', '2026-02-29', '31/12/2026', '45672', 'Dubai', 'AE', '', '=1+1', '1.234,56'];
 	const r = xorshift(2);
 	const n = rounds(1000);
 	const t0 = performance.now();
 	const presets = Object.keys(SETTLEMENT_PRESETS);
 	for (let i = 0; i < n; i++) {
 		const row = Array.from({ length: 1 + r(8) }, () => mutate(r, cells[r(cells.length)]!));
-		const map = Object.fromEntries(['name', 'legal_name', 'country', 'region', 'city', 'net', 'vat', 'total', 'date', 'basic', 'deductions', 'start', 'leave_days', 'iban'].map((f) => [f, r(row.length + 1) - 1]));
+		const map = Object.fromEntries(['name', 'legal_name', 'country', 'region', 'city', 'net', 'vat', 'total', 'date', 'credit_note', 'basic', 'deductions', 'start', 'leave_days', 'iban'].map((f) => [f, r(row.length + 1) - 1]));
 		await timed(`values #${i}`, () => {
 			for (const c of row) {
 				const d = normDecimal(c);
@@ -1974,10 +2028,10 @@ test('fuzz_import_values', async (t) => {
 	t.diagnostic(`import values: ${n} rows in ${Math.round(performance.now() - t0)} ms`);
 	await t.test('bracket_flood_is_linear', async () => {
 		// Was /\(.*\d.*\)/: 5.5 s for 5,000 characters, cubic.
-		assert.equal(await timed('(1 x 50k', () => normDecimal('(1'.repeat(50_000))), `${'1'.repeat(50_000)}.00`, 'no closing bracket: not negative');
+		assert.equal(await timed('(1 x 50k', () => normDecimal('(1'.repeat(50_000))), null, 'unclosed parentheses');
 		assert.equal(normDecimal('(12.50)'), '-12.50');
-		assert.equal(normDecimal('()5'), '5.00');
-		assert.equal(normDecimal('(a)(1)'), '-1.00');
+		assert.equal(normDecimal('()5'), null);
+		assert.equal(normDecimal('(a)(1)'), null);
 	});
 	await t.test('time_part_strip_is_linear', async () => {
 		// Was /[T ].*$/: a newline after many spaces made it retry from each one (0.6 s for 40,000 characters).
@@ -2359,6 +2413,20 @@ test('WhatsApp: the wa.me link carries the +971 number, the share link and one a
 	assert.equal(whatsappUrl(null, text), null);
 	assert.ok(!whatsappText({ kind: 'delivery-note', company: 'F', number: 'DN-1', url: 'u' }).match(/\d+\.\d\d/), 'a delivery note has no price');
 	assert.equal(groupedAmount('-1234567.8'), '-1,234,567.80');
+});
+
+test('opening credits recognise explicit flags and document types', () => {
+	const map = autoMap(['Balance Due', 'IsCredit'], 'opening');
+	const mapped = (flag: string, open = '1,000.00') => mapOpening([open, flag], map, 'YMD');
+	for (const flag of ['TRUE', 'yes', 'Y', '1', 'Credit Note', 'CN', 'Vendor Credit', 'credit_memo', 'Return']) {
+		assert.equal(mapped(flag).credit, true, flag);
+		assert.equal(mapped(flag).open, '1000.00');
+	}
+	for (const flag of ['0', 'FALSE', 'No', 'n', 'invoice', 'Bill', 'Debit Note', '']) assert.equal(mapped(flag).credit, false, flag);
+	assert.equal(mapped('', '(1,000.00)').credit, true);
+	assert.equal(mapped('Not a credit note').credit, null);
+	assert.equal(mapped('unknown').credit, null);
+	assert.equal(autoMap(['Type', 'IsCredit'], 'opening').credit, 1);
 });
 
 test('ageing buckets and open items from a spreadsheet', () => {

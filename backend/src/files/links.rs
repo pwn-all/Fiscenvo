@@ -162,6 +162,17 @@ async fn create(st: &AppState, ctx: &CompanyCtx, n: NewLink) -> AppResult<Value>
     let (nonce, blob) = seal(&key, &format!("files-link:{id}"), &page);
     let expires = OffsetDateTime::now_utc() + Duration::days(n.days.into());
     let mut tx = ctx.begin(&st.db).await?;
+    // Trash revokes links under the same lock. A new link must not appear
+    // after its file or destination folder has already gone to the trash.
+    if n.file_id.is_some() || n.folder_id.is_some() {
+        let tree = Tree::locked(&mut tx, ctx, false).await?;
+        if let Some(file) = n.file_id {
+            super::load_from(&mut *tx, ctx, &tree, file, true).await?;
+        }
+        if !tree.reaches(ctx, n.folder_id, true) {
+            return Err(AppError::field("folder_id", "not_found"));
+        }
+    }
     sqlx::query(
         "INSERT INTO file_links (id, company_id, kind, file_id, folder_id, recipient_id, created_by, due_date, expires_at, \
          key_enc, proof_hash, password, nonce, blob, data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
@@ -798,6 +809,19 @@ pub async fn absorb(st: &AppState, ctx: &CompanyCtx) -> AppResult<u64> {
     Ok(n)
 }
 
+// Creating the signed PDF can take time. Check the original again just before
+// claiming the signature, under the same lock as deletion and new versions.
+async fn live_original(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, file: Uuid) -> AppResult<bool> {
+    let tree = Tree::locked(tx, ctx, false).await?;
+    let folder: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT folder_id FROM files WHERE company_id=$1 AND id=$2 AND deleted_at IS NULL")
+            .bind(ctx.id)
+            .bind(file)
+            .fetch_optional(tx)
+            .await?;
+    Ok(folder.is_some_and(|id| tree.live(id)))
+}
+
 async fn signed_copy(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -865,6 +889,9 @@ async fn signed_copy(
         .map_err(AppError::internal)?;
     data.evidence = Some(evidence.clone());
     let mut tx = ctx.begin(&st.db).await?;
+    if !live_original(&mut tx, ctx, file).await? {
+        return Ok(0);
+    }
     let claimed = sqlx::query(
         "UPDATE file_links SET status = 'signed', answer = NULL, answer_ip = NULL, answer_agent = NULL, data = $2 \
          WHERE id = $1 AND status = 'accepted'",
@@ -931,6 +958,9 @@ async fn uaepass_copy(
     data.evidence = Some(evidence.clone());
     let stem = ver.filename.rsplit_once('.').map_or(ver.filename.as_str(), |(s, _)| s).to_string();
     let mut tx = ctx.begin(&st.db).await?;
+    if !live_original(&mut tx, ctx, file).await? {
+        return Ok(0);
+    }
     let claimed =
         sqlx::query("UPDATE file_links SET status = 'signed', data = $2 WHERE id = $1 AND status = 'accepted'")
             .bind(id)
@@ -1000,8 +1030,8 @@ pub fn audit_trail(e: &Value) -> (String, String) {
 }
 
 /// Uploads to a request become files in its folder, linked to the request's records. When the folder went to
-/// the trash they go to the top level, unless the folder (or one above it) was restricted: then they wait for
-/// it to be restored (and go with it when it is purged). An upload that is not a file the app accepts is dropped.
+/// the trash they go to the top level, unless access or retention would change. In that case the
+/// incoming upload stays on the link until the folder is restored.
 async fn receive(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1015,17 +1045,12 @@ async fn receive(
             .bind(id)
             .fetch_all(&st.db)
             .await?;
-    let tree = Tree::load(st, ctx, true).await?;
-    let folder = if tree.live(folder) {
-        folder
-    } else if tree.chain(folder).is_none_or(|c| c.iter().any(|f| f.data.area.is_some() || !f.data.members.is_empty())) {
-        return Ok(0);
-    } else {
-        None
-    };
     let mut n = 0;
     for item in items {
         let mut tx = ctx.begin(&st.db).await?;
+        // The hierarchy lock before the link's row, as trash takes them (it revokes the folder's links), held
+        // through the scan so the destination checked below is the tree the file goes into.
+        let tree = Tree::locked(&mut tx, ctx, true).await?;
         // Serialize acceptance with other uploads and visits. A receipt means we retained a file.
         let Some(enc) =
             sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM file_links WHERE id=$1 AND company_id=$2 FOR UPDATE")
@@ -1089,6 +1114,17 @@ async fn receive(
             custom_fields: Default::default(),
         };
         let version = VersionData { filename: name, uploaded_by: by, signature: None };
+        // Check the destination after scanning. Rolling back leaves the incoming
+        // item on the link until the protected folder is restored.
+        let folder = if tree.live(folder) {
+            folder
+        } else if tree.retention(folder).is_some()
+            || tree.chain(folder).is_none_or(|c| c.iter().any(|f| f.data.area.is_some() || !f.data.members.is_empty()))
+        {
+            break;
+        } else {
+            None
+        };
         let fid = super::insert_in(&mut tx, ctx, folder, &file, &bytes, mime, &version).await?;
         let first = !current.fulfilled;
         if first {

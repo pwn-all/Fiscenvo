@@ -320,6 +320,8 @@ async fn export_csv(
                         "customs",
                         "permit_no",
                         "import_value",
+                        "document_type",
+                        "original_document",
                     ],
                     &extra,
                 ),
@@ -348,6 +350,14 @@ async fn export_csv(
                             json!((d.treatment == "import_goods").then_some(&d.customs)),
                             json!(d.permit_no),
                             json!(d.import_value),
+                            json!(if d.credit_note {
+                                "credit_note"
+                            } else if d.debit_note {
+                                "debit_note"
+                            } else {
+                                "bill"
+                            }),
+                            json!(d.original_document),
                         ],
                         more,
                     ]
@@ -660,12 +670,25 @@ fn waiting(row: &Value) -> bool {
     row["approval"].as_str().is_some_and(|a| ["pending", "rejected"].contains(&a))
 }
 
-fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Date)> {
-    read_expense(row, filed, false)
-}
-
-fn read_expense(row: Value, filed: &[(Date, Date)], restoring: bool) -> AppResult<(ExpenseData, Date)> {
+/// `restore`: a row of a legacy JSON backup, which must keep its notice and settlements or be refused; a purchase
+/// file's row cannot carry a notice (it is recorded, and checked, on the bill by `POST …/bad-debt-notice`).
+fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(ExpenseData, Date)> {
+    for kind in ["credit_note", "debit_note"] {
+        if row.get(kind).is_some_and(|v| !v.is_boolean()) {
+            return Err(AppError::field(kind, "invalid"));
+        }
+    }
     let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
+    // A row-by-row merge cannot substantiate the supplier notice (VAT Decree-Law
+    // Art. 64(2)) or keep both sides of an application if it skips a duplicate.
+    if d.bad_debt_notice.take().is_some() && restore {
+        return Err(AppError::field("bad_debt_notice", "full_backup_required"));
+    }
+    if d.paid().iter().any(|p| p.applied_with.is_some() || !expenses::MONEY_METHODS.contains(&p.method.as_str())) {
+        return Err(AppError::field("payments", "full_backup_required"));
+    }
+    // Only the destination's profiles can establish identity, never an id from a file.
+    d.supplier_id = None;
     // A restored bill keeps the payments that moved money (links to other records do not survive their new ids), as
     // `add_payment` takes them: a money method, a reference of 100 characters at most, a bank account's code or cash;
     // a planned date still to come makes a bill due then, as in manual entry.
@@ -681,10 +704,16 @@ fn read_expense(row: Value, filed: &[(Date, Date)], restoring: bool) -> AppResul
             _ => None,
         })
         .collect();
+    if paid.iter().any(|p| {
+        d.due_date.is_none()
+            || v::parse_date(&p.date).is_none()
+            || p.amount <= Decimal::ZERO
+            || p.amount.normalize().scale() > 2
+    }) {
+        return Err(AppError::field("payments", "invalid"));
+    }
     let kept: Vec<expenses::BillPayment> = paid
         .iter()
-        .filter(|p| d.due_date.is_some() && expenses::MONEY_METHODS.contains(&p.method.as_str()))
-        .filter(|p| v::parse_date(&p.date).is_some() && p.amount > rust_decimal::Decimal::ZERO && p.amount.scale() <= 2)
         .map(|p| expenses::BillPayment {
             id: Uuid::now_v7(),
             reference: p.reference.as_deref().map(|r| r.trim().chars().take(100).collect()),
@@ -698,10 +727,9 @@ fn read_expense(row: Value, filed: &[(Date, Date)], restoring: bool) -> AppResul
             ..p.clone()
         })
         .collect();
-    // A supplier's bad-debt notice is recorded on the bill afterwards (`POST …/bad-debt-notice` checks it), never read.
-    (d.payments, d.bad_debt_notice) = (Some(kept), None);
+    d.payments = Some(kept);
     d.plan_as_bill(crate::invoices::today());
-    let single_date = restoring && d.supply_date.is_none();
+    let single_date = restore && d.supply_date.is_none();
     d.normalize();
     // Before purchases had a separate liability date, their VAT was posted
     // on the claim date. A document merge must not split that historical entry.
@@ -735,16 +763,33 @@ const LINE_KEYS: [&str; 12] = [
     "deductibility",
 ];
 
-/// Rows of one supplier document (the same supplier, number and date: a file with a row per bill line, as other
-/// apps export bills) become one purchase with a line per row, its header from the first row. Each purchase comes
-/// with the index of its first row, which reports and confirmations name.
-pub(crate) fn group_lines(rows: Vec<Value>) -> Vec<(usize, Value)> {
-    let key = |r: &Value| -> Option<(String, String, String)> {
+type ExpenseKey = (String, String, String, bool, bool);
+
+/// One supplier, number, date and document kind per purchase. A credit reduces input
+/// VAT (Decree-Law 8/2017 Art. 63(2)), even if the supplier reuses the bill's number.
+pub(crate) fn group_lines(rows: Vec<Value>) -> Vec<(usize, AppResult<Value>)> {
+    let key = |r: &Value| -> Option<ExpenseKey> {
         let s = |k: &str| r.get(k).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty());
         let number = s("document_number").filter(|_| r.get("lines").is_none())?;
         let supplier =
             s("supplier_trn").map(v::compact_upper).unwrap_or_else(|| v::fold(s("supplier_name").unwrap_or("")));
-        Some((supplier, v::fold(number), s("date")?.to_string()))
+        Some((supplier, v::fold(number), s("date")?.to_string(), r["credit_note"] == true, r["debit_note"] == true))
+    };
+    // Number, date and supplier are compared in normalised form. Even when
+    // the TRN matches, conflicting supplier names need correction.
+    let header = |r: &Value| {
+        let mut h = serde_json::Map::new();
+        h.insert("supplier_name".into(), json!(r["supplier_name"].as_str().map(v::fold)));
+        for (k, v) in r.as_object().into_iter().flatten() {
+            if LINE_KEYS.contains(&k.as_str())
+                || matches!(k.as_str(), "document_number" | "date" | "supplier_trn" | "supplier_name")
+                || (matches!(k.as_str(), "credit_note" | "debit_note") && v.is_boolean())
+            {
+                continue;
+            }
+            h.insert(k.clone(), v.clone());
+        }
+        h
     };
     let line = |r: &Value| -> Value {
         let mut l = serde_json::Map::new();
@@ -755,33 +800,41 @@ pub(crate) fn group_lines(rows: Vec<Value>) -> Vec<(usize, Value)> {
         }
         Value::Object(l)
     };
-    let mut out: Vec<(usize, Value)> = Vec::new();
-    let mut first: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut out = Vec::new();
+    let mut groups: HashMap<ExpenseKey, Vec<(usize, Value)>> = HashMap::new();
     for (i, row) in rows.into_iter().enumerate() {
-        let Some(k) = key(&row) else {
-            out.push((i, row));
-            continue;
-        };
-        match first.get(&k) {
-            Some(&at) => {
-                let head = &mut out[at].1;
-                if head.get("lines").is_none() {
-                    let own = line(head);
-                    head["lines"] = json!([own]);
-                }
-                let new = line(&row);
-                match head["lines"].as_array_mut() {
-                    // The same line again is the document twice (a row copied): left to the duplicate rule.
-                    Some(lines) if !lines.contains(&new) => lines.push(new),
-                    _ => out.push((i, row)),
-                }
-            }
-            None => {
-                first.insert(k, out.len());
-                out.push((i, row));
-            }
+        if let Some(k) = key(&row) {
+            groups.entry(k).or_default().push((i, row));
+        } else {
+            out.push((i, Ok(row)));
         }
     }
+    for group in groups.into_values() {
+        let mut rows = group.into_iter();
+        let (i, mut head) = rows.next().expect("nonempty group");
+        if !rows.as_slice().is_empty() {
+            let first = header(&head);
+            if rows.as_slice().iter().any(|(_, row)| header(row) != first) {
+                for id in std::iter::once(i).chain(rows.map(|(id, _)| id)) {
+                    out.push((id, Err(AppError::field("document_number", "inconsistent_header"))));
+                }
+                continue;
+            }
+            let mut lines = vec![line(&head)];
+            for (id, row) in rows {
+                let new = line(&row);
+                if lines.contains(&new) {
+                    // A copied row stays separate for the duplicate check.
+                    out.push((id, Ok(row)));
+                } else {
+                    lines.push(new);
+                }
+            }
+            head["lines"] = Value::Array(lines);
+        }
+        out.push((i, Ok(head)));
+    }
+    out.sort_unstable_by_key(|(i, _)| *i);
     out
 }
 
@@ -789,33 +842,55 @@ pub(crate) fn group_lines(rows: Vec<Value>) -> Vec<(usize, Value)> {
 /// or `{of_row}` of an earlier row of the file. Found by the rule of manual entry (`expenses::same_document`)
 /// on any date (FTA checklist 2.17).
 #[derive(Default)]
-struct Documents(HashMap<String, Vec<(Option<String>, String, Value)>>);
+pub(crate) struct Documents<T>(HashMap<(String, bool, bool), Vec<Seen<T>>>);
 
-impl Documents {
-    fn add(&mut self, d: &ExpenseData, at: Value) {
+struct Seen<T> {
+    supplier_id: Option<Uuid>,
+    trn: Option<String>,
+    name: String,
+    at: T,
+}
+
+impl<T> Documents<T> {
+    pub(crate) fn add(&mut self, d: &ExpenseData, at: T) {
         if let Some(n) = d.document_number.as_deref().filter(|n| !n.trim().is_empty()) {
-            self.0.entry(v::fold(n)).or_default().push((d.supplier_trn.clone(), d.supplier_name.clone(), at));
+            self.0.entry((v::fold(n), d.credit_note, d.debit_note)).or_default().push(Seen {
+                supplier_id: d.supplier_id,
+                trn: d.supplier_trn.clone(),
+                name: d.supplier_name.clone(),
+                at,
+            });
         }
     }
-    fn find(&self, d: &ExpenseData) -> Option<&Value> {
+    pub(crate) fn find(&self, d: &ExpenseData) -> Option<&T> {
         let n = d.document_number.as_deref()?;
-        let this = (d.supplier_trn.as_deref(), d.supplier_name.as_str(), Some(n));
         self.0
-            .get(&v::fold(n))?
+            .get(&(v::fold(n), d.credit_note, d.debit_note))?
             .iter()
-            .find(|(trn, name, _)| expenses::same_document(this, (trn.as_deref(), name, Some(n))))
-            .map(|(.., at)| at)
+            .find(|s| {
+                // A name-only row and a row with an alias and a TRN can
+                // still resolve to the same supplier profile.
+                (s.supplier_id.is_some() && s.supplier_id == d.supplier_id)
+                    || crate::suppliers::same(d.supplier_trn.as_deref(), &d.supplier_name, s.trn.as_deref(), &s.name)
+            })
+            .map(|s| &s.at)
     }
 }
 
 /// Supplier, document and date. Without a document number, the amounts and the description stand in for
 /// it: two different receipts from one supplier on one day are not duplicates.
-fn expense_key(d: &ExpenseData) -> (String, String, String) {
+fn expense_key(d: &ExpenseData) -> ExpenseKey {
     let document = match d.document_number.as_deref().filter(|n| !n.is_empty()) {
         Some(n) => n.to_lowercase(),
         None => format!("{}|{}|{}", d.net_amount.normalize(), d.vat_amount.normalize(), d.description.to_lowercase()),
     };
-    (d.supplier_trn.clone().unwrap_or_else(|| d.supplier_name.to_lowercase()), document, d.date.clone())
+    (
+        d.supplier_trn.clone().unwrap_or_else(|| d.supplier_name.to_lowercase()),
+        document,
+        d.date.clone(),
+        d.credit_note,
+        d.debit_note,
+    )
 }
 
 pub(crate) async fn insert_customers(
@@ -916,6 +991,23 @@ async fn import_customers(
     ))
 }
 
+// Validate the rows before calling this. The import needs no other connection
+// while it holds the document lock. Previews only read.
+async fn purchase_import(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    dry_run: bool,
+) -> AppResult<(Option<sqlx::Transaction<'static, sqlx::Postgres>>, Vec<expenses::StoredExpense>)> {
+    let mut tx = if dry_run { None } else { Some(ctx.begin(&st.db).await?) };
+    let mut existing = match tx.as_deref_mut() {
+        Some(tx) => expenses::documents_locked(tx, ctx).await?,
+        None => expenses::load_range_all(st, ctx, None, None).await?,
+    };
+    // Include pending, expected and rejected expenses. A reversed purchase is out of the books.
+    existing.retain(|e| e.data.reversal.is_none());
+    Ok((tx, existing))
+}
+
 async fn import_expenses(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -931,8 +1023,15 @@ async fn import_expenses(
     // which saves waiting for that lock may hold.
     let mut rows = Vec::new();
     for (i, row) in group_lines(req.rows) {
+        let row = match row {
+            Ok(row) => row,
+            Err(e) => {
+                report.error("expenses", i, e);
+                continue;
+            }
+        };
         let waits = waiting(&row);
-        let parsed = match expense_row(row, &filed) {
+        let parsed = match expense_row(row, &filed, false) {
             Ok((mut d, date)) => match import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await {
                 // The accounts it names are checked against the chart, as for a purchase entered by hand.
                 Ok(()) => crate::ledger::check_accounts(&st, &ctx, &mut d).await.map(|_| (d, date)),
@@ -953,22 +1052,12 @@ async fn import_expenses(
         }
         rows.push((i, d, date));
     }
-    // The import checks and inserts under the lock manual entry takes, in one transaction: a purchase typed in at
-    // the same moment either is seen here or sees these rows. The lock ends with the transaction, on every path.
-    // A preview only reads.
-    let mut tx = if req.dry_run { None } else { Some(ctx.begin(&st.db).await?) };
-    let existing = match tx.as_deref_mut() {
-        Some(tx) => expenses::documents_locked(tx, &ctx).await?,
-        None => expenses::load_range_all(&st, &ctx, None, None).await?,
-    };
-    // Pending and rejected expenses count too: importing a file twice before approval adds nothing. A reversed
-    // purchase is out of the books: its document can be entered again.
-    let existing: Vec<_> = existing.into_iter().filter(|e| e.data.reversal.is_none()).collect();
+    let (tx, existing) = purchase_import(&st, &ctx, req.dry_run).await?;
     let mut documents = Documents::default();
     for e in &existing {
         documents.add(&e.data, json!({ "date": e.data.date }));
     }
-    let mut seen: HashSet<(String, String, String)> = existing.iter().map(|e| expense_key(&e.data)).collect();
+    let mut seen: HashSet<_> = existing.iter().map(|e| expense_key(&e.data)).collect();
     let (mut valid, mut duplicates) = (Vec::new(), Vec::new());
     for (i, d, date) in rows {
         if d.document_number.as_deref().is_some_and(|n| !n.trim().is_empty()) {
@@ -1021,7 +1110,9 @@ pub(crate) fn restored_payments(
     }
     for p in &doc.payments {
         let date = v::parse_date(&p.date).ok_or_else(invalid)?;
-        if !issued || p.amount.is_zero() || p.amount.scale() > 2 || p.method.trim().is_empty() {
+        // Older payment providers retained trailing zeroes. Test the value in
+        // fils without rounding a genuine fraction or rewriting a filed document.
+        if !issued || p.amount.is_zero() || p.amount.normalize().scale() > 2 || p.method.trim().is_empty() {
             return Err(invalid());
         }
         if filed.iter().any(|(s, e)| *s <= date && date <= *e) {
@@ -1157,6 +1248,19 @@ async fn import_backup(
     let list = |k: &str| b[k].as_array().cloned().unwrap_or_default();
     let (raw_customers, raw_invoices, raw_expenses) = (list("customers"), list("invoices"), list("expenses"));
     too_many(raw_customers.len().max(raw_invoices.len()).max(raw_expenses.len()))?;
+    // The hold lives on the original invoice. A merge can skip either side,
+    // so reject the entire merge before the credit could become spendable.
+    if raw_invoices.iter().any(|row| {
+        row["doc"]["online_refunds"]
+            .as_array()
+            .is_some_and(|refunds| refunds.iter().any(|r| r["status"] == "pending" && !r["credit_note_id"].is_null()))
+    }) {
+        return Err(AppError::new(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "pending_backup_refund",
+            "The backup includes a pending credit note refund. Resolve it and export again or restore a full backup.",
+        ));
+    }
     let mut report = Report::default();
 
     // A concurrent restore must see the first import before planning any linked records.
@@ -1349,6 +1453,9 @@ async fn import_backup(
         for p in &mut doc.payments {
             p.applied_with = p.applied_with.map(remap);
         }
+        for refund in &mut doc.online_refunds {
+            refund.credit_note_id = refund.credit_note_id.map(remap);
+        }
         for c in [doc.input.credit_note.as_mut(), doc.input.debit_note.as_mut()].into_iter().flatten() {
             c.original_invoice_id = c.original_invoice_id.map(remap);
             // A goods return can draw paid duty from every credited sale.
@@ -1361,15 +1468,6 @@ async fn import_backup(
         }
     }
 
-    // Expenses: every row of the file is restored as it was, the same supplier document on two dates (a confirmed
-    // duplicate) included. A row is skipped only for a purchase already here with the same key (pending and
-    // rejected ones too), each matched once, so restoring a file twice adds nothing.
-    let mut here: HashMap<(String, String, String), Vec<Uuid>> = HashMap::new();
-    // A reversed purchase here is out of the books: a row of the file is not it.
-    for e in expenses::load_range_all(&st, &ctx, None, None).await?.into_iter().filter(|e| e.data.reversal.is_none()) {
-        here.entry(expense_key(&e.data)).or_default().push(e.id);
-    }
-    let mut source_ids = HashMap::new();
     let mut new_sources = Vec::new();
     let mut new_expenses = Vec::new();
     for (i, row) in raw_expenses.into_iter().enumerate() {
@@ -1378,9 +1476,16 @@ async fn import_backup(
             report.error("expenses", i, AppError::field("imported_cutover", "not_restorable"));
             continue;
         }
-        // Pending and rejected expenses stay out of the books, as in the backup.
-        let approval = row["approval"].as_str().filter(|a| ["pending", "rejected"].contains(a)).map(str::to_string);
-        let (mut d, date) = match read_expense(row, &filed, true) {
+        // A non-posting purchase must never turn into a posted bill on restore.
+        let approval = match &row["approval"] {
+            Value::Null => None,
+            Value::String(a) if matches!(a.as_str(), "pending" | "rejected" | "expected") => Some(a.clone()),
+            _ => {
+                report.error("expenses", i, AppError::field("approval", "invalid"));
+                continue;
+            }
+        };
+        let (mut d, date) = match expense_row(row, &filed, true) {
             Err(e) => {
                 report.error("expenses", i, e);
                 continue;
@@ -1395,14 +1500,34 @@ async fn import_backup(
             report.skipped += 1;
             continue;
         }
-        if let Some(id) = here.get_mut(&expense_key(&d)).and_then(Vec::pop) {
+        new_sources.push(old_id);
+        new_expenses.push((d, date, approval));
+    }
+
+    // Match each existing purchase just once (pending, expected and rejected ones too; a reversed purchase is out of
+    // the books), read under the lock every save of a numbered purchase takes. A confirmed duplicate in the file
+    // survives, and a second merge (even one already running) adds nothing.
+    let mut write = write;
+    let existing = match write.as_deref_mut() {
+        Some(tx) => expenses::documents_locked(tx, &ctx).await?,
+        None => expenses::load_range_all(&st, &ctx, None, None).await?,
+    };
+    let mut here: HashMap<ExpenseKey, Vec<Uuid>> = HashMap::new();
+    for e in existing.into_iter().filter(|e| e.data.reversal.is_none()) {
+        here.entry(expense_key(&e.data)).or_default().push(e.id);
+    }
+    // A margin sale keeps its purchase: the backup's id → the purchase here (matched, or inserted below).
+    let mut source_ids = HashMap::new();
+    let (sources, rows) = (std::mem::take(&mut new_sources), std::mem::take(&mut new_expenses));
+    for (old_id, row) in sources.into_iter().zip(rows) {
+        if let Some(id) = here.get_mut(&expense_key(&row.0)).and_then(Vec::pop) {
             if let Some(old) = old_id {
                 source_ids.insert(old, id);
             }
             report.skipped += 1;
         } else {
             new_sources.push(old_id);
-            new_expenses.push((d, date, approval));
+            new_expenses.push(row);
         }
     }
 
@@ -1557,6 +1682,27 @@ pub(crate) async fn table_pdf(
 mod tests {
     use super::*;
 
+    #[test]
+    fn restored_receipts_allow_trailing_zeroes_but_not_fractional_fils() {
+        let valid = |amount: &str| {
+            let mut doc = InvoiceDoc::default();
+            doc.input.kind = "invoice".into();
+            doc.payments.push(invoices::Payment {
+                id: Uuid::now_v7(),
+                date: "2026-03-01".into(),
+                method: "54".into(),
+                amount: amount.parse().unwrap(),
+                online: true,
+                reference: Some("P-100".into()),
+                ..Default::default()
+            });
+            restored_payments(&doc, true, &[], None).is_ok()
+        };
+        assert!(valid("105.000"));
+        assert!(valid("105.0100"));
+        assert!(!valid("105.001"));
+    }
+
     /// A chargeback (`bank::match_chargeback`) reverses a Stripe receipt of the invoice, at most what it holds.
     #[test]
     fn a_card_chargeback_reverses_its_receipt() {
@@ -1664,7 +1810,7 @@ mod tests {
             row("GS-1", "2026-11-21", "Same number, another day", "5", "zero"),
             row("GS-1", "2026-11-20", "Shelving", "1000", "standard"),
         ];
-        let grouped = group_lines(rows);
+        let grouped: Vec<_> = group_lines(rows).into_iter().map(|(i, r)| (i, r.unwrap())).collect();
         // The copied row (4) stays a document of its own, for the duplicate rule to flag.
         assert_eq!(grouped.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 3, 4]);
         let lines = grouped[0].1["lines"].as_array().unwrap();
@@ -1690,7 +1836,7 @@ mod tests {
             })
         };
         let rows = group_lines(vec![line("Cans", "400", "900"), line("Bottles", "300", "400")]);
-        let mut d: ExpenseData = serde_json::from_value(rows[0].1.clone()).unwrap();
+        let mut d: ExpenseData = serde_json::from_value(rows[0].1.as_ref().unwrap().clone()).unwrap();
         d.normalize();
         assert_eq!(d.vat_base_aed(), rust_decimal::Decimal::from(1300));
         assert_eq!(d.gross(), rust_decimal::Decimal::from(700));
@@ -1703,18 +1849,18 @@ mod tests {
             "date": "2026-02-15", "supplier_name": "Supplier", "description": "Consulting",
             "net_amount": "100", "vat_amount": "0", "currency": "AED"
         });
-        assert!(expense_row(row.clone(), &closed).is_ok(), "a purchase wholly in the open period is accepted");
+        assert!(expense_row(row.clone(), &closed, false).is_ok(), "a purchase wholly in the open period is accepted");
         for fields in
             [json!({ "service_start": "2026-01-01", "service_end": "2026-01-31" }), json!({ "paid_at": "2026-01-31" })]
         {
             let mut input = row.clone();
             input.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
             assert!(
-                matches!(expense_row(input.clone(), &closed), Err(AppError::Validation(f))
+                matches!(expense_row(input.clone(), &closed, false), Err(AppError::Validation(f))
                     if f.iter().any(|(key, code)| key == "date" && *code == "period_locked")),
                 "the document date is open but its postings reach closed books: {input}"
             );
-            assert!(expense_row(input, &[]).is_ok(), "the same purchase is valid with the books open");
+            assert!(expense_row(input, &[], false).is_ok(), "the same purchase is valid with the books open");
         }
     }
 

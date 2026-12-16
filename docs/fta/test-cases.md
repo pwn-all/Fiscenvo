@@ -62,8 +62,10 @@ return. Q4 2026 of the evidence set: box 1b 6,500.00 / VAT 325.00; box 3 367.25 
 **Evidence.** `vat-return/2026Q4-approved.json` (boxes, data checks, checklist and approval),
 `vat-return/2026Q4-export.json` and `.csv`, `faf/100123456700003_FAF_2026-10-01_2026-12-31.csv` (every
 transaction with its tax code), `invoices/*.pdf`.
-**Screens.** 06, 09, 12, 13. **Tests.** `backend/tests/fta_faf.rs` (the same data, box by box),
-`backend/tests/phase2.rs`. **Manual.** [§4](../manual/en.md#4-sales), [§5](../manual/en.md#5-purchases),
+**Screens.** 06, 09, 12, 13. **Tests.** `backend/tests/fta_evidence.rs` asserts the boxes above on the
+evidence set. `backend/tests/fta_faf.rs` books a smaller set of the same kinds of transaction and checks it box
+by box and against an expected FAF (Q4 2026 there: box 1b 6,200.00 / 310.00, box 6 20,000.00 / 1,000.00, box 9
+2,900.00 / 145.00, box 10 20,367.25 / 1,018.36; boxes 3, 4 and 5 as above). Also `backend/tests/phase2.rs`. **Manual.** [§4](../manual/en.md#4-sales), [§5](../manual/en.md#5-purchases),
 [§6](../manual/en.md#6-vat-return-preparation-and-approval).
 
 ## Case 2: Encrypted VAT return file, automatically
@@ -300,7 +302,7 @@ as a record of attempts. The evidence generator makes those attempts through the
 | File | Checklist heading | What was attempted |
 | ---- | ----------------- | ------------------ |
 | `access-control.md` | System Access | A viewer recording an expense or exporting the FAF, an accountant approving a return, downloading a backup, reading the audit log or inviting a user, an account without a second factor, short, common and reused passwords: all refused |
-| `input-validation.md` | Data Capture | Non-numeric amounts, an impossible date, an invalid TRN, empty forms, issuing twice, a repeated purchase (same supplier and document number): refused. The repeated purchase is accepted only with an explicit confirmation |
+| `input-validation.md` | Data Capture | Non-numeric amounts, an impossible date, an invalid TRN, empty forms, issuing twice, a repeated purchase (same supplier, kind and document number): refused. The repeated purchase is accepted only with an explicit confirmation |
 | `period-lock.md` | Data Security Controls | Changing, moving, deleting and adding expenses, posting a journal, issuing an invoice, adding a fixed asset and running payroll in the filed Q3 2026, editing an issued invoice, reopening the filed return: all refused. The books closed up to 31 October 2026 (inside the open Q4): an expense and a journal refused, reopening refused to the admin and to the owner without a reason, then done by the owner with a reason |
 | `amendments/expense-history.json`, `amendments/journals.json` | Data Security Controls | An expense amended by the admin (who, when, before, after); a journal on the wrong account, reversed and posted again |
 | `backup/fiscenvo-backup.json`, `backup/restore-report.json` | Backup Controls | A full backup restored into a new company: 4 customers, 11 invoices and 12 expenses, all present after the restore |

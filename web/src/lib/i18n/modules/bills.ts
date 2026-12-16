@@ -1,6 +1,11 @@
 // Strings for purchase lines, bills and their payments, payment terms and employee benefits. `ar` must cover every
 // key of `en`.
 export const en = {
+	'io.field.credit_note': 'Document type or credit flag',
+	'io.field.debit_note': 'Supplier debit note',
+	'io.field.original_document': 'Original document',
+	'io.purchase': 'Purchase',
+	'v.inconsistent_header': 'The lines of this document have different header details',
 	'cat.employee_benefits': 'Employee benefits',
 	'cat.supplier_advance': 'Advance to a supplier',
 	'chk.employee_benefit_input_claimed': 'Input VAT claimed on employee benefits without an exception that allows it (Art. 53(1)(c))',
@@ -113,6 +118,11 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'io.field.credit_note': 'Document type or credit flag',
+	'io.field.debit_note': 'Supplier debit note',
+	'io.field.original_document': 'Original document',
+	'io.purchase': 'Purchase',
+	'v.inconsistent_header': 'The lines of this document have different header details',
 	'cat.employee_benefits': 'مزايا الموظفين',
 	'cat.supplier_advance': 'سلفة لمورد',
 	'chk.employee_benefit_input_claimed': 'ضريبة القيمة المضافة المدفوعة على مزايا الموظفين دون وجود استثناء يسمح بذلك (المادة 53(1)(ج))',

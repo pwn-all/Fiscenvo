@@ -654,6 +654,34 @@ fn s(input: &Value, key: &str) -> Option<String> {
     input[key].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string)
 }
 
+/// A tool may supply a grouped amount. Commas only separate whole thousands.
+pub(crate) fn payment_amount(raw: &str) -> Option<Decimal> {
+    let text = raw.trim();
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|c| c.is_ascii_digit() || c == b',')
+        || !fraction.bytes().all(|c| c.is_ascii_digit())
+        || text.ends_with('.')
+    {
+        return None;
+    }
+    if whole.contains(',') {
+        let mut groups = whole.split(',');
+        if !(1..=3).contains(&groups.next()?.len()) || groups.any(|g| g.len() != 3) {
+            return None;
+        }
+    }
+    Decimal::from_str_exact(&text.replace(',', "")).ok().filter(|n| n.normalize().scale() <= 2)
+}
+
+/// Only omission requests the default. A present null, empty string or invalid number is an error.
+fn tool_amount(input: &Value) -> AppResult<Option<Decimal>> {
+    input
+        .get("amount")
+        .map(|v| v.as_str().and_then(payment_amount).ok_or_else(|| AppError::field("amount", "invalid_decimal")))
+        .transpose()
+}
+
 pub fn failure(e: AppError) -> Value {
     match e {
         AppError::Validation(fields) => {
@@ -712,7 +740,12 @@ fn number_key(n: &str) -> Option<(String, u64)> {
 }
 
 /// `create_credit_note_draft`: the tool's answer, the action card's summary and the new draft's id.
-async fn credit_note_tool(st: &AppState, ctx: &CompanyCtx, input: &mut Value) -> AppResult<(Value, String, Uuid)> {
+async fn credit_note_tool(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    input: &mut Value,
+    creation: Option<&str>,
+) -> AppResult<(Value, String, Uuid)> {
     stringify_numbers(input);
     let inv = find_invoice(st, ctx, &s(input, "invoice").unwrap_or_default()).await?;
     let lines = match input["lines"].as_array().filter(|l| !l.is_empty()) {
@@ -723,7 +756,8 @@ async fn credit_note_tool(st: &AppState, ctx: &CompanyCtx, input: &mut Value) ->
         None => None,
     };
     let (cn, _) =
-        invoices::credit_note_draft(st, ctx, inv.id, lines, s(input, "reason_code"), s(input, "reason")).await?;
+        invoices::credit_note_draft(st, ctx, inv.id, lines, s(input, "reason_code"), s(input, "reason"), creation)
+            .await?;
     let t = cn.doc.totals();
     let currency = &cn.doc.input.currency;
     let summary = format!("Draft credit note for {}: {currency} {}", inv.number.unwrap_or_default(), t.tax_inclusive);
@@ -733,7 +767,13 @@ async fn credit_note_tool(st: &AppState, ctx: &CompanyCtx, input: &mut Value) ->
 }
 
 /// Runs `name` if it is one of the core tools.
-pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+pub(crate) async fn call(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    input: &Value,
+    creation: Option<&str>,
+) -> ToolResult {
     if !TOOLS.iter().any(|t| t.name == name) {
         return None;
     }
@@ -841,7 +881,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let mut invoice = invoice_draft(&input, vat, &today);
                 Box::pin(invoices::sales_fields(st, ctx, None, &mut invoice)).await?;
                 let self_billed = invoice.kind == "self_billed";
-                let (inv, customer) = Box::pin(invoices::insert_draft(st, ctx, invoice, true)).await?;
+                let (inv, customer) = Box::pin(invoices::insert_draft(st, ctx, invoice, true, creation)).await?;
                 Box::pin(crate::review::consider(st, ctx, "invoice", inv.id, Some("agent"))).await?;
                 let t = inv.doc.totals();
                 let what = if self_billed { "self-billed invoice from" } else { "invoice for" };
@@ -881,7 +921,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
                 let req = PaymentIn {
                     date: s(&input, "date").unwrap_or_else(|| today.clone()),
-                    amount: s(&input, "amount").and_then(|a| a.replace(',', "").parse().ok()).unwrap_or_default(),
+                    amount: tool_amount(&input)?.ok_or_else(|| AppError::field("amount", "required"))?,
                     method: s(&input, "method").unwrap_or_else(|| "30".into()),
                     reference: s(&input, "reference"),
                     ..Default::default()
@@ -914,7 +954,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     Some(key) => Some(find_invoice(st, ctx, &key).await?.id),
                     None => None,
                 };
-                let amount = s(&input, "amount").and_then(|a| a.replace(',', "").parse().ok());
+                let amount = tool_amount(&input)?;
                 let req = invoices::ApplyIn { invoice_id, amount, date: s(&input, "date") };
                 let saved = Box::pin(invoices::apply_credit(st, ctx, cn.id, req)).await?;
                 let number = saved.number.clone().unwrap_or_default();
@@ -934,7 +974,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "create_credit_note_draft" => {
                 // Boxed: inline, its locals would grow the future of every tool call (small test stacks overflow).
-                let (out, summary, id) = Box::pin(credit_note_tool(st, ctx, &mut input)).await?;
+                let (out, summary, id) = Box::pin(credit_note_tool(st, ctx, &mut input, creation)).await?;
                 Ok((out, action(true, summary, Some(format!("{base}/invoices/{id}")))))
             }
             "update_invoice_draft" => {
@@ -1070,12 +1110,12 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
     Some(result)
 }
 
-/// Runs one tool for the chat: the JSON for the model, an action card for a change, or — for a
-/// critical action that needs the user's confirmation — the prepared action instead of running it.
-/// Identical calls that keep failing: a model that repeats one is stopped instead of using up every step.
+/// One turn, including every provider round trip. A later turn can legitimately make
+/// another identical payment. Within a turn each write or confirmation happens once.
 #[derive(Default)]
 struct Repeats {
     failed: std::collections::HashMap<String, (u8, String)>,
+    writes: std::collections::HashMap<String, Value>,
 }
 
 impl Repeats {
@@ -1114,12 +1154,33 @@ async fn execute(
     autonomy: &str,
     repeats: &mut Repeats,
 ) -> (Value, Option<ChatAction>, Option<PendingAction>) {
-    let asked = input.clone();
-    let out = match plugins.iter().find(|p| p.name == name) {
+    let plugin = plugins.iter().find(|p| p.name == name);
+    // Plugins can perform writes without declaring which calls do so. Registered reads
+    // stay live so they can observe a change made earlier in this turn.
+    let write = plugin.is_some() || registry::find(name).is_some_and(|t| t.access >= Access::Write);
+    let mut asked = input.clone();
+    if matches!(name, "record_payment" | "apply_credit_note") {
+        stringify_numbers(&mut asked);
+        if let Ok(Some(amount)) = tool_amount(&asked) {
+            asked["amount"] = json!(amount.normalize().to_string());
+        }
+    }
+    asked.sort_all_objects();
+    let key = write.then(|| format!("{name} {asked}"));
+    if let Some(result) = key.as_ref().and_then(|k| repeats.writes.get(k)) {
+        return (result.clone(), None, None);
+    }
+    let out = match plugin {
         Some(tool) => (crate::plugins::run_ai_tool(st, ctx, tool, input).await, None, None),
         None => execute_once(st, ctx, name, input, autonomy).await,
     };
     repeats.note(name, &asked, &out.0);
+    if let Some(key) = key
+        && out.0.get("error").is_none()
+        && (plugin.is_some() || out.1.as_ref().is_some_and(|card| card.ok) || out.2.is_some())
+    {
+        repeats.writes.insert(key, out.0.clone());
+    }
     out
 }
 

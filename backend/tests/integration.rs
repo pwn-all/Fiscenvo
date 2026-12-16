@@ -181,7 +181,7 @@ async fn custom_fields_through_orders_deliveries_suppliers_files_and_people() {
     };
     let (mut ceo, base, _) = owner(&app, &inbox).await;
     let url = |p: &str| format!("{base}/{p}");
-    ceo.ok(
+    let saved = ceo.ok(
         "PUT",
         &url("custom-fields"),
         Some(json!({ "fields": [
@@ -198,7 +198,7 @@ async fn custom_fields_through_orders_deliveries_suppliers_files_and_people() {
         .call(
             "PUT",
             &url("custom-fields"),
-            Some(json!({ "fields": [{ "key": "x", "record": "supplier", "label": "X", "type": "text", "print": true }] })),
+            Some(json!({ "updated_at":saved["updated_at"], "fields": [{ "key": "x", "record": "supplier", "label": "X", "type": "text", "print": true }] })),
         )
         .await;
     assert_eq!(field_err(&r, "fields.0.print"), Some("not_supported".into()), "suppliers print nothing");

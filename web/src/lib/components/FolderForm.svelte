@@ -4,7 +4,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { fieldErrors, isAdmin, toastError } from '#lib/state.svelte.ts';
 	import { AREAS } from '#lib/access.ts';
-	import { tree, type Folder } from '#lib/files.ts';
+	import { folderOption, tree, type Folder } from '#lib/files.ts';
 	import type { Member } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
@@ -34,7 +34,7 @@
 		{ value: '', label: t('fl.top_level') },
 		...tree(folders)
 			.filter((f) => f.can_write && !isInside(f.id))
-			.map((f) => ({ value: f.id, label: `${'\u00a0\u00a0'.repeat(f.depth)}${f.name}` }))
+			.map((f) => folderOption(f, t('fl.managed')))
 	]);
 	function isInside(id: string): boolean {
 		if (!start) return false;
@@ -47,7 +47,10 @@
 	const areaOptions = [{ value: '', label: t('fl.access_all') }, ...AREAS.filter((a) => a !== 'files').map((a) => ({ value: a, label: t('fl.access_area', { area: tc('acc.area', a) }) }))];
 	const presets = ['', '5', '7', '10', '15'];
 	const retentionOptions = $derived([
-		...presets.map((v) => ({ value: v, label: tc('fl.retention', v || 'none') })),
+		...presets.filter((v) => v || !start?.managed_archive || start.parent_id).map((v) => ({
+			value: v,
+			label: !v && start?.managed_archive ? t('fl.managed_inherit') : tc('fl.retention', v || 'none')
+		})),
 		...(retention && !presets.includes(retention) ? [{ value: retention, label: t('fl.retention_n', { n: retention }) }] : [])
 	]);
 	const people = $derived(members.filter((m) => m.role !== 'cashier' && m.role !== 'employee'));
@@ -74,9 +77,14 @@
 </script>
 
 <form class="stack" onsubmit={save}>
-	<Field id="folder-name" label={t('fl.folder_name')} bind:value={name} maxlength={100} error={errors.name} />
-	<Field id="folder-parent" label={t('fl.parent')} bind:value={parentId} options={places} error={errors.parent_id} />
-	{#if isAdmin()}
+	{#if start?.managed_archive}
+		<p class="strong"><bdi>{start.path}</bdi></p>
+		<p class="small muted"><bdi>{t('fl.managed_hint')}</bdi></p>
+	{:else}
+		<Field id="folder-name" label={t('fl.folder_name')} bind:value={name} maxlength={100} error={errors.name} />
+		<Field id="folder-parent" label={t('fl.parent')} bind:value={parentId} options={places} error={errors.parent_id} />
+	{/if}
+	{#if isAdmin() && !start?.managed_archive}
 		<Picker id="folder-area" label={t('fl.access')} bind:value={area} options={areaOptions} hint={t('fl.access_hint')} />
 		<fieldset class="stack tight">
 			<legend class="strong small">{t('fl.members')}</legend>
@@ -88,6 +96,8 @@
 			<p class="small muted">{t('fl.members_hint')}</p>
 			{#if errors.members}<p class="err small" role="alert">{t('v.not_found')}</p>{/if}
 		</fieldset>
+	{/if}
+	{#if isAdmin()}
 		<Picker id="folder-retention" label={t('fl.retention')} bind:value={retention} options={retentionOptions} hint={t('fl.retention_hint')} error={errors.retention_years} />
 	{:else}
 		<p class="small muted">{t('fl.admin_only')}</p>

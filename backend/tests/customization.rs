@@ -161,10 +161,10 @@ async fn custom_fields_on_every_record() {
     assert_eq!(field_err(&r, "fields.2.print").as_deref(), Some("not_supported"));
     assert_eq!(field_err(&r, "fields.3.link").as_deref(), Some("invalid"));
     assert_eq!(field_err(&r, "fields.4.record").as_deref(), Some("invalid"));
-    ceo.ok("PUT", &url("custom-fields"), Some(defs.clone())).await;
+    let saved = ceo.ok("PUT", &url("custom-fields"), Some(defs.clone())).await;
     // Every member's forms read them; a saved field keeps its type.
     assert_eq!(acct.ok("GET", &url("custom-fields"), None).await["fields"].as_array().unwrap().len(), 12);
-    let mut retyped = defs.clone();
+    let mut retyped = saved;
     retyped["fields"][0]["type"] = json!("text");
     let r = ceo.call("PUT", &url("custom-fields"), Some(retyped)).await;
     assert_eq!(field_err(&r, "fields.0.type").as_deref(), Some("locked"));
@@ -575,7 +575,8 @@ async fn automation_rules() {
     // --- A time-based rule: overdue invoices, once each --------------------------------------------------------
     let overdue = json!({ "name": "Overdue", "object": "invoice", "event": "overdue", "days": 5,
                           "actions": [{ "kind": "notify", "members": [me], "text": "{number} is {days_overdue} days late" }] });
-    let rule_d = ceo.ok("POST", &url("automation-rules"), Some(overdue)).await["id"].as_str().unwrap().to_string();
+    let rule_d =
+        ceo.ok("POST", &url("automation-rules"), Some(overdue.clone())).await["id"].as_str().unwrap().to_string();
     let mut late = invoice(&cust, None, json!({}));
     late["issue_date"] = json!("2026-01-01");
     late["due_date"] = json!("2026-01-10");
@@ -604,6 +605,25 @@ async fn automation_rules() {
     assert_eq!(ceo.call("DELETE", &url(&format!("automation-rules/{rule_b}")), None).await.0, StatusCode::NO_CONTENT);
     // Its deliveries to the closed port would come due again while `tests/webhooks.rs` counts what is sent.
     assert_eq!(ceo.call("DELETE", &url(&format!("webhooks/{hook}")), None).await.0, StatusCode::NO_CONTENT);
+
+    // The same record can be visited by the daily schedule and need a later overdue notice.
+    let daily = json!({"name":"Daily", "object":"invoice", "event":"daily",
+        "actions":[{"kind":"notify","members":[me],"text":"Check {number}"}]});
+    let changed = ceo.ok("POST", &url("automation-rules"), Some(daily)).await["id"].as_str().unwrap().to_string();
+    automation(&mut ceo, &base).await;
+    let edited = ceo.ok("PUT", &url(&format!("automation-rules/{changed}")), Some(overdue)).await;
+    let next = edited["next_run"].clone();
+    sqlx::query("UPDATE automation_rules SET next_run = current_date - 1 WHERE id=$1::uuid")
+        .bind(&changed)
+        .execute(&db)
+        .await
+        .unwrap();
+    automation(&mut ceo, &base).await;
+    let history = runs(&mut ceo, &base, &changed).await;
+    let triggers: Vec<_> =
+        history.iter().filter(|r| r["record_id"] == inv).map(|r| r["trigger"].as_str().unwrap()).collect();
+    assert_eq!(triggers, ["overdue", "daily"]);
+    assert_eq!(next, fiscenvo::invoices::today().to_string());
 }
 
 /// Rules act with the saver's access to everything they read and change (a deal's stage, stock levels, a
@@ -620,7 +640,7 @@ async fn automation_rule_integrity() {
     let (_, acct_id) = member(&app, &mut ceo, &base, &inbox, "accountant").await;
     let url = |p: &str| format!("{base}/{p}");
     let fields = json!([{ "key": "tags", "record": "customer", "label": "Tags", "type": "multi_choice", "options": ["VIP", "Export"] }]);
-    ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields }))).await;
+    let saved = ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields }))).await;
     let budget = format!("automation-runs:{cid}");
     let reset = || async {
         sqlx::query("DELETE FROM rate_limits WHERE key = $1").bind(&budget).execute(&db).await.unwrap();
@@ -739,7 +759,7 @@ async fn automation_rule_integrity() {
         { "key": "po_ref", "record": "sales", "label": "PO reference", "type": "text", "required": true, "print": true },
         { "key": "note", "record": "sales", "label": "Note", "type": "text" }
     ]);
-    ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields }))).await;
+    ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields, "updated_at":saved["updated_at"] }))).await;
     let set = ceo
         .ok(
             "PUT",

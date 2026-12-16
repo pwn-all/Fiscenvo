@@ -342,8 +342,12 @@
 				{#each tree(folders) as f (f.id)}
 					<button type="button" class="folder" style:padding-inline-start="{14 + f.depth * 18}px" aria-current={at === f.id && !searching ? 'true' : undefined} onclick={() => open(f.id)}>
 						<Icon name="folder" size={18} /><span class="grow ellipsis">{f.name}</span>
-						{#if f.area || f.members.length}<span title={t('fl.restricted')}><Icon name="lock" size={14} /></span>{/if}
-						{#if f.retention_years}<span title={t('fl.kept_years', { n: f.retention_years })}><Icon name="clock" size={14} /></span>{/if}
+						{#if f.managed_archive && !f.parent_id}
+							<span class="badge info"><bdi>{t('fl.managed')}</bdi></span>
+						{:else}
+							{#if f.area || f.members.length}<span title={t('fl.restricted')}><Icon name="lock" size={14} /></span>{/if}
+							{#if f.retention_years}<span title={t('fl.kept_years', { n: f.retention_years })}><Icon name="clock" size={14} /></span>{/if}
+						{/if}
 					</button>
 				{/each}
 				<hr class="divider" />
@@ -415,11 +419,12 @@
 							{#if here}
 								<div class="row">
 									{#if here.area || here.members.length}<span class="badge"><Icon name="lock" size={12} />{t('fl.restricted')}</span>{/if}
+									{#if here.managed_archive}<span class="badge info"><bdi>{t('fl.managed')}</bdi></span>{/if}
 									{#if here.keep_years}<span class="badge info"><Icon name="clock" size={12} />{t('fl.kept_years', { n: here.keep_years })}</span>{/if}
 									{#if here.can_write && canWrite('files')}
 										<button class="btn sm ghost" onclick={() => (shareOpen = true)}><Icon name="link" size={16} /><span class="txt">{t('fl.share_folder')}</span></button>
 										<button class="btn sm ghost icon" aria-label={t('fl.edit_folder')} onclick={() => editFolder(here!)}><Icon name="settings" size={16} /></button>
-										<button class="btn sm ghost icon" aria-label={t('fl.delete_folder')} onclick={() => deleteFolder(here!)}><Icon name="trash" size={16} /></button>
+										{#if !here.managed_archive}<button class="btn sm ghost icon" aria-label={t('fl.delete_folder')} onclick={() => deleteFolder(here!)}><Icon name="trash" size={16} /></button>{/if}
 									{/if}
 								</div>
 							{/if}
@@ -489,6 +494,7 @@
 													<span class="strong ellipsis">{c.name}</span>
 													<span class="row badges">
 														{#if c.area || c.members.length}<span class="badge"><Icon name="lock" size={12} />{t('fl.restricted')}</span>{/if}
+														{#if c.managed_archive}<span class="badge info"><bdi>{t('fl.managed')}</bdi></span>{/if}
 														{#if c.keep_years}<span class="badge info">{t('fl.kept_years', { n: c.keep_years })}</span>{/if}
 													</span>
 												</span>
@@ -645,6 +651,7 @@
 <style>
 	.layout {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: var(--s2);
 		align-items: start;
 	}

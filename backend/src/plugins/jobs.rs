@@ -382,12 +382,18 @@ fn event_permission(kind: &str) -> &'static str {
     }
 }
 
-/// Queues `kind` for the company's plugins that listen to it (called by `webhooks::emit`). Best effort.
-pub async fn enqueue_event(st: &AppState, company: Uuid, kind: &str, data: &Value) {
+/// Queues `kind` for the company's plugins that listen to it.
+pub(crate) async fn enqueue_event(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    company: Uuid,
+    kind: &str,
+    data: &Value,
+) -> AppResult<()> {
     if st.cfg.plugins.key.is_none() || st.cfg.plugins.policy == super::Policy::Off {
-        return;
+        return Ok(());
     }
-    let res = sqlx::query(
+    sqlx::query(
         "INSERT INTO plugin_jobs (id, install_id, company_id, kind, name, data) \
          SELECT gen_random_uuid(), i.id, i.company_id, 'event', $2, $3::jsonb FROM plugin_installs i \
          WHERE i.company_id = $1 AND i.enabled AND $2 = ANY(i.events) AND 'events.receive' = ANY(i.granted) \
@@ -397,11 +403,9 @@ pub async fn enqueue_event(st: &AppState, company: Uuid, kind: &str, data: &Valu
     .bind(kind)
     .bind(data.to_string())
     .bind(event_permission(kind))
-    .execute(&st.db)
-    .await;
-    if let Err(e) = res {
-        tracing::warn!("plugin event {kind} not queued: {e}");
-    }
+    .execute(tx)
+    .await?;
+    Ok(())
 }
 
 /// The admin-visible addresses of an install's webhooks.
@@ -482,11 +486,76 @@ pub async fn receive(
 // Running jobs
 // ---------------------------------------------------------------------------
 
+/// Lock in the same order as a permissions or package change. Use the current manifest in case
+/// the schedule was removed or its interval changed while the previous job ran.
+async fn ensure_schedules(st: &AppState, install: Uuid, completed: Option<(Uuid, i32, Option<&str>)>) -> AppResult<()> {
+    let mut tx = st.db.begin().await?;
+    let current: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT company_id, package_hash FROM plugin_installs \
+         WHERE id = $1 AND 'jobs.background' = ANY(granted) FOR UPDATE",
+    )
+    .bind(install)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((id, attempts, error)) = completed {
+        let changed = sqlx::query(
+            "UPDATE plugin_jobs SET state = 'done', lease_until = NULL, last_error = $2 \
+             WHERE id = $1 AND state = 'running' AND attempts = $3",
+        )
+        .bind(id)
+        .bind(error)
+        .bind(attempts)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Ok(());
+        }
+    }
+    // Read the package after taking the lock. A concurrent upgrade can have just installed it.
+    if let Some((company, hash)) = current
+        && let Some(bytes) = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT manifest FROM plugin_packages WHERE hash = $1 \
+             AND EXISTS (SELECT 1 FROM plugin_grants WHERE install_id = $2)",
+        )
+        .bind(hash)
+        .bind(install)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        let m: Manifest =
+            serde_json::from_slice(&bytes).map_err(|e| AppError::internal(format!("stored plugin manifest: {e}")))?;
+        // The partial unique index keeps the existing due time of every other schedule.
+        for s in &m.schedules {
+            schedule(&mut tx, install, company, &s.id, s.every_minutes).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Recover gaps left by older workers, including on installations with no unfinished job left.
+async fn repair_schedules(st: &AppState, company: Option<Uuid>) -> AppResult<()> {
+    let installs: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM plugin_installs WHERE ($1::uuid IS NULL OR company_id = $1) \
+         AND 'jobs.background' = ANY(granted)",
+    )
+    .bind(company)
+    .fetch_all(&st.db)
+    .await?;
+    for install in installs {
+        ensure_schedules(st, install, None).await?;
+    }
+    Ok(())
+}
+
 /// Runs due jobs (of one company, or all; at most 20 claimed a round); returns how many ran, not those
 /// deferred behind a busy install. Safe on every instance at once.
 pub async fn run_due(st: &AppState, company: Option<Uuid>) -> AppResult<usize> {
     if st.cfg.plugins.key.is_none() {
         return Ok(0);
+    }
+    if company.is_some() {
+        repair_schedules(st, company).await?;
     }
     let mut ran = 0;
     for _ in 0..20 {
@@ -514,8 +583,10 @@ pub async fn run_due(st: &AppState, company: Option<Uuid>) -> AppResult<usize> {
 async fn run_one(st: &AppState, r: &sqlx::postgres::PgRow) -> AppResult<bool> {
     let (id, install, company): (Uuid, Uuid, Uuid) = (r.get("id"), r.get("install_id"), r.get("company_id"));
     let (kind, name, attempts): (String, String, i32) = (r.get("kind"), r.get("name"), r.get("attempts"));
-    let Ok(i) = super::load(st, company, install).await else {
-        return finish(st, id, attempts, Err("uninstalled".into())).await.map(|_| true);
+    let i = match super::load(st, company, install).await {
+        Ok(i) => i,
+        Err(AppError::Api { code: "not_found", .. }) => return Ok(true), // jobs cascade on uninstall
+        Err(e) => return Err(e), // the next worker can reclaim it when the lease expires
     };
     let (export, perm) = match kind.as_str() {
         "event" => ("on_event", "events.receive"),
@@ -541,9 +612,10 @@ async fn run_one(st: &AppState, r: &sqlx::postgres::PgRow) -> AppResult<bool> {
         // Another run of the plugin is going on: this one waits its turn, without using up an attempt.
         sqlx::query(
             "UPDATE plugin_jobs SET state = 'pending', lease_until = NULL, attempts = attempts - 1, \
-                    run_at = now() + interval '30 seconds' WHERE id = $1",
+                    run_at = now() + interval '30 seconds' WHERE id = $1 AND state = 'running' AND attempts = $2",
         )
         .bind(id)
+        .bind(attempts)
         .execute(&st.db)
         .await?;
         return Ok(false);
@@ -568,16 +640,8 @@ async fn run_one(st: &AppState, r: &sqlx::postgres::PgRow) -> AppResult<bool> {
                           "outcome": outcome.as_ref().err().map_or("ok", String::as_str) });
     audit(&st.db, Some(company), None, "plugin.job", details, "").await;
     if kind == "schedule" {
-        if let Some(s) = i.manifest.schedules.iter().find(|s| s.id == name).filter(|_| i.has("jobs.background")) {
-            // Done or not, the next run comes one interval later (no retries piling up).
-            sqlx::query("UPDATE plugin_jobs SET state = 'done', lease_until = NULL, last_error = $2 WHERE id = $1")
-                .bind(id)
-                .bind(outcome.as_ref().err())
-                .execute(&st.db)
-                .await?;
-            let mut conn = st.db.acquire().await?;
-            return schedule(&mut conn, install, company, &s.id, s.every_minutes).await.map(|_| true);
-        }
+        ensure_schedules(st, install, Some((id, attempts, outcome.as_ref().err().map(String::as_str)))).await?;
+        return Ok(true);
     }
     finish(st, id, attempts, outcome).await.map(|_| true)
 }
@@ -593,12 +657,13 @@ async fn finish(st: &AppState, id: Uuid, attempts: i32, outcome: Result<(), Stri
     sqlx::query(
         "UPDATE plugin_jobs SET state = $2, last_error = $3, lease_until = NULL, \
                 payload = CASE WHEN $2 = 'pending' THEN payload ELSE NULL END, \
-                run_at = now() + make_interval(mins => $4) WHERE id = $1",
+                run_at = now() + make_interval(mins => $4) WHERE id = $1 AND state = 'running' AND attempts = $5",
     )
     .bind(id)
     .bind(state)
     .bind(outcome.err())
     .bind(attempts * attempts * 5)
+    .bind(attempts)
     .execute(&st.db)
     .await?;
     Ok(())
@@ -612,6 +677,11 @@ pub async fn worker(st: AppState) {
             tracing::warn!("plugin jobs failed: {e:?}");
         }
         if round % 17_280 == 0 {
+            if st.cfg.plugins.key.is_some()
+                && let Err(e) = repair_schedules(&st, None).await
+            {
+                tracing::warn!("plugin schedules: {e:?}");
+            }
             let _ = sqlx::query(
                 "DELETE FROM plugin_jobs WHERE state IN ('done', 'failed') AND created_at < now() - interval '7 days'",
             )

@@ -857,6 +857,46 @@ fn source_error(message: &str) -> AppError {
     AppError::new(StatusCode::BAD_GATEWAY, "source_error", message.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum NextPage {
+    Last,
+    Required,
+    Probe,
+}
+
+fn next_page(more: Option<bool>, count: usize, page_size: usize) -> NextPage {
+    match more {
+        Some(true) => NextPage::Required,
+        None if count >= page_size => NextPage::Probe,
+        _ => NextPage::Last,
+    }
+}
+
+/// Never return a partial list. A full final page may be the exact limit, so
+/// allow one empty probe when the source has no explicit last-page marker.
+async fn collect_pages<F>(limit: usize, mut fetch: impl FnMut(usize) -> F + Send) -> AppResult<Vec<Value>>
+where
+    F: Future<Output = AppResult<(Vec<Value>, NextPage)>> + Send,
+{
+    let mut out = Vec::new();
+    let mut previous = NextPage::Probe;
+    for page in 1..=limit + 1 {
+        let (rows, more) = fetch(page).await?;
+        if (page > limit && !rows.is_empty())
+            || (page == limit && more == NextPage::Required)
+            || (rows.is_empty() && (previous == NextPage::Required || more != NextPage::Last))
+        {
+            return Err(source_error("The source list is incomplete or exceeds the page limit. Nothing was imported."));
+        }
+        out.extend(rows);
+        previous = more;
+        if more == NextPage::Last {
+            return Ok(out);
+        }
+    }
+    Err(source_error("The source list has no last page. Nothing was imported."))
+}
+
 fn auth_headers(m: &Move) -> Vec<(&'static str, String)> {
     let token = m.data.access_token.clone().unwrap_or_default();
     let mut h = vec![("Accept", "application/json".to_string())];
@@ -940,16 +980,26 @@ async fn zoho(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
     let org_id = text(&org["organization_id"]);
     let mut b = Bundle { organisation: text(&org["name"]), ..Default::default() };
     let pages = async |path: &str, key: &str, extra: &str| -> AppResult<Vec<Value>> {
-        let mut out = Vec::new();
-        for page in 1..=200 {
+        collect_pages(200, async |page| {
             let v = get_json(st, &format!("{api}/{path}?organization_id={org_id}&page={page}&per_page=200{extra}"), &h)
                 .await?;
-            out.extend(v[key].as_array().cloned().unwrap_or_default());
-            if v["page_context"]["has_more_page"] != true {
-                break;
-            }
-        }
-        Ok(out)
+            let rows = v[key].as_array().ok_or_else(|| source_error("Zoho returned an incomplete list"))?;
+            let context = match &v["page_context"] {
+                Value::Array(a) if a.len() == 1 => &a[0],
+                Value::Array(a) if a.is_empty() => &Value::Null,
+                o @ (Value::Object(_) | Value::Null) => o,
+                _ => return Err(source_error("Zoho returned invalid pagination details")),
+            };
+            let more = match context.get("has_more_page") {
+                Some(Value::Bool(more)) => Some(*more),
+                None => None,
+                _ => return Err(source_error("Zoho returned an invalid last-page marker")),
+            };
+            let size =
+                context["per_page"].as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(200);
+            Ok((rows.clone(), next_page(more, rows.len(), size)))
+        })
+        .await
     };
     for a in pages("chartofaccounts", "chartofaccounts", "").await? {
         let hint = text(&a["account_type"]);
@@ -1038,7 +1088,7 @@ async fn zoho(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                 status,
                 ..Default::default()
             };
-            if open_at(&doc, cutover) {
+            if open_at(&m.source, &doc, cutover) {
                 // Lines only for documents that come over live (the archive keeps the header).
                 let detail = get_json(st, &format!("{api}/{path}/{}?organization_id={org_id}", doc.id), &h).await?;
                 let one = detail
@@ -1138,15 +1188,20 @@ fn xero_date(v: &Value) -> Option<Date> {
     v::parse_date(&s.chars().take(10).collect::<String>())
 }
 
-/// Open at the cut-over: dated on or before it, still due, not void or draft.
-fn open_at(d: &SrcDoc, cutover: Date) -> bool {
-    counted(d, cutover) && d.balance > Decimal::ZERO
+/// Open at the cut-over: posted by that day and still due.
+fn open_at(source: &str, d: &SrcDoc, cutover: Date) -> bool {
+    counted(source, d, cutover) && d.balance > Decimal::ZERO
 }
 
-fn counted(d: &SrcDoc, cutover: Date) -> bool {
-    let status = d.status.to_lowercase();
-    v::parse_date(&d.date).is_some_and(|x| x <= cutover)
-        && !["void", "voided", "draft", "deleted"].contains(&status.as_str())
+fn counted(source: &str, d: &SrcDoc, cutover: Date) -> bool {
+    let status = d.status.trim().to_ascii_lowercase();
+    // SUBMITTED still awaits approval in Xero. Check at planning time too for
+    // moves fetched before approval rules changed.
+    let posted = match source {
+        "xero" => matches!(status.as_str(), "authorised" | "paid"),
+        _ => !matches!(status.as_str(), "void" | "voided" | "draft" | "deleted"),
+    };
+    posted && v::parse_date(&d.date).is_some_and(|x| x <= cutover)
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,21 +1216,22 @@ async fn qbo(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
     let api = format!("{}/v3/company/{realm}", cfg.url("qbo-api", host));
     let h = auth_headers(m);
     let query = async |entity: &str, filter: &str| -> AppResult<Vec<Value>> {
-        let mut out = Vec::new();
-        let mut start = 1;
         // Bounded like the other sources (200,000 rows of one kind).
-        for _ in 0..200 {
+        collect_pages(200, async |number| {
+            let start = 1 + (number - 1) * 1000;
             let q = format!("SELECT * FROM {entity}{filter} STARTPOSITION {start} MAXRESULTS 1000");
             let v = get_json(st, &format!("{api}/query?query={}&minorversion=75", url_encode(&q)), &h).await?;
-            let page = v["QueryResponse"][entity].as_array().cloned().unwrap_or_default();
-            let n = page.len();
-            out.extend(page);
-            if n < 1000 {
-                break;
-            }
-            start += 1000;
-        }
-        Ok(out)
+            let response =
+                v["QueryResponse"].as_object().ok_or_else(|| source_error("QuickBooks returned an incomplete list"))?;
+            let rows = match response.get(entity) {
+                Some(Value::Array(rows)) => rows.clone(),
+                None => Vec::new(), // An empty QueryResponse ends a query.
+                _ => return Err(source_error("QuickBooks returned invalid query results")),
+            };
+            let more = next_page(None, rows.len(), 1000);
+            Ok((rows, more))
+        })
+        .await
     };
     let info = get_json(st, &format!("{api}/companyinfo/{realm}?minorversion=75"), &h).await.unwrap_or_default();
     let mut b = Bundle { organisation: text(&info["CompanyInfo"]["CompanyName"]), ..Default::default() };
@@ -1319,17 +1375,14 @@ async fn xero(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
     let api = cfg.url("xero-api", "https://api.xero.com/api.xro/2.0");
     let h = auth_headers(m);
     let paged = async |path: &str, key: &str, filter: &str| -> AppResult<Vec<Value>> {
-        let mut out = Vec::new();
-        for page in 1..=500 {
+        collect_pages(500, async |page| {
             let v = get_json(st, &format!("{api}/{path}?page={page}{filter}"), &h).await?;
-            let rows = v[key].as_array().cloned().unwrap_or_default();
-            let n = rows.len();
-            out.extend(rows);
-            if n < 100 {
-                break;
-            }
-        }
-        Ok(out)
+            let rows = v[key].as_array().ok_or_else(|| source_error("Xero returned an incomplete list"))?;
+            let count = v["pagination"]["pageCount"].as_u64().or_else(|| v["Pagination"]["pageCount"].as_u64());
+            let more = next_page(count.map(|last| (page as u64) < last), rows.len(), 100);
+            Ok((rows.clone(), more))
+        })
+        .await
     };
     let org = get_json(st, &format!("{api}/Organisation"), &h).await.unwrap_or_default();
     let mut b = Bundle { organisation: text(&org["Organisations"][0]["Name"]), ..Default::default() };
@@ -1417,7 +1470,7 @@ async fn xero(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                 kind: kind.into(),
                 number: opt_text(&x[number_key]).unwrap_or_else(|| opt_text(&x["Reference"]).unwrap_or_default()),
                 date: text(&x["DateString"]).chars().take(10).collect(),
-                due_date: opt_text(&x["DueDateString"]).map(|s| s.chars().take(10).collect()),
+                due_date: xero_date(&x["DueDateString"]).or_else(|| xero_date(&x["DueDate"])).map(|d| d.to_string()),
                 contact: text(&x["Contact"]["ContactID"]),
                 contact_name: text(&x["Contact"]["Name"]),
                 currency: opt_text(&x["CurrencyCode"]).unwrap_or_else(|| "AED".into()),
@@ -1616,7 +1669,7 @@ pub mod tally {
         let mut settled: HashMap<(String, String), Decimal> = HashMap::new();
         let mut docs = Vec::new();
         for vch in all.iter().filter(|n| n.has_tag_name("VOUCHER")) {
-            if child(*vch, "ISCANCELLED").eq_ignore_ascii_case("yes") {
+            if ["ISCANCELLED", "ISOPTIONAL"].iter().any(|tag| child(*vch, tag).eq_ignore_ascii_case("yes")) {
                 continue;
             }
             let raw_date = child(*vch, "DATE");
@@ -1659,8 +1712,8 @@ pub mod tally {
             };
             let is_tax =
                 |e: &roxmltree::Node| ledger_kind.get(&child(*e, "LEDGERNAME")).is_some_and(|k| k.1 == "vat tax");
-            let party_entry = lines.iter().find(|e| child(**e, "LEDGERNAME") == party);
-            let total = party_entry.map(|e| num(&child(*e, "AMOUNT")).abs()).unwrap_or_default();
+            let party_entries = lines.iter().filter(|e| child(**e, "LEDGERNAME") == party);
+            let total = party_entries.clone().map(|e| num(&child(*e, "AMOUNT"))).sum::<Decimal>().abs();
             let tax: Decimal = lines.iter().filter(|e| is_tax(e)).map(|e| num(&child(*e, "AMOUNT")).abs()).sum();
             let rate = if total > tax && !tax.is_zero() {
                 (tax * Decimal::from(100)).checked_div(total - tax).unwrap_or_default().round_dp(0)
@@ -1668,13 +1721,11 @@ pub mod tally {
                 Decimal::ZERO
             };
             let label = if rate.is_zero() { "No VAT".to_string() } else { format!("VAT {rate}%") };
-            let reference = party_entry
-                .and_then(|e| {
-                    entries(*e, &["BILLALLOCATIONS.LIST"])
-                        .into_iter()
-                        .find(|a| child(*a, "BILLTYPE").eq_ignore_ascii_case("new ref"))
-                })
-                .map(|a| child(a, "NAME"));
+            let references: Vec<_> = party_entries
+                .flat_map(|e| entries(*e, &["BILLALLOCATIONS.LIST"]))
+                .filter(|a| child(*a, "BILLTYPE").eq_ignore_ascii_case("new ref"))
+                .map(|a| (child(a, "NAME"), child(a, "AMOUNT")))
+                .collect();
             let mut doc = SrcDoc {
                 id: format!("{}:{}", vtype, child(*vch, "VOUCHERNUMBER")),
                 kind: kind.into(),
@@ -1712,16 +1763,28 @@ pub mod tally {
                     });
                 }
             }
-            docs.push((doc, reference));
+            docs.push((doc, references));
         }
-        let billwise = docs.iter().any(|(_, r)| r.is_some());
+        let billwise = docs.iter().any(|(_, r)| !r.is_empty());
         if !billwise && !docs.is_empty() {
             b.problems.push("tally_no_billwise".into());
         }
-        for (mut doc, reference) in docs {
-            let paid = reference.map(|r| settled.get(&(doc.contact.clone(), r)).copied().unwrap_or_default());
-            // Without bill-wise details nothing says what is still due: treat it as settled.
-            doc.balance = paid.map_or(Decimal::ZERO, |p| (doc.total - p).max(Decimal::ZERO));
+        for (mut doc, references) in docs {
+            // A voucher can split its amount across several payment commitments. An
+            // excess on one reference cannot settle a different one. Consume each
+            // settlement only once, even when a reference occurs on several lines.
+            if v::parse_date(&doc.date).is_some_and(|date| date <= cutover) {
+                let single = references.len() == 1;
+                for (reference, raw) in references {
+                    // Older exports can omit the amount for a single reference.
+                    let amount = if single && raw.is_empty() { doc.total } else { num(&raw).abs() };
+                    let paid = settled.entry((doc.contact.clone(), reference)).or_default();
+                    let used = amount.min(*paid);
+                    *paid -= used;
+                    doc.balance += amount - used;
+                }
+                doc.balance = doc.balance.min(doc.total);
+            }
             b.documents.push(doc);
         }
         // Parties roll into the receivables and payables control accounts.
@@ -2015,7 +2078,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         chart.push(ledger::Account::new(CLEARING.into(), clearing.name.clone(), clearing.kind, true, None));
         new_accounts.push(clearing);
     }
-    let open_documents = b.documents.iter().any(|d| open_at(d, cutover));
+    let open_documents = b.documents.iter().any(|d| open_at(source, d, cutover));
     let no_balances =
         b.problems.iter().any(|p| p == "trial_balance_unavailable") || (lines.is_empty() && open_documents);
     if no_balances && !done.contains_key(&opening_key) {
@@ -2025,7 +2088,10 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             "the opening trial balance could not be read: retry, or pick a cut-over the source can report".into(),
         );
     }
-    if done.contains_key(&opening_key) {
+    let new_journal = !lines.is_empty() && !done.contains_key(&opening_key);
+    if let Some(reason) = crate::opening::cutover_conflict(&st.db, ctx, cutover, new_journal).await? {
+        blocking.push(reason);
+    } else if done.contains_key(&opening_key) {
         already += 1;
     } else if !lines.is_empty() {
         // A journal holds at most 100 lines: larger trial balances go in parts through a clearing
@@ -2077,7 +2143,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
     let used_contacts: HashSet<&str> = b
         .documents
         .iter()
-        .filter(|d| ["invoice", "credit_note"].contains(&d.kind.as_str()) && open_at(d, cutover))
+        .filter(|d| ["invoice", "credit_note"].contains(&d.kind.as_str()) && open_at(source, d, cutover))
         .map(|d| d.contact.as_str())
         .collect();
     for c in b.contacts.iter().filter(|c| c.customer || used_contacts.contains(c.id.as_str())) {
@@ -2172,13 +2238,13 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             after += 1;
             continue;
         }
-        if !counted(d, cutover) {
+        if !counted(source, d, cutover) {
             skipped += 1;
             continue;
         }
         let fx = if d.currency == "AED" { Decimal::ONE } else { d.rate.unwrap_or(Decimal::ONE) };
         // The checks compare the source with itself, so documents brought over on an earlier pass count too.
-        if open_at(d, cutover) {
+        if open_at(source, d, cutover) {
             let amount = (d.balance * fx).round_dp(2);
             match d.kind.as_str() {
                 "invoice" => ar_docs += amount,
@@ -2187,7 +2253,10 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 _ => ap_docs -= amount,
             }
         }
-        let key = (if open_at(d, cutover) { d.kind.clone() } else { "archive".into() }, format!("{}:{}", d.kind, d.id));
+        let key = (
+            if open_at(source, d, cutover) { d.kind.clone() } else { "archive".into() },
+            format!("{}:{}", d.kind, d.id),
+        );
         if done.contains_key(&key) {
             already += 1;
             continue;
@@ -2195,7 +2264,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         for l in &d.lines {
             taxes_seen.entry(l.tax.clone()).or_insert(l.rate);
         }
-        if !open_at(d, cutover) {
+        if !open_at(source, d, cutover) {
             let id = Uuid::now_v7();
             let data = json!({
                 "source": source, "kind": d.kind, "number": d.number, "date": d.date, "due_date": d.due_date,
@@ -2225,21 +2294,37 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             let mut lines: Vec<Line> = d
                 .lines
                 .iter()
-                .map(|l| Line {
-                    description: Some(l.description.trim())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Item")
-                        .chars()
-                        .take(1000)
-                        .collect(),
-                    item_type: "S".into(),
-                    quantity: if l.quantity.is_zero() { Decimal::ONE } else { l.quantity.abs() },
-                    unit_code: "C62".into(),
-                    unit_price: l.price.abs().round_dp(4),
-                    tax_category: tax_category(&l.tax, l.rate, &mapping.taxes),
-                    ..Default::default()
+                .map(|l| {
+                    // A discount may use a negative quantity or a negative unit price.
+                    // Keep the sign on quantity as other deductions do (EN 16931 BR-27).
+                    let qty = if l.quantity.is_zero() { Decimal::ONE } else { l.quantity };
+                    Line {
+                        description: Some(l.description.trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Item")
+                            .chars()
+                            .take(1000)
+                            .collect(),
+                        item_type: "S".into(),
+                        quantity: if l.price < Decimal::ZERO { -qty } else { qty },
+                        unit_code: "C62".into(),
+                        unit_price: l.price.abs().round_dp(4),
+                        tax_category: tax_category(&l.tax, l.rate, &mapping.taxes),
+                        ..Default::default()
+                    }
                 })
                 .collect();
+            if lines.is_empty() {
+                lines.push(Line {
+                    description: format!("Total from {origin}"),
+                    item_type: "S".into(),
+                    quantity: Decimal::ONE,
+                    unit_code: "C62".into(),
+                    unit_price: money(d.total),
+                    tax_category: "O".into(),
+                    ..Default::default()
+                });
+            }
             let snapshot = Customer {
                 id: customer_id,
                 data: snapshots.get(&customer_id).cloned().unwrap_or_default(),
@@ -2257,7 +2342,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                     transaction_flags: "00000000".into(),
                     payment_means: "30".into(),
                     notes: Some(format!("Brought over from {origin}")),
-                    lines: lines.clone(),
+                    lines,
                     ..Default::default()
                 },
                 uuid: Some(Uuid::now_v7()),
@@ -2266,27 +2351,17 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 seller: Some(Box::new(profile.clone())),
                 ..Default::default()
             };
-            // The document shows what is still due: what our arithmetic adds up to beyond the
-            // balance was settled before the cut-over; a shortfall (rounding) becomes a line.
-            let total = doc.totals().tax_inclusive;
-            if total < d.balance || lines.is_empty() {
-                lines.push(Line {
-                    description: format!("Balance carried from {origin}"),
-                    item_type: "S".into(),
-                    quantity: Decimal::ONE,
-                    unit_code: "C62".into(),
-                    unit_price: (d.balance - if lines.is_empty() { Decimal::ZERO } else { total }).round_dp(2),
-                    tax_category: "O".into(),
-                    ..Default::default()
-                });
-                doc.input.lines = lines;
+            // Only the source total less its open balance evidences prior settlement.
+            // A rounding or tax mapping discrepancy cannot stand in for money received.
+            if doc.totals().tax_inclusive != d.total || d.balance > d.total || d.balance != money(d.balance) {
+                blocking.push(format!("Check the lines, tax mapping and open balance for {origin}. They do not reconcile to the source total."));
+                continue;
             }
-            let total = doc.totals().tax_inclusive;
-            if total > d.balance {
+            if d.total > d.balance {
                 doc.payments.push(Payment {
                     id: Uuid::now_v7(),
                     date: cutover.to_string(),
-                    amount: total - d.balance,
+                    amount: money(d.total - d.balance),
                     method: "30".into(),
                     reference: Some(format!("Settled before the move ({origin})")),
                     ..Default::default()
@@ -2305,6 +2380,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             let supplier = b.contacts.iter().find(|c| c.id == d.contact);
             let mut e = ExpenseData {
                 date: date.to_string(),
+                due_date: d.due_date.clone().filter(|x| d.kind == "bill" && v::parse_date(x).is_some()),
                 supplier_name: Some(d.contact_name.clone())
                     .filter(|s| !s.is_empty())
                     .or_else(|| supplier.map(|s| s.name.clone()))
@@ -2490,6 +2566,12 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResu
         .execute(&mut *tx)
         .await?;
     }
+    // A spreadsheet import may have committed between planning and this transaction.
+    // Serialize the last check with it and with a second move even if the lease expired.
+    sqlx::query("SELECT id FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
+    if let Some(reason) = crate::opening::cutover_conflict(&mut *tx, ctx, p.cutover, !p.journals.is_empty()).await? {
+        return Err(AppError::conflict("cannot_import", reason));
+    }
     for (id, j) in &p.journals {
         crate::review::consider_in(&mut tx, ctx, "journal", *id, Some("import")).await?;
         sqlx::query("INSERT INTO journals (id, company_id, data) VALUES ($1, $2, $3)")
@@ -2669,6 +2751,75 @@ mod tests {
     #[test]
     fn url_encoding() {
         assert_eq!(url_encode("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+    }
+
+    #[tokio::test]
+    async fn a_full_page_at_the_limit_requires_proof_of_completion() {
+        let fetch = async |page| {
+            let rows = if page <= 2 { vec![json!(page)] } else { Vec::new() };
+            let state = next_page(None, rows.len(), 1);
+            Ok((rows, state))
+        };
+        assert_eq!(collect_pages(2, fetch).await.unwrap(), vec![json!(1), json!(2)]);
+        assert!(collect_pages(1, fetch).await.is_err());
+        assert!(collect_pages(1, async |_| Ok((vec![json!(1)], NextPage::Required))).await.is_err());
+        assert!(
+            collect_pages(2, async |page| Ok(if page == 1 {
+                (vec![json!(1)], NextPage::Required)
+            } else {
+                (vec![], NextPage::Last)
+            }))
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn optional_tally_vouchers_do_not_post() {
+        let xml = r#"<ENVELOPE>
+            <LEDGER NAME="Rent"><PARENT>Indirect Expenses</PARENT></LEDGER>
+            <LEDGER NAME="Cash"><PARENT>Cash-in-Hand</PARENT></LEDGER>
+            <VOUCHER VCHTYPE="Payment"><DATE>20260501</DATE><ISOPTIONAL>Yes</ISOPTIONAL>
+                <LEDGERENTRIES.LIST><LEDGERNAME>Rent</LEDGERNAME><AMOUNT>-10000</AMOUNT></LEDGERENTRIES.LIST>
+                <LEDGERENTRIES.LIST><LEDGERNAME>Cash</LEDGERNAME><AMOUNT>10000</AMOUNT></LEDGERENTRIES.LIST>
+            </VOUCHER>
+        </ENVELOPE>"#;
+        let b = tally::parse(xml, v::parse_date("2026-06-30").unwrap()).unwrap();
+        assert!(b.balances.is_empty(), "{:?}", b.balances);
+    }
+
+    #[test]
+    fn tally_nets_each_bill_reference_on_its_own() {
+        let xml = r#"<ENVELOPE>
+            <VOUCHER VCHTYPE="Purchase"><DATE>20260501</DATE><VOUCHERNUMBER>P1</VOUCHERNUMBER><PARTYLEDGERNAME>Atlas</PARTYLEDGERNAME>
+                <LEDGERENTRIES.LIST><LEDGERNAME>Atlas</LEDGERNAME><AMOUNT>1000</AMOUNT>
+                    <BILLALLOCATIONS.LIST><BILLTYPE>New Ref</BILLTYPE><NAME>A</NAME><AMOUNT>400</AMOUNT></BILLALLOCATIONS.LIST>
+                    <BILLALLOCATIONS.LIST><BILLTYPE>New Ref</BILLTYPE><NAME>B</NAME><AMOUNT>600</AMOUNT></BILLALLOCATIONS.LIST>
+                </LEDGERENTRIES.LIST>
+            </VOUCHER>
+            <VOUCHER VCHTYPE="Payment"><DATE>20260601</DATE>
+                <LEDGERENTRIES.LIST><LEDGERNAME>Atlas</LEDGERNAME><AMOUNT>-600</AMOUNT>
+                    <BILLALLOCATIONS.LIST><BILLTYPE>Agst Ref</BILLTYPE><NAME>B</NAME><AMOUNT>-600</AMOUNT></BILLALLOCATIONS.LIST>
+                </LEDGERENTRIES.LIST>
+            </VOUCHER>
+        </ENVELOPE>"#;
+        for (day, expected) in [("2026-05-31", 1000), ("2026-06-01", 400)] {
+            let b = tally::parse(xml, v::parse_date(day).unwrap()).unwrap();
+            assert_eq!(b.documents[0].balance, Decimal::from(expected));
+        }
+        let cut = v::parse_date("2026-06-30").unwrap();
+        for (paid, expected) in [(200, 800), (700, 400)] {
+            let changed = xml.replace("-600", &format!("-{paid}"));
+            let b = tally::parse(&changed, cut).unwrap();
+            assert_eq!(b.documents[0].balance, Decimal::from(expected));
+        }
+        let split = xml.replace("<AMOUNT>1000", "<AMOUNT>400").replace(
+            "<BILLALLOCATIONS.LIST><BILLTYPE>New Ref</BILLTYPE><NAME>B",
+            "</LEDGERENTRIES.LIST><LEDGERENTRIES.LIST><LEDGERNAME>Atlas</LEDGERNAME><AMOUNT>600</AMOUNT>\
+             <BILLALLOCATIONS.LIST><BILLTYPE>New Ref</BILLTYPE><NAME>B",
+        );
+        let b = tally::parse(&split, cut).unwrap();
+        assert_eq!((b.documents[0].total, b.documents[0].balance), (1000.into(), 400.into()));
     }
 
     #[test]

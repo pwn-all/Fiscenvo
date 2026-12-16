@@ -1,5 +1,6 @@
 // Strings for moving a company from another app (Settings → Import / Export). `ar` must cover every key of `en`.
 export const en = {
+	'err.opening_balance': 'The opening journal holds this bill. You can update notes and payments. Use an adjusting entry to correct opening balances.',
 	'mig.title': 'Move from Zoho Books, QuickBooks, Xero or Tally',
 	'mig.intro':
 		'Bring your books over at a cut-over date: the opening balances, customers, items, invoices and bills still open on that date, and an archive of settled documents for reference.',
@@ -80,12 +81,18 @@ export const en = {
 	'v.must_be_today': 'This source can only move as of today',
 	'v.before_cutover': 'Must be after the date you moved over',
 	'v.not_restorable': 'Brought over from another app: not restored from a backup',
+	'io.field.bad_debt_notice': 'Supplier write-off notice',
+	'io.field.payments': 'Payments',
+	'io.field.approval': 'Approval status',
+	'v.full_backup_required': 'Use a full company backup to retain linked records and settlement history.',
+	'err.pending_backup_refund': 'A credit note refund is still pending. Resolve it and export again or restore a full backup.',
 	'err.opening_settlement': 'This was settled before you moved over and is part of the opening balance.',
 	'err.busy': 'Another import is running for this company. Try again in a moment.',
 	'v.not_configured': 'Not set up'
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'err.opening_balance': 'The opening journal holds this bill. You can update notes and payments. Use an adjusting entry to correct opening balances.',
 	'mig.title': 'الانتقال من Zoho Books أو QuickBooks أو Xero أو Tally',
 	'mig.intro':
 		'انقل دفاترك في تاريخ انتقال محدد: الأرصدة الافتتاحية والعملاء والأصناف والفواتير والفواتير الواردة التي لا تزال مفتوحة في ذلك التاريخ، وأرشيف للمستندات المسددة للرجوع إليه.',
@@ -166,6 +173,11 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.must_be_today': 'لا يمكن الانتقال من هذا المصدر إلا بتاريخ اليوم',
 	'v.before_cutover': 'يجب أن يكون بعد تاريخ الانتقال',
 	'v.not_restorable': 'منقول من تطبيق آخر: لا يُستعاد من نسخة احتياطية',
+	'io.field.bad_debt_notice': 'Supplier write-off notice',
+	'io.field.payments': 'Payments',
+	'io.field.approval': 'Approval status',
+	'v.full_backup_required': 'Use a full company backup to retain linked records and settlement history.',
+	'err.pending_backup_refund': 'A credit note refund is still pending. Resolve it and export again or restore a full backup.',
 	'err.opening_settlement': 'سُدّد هذا قبل الانتقال وهو جزء من الرصيد الافتتاحي.',
 	'err.busy': 'يجري استيراد آخر لهذه الشركة. حاول مرة أخرى بعد قليل.',
 	'v.not_configured': 'غير مُعدّ'
