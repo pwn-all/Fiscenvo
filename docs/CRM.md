@@ -40,7 +40,11 @@ deals are not converted.
 
 A won deal with a customer can become a **quote** or a **draft invoice** in one step
 (`POST /crm/deals/:id/document`): one line with the deal title and value, linked back to the deal.
-Foreign-currency deals need an `exchange_rate` for the invoice. Nothing is issued or sent.
+Foreign-currency deals need an `exchange_rate` for the invoice, sent with the `currency` it is for. When that is not
+the deal's saved currency (an unsaved change in the form, or another member changed it meanwhile) the answer is
+`409 deal_changed` and nothing is created; the form asks to save changes to the title, customer, value or currency
+first. The document is linked under the deal's row lock, so an edit or a stage change made meanwhile is kept.
+Nothing is issued or sent.
 
 The board supports drag and drop and the keyboard: focus a card and use the arrow keys to move it to
 the next or previous stage (the arrows follow the reading direction, so in Arabic → moves backwards).
@@ -229,7 +233,7 @@ All paths are under `/api/companies/:cid`.
 | POST | `/crm/deals` | `{title, customer_id?, value?, currency?, expected_close?, owner_id?, stage?, probability?, notes?}` | `201 Deal` |
 | GET, PUT, DELETE | `/crm/deals/:id` | as POST | `Deal`, `204` (trash) |
 | POST | `/crm/deals/:id/stage` | `{stage}` | `Deal` |
-| POST | `/crm/deals/:id/document` | `{kind: "quote" \| "invoice", exchange_rate?}` | `{deal, document: {kind, id}}` |
+| POST | `/crm/deals/:id/document` | `{kind: "quote" \| "invoice", currency?, exchange_rate?}` | `{deal, document: {kind, id}}`; `422 currency: required` (a rate without its currency), `409 deal_changed` (`currency` is not the deal's saved one) |
 | POST | `/crm/notes` | `{customer_id?, deal_id?, kind?, text}` | `201 Note` |
 | PUT, DELETE | `/crm/notes/:id` | `{text, kind?}` | `Note`, `204` |
 | GET | `/crm/tasks` | `?scope=mine\|all&include_done&customer_id&deal_id` | `Task[]` |

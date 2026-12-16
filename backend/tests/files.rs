@@ -1480,3 +1480,130 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
     let (status, err) = ceo.call("POST", &at(&format!("files/{deed}/signature")), Some(ask)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_configured")), "{err}");
 }
+
+/// An upload into a folder going to the trash at the same time: no file ends up hidden in the trashed folder (and
+/// purged with it).
+#[tokio::test]
+async fn uploads_and_the_trash_take_turns_on_a_folder() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let email = format!("files-tree-{run}@falcon.ae");
+    ceo.register("Aisha", &email, PW).await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "bank": { "iban": "AE070331234567890123456" },
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = sid(&ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]);
+    let at = |p: &str| format!("/api/companies/{cid}/{p}");
+    let folder = |name: &str| json!({ "name": name, "retention_years": 7 });
+    let png = data_url("image/png", PNG);
+
+    // The upload has read the tree (the folder is there) and waits on the folder while it goes to the trash, empty.
+    let leases = sid(&ceo.ok("POST", &at("files/folders"), Some(folder("Leases"))).await);
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    sqlx::query("SELECT 1 FROM file_folders WHERE id = $1::uuid FOR UPDATE")
+        .bind(&leases)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (mut tab, path) = (ceo.clone(), at("files"));
+    let body = json!({ "filename": "lease.png", "file": png, "folder_id": leases });
+    let uploading = tokio::spawn(async move { tab.call("POST", &path, Some(body)).await });
+    common::wait_behind(&db, holder, 1).await;
+    sqlx::query("UPDATE file_folders SET deleted_at = now() WHERE id = $1::uuid")
+        .bind(&leases)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    hold.commit().await.unwrap();
+    let (status, err) = uploading.await.unwrap();
+    assert_eq!((status, err["fields"]["folder_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_found")));
+    let hidden: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM files WHERE folder_id = $1::uuid AND deleted_at IS NULL")
+            .bind(&leases)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(hidden, 0, "no live file in a trashed folder");
+
+    // One already there (left by an older version) keeps the folder from being purged: restoring it brings both back.
+    let deeds = sid(&ceo.ok("POST", &at("files/folders"), Some(folder("Deeds"))).await);
+    let body = json!({ "filename": "deed.png", "file": png, "folder_id": deeds });
+    let deed = sid(&ceo.ok("POST", &at("files"), Some(body)).await);
+    sqlx::query("UPDATE file_folders SET deleted_at = now() - interval '31 days' WHERE id = $1::uuid")
+        .bind(&deeds)
+        .execute(&db)
+        .await
+        .unwrap();
+    fiscenvo::trash::purge(&db).await.unwrap();
+    ceo.ok("POST", &at(&format!("trash/folder/{deeds}/restore")), None).await;
+    assert_eq!(ceo.ok("GET", &at(&format!("files/{deed}")), None).await["name"], "deed.png");
+}
+
+/// Two folders moved into each other at the same time: the second move sees the first, no loop no one can open.
+#[tokio::test]
+async fn folder_moves_take_turns() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let email = format!("files-tree-{run}@falcon.ae");
+    ceo.register("Aisha", &email, PW).await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "bank": { "iban": "AE070331234567890123456" },
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = sid(&ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]);
+    let at = |p: &str| format!("/api/companies/{cid}/{p}");
+    let folder = |name: &str| json!({ "name": name, "retention_years": 7 });
+
+    // Two folders moved into each other at once: both had read the tree before either was saved.
+    let a = sid(&ceo.ok("POST", &at("files/folders"), Some(folder("Alpha"))).await);
+    let b = sid(&ceo.ok("POST", &at("files/folders"), Some(folder("Beta"))).await);
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    sqlx::query("SELECT 1 FROM file_folders WHERE id IN ($1::uuid, $2::uuid) FOR UPDATE")
+        .bind(&a)
+        .bind(&b)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let mut moving = Vec::new();
+    for (n, (id, name, parent)) in [(&a, "Alpha", &b), (&b, "Beta", &a)].into_iter().enumerate() {
+        let (mut tab, path) = (ceo.clone(), at(&format!("files/folders/{id}")));
+        let body = json!({ "name": name, "retention_years": 7, "parent_id": parent });
+        moving.push(tokio::spawn(async move { tab.call("PUT", &path, Some(body)).await }));
+        common::wait_behind(&db, holder, n as i64 + 1).await;
+    }
+    hold.commit().await.unwrap();
+    let mut statuses = Vec::new();
+    for m in moving {
+        statuses.push(m.await.unwrap().0);
+    }
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY], "the second move sees the first");
+    let shown = names(&ceo.ok("GET", &at("files/folders"), None).await);
+    assert!(shown.contains(&"Alpha".to_string()) && shown.contains(&"Beta".to_string()), "{shown:?}");
+}

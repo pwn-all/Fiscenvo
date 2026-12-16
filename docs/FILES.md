@@ -45,6 +45,10 @@ answer 404. Files at the top level follow the files area alone.
   checked and sealed with the file's data; automation rules hear `file.created`, `updated` and
   `request_fulfilled` (a document request's first file), and reach only members who see the file's folder. A folder goes to the
   trash only when empty; a file comes back from the trash only into a live folder it may still change.
+  Whatever goes into a folder (an upload, a move, a new subfolder, a restore) holds it until it is saved, and trashing
+  the folder takes it first and then checks that it is empty: an upload racing the trash is refused
+  (`422 folder_id: not_found`) or keeps the folder out of the trash (`409 folder_not_empty`), never hidden in it. A trashed
+  folder that still holds a live file or folder (left by an earlier version) is never purged: restoring it brings them back.
 
 ### Search
 
@@ -400,7 +404,7 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | GET | `/files/attachments` | – | `[{source: "expense" \| "inbox" \| "contract" \| "employee_document", id, name, mime, date, content, record}]` |
 | GET | `/files/folders` | – | `Folder[]` the member sees, by path |
 | POST | `/files/folders` | `{name, parent_id?, area?, members?, retention_years?}` | `201 Folder` (`403` for access or retention from a non-admin) |
-| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle; `403 owner_only` to shorten retention) |
+| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle or past the depth limit; `403 owner_only` to shorten retention). Folders are made and moved one at a time per company, each checked against the tree as it is then, so two moves at once cannot make a loop |
 | DELETE | `/files/folders/:id` | – | `204` to the trash (`409 folder_not_empty`) |
 | GET | `/files/links` | – | `PublicLink[]` (shares, signatures and requests the member sees) |
 | DELETE | `/files/links/:id` | – | `204` (revoked; `403 area_restricted` unless `can_write`) |
