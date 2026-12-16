@@ -1167,17 +1167,16 @@ async fn a_corrected_einvoice_takes_the_records_again() {
         "payment_means": "1", "transaction_flags": "01000000", "lines": line });
     let gift = refused(&mut ceo, gift).await;
     // A self-billed invoice paid in cash, refused; the supplier's IBAN is in its profile since.
-    let copper = customer(
-        &mut ceo,
-        json!({ "kind": "business", "name": "Copper Scrap", "legal_name": "Copper Scrap LLC",
-        "trn": "100555666700003", "self_billing_agreed": "2026-01-01", "legal_id_type": "TL", "legal_id": "CN-7654321",
+    let mut supplier_details = json!({ "kind": "business", "name": "Copper Scrap", "legal_name": "Copper Scrap LLC",
+        "trn": "100555666100003", "self_billing_agreed": "2026-01-01", "legal_id_type": "TL", "legal_id": "CN-7654321",
         "legal_id_authority": "DET",
-        "address": { "street": "Port Rd", "city": "Dubai", "emirate": "DXB", "country": "AE" } }),
-    )
-    .await;
+        "address": { "street": "Port Rd", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let copper = customer(&mut ceo, supplier_details.clone()).await;
     let bought = json!({ "kind": "self_billed", "customer_id": copper, "issue_date": "2027-01-05", "payment_means": "10",
         "lines": line });
     let bought = refused(&mut ceo, bought).await;
+    supplier_details["trn"] = json!("100555666700003");
+    ceo.ok("PUT", &format!("{base}/customers/{copper}"), Some(supplier_details)).await;
     let supplier = json!({ "name": "Copper Scrap LLC", "trn": "100555666700003", "country": "AE", "iban": "AE950210000000693123456" });
     ceo.ok("POST", &format!("{base}/suppliers"), Some(supplier)).await;
     fake.lock().unwrap().refuse = false;
@@ -1196,6 +1195,22 @@ async fn a_corrected_einvoice_takes_the_records_again() {
     // A bridge that answers with the version it holds the number with (its `uuid`): refused, nothing filed.
     fake.lock().unwrap().holds = Some("0f8fad5b-d9cb-469f-a165-70867728950e".into());
     let path = format!("{base}/invoices/{bought}/einvoice/correct");
+    let original = ceo.ok("GET", &format!("{base}/invoices/{bought}"), None).await;
+    let purchase = format!("{base}/expenses/{}", original["expense_id"].as_str().unwrap());
+    assert_eq!(ceo.ok("GET", &purchase, None).await["supplier_trn"], "100555666100003");
+    sqlx::query("UPDATE companies SET books_closed_until = '2027-01-31' WHERE id = $1::uuid")
+        .bind(&a)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (status, err) = ceo.call("POST", &path, Some(json!({"payment_means":"30"}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{bought}"), None).await["uuid"], original["uuid"]);
+    sqlx::query("UPDATE companies SET books_closed_until = NULL WHERE id = $1::uuid")
+        .bind(&a)
+        .execute(&db)
+        .await
+        .unwrap();
     let stale = ceo.ok("POST", &path, Some(json!({ "payment_means": "30" }))).await;
     assert_eq!(stale["einvoice"]["status"], "rejected", "{stale}");
     assert!(stale["einvoice"]["message"].as_str().unwrap().contains("0f8fad5b-d9cb-469f-a165-70867728950e"), "{stale}");
@@ -1203,6 +1218,11 @@ async fn a_corrected_einvoice_takes_the_records_again() {
     correct(&mut ceo, &bought, json!({ "payment_means": "30" })).await;
     let xml = fake.lock().unwrap().last.clone();
     assert!(xml.contains("AE950210000000693123456"), "the supplier's account: {xml}");
+    assert_eq!(ceo.ok("GET", &purchase, None).await["supplier_trn"], "100555666700003");
+    let file = ceo.ok("GET", &format!("{purchase}/attachment"), None).await;
+    assert_eq!(file, xml);
+    let versions = ceo.ok("GET", &format!("{purchase}/attachments"), None).await;
+    assert_eq!(versions.as_array().unwrap().len(), 3);
 }
 
 /// Status webhooks (docs/E-INVOICING.md "Checks"): with the owner's grant, Flick's signed events and A-Cube's

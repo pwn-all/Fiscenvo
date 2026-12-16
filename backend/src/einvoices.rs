@@ -418,13 +418,19 @@ pub async fn send(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSetti
     let Some(lease) = crate::try_lock(&st.db, &format!("einvoice:{id}")).await? else {
         return Err(AppError::conflict("einvoice_busy", "This document is being sent right now"));
     };
-    let out = send_held(st, ctx, id, settings).await;
+    let out = send_held(st, ctx, id, settings, None).await;
     lease.release().await;
     out
 }
 
 /// [`send`] under its lease.
-async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSettings) -> AppResult<Stored> {
+async fn send_held(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    settings: &AspSettings,
+    corrected: Option<String>,
+) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut s = invoices::load_any(st, ctx, id, true).await?;
     sendable(&s)?;
@@ -449,7 +455,10 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
     }
     // An earlier hand-over went unanswered: the provider may hold it already (A-Cube looks further for it).
     let retry = e.attempts.iter().any(|a| a.outcome == "error");
-    let xml = xml(st, ctx, &s).await?;
+    let xml = match corrected {
+        Some(attachment) => attachment,
+        None => xml(st, ctx, &s).await?,
+    };
     match asp::submit(st, settings, &xml, s.doc.uuid.unwrap_or_default(), retry).await {
         Ok(answer) => {
             let answer = match earlier_version(st, ctx, &s, &answer, settings).await? {
@@ -809,13 +818,27 @@ async fn correct_held(
     s.doc.uuid = Some(Uuid::new_v4());
     let attempts = std::mem::take(&mut s.doc.einvoice.attempts);
     s.doc.einvoice = EInvoiceState { attempts, updated_at: Some(now()), ..Default::default() };
-    invoices::save(st, ctx, &mut s).await?;
-    ctx.audit(&st.db, "einvoice.corrected", json!({ "invoice_id": id })).await;
+    let mut tx = ctx.begin(&st.db).await?;
+    let corrected = if s.kind == "self_billed" {
+        let expense = s
+            .doc
+            .expense_id
+            .ok_or_else(|| AppError::conflict("self_billed_purchase", "The linked purchase is missing"))?;
+        let attachment = xml(st, ctx, &s).await?;
+        crate::expenses::correct_self_billed(st, &mut tx, ctx, expense, &attachment).await?;
+        Some(attachment)
+    } else {
+        None
+    };
+    invoices::save_in(&mut tx, ctx, &mut [&mut s]).await?;
+    ctx.audit_tx(&mut tx, "einvoice.corrected", json!({ "invoice_id": id })).await?;
+    tx.commit().await?;
+    invoices::touch_portals(st, ctx, &[&mut s]).await;
     let settings = load_asp(st, ctx).await?;
     if settings.provider == "none" {
         return Ok(s);
     }
-    match send_held(st, ctx, id, &settings).await {
+    match send_held(st, ctx, id, &settings, corrected).await {
         Ok(sent) => Ok(sent),
         // Queued, or refused again: the corrected document says which.
         Err(AppError::Api { code: "asp_error", .. }) => invoices::load_any(st, ctx, id, false).await,

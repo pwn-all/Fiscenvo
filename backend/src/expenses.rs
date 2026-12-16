@@ -2609,6 +2609,13 @@ pub(crate) async fn change_settlement(
         ));
     }
     filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&before, &after)).await?;
+    save_locked(tx, ctx, &mut after).await?;
+    Ok((before, after))
+}
+
+/// Persist a purchase already held for update in this transaction.
+async fn save_locked(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, after: &mut StoredExpense) -> AppResult<()> {
+    let id = after.id;
     crate::revisions::track(&mut *tx, ctx, "expenses", id, &after.data).await?;
     let sealed = crate::chain::seal(&mut *tx, ctx, "expenses", id, &after.data).await?;
     after.updated_at = sqlx::query_scalar(
@@ -2620,7 +2627,7 @@ pub(crate) async fn change_settlement(
     .bind(sealed)
     .fetch_one(&mut *tx)
     .await?;
-    Ok((before, after))
+    Ok(())
 }
 
 /// `409 bill_has_payments` while payments or applied credit are recorded on it: they would leave the books with it (a
@@ -3592,6 +3599,18 @@ async fn put_attachment(
         ));
     }
     let mut tx = ctx.begin(&st.db).await?;
+    replace_attachment(&mut tx, &ctx, &e, file).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn replace_attachment(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    e: &StoredExpense,
+    file: Option<(Vec<u8>, &'static str)>,
+) -> AppResult<()> {
+    let id = e.id;
     // Read under the row lock: a reversal committed since `load_one` is seen here, one after it waits.
     let row = sqlx::query(
         "SELECT data, attachment_enc, attachment_type FROM expenses WHERE id = $1 AND company_id = $2 \
@@ -3616,15 +3635,15 @@ async fn put_attachment(
     let hash = |b: &[u8]| crypto::hex(&crypto::sha256(b));
     let (old_hash, new_hash) = (old.as_ref().map(|(b, _)| hash(b)), file.as_ref().map(|(b, _)| hash(b)));
     if old_hash == new_hash {
-        return Ok(StatusCode::NO_CONTENT); // the same file again: nothing to keep
+        return Ok(()); // the same file again: nothing to keep
     }
     if let Some((bytes, mime)) = &old {
-        retire_version(&mut tx, &ctx, &e, bytes, mime).await?;
+        retire_version(tx, ctx, e, bytes, mime).await?;
     }
     if let Some((bytes, mime)) = &file {
-        add_version(&mut tx, &ctx, id, bytes, mime, None).await?;
+        add_version(tx, ctx, id, bytes, mime, None).await?;
     }
-    sqlx::query("UPDATE expenses SET attachment_enc = $3, attachment_type = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
+    sqlx::query("UPDATE expenses SET attachment_enc = $3, attachment_type = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .bind(file.as_ref().map(|(b, _)| crypto::encrypt(&ctx.dek, format!("expenses-file:{id}").as_bytes(), b)))
@@ -3634,11 +3653,61 @@ async fn put_attachment(
     let side = |h: &Option<String>, m: Option<&str>| h.as_ref().map(|h| json!({ "sha256": h, "type": m }));
     let before = json!({ "attachment": side(&old_hash, old.as_ref().map(|(_, m)| m.as_str())) });
     let after = json!({ "attachment": side(&new_hash, file.as_ref().map(|(_, m)| *m)) });
-    crate::revisions::record(&mut tx, &ctx, "expenses", id, Some(&before), &after).await?;
+    crate::revisions::record(tx, ctx, "expenses", id, Some(&before), &after).await?;
     let details = json!({ "expense_id": id, "old_sha256": old_hash, "new_sha256": new_hash });
-    ctx.audit_tx(&mut tx, "expense.attachment_updated", details).await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    ctx.audit_tx(tx, "expense.attachment_updated", details).await?;
+    Ok(())
+}
+
+/// Correct a refused self-bill and its purchase together. The supplier comes from the corrected
+/// XML. Payments, tax attribution and cost allocations belong to the purchase and stay with it.
+pub(crate) async fn correct_self_billed(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    xml: &str,
+) -> AppResult<()> {
+    let parsed = crate::inbound::parse_ubl(xml).map_err(AppError::internal)?;
+    let issued = crate::inbound::expense_from(&parsed, None, None, None, None);
+    crate::inbound::reconcile(&parsed, &issued)?;
+    let mut e = load_locked(tx, ctx, id, false).await?;
+    let data = &mut e.data;
+    if data.reversal.is_some() {
+        return Err(crate::ledger::already_reversed("purchase"));
+    }
+    if data.document_number != issued.document_number
+        || data.date != issued.date
+        || data.currency != issued.currency
+        || data.exchange_rate != issued.exchange_rate
+        || data.credit_note != issued.credit_note
+        || data.net_amount != issued.net_amount
+        || data.vat_amount != issued.vat_amount
+        || data.gross() != issued.gross()
+    {
+        return Err(AppError::conflict(
+            "self_billed_purchase",
+            "The purchase no longer matches the self-billed document",
+        ));
+    }
+    ensure_open(st, ctx, data, e.imported).await?;
+    if data.supplier_name != issued.supplier_name
+        || data.supplier_trn != issued.supplier_trn
+        || data.supplier_country != issued.supplier_country
+    {
+        lock_unbatched(tx, ctx, &[id]).await?;
+        data.supplier_name = issued.supplier_name;
+        data.supplier_trn = issued.supplier_trn;
+        data.supplier_country = issued.supplier_country;
+        data.supplier_id = None;
+        data.supplier_office = None;
+        data.supply_check = None;
+        crate::suppliers::link_new(tx, ctx, data).await?;
+        ensure_open(st, ctx, data, e.imported).await?;
+        save_locked(tx, ctx, &mut e).await?;
+        ctx.audit_tx(tx, "expense.updated", json!({"expense_id":id})).await?;
+    }
+    replace_attachment(tx, ctx, &e, Some((xml.as_bytes().to_vec(), "application/xml"))).await
 }
 
 /// The next version number of purchase `id`'s files.

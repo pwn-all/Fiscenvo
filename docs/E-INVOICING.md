@@ -1099,7 +1099,10 @@ virtual account when it has an active one, [VIRTUAL-ACCOUNTS.md](VIRTUAL-ACCOUNT
 the payment means rules (a deemed supply is paid by no means); each line's item name, type, HS code and GTIN and the references can be changed,
 and amounts, quantities, prices, tax categories and dates stay as issued (`422
 as_issued`, the totals are checked equal). It gets a new UUID (BTAE-07) and is sent again at once. The previous
-version stays in the amendment history and its XML in the record. A provider that holds the number already
+version stays in the amendment history and its XML in the record. A self-bill updates its linked purchase,
+supplier details and XML in the same transaction before sending. The prior XML remains in the purchase's
+file history. A supplier change requires fresh supply checks. Payments and coding stay in place. A closed
+period blocks the correction, and an open payment batch blocks changing its supplier. A provider that holds the number already
 (Flick keeps it until both tracks have ended without success; A-Cube's retry finds a document by its number)
 answers with that document, the version sent before: nothing new was filed, so the corrected document is marked
 *rejected* with that reason and its XML is not kept as sent: then credit and
