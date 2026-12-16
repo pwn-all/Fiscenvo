@@ -928,6 +928,7 @@ async fn create(
         submitted_on: None,
         data: Data::default(),
         created_at: OffsetDateTime::now_utc(),
+        updated_at: OffsetDateTime::now_utc(),
     };
     let (figures, _, _) = base(&st, &ctx, &draft).await?;
     let (aware, data) = checked(&st, &ctx, &kind, req, &figures).await?;
