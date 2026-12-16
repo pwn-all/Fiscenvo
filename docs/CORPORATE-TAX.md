@@ -134,6 +134,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - payroll and gratuity provisions;
    - irrecoverable VAT as part of cost.
 5. **Add-backs.**
+   - Expense tags apply only to costs that reduced profit before tax. Corporate Tax booked below that
+     line (for example on 8000) is already excluded. The same cost on 6300 requires the Corporate Tax tag.
    - 50% of entertaining customers, shareholders, suppliers or business partners (Art. 32). Staff
      entertainment is fully deductible.
    - In full: fines and penalties (except compensation for damages or breach of contract),

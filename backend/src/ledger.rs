@@ -3218,6 +3218,10 @@ fn tax_summary(
     to: Date,
 ) -> TaxSummary {
     let mut out = TaxSummary::default();
+    // CT Law Arts. 20, 33. Only expenses included in profit before tax
+    // can require an add-back, irrespective of the purchase's tag.
+    let before_tax =
+        |l: &&PostLine| matches!(pl_group(&chart.get(&l.account)), Some("cost_of_sales" | "operating_expenses"));
     for p in postings.iter().filter(|p| p.date >= from && p.date <= to) {
         if !p.source_id.as_ref().is_some_and(&keep) {
             continue;
@@ -3225,13 +3229,15 @@ fn tax_summary(
         // Tax penalties booked other than by a purchase (a disclosure, a journal, a bank line) are fines, CT Law Art.
         // 33(2); a purchase keeps its own tag.
         let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else {
-            for l in p.lines.iter().filter(|l| chart.get(&l.account).role == Some(acct::TAX_PENALTIES)) {
+            for l in
+                p.lines.iter().filter(before_tax).filter(|l| chart.get(&l.account).role == Some(acct::TAX_PENALTIES))
+            {
                 *out.by_deductibility.entry("fine_penalty".into()).or_default() += l.debit - l.credit;
             }
             continue;
         };
         let mut by_tag: Vec<(&str, Decimal)> = Vec::new();
-        for l in p.lines.iter().filter(|l| chart.get(&l.account).kind == AccountType::Expense) {
+        for l in p.lines.iter().filter(before_tax) {
             let t = l.deductibility.as_deref().unwrap_or_else(|| {
                 tag.by_account.iter().find(|(a, _)| *a == l.account).map_or(tag.deductibility.as_str(), |x| &x.1)
             });

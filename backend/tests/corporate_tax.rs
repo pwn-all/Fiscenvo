@@ -1930,3 +1930,23 @@ async fn register_distinguishes_namesakes_and_follows_identity_changes() {
     let saved = b.ok("PUT", &holders, Some(same)).await;
     assert_eq!(saved["beneficial"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn cost_below_profit_before_tax_is_not_added_back() {
+    let Some(mut b) = owner("ct-pbt").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2025-04-01", "1010", "4000", "1000000"))).await;
+    let cost = |account: &str| {
+        json!({"date":"2025-05-01","supplier_name":"Authority","supplier_country":"AE",
+        "description":"Corporate tax","category":"other","currency":"AED","net_amount":"100000","vat_amount":"0",
+        "treatment":"zero","recoverable_percent":"100","account":account,"deductibility":"corporate_tax"})
+    };
+    for (account, pbt, add_back) in [("8000", "1000000.00", "0.00"), ("6300", "900000.00", "100000.00")] {
+        b.ok("POST", &format!("{base}/expenses"), Some(cost(account))).await;
+        let f = b.ok("GET", &format!("{base}/filings/ct/2025-01-01"), None).await;
+        assert_eq!(f["ct"]["accounting_profit"], pbt);
+        assert_eq!(f["ct"]["add_backs"]["corporate_tax"], add_back);
+        assert_eq!(f["ct"]["tax_due"], "56250.00");
+    }
+}
