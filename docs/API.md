@@ -1388,8 +1388,10 @@ type ExpenseInput = {
   vat_amount: string;           // charged (standard) or self-assessed (reverse_charge/import_goods); 0 otherwise
   treatment: ExpenseTreatment;
   recoverable_percent: string;  // 0..100, default 100. Suggest 0 for entertainment and vehicles (blocked input tax)
+                                // up to 2 decimals, or 12 for a marketplace credit reversing previously recovered tax
   notes?: string;
-  payment_method?: "bank_transfer" | "card" | "credit_card" | "cheque" | "cash" | "employee"; // employee: owed to them (2210), see EXPENSE-CLAIMS.md
+  payment_method?: "bank_transfer" | "card" | "credit_card" | "cheque" | "cash" | "employee" | "marketplace";
+                                // employee purchases go to 2210 (EXPENSE-CLAIMS.md), marketplace fees to 1160
   credit_note?: boolean;        // a supplier credit note: amounts as printed, every total counts negative
   debit_note?: boolean;         // a supplier debit note (an extra invoice raising an earlier one); not with credit_note
   original_document?: string;   // the supplier invoice a credit or debit note adjusts (≤ 100); dropped otherwise
@@ -1411,7 +1413,7 @@ type ExpenseInput = {
   received_on?: string;         // the tax invoice (credit note) was received: input tax is recovered from then (≥ date)
   vat_date?: string;            // a later day whose return claims it (not on credit notes; later than the next
                                 // return raises the check input_tax_recovered_late)
-  due_date?: string;            // a bill to pay later: owed until payments settle it (not with cash, card, employee)
+  due_date?: string;            // a bill to pay later, excludes cash, card, credit_card, employee and marketplace
   pay_later?: boolean;          // request only: a bill due on the supplier's payment terms (else its date)
   // a bill's intended means of payment: "cash" counts what it still owes as paid in cash for the cash limit of input
   // tax (TAX-FILING.md "Cash payments"); dropped on a purchase paid when bought (422 intended_payment_method: invalid)
