@@ -201,6 +201,12 @@ pub const ALERTS: &[Alert] = &[
         "تم إيقاف الذكاء الاصطناعي للشركة، وأُلغي وصوله وتم تدوير المفتاح.",
     ),
     alert(
+        "user.totp_failed",
+        To::User,
+        "Your password was entered correctly, followed by a wrong authenticator code. If this was not you, change your password now.",
+        "Your password was entered correctly, followed by a wrong authenticator code. If this was not you, change your password now.",
+    ),
+    alert(
         "user.email_code_failed",
         To::User,
         "A wrong sign-in code from your email was entered.",
@@ -501,6 +507,7 @@ mod tests {
             assert!(!a.en.is_empty() && !a.ar.is_empty(), "{} needs both languages", a.action);
         }
         assert_eq!(outcome("user.login_failed"), "failure");
+        assert_eq!(outcome("user.totp_failed"), "failure");
         assert_eq!(outcome("session.revoked_suspicious"), "failure");
         assert_eq!(outcome("user.login"), "success");
     }

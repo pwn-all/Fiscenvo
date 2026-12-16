@@ -797,7 +797,13 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
             return Err(AppError::new(StatusCode::UNAUTHORIZED, "totp_required", "Enter your authenticator code"));
         };
         let totp_secret = crypto::decrypt(&keys.kek, &totp_aad(user.id), totp_enc)?;
-        check_totp(&st, user.id, &totp_secret, code, user.totp_last_step).await?;
+        if let Err(e) = check_totp(&st, user.id, &totp_secret, code, user.totp_last_step).await {
+            // The password was right, so whoever this is knows it: the user is told (alerts.rs).
+            if matches!(e, AppError::Api { .. }) {
+                audit(&st.db, None, Some(user.id), "user.totp_failed", json!({}), &meta.ip).await;
+            }
+            return Err(e);
+        }
         true
     } else if crate::passkeys::count(&st, user.id).await? > 0 {
         // The passkey is the second factor; a password alone never opens a full session.

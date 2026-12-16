@@ -333,8 +333,9 @@ data or keys.
   passkey, removing the last passkey needs TOTP. Both lock the user row, so two parallel removals cannot
   both pass the check.
 - **Audit.** `user.login` (with `method` and `mfa`), `user.totp_enabled`, `user.totp_disabled`,
-  `user.passkey_added`, `user.passkey_removed`, `user.email_code_sent`, `user.email_code_failed`,
-  `user.recovered`, `user.recover_failed`.
+  `user.totp_failed` (a right password with a wrong authenticator code: the password is known, so the user is
+  emailed and sees it in Settings → Security), `user.passkey_added`, `user.passkey_removed`,
+  `user.email_code_sent`, `user.email_code_failed`, `user.recovered`, `user.recover_failed`.
 
 ## Passwords
 
