@@ -193,7 +193,20 @@ async fn locations_transfers_counts_reorder_and_valuation() {
         (counted["lines"][0]["variance"].as_str(), counted["variance_value"].as_str()),
         (Some("-2"), Some("-20.00"))
     );
-    acc.ok("POST", &format!("{count_url}/submit"), None).await;
+    // Another tab still sees the initial blank. It may neither clear nor overwrite a saved count.
+    let set = |n: Option<&str>, seen: Option<&str>| json!({"lines":[{"item_id":paper_id,"counted":n,"previous_counted":seen}]});
+    for stale in [set(None, None), set(Some("25"), None), set(Some("24"), Some("22"))] {
+        let (status, err) = tab.call("PUT", &count_url, Some(stale)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("count_changed")));
+    }
+    let blank = acc.ok("PUT", &count_url, Some(set(None, Some("23")))).await;
+    assert!(blank["lines"][0]["counted"].is_null());
+    let saved = acc.ok("PUT", &count_url, Some(set(Some("23"), None))).await;
+    assert_eq!(saved["notes"], "Shelf B done");
+    let submit = format!("{count_url}/submit");
+    let stale = json!({"updated_at":counted["updated_at"]});
+    assert_eq!(tab.call("POST", &submit, Some(stale)).await.0, StatusCode::CONFLICT);
+    acc.ok("POST", &submit, Some(json!({"updated_at":saved["updated_at"]}))).await;
     assert_eq!(
         acc.call("POST", &format!("{count_url}/approve"), None).await.0,
         StatusCode::FORBIDDEN,

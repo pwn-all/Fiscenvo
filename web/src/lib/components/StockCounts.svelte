@@ -9,7 +9,7 @@
 	import { date, money, num, today } from '#lib/format.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { isDecimal } from '#lib/validators.ts';
-	import { COUNT_TONE, locName, type Count, type CountLine, type CountSummary, type Location } from '#lib/inventory.ts';
+	import { COUNT_TONE, changedCounts, countKey as key, locName, type Count, type CountLine, type CountSummary, type Location } from '#lib/inventory.ts';
 	import type { Item } from '#lib/items.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
@@ -29,7 +29,6 @@
 	let counted = $state<Record<string, string>>({});
 	let busy = $state(false);
 	let found = $state<{ item_id: string; lot: string; bin: string; counted: string } | null>(null);
-	const key = (l: Pick<CountLine, 'item_id' | 'lot' | 'bin'>) => `${l.item_id}|${l.lot ?? ''}|${l.bin ?? ''}`;
 
 	const active = $derived(locations.filter((l) => !l.archived));
 	const name = (id: string) => locName(locations, id, t('stk.main'));
@@ -85,9 +84,10 @@
 	const invalid = $derived(Object.values(counted).some(bad));
 
 	async function saveCounts(): Promise<boolean> {
-		const lines = current!.lines.map((l) => ({ item_id: l.item_id, lot: l.lot ?? null, bin: l.bin ?? null, counted: counted[key(l)]?.trim() || null }));
+		const lines = changedCounts(current!.lines, counted);
+		if (!lines.length) return true;
 		try {
-			current = await put<Count>(`${base}/${current!.id}`, { lines, notes: current!.notes ?? undefined });
+			show(await put<Count>(`${base}/${current!.id}`, { lines }));
 			return true;
 		} catch (e) {
 			toastError(e);
@@ -104,7 +104,7 @@
 				if (!(await saveCounts())) return;
 				if (action === 'save') return toast(t('stk.saved'));
 			}
-			current = await post<Count>(`${base}/${current!.id}/${action}`);
+			show(await post<Count>(`${base}/${current!.id}/${action}`, { updated_at: current!.updated_at }));
 			toast(t(`stk.done_${action}`));
 			await load();
 		} catch (e) {
@@ -233,7 +233,7 @@
 								<td class="num">{num(l.expected)}</td>
 								<td class="num">
 									{#if editable}
-										<input class="qty" inputmode="decimal" dir="ltr" bind:value={counted[k]} aria-label={t('stk.counted_for', { name: [l.name, l.lot, l.bin].filter(Boolean).join(' · ') })} aria-invalid={bad(counted[k] ?? '')} />
+										<input class="qty" inputmode="decimal" dir="ltr" disabled={busy} bind:value={counted[k]} aria-label={t('stk.counted_for', { name: [l.name, l.lot, l.bin].filter(Boolean).join(' · ') })} aria-invalid={bad(counted[k] ?? '')} />
 									{:else}{l.counted == null ? '—' : num(l.counted)}{/if}
 								</td>
 								<td class="num" class:short={d !== null && d < 0} class:over={d !== null && d > 0} dir="ltr">{d === null ? '—' : `${d > 0 ? '+' : ''}${num(d)}`}</td>

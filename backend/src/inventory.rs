@@ -561,24 +561,21 @@ pub(crate) async fn save<T: Serialize>(
     table: &str,
     s: &Stored<T>,
     from: &str,
-) -> AppResult<()> {
+) -> AppResult<OffsetDateTime> {
     let sql = format!(
         "UPDATE {table} SET status = $3, data = $4, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6"
+         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6 RETURNING updated_at"
     );
-    let done = sqlx::query(sqlx::AssertSqlSafe(sql))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(s.id)
         .bind(ctx.id)
         .bind(&s.status)
         .bind(seal_doc(&ctx.dek, table, s.id, &s.doc))
         .bind(from)
         .bind(s.updated_at)
-        .execute(db)
-        .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::conflict("status", "It changed meanwhile; reload and try again"));
-    }
-    Ok(())
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::conflict("status", "It changed meanwhile; reload and try again"))
 }
 
 pub(crate) fn not_allowed(status: &str) -> AppError {
@@ -958,6 +955,7 @@ async fn count_json(st: &AppState, ctx: &CompanyCtx, mut c: Stored<CountDoc>) ->
         }
     }
     let mut out = c.to_json();
+    out["updated_at"] = json!(rfc3339(c.updated_at));
     let mut total = Decimal::ZERO;
     for (i, l) in c.doc.lines.iter().enumerate() {
         let item = catalogue.iter().find(|it| it.id == l.item_id);
@@ -1081,6 +1079,8 @@ struct CountedIn {
     lot: Option<String>,
     bin: Option<String>,
     counted: Option<Decimal>,
+    /// An untouched quantity is blank. Clearing a nonblank one must name what the counter saw.
+    previous_counted: Option<Decimal>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1099,13 +1099,15 @@ async fn put_count(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
-    // Edits of one sheet run one at a time, each on the lines the previous one saved.
-    sqlx::query("SELECT 1 FROM stock_counts WHERE id = $1 AND company_id = $2 FOR UPDATE")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&mut *tx)
-        .await?;
-    let mut c: Stored<CountDoc> = load_one(&st, &ctx, COUNTS, id).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM stock_counts WHERE id = $1 AND company_id = $2 FOR UPDATE"
+    )))
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let mut c: Stored<CountDoc> = decode(&ctx, COUNTS, &row)?;
     if c.status != "draft" {
         return Err(not_allowed(&c.status));
     }
@@ -1124,8 +1126,14 @@ async fn put_count(
         }
         let key = (l.item_id, code(&l.bin), code(&l.lot));
         if let Some(line) = c.doc.lines.iter_mut().find(|x| line_key(x) == key) {
+            if line.counted != l.previous_counted && line.counted != l.counted {
+                return Err(count_changed());
+            }
             line.counted = l.counted;
             continue;
+        }
+        if l.previous_counted.is_some() {
+            return Err(count_changed());
         }
         // A batch, serial or bin the books do not show here: counters add what they found.
         let item = catalogue.iter().find(|it| it.id == l.item_id && it.data.track_stock);
@@ -1154,13 +1162,24 @@ async fn put_count(
     if c.doc.lines.len() > 10_000 {
         e.add("lines", "too_many");
     }
-    c.doc.notes = req.notes.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if let Some(notes) = req.notes {
+        c.doc.notes = Some(notes.trim().to_string()).filter(|n| !n.is_empty());
+    }
     e.opt_text("notes", &c.doc.notes, 1000);
     e.finish()?;
-    save(&mut tx, &ctx, COUNTS, &c, "draft").await?;
+    c.updated_at = save(&mut tx, &ctx, COUNTS, &c, "draft").await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock_count.updated", json!({ "count_id": id })).await;
     Ok(Json(count_json(&st, &ctx, c).await?))
+}
+
+fn count_changed() -> AppError {
+    AppError::conflict("count_changed", "Someone changed the count. Reopen the sheet before changing it again")
+}
+
+#[derive(Deserialize, Default)]
+struct CountActionIn {
+    updated_at: Option<String>,
 }
 
 /// submit (draft → submitted), approve and reject (admins: submitted → approved or back to draft),
@@ -1171,9 +1190,13 @@ async fn count_action(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id, action)): Path<(Uuid, Uuid, String)>,
+    v::InputOr(req): v::InputOr<CountActionIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut c: Stored<CountDoc> = load_one(&st, &ctx, COUNTS, id).await?;
+    if req.updated_at.is_some_and(|seen| seen != rfc3339(c.updated_at)) {
+        return Err(count_changed());
+    }
     let from = c.status.clone();
     let mut tx = None;
     match (from.as_str(), action.as_str()) {
@@ -1268,7 +1291,7 @@ async fn count_action(
         Some(t) => t,
         None => ctx.begin(&st.db).await?,
     };
-    save(&mut tx, &ctx, COUNTS, &c, &from).await?;
+    c.updated_at = save(&mut tx, &ctx, COUNTS, &c, &from).await?;
     tx.commit().await?;
     let audit = match action.as_str() {
         "reject" => "stock_count.rejected".to_string(),

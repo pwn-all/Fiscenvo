@@ -314,7 +314,10 @@ Inventory against 5100 Stock adjustments. Approval is refused for a date in or b
 the same lock: units found need their batch or serial, a serial once in a unit of one that is held nowhere else
 (`422 lines.<i>.lots…: required | duplicate | invalid`), and a batch or serial counted short must still be there
 afterwards (`422 lines.<i>.lots.0.lot: short | not_in_stock`); units without one stay at their place. Edits of one sheet are saved one at a time, so two
-people counting different shelves never overwrite each other. Admins can send a submitted count back. A count difference is not a supply and carries no VAT; goods
+people counting different shelves never overwrite each other. Save only changed lines. Send the original count
+as `previous_counted` (blank by default) when changing or clearing a quantity. A stale change receives
+`409 count_changed`. Each status action also accepts the `updated_at` of the sheet reviewed and refuses a
+changed sheet. Unsent notes stay in place. Admins can send a submitted count back. A count difference is not a supply and carries no VAT; goods
 given away rather than lost can be a deemed supply (Federal Decree-Law No. 8 of 2017, Art. 11): issue a deemed-supply
 invoice for them, at cost (Art. 37), instead of writing them off; only its VAT is booked
 ([E-INVOICING.md](E-INVOICING.md#deemed-supplies)).
@@ -322,7 +325,7 @@ invoice for them, at cost (Art. 37), instead of writing them off; only its VAT i
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
 | GET / POST | `/stock/counts` | viewer / accountant | Summaries; create `{ location_id, date? (≤ today), item_ids?: [] (empty: full count), notes? }` |
-| GET / PUT | `/stock/counts/:id` | viewer / accountant | The count with `lines[]: { item_id, lot, bin, name, sku, unit_code, tracking, expected, counted, variance, variance_value }` (one line per item, bin and batch or serial) and `variance_value`; a draft takes `{ lines: [{ item_id, lot?, bin?, counted }], notes? }`: a line not on the sheet is added (a batch the counters found; batch and serial items need its `lot`) |
+| GET / PUT | `/stock/counts/:id` | viewer / accountant | The count with `lines[]: { item_id, lot, bin, name, sku, unit_code, tracking, expected, counted, variance, variance_value }` (one line per item, bin and batch or serial) and `variance_value`; a draft takes `{ lines: [{ item_id, lot?, bin?, counted, previous_counted? }], notes? }`: a line not on the sheet is added (a batch the counters found; batch and serial items need its `lot`) |
 | POST | `/stock/counts/:id/submit` · `/cancel` | accountant | Draft → submitted (something counted); draft or submitted → cancelled |
 | POST | `/stock/counts/:id/approve` · `/reject` | admin | Submitted → approved (adjustments recorded) or back to draft |
 | GET | `/stock/counts/:id/sheet?format=csv\|xlsx\|pdf` | viewer | The count sheet: item, SKU, unit, book quantity, counted, difference |

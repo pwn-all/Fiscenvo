@@ -1646,6 +1646,8 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   **Inventory → Locations**. Sales made from it then go in that emirate's VAT return box (6.2).
 - **Bins.** Under **Inventory → Locations** list a location's bins. Receipts and transfers put units into a bin;
   **Move** on the item shifts them between bins of one location. Counts list each bin and batch.
+- **Shared counts.** Save your own changes to see the other counters’ entries. If someone changed the
+  same cell first, reopen the sheet, check the quantity together and enter the agreed count.
 - **Landed costs.** Record the freight, duty, insurance or clearing bill as a purchase as usual. Then, under
   **Inventory → Landed costs**, choose the purchase, the receipts it relates to and how to share it (by quantity,
   value or weight), check the preview and save. On its date the cost moves from the purchase into the stock

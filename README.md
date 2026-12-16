@@ -334,7 +334,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   valid between dates; quotes, orders, invoices and the till take the customer's price
   ([details](docs/ITEMS.md#price-lists)).
 - **Inventory across warehouses and shops**: stock per location, transfers with goods in transit, stock
-  counts with variances and approval posted to the books, reorder points that turn into purchase orders
+  counts shared between counters with variances posted on approval, reorder points that turn into purchase orders
   to the preferred supplier, and a stock valuation by location as at any date (CSV, XLSX, PDF)
   ([details](docs/ITEMS.md#locations)).
 - **Batches with expiry dates, serial numbers and bins**: first expiry first out, expiry alerts and report,

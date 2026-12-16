@@ -37,7 +37,7 @@ test('Receipt quantities leave cleared goods out of a delivery', () => {
 
 import { expiryState, lotsLeft, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
-import { bySupplier, locName, type Suggestion } from './inventory.ts';
+import { bySupplier, changedCounts, countKey, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { memberRow, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
@@ -63,6 +63,15 @@ test('Direct loan payments use the selected bill currency', () => {
 	assert.equal(facilityEventCurrency('bill_paid', 'AED', undefined), undefined);
 	assert.equal(facilityEventCurrency('documents', 'USD', 'EUR'), 'USD');
 	assert.equal(facilityEventCurrency('amended', 'AED', 'USD'), 'AED');
+});
+
+test('Stock counts send only edited bins with the quantity the counter saw', () => {
+	const a = { item_id: 'p', bin: 'A', lot: 'B|C', expected: '10', counted: null };
+	const b = { ...a, bin: 'C', lot: 'B', counted: '5' };
+	const typed = { [countKey(a)]: '', [countKey(b)]: '٨٫٢٥' };
+	assert.deepEqual(changedCounts([a, b], typed), [{ item_id: 'p', bin: 'C', lot: 'B', counted: '8.25', previous_counted: '5' }]);
+	typed[countKey(b)] = '';
+	assert.equal(changedCounts([a, b], typed)[0].counted, null);
 });
 
 test('Bank import only submits the file and mapping that were previewed', () => {

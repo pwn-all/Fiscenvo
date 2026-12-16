@@ -1,5 +1,6 @@
 // Inventory across locations (backend/src/inventory.rs, docs/ITEMS.md "Locations").
 import type { Supplier } from './purchasing.ts';
+import { decimalInput } from './calc.ts';
 import type { Emirate } from './types.ts';
 import type { LotLine, Movement, Tracking } from './items.ts';
 
@@ -61,6 +62,7 @@ export type CountLine = {
 };
 export type Count = Omit<CountSummary, 'lines' | 'counted'> & {
 	lines: CountLine[];
+	updated_at: string;
 	notes?: string | null;
 	created_by?: string | null;
 	submitted_by?: string | null;
@@ -68,6 +70,19 @@ export type Count = Omit<CountSummary, 'lines' | 'counted'> & {
 	movements: string[];
 	variance_value: string;
 };
+
+export const countKey = (l: Pick<CountLine, 'item_id' | 'lot' | 'bin'>) => JSON.stringify([l.item_id, l.lot ?? '', l.bin ?? '']);
+
+/** An untouched cell belongs to the counter who saved it, even when our older sheet shows a blank. */
+export function changedCounts(lines: CountLine[], typed: Record<string, string>) {
+	return lines.flatMap((l) => {
+		const value = typed[countKey(l)];
+		if (value === undefined) return [];
+		const counted = decimalInput(value).trim() || null;
+		const previous_counted = l.counted ?? null;
+		return counted === previous_counted ? [] : [{ item_id: l.item_id, lot: l.lot ?? null, bin: l.bin ?? null, counted, previous_counted }];
+	});
+}
 
 export type Suggestion = {
 	item_id: string;
