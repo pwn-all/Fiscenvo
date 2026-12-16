@@ -165,7 +165,7 @@ pub async fn check_invoice(
             continue;
         };
         let held = state(o, &docs).filter(|h| h.vat == "on_release");
-        let fits = o.doc.input.customer_id == s.doc.input.customer_id && o.doc.input.currency == s.doc.input.currency;
+        let fits = o.doc.same_customer(&s.doc) && o.doc.input.currency == s.doc.input.currency;
         let Some(h) = held.filter(|_| fits) else {
             e.add(field, "invalid");
             continue;

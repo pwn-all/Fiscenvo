@@ -203,7 +203,9 @@ Expected purchases remain unposted until confirmed. Use a full backup for purcha
 write-off notice (VAT Decree-Law Art. 64(2)) or a credit, advance, set-off, loan or retention settlement. A legacy merge
 refuses those rows because omitting a notice or either side of the application changes the books.
 Those files do not hold deleted customers, so an issued document
-whose customer was deleted comes back with its frozen buyer and no customer link; rows whose kind differs
+whose customer was deleted comes back with its frozen buyer and no customer link. A credit can still be
+applied between two such documents if their frozen customer IDs and TRNs agree. The check uses the
+recipient recorded at issue (VAT Executive Regulation Art. 60(1)(c)). Rows whose kind differs
 from their document, payments on drafts, and payments dated in a filed VAT period of the company are
 refused row by row.
 

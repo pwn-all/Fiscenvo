@@ -215,6 +215,36 @@ async fn trash_documents_import_export() {
     let undone = ceo.ok("DELETE", &format!("{base2}/invoices/{inv2_id}/payments/{pid}"), None).await;
     assert_eq!(undone["totals"]["due"], "1050.00");
     assert_eq!(ceo.ok("GET", &format!("{base2}/invoices/{cn2_id}"), None).await["payments"], json!([]));
+
+    // Both buyers were removed before export. Only the original frozen buyer may use the credit.
+    let restored = ceo.ok("POST", "/api/companies", Some(json!({"profile":profile("Falcon Three LLC")}))).await;
+    let third = format!("/api/companies/{}", restored["company"]["id"].as_str().unwrap());
+    let mut detached = backup.clone();
+    detached["customers"] = json!([]);
+    detached["expenses"] = json!([]);
+    let rows = detached["invoices"].as_array_mut().unwrap();
+    for r in rows.iter_mut() {
+        r["doc"]["payments"] = json!([]);
+    }
+    let mut other = rows.iter().find(|r| r["kind"] == "invoice").unwrap().clone();
+    let buyer = uuid::Uuid::new_v4();
+    other["id"] = json!(uuid::Uuid::new_v4());
+    other["number"] = json!("INV-00002");
+    other["doc"]["uuid"] = json!(uuid::Uuid::new_v4());
+    other["doc"]["customer_id"] = json!(buyer);
+    other["doc"]["customer"]["id"] = json!(buyer);
+    other["doc"]["customer"]["name"] = json!("Different buyer");
+    other["doc"]["customer"]["trn"] = json!("100112233444003");
+    rows.push(other);
+    let r = ceo.ok("POST", &format!("{third}/import/backup"), Some(json!({"backup":detached}))).await;
+    assert_eq!(r["created"]["invoices"], 3, "{r}");
+    let docs = ceo.ok("GET", &format!("{third}/invoices"), None).await;
+    let by_number =
+        |number: &str| docs.as_array().unwrap().iter().find(|d| d["number"] == number).unwrap()["id"].as_str().unwrap();
+    let apply = format!("{third}/invoices/{}/apply-credit", by_number("CN-00001"));
+    let (status, _) = ceo.call("POST", &apply, Some(json!({"invoice_id":by_number("INV-00002")}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    ceo.ok("POST", &apply, Some(json!({"invoice_id":by_number("INV-00001")}))).await;
     // Numbering continues after the imported invoice.
     let customers2 = ceo.ok("GET", &format!("{base2}/customers"), None).await;
     let oasis2 = customers2.as_array().unwrap().iter().find(|c| c["name"] == "Oasis").unwrap()["id"]

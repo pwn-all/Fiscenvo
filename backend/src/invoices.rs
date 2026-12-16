@@ -1028,6 +1028,20 @@ pub fn goods_move(kind: &str, input: &InvoiceInput) -> bool {
 }
 
 impl InvoiceDoc {
+    /// A legacy restore can leave both documents detached. The UUID in
+    /// their issued buyer snapshots still identifies the original customer.
+    pub(crate) fn same_customer(&self, other: &Self) -> bool {
+        match (self.input.customer_id, other.input.customer_id) {
+            (Some(a), Some(b)) => !a.is_nil() && a == b,
+            (None, None) => self
+                .customer
+                .as_ref()
+                .zip(other.customer.as_ref())
+                .is_some_and(|(a, b)| !a.id.is_nil() && a.id == b.id && a.data.trn == b.data.trn),
+            _ => false,
+        }
+    }
+
     pub fn fx(&self) -> Decimal {
         if self.input.currency == "AED" { Decimal::ONE } else { self.input.exchange_rate.unwrap_or(Decimal::ONE) }
     }
@@ -2630,11 +2644,7 @@ pub(crate) async fn issue_loaded(
         };
         // Checked first: a draft moved to another buyer must not keep the status of someone else's invoice.
         let invoice = if self_billed { "self_billed" } else { "invoice" };
-        if !o.issued()
-            || o.kind != invoice
-            || o.doc.input.credit()
-            || o.doc.input.customer_id != s.doc.input.customer_id
-        {
+        if !o.issued() || o.kind != invoice || o.doc.input.credit() || !o.doc.same_customer(&s.doc) {
             return Err(invalid());
         }
         // A sale our customer self-bills: while its agreement covers them, the customer issues the notes correcting it
@@ -3047,7 +3057,7 @@ async fn credit_references(
             || o.kind != "invoice"
             || o.doc.input.debit_note.is_some()
             || o.doc.input.deposit
-            || o.doc.input.customer_id != s.doc.input.customer_id
+            || !o.doc.same_customer(&s.doc)
             || o.doc.input.currency != s.doc.input.currency
             || o.doc.fx() != s.doc.fx()
             || Some(o.doc.b2c) != b2c
@@ -3871,7 +3881,7 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
         .ok_or_else(|| AppError::field("invoice_id", "required"))?;
     let mut inv = load(st, ctx, target).await.map_err(|_| AppError::field("invoice_id", "invalid"))?;
     let (a, b) = (&inv.doc.input, &cn.doc.input);
-    if !inv.issued() || inv.kind != "invoice" || a.currency != b.currency || a.customer_id != b.customer_id {
+    if !inv.issued() || inv.kind != "invoice" || a.currency != b.currency || !inv.doc.same_customer(&cn.doc) {
         return Err(AppError::field("invoice_id", "invalid"));
     }
     let held = crate::payments::held_by_refunds(st, ctx, &cn).await?;

@@ -2689,6 +2689,8 @@ come back. Restoring the same file twice adds nothing. Expected purchases stay o
 until confirmed. Use a full backup for a supplier write-off notice, an applied advance or credit, a set-off,
 a loan or a retention payment. The JSON merge reports these purchases as errors.
 An issued invoice whose customer was deleted keeps the buyer printed on it.
+If both documents have lost their customer link, they must have the same saved buyer ID and
+matching tax registration details to apply a credit.
 Nothing can be imported into a filed VAT period, payments included.
 
 ### 11.3 Database backups (for the operator)

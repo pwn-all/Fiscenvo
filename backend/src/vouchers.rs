@@ -98,7 +98,7 @@ fn group<'a>(all: &'a [Stored], s: &'a Stored, pid: Uuid) -> Option<Vec<(&'a Sto
     let mut out = vec![(s, p)];
     if let Some(key) = group_key(p) {
         for o in all.iter().filter(|o| o.id != s.id && o.kind == s.kind && o.issued()) {
-            if o.doc.input.currency != s.doc.input.currency || o.doc.input.customer_id != s.doc.input.customer_id {
+            if o.doc.input.currency != s.doc.input.currency || !o.doc.same_customer(&s.doc) {
                 continue;
             }
             // The same presentation of a cheque (its payments of one day: presented again after a bounce, it pays
