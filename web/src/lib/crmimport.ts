@@ -2,7 +2,7 @@
 // HTML ".xls", Salesforce's ZIP), recognising each file and its columns by preset, and turning the rows
 // into the bundle POST /crm/import takes. Pure functions; the server checks everything again.
 import { countryCode } from './countries.ts';
-import { elements, excelDate, normDate, normDecimal, parseCsv, readXlsx, unzip, xmlText, type Csv, type DateFormat } from './importers.ts';
+import { INVALID_CELL, elements, excelDate, normDate, normDecimal, parseCsv, readXlsx, unzip, xmlText, type Csv, type DateFormat } from './importers.ts';
 
 export type CrmSource = 'salesforce' | 'hubspot' | 'zoho' | 'pipedrive' | 'dynamics' | 'freshsales' | 'bitrix24' | 'kommo' | 'other';
 export const CRM_SOURCES: CrmSource[] = ['salesforce', 'hubspot', 'zoho', 'pipedrive', 'dynamics', 'freshsales', 'bitrix24', 'kommo', 'other'];
@@ -474,7 +474,7 @@ export function toBundle(files: CrmFile[], fmt: DateFormat): Bundle {
 				const st = status(r);
 				if (st) d.status = st;
 				else delete d.status;
-				if (d.amount) d.amount = normDecimal(d.amount) ?? d.amount;
+				if (d.amount) d.amount = normDecimal(d.amount) ?? INVALID_CELL;
 				if (d.currency) d.currency = currencyCode(d.currency);
 				for (const k of ['close_date', 'created'] as const) if (d[k]) d[k] = day(d[k]!, fmt);
 				out.deals.push(d);

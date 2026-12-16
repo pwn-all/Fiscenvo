@@ -2643,6 +2643,10 @@ backup is recorded in the audit log as `data.exported`.
 
 **CSV exports** (accountant and above): customers, invoices and expenses, readable in Excel.
 
+**Spreadsheet imports.** Check the preview before importing. A cell such as `1.2E+4` means
+12,000.00. Use one number per amount cell. Correct any `#VALUE!` entries in the source file
+and check the mapping again.
+
 ### 11.2 Restoring from a backup
 
 A backup is restored into a **new, empty company**, never over a company in use.

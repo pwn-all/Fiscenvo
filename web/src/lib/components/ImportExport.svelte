@@ -5,7 +5,7 @@
 	import { seesAll } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, today } from '#lib/format.ts';
-	import { autoMap, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
+	import { autoMap, INVALID_CELL, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
 	import type { ImportResult } from '#lib/types.ts';
 	import { customColumns, loadFields, type FieldDef } from '#lib/custom.ts';
 	import Field from './Field.svelte';
@@ -144,7 +144,21 @@
 		try {
 			// The check always lists every possible duplicate; only the import sends the confirmed ones.
 			const allow_duplicates = dryRun ? [] : allowed;
-			csvResult = await post<ImportResult>(`/api/companies/${cid}/import/${kind}`, { rows, dry_run: dryRun, allow_duplicates });
+			const sent = rows;
+			const result = await post<ImportResult>(`/api/companies/${cid}/import/${kind}`, { rows: sent, dry_run: dryRun, allow_duplicates });
+			// A decimal that cannot be read fails before the usual field checks.
+			for (const issue of result.errors) {
+				const row = sent[issue.row];
+				if (issue.fields._ === 'invalid' && row && 'net_amount' in row) {
+					for (const key of ['net_amount', 'vat_amount'] as const) {
+						if (row[key] === INVALID_CELL) {
+							delete issue.fields._;
+							issue.fields[key] = 'invalid';
+						}
+					}
+				}
+			}
+			csvResult = result;
 			allowed = [];
 			if (!dryRun) {
 				toast(t('io.imported', { n: created(csvResult) }));
@@ -167,7 +181,7 @@
 	);
 	function cell(r: Record<string, any>, k: string) {
 		if (k === 'credit_note') {
-			if (r.credit_note === null) return t('v.invalid');
+			if (typeof r.credit_note !== 'boolean') return t('v.invalid');
 			return r.credit_note ? t('exp.credit_note') : r.debit_note ? t('io.field.debit_note') : t('io.purchase');
 		}
 		return k === 'city' || k === 'country' ? (r.address?.[k] ?? '') : (r[k] ?? '');
@@ -189,7 +203,7 @@
 				{#each r.errors.slice(0, 50) as e (e.row)}
 					<li>
 						<span class="strong">{t('io.line', { n: line(e.row) })}</span>
-						{Object.entries(e.fields).map(([f, code]) => `${tc('io.field', f.replace(/^address\./, ''))}: ${tc('v', code)}`).join(' · ')}
+						{Object.entries(e.fields).map(([f, code]) => f === '_' ? tc('v', code) : `${tc('io.field', f.replace(/^address\./, ''))}: ${tc('v', code)}`).join(' · ')}
 					</li>
 				{/each}
 			</ul>

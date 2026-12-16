@@ -1,8 +1,8 @@
 // CSV import from other apps (Zoho Books, QuickBooks, Xero, spreadsheets): parsing, header auto-mapping
 // and value normalisation. Pure functions; the server validates every row again.
-import { sumAmounts } from './calc.ts';
+import { decimalInput, sumAmounts } from './calc.ts';
 import { countryCode } from './countries.ts';
-import type { CustomerInput, Emirate, ExpenseInput } from './types.ts';
+import { CURRENCIES, type CustomerInput, type Emirate, type ExpenseInput } from './types.ts';
 
 export type CsvRow = { line: number; cells: string[] };
 export type Csv = { headers: string[]; rows: CsvRow[] };
@@ -171,24 +171,43 @@ export function normDate(input: string, fmt: DateFormat): string | null {
 	return `${y}-${mo.padStart(2, '0')}-${d.padStart(2, '0')}`;
 }
 
-/** "1,234.56", "1.234,56", "AED 99", "(12.5)", "AED -5", "5-" → plain decimal with 2 places, rounded half away from zero. */
+// The API removes blank and null fields before validation. Keep malformed cells
+// as explicit spreadsheet errors so an invalid value never defaults to zero.
+export const INVALID_CELL = '#VALUE!';
+const currencyAffix = new RegExp('^(?:' + CURRENCIES.join('|') + '|\\p{Sc})|(?:' + CURRENCIES.join('|') + '|\\p{Sc})$', 'iu');
+
+/** A whole spreadsheet amount, optionally signed, grouped, currency-labelled or in scientific notation.
+ * Move the decimal point in text, then round once with the ordinary exact money arithmetic. */
 export function normDecimal(input: string): string | null {
-	let s = input.trim();
-	// A minus anywhere (before or after a currency, trailing, U+2212) or the amount in brackets.
-	// Indexes, not /\(.*\d.*\)/: that regex backtracks cubically on a long "(1(1(1..." cell.
-	const [open, close] = [s.indexOf('('), s.lastIndexOf(')')];
-	const negative = (open >= 0 && close > open && /\d/.test(s.slice(open, close))) || /[-\u2212]/.test(s);
-	s = s.replace(/[^\d.,]/g, '');
-	if (!s) return null;
-	const dot = s.lastIndexOf('.');
-	const comma = s.lastIndexOf(',');
-	if (dot >= 0 && comma >= 0) s = comma > dot ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
-	else if (comma >= 0) {
-		const decimals = s.length - comma - 1;
-		s = s.split(',').length === 2 && decimals > 0 && decimals <= 2 ? s.replace(',', '.') : s.replace(/,/g, '');
-	}
-	if (!/^\d+(\.\d+)?$/.test(s)) return null;
-	return sumAmounts([negative ? `-${s}` : s]);
+	const trimmed = input.trim();
+	if (!trimmed || trimmed.length > 128) return null;
+	const text = trimmed.replace(/[٠-٩٫]/g, decimalInput).replace(/٬/g, ',').replace(/\u2212/g, '-');
+	let s = text.replace(currencyAffix, '').trim();
+	const outerCurrency = s !== text;
+	const brackets = s.startsWith('(') && s.endsWith(')');
+	const negative = brackets || s.startsWith('-') || s.endsWith('-');
+	if (brackets) s = s.slice(1, -1);
+	else if (/^[-+]/.test(s)) s = s.slice(1);
+	else if (s.endsWith('-')) s = s.slice(0, -1);
+	s = s.trim();
+	if (!outerCurrency) s = s.replace(currencyAffix, '').trim();
+	const number = /^([\d., '\u00a0\u202f]+)(?:e([+-]?\d+))?$/i.exec(s);
+	if (!number) return null;
+	const shift = Number(number[2] ?? 0);
+	if (Math.abs(shift) > 64) return null;
+	let mantissa = number[1]!;
+	if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(mantissa)) mantissa = mantissa.replace(/,/g, '');
+	else if (/^\d{1,3}(?:\.\d{3})+,\d+$/.test(mantissa)) mantissa = mantissa.replace(/\./g, '').replace(',', '.');
+	else if (/^\d{1,3}(?:[ '\u00a0\u202f]\d{3})+(?:[.,]\d+)?$/.test(mantissa)) mantissa = mantissa.replace(/[ '\u00a0\u202f]/g, '').replace(',', '.');
+	else if (/^\d+,\d{1,2}$/.test(mantissa)) mantissa = mantissa.replace(',', '.');
+	if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(mantissa)) return null;
+	const [whole, fraction = ''] = mantissa.split('.');
+	const digits = whole + fraction;
+	const point = whole!.length + shift;
+	const decimal = point <= 0 ? '0.' + '0'.repeat(-point) + digits
+		: point >= digits.length ? digits.padEnd(point, '0')
+		: digits.slice(0, point) + '.' + digits.slice(point);
+	return sumAmounts([negative ? '-' + decimal : decimal]);
 }
 
 const EMIRATE_NAMES: Record<string, Emirate> = {
@@ -238,7 +257,7 @@ export type PayrollRow = Record<string, string | number | undefined>;
 /** One register line for POST /payroll/import; the server matches the employee and checks everything. */
 export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): PayrollRow {
 	const get = cellOf(cells, map);
-	const amount = (f: string) => normDecimal(get(f)) ?? (get(f) ? get(f) : undefined);
+	const amount = (f: string) => get(f) ? (normDecimal(get(f)) ?? INVALID_CELL) : undefined;
 	const day = (f: string) => (get(f) ? (excelDate(get(f)) ?? normDate(get(f), fmt) ?? get(f)) : undefined);
 	const row: PayrollRow = {
 		name: opt(get('name')),
@@ -393,15 +412,15 @@ function documentKind(raw: string): 'bill' | 'credit' | 'debit' | null {
 	return null;
 }
 
-export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Omit<ExpenseInput, 'credit_note'> & { credit_note: boolean | null } {
+export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Omit<ExpenseInput, 'credit_note'> & { credit_note: boolean | typeof INVALID_CELL } {
 	const get = cellOf(cells, map);
 	const kind = documentKind(get('credit_note'));
 	let net = normDecimal(get('net'));
 	let vat = normDecimal(get('vat'));
 	const total = normDecimal(get('total'));
-	if (vat === null && net !== null && total !== null) vat = minus(total, net);
-	if (net === null && total !== null) net = vat !== null ? minus(total, vat) : total;
-	vat ??= '0.00';
+	if (!get('vat') && net !== null && total !== null) vat = minus(total, net);
+	if (!get('net') && total !== null) net = vat !== null ? minus(total, vat) : total;
+	vat ??= get('vat') ? INVALID_CELL : '0.00';
 	const supplier = get('supplier_name');
 	return {
 		date: normDate(get('date'), fmt) ?? get('date'),
@@ -409,13 +428,13 @@ export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Omit
 		supplier_trn: opt(get('supplier_trn').replace(/\D/g, '')),
 		supplier_country: 'AE',
 		document_number: opt(get('document_number')),
-		credit_note: kind === null ? null : kind === 'credit',
+		credit_note: kind === null ? INVALID_CELL : kind === 'credit',
 		debit_note: kind === 'debit',
 		original_document: opt(get('original_document')),
 		description: get('description') || supplier,
 		category: 'other',
 		currency: (get('currency') || 'AED').toUpperCase(),
-		net_amount: net ?? '',
+		net_amount: get('total') && total === null ? INVALID_CELL : (net ?? (get('net') ? INVALID_CELL : '')),
 		vat_amount: vat,
 		treatment: Number(vat) > 0 ? 'standard' : 'out_of_scope',
 		recoverable_percent: '100'
@@ -653,8 +672,11 @@ export function mapSettlement(csv: Csv, m: SettlementMapping, preset: string): M
 	}
 	// Amazon: the settlement's own first row carries the total paid and its deposit date.
 	if (!payouts.length && m.payout >= 0) {
-		const total = csv.rows.map((r) => cell(r.cells, m.payout)).find(Boolean);
-		const value = total ? normDecimal(total) : null;
+		const first = csv.rows.find((r) => cell(r.cells, m.payout));
+		const value = first ? normDecimal(cell(first.cells, m.payout)) : null;
+		if (first && value === null && !problems.some((p) => p.line === first.line)) {
+			problems.push({ line: first.line, error: 'amount' });
+		}
 		const when = csv.rows.map((r) => dayOf(cell(r.cells, m.payout_date), m.date_format)).find((d) => d);
 		if (value !== null && Number(value) !== 0) payouts.push({ date: when ?? latest, amount: value, reference });
 	}
@@ -685,7 +707,8 @@ export type OpeningRow = {
 export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat): OpeningRow {
 	const get = cellOf(cells, map);
 	const amount = (s: string) => (s ? normDecimal(s) : null);
-	const open = amount(get('open')) ?? amount(get('total')) ?? '';
+	const balance = get('open') || get('total');
+	const open = amount(balance) ?? (balance ? INVALID_CELL : '');
 	const total = amount(get('total'));
 	const credit = /credit|^cn$|return/i.test(get('credit')) || open.startsWith('-');
 	const abs = (x: string | null) => (x && x.startsWith('-') ? x.slice(1) : (x ?? undefined));
@@ -697,7 +720,7 @@ export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat): Open
 		trn: opt(get('trn').replace(/\D/g, '')),
 		currency: opt(get('currency').toUpperCase()),
 		rate: opt(get('rate')),
-		total: abs(total),
+		total: get('total') && total === null ? INVALID_CELL : abs(total),
 		open: abs(open) ?? '',
 		credit
 	};

@@ -416,7 +416,9 @@ If pay is calculated in an outside payroll system, import its monthly register i
 the run by hand. Go to **Payroll → Import from your payroll system**.
 
 1. **Upload** the register as CSV or Excel (`.xlsx`, first worksheet only). The file is read in the
-   browser. One row per employee, with a header row.
+   browser. One row per employee, with a header row. The importer reads the whole amount,
+   including scientific notation (`1.2E+4` is AED 12,000.00), and rounds to fils once. Correct
+   any cells containing broken exponents, partial numbers or invalid grouping before importing.
 2. **Map the columns.** Headers are matched automatically. You can change the mapping and save it
    as a **preset** for the company, for example one per payroll provider. Presets are stored
    encrypted with the payroll settings. No provider formats are built in; "Detect from headers" is
