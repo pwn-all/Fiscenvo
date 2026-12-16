@@ -244,6 +244,9 @@
 			{#if !schedule || !docs}
 				<div class="skeleton" style="height: 160px"></div>
 			{:else}
+				{#if docs.tp_ambiguous?.length}
+					<div class="alert warn" role="alert">{t('chk.ct_tp_ambiguous_party')} ({docs.tp_ambiguous.length})</div>
+				{/if}
 				<div class="alert {schedule.related_required ? 'warn' : ''}">
 					<strong>{t('tp.related_total', { amount: money(schedule.related_total) })}</strong> ·
 					{schedule.related_required
@@ -401,6 +404,7 @@
 			bind:value={customerPick}
 			options={[{ value: '', label: t('rp.customer_none') }, ...customers.map((c) => ({ value: c.id, label: c.name }))]}
 			oninput={pickCustomer}
+			error={errs.customer_id}
 		/>
 		<Field id="rp-name" label={t('rp.name')} hint={t('rp.name_hint')} bind:value={draft.name} error={errs.name} maxlength={200} />
 		<div class="grid c2">

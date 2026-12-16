@@ -3624,3 +3624,33 @@ async fn separate_ct_returns_include_sales_within_a_vat_group() {
     let classified = b.ok("GET", &format!("{ct}/classification"), None).await;
     assert_eq!(classified["related"][0]["id"], id);
 }
+
+#[tokio::test]
+async fn a_customer_link_beats_a_shared_trn_without_guessing() {
+    let Some((mut b, _)) = owner("tp-link").await else { return };
+    let cid = company(&mut b, "Falcon", "100123456700003").await;
+    let base = format!("/api/companies/{cid}");
+    let trn = "100444444400003";
+    let buyer = customer(&mut b, &cid, "East", trn).await;
+    sell(&mut b, &cid, &buyer, "2025-03-10", &[("S", "41000000")]).await;
+    spend(&mut b, &cid, "2025-04-01", "25", "East", Some(trn)).await;
+    let tags = json!({"parties":[
+        {"name":"North","trn":trn,"country":"AE","basis":"director","connected_person":true},
+        {"name":"East","trn":trn,"country":"AE","basis":"control","related_party":true,"customer_id":buyer}
+    ]});
+    let path = format!("{base}/ct-profile/related-parties");
+    let tags = b.ok("PUT", &path, Some(tags)).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let f = b.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!(tp["related_total"], "41000025.00");
+    assert_eq!(tp["related_required"], true);
+    assert!(!has_check(&f, "ct_tp_ambiguous_party"));
+    let mut parties = tags["related_parties"].clone();
+    parties[1]["customer_id"] = Value::Null;
+    parties.as_array_mut().unwrap().reverse();
+    b.ok("PUT", &path, Some(json!({"parties":parties}))).await;
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["transfer_pricing"]["related_total"], "25.00");
+    assert!(has_check(&f, "ct_tp_ambiguous_party"));
+}

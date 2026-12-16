@@ -163,6 +163,7 @@ export type Classification = {
 	qualifying_free_zone: boolean;
 	revenue: QfzpLine[];
 	related: TpTxn[];
+	tp_ambiguous?: string[];
 	tp_manual: TpManual[];
 	tp_values: Record<string, TpValue>;
 };

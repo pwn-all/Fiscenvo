@@ -90,12 +90,35 @@ pub struct Party {
     pub independent: bool,
 }
 
-impl Party {
-    fn is_sale(&self, s: &Stored) -> bool {
-        let c = s.doc.customer.as_ref();
-        c.is_some_and(|c| Some(c.id) == self.customer_id)
-            || self.trn.is_some() && c.and_then(|c| c.data.trn.as_ref()) == self.trn.as_ref()
+// A registration number can belong to several parties in a VAT group.
+// A tie is a document for review, never a choice based on the order of the tags.
+fn unique<'a>(mut candidates: impl Iterator<Item = &'a Party>) -> Result<Option<&'a Party>, ()> {
+    let first = candidates.next();
+    if candidates.next().is_some() { Err(()) } else { Ok(first) }
+}
+
+fn sale_party<'a>(parties: &'a [Party], s: &Stored) -> Result<Option<&'a Party>, ()> {
+    let Some(c) = &s.doc.customer else { return Ok(None) };
+    if let Some(exact) = unique(parties.iter().filter(|p| p.customer_id == Some(c.id)))? {
+        return Ok(Some(exact));
     }
+    unique(parties.iter().filter(|p| p.trn.is_some() && p.trn == c.data.trn))
+}
+
+fn purchase_party<'a>(parties: &'a [Party], e: &StoredExpense) -> Result<Option<&'a Party>, ()> {
+    let name_matches = |p: &&Party| e.data.supplier_name.trim().eq_ignore_ascii_case(p.name.trim());
+    if let Some(trn) = &e.data.supplier_trn {
+        let by_trn = parties.iter().filter(|p| p.trn.as_ref() == Some(trn));
+        match unique(by_trn.clone()) {
+            Ok(Some(p)) => return Ok(Some(p)),
+            Err(()) => return unique(by_trn.filter(name_matches))?.map(Some).ok_or(()),
+            Ok(None) => {}
+        }
+    }
+    unique(parties.iter().filter(|p| p.is_purchase(e)))
+}
+
+impl Party {
     /// Expenses carry no supplier id: the TRN matches, else (one side has none) the exact supplier name.
     fn is_purchase(&self, e: &StoredExpense) -> bool {
         match (&self.trn, &e.data.supplier_trn) {
@@ -109,9 +132,17 @@ pub fn validate(parties: &mut [Party], e: &mut Errors) {
     if parties.len() > 500 {
         e.add("parties", "too_many");
     }
+    let mut customers = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
     for (i, p) in parties.iter_mut().enumerate() {
         if p.id.is_nil() {
             p.id = Uuid::now_v7();
+        }
+        if !ids.insert(p.id) {
+            e.add(format!("parties.{i}.id"), "duplicate");
+        }
+        if p.customer_id.is_some_and(|id| !customers.insert(id)) {
+            e.add(format!("parties.{i}.customer_id"), "duplicate");
         }
         p.trn = p.trn.take().map(|t| v::compact_upper(&t)).filter(|t| !t.is_empty());
         p.country = p.country.to_ascii_uppercase();
@@ -128,7 +159,6 @@ pub fn validate(parties: &mut [Party], e: &mut Errors) {
             e.add(format!("parties.{i}.basis"), "invalid");
         }
     }
-    let ids: Vec<Uuid> = parties.iter().map(|p| p.id).collect();
     for (i, p) in parties.iter_mut().enumerate() {
         p.related_parties.sort();
         p.related_parties.dedup();
@@ -256,10 +286,29 @@ pub fn collect(
     overrides: &BTreeMap<Uuid, String>,
     manual: &[Manual],
 ) -> Vec<Txn> {
+    collect_checked(parties, invoices, expenses, overrides, manual).0
+}
+
+/// Also return the ids of documents whose counterparty needs confirmation.
+pub(crate) fn collect_checked(
+    parties: &[Party],
+    invoices: &[Stored],
+    expenses: &[StoredExpense],
+    overrides: &BTreeMap<Uuid, String>,
+    manual: &[Manual],
+) -> (Vec<Txn>, Vec<Uuid>) {
+    let mut ambiguous = Vec::new();
+    let mut matched = |id, found| match found {
+        Ok(p) => p,
+        Err(()) => {
+            ambiguous.push(id);
+            None
+        }
+    };
     let mut out = Vec::new();
     // A disclosed agent's invoices are its principal's transactions (Decree-Law Art. 9(1)), not ours.
     for s in invoices.iter().filter(|s| !s.doc.input.agent()) {
-        let Some(p) = parties.iter().find(|p| p.is_sale(s)) else { continue };
+        let Some(p) = matched(s.id, sale_party(parties, s)) else { continue };
         let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         for (kind, amount) in sale_amounts(s, overrides.get(&s.id).map(String::as_str)) {
             out.push(Txn {
@@ -277,7 +326,7 @@ pub fn collect(
     }
     // A release from customs suspension books only import VAT: its goods were counted when they arrived.
     for e in expenses.iter().filter(|e| !e.data.customs_release) {
-        let Some(p) = parties.iter().find(|p| p.is_purchase(e)) else { continue };
+        let Some(p) = matched(e.id, purchase_party(parties, e)) else { continue };
         let kind = overrides.get(&e.id).cloned().unwrap_or_else(|| default_purchase_type(e).to_string());
         out.push(Txn {
             id: Some(e.id),
@@ -302,13 +351,13 @@ pub fn collect(
         amount: round2(m.amount),
         by: "manual",
     }));
-    out
+    (out, ambiguous)
 }
 
 /// Expenses whose Connected Person flag disagrees with the tags: flagged but from no tagged
 /// Connected Person, and from a tagged Connected Person but not flagged.
 pub fn flag_mismatches(parties: &[Party], expenses: &[StoredExpense]) -> (Vec<Uuid>, Vec<Uuid>) {
-    let tagged = |e: &StoredExpense| parties.iter().any(|p| p.connected_person && p.is_purchase(e));
+    let tagged = |e: &StoredExpense| matches!(purchase_party(parties, e), Ok(Some(p)) if p.connected_person);
     let untagged = expenses.iter().filter(|e| e.data.connected_person && !tagged(e)).map(|e| e.id).collect();
     let unflagged = expenses.iter().filter(|e| !e.data.connected_person && tagged(e)).map(|e| e.id).collect();
     (untagged, unflagged)

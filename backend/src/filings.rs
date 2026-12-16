@@ -2388,9 +2388,10 @@ fn transfer_pricing_of(
     inp: &Inputs,
     data: &FilingData,
     adjustments: &mut BTreeMap<String, Decimal>,
-) -> (transfer_pricing::Schedule, bool) {
+) -> (transfer_pricing::Schedule, bool, Vec<Uuid>) {
     let parties = &profile.related_parties;
-    let txns = transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &data.tp_overrides, &data.tp_manual);
+    let (txns, ambiguous) =
+        transfer_pricing::collect_checked(parties, &inp.invoices, &inp.expenses, &data.tp_overrides, &data.tp_manual);
     let mut tp = transfer_pricing::schedule(parties, &txns, &data.tp_values);
     let mut dropped = false;
     if profile.connected_limit_exempt() {
@@ -2402,7 +2403,7 @@ fn transfer_pricing_of(
             adjustments.insert(key.into(), amount);
         }
     }
-    (tp, dropped)
+    (tp, dropped, ambiguous)
 }
 
 type FreeZonePeriod = (qfzp::Result, Vec<qfzp::Line>);
@@ -2682,7 +2683,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
 
     // Transfer pricing disclosure from the tagged counterparties, with what the return recorded of each row
     // (docs/CORPORATE-TAX.md): its upward adjustments raise taxable income, its downward ones once the FTA approved them.
-    let (tp, connected_excess_dropped) = transfer_pricing_of(&profile, inp, &f.data, &mut adjustments);
+    let (tp, connected_excess_dropped, ambiguous) = transfer_pricing_of(&profile, inp, &f.data, &mut adjustments);
     let (untagged, unflagged) = transfer_pricing::flag_mismatches(&profile.related_parties, &inp.expenses);
 
     let (mut input, pl) = corporate_tax::period_input(
@@ -2793,6 +2794,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     {
         check(&mut checks, "ct_connected_persons_review", "warning", vec![connected_paid.to_string()]);
     }
+    check(&mut checks, "ct_tp_ambiguous_party", "warning", ambiguous.iter().map(Uuid::to_string).collect());
     check(&mut checks, "ct_connected_untagged", "warning", untagged.iter().map(Uuid::to_string).collect());
     check(&mut checks, "ct_connected_unflagged", "warning", unflagged.iter().map(Uuid::to_string).collect());
     if tp.related_required {
@@ -5725,7 +5727,7 @@ struct FiledIn {
 async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     let profile = corporate_tax::load_profile(st, ctx).await?;
     let inp = inputs(st, ctx, &f.period, ct_document).await?;
-    let related = transfer_pricing::collect(
+    let (related, ambiguous) = transfer_pricing::collect_checked(
         &profile.related_parties,
         &inp.invoices,
         &inp.expenses,
@@ -5756,7 +5758,7 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
     Ok(json!({
         "period_start": f.period.start.to_string(), "period_end": f.period.end.to_string(), "status": f.status,
         "qualifying_free_zone": profile.qualifying_free_zone, "revenue": revenue,
-        "related": related, "tp_manual": f.data.tp_manual, "tp_values": f.data.tp_values,
+        "related": related, "tp_ambiguous": ambiguous, "tp_manual": f.data.tp_manual, "tp_values": f.data.tp_values,
     }))
 }
 

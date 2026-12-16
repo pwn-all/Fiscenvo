@@ -254,6 +254,7 @@ export const en = {
 	'v.financial_year_differs': 'Its financial year ends in another month',
 	'v.tax_settings_missing': 'Set up its tax calendar first',
 
+	'chk.ct_tp_ambiguous_party': 'Some documents match several parties and are excluded. Link each customer, check supplier names or add the transaction manually.',
 	'chk.ct_connected_untagged': 'Expenses marked as paid to a connected person come from a supplier that is not tagged: tag it under Tax → Related parties',
 	'chk.ct_connected_unflagged': 'Expenses from a tagged connected person are not marked as such: mark them so the market value review covers them',
 	'chk.ct_tp_disclosure_required': 'Related Party transactions above AED 40M: complete the transfer pricing disclosure schedule',
@@ -538,6 +539,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.financial_year_differs': 'تنتهي سنتها المالية في شهر آخر',
 	'v.tax_settings_missing': 'أعدّ تقويمها الضريبي أولًا',
 
+	'chk.ct_tp_ambiguous_party': 'Some documents match several parties and are excluded. Link each customer, check supplier names or add the transaction manually.',
 	'chk.ct_connected_untagged': 'مصروفات مُعلَّمة كمدفوعة لشخص مرتبط من مورد غير مصنَّف: صنّفه في الضرائب ← الأطراف المرتبطة',
 	'chk.ct_connected_unflagged': 'مصروفات من شخص مرتبط مصنَّف غير مُعلَّمة كذلك: علّمها ليشملها التحقق من القيمة السوقية',
 	'chk.ct_tp_disclosure_required': 'معاملات الأطراف المرتبطة تتجاوز 40 مليون درهم: أكمل جدول إفصاح أسعار التحويل',

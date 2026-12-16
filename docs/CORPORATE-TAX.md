@@ -765,9 +765,11 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
 - **Tags.** In the CT profile, tag counterparties as Related Party (Art. 35) and/or Connected Person
   (Art. 36), with the reason (family, 50% ownership, control, permanent establishment, partnership,
   trust; owner, director, related to an owner or director), country of tax residence and TRN or TIN.
-  - A party is matched to invoices by customer or customer TRN, and to expenses by supplier TRN or,
-    when the party or the expense has none, the exact supplier name. A different TRN is another
-    supplier, whatever the name.
+  - A linked customer takes priority on invoices and credit notes. Otherwise the customer's TRN must
+    identify a single party. For expenses use a unique supplier TRN, or the exact supplier name within a shared
+    TRN. If one side has no TRN use a unique name. Different TRNs never match. Ambiguous documents stay out
+    with a `ct_tp_ambiguous_party` warning. Link the customer, correct the supplier name or enter the
+    transaction manually and remove the manual line if a later link resolves the match.
   - Accountants can tag; the rest of the profile stays admin-only.
 - **Aggregation.** Invoices, credit notes and expenses of the Tax Period (the same documents as the
   return), in AED net of VAT as booked (a margin-scheme sale less the VAT on its margins; a disclosed
@@ -944,7 +946,7 @@ predates MD229.
 | PUT | `/api/companies/:cid/ct-profile/related-parties` | accountant | `{ parties: Party[] }` → `Profile` |
 | PUT | `/api/companies/:cid/ct-profile/qfzp-rules` | accountant | `{ rules: { by: "item"\|"customer"\|"item_type"\|"account", key, class: "qualifying"\|"non_qualifying"\|"excluded"\|"qualifying_ip" }[] }` → `Profile` |
 | PUT | `/api/companies/:cid/ct-profile/participations` | accountant | `{ participations: Participation[] }` → `Profile` |
-| GET | `/api/companies/:cid/filings/ct/:start/classification` | read | `{ revenue: QfzpLine[], related: TpTxn[], tp_manual, status, … }` |
+| GET | `/api/companies/:cid/filings/ct/:start/classification` | read | `{ revenue: QfzpLine[], related: TpTxn[], tp_ambiguous: UUID[], tp_manual, status, … }` |
 | PUT | `/api/companies/:cid/filings/ct/:start/classification` | accountant, open return | `{ qfzp?: { <doc id>: class \| null }, tp?: { <doc id>: type \| null }, tp_manual?: Manual[] }`; `null` takes the document's choice back |
 | GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file, sealed like every return file ([TAX-FILING.md](TAX-FILING.md#return-files)) |
 | GET | `/api/companies/:cid/filings/ct/:start/local-file?format=csv\|xlsx\|pdf` | read | the local file's transactions (MD97 Art. 2(2)-(3)), sealed |
