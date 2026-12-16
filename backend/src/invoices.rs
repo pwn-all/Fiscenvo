@@ -592,6 +592,15 @@ impl InvoiceInput {
     pub fn credit(&self) -> bool {
         self.kind == "credit_note" || (self.kind == "self_billed" && self.credit_note.is_some())
     }
+    /// Only a rate entered for the same date of supply carries over (VAT Law Art. 69).
+    /// A credit note reverses its original at the original rate.
+    pub(crate) fn reset_rate(&mut self, rated_on: Option<&str>) {
+        let supply = self.supply_date.as_deref().unwrap_or(&self.issue_date);
+        if !self.credit() && rated_on != Some(supply) {
+            self.exchange_rate = None;
+        }
+    }
+
     fn set_flag(&mut self, i: usize, on: bool) {
         let f = &mut self.transaction_flags;
         // Before validation the string may be anything: only a well-formed position is touched.
@@ -2409,10 +2418,28 @@ pub async fn line_accounts(
 
 /// `insert_draft` inside the caller's transaction, returning the new id (a recurring run commits its
 /// claim and the draft together). The caller writes the audit entry.
-pub async fn insert_draft_in(
+pub async fn insert_draft_in(ctx: &CompanyCtx, db: &mut sqlx::PgConnection, input: InvoiceInput) -> AppResult<Uuid> {
+    insert_with_source(ctx, db, input, None).await
+}
+
+/// A new supply generated from a quote, order, retention or schedule (VAT Law Art. 69).
+pub(crate) async fn insert_generated(
+    st: &AppState,
     ctx: &CompanyCtx,
     db: &mut sqlx::PgConnection,
     mut input: InvoiceInput,
+    rated_on: Option<&str>,
+) -> AppResult<Uuid> {
+    input.reset_rate(rated_on);
+    let source = vat_rate(st, ctx, &mut input).await?;
+    insert_with_source(ctx, db, input, source).await
+}
+
+async fn insert_with_source(
+    ctx: &CompanyCtx,
+    db: &mut sqlx::PgConnection,
+    mut input: InvoiceInput,
+    fx_source: Option<crate::fx::Source>,
 ) -> AppResult<Uuid> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
@@ -2432,7 +2459,7 @@ pub async fn insert_draft_in(
         return Err(AppError::field("customer_id", "invalid"));
     }
     let id = Uuid::now_v7();
-    let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
+    let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), fx_source, ..Default::default() };
     sqlx::query("INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4)")
         .bind(id)
         .bind(ctx.id)

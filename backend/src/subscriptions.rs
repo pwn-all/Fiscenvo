@@ -229,7 +229,7 @@ async fn change(
             first.adjustments.extend_from_slice(&sub.pending);
             invoices::validate(&first)?;
         } else if !parts.is_empty() {
-            documents = prorated(&mut tx, &ctx, id, &d.template, &sub.plan, parts, period.0).await?;
+            documents = prorated(&st, &mut tx, &ctx, id, (&d.template, &sub.plan), parts, period.0).await?;
         }
     }
     let document = documents.first().copied();
@@ -304,11 +304,11 @@ fn differences(
 /// Increases and decreases need separate documents (VAT Decree-Law Art. 62).
 /// Save both with the plan so a failed credit cannot leave a stray invoice.
 async fn prorated(
+    st: &AppState,
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
-    t: &InvoiceInput,
-    plan: &str,
+    (t, plan): (&InvoiceInput, &str),
     parts: Vec<Adjustment>,
     start: Date,
 ) -> AppResult<Vec<Uuid>> {
@@ -375,7 +375,7 @@ async fn prorated(
             let reason = Some(format!("{plan} · Change of plan for the period starting {start}"));
             invoices::note_input(&orig, false, Some(lines), Some("DL8.61.1.C".into()), reason)
         };
-        documents.push(invoices::insert_draft_in(ctx, tx, input).await?);
+        documents.push(invoices::insert_generated(st, ctx, tx, input, None).await?);
     }
     Ok(documents)
 }

@@ -482,7 +482,7 @@ async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool) -> A
     let made = if order {
         crate::orders::insert_in(st, ctx, &mut tx, input, Some(q.id)).await?
     } else {
-        invoices::insert_draft_in(ctx, &mut tx, input).await?
+        invoices::insert_generated(st, ctx, &mut tx, input, Some(&q.doc.input.issue_date)).await?
     };
     q.status = "converted".into();
     q.invoice_id = (!order).then_some(made);
@@ -2629,7 +2629,7 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
                     frequency_code(&data.frequency, data.interval).map(String::from).or(input.billing_frequency.take());
             }
             async {
-                let id = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+                let id = invoices::insert_generated(st, ctx, &mut tx, input, None).await?;
                 crate::review::consider_in(&mut tx, ctx, "invoice", id, Some("rule")).await?;
                 Ok((id, None, false))
             }
@@ -2749,6 +2749,7 @@ async fn run_bill(
     b.date = date.to_string();
     (b.service_start, b.service_end) = (Some(date.to_string()), period_end(d, date).map(|e| e.to_string()));
     b.normalize();
+    b.exchange_rate = None; // The template's rate belongs to a different supply (VAT Law Art. 69).
     b.fx_source = crate::fx::vat_rate(st, ctx, &b.currency, &b.date, &mut b.exchange_rate).await?;
     b.due_date = Some(crate::suppliers::due_date(st, ctx, &b).await?);
     let day = b.validate()?;

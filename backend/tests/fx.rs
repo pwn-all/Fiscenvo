@@ -175,6 +175,58 @@ async fn exchange_rates() {
     let exp = owner.ok("POST", &format!("{base}/expenses"), Some(expense)).await;
     assert_eq!(exp["exchange_rate"], "3.976719", "{exp}");
     assert_eq!(exp["fx_source"], json!({ "provider": "cbuae", "date": "2019-03-15" }), "Sunday: Friday's publication");
+
+    // Generated tax documents use the publication for the new supply (VAT Law Art. 69).
+    let mut template = invoice(Some("4"));
+    template["currency"] = json!("EUR");
+    let schedule = |date: &str| {
+        json!({"template":template,"frequency":"monthly","start_date":date,
+        "auto_issue":true,"max_runs":1})
+    };
+    let recurring = format!("{base}/recurring");
+    let sale = owner.ok("POST", &recurring, Some(schedule("2019-03-17"))).await;
+    let missing = owner.ok("POST", &recurring, Some(schedule("2019-06-05"))).await;
+    let bills = format!("{base}/recurring-bills");
+    let bill = owner.ok("POST", &bills, Some(json!({
+        "frequency":"monthly","start_date":"2019-03-17","max_runs":1,"book":true,
+        "bill":{"supplier_name":"Gulf Paper","supplier_trn":"100222333444003","description":"Paper",
+        "category":"office","currency":"EUR","exchange_rate":"4","net_amount":"1000","vat_amount":"50","treatment":"standard"}
+    }))).await;
+    owner.ok("POST", &format!("{base}/automation/run"), None).await;
+    let detail = async |b: &mut Browser, path: &str, schedule: &Value| {
+        b.ok("GET", &format!("{path}/{}", schedule["id"].as_str().unwrap()), None).await
+    };
+    let generated = async |b: &mut Browser, path: &str, schedule: &Value, kind: &str| {
+        let run = detail(b, path, schedule).await;
+        let document = run["history"][0]["document_id"].as_str().expect("document created");
+        b.ok("GET", &format!("{base}/{kind}/{document}"), None).await
+    };
+    let issued = generated(&mut owner, &recurring, &sale, "invoices").await;
+    let booked = generated(&mut owner, &bills, &bill, "expenses").await;
+    let paused = detail(&mut owner, &recurring, &missing).await;
+    let po = owner
+        .ok(
+            "POST",
+            &format!("{base}/purchase-orders"),
+            Some(json!({
+                "supplier":{"name":"Gulf Office","trn":"100222333444003"},"issue_date":"2019-03-01",
+                "currency":"EUR","exchange_rate":"4","lines":[line]
+            })),
+        )
+        .await;
+    let path = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    owner.ok("POST", &format!("{path}/mark-sent"), None).await;
+    let purchase =
+        owner.ok("POST", &format!("{path}/bill"), Some(json!({"date":"2019-03-17","document_number":"PO-FX"}))).await;
+    let docs = [&issued, &booked, &purchase["expense"]];
+    assert_eq!(docs.map(|d| d["exchange_rate"].as_str()), [Some("3.976719"); 3]);
+    for doc in docs {
+        assert_eq!(doc["fx_source"], json!({"provider":"cbuae","date":"2019-03-15"}));
+    }
+    assert_eq!(issued["status"], "issued");
+    assert_eq!(issued["totals"]["tax_total_aed"], "198.84");
+    assert_eq!(paused["history"], json!([]));
+    assert_eq!(paused["next_run"], "2019-06-05");
     // A date of supply ahead takes today's publication, so its rate, pre-filled, is recognised.
     let today = fiscenvo::invoices::today();
     sqlx::query("INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES ('cbuae', $1, 'ISK', 'AED', 0.0266) ON CONFLICT DO NOTHING")
@@ -182,6 +234,30 @@ async fn exchange_rates() {
         .execute(&db)
         .await
         .unwrap();
+    // Converting an old quote to an order today cannot make its historical rate current
+    // for a deposit invoiced on the same day as the order.
+    let mut estimate = invoice(Some("0.03"));
+    estimate["currency"] = json!("ISK");
+    let estimate = owner.ok("POST", &format!("{base}/quotes"), Some(estimate)).await;
+    let quote = estimate["id"].as_str().unwrap();
+    let converted = owner.ok("POST", &format!("{base}/quotes/{quote}/order"), None).await;
+    let order = format!("{base}/sales-orders/{}", converted["order_id"].as_str().unwrap());
+    owner.ok("POST", &format!("{order}/status"), Some(json!({"status":"confirmed"}))).await;
+    let deposit = owner.ok("POST", &format!("{order}/deposit"), Some(json!({"percent":"20"}))).await;
+    let path = format!("{base}/invoices/{}", deposit["invoice_id"].as_str().unwrap());
+    let sale = owner.ok("GET", &path, None).await;
+    assert_eq!(sale["exchange_rate"], "0.0266");
+    assert_eq!(sale["fx_source"]["date"], today.to_string());
+    // Cancellation reverses the old rate. The new supply is at today's rate.
+    let mut previous = invoice(Some("0.03"));
+    previous["currency"] = json!("ISK");
+    let old = owner.ok("POST", &format!("{base}/invoices"), Some(previous)).await;
+    let path = format!("{base}/invoices/{}", old["id"].as_str().unwrap());
+    owner.ok("POST", &format!("{path}/issue"), Some(json!({}))).await;
+    let replacement = owner.ok("POST", &format!("{path}/reissue"), Some(json!({}))).await;
+    assert_eq!(replacement["credit_note"]["exchange_rate"], "0.03");
+    assert_eq!(replacement["draft"]["exchange_rate"], "0.0266");
+    assert_eq!(replacement["draft"]["fx_source"]["date"], today.to_string());
     let mut ahead = invoice(Some("0.0266"));
     ahead["currency"] = json!("ISK");
     ahead["issue_date"] = json!((today + time::Duration::days(30)).to_string());

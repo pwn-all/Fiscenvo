@@ -126,11 +126,20 @@ key. A company that chose nothing uses the server's default: `FX_PROVIDER` (the 
 
 ## Where rates are used
 
+VAT Decree-Law Art. 69 requires conversion on the date of supply. Each recurring invoice or bill, bill made
+from a purchase order, subscription charge and retention release looks up its own CBUAE rate. A quote or
+standalone sales order can carry a rate to an invoice only for the same day. An order converted from a
+quote keeps its estimate, so its deposit and final invoices always look up their own rates. If no rate is
+available, the conversion stops (`422 exchange_rate: required`) and a scheduled run pauses for retry.
+Credit notes keep the original rate. **Credit and re-issue** applies the rate for the new supply to the
+replacement draft. A retention release clears the original carrying amount in 1105 even when its own VAT
+uses a new rate.
+
 | Where | Rate | Recorded |
 | --- | --- | --- |
 | Invoice, debit note, self-billed invoice, quote, recurring template, won deal → document | CBUAE, date of supply (supply date, else issue date) | `fx_source` on the invoice |
 | Expense (purchase) | CBUAE, the expense's date | `fx_source` on the expense |
-| Purchase order | CBUAE, its date (it becomes the bill's rate) | – |
+| Purchase order | CBUAE, its date. The bill uses its own date | `fx_source` on the bill |
 | Project billing (non-AED project) | CBUAE, the invoice date | `fx_source` on the invoice |
 | Point of sale currencies | CBUAE, today ("Use today's Central Bank rates" in the till settings); each sale still takes the rate of its own day ([POS.md](POS.md#other-currencies)) | – |
 | Bank account in another currency | the company's provider, the opening date | – |

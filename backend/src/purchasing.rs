@@ -1232,7 +1232,6 @@ fn bill_data(po: &Po, catalogue: &[items::Item], date: String, bill: &[BilledLin
         supplier_country: d.supplier.country.clone(),
         description: format!("{}: {}", po.number, descriptions.join("; ")).chars().take(500).collect(),
         currency: d.currency.clone(),
-        exchange_rate: d.exchange_rate,
         lines,
         notes: Some(format!("From purchase order {}", po.number)),
         custom_fields: d.custom_fields.clone(),
@@ -1259,6 +1258,8 @@ pub async fn bill_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: BillIn) -> 
         }
     }
     data.normalize();
+    // The supplier bill has its own date of supply (VAT Law Art. 69).
+    data.fx_source = crate::fx::vat_rate(st, ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
     data.due_date = Some(crate::suppliers::due_date(st, ctx, &data).await?);
     let day = data.validate()?;
     // The duplicate check of manual entry (FTA checklist 2.17) in the transaction that claims the order: a second

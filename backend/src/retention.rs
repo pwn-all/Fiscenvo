@@ -416,7 +416,7 @@ async fn release(
     }
     e.finish()?;
     let input = release_input(&s, amount, remaining(&s, &docs, None, None));
-    let inv = invoices::insert_draft_in(&ctx, &mut tx, input).await?;
+    let inv = invoices::insert_generated(&st, &ctx, &mut tx, input, None).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "retention_of": id }))
         .await;
@@ -453,7 +453,6 @@ fn release_input(s: &Stored, amount: Decimal, mut parts: Parts) -> InvoiceInput 
         customer_id: o.customer_id,
         issue_date: invoices::today().to_string(),
         currency: o.currency.clone(),
-        exchange_rate: o.exchange_rate,
         transaction_flags: o.transaction_flags.clone(),
         purchase_order: o.purchase_order.clone(),
         buyer_reference: o.buyer_reference.clone(),

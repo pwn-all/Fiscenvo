@@ -871,6 +871,8 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     let mut input = orig.doc.input.clone();
     (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);
     input.issue_date_reason = None; // dated today: no other date to explain
+    let old = &orig.doc.input;
+    input.reset_rate(Some(old.supply_date.as_deref().unwrap_or(&old.issue_date)));
     // A new invoice: a value archived since (a branch closed) gives way to that dimension's defaults (docs/DIMENSIONS.md).
     let dims = crate::dimensions::load(st, ctx).await?;
     input.lines.iter_mut().for_each(|l| crate::dimensions::without_archived(&dims, &mut l.dims));

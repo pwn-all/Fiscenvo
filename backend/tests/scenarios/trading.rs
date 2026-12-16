@@ -350,12 +350,21 @@ async fn trading_company_month() {
     omar.post(&format!("{eur_url}/mark-sent"), json!({})).await;
     omar.post(&format!("{eur_url}/receive"), json!({ "date": "2026-11-14" })).await;
     check_books(&mut omar, &base, &today, "EUR goods received", unbilled("6018.45")).await;
+    // The bill needs its own publication. In this example the order rate still holds.
+    sqlx::query(
+        "INSERT INTO fx_rates (provider, date, base, currency, rate) \
+                 VALUES ('cbuae', '2026-11-15', 'EUR', 'AED', 4.0123) ON CONFLICT DO NOTHING",
+    )
+    .execute(&co.db)
+    .await
+    .unwrap();
     let billed =
         omar.post(&format!("{eur_url}/bill"), json!({ "date": "2026-11-15", "document_number": "DL-2026-8841" })).await;
     assert_eq!(
         (billed["expense"]["treatment"].as_str(), billed["expense"]["vat_amount"].as_str()),
         (Some("reverse_charge"), Some("75.00"))
     );
+    assert_eq!(billed["expense"]["fx_source"]["date"], "2026-11-15");
     let eur_bill = co.p(&format!("expenses/{}", id(&billed["expense"])));
     let mut b = omar.get(&eur_bill).await;
     (b["paid_at"], b["payment_method"]) = (json!("2030-12-31"), json!("bank_transfer"));

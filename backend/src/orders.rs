@@ -163,6 +163,12 @@ struct Order {
 }
 
 impl Order {
+    /// Converting a quote dates the order today but keeps the quote's estimate. Only a
+    /// standalone order identifies the day its rate was entered for.
+    fn rate_date(&self) -> Option<&str> {
+        self.quote_id.is_none().then_some(self.doc.input.issue_date.as_str())
+    }
+
     fn fx(&self) -> Decimal {
         let i = &self.doc.input;
         if i.currency == "AED" { Decimal::ONE } else { i.exchange_rate.unwrap_or(Decimal::ONE) }
@@ -759,7 +765,7 @@ pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Dep
         deposit: true,
         ..Default::default()
     };
-    let inv = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+    let inv = invoices::insert_generated(st, ctx, &mut tx, input, o.rate_date()).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "sales_order_id": id }))
         .await;
@@ -1349,7 +1355,7 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Progr
         custom_fields: cf::copied(&cf::load(st, ctx).await?, "sales", &o.doc.input.custom_fields),
         ..o.doc.input.clone()
     };
-    let inv = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+    let inv = invoices::insert_generated(st, ctx, &mut tx, input, o.rate_date()).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "sales_order_id": id }))
         .await;
