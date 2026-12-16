@@ -1505,6 +1505,8 @@ pub struct SaleIn {
     /// Original register. A retry may find its receipt here even after the cashier has opened another one.
     pub session_id: Option<Uuid>,
     pub offline: Option<OfflineIn>,
+    /// The number reserved by the same device counter as an offline sale.
+    pub receipt_seq: Option<u32>,
     /// Price the cart for payment without issuing a sale. Return the quote with the final request.
     pub preview: bool,
     pub quote: Option<String>,
@@ -1862,7 +1864,10 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     let mut settings = load_settings(&st, &ctx).await?;
     let mut e = Errors::default();
     e.opt_text("device", &req.device, 64);
-    let want = req.offline.as_ref().map(|o| o.seq);
+    let want = req.offline.as_ref().map(|o| o.seq).or(req.receipt_seq);
+    if req.receipt_seq.is_some() && req.receipt_seq != want {
+        return Err(AppError::field("receipt_seq", "invalid"));
+    }
     // The same sale sent again finds its document: an offline one must say which sale it is.
     if (want.is_some() || req.preview || req.quote.is_some()) && req.client_id.is_none() {
         return Err(AppError::field("client_id", "required"));

@@ -895,6 +895,27 @@ test('offline queue: sealed at rest, sent in order, stops on the network or a re
 	assert.deepEqual([await store.keys('queue'), await store.get('meta', 'key:s1')], [[], undefined]);
 });
 
+test('online reservations precede offline printing and only the latest refusal can release its number', async () => {
+	const store = { ...memoryStore(), durable: true };
+	const a = await Till.open(store, 'online');
+	const b = await Till.open(store, 'online');
+	const sale = async (seq: number) => ({ entry: { seq, body: { seq }, receipt: {} }, number: `N${seq}` });
+	const pending = await a.enqueue(7, sale, true);
+	assert.equal((await b.enqueue(7, sale)).seq, 8, '7 still awaits the server reply');
+	assert.equal((await b.sync(async () => ({ number: 'N7' }), () => '', () => false, String)).sent, 0);
+	assert.equal(await a.settle(pending, 'refused'), false, '8 already printed, so 7 needs a void');
+	assert.equal((await b.pending())[0]?.refused, true);
+	await b.drop(7, 'N7', 'voided');
+	await b.drop(8, 'N8', 'sent');
+	const last = await a.enqueue(7, sale, true);
+	assert.equal(last.seq, 9);
+	assert.equal(await a.settle(last, 'refused'), true);
+	const now = await b.enqueue(7, sale);
+	assert.equal(now.seq, 9);
+	assert.equal(await a.settle(last, 'refused'), false, 'a stale refusal cannot cancel the replacement');
+	assert.equal((await a.pending()).length, 1);
+});
+
 test('offline numbers: taken with their sale in one write, by one tab, never replaced, reused or lost', async () => {
 	const store = memoryStore();
 	const [tabA, tabB] = [await Till.open(store, 's2'), await Till.open(store, 's2')];

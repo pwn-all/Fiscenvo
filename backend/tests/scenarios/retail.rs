@@ -150,6 +150,24 @@ async fn a_sale_retry_cannot_move_to_the_reopened_register() {
     assert_eq!(u.get(&pos).await["session"]["next_receipt"], 1);
 }
 
+#[tokio::test]
+async fn online_sale_honours_the_receipt_number_reserved_by_the_device() {
+    let Some((mut co, session, mut sale)) = shop().await else { return };
+    let sales = co.p("pos/sales");
+    let u = &mut co.owner;
+    sale["session_id"] = json!(session);
+    sale["receipt_seq"] = json!(2);
+    let err = u.fails(StatusCode::CONFLICT, "POST", &sales, Some(sale.clone())).await;
+    assert_eq!(err["error"], "out_of_order");
+    sale["receipt_seq"] = json!(1);
+    let first = u.post(&sales, sale.clone()).await;
+    assert!(!first["offline"].as_bool().unwrap());
+    assert_eq!(first["document"]["id"], u.post(&sales, sale.clone()).await["document"]["id"]);
+    sale["client_id"] = json!(uuid::Uuid::now_v7());
+    let err = u.fails(StatusCode::CONFLICT, "POST", &sales, Some(sale)).await;
+    assert_eq!(err["error"], "number_taken");
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];

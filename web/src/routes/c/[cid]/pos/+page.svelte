@@ -105,7 +105,7 @@
 
 	/** Sends waiting offline sales in order; online sales wait until they are through. */
 	async function sync() {
-		if (!till || syncing || !queued) return;
+		if (!till || syncing || !queued || recording) return;
 		syncing = true;
 		try {
 			const r = await till.sync<SaleBody, Receipt>(
@@ -468,7 +468,16 @@
 	// Without the network the till sells to walk-in customers for cash or a manually recorded card.
 	const queueable = $derived(!customer && !chosen && !approved.length);
 
+	type Recording = {
+		till: Till;
+		entry: Queued<SaleBody, Receipt>;
+		given: Tender[];
+		printable: boolean;
+	};
+	let recording = $state.raw<Recording | null>(null);
+
 	async function complete() {
+		if (recording) return sendReserved(recording);
 		busy = true;
 		payError = '';
 		terminalTx = null;
@@ -524,33 +533,24 @@
 			tax_free_tag: taxFree.trim() || undefined
 		};
 		try {
-			// Waiting offline sales go first: the register's numbers stay in order.
+			// A tab that comes online waits for earlier numbers. Offline printing can continue behind them.
 			if (queued) await sync();
-			if (!quote || queued) {
-				if (!queueable) throw new ApiError(0, 'network', t('pos.needs_network'));
-				return void (await queueSale(body, given));
-			}
-			done(await post<Receipt>(`${base}/sales`, body), given);
-			offline = false;
+			const online = !!quote && !queued;
+			if (!online && !queueable) throw new ApiError(0, 'network', t('pos.needs_network'));
+			if (!till || !session || session.id !== saleSession) throw new ApiError(0, 'network', t('pos.needs_network'));
+			const entry = await reserve(till, session, body, given, online);
+			if (online) return await sendReserved({ till, entry, given, printable: queueable });
+			queued++;
+			done(entry.receipt, given);
 		} catch (e) {
-			if (isNetwork(e) && queueable && !queued) {
-				offline = true;
-				await queueSale(body, given).catch((x) => (payError = describe(x)));
-			} else {
-				payError = describe(e);
-				if (e instanceof ApiError && e.error === 'quote_changed') {
-					[saleId, quote, payOpen] = [null, null, false];
-					toast(payError, 'err');
-				}
-			}
+			payError = describe(e);
 		} finally {
 			busy = false;
 		}
 	}
 
-	/** An offline sale: the register's next number, the receipt now, the books when it is sent. */
-	async function queueSale(body: SaleBody, given: ReturnType<typeof tenders>) {
-		if (!till || !session) throw new ApiError(0, 'network', t('pos.needs_network'));
+	/** One counter for both paths. A reload before the reply can resend this exact numbered sale. */
+	async function reserve(till: Till, session: Session, body: SaleBody, given: Tender[], online: boolean) {
 		const soldAt = new Date().toISOString();
 		const lines = quote?.lines ?? cart.map((c) => toLine(c, orderDiscount, saleCur));
 		body.lines = body.lines.map((l, i) => ({
@@ -559,14 +559,55 @@
 		// The seller as kept in the encrypted copy (the app shell offline knows only the name).
 		const profile = (await till.cache<{ profile?: CompanyProfile }>('state'))?.profile ?? app.company?.profile;
 		const { series, next_receipt } = session;
-		// The number and the queued sale are stored together; the receipt is shown only once they are.
-		const { receipt: r } = await till.enqueue<SaleBody, Receipt>(next_receipt, async (seq) => {
-			const sale: SaleBody = { ...body, offline: { seq, sold_at: soldAt } };
+		return till.enqueue<SaleBody, Receipt>(next_receipt, async (seq) => {
+			const sale: SaleBody = { ...body, receipt_seq: seq };
+			if (queueable) sale.offline = { seq, sold_at: soldAt };
 			const r = offlineReceipt({ number: receiptNumber(series, seq), soldAt, seller: profile!, lines, sale: { code: cur, rate: quote?.exchange_rate ?? saleCur.rate }, given, rates: currencies });
-			return { entry: { seq, body: sale, receipt: r } satisfies Queued<SaleBody, Receipt>, number: r.document.number ?? '' };
-		});
-		queued++;
-		done(r, given);
+			return { entry: { seq, body: sale, receipt: r }, number: r.document.number ?? '' };
+		}, online);
+	}
+
+	/** A retry uses the original session, client id, quote, tenders and number, even after closing the dialog. */
+	async function sendReserved(pending: Recording) {
+		const { till, entry, given, printable } = pending;
+		recording = pending;
+		busy = true;
+		payError = '';
+		try {
+			const body = { ...entry.body, offline: undefined };
+			const issued = await post<Receipt>(`${base}/sales`, body);
+			await till.settle(entry, 'issued');
+			recording = null;
+			offline = false;
+			done(issued, given);
+		} catch (e) {
+			if (isNetwork(e) && printable) {
+				// The receipt and its number were committed before the request went out.
+				await till.settle(entry, 'waiting').catch(() => {});
+				recording = null;
+				queued++;
+				offline = true;
+				done(entry.receipt, given);
+			} else {
+				payError = describe(e);
+				if (refused(e)) {
+					const released = await till.settle(entry, 'refused');
+					recording = null;
+					if (!released) {
+						queued = (await till.pending()).length;
+						syncFailed = queued > 0;
+						await till.log({ at: new Date().toISOString(), number: entry.receipt.document.number ?? '', status: 'failed', message: payError });
+					}
+					if (e instanceof ApiError && ['quote_changed', 'number_taken', 'session_closed'].includes(e.error)) {
+						[saleId, quote, payOpen] = [null, null, false];
+						toast(payError, 'err');
+						await refresh();
+					}
+				}
+			}
+		} finally {
+			busy = false;
+		}
 	}
 
 	function done(r: Receipt, given: ReturnType<typeof tenders>) {
@@ -574,7 +615,6 @@
 		const s = pos?.session;
 		const n = s && !r.offline && r.document.number?.startsWith(s.series) ? Number(r.document.number.slice(s.series.length)) : NaN;
 		if (s && n >= s.next_receipt) s.next_receipt = n + 1;
-		if (Number.isInteger(n)) till?.seen(n);
 		// What is on the shelf now, online or not (the catalogue is not fetched again after each sale).
 		for (const c of cart) {
 			const item = items.find((i) => i.id === c.item.id);
@@ -844,6 +884,13 @@
 		<div class="center" aria-busy="true"><div class="skeleton" style="height: 240px; width: min(420px, 90vw)"></div></div>
 	{:else if !canSell}
 		<div class="center"><div class="card narrow"><p>{t('pos.no_role')}</p></div></div>
+	{:else if recording}
+		<div class="center">
+			<div class="card narrow stack">
+				<p role="status">{t('pos.sale_retry', { number: recording.entry.receipt.document.number ?? '' })}</p>
+				<button class="btn primary" disabled={busy} onclick={() => (payOpen = true)}>{t('pos.pay_title')}</button>
+			</div>
+		</div>
 	{:else if !session}
 		<div class="center">
 			<form class="card narrow stack loose" onsubmit={openSession}>
@@ -1049,6 +1096,9 @@
 		{#if quote && !sameAmount(dueNow, totals.tax_inclusive)}
 			<p class="hint" role="status">{t('pos.repriced', { amount: money(totals.tax_inclusive, cur) })}</p>
 		{/if}
+		{#if recording}
+			<p role="status">{t('pos.sale_retry', { number: recording.entry.receipt.document.number ?? '' })}</p>
+		{:else}
 		<div class="grid c2">
 			<Field id="pay-cash" label={t('pos.cash_received')} bind:value={cash} inputmode="decimal" dir="ltr" placeholder="0.00" />
 			<Field id="pay-card" label={t('pos.card_amount')} bind:value={card} inputmode="decimal" dir="ltr" placeholder="0.00" />
@@ -1094,6 +1144,7 @@
 			<summary class="small">{t('tf.pos_toggle')}</summary>
 			<Field id="pay-tft" label={t('tf.tag')} bind:value={taxFree} optional dir="ltr" maxlength={50} hint={t('tf.tag_hint')} />
 		</details>
+		{/if}
 		{#if payError}<div class="alert danger" role="alert">{payError}</div>{/if}
 		<button class="btn primary block big" disabled={busy || !!pay.error || Number(pay.left) > 0} onclick={complete}>{t('pos.complete')}</button>
 	</div>

@@ -212,13 +212,16 @@ so nobody sells offline on a signed-out device (sales still queued stay sealed f
 - **Numbers.** The register's series makes this possible: the till knows its next number (`next_receipt`
   in the session) and keeps numbering in order. A register session belongs to the device that opened it
   (a random id the till keeps; a sale from any other device, or one that does not say which it is, gets
-  `409 other_device`), so two tills never use the same number. On the device, an offline sale's number and
-  the queued sale are written in one IndexedDB transaction (a counter per session, never behind the
+  `409 other_device`), so two tills never use the same number. Every sale reserves its number on the device before sending or printing.
+  Online requests include `receipt_seq`, checked against the same series. The number and
+  the encrypted sale are written in one IndexedDB transaction (a counter per session, never behind the
   server's next number): a number is never taken without its sale (a closed browser, a full disk), two tabs
   never take the same one, a dropped sale's number is never taken again, and a queued sale is never replaced.
   A write counts only once its transaction has committed, so a receipt is printed only for a sale that is
   stored. Two tabs opening a session at once use the same key and device id (created if absent, in one
-  transaction).
+  transaction). A lost reply can be retried from that reservation. A definite refusal releases an
+  unprinted number only if no later sale has taken a number. Otherwise the earlier number waits for
+  the manager to void it, and the later receipt keeps its number.
 - **The sale** is priced from the till's copy of the catalogue, computed as the engine will compute it,
   printed at once with its number and time, and queued. The till's copy of the session, catalogue and
   company and the queue are kept in IndexedDB, **encrypted** (below).
@@ -512,6 +515,7 @@ type SaleIn = {
   device?: string;        // the till's id; a session opened with one takes sales from that device only
   session_id?: string;    // the session in which the till priced this sale
   client_id?: string;     // the till's id for this sale (UUID), the same on every retry; required offline
+  receipt_seq?: number;   // number reserved on this device before an online request, requires client_id
   offline?: { seq: number; sold_at: string };  // a sale made without the network: its number in the series, its time
   notes?: string;
 };
