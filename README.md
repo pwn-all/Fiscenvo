@@ -302,11 +302,13 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     84/2025).
 - **After filing**: an **FTA account** with what each return owes, payments (recorded or from the bank line), the
   late-payment penalty estimate (14% a year, monthly; the earlier 2% and 4% a month before 14 April 2026, as for a
-  disclosure's penalty), credits with their five-year lapse, the FTA's offsets and refund
-  applications. **Voluntary disclosures** start from the last declared figures and include recalculated Corporate Tax
+  disclosure's penalty), and separate deadlines for using credits and applying for refunds, including
+  the 2026 transition. Credits first settle older tax and penalties. **Voluntary disclosures** start from the last declared figures and include recalculated Corporate Tax
   credits, the 20-business-day deadline, the penalty and sealed exports. Earlier Corporate Tax and Excise returns
   can be corrected up to AED 10,000. The **tax archive** keeps each filed period's audit file and return files
   ([details](docs/TAX-FILING.md#fta-account)).
+  A disclosure checks the five-year limit and the exception for a pending overclaimed refund.
+  Tax Groups can add a subsidiary from its approved joining date and keep earlier losses separate.
 - **Compliance monitors**: the VAT registration and deregistration thresholds over 12 months, the Exempt Person's
   application date, and an optional hold on input VAT until the supplier and the supply are verified (FTA Decision
   13/2026).
@@ -631,6 +633,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   file and the books ([details](docs/PAYROLL.md)).
 - **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance, read
   back against the FTA format with every problem shown, with the tax agent and customs permit numbers.
+  VAT recovery follows each return’s percentage. The Excise file links each release to its payment.
   An optional companion file holds the master files (suppliers, customers and products with their IDs and locations) and traces every listing row to its document and ledger entries. ([details](docs/FAF.md)).
 - **Official signed releases and a user and auditor manual**: the version, commit and "official" or
   "community build" show in Settings, `/api/health`, PDFs and the FAF; releases are signed keylessly

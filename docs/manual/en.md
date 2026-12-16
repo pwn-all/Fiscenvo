@@ -722,14 +722,18 @@ Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
 #### Profit margin scheme, disclosed agent and self-billing
 
 - **Profit margin scheme** (second-hand goods, antiques, collectors' items). In the invoice editor tick
-  **Profit margin scheme**, enter the **purchase price per unit** on each line, and tick the
-  confirmation of the conditions once you have checked them. The buyer sees the total only, with a note
-  that VAT was charged on the margin; the app books the VAT on your margin and puts it in box 1. Record
-  the goods you buy for the scheme as expenses with the treatment **Goods for the margin scheme**. When the
+  **Profit margin scheme** and confirm the conditions after checking them. Record the goods you buy
+  as purchases with the treatment **Goods for the margin scheme**. Link each line to the purchase of
+  the goods and any eligible fees. If several lines share a lot, Fiscenvo divides its cost by the
+  units sold and calculates VAT when you issue the sale. Record a separate purchase for each lot
+  sold on a separate invoice. Without a linked purchase, enter **Purchase price per unit**.
+  The buyer sees the total and the margin scheme notice. Fiscenvo books the VAT in box 1. When the
   return page says so, answer **Yes** to the return's profit margin scheme question.
   In **VAT registers**, choose the margin stock book and set the end date. A partial return puts
   the returned quantity back on hand and leaves the rest sold. Price credits reduce the reported
-  price and VAT without bringing units back.
+  price and VAT without bringing units back. Only the remaining positive margin can be taxed. After sale,
+  keep the original purchases and record corrections as notes. A complete return makes the lot available
+  for resale.
 - **Disclosed agent.** When you sell in the name and on behalf of someone else (for example as an
   insurance broker), tick **Billing as a disclosed agent** and choose the principal (a customer with a
   TRN). The invoice carries your details and the principal's TRN. The sale is not your revenue and is
@@ -1545,7 +1549,10 @@ recovers no input VAT, and cash supplies are limited to AED 1,000,000 in twelve 
 **Paid in cash** on an employee's receipt; the purchase then says when its VAT is not recoverable. **Tax → Cash
 payments** lists the purchases of any dates with how each was paid (bank lines, payment batches, cash), the twelve
 months' cash total against AED 1,000,000, and downloads as CSV, XLSX or PDF for the FTA
-([TAX-FILING.md](../TAX-FILING.md#cash-payments)).
+([TAX-FILING.md](../TAX-FILING.md#cash-payments)). Use the supply date even if the supplier sent the bill
+later. The report shows payments and VAT recovery through its end date. A cash advance keeps its payment
+method when applied and an unpaid retention keeps the bill’s intended method. If you pay by bank instead,
+the VAT released enters the return on the payment date.
 
 **Suppliers on e-invoicing.** On a supplier's page, **Sends e-invoices from** is the day it issues e-invoices. The VAT
 return then lists its purchases typed in instead of converted from the e-invoice received: input VAT needs the
@@ -1964,8 +1971,9 @@ when its use changes.
 1. Record it as a capital purchase (or add it in **Accounting → Fixed assets**), then open it in the fixed asset
    register and tick **Under the VAT capital assets scheme**. The register suggests it when the cost and life
    qualify. Tick **A building** for 10 years.
-2. For a purchase, the VAT on the asset and the percentage recovered in the first year come from the purchase. For
-   an asset added by hand, enter both.
+2. Fiscenvo combines the VAT on all lines of the asset purchase and includes eligible bank payments
+   made in its first year. A building used equally for taxable and exempt supplies by input VAT starts
+   with 50% recovery. For an asset added by hand, enter both the input VAT and the first-year percentage.
 3. When the asset's use changes (for example a commercial building let as housing from year 3), add a **change of
    use** from that year.
 4. If you sell or dispose of it before the end, say how the sale is taxed: the remaining years count as that use,
@@ -2050,7 +2058,13 @@ country of origin for the e-invoice.
 
 An error of a filed return that changes its tax by more than AED 10,000 (or moves supplies between emirates, or
 misreports zero-rated or exempt supplies) goes to the FTA as a voluntary disclosure within 20 business days of
-finding it. On the filed return choose **Prepare a voluntary disclosure**:
+finding it. The five-year limit runs from the end of the period reported, including the days a VAT
+group member reported separately. If the time has passed, check the original filing and any refund
+application before proceeding. The exception for an overclaimed refund requires an eligible application
+on which the FTA has yet to decide. Select the application on the saved draft and check the new deadline.
+If you are recording a disclosure already submitted, use its actual submission date.
+
+On the filed return choose **Prepare a voluntary disclosure**.
 
 1. Add a row for each box, with what it changes by (the net amount and its VAT; Excise: value and tax; Corporate
    Tax: taxable income), say why the return was wrong and when you found the error.
@@ -2285,7 +2299,14 @@ What the computation includes:
   submitted** (another disclosure recorded meanwhile, a changed amount or day), the disclosure is worked out again
   and shown to check before you record it. If a member's own
   return from before it joined is corrected by a disclosure, the group page says what it now brings in: update its
-  pre-grouping losses in the group's setup. **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
+  pre-grouping losses in the group's setup.
+
+  **Adding a subsidiary.** In the Tax Group setup, choose a company you own, enter the qualifying ownership
+  percentage and the first day of its FTA-approved membership. Include its unused pre-grouping losses.
+  Save these changes together. The new subsidiary enters the calculation from that period onward. Its
+  income cannot absorb the Tax Group’s earlier losses. Previously filed returns keep their original members.
+
+  **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
   common ownership, both returns open, at most what the first has left after its own use): both returns show it,
   and the receiver uses it after its own losses within 75% of its taxable income.
 
@@ -2348,12 +2369,18 @@ admin gets a complete file.
 
 1. Open **Tax → FTA Audit File (FAF)**.
 2. Choose the period: **From** and **To**. The period can be up to five years long.
-3. Choose **Check**. Fiscenvo builds the file and shows the validation summary. Nothing is downloaded
-   or recorded yet.
+3. Choose **Check**. Fiscenvo builds the file and shows the validation summary. A VAT file spanning
+   several returns uses each period’s recovery percentage. A partial period uses the percentage of its full
+   return. Changing the file type or dates clears the previous result.
 4. Read the summary and the warnings (8.4 and 8.5). Fix what needs fixing and check again.
 5. Choose **Download FAF**. The file is named `<TRN>_FAF_<from>_<to>.csv`.
 6. Choose **Download the seal (.seal)** and keep that small file with the FAF. The FAF stays exactly in the
    FTA's format; **Tax → Check a return file**, given both files, tells whether the FAF was changed.
+
+For goods that need digital tax stamps, link a range to the receipt it covered. Record its actual
+application day and track the batches through dispatch, receipt and sale. Selling the same released
+units uses no additional stamps. Separate units need their own coverage. To correct stockpiled goods
+on an approved Excise return, reopen the return and select the goods from the catalogue.
 
 A company registered for excise also has an **Excise Tax** tab in the same card. It produces the
 Excise FAF (Appendix 6 of the FTA document) the same way; see [FAF.md](../FAF.md#excise-tax-faf). The file is
