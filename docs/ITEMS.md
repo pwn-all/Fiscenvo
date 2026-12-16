@@ -195,7 +195,7 @@ formula; the Inventory account always equals the valuation):
 | ----- | ----- | ------ |
 | Opening stock | 1200 Inventory | 3100 Retained earnings |
 | Receipt (owed to the supplier until billed) | 1200 Inventory | 2000 Payables |
-| Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis, but never before the receipt) | 2000 Payables | the expense's account (5000 for cost of sales) |
+| Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis, but never before the receipt) | 2000 Payables | the matching line's account and dimensions (5000 for cost of sales) |
 | Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Delivery on a delivery note (one posting per note and item, source `delivery`) | 5000 Cost of sales | 1200 Inventory |

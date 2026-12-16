@@ -58,6 +58,8 @@ the order is billed (turned into a purchase).
     the same transaction as the bill or receipt, including a bill received before delivery. Only the matched
     units clear the receipt liability, once both documents have reached the books. An invoice awaiting approval
     reserves its units and leaves the goods owed until approval ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)).
+    Each stock allocation credits the matching purchase line's account and dimensions. For a service of AED 100
+    followed by goods of AED 1,000, receiving and billing all the goods leaves AED 100 in service expense.
     Earlier whole-receipt links stay as posted.
 - **Incoming e-invoices:** when a supplier e-invoice matches an open order, the conversion offers to bill
   that order (an invoice only: a supplier credit note bills no order, `422 purchase_order_id: invalid`). A match needs the same supplier (TRN, else name), the same currency, and a net amount within

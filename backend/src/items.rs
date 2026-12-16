@@ -1516,10 +1516,11 @@ fn billed_receipts(
             if amount <= Decimal::ZERO {
                 continue;
             }
-            // Out of the bill's cost where it was booked: its first line's account and dimensions (B115).
-            let dims = e.data.parts().into_iter().next().map(|p| p.dims).unwrap_or_default();
+            // A service or other stock item may have a different account and dimensions.
+            let parts = e.data.parts();
+            let Some(part) = parts.get(share.part) else { continue };
+            let account = if share.legacy_cash { e.data.cost_account() } else { part.cost_account() };
             for (basis, date, amount) in clearings(e, a.date, amount, !share.legacy_cash) {
-                let account = e.data.cost_account();
                 out.push((
                     Some(basis),
                     Posting {
@@ -1530,7 +1531,7 @@ fn billed_receipts(
                         memo: format!("Stock received, billed: {}", item.data.name),
                         lines: vec![
                             ledger::signed(acct::PAYABLES, amount),
-                            ledger::signed(&account, -amount).with_dims(&dims),
+                            ledger::signed(&account, -amount).with_dims(&part.dims),
                         ],
                     },
                 ));

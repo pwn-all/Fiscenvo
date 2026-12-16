@@ -152,6 +152,24 @@ async fn cash_clears_the_paid_share_of_goods_and_freight() {
 }
 
 #[tokio::test]
+async fn stock_clears_the_purchase_line_that_received_the_goods() {
+    let Some(mut co) = Co::start("Hala", profile("Mixed Trading LLC", "ميكس للتجارة", "100123456700003")).await
+    else {
+        return;
+    };
+    let order = stock_order(&mut co, true).await;
+    let u = &mut co.owner;
+    u.post(
+        &format!("{order}/receive"),
+        json!({"date":"2026-03-03","lines":[{"line":0,"quantity":"1"},{"line":1,"quantity":"100"}]}),
+    )
+    .await;
+    u.post(&format!("{order}/bill"), json!({"date":"2026-03-04"})).await;
+    let t = check_books(u, &co.base, "2026-03-04", "goods and consulting", Expect::default()).await;
+    assert_eq!((t.get("1200"), t.get("5000"), t.get("7900")), (dec("1000"), dec("0"), dec("100")));
+}
+
+#[tokio::test]
 async fn order_billed_in_parts_with_matching_and_approvals() {
     let Some(mut co) =
         Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await

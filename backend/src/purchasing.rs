@@ -255,6 +255,10 @@ pub struct PoBill {
 #[serde(default)]
 pub struct BilledLine {
     pub line: usize,
+    /// When supplier lines include unordered charges or are grouped for VAT,
+    /// the corresponding purchase line can differ from this bill's position.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purchase_line: Option<usize>,
     pub quantity: Decimal,
     pub unit_price: Decimal,
     /// The line's amount as billed (excluding VAT).
@@ -459,7 +463,7 @@ impl PoDoc {
             .enumerate()
             .map(|(i, l)| {
                 let q = (if any_received { l.received } else { l.quantity } - l.billed).max(Decimal::ZERO);
-                BilledLine { line: i, quantity: q, unit_price: l.unit_price, net: l.net(q) }
+                BilledLine { line: i, purchase_line: None, quantity: q, unit_price: l.unit_price, net: l.net(q) }
             })
             .filter(|b| b.quantity > Decimal::ZERO)
             .collect()
@@ -1157,6 +1161,7 @@ fn bill_lines(po: &Po, req: &[BillLineIn]) -> AppResult<Vec<BilledLine>> {
                 e.decimal(&f("unit_price"), price, Decimal::ZERO, max, 4);
                 out.push(BilledLine {
                     line: r.line,
+                    purchase_line: None,
                     quantity: r.quantity,
                     unit_price: price,
                     net: round2(r.quantity * price),
@@ -1360,7 +1365,7 @@ async fn link_stock(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po, bill
     for b in &po.doc.bills {
         for (part, line) in b.lines.iter().enumerate() {
             if line.quantity > Decimal::ZERO {
-                queues[line.line].push_back((b.expense_id, part, line.quantity));
+                queues[line.line].push_back((b.expense_id, line.purchase_line.unwrap_or(part), line.quantity));
             }
         }
     }
@@ -1539,7 +1544,7 @@ pub fn map_lines(po: &PoDoc, lines: &[InvoiceLine]) -> (Vec<BilledLine>, Vec<Dec
             Some(n) => {
                 taken.insert(n);
                 let unit_price = price.unwrap_or_else(|| net.checked_div(*quantity).map_or(*net, |p| p.round_dp(4)));
-                billed.push(BilledLine { line: n, quantity: *quantity, unit_price, net: *net });
+                billed.push(BilledLine { line: n, purchase_line: Some(i), quantity: *quantity, unit_price, net: *net });
             }
             None => unordered.push(*net),
         }
@@ -2277,7 +2282,10 @@ mod tests {
         assert_eq!(at(&[req(0, "0")]), ["lines"], "lines all at 0: nothing on the bill");
         assert!(matches!(bill_lines(&po, &[]), Err(AppError::Api { code: "nothing_to_bill", .. })));
         let one = bill_lines(&po, &[BillLineIn { line: 0, quantity: d("2"), unit_price: Some(d("10.5")) }]).unwrap();
-        assert_eq!(one, [BilledLine { line: 0, quantity: d("2"), unit_price: d("10.5"), net: d("21.00") }]);
+        assert_eq!(
+            one,
+            [BilledLine { line: 0, purchase_line: None, quantity: d("2"), unit_price: d("10.5"), net: d("21.00") }]
+        );
     }
 
     /// B089: quantity and price checks per line, against what arrived (three-way) or what was ordered (two-way).
@@ -2285,7 +2293,13 @@ mod tests {
     fn matching_finds_variances() {
         let three = Matching { bill_on: "received".into(), ..Default::default() };
         let mut po = order(vec![line("100", "10", "S")]);
-        let b = |q: &str, net: &str| BilledLine { line: 0, quantity: d(q), unit_price: d("10"), net: d(net) };
+        let b = |q: &str, net: &str| BilledLine {
+            line: 0,
+            purchase_line: None,
+            quantity: d(q),
+            unit_price: d("10"),
+            net: d(net),
+        };
         // 60 of 100 arrived, a bill for 60: matched; a second one for 50: more than arrived.
         po.doc.input.lines[0].received = d("60");
         assert!(variances(&po.doc.input.lines, &[b("60", "600")], &three, &[]).is_empty());
@@ -2306,7 +2320,8 @@ mod tests {
         assert_eq!(variances(&po.doc.input.lines, &[b("84.01", "840.10")], &lax, &[]).len(), 1);
         // Price 3% above the order with a 2% tolerance: an exception; exactly 2% above matches.
         let priced = Matching { price_tolerance_pct: d("2"), ..Matching::default() };
-        let at = |net: &str| BilledLine { line: 0, quantity: d("10"), unit_price: d("0"), net: d(net) };
+        let at =
+            |net: &str| BilledLine { line: 0, purchase_line: None, quantity: d("10"), unit_price: d("0"), net: d(net) };
         assert!(variances(&po.doc.input.lines, &[at("102")], &priced, &[]).is_empty());
         let v = variances(&po.doc.input.lines, &[at("103")], &priced, &[]);
         assert_eq!(v, [Variance { line: Some(0), kind: "price".into(), expected: d("100"), actual: d("103") }]);
@@ -2335,6 +2350,11 @@ mod tests {
             [(1, d("2"), d("100")), (0, d("10"), d("5"))]
         );
         assert_eq!(rest, [d("30")]);
+        let (mapped, _) = map_lines(
+            &po.doc,
+            &[l(None, "Freight", "1", "30"), l(Some("2"), "Cartridge", "2", "200"), l(None, "A4 paper", "10", "50")],
+        );
+        assert_eq!((mapped[0].line, mapped[0].purchase_line), (1, Some(1)));
         // Same number of lines, other names: by position.
         let (billed, rest) = map_lines(&po.doc, &[l(None, "Paper", "10", "50"), l(None, "Ink", "2", "200")]);
         assert_eq!((billed.len(), billed[1].line, rest.len()), (2, 1, 0));
