@@ -299,7 +299,9 @@ the FAF check warns (`zone_transfer_reference_missing`, `transfers_without_refer
   5150. Excise due on a sale from a zone is a cost of that sale and stays in 5150.
 - **Limit:** with one average cost per item for the whole company ([ITEMS.md](ITEMS.md#valuation)), excise
   capitalised on duty-paid units is shared with the units still in a zone. Choose per-location costing
-  ([ITEMS.md](ITEMS.md#costing-per-location)) to keep it with the duty-paid units.
+  ([ITEMS.md](ITEMS.md#costing-per-location)) to keep it with the duty-paid units. On a transfer out
+  of a zone the duty joins those units in transit when dispatched and arrives with them, even on a
+  same-day transfer. On entry into a zone the deduction reduces the transferred cost on arrival.
 - Excise goods are never kit components and are never assembled or taken apart by an assembly order
   (`422 components.<i>.item_id`, `item_id: invalid`): their production and use as inputs are excise events, recorded
   as receipts (`production`) and adjustments (`input`). They can be tracked by batch or serial like other goods;

@@ -698,7 +698,7 @@ pub struct Event {
     pub expense_linked: bool,
     /// Which batches, serials and bins the units are (quantities positive); the rest has none.
     pub lots: Vec<LotLine>,
-    /// A landed cost: the receipt (its movement id) whose units it belongs to.
+    /// The stock this cost belongs to: a receipt for landed cost, a transfer for duty in transit.
     pub receipt: Option<Uuid>,
     /// The tracking dimension values of its cost (B115): a sale's are its invoice line's, a movement's its own.
     pub dims: crate::dimensions::Dims,
@@ -866,7 +866,21 @@ pub fn value(events: Vec<Event>, start_average: Decimal) -> Valuation {
 }
 
 pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_from: Option<Date>) -> Valuation {
-    events.sort_by_key(|e| (e.date, e.kind as u8, e.source_id));
+    // With separate cost pools the duty changes the transfer's value after dispatch and before
+    // receipt, including when both legs fall on the same day. One company-wide average keeps its order.
+    let transit_duty = |e: &Event| {
+        e.kind == EventKind::Excise && e.receipt.is_some() && per_location_from.is_some_and(|d| e.date >= d)
+    };
+    events.sort_by_key(|e| {
+        let (kind, leg) = if transit_duty(e) {
+            (EventKind::Transfer, 1)
+        } else if e.kind == EventKind::Transfer && e.quantity > Decimal::ZERO {
+            (EventKind::Transfer, 2)
+        } else {
+            (e.kind, 0)
+        };
+        (e.date, kind as u8, e.source_id, leg)
+    });
     let company = Uuid::nil();
     let mut pools: BTreeMap<Uuid, Pool> =
         BTreeMap::from([(company, Pool { avg: start_average, ..Default::default() })]);
@@ -879,7 +893,8 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
     let mut lot_info: BTreeMap<String, LotInfo> = BTreeMap::new();
     let mut history = Vec::with_capacity(events.len());
     // The receipts landed costs belong to, and which of their units are where (`Fifo`).
-    let watched: BTreeSet<Uuid> = events.iter().filter_map(|e| e.receipt).collect();
+    let watched: BTreeSet<Uuid> =
+        events.iter().filter(|e| e.kind == EventKind::Landed).filter_map(|e| e.receipt).collect();
     let mut fifo = Fifo::default();
     for e in events {
         if !split && per_location_from.is_some_and(|d| e.date >= d) {
@@ -891,7 +906,13 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
             let (q, v) = pools.values().fold((Decimal::ZERO, Decimal::ZERO), |(q, v), p| (q + p.qty, v + p.val));
             if q > Decimal::ZERO { v / q } else { pools.values().last().map_or(start_average, |p| p.avg) }
         };
-        let key = if split { e.location } else { company };
+        let key = if transit_duty(&e) {
+            e.source_id
+        } else if split {
+            e.location
+        } else {
+            company
+        };
         if !pools.contains_key(&key) {
             let avg = company_avg(&pools);
             pools.insert(key, Pool { avg, ..Default::default() });
@@ -942,7 +963,7 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
             }
             k if k.value_only() => {
                 let amount = e.unit_cost.unwrap_or_default();
-                let shares: Vec<(Uuid, Decimal)> = match e.receipt {
+                let shares: Vec<(Uuid, Decimal)> = match e.receipt.filter(|_| k == EventKind::Landed) {
                     None => vec![(key, round2(amount))],
                     Some(r) => {
                         let received: Decimal = history
