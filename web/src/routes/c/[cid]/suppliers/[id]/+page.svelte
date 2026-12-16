@@ -3,6 +3,7 @@
 	// checks before input tax is deducted (FTA Decision 13/2026), its portal link, its orders and its bills with their
 	// payment state, and the history of its profile.
 	import { untrack } from 'svelte';
+	import BillAmounts from '#lib/components/BillAmounts.svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { del, get, put } from '#lib/api.ts';
@@ -314,7 +315,7 @@
 									{date(b.date)}{#if b.due_date && b.state !== 'paid'}{' · '}{t('sup.due', { date: date(b.due_date) })}{/if}{#if b.paid_at}{' · '}{t('sup.paid_on', { date: date(b.paid_at) })}{/if}
 								</span>
 							</span>
-							<span class="num strong">{money(b.amount, b.currency)}</span>
+							<BillAmounts bill={b} />
 						</li>
 					{/each}
 				</ul>

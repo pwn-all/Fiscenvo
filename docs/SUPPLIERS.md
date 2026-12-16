@@ -192,7 +192,9 @@ without an account and sees, in English or Arabic, on a phone or a desktop:
 - the **purchase orders** you sent it (not drafts), with their lines and totals, to **acknowledge** or
   **reject** once each, with an optional note (a delivery date, a reason);
 - its **bills** (approved purchases linked to its profile) with their payment state: unpaid (with the due
-  date), payment in progress (in a batch sent to the bank) or paid (with the date);
+  date), payment in progress (in a batch sent to the bank) or paid (with the date). The supplier profile and
+  portal show the original supplier amount and outstanding balance separately, even after settlement. For
+  existing links the next refresh adds the original amount.
 - **remittance advice** of the payment batches that paid it: reference, requested date, amount and the
   invoices each payment covers;
 - **Send invoice** on an open order (sent, partly or fully received, or partly billed: the invoice for the rest; not
@@ -453,7 +455,7 @@ Public (header `X-Portal-Proof`):
 The decrypted page: `{ v: 1, generated_at, logo, buyer: { name, legal_name_ar, trn, email, phone, website,
 brand_color }, supplier: { name }, orders: { id, number, status, issue_date, expected_date, currency, net, vat,
 total, notes, lines: { description, quantity, unit_code, unit_price, tax_category }[], answer, version }[],
-bills: { id, number, date, due_date, currency, amount, state: "unpaid" | "in_progress" | "paid", paid_at }[],
+bills: { id, number, date, due_date, currency, amount, original_amount, outstanding, state: "unpaid" | "in_progress" | "paid", paid_at }[],
 remittances: { number, reference, execution_date, sent_at, currency, amount, status, bills: { number, date,
 amount }[] }[] }`.
 

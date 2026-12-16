@@ -611,6 +611,13 @@ async fn suppliers_portal_and_payments() {
         "the incoming invoice (1050) and the unpaid No Bank Co bill (105) are still owed"
     );
     assert_eq!(state(&ceo.ok("GET", &format!("{sup}/{gulf_id}"), None).await, &b1), "paid");
+    ceo.ok("POST", &portal, Some(json!({}))).await;
+    let paid_page = view(&app, &g).await.1.unwrap();
+    let paid_gp9 = paid_page["bills"].as_array().unwrap().iter().find(|b| b["id"] == b1).unwrap();
+    assert_eq!(paid_gp9["state"], "paid");
+    assert_eq!(paid_gp9["original_amount"], "1050.00");
+    assert_eq!(paid_gp9["outstanding"], "0.00");
+    assert_eq!(gp9["outstanding"], "1050.00");
     assert_eq!(ceo.call("POST", &format!("{batches}/{batch_id}/cancel"), None).await.0, StatusCode::CONFLICT);
     // Undoing the match takes each bill's payment back: owed again, due when planned; the batch is sent again.
     ceo.ok("POST", &format!("{bank}/transactions/{line_id}/reset"), None).await;

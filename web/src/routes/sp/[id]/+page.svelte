@@ -3,6 +3,7 @@
 	// invoices and their payment state, remittance advice, and an invoice to send against an order. The key is in
 	// the URL fragment, which the browser never sends to the server; the page is decrypted here and nowhere else.
 	import { onMount } from 'svelte';
+	import BillAmounts from '#lib/components/BillAmounts.svelte';
 	import { page } from '$app/state';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
@@ -42,7 +43,7 @@
 		p
 			? [...new Set(p.bills.filter((b) => b.state !== 'paid').map((b) => b.currency))].sort().map((c) => ({
 					currency: c,
-					amount: sumAmounts(p.bills.filter((b) => b.currency === c && b.state !== 'paid').map((b) => b.amount))
+					amount: sumAmounts(p.bills.filter((b) => b.currency === c && b.state !== 'paid').map((b) => b.outstanding ?? b.amount))
 				}))
 			: []
 	);
@@ -229,7 +230,7 @@
 											{date(b.date)}{#if b.state === 'paid' && b.paid_at} · {t('sp.paid_on', { date: date(b.paid_at) })}{:else if b.due_date} · {t('sp.due_on', { date: date(b.due_date) })}{/if}
 										</span>
 									</span>
-									<span class="num strong">{money(b.amount, b.currency)}</span>
+									<BillAmounts bill={b} />
 								</li>
 							{/each}
 						</ul>
