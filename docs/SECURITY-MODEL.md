@@ -342,9 +342,13 @@ data or keys.
   both pass the check.
 - **Audit.** `user.login` (with `method` and `mfa`), `user.totp_enabled`, `user.totp_disabled`,
   `user.totp_failed` (a right password with a wrong authenticator code: the password is known, so the user is
-  emailed and sees it in Settings → Security; a right code whose 30 seconds were used already is answered
-  `totp_reused` and raises nothing), `user.passkey_added`, `user.passkey_removed`,
-  `user.email_code_sent`, `user.email_code_failed`, `user.recovered`, `user.recover_failed`.
+  emailed and sees it in Settings → Security), `user.totp_reused` and `user.totp_replayed` (a right code whose
+  30 seconds were used already, answered `totp_reused`: from the browser and address that used it first it is a
+  retry after a lost answer and only recorded; from another device or address it is a replay of a password and
+  code someone saw, and the user is emailed. The details hold both devices' identifiers and the first address;
+  `users.totp_last_device` and `totp_last_ip` keep who used the last code), `user.passkey_added`,
+  `user.passkey_removed`, `user.email_code_sent`, `user.email_code_failed`,
+  `user.recovered`, `user.recover_failed`.
 
 ## Passwords
 

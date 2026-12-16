@@ -814,21 +814,67 @@ fn build_totp(secret: &[u8]) -> AppResult<totp_rs::Totp> {
         .map_err(|e| AppError::internal(format!("totp: {e:?}")))
 }
 
-/// Checks a TOTP code and burns its time step so a code works only once: `invalid_totp` for a code that does not
-/// verify, `totp_reused` for a right one whose step was used already (a retry after a lost answer).
-async fn check_totp(st: &AppState, user: Uuid, secret: &[u8], code: &str, last_step: i64) -> AppResult<()> {
+/// Checks a TOTP code and burns its time step so a code works only once, noting who used it (`device`, the browser's
+/// device key): `invalid_totp` for a code that does not verify, `totp_reused` for a
+/// right one whose step was used already (a retry after a lost answer, or a replay).
+async fn check_totp(
+    st: &AppState,
+    user: Uuid,
+    secret: &[u8],
+    code: &str,
+    last_step: i64,
+    device: &[u8],
+    ip: &str,
+) -> AppResult<()> {
     let Some(step) = build_totp(secret)?.check_current(code.trim()).map(|s| s as i64) else {
         return Err(AppError::unauthorized("invalid_totp"));
     };
     let fresh = step > last_step
-        && sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1 AND totp_last_step < $2")
-            .bind(user)
-            .bind(step)
-            .execute(&st.db)
-            .await?
-            .rows_affected()
+        && sqlx::query(
+            "UPDATE users SET totp_last_step = $2, totp_last_device = $3, totp_last_ip = $4 \
+             WHERE id = $1 AND totp_last_step < $2",
+        )
+        .bind(user)
+        .bind(step)
+        .bind(device)
+        .bind(ip)
+        .execute(&st.db)
+        .await?
+        .rows_affected()
             == 1;
     if fresh { Ok(()) } else { Err(AppError::unauthorized("totp_reused")) }
+}
+
+/// The device key the session is bound to (none for an API token).
+async fn session_device(st: &AppState, auth: &Auth) -> AppResult<Vec<u8>> {
+    let key = sqlx::query_scalar("SELECT device_key FROM sessions WHERE id_hash = $1")
+        .bind(&auth.id_hash)
+        .fetch_optional(&st.db)
+        .await?;
+    Ok(key.unwrap_or_default())
+}
+
+/// A right authenticator code entered again at sign-in. The user's own retry (a lost answer, a second click) comes from
+/// the browser and address that used it first and is only recorded; from anywhere else it is a replay of a password and
+/// code someone saw, and the user is told (alerts.rs).
+async fn totp_reused(st: &AppState, user: Uuid, device: &[u8], meta: &ReqMeta) {
+    let first: Option<(Option<Vec<u8>>, Option<String>)> =
+        sqlx::query_as("SELECT totp_last_device, totp_last_ip FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_optional(&st.db)
+            .await
+            .ok()
+            .flatten();
+    let (first_device, first_ip) = first.unwrap_or_default();
+    let same = first_device.as_deref() == Some(device) && first_ip.as_deref() == Some(meta.ip.as_str());
+    let id = |d: &[u8]| (!d.is_empty()).then(|| crypto::hex(&crypto::sha256(d)[..8]));
+    let details = json!({
+        "device": id(device),
+        "first_device": first_device.as_deref().and_then(id),
+        "first_ip": first_ip,
+    });
+    let action = if same { "user.totp_reused" } else { "user.totp_replayed" };
+    audit(&st.db, None, Some(user), action, details, &meta.ip).await;
 }
 
 async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<LoginIn>) -> AppResult<Response> {
@@ -851,11 +897,14 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
             return Err(AppError::new(StatusCode::UNAUTHORIZED, "totp_required", "Enter your authenticator code"));
         };
         let totp_secret = crypto::decrypt(&keys.kek, &totp_aad(user.id), totp_enc)?;
-        if let Err(e) = check_totp(&st, user.id, &totp_secret, code, user.totp_last_step).await {
-            // The password was right, so whoever this is knows it: the user is told (alerts.rs). A right code used
-            // twice is not that.
-            if matches!(e, AppError::Api { code: "invalid_totp", .. }) {
-                audit(&st.db, None, Some(user.id), "user.totp_failed", json!({}), &meta.ip).await;
+        if let Err(e) = check_totp(&st, user.id, &totp_secret, code, user.totp_last_step, &device_key, &meta.ip).await {
+            // The password was right, so whoever this is knows it: the user is told (alerts.rs).
+            match e {
+                AppError::Api { code: "invalid_totp", .. } => {
+                    audit(&st.db, None, Some(user.id), "user.totp_failed", json!({}), &meta.ip).await
+                }
+                AppError::Api { code: "totp_reused", .. } => totp_reused(&st, user.id, &device_key, &meta).await,
+                _ => {}
             }
             return Err(e);
         }
@@ -1290,7 +1339,7 @@ async fn totp_enable(
     let keys = verify_password(&st, Some(&user), &req.password)
         .await?
         .ok_or_else(|| AppError::field("password", "invalid"))?;
-    check_totp(&st, user.id, &secret, &req.code, user.totp_last_step)
+    check_totp(&st, user.id, &secret, &req.code, user.totp_last_step, &session_device(&st, &auth).await?, &meta.ip)
         .await
         .map_err(|_| AppError::field("code", "invalid"))?;
     let mut tx = st.db.begin().await?;
@@ -1330,7 +1379,7 @@ async fn totp_disable(
     let enc =
         user.totp_enc.as_ref().ok_or_else(|| AppError::bad_request("Two-factor authentication is not enabled"))?;
     let secret = crypto::decrypt(&keys.kek, &totp_aad(user.id), enc)?;
-    check_totp(&st, user.id, &secret, &req.code, user.totp_last_step)
+    check_totp(&st, user.id, &secret, &req.code, user.totp_last_step, &session_device(&st, &auth).await?, &meta.ip)
         .await
         .map_err(|_| AppError::field("code", "invalid"))?;
     let mut tx = st.db.begin().await?;
