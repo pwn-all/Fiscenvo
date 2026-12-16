@@ -5,7 +5,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { get, post, put } from '#lib/api.ts';
+	import { ApiError, get, post, put } from '#lib/api.ts';
 	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { uaeToday } from '#lib/dates.ts';
@@ -142,8 +142,10 @@
 	const total = $derived(sumAmounts(selected.map((b) => b.amount)));
 	const threshold = $derived(settings?.approval_threshold_aed ?? null);
 	// The batch as the server would make it now (`?preview=true`): its credit notes set off, and whether another member
-	// approves it, from the same amounts and rates as when it is made.
-	let preview = $state<{ status: string; currency: string; total: string; credits: string } | null>(null);
+	// approves it, from the same amounts and rates as when it is made. It is the review of the exact request it answered
+	// (`key`): one for another selection, account, method or date is no review (`reviewed`).
+	type Preview = { status: string; currency: string; total: string; credits: string };
+	let preview = $state<(Preview & { key: string }) | null>(null);
 	const billerReady = $derived(form.method !== 'biller' || (!!chosenBiller && !!biller.consumer_number.trim()));
 	// Bills picked, and an account with an IBAN for a bank file: the same for the Review step, Next and creating.
 	const reviewable = $derived(selected.length > 0 && (accountReady || form.method !== 'transfer'));
@@ -160,54 +162,66 @@
 		step = n;
 	}
 
+	/** The batch asked for, its note aside (it changes no figure, and is typed on the review). */
 	function body() {
 		return {
 			account_id: form.account_id,
 			execution_date: form.execution_date,
 			// What the review totals: a bill picked from a list since reloaded without it is not sent.
 			expense_ids: selected.map((b) => b.id),
-			note: form.note.trim() || undefined,
 			method: form.method,
 			biller: form.method === 'biller' ? { ...billerBody(), name: chosenBiller?.name, amount_due: due?.amount_due } : undefined
 		};
 	}
+	const key = $derived(JSON.stringify(body()));
+	const reviewed = $derived(preview?.key === key ? preview : null);
 
-	/** A refused batch's errors where they are typed: the account and date on step 1, a bill's on the review. */
+	/** A refused batch's errors where they are typed: the account and date on step 1, the bills on step 2. */
 	function refused(e: unknown) {
 		errors = fieldErrors(e);
 		if (errors.execution_date || errors.account_id || errors.method || Object.keys(errors).some((k) => k.startsWith('biller.'))) step = 1;
 		if (!Object.keys(errors).length) toastError(e);
 	}
 
-	/** Works the batch out for the review: `false` when refused on the account or the date (back on step 1). */
+	/** Works the batch out for the review: `true` only with the server's answer for the request as it still is. */
 	async function check() {
+		const asked = key;
 		busy = true;
 		errors = {};
 		preview = null;
 		try {
-			preview = await post<NonNullable<typeof preview>>(`${base}?preview=true`, body());
+			const p = await post<Preview>(`${base}?preview=true`, body());
+			if (asked !== key) return false; // the selection changed meanwhile: that answer reviews nothing
+			preview = { ...p, key: asked };
+			return true;
 		} catch (e) {
-			refused(e);
+			if (asked === key) refused(e);
+			return false;
 		} finally {
 			busy = false;
 		}
-		return step !== 1;
 	}
 
 	function toggle(id: string) {
 		picked = picked.includes(id) ? picked.filter((x) => x !== id) : [...picked, id];
 	}
 
+	/** Makes the batch reviewed, only while it still works out to the total shown (`409 batch_changed`: reviewed again). */
 	async function create() {
+		if (!reviewed) return;
 		busy = true;
 		errors = {};
 		try {
-			const b = await post<Batch>(base, body());
+			const b = await post<Batch>(base, { ...body(), note: form.note.trim() || undefined, total: reviewed.total });
 			toast(t('spay.created', { number: b.number }));
 			open = false;
 			await goto(`/c/${cid}/supplier-payments/${b.id}`);
 		} catch (e) {
 			refused(e);
+			if (e instanceof ApiError && e.error === 'batch_changed') {
+				busy = false;
+				if (!(await check())) step = 2;
+			}
 		} finally {
 			busy = false;
 		}
@@ -340,6 +354,14 @@
 	</section>
 </div>
 
+<!-- What the server refused of the bills picked: on the bills step (a refused review) and on the review (a refused batch). -->
+{#snippet billErrors()}
+	{#if errors.expense_ids}<p class="small error-text">{tc('v', errors.expense_ids)}</p>{/if}
+	{#each Object.entries(errors).filter(([k]) => k.startsWith('expense_ids.')) as [k, v] (k)}
+		<p class="small error-text">{selected[Number(k.split('.')[1])]?.supplier_name}: {tc('v', v)}</p>
+	{/each}
+{/snippet}
+
 <Modal bind:open title={t('spay.new')}>
 	<div class="stack">
 		<Stepper {steps} current={step} onpick={go} />
@@ -458,40 +480,41 @@
 						{/each}
 					</ul>
 				{/if}
-				{#if errors.expense_ids}<p class="small error-text">{tc('v', errors.expense_ids)}</p>{/if}
+				{@render billErrors()}
 				<div class="row between">
 					<button class="btn" onclick={() => go(1)}>{t('common.back')}</button>
 					<button class="btn primary" onclick={() => go(3)} disabled={!reviewable || busy}>{t('common.next')}</button>
 				</div>
 			{/if}
 		{:else}
+			<!-- Only the server's figures for this very request (`reviewed`): Review opens with them, Create needs them. -->
 			<dl class="facts">
 				<dt>{t('spay.account')}</dt><dd>{account?.name}</dd>
 				<dt>{t('spay.date')}</dt><dd>{date(form.execution_date)}</dd>
-				{#if preview && Number(preview.credits)}
-					<dt>{t('spay.bills_total')}</dt><dd class="num">{money(total, preview.currency)} · {t('spay.bills_n', { n: selected.length })}</dd>
-					<dt>{t('spay.credits_off')}</dt><dd class="num"><span dir="ltr">− {money(preview.credits, preview.currency)}</span></dd>
-					<dt>{t('spay.total')}</dt><dd class="num strong">{money(preview.total, preview.currency)}</dd>
+				{#if reviewed && Number(reviewed.credits)}
+					<dt>{t('spay.bills_total')}</dt><dd class="num">{money(sumAmounts([reviewed.total, reviewed.credits]), reviewed.currency)} · {t('spay.bills_n', { n: selected.length })}</dd>
+					<dt>{t('spay.credits_off')}</dt><dd class="num"><span dir="ltr">− {money(reviewed.credits, reviewed.currency)}</span></dd>
+					<dt>{t('spay.total')}</dt><dd class="num strong">{money(reviewed.total, reviewed.currency)}</dd>
+				{:else if reviewed}
+					<dt>{t('spay.total')}</dt><dd class="num strong">{money(reviewed.total, reviewed.currency)} · {t('spay.bills_n', { n: selected.length })}</dd>
 				{:else}
-					<dt>{t('spay.total')}</dt><dd class="num strong">{money(total, account?.currency ?? 'AED')} · {t('spay.bills_n', { n: selected.length })}</dd>
+					<dt>{t('spay.total')}</dt><dd><span class="skeleton" style="display: inline-block; inline-size: 8rem; block-size: 1em"></span></dd>
 				{/if}
 				{#if form.method === 'biller' && chosenBiller}
 					<dt>{t('bpay.biller')}</dt><dd>{chosenBiller.name} · <span class="mono" dir="ltr">{biller.consumer_number}</span></dd>
 					{#if due}<dt>{t('bpay.due')}</dt><dd class="num">{money(due.amount_due, due.currency)}</dd>{/if}
 				{/if}
 			</dl>
-			{#if form.method === 'biller' && due && Number(due.amount_due) !== Number(total)}
-				<div class="alert" role="status">{t('bpay.due_differs', { total: money(total, account?.currency ?? 'AED'), due: money(due.amount_due, due.currency) })}</div>
+			{#if form.method === 'biller' && due && reviewed && Number(due.amount_due) !== Number(reviewed.total)}
+				<div class="alert" role="status">{t('bpay.due_differs', { total: money(reviewed.total, reviewed.currency), due: money(due.amount_due, due.currency) })}</div>
 			{/if}
-			<Field id="pb-note" label={t('mail.message')} bind:value={form.note} optional />
+			<Field id="pb-note" label={t('mail.message')} bind:value={form.note} optional maxlength={500} error={errors.note} />
 			{#if form.method !== 'biller'}<p class="small muted">{t('spay.credits_hint')}</p>{/if}
-			{#if preview?.status === 'pending' && threshold}<div class="alert" role="status">{t('spay.needs_approval', { amount: money(threshold, 'AED') })}</div>{/if}
-			{#each Object.entries(errors).filter(([k]) => k.startsWith('expense_ids.')) as [k, v] (k)}
-				<p class="small error-text">{selected[Number(k.split('.')[1])]?.supplier_name}: {tc('v', v)}</p>
-			{/each}
+			{#if reviewed?.status === 'pending' && threshold}<div class="alert" role="status">{t('spay.needs_approval', { amount: money(threshold, 'AED') })}</div>{/if}
+			{@render billErrors()}
 			<div class="row between">
 				<button class="btn" onclick={() => go(2)}>{t('common.back')}</button>
-				<button class="btn primary" onclick={create} disabled={busy}>{busy ? t('common.loading') : t('spay.create')}</button>
+				<button class="btn primary" onclick={create} disabled={busy || !reviewed}>{busy ? t('common.loading') : t('spay.create')}</button>
 			</div>
 		{/if}
 	</div>

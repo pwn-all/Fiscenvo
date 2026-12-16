@@ -313,7 +313,10 @@ With one installed, the payment window offers its terminals, and **Card recorded
   pays it back and at whichever register, runs under one lock of that sale, and a refund in cash, by hand or in
   points pays only what the sale has left after the card refunds a terminal approved (or has not answered yet) that
   no credit note records, at this register or any other, its own named operations apart (`409
-  terminal_refund_open`: record that card refund first).
+  terminal_refund_open`: record that card refund first). The same lock covers what undoes a refund: a refund
+  document that could not be issued is dropped, and its card refund counted as open again, only under it, so a
+  refund being decided elsewhere never sees that card refund in neither place. A register closing over such a
+  document only tries the lock (`409 conflict` while a refund of that sale is being decided: close again).
 - **Approvals no sale recorded.** A card the terminal approved but no receipt recorded (the till page was
   reloaded, the sale failed, the customer left) is never silent: the session lists it
   (`report.unused_approvals`: amount, time, terminal, reference), and the till shows it on load and at

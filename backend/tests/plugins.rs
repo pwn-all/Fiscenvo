@@ -2697,6 +2697,96 @@ async fn a_grant_under_another_plugin_key_loses_its_webhook_addresses() {
     assert_eq!(w.app.clone().oneshot(post(&new)).await.unwrap().status(), StatusCode::ACCEPTED);
 }
 
+/// Every change of what a sale paid back holds the sale's refund lock, so a refund being decided at another register
+/// never reads a card refund in neither place: a pending refund document dropped (its issue failed) and its card
+/// operation open again waits for the lock; a register closed over such a document only tries it (`409`).
+#[tokio::test]
+async fn a_dropped_refund_waits_for_its_sales_refunds() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let perms = ["pos.terminal", "net:pay.probe.test", "secrets.store"];
+    let mut granted = vec!["ui.extend"];
+    granted.extend(perms);
+    let id = w.install(&probe("1.0.0", &perms), PROBE, &TRUSTED, &granted).await;
+    let item = json!({ "name": "Consultation", "item_type": "S", "unit_code": "C62", "price": "200", "currency": "AED",
+                       "tax_category": "S" });
+    let item = w.owner.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let settings = json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": true });
+    w.owner.ok("PUT", &format!("{base}/pos/settings"), Some(settings)).await;
+    let mut cashier = w.member("cashier").await;
+    let pos = format!("{base}/pos");
+    let session =
+        cashier.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "till-1" }))).await;
+    let sid = session["id"].as_str().unwrap().to_string();
+    let answer = |a: Value| *w.fake.answer.lock().unwrap() = a;
+    let (paid, back) = ("0192f000-0000-7000-8000-0000000000e1", "0192f000-0000-7000-8000-0000000000e2");
+    answer(json!({ "status": "approved", "transaction_id": "T-61", "amount": "210.00", "currency": "AED" }));
+    let charge = json!({ "operation": paid, "install": id, "terminal": "V400m-1", "amount": "210.00" });
+    cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge)).await;
+    let sale = json!({ "lines": [{ "item_id": item, "quantity": "1" }], "device": "till-1",
+                       "payments": [{ "method": "card", "amount": "210.00", "terminal": { "operation": paid } }] });
+    let sold =
+        cashier.ok("POST", &format!("{pos}/sales"), Some(sale)).await["document"]["id"].as_str().unwrap().to_string();
+    answer(json!({ "status": "approved", "transaction_id": "R-61", "amount": "210.00", "currency": "AED" }));
+    let to_card = json!({ "operation": back, "sale_id": sold, "amount": "210.00" });
+    cashier.ok("POST", &format!("{pos}/terminal/refund"), Some(to_card)).await;
+    let refund = json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "card", "terminal": { "operation": back },
+                         "client_id": "0192f000-0000-7000-8000-0000000000e3" });
+    let cn = cashier.ok("POST", &format!("{pos}/sales/{sold}/refund"), Some(refund.clone())).await;
+    let cn = cn["document"]["id"].as_str().unwrap().to_string();
+    // The credit note pending again (a restart before it was issued), and its issue failing from now on.
+    sqlx::query("UPDATE invoices SET status = 'draft', number = NULL WHERE id = $1::uuid")
+        .bind(&cn)
+        .execute(&w.db)
+        .await
+        .unwrap();
+    let fail = format!("fail_cn_{}", w.run);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {fail}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.id = '{cn}' AND NEW.status <> 'draft' THEN RAISE EXCEPTION 'cannot issue'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER {fail} BEFORE UPDATE ON invoices FOR EACH ROW EXECUTE FUNCTION {fail}();"
+    )))
+    .execute(&w.db)
+    .await
+    .unwrap();
+    // A refund of the sale is being decided elsewhere (its lock held).
+    let mut held = w.db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *held).await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("pos_refund:{sold}"))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let close = format!("{pos}/sessions/{sid}/close");
+    let anyway = json!({ "counted": "0", "override_reason": "Till broken" });
+    let (status, body) = w.owner.call("POST", &close, Some(anyway)).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("conflict")), "only tried: {body}");
+    let (mut tab, again) = (cashier.clone(), format!("{pos}/sales/{sold}/refund"));
+    let sent = tokio::spawn(async move { tab.call("POST", &again, Some(refund)).await });
+    common::wait_behind(&w.db, holder, 1).await;
+    let draft = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM invoices WHERE id = $1::uuid").bind(&cn);
+    assert_eq!(draft().fetch_one(&w.db).await.unwrap(), 1, "not dropped while the sale's refunds are read");
+    held.commit().await.unwrap();
+    let (status, _) = sent.await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TRIGGER {fail} ON invoices; DROP FUNCTION {fail}();")))
+        .execute(&w.db)
+        .await
+        .unwrap();
+    assert!(status.is_server_error(), "{status}");
+    assert_eq!(draft().fetch_one(&w.db).await.unwrap(), 0, "dropped once the lock was free");
+    // Its card refund is open again: nothing more goes back to the card, and the register closes only with a reason.
+    let (status, body) = cashier
+        .call(
+            "POST",
+            &format!("{pos}/terminal/refund"),
+            Some(json!({ "operation": "0192f000-0000-7000-8000-0000000000e4", "sale_id": sold, "amount": "1.00" })),
+        )
+        .await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("terminal_refund_open")), "{body}");
+    let (status, body) = w.owner.call("POST", &close, Some(json!({ "counted": "0" }))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("unused_approvals")), "{body}");
+}
+
 /// A register closes once its terminal answered every operation: one not answered may still charge or pay back, and a
 /// closed session keeps no answer.
 #[tokio::test(flavor = "multi_thread")]

@@ -1212,6 +1212,28 @@ async fn close(
     crate::filings::ensure_unlocked(&st.db, ctx.id, crate::filings::today()).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut s = lock_session(&mut tx, &ctx, id).await?;
+    // A refund dropped below changes what its sale paid back: under the sale's lock (`lock_refunds`), only tried here
+    // (taken after the session, it must not wait), so a refund of that sale being decided elsewhere ends first.
+    let refunding: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT p.refund_of FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id WHERE p.session_id = $1 \
+         AND p.company_id = $2 AND i.status = 'draft' AND p.refund_of IS NOT NULL",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for sale in refunding {
+        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(refund_lock(sale))
+            .fetch_one(&mut *tx)
+            .await?;
+        if !got {
+            return Err(AppError::conflict(
+                "conflict",
+                "A refund of a sale is being recorded; close again in a moment",
+            ));
+        }
+    }
     // A sale still being issued is dropped (it fails) rather than landing after the count: once the session
     // is locked no new one can start, and the documents read below include every one issued meanwhile. What
     // it held goes back (`release`): a number it took is reused or listed as void, never silently skipped.
@@ -1651,6 +1673,17 @@ fn release(data: &mut SessionData, id: Uuid, seq: Option<u32>) {
 /// `false` when it is no longer a draft: issued meanwhile (the same sale sent again) or dropped at closing.
 async fn drop_pending(st: &AppState, ctx: &CompanyCtx, session: Uuid, id: Uuid) -> AppResult<bool> {
     let mut tx = ctx.begin(&st.db).await?;
+    // A refund dropped changes what its sale paid back (its card operation is open again): under the sale's lock.
+    let refunds: Option<Uuid> =
+        sqlx::query_scalar("SELECT refund_of FROM pos_sales WHERE invoice_id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    if let Some(sale) = refunds {
+        lock_refunds(&mut tx, sale).await?;
+    }
     let blob: Vec<u8> =
         sqlx::query_scalar("SELECT data FROM pos_sessions WHERE id = $1 AND company_id = $2 FOR UPDATE")
             .bind(session)
@@ -2813,13 +2846,16 @@ async fn pay_back(
     run_op(st, ctx, session.id, op).await
 }
 
-/// Every refund of POS sale `sale`, whatever pays it back, under one lock (`refund`, `terminal_refund`), taken first.
+/// Every change of what POS sale `sale` paid back under one lock, taken first: a refund recorded (`refund`), a card
+/// refund started (`terminal_refund`), a pending refund dropped with its card operation (`drop_pending`, `close`). A
+/// reader holding it sees refunds and open card operations that cannot move between its reads.
 async fn lock_refunds(db: &mut PgConnection, sale: Uuid) -> AppResult<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("pos_refund:{sale}"))
-        .execute(db)
-        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(refund_lock(sale)).execute(db).await?;
     Ok(())
+}
+
+fn refund_lock(sale: Uuid) -> String {
+    format!("pos_refund:{sale}")
 }
 
 /// The refunds of POS sale `sale` still open (`TerminalOp::open`) at the other register sessions: the open ones, and
@@ -2871,8 +2907,8 @@ async fn terminal_refund(
     if !orig.issued() || orig.kind != "invoice" {
         return Err(AppError::conflict("not_refundable", "Only an issued POS sale can be refunded"));
     }
-    // One card refund of a sale at a time at every register: under the sale's lock, the refunds of it still open at the
-    // other registers count, read before what was recorded (one recorded meanwhile then counts twice, never not at all).
+    // One card refund of a sale at a time at every register: under the sale's lock, nothing it paid back moves while the
+    // refunds of it still open at the other registers and those recorded are read (`lock_refunds`).
     let mut tx = ctx.begin(&st.db).await?;
     lock_refunds(&mut tx, sale).await?;
     let data = lock_data(&mut tx, &ctx, session.id).await?;

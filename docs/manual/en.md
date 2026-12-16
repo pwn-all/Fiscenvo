@@ -1127,13 +1127,14 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   customer's signed mandate, **Register a mandate** on its **Statement of account** tab sends it to the bank in three
   steps; the customer's bank approves it later (**Check status**). Only mandates registered with the bank of the
   collection account's connection (and in its mode, sandbox or live) and in that account's currency can collect;
-  **Send to the bank** shows only while direct debits are switched on. On an issued invoice, **Collect by direct debit**
+  **Send to the bank** shows only when the instalment due can go: otherwise the collection says why (direct debits
+  switched off, no connection for the collection account, the mandate expired or ended). On an issued invoice, **Collect by direct debit**
   offers one payment or instalments as often as the mandate allows (monthly, quarterly and so on) that cover the full
   balance within the mandate’s limits. If no split
   fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
   **Send to the bank** and confirms (the confirmation says **Sandbox**, no real money, or **Live**). A paid debit is
   recorded on the invoice and its bank line matches it; a debit returned unpaid, or a send the bank refused before
-  taking it, leaves the invoice open and its reminders go on. Sending again never collects twice, and each send takes one
+  taking it, leaves the invoice open and its reminders go on once nothing of the collection is at the bank. Sending again never collects twice, and each send takes one
   instalment: the next debit under a mandate, of the same invoice or another, goes a full cycle of the mandate (a
   month for a monthly one) after the one before, as the customer's bank requires, also when several are due at once.
 - **A virtual account per customer.** When your bank connection offers virtual accounts (Bank page → Bank feeds),
@@ -1457,7 +1458,10 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
    **Mark sent**, which sets the credit off.
 4. If the owner set an amount under **Payment rules** and the batch is above it, another admin or the owner
    approves it first. The review step works the batch out as it would be made: the credit notes set off, the total
-   left to pay, and whether that total needs the approval. Leave "bills due by" empty to see every bill.
+   left to pay, and whether that total needs the approval. It opens only once that is worked out for the bills you
+   ticked; a bill refused there shows its reason on the bills step. If a bill or credit note changes before you
+   create the batch, nothing is made and the review shows the new figures. Leave "bills due by" empty to see every
+   bill.
 5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules; each download is kept as
    it left in **Files → Tax archive → Bank files**), upload it in your online banking and choose **Mark sent**. The bills show "payment in progress". **Email remittance advice**
    tells each supplier what you paid.

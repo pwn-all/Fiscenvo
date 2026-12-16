@@ -1451,8 +1451,15 @@ async fn batches_net_supplier_credit_notes() {
     assert_eq!(ceo.ok("POST", &format!("{batches}?preview=true"), Some(asked)).await["status"], "pending");
     ceo.ok("PUT", &settings, Some(json!({ "approval_threshold_aed": null }))).await;
 
+    // Made as reviewed only: a batch that works out to another total than the review showed (a bill paid in part or a
+    // credit note added since) is refused, and nothing is saved.
+    let reviewed = |total: &str| json!({ "account_id": main_id, "expense_ids": [b1, b2, sg], "total": total });
+    let (status, err) = ceo.call("POST", &batches, Some(reviewed("2100.00"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("batch_changed")), "{err}");
+    assert_eq!(ceo.ok("GET", &batches, None).await["batches"], json!([]));
+
     // NU-C1 and NU-C2 whole, then 1,260 of NU-C3's 2,100: Nu Paper's transfer is covered. Sigma pays 525 less 105.
-    let batch = ceo.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [b1, b2, sg] }))).await;
+    let batch = ceo.ok("POST", &batches, Some(reviewed("420.00"))).await;
     let batch_id = id(&batch);
     // A bill or credit note the batch holds takes no payment or credit beside it: the batch pays what it froze.
     let (status, err) =

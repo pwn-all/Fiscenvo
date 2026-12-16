@@ -163,7 +163,7 @@ type Collection = { id: string; invoice_id: string; mandate_id: string; status: 
   instalments: { date: string; amount: string; due: boolean /* the one a send takes now */; reference: string | null; reason: string | null; sent_at: string | null;
     status: "scheduled" | "unknown" | "not_sent" | "pending" | "paid" | "bounced" | "rejected" | "cancelled";
     processed_on: string | null; payment_id: string | null; not_recorded: string | null }[];
-  sent_by_name: string | null; checked_at: string | null; can_send: boolean; can_cancel: boolean; approval: ApprovalSummary | null; created_at: string };
+  sent_by_name: string | null; checked_at: string | null; can_send: boolean; send_blocked: string | null; can_cancel: boolean; approval: ApprovalSummary | null; created_at: string };
 ```
 
 | Method | Path | Body | Response |

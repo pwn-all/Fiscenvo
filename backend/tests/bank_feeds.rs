@@ -1474,3 +1474,86 @@ async fn bank_notifications_between_statements() {
     let kept: Vec<&Value> = got.iter().filter(|l| l["amount"] == "-20.00").collect();
     assert_eq!((kept.len(), kept[0]["provisional"].as_bool()), (1, Some(false)), "the statement's line stays: {got:?}");
 }
+
+/// A statement's ids are the bank's postings, whatever order notifications and statements come in: two postings of the
+/// same reference and amount are two lines, one posting is one line, every line confirmed by the statement in the end
+/// (the bank giving a notification its statement line's id, or ids of their own; repeats; separate pulls).
+#[tokio::test]
+async fn statement_ids_are_the_postings() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, fake) = notify_bridge().await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("postings-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let feeds = format!("{base}/bank-feeds");
+    let main = ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Main" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id = ceo.ok("POST", &feeds, Some(json!({ "provider": "notify" }))).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{feeds}/{id}/accounts"), None).await;
+    ceo.ok("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": { "ext-aed": main } }))).await;
+    let day = "2026-12-14";
+    // Steps: a notification of posting `p` under the statement's id ("N") or one of its own ("n"), or a statement pull
+    // listing postings ("S"). Expected: the postings the statement listed, one line each.
+    type Steps<'a> = &'a [(&'a str, &'a str)];
+    let cases: &[(&str, Steps, usize)] = &[
+        ("statement, the other's notification, both statements", &[("S", "a"), ("N", "b"), ("S", "ab")], 2),
+        ("…its own notification late", &[("S", "a"), ("N", "b"), ("N", "a"), ("S", "ab")], 2),
+        ("…in separate pulls", &[("S", "a"), ("N", "b"), ("S", "a"), ("S", "b"), ("S", "ab")], 2),
+        ("notification taken by the other's statement", &[("N", "b"), ("S", "a"), ("S", "ab")], 2),
+        ("…then its own statement alone", &[("N", "b"), ("S", "a"), ("N", "a"), ("S", "b")], 2),
+        ("repeats", &[("S", "a"), ("N", "b"), ("N", "b"), ("S", "ab"), ("S", "ab"), ("N", "b")], 2),
+        ("ids of their own", &[("S", "a"), ("n", "b"), ("S", "ab"), ("n", "a")], 2),
+        ("ids of their own, notified first", &[("n", "a"), ("n", "b"), ("S", "ab"), ("n", "a")], 2),
+        ("one posting, same id", &[("N", "a"), ("S", "a"), ("S", "a"), ("N", "a")], 1),
+        ("one posting, own ids", &[("n", "a"), ("S", "a"), ("n", "a"), ("S", "a")], 1),
+    ];
+    let mut event = 0;
+    for (n, (case, steps, want)) in cases.iter().enumerate() {
+        let (amount, reference) = (format!("-{}.25", n + 10), format!("P{n}"));
+        let line = |p: char| format!("s{n}{p}");
+        for (kind, postings) in steps.iter() {
+            if *kind == "S" {
+                fake.lock().unwrap().lines =
+                    postings.chars().map(|p| booked(&line(p), day, &amount, &reference)).collect();
+                ceo.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+                continue;
+            }
+            for p in postings.chars() {
+                event += 1;
+                let mut e = notified(&format!("m{event}"), "ext-aed", day, &amount, Some(&reference));
+                if *kind == "N" {
+                    e["line"]["id"] = json!(line(p));
+                } else {
+                    e["line"]["id"] = json!(format!("n{n}{p}"));
+                }
+                fake.lock().unwrap().queue = vec![e];
+                ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+            }
+        }
+        let v = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={main}"), None).await;
+        let got: Vec<&Value> =
+            v["items"].as_array().unwrap().iter().filter(|l| l["amount"] == amount.as_str()).collect();
+        assert_eq!(got.len(), *want, "{case}: {got:?}");
+        assert!(got.iter().all(|l| l["provisional"] == false), "{case}: {got:?}");
+    }
+}

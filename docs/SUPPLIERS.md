@@ -291,7 +291,11 @@ the system. A date later than that silences a supplier the Minister excludes.
    profile with an IBAN. Cheques need only the payee profile. A utility bill can be paid through the bank
    connection without the supplier's IBAN. Reloading keeps each selection still eligible for that method.
    Bills already in a batch show it and cannot be picked twice (one live batch per bill, enforced by the database).
-3. **Review** and **Create batch**: the batch gets a number (`PAY-00001`). The open credit notes of the
+3. **Review** and **Create batch**: Review opens only once the server worked out the batch for exactly the account,
+   method, date and bills picked (a refusal stays on the step it concerns, with its reason; an answer for a
+   selection changed meanwhile is dropped), and shows only its figures. **Create batch** makes that batch: when it
+   no longer works out to the total reviewed (a bill paid in part, a credit note added), nothing is made and the
+   review shows the new figures. The batch gets a number (`PAY-00001`). The open credit notes of the
    suppliers whose bills it pays (in its currency, linked to the same profile, not in another batch) are set
    against those bills at once, oldest first, up to what is left to pay: one supplier's transfer is never
    negative, and a credit note larger than that is set off in part and keeps the rest for later. The batch lists
@@ -465,7 +469,7 @@ the rules):
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/payment-batches` | – | `{ batches: Batch[], settings }` |
 | GET | `/api/companies/:cid/payment-batches/bills?account_id=&due_by=` | – | `{ account: { id, currency, iban, ready }, bills }` (with `supplier_id` the bill is linked to, its `iban`, `ready`) |
-| POST | `/api/companies/:cid/payment-batches[?preview=true]` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque" }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; with `preview=true` nothing is saved and the answer is `{status: "approved" \| "pending", currency, total, credits, bills}`: the batch as it would be made now, its credit notes set off and whether another member approves it (the wizard's review step); `422 expense_ids: too_many` for over 50 bills on one cheque, `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable \| foreign_account` (an account outside the supplier's country without the supply check's explanation, [above](#verification-before-input-tax-is-deducted)), `account_id: invalid \| no_iban` |
+| POST | `/api/companies/:cid/payment-batches[?preview=true]` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque", total? }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; with `preview=true` no batch is saved (bills without a profile are linked to theirs as when the bills to pay are listed) and the answer is `{status: "approved" \| "pending", currency, total, credits, bills}`: the batch as it would be made now, its credit notes set off and whether another member approves it (the wizard's review step); `total` (optional): the total the review showed, the batch is made only while it still works out to it (`409 batch_changed`: a bill paid in part or a credit note added since; the wizard sends it and reviews again); `422 expense_ids: too_many` for over 50 bills on one cheque, `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable \| foreign_account` (an account outside the supplier's country without the supply check's explanation, [above](#verification-before-input-tax-is-deducted)), `account_id: invalid \| no_iban` |
 | GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
 | POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |
 | GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file, kept first exactly as it leaves in Files → Tax archive → Bank files and linked to the batch (a new version at each download; [FILES.md](FILES.md#tax-archive)); `409 batch_status \| batch_changed \| no_iban \| nothing_to_pay` |

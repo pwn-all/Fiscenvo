@@ -172,7 +172,8 @@
 				</ul>
 				{#if c.instalments.some((i) => i.status === 'unknown' || i.status === 'not_sent')}<p class="alert warn small">{t('ddb.unknown_hint')}</p>{/if}
 				{#if c.instalments.some((i) => i.status === 'bounced' || i.status === 'rejected')}<p class="small muted">{t('ddb.bounced_hint')}</p>{/if}
-				{#if c.can_send && !o.settings.enabled}<p class="small muted">{t('ddb.off_send')}</p>{/if}
+				<!-- Why an instalment due cannot go now: what sending it would answer (switched off, no route, expired mandate). -->
+				{#if c.send_blocked}<p class="small muted">{c.send_blocked === 'direct_debits_off' ? t('ddb.off_send') : tc('err', c.send_blocked)}</p>{/if}
 				{#if atBank(c)}<p class="small muted">{t('ddb.paused_note')}</p>{/if}
 				{#if c.sent_by_name || c.checked_at}
 					<p class="small muted">
@@ -180,7 +181,7 @@
 					</p>
 				{/if}
 				<div class="row wrap">
-					{#if c.can_send && routeOf(c) && o.settings.enabled}
+					{#if c.can_send && routeOf(c)}
 						<button class="btn sm primary" onclick={() => ((confirming = c), (confirmOpen = true))} disabled={!!busy}>{t('ddb.send_bank')}</button>
 					{/if}
 					{#if canWrite() && atBank(c)}<button class="btn sm" onclick={() => act(c, 'status')} disabled={!!busy}>{t('ddb.check')}</button>{/if}

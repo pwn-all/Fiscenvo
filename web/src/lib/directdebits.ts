@@ -58,6 +58,8 @@ export type DdCollection = {
 	sent_by_name: string | null;
 	checked_at: string | null;
 	can_send: boolean;
+	/** Why an approved collection with an instalment due cannot be sent now (the error code sending would answer). */
+	send_blocked: string | null;
 	can_cancel: boolean;
 	approval: { status: string; decision?: { comment?: string | null; by_name: string } | null } | null;
 };

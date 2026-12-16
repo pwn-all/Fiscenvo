@@ -1085,6 +1085,9 @@ async fn direct_debits_through_the_bank() {
 /// account, a business customer.
 struct Dd {
     db: sqlx::PgPool,
+    url: String,
+    bridge: String,
+    email: String,
     fake: Shared,
     ceo: Browser,
     adm: Browser,
@@ -1100,13 +1103,14 @@ impl Dd {
         let url = std::env::var("DATABASE_URL_TEST").ok()?;
         let db = sqlx::PgPool::connect(&url).await.unwrap();
         sqlx::migrate!().run(&db).await.unwrap();
-        let (bridge_url, fake) = fake_bridge().await;
-        let mut cfg = test_config(url);
-        cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+        let (bridge, fake) = fake_bridge().await;
+        let mut cfg = test_config(url.clone());
+        cfg.bank_bridge = Some(Bridge { url: bridge.clone(), token: TOKEN.into() });
         let app = app(AppState::new(db.clone(), cfg));
         let run = crypto::hex(&crypto::random_bytes::<4>());
         let mut ceo = Browser::new(&app);
-        ceo.register("Aisha", &format!("{tag}-{run}@falcon.ae"), "correct horse battery staple").await;
+        let email = format!("{tag}-{run}@falcon.ae");
+        ceo.register("Aisha", &email, "correct horse battery staple").await;
         let base = format!("/api/companies/{}", company(&mut ceo, "Falcon").await);
         let mut adm = member(&app, &mut ceo, &base, "admin", &run).await;
         let acc = member(&app, &mut ceo, &base, "accountant", &run).await;
@@ -1124,7 +1128,17 @@ impl Dd {
             "trn": "100765432100003", "legal_id_type": "TL", "legal_id": "CN-1", "legal_id_authority": "Abu Dhabi DED",
             "address": { "street": "Khalifa Street", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
         let customer = id(&ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await);
-        Some(Self { db, fake, ceo, adm, acc, base, main, feed, customer })
+        Some(Self { db, url, bridge, email, fake, ceo, adm, acc, base, main, feed, customer })
+    }
+
+    /// The owner on a server whose day is `days` ahead (`Config::dd_days_ahead`): same database and bank.
+    async fn ahead(&self, days: i64) -> Browser {
+        let mut cfg = test_config(self.url.clone());
+        cfg.bank_bridge = Some(Bridge { url: self.bridge.clone(), token: TOKEN.into() });
+        cfg.dd_days_ahead = days;
+        let mut b = Browser::new(&app(AppState::new(self.db.clone(), cfg)));
+        assert_eq!(b.login_mfa(&self.email, "correct horse battery staple").await.0, StatusCode::OK);
+        b
     }
 
     fn dd(&self, rest: &str) -> String {
@@ -1230,6 +1244,53 @@ async fn reminders_resume_after_a_concurrent_invoice_edit() {
     assert_eq!(pause(&doc), Value::Null, "reminders go on: {doc}");
 }
 
+/// The invoice's reminders follow the instalments as they are, whatever order the bank answers in: a debit back unpaid
+/// while another was at the bank lets them go on once that one is answered, though later instalments are still to go.
+#[tokio::test]
+async fn reminders_resume_after_a_bounce_once_nothing_is_at_the_bank() {
+    let Some(mut w) = Dd::new("dd-bounce").await else { return };
+    let inv = invoice(&mut w.ceo, &w.base, &w.customer, "300").await;
+    let mandates = w.dd("mandates");
+    let mut daily = mandate(&w.customer, IBAN);
+    daily["frequency"] = json!("daily");
+    let m = id(&w.adm.ok("POST", &mandates, Some(daily)).await);
+    let key = last(&w.fake, "/v1/direct_debits/mandates")["idempotency_key"].as_str().unwrap().to_string();
+    w.fake.lock().unwrap().mandates.insert(key, "active");
+    w.adm.ok("POST", &format!("{mandates}/{m}/status"), None).await;
+    let plan = json!([{ "date": day(0), "amount": "105" }, { "date": day(1), "amount": "105" },
+                      { "date": day(2), "amount": "105" }]);
+    let c = id(&w
+        .ceo
+        .ok("POST", &w.dd("collections"), Some(json!({ "invoice_id": inv, "mandate_id": m, "instalments": plan })))
+        .await);
+    let send = w.dd(&format!("collections/{c}/send"));
+    let sent_key =
+        |w: &Dd| last(&w.fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
+    w.ceo.ok("POST", &send, Some(json!({ "live": false }))).await;
+    let first = sent_key(&w);
+    // The next day the second goes while the first is still at the bank.
+    let mut tomorrow = w.ahead(1).await;
+    let both = tomorrow.ok("POST", &send, Some(json!({ "live": false }))).await;
+    assert_eq!(
+        (both["instalments"][0]["status"].as_str(), both["instalments"][1]["status"].as_str()),
+        (Some("pending"), Some("pending")),
+        "{both}"
+    );
+    let second = sent_key(&w);
+    let paused = async |w: &mut Dd| {
+        w.acc.ok("GET", &format!("{}/invoices/{inv}", w.base), None).await["dunning_pause"].is_object()
+    };
+    assert!(paused(&mut w).await);
+    let check = w.dd(&format!("collections/{c}/status"));
+    w.fake.lock().unwrap().held.insert(first, "bounced");
+    w.acc.ok("POST", &check, None).await;
+    assert!(paused(&mut w).await, "the second is still at the bank");
+    w.fake.lock().unwrap().held.insert(second, "paid");
+    let c = w.acc.ok("POST", &check, None).await;
+    assert_eq!(c["instalments"][2]["status"], "scheduled", "{c}");
+    assert!(!paused(&mut w).await, "a debit came back unpaid and nothing is at the bank: reminders go on");
+}
+
 /// What the invoice offers is what goes: a mandate in another currency than the collection account's is not offered,
 /// and a collection is not offered for sending while direct debits are off.
 #[tokio::test]
@@ -1256,9 +1317,23 @@ async fn only_what_can_go_is_offered() {
     w.ceo.ok("PUT", &format!("{}/bank-feeds/{}/mapping", w.base, w.feed), Some(mapping)).await;
     w.adm.ok("PUT", &w.dd("settings"), Some(json!({ "enabled": true, "account_id": usd }))).await;
     assert_eq!(collectable(&mut w).await, false, "an AED mandate collects nothing into a dollar account");
-    // Direct debits off: the collection waits.
+    // Not offered whenever sending would be refused, with the reason sending gives: direct debits off, then no
+    // connection offering them for the collection account (an expired or inactive mandate: `sendable`'s unit test).
+    let send = w.dd(&format!("collections/{c}/send"));
+    let refused = async |w: &mut Dd, code: &str| {
+        let shown = w.adm.ok("GET", &w.dd(&format!("collections?invoice_id={inv}")), None).await[0].clone();
+        assert_eq!((shown["can_send"].as_bool(), shown["send_blocked"].as_str()), (Some(false), Some(code)), "{shown}");
+        let (s, e) = w.adm.call("POST", &send, Some(json!({ "live": false }))).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some(code)), "{e}");
+    };
     w.adm.ok("PUT", &w.dd("settings"), Some(json!({ "enabled": false, "account_id": w.main }))).await;
-    assert_eq!(can_send(&mut w).await, false);
-    let (s, e) = w.adm.call("POST", &w.dd(&format!("collections/{c}/send")), Some(json!({ "live": false }))).await;
-    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("direct_debits_off")));
+    refused(&mut w, "direct_debits_off").await;
+    w.adm.ok("PUT", &w.dd("settings"), Some(json!({ "enabled": true, "account_id": w.main }))).await;
+    let spare = id(&w.ceo.ok("POST", &format!("{}/bank/accounts", w.base), Some(json!({ "name": "Spare" }))).await);
+    let mapping = json!({ "mapping": { "ext-aed": spare } });
+    w.ceo.ok("PUT", &format!("{}/bank-feeds/{}/mapping", w.base, w.feed), Some(mapping)).await;
+    refused(&mut w, "direct_debits_unavailable").await;
+    let mapping = json!({ "mapping": { "ext-aed": w.main } });
+    w.ceo.ok("PUT", &format!("{}/bank-feeds/{}/mapping", w.base, w.feed), Some(mapping)).await;
+    assert_eq!(can_send(&mut w).await, true);
 }

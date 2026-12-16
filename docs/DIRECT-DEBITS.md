@@ -81,7 +81,11 @@ debit within a cycle. This also holds when earlier sends were missed and
 several instalments are due at once: they go one cycle apart, later than their planned days. An instalment
 the bank never received (**Not received**) or that was cancelled does not count; one returned unpaid or refused
 does. The collection shows `due` only on the instalment a send takes now, and `can_send` only while there is one and
-direct debits are on (`409 direct_debits_off` otherwise). The invoice offers a mandate (`collectable`) only when it
+sending it would go: one check decides both, so what the card offers is what a send does. When an instalment is due and
+it cannot go, `send_blocked` says why with the code a send would answer (`direct_debits_off`,
+`direct_debits_unavailable`: no connection offers direct debits for the collection account or it is another bank than
+the first send's, `bank_mode_changed`, `mandate_not_active`: the mandate expired, ended or is at another bank or mode),
+and the card shows it. The invoice offers a mandate (`collectable`) only when it
 collects through the collection account's connection, in that account's currency.
 One send per mandate runs at a time, also through another connection of the bank: it reads the mandate's debits and
 marks its instalment sent before the next may start (`409 sync_running` meanwhile).
@@ -103,7 +107,7 @@ an instalment):
 | --- | --- | --- |
 | At the bank | Taken by the bank, waiting for the payer's bank | Payment reminders of the invoice are paused ("Direct debit in progress"; the collection records that before it pauses them, so an answer that could not be kept, after a key rotation say, still lifts the pause later); a send the bank refused before taking anything (its limit, a wrong request) lifts that pause again when nothing else is at the bank |
 | Paid | The payer's bank paid it | A payment is recorded on the invoice: payment means 49 (direct debit), into the collection account, on the day the bank paid it (the first open day after a filed VAT period), reference `DD <bank's reference>`. The bank line then matches it like any recorded receipt ([BANK.md](BANK.md)) |
-| Returned unpaid | The payer's bank returned it (insufficient funds, closed account…), with the bank's code | The invoice stays open and its payment reminders go on at once (read again when the invoice was written meanwhile, so a collection that ends never leaves them paused) |
+| Returned unpaid | The payer's bank returned it (insufficient funds, closed account…), with the bank's code | The invoice stays open and its payment reminders go on once nothing of the collection is at the bank (read again when the invoice was written meanwhile, so a collection that ends never leaves them paused). Decided from the instalments as they are, so a debit returned while another was still at the bank lets them go on when that one is answered, though later instalments are still to go; no later send pauses them again |
 | Refused by the bank | The bank refused the instruction; nothing was debited | As returned unpaid |
 
 A paid instalment whose payment cannot be recorded (a closed period, or the invoice paid another way meanwhile) shows

@@ -105,7 +105,11 @@ bridge (`POST /v1/events`), after the statement sync when one is due (and so doe
    charges under one reference pair with two lines. The pairing key is a salted hash (`bank_transactions.refkey`),
    like the duplicate key, and the paired line keeps the notification's duplicate key (`alt`; its own when both had
    the same id), so neither comes in again and a paired line pairs with nothing else: a later posting of the same
-   reference and amount stays a line of its own. A statement line takes over a notified line under the line's
+   reference and amount stays a line of its own. Paired by reference only, it is a guess the statement settles: the
+   statement's ids are the bank's postings, so when it brings a notification's id as a posting of its own (the bank
+   gives a notification its statement line's id, and the notification was another line's guess), that posting is a
+   new line which takes the notification, in the same write, and the first line waits for its own; nothing is lost
+   whichever pull brings what. A statement line takes over a notified line under the line's
    reconciliation lock: while a match or its undo runs on it, the sync stops (`409 already_reconciled`, nothing
    acknowledged or moved on) and the next one pairs it. Undoing an
    import frees both keys, as it frees the duplicate key. A line its statement took over leaves its
