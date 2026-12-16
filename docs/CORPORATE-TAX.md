@@ -661,7 +661,9 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   admins, who read its backups, see nothing of the Parent's or the other members' figures. A company taken out of the
   group was in it for the returns filed with it, from the first to the last. Every change rewrites every record in one
   transaction from the Parent's; key rotation re-seals each with its company, and a password reset of the user who
-  defined the group loses nothing.
+  defined the group loses nothing. A record restored from a backup is a closed copy, the restored company taken out of
+  the group: its own returns keep its filed group years, and it never becomes a group to work with or writes into the
+  live members ([BACKUP.md](BACKUP.md)).
 - Defining it and computing its tax need the **Owner** role in every member. Each computation writes
   `tax_group.computed` to every member's audit log (`tax_group.updated` / `tax_group.removed` when
   it changes).

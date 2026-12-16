@@ -2588,7 +2588,8 @@ What the computation includes:
   the groups. A member's own Corporate Tax return of a group year cannot be approved (the parent files the group's
   return). After the group ends, or a subsidiary is taken out, its later returns start from only its own unused
   pre-grouping losses: its losses of the group years stay with the group, and the parent takes the group's remaining
-  losses when the group ends. Mark the group's last year filed first: until then the members' returns say so.
+  losses when the group ends. Mark the group's last year filed first: until then the members' returns say so. A
+  company restored from a backup keeps its filed group years as a closed copy: the group stays with its live companies.
 
   **Adding a subsidiary.** In the Tax Group setup, choose a company you own, enter the qualifying ownership
   percentage and the first day of its FTA-approved membership. Include its unused pre-grouping losses.

@@ -109,7 +109,8 @@ async fn owned(st: &AppState, auth: &Auth) -> AppResult<Vec<Uuid>> {
 const RECORDS: &str = "tax_group_records";
 
 /// The group as its Parent keeps it (`tax_group::kept_by`), from `rows` (record id, company, sealed). None unless the
-/// user owns every member. Another company's record is only its own part of the group.
+/// user owns every member and each keeps its record of the group (a copy restored from a backup has none of them).
+/// Another company's record is only its own part of the group.
 async fn open_kept(
     st: &AppState,
     auth: &Auth,
@@ -120,7 +121,8 @@ async fn open_kept(
         let Ok(ctx) = CompanyCtx::load(st, auth.clone(), *company).await else { continue };
         let Ok(g) = crate::company::open_doc::<GroupData>(&ctx.dek, RECORDS, *id, data) else { continue };
         if g.companies.contains(company) && g.tax_group.as_ref().is_some_and(|tg| tg.parent == *company) {
-            return Ok(Some(g).filter(|g| g.companies.iter().all(|c| owned.contains(c))));
+            let whole = g.companies.iter().all(|c| owned.contains(c) && rows.iter().any(|r| r.1 == *c));
+            return Ok(whole.then_some(g));
         }
     }
     Ok(None)

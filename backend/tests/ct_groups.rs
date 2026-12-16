@@ -2913,6 +2913,38 @@ async fn a_subsidiary_keeps_only_its_own_part_of_the_tax_group() {
     assert!(has_check(&ceo.ok("GET", &format!("{base}/filings/ct/2025-01-01"), None).await, "ct_tax_group_member"));
 }
 
+/// A Tax Group comes back with a restored company only as its own closed copy: no second group to work with, nothing
+/// written into the live members, and the copy's own returns are its own after the last group return filed with it,
+/// its years in the group staying the group's (CT Law Art. 40(4)). The Parent's copy takes out the group's losses
+/// (Art. 42(7)(a)) like a group that ended.
+#[tokio::test]
+async fn a_restored_member_keeps_a_closed_copy_of_its_tax_group() {
+    let Some((mut ceo, db)) = owner("ctg-restored").await else { return };
+    let (p, s, gid, _) = filed_group(&mut ceo, &[]).await;
+    let n = company(&mut ceo, "Falcon Services Copy LLC", "100765432100003").await;
+    let m = company(&mut ceo, "Falcon Holding Copy LLC", "100567567500003").await;
+    for (from, to) in [(&s, &n), (&p, &m)] {
+        common::backup_into(&mut ceo, &format!("/api/companies/{from}"), &format!("/api/companies/{to}"), PW).await;
+    }
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    let tax_groups: Vec<&Value> = groups.as_array().unwrap().iter().filter(|g| !g["tax_group"].is_null()).collect();
+    assert_eq!(tax_groups.len(), 1, "{:?}", tax_groups.iter().map(|g| &g["companies"]).collect::<Vec<_>>());
+    assert_eq!(tax_groups[0]["id"], gid.as_str());
+    let live: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tax_group_records WHERE company_id IN ($1::uuid, $2::uuid)")
+            .bind(&p)
+            .bind(&s)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(live, 2);
+    let own = |c: &str, year: &str| format!("/api/companies/{c}/filings/ct/{year}-01-01");
+    for c in [&n, &m] {
+        assert!(has_check(&ceo.ok("GET", &own(c, "2025"), None).await, "ct_tax_group_member"));
+        assert!(!has_check(&ceo.ok("GET", &own(c, "2026"), None).await, "ct_tax_group_member"));
+    }
+}
+
 /// Group `gid` as it was kept before its companies kept a Tax Group: `group` in its user's own copy, sealed with the user's
 /// key (from `password`).
 async fn kept_before(db: &sqlx::PgPool, uid: &str, password: &str, gid: &str, group: &Value) {

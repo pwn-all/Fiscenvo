@@ -1103,10 +1103,18 @@ async fn apply_rows(
                 if table == "files" {
                     row.insert("excise_evidence".into(), Value::Null);
                 }
-                // A Tax Group the company was in comes back as its own copy (its group periods and what it took out):
-                // the group the other members keep goes on under its id, which this copy no longer names.
+                // A Tax Group the company was in comes back as its own closed copy, under an id the group the other
+                // members keep does not have: the company taken out of it, its group years are those of the returns
+                // filed with it (`tax_group::Membership`), and the copy is never a group to work with
+                // (`consolidation::open_kept`) that would write into those members.
                 if table == "tax_group_records" {
                     row.insert("group_id".into(), json!(Uuid::now_v7()));
+                    let restored = json!(ctx.id);
+                    if let Some(Value::Array(companies)) =
+                        row.get_mut("data").and_then(|d| d.pointer_mut("/json/companies"))
+                    {
+                        companies.retain(|c| *c != restored);
+                    }
                 }
                 for c in &refs {
                     if row.get(*c).is_some_and(|v| !v.is_null() && !ours(v)) {

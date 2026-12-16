@@ -60,8 +60,10 @@ group as they were ([TAX-FILING.md](TAX-FILING.md#vat-groups), "Restored, regist
 again, the shares of its days before that registration stay, in its next backup too.
 
 A Corporate Tax Group the company is or was in (`tax_group_records`: the Parent's the whole group with its returns
-marked filed and their disclosures, another member's only its own part of them) comes back as the restored company's own copy under a new group id: its own Corporate Tax returns keep its
-group periods and what it took out of the group ([CONSOLIDATION.md](CONSOLIDATION.md#encryption)).
+marked filed and their disclosures, another member's only its own part of them) comes back as the restored company's own closed copy under a new group id, the company taken out of the group: its own
+Corporate Tax returns keep the years of the group returns filed with it as the group's and carry on with what it took
+out after the last one, and the copy is never a Tax Group to work with or written into the live members (test
+`a_restored_member_keeps_a_closed_copy_of_its_tax_group`; [CONSOLIDATION.md](CONSOLIDATION.md#encryption)).
 
 Exchange rates (`fx_rates`) are not company data: public rates, fetched again when needed
 ([FX-RATES.md](FX-RATES.md#cache)).

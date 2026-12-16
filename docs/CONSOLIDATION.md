@@ -44,8 +44,9 @@ The Parent files the group's returns (CT Law Art. 40(5)), so it keeps them whole
 its own returns read, so a Subsidiary's admin, who reads its backups, never sees the Parent's or another member's
 figures (test `a_subsidiary_keeps_only_its_own_part_of_the_tax_group`). Each record is sealed with its company's key
 (AAD `tax_group_records:<id>`), rotated with the company key and in the company's backups (restored with the company as
-its own copy under a new group id, its own id in it the new company's: its returns keep its group periods). Any user who
-owns every member sees and works with the group, read from the Parent's record (`GET /api/groups` lists it), so a
+its own closed copy under a new group id, the new company taken out of it: its returns keep the years of the returns
+filed with it as the group's). Any user who owns every member sees and works with the group, read from the Parent's
+record when every member keeps its record of it (`GET /api/groups` lists it; a restored copy never is), so a
 password reset, the creator leaving or another owner taking over loses nothing (test
 `a_tax_group_outlives_its_creators_key`). Every change writes every company's record in one transaction under their
 row locks (a member whose company key was rotated meanwhile: `409 key_rotated`); a company taken out of the group keeps
