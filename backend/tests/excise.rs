@@ -1789,3 +1789,49 @@ async fn disclosure_recalculates_excess_and_never_takes_box_seven_below_zero() {
     assert_eq!(w.b.call("POST", &paths[1], Some(submit)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(w.period("2026-01").await["excise"], filed["excise"]);
 }
+
+#[tokio::test]
+async fn rounding_cutover_keeps_pre_upgrade_closures_and_subsequent_approvals() {
+    use time::macros::date;
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    // Model companies that originally upgraded with and without a closed ledger. No live rows are changed.
+    sqlx::raw_sql(r#"
+        CREATE TEMP TABLE companies (id int, created_at timestamptz DEFAULT '2025-01-01',
+            books_closed_until date, excise_half_up_from date) ON COMMIT DROP;
+        CREATE TEMP TABLE filings (company_id int, kind text, status text, period_start date, period_end date) ON COMMIT DROP;
+        CREATE TEMP TABLE audit_log (id serial, company_id int, action text, created_at timestamptz, details jsonb) ON COMMIT DROP;
+        CREATE TEMP TABLE _sqlx_migrations (version bigint, installed_on timestamptz) ON COMMIT DROP;
+        INSERT INTO _sqlx_migrations VALUES (97, '2026-07-01');
+        INSERT INTO companies (id, books_closed_until, excise_half_up_from) VALUES
+            (1, '2026-03-31', NULL), (2, '2026-03-31', '2026-06-01'), (3, '2026-03-31', NULL),
+            (4, '2026-05-31', '2026-02-01'), (5, '2026-03-31', NULL), (6, NULL, NULL);
+        INSERT INTO audit_log (company_id,action,created_at,details) VALUES
+            (3,'ledger.books_closed','2026-08-01','{"from":null, "until":"2026-03-31"}'),
+            (4,'ledger.books_closed','2026-08-01','{"from":"2026-03-31", "until":"2026-05-31"}');
+        INSERT INTO filings VALUES (2,'excise','filed','2026-05-01','2026-05-31'),
+            (5,'excise','approved','2026-03-01','2026-03-31');
+    "#).execute(&mut *tx).await.unwrap();
+    let migrations = sqlx::migrate!();
+    for migration in migrations.iter().filter(|m| m.description == "excise closed rounding") {
+        sqlx::raw_sql(migration.sql.clone()).execute(&mut *tx).await.unwrap();
+    }
+    let cutoffs: Vec<Option<time::Date>> =
+        sqlx::query_scalar("SELECT excise_half_up_from FROM companies ORDER BY id").fetch_all(&mut *tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    let april = Some(date!(2026 - 04 - 01));
+    assert_eq!(cutoffs, [april, Some(date!(2026 - 06 - 01)), None, april, Some(date!(2026 - 03 - 01)), None]);
+    let juice = fiscenvo::excise::ExciseItem {
+        category: "sweetened".into(),
+        volume_l: Some(d("0.355")),
+        sugar_g: Some(d("6")),
+        evidence_from: april,
+        ..Default::default()
+    };
+    let day = date!(2026 - 03 - 31);
+    assert_eq!(
+        fiscenvo::excise::unit_tax(&juice, day, cutoffs[0].is_none_or(|from| day >= from)) * d("10000"),
+        d("2804")
+    );
+}

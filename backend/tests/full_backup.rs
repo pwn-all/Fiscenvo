@@ -1190,7 +1190,7 @@ async fn backup_before_recorded_bill_payments() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let mut b = Browser::new(&app(AppState::new(db, test_config(url))));
+    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
     b.register("Aisha", &format!("old-bills-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let company = async |b: &mut Browser, name: &str| {
         let c = b.ok("POST", "/api/companies", Some(json!({"profile":profile(name)}))).await;
@@ -1209,6 +1209,10 @@ async fn backup_before_recorded_bill_payments() {
     let parts = resign(&parts, &entry(&parts, "data/companies/"), |bytes| {
         let mut row: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(row.as_object_mut().unwrap().remove("bills_open_from"), Some(Value::Null));
+        // A backup made before 0097 also predates both Excise cutover fields.
+        row.as_object_mut().unwrap().remove("excise_half_up_from");
+        row.as_object_mut().unwrap().remove("excise_movements_from");
+        row["books_closed_until"] = json!("2026-03-31");
         serde_json::to_vec(&row).unwrap()
     });
     let due = (fiscenvo::invoices::today() + time::Duration::days(1)).to_string();
@@ -1226,6 +1230,12 @@ async fn backup_before_recorded_bill_payments() {
     assert_eq!(list[0]["due_date"], due);
     assert_eq!(list[0]["open_balance"], "105.00");
     assert!(list[0]["paid_at"].is_null());
+    let from: Option<String> = sqlx::query_scalar("SELECT excise_half_up_from::text FROM companies WHERE id=$1")
+        .bind(target.trim_start_matches("/api/companies/").parse::<Uuid>().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(from.as_deref(), Some("2026-04-01"));
 }
 
 /// An invoice's reminder names its customer too (its timeline): the customer purged from the trash, the reminder stays

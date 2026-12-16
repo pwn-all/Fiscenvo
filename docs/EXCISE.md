@@ -95,9 +95,12 @@ Cabinet Decision No. 197 of 2025, Art. 10, from 1 January 2026:
 - **Rounding** (Art. 10(4)): the tax of one unit is rounded to four decimals, then the total to the fils, both
   half away from zero, as VAT rounds ("simple arithmetic rules", RD Appendix 2): 0.355 l × AED 0.79 = 0.28045
   gives 0.2805. Until December 2026 the four decimals rounded a midpoint to even (0.2804): the movements of a
-  company up to the end of its last excise return approved, submitted or filed by then keep that rounding
-  (migration 0097, `companies.excise_half_up_from`), so those returns and their ledger entries never move.
-  Approved returns also keep their frozen figures whatever changes later.
+  company through its last Excise return approved, submitted or filed by then, or the end of books already
+  closed then, keep that rounding. Migration 0523 supplements 0097 (`companies.excise_half_up_from`).
+  Restoring a backup made before 0097 applies the same rule to the restored closures and Excise returns.
+  Backups that already carry a rounding date (including an explicit null) keep their recorded setting.
+  It uses the close history to exclude later closures and stops before an approval made under the new
+  rule. Approved returns also keep their frozen figures whatever changes later.
 
 ## Taxable events and deductions
 
