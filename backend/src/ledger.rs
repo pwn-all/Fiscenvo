@@ -5051,6 +5051,8 @@ async fn reverse_asset(
             (r.reversal, r.corrects, r.sale) = (None, Some(id), None);
             r.prepare(&st, &ctx).await?;
             validate_asset(&r, &Chart::load(&st, &ctx).await?, None)?;
+            // As an edit: the asset it replaces may keep its disposal; a new sale for a price is made on an invoice.
+            ensure_scrapped(&r, Some(&s.data))?;
             let rid = Uuid::now_v7();
             if let Some(x) = manual_asset(rid, &r) {
                 x.check_terms()?;

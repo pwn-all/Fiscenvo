@@ -959,7 +959,10 @@ async fn selling_a_fixed_asset_on_an_invoice() {
     // The register no longer records a sale for a price: no VAT would be charged on it.
     let mut sold = van.clone();
     (sold["disposed"], sold["proceeds"]) = (json!("2026-06-15"), json!("50000"));
-    let fields = refused(&mut b, "PUT", &format!("{assets}/{id}"), sold).await;
+    let fields = refused(&mut b, "PUT", &format!("{assets}/{id}"), sold.clone()).await;
+    assert_eq!(fields["proceeds"], "invoice_required");
+    // Nor does a correction that reverses the asset and enters it again as sold.
+    let fields = refused(&mut b, "POST", &format!("{assets}/{id}/reverse"), json!({ "replacement": sold })).await;
     assert_eq!(fields["proceeds"], "invoice_required");
 
     let customer = b
