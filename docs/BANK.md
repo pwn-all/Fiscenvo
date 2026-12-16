@@ -230,8 +230,10 @@ against the **ledger balance** of the account's code, with what lies between:
 The statement lists ledger entries of any document, so it needs the accounting area (view) besides the bank's. It
 should show the ledger balance, less the outstanding entries, plus the unmatched lines; the **difference** must be zero
 to sign it off (`422 statement_balance: difference`). `GET
-/accounts/:id/reconciliation?date&statement_balance` shows it; `POST /accounts/:id/reconciliations { date,
-statement_balance }` **signs it off** (accountant), sealed with who and when, after the last one (`422 date:
+/accounts/:id/reconciliation?date&statement_balance` shows it with a `preview_hash`. The app clears the preview
+on edits and sends its exact date, balance and hash to `POST /accounts/:id/reconciliations`. If the statement or
+covered lines changed, sign-off returns `409 reconciliation_changed`. Direct API clients can omit the hash to sign
+the current figures. Sign-off (accountant) seals the statement with who and when, after the last one (`422 date:
 not_after_last`). The account's lines dated on or before a signed-off statement are then locked: matching, categorising,
 ignoring, undoing, removing or adding them, and undoing an import that holds them, answer `409 reconciliation_locked`
 until an **owner reopens** it (`POST /reconciliations/:id/reopen`, audited `bank.reconciliation_reopened`; API tokens
@@ -556,7 +558,7 @@ All under `/api/companies/:cid/bank`.
 | POST | `/accounts/:id/entries` | `{ date, amount, description, counterparty?, reference?, account? \| lines? \| expense? \| transfer_account_id? \| facility?, vat?, note?, einvoice_reason? }` | line (`201`) |
 | POST | `/accounts/:id/count` | `{ date, counted }` | `{ date, book, counted, difference, line }` (floats; `422 account: not_cash`) |
 | GET | `/accounts/:id/reconciliation?date&statement_balance` | – | the statement ([Reconciliation statements](#reconciliation-statements)); `422 account: aed_only \| cash_count` |
-| POST | `/accounts/:id/reconciliations` | `{ date, statement_balance }` | signed-off statement; `422 statement_balance: difference`, `date: not_after_last`; `409 line_in_progress` |
+| POST | `/accounts/:id/reconciliations` | `{ date, statement_balance, preview_hash? }` | signed-off statement. `422 statement_balance: difference`, `date: not_after_last`, `409 line_in_progress` or `reconciliation_changed` |
 | GET | `/reconciliations?account_id`, `/reconciliations/:id?format` | – | statements / one (or its PDF, XLSX, CSV) |
 | POST | `/reconciliations/:id/reopen` | – | owner; `409 not_locked` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |

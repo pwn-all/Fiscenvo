@@ -158,6 +158,7 @@ export type BankRule = {
 export type ReconItem = { date: string; kind: string; reference: string; description: string; amount: string; id?: string };
 /** A bank reconciliation statement (docs/BANK.md "Reconciliation statements"). */
 export type Reconciliation = {
+	preview_hash?: string;
 	id?: string;
 	account_id?: string;
 	status?: 'locked' | 'reopened';

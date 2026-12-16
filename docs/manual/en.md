@@ -1586,7 +1586,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   the purchase form) and **Count cash**: a shortage or surplus goes to 7350 Cash over and short.
 - **Reconciliation statement.** Select a bank account → **Reconciliation statement**: enter the statement's closing
   balance for a date. The ledger balance is reconciled to it through the entries not on the statement yet and the lines
-  not in the books. With no difference, **Sign off**: the lines up to that date are locked until the owner reopens it
+  not in the books. If you edit the date or balance, or the statement changes, choose **Reconcile** and check it again.
+  With no difference, choose **Sign off**. The lines up to that date are locked until the owner reopens it
   (the reopening is in the audit log). Download it as PDF or Excel for your auditor. If someone is matching or undoing
   one of those lines at that moment, the sign-off asks you to try again.
 - **Bank notifications.** When your bank connection offers them (Bank → Bank feeds), a credit or debit appears as soon

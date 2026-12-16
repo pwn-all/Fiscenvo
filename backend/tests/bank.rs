@@ -2198,6 +2198,29 @@ async fn bank_reset_recovers_interrupted_bill_payment() {
 }
 
 #[tokio::test]
+async fn signing_requires_the_reviewed_statement_even_after_offsetting_entries() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("reviewed").await else { return };
+    let account = format!("{base}/bank/accounts/{acc}");
+    let preview = format!("{account}/reconciliation?date=2026-02-28&statement_balance=0.00");
+    let sign = format!("{account}/reconciliations");
+    let seen = b.ok("GET", &preview, None).await;
+    let request = |r: &Value, date: &str| json!({"date":date,"statement_balance":"0.00","preview_hash":r["preview_hash"].as_str().unwrap_or("old")});
+    // A changed date may still have the same balance.
+    let (status, err) = b.call("POST", &sign, Some(request(&seen, "2026-03-01"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("reconciliation_changed")));
+    statement(&mut b, &base, &acc, "05/02/2026;Charge;F1;25.00;\n06/02/2026;Refund;F2;;25.00\n").await;
+    let (status, err) = b.call("POST", &sign, Some(request(&seen, "2026-02-28"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("reconciliation_changed")));
+    let revised = b.ok("GET", &preview, None).await;
+    assert_eq!(revised["unmatched"].as_array().unwrap().len(), 2);
+    // A line after the reviewed day is outside this sign-off.
+    statement(&mut b, &base, &acc, "01/03/2026;Next;F3;1.00;\n").await;
+    let saved = b.ok("POST", &sign, Some(request(&revised, "2026-02-28"))).await;
+    assert_eq!(saved["status"], "locked");
+    assert_eq!(saved["unmatched"], revised["unmatched"]);
+}
+
+#[tokio::test]
 async fn bank_keeps_accounts_with_statement_history() {
     let Some((db, mut ceo, base, _, acc)) = bank_fixture("history").await else { return };
     statement(&mut ceo, &base, &acc, "05/12/2026;Fee;F;25.00;\n").await;

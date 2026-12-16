@@ -50,7 +50,7 @@ struct Statement {
     reopened_at: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(default)]
 struct Item {
     date: String,
@@ -122,7 +122,7 @@ async fn compute(
     id: Uuid,
     date: Date,
     statement_balance: Decimal,
-) -> AppResult<Statement> {
+) -> AppResult<(Statement, String)> {
     let a = load_account(st, ctx, id).await?;
     // shortcut: AED accounts only; a foreign-currency account needs the ledger in its currency on every bank code entry.
     if a.currency != AED {
@@ -221,7 +221,11 @@ async fn compute(
         .collect();
     let expected = ledger_balance - outstanding.iter().map(|i| i.amount).sum::<Decimal>()
         + unmatched.iter().map(|i| i.amount).sum::<Decimal>();
-    Ok(Statement {
+    // A second read can return same-day items in another order. Keep the preview and signed copy stable.
+    outstanding.sort();
+    let mut unmatched = unmatched;
+    unmatched.sort_by(|a, b| b.cmp(a));
+    let statement = Statement {
         account: a.name,
         code: a.ledger_code.clone(),
         date: date.to_string(),
@@ -233,13 +237,21 @@ async fn compute(
         expected,
         difference: statement_balance - expected,
         ..Default::default()
-    })
+    };
+    // Offset changes to already matched lines may leave both the difference and the lists unchanged.
+    let mut versions: Vec<_> =
+        lines.iter().filter(|t| t.date <= date).map(|t| (t.id, t.updated_at.unix_timestamp_nanos())).collect();
+    versions.sort_unstable();
+    let bytes = serde_json::to_vec(&(id, &statement, versions)).expect("serializable statement");
+    Ok((statement, crate::crypto::hex(&crate::crypto::sha256(&bytes))))
 }
 
 #[derive(Deserialize)]
 struct AsAt {
     date: String,
     statement_balance: Decimal,
+    /// Optional for clients that sign directly without the preview step.
+    preview_hash: Option<String>,
 }
 
 fn as_at(q: &AsAt) -> AppResult<Date> {
@@ -262,7 +274,11 @@ async fn preview(
     Query(q): Query<AsAt>,
 ) -> AppResult<Json<Value>> {
     let date = as_at(&q)?;
-    Ok(Json(json!(compute(&st, &ctx, id, date, q.statement_balance).await?)))
+    let (s, hash) = compute(&st, &ctx, id, date, q.statement_balance).await?;
+    let mut result = json!(s);
+    result["preview_hash"] = json!(hash);
+    result["account_id"] = json!(id);
+    Ok(Json(result))
 }
 
 fn row_json(id: Uuid, account: Uuid, status: &str, s: &Statement) -> Value {
@@ -271,7 +287,7 @@ fn row_json(id: Uuid, account: Uuid, status: &str, s: &Statement) -> Value {
     j
 }
 
-/// POST /bank/accounts/:id/reconciliations {date, statement_balance}: signs the statement off; only with no difference.
+/// POST /bank/accounts/:id/reconciliations {date, statement_balance, preview_hash?}: signs the statement off; only with no difference.
 async fn save(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -316,7 +332,10 @@ async fn save(
             "A line of this statement is being reconciled right now; try again",
         ));
     }
-    let mut s = compute(&st, &ctx, id, date, q.statement_balance).await?;
+    let (mut s, hash) = compute(&st, &ctx, id, date, q.statement_balance).await?;
+    if q.preview_hash.is_some_and(|seen| seen != hash) {
+        return Err(AppError::conflict("reconciliation_changed", "Check the updated statement before signing"));
+    }
     if !s.difference.is_zero() {
         return Err(AppError::field("statement_balance", "difference"));
     }
