@@ -156,6 +156,7 @@ export type Participation = {
 	name: string;
 	country: string;
 	percent: string;
+	issuer_ref?: string;
 	acquisition_cost?: string | null;
 	acquired_on: string;
 	intends_12_months: boolean;

@@ -3387,3 +3387,42 @@ async fn eliminated_service_does_not_absorb_a_members_loss() {
     assert_eq!(line(&r, &sub, "pre_grouping_used").as_deref(), Some("0.00"));
     assert_eq!(r["result"]["tax"], "56250.00");
 }
+
+#[tokio::test]
+async fn participation_thresholds_use_the_group_holdings_on_the_income_date() {
+    let Some((mut b, _)) = owner("group-holdings").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    for id in [&parent, &sub] {
+        let register = format!("/api/companies/{id}/ct-profile/participations");
+        let holding = |name: &str, issuer: &str, date: &str| {
+            json!({"name":name,"country":"GB","issuer_ref":issuer,
+            "percent":"3","acquisition_cost":"2500000","acquired_on":date,"tax_rate":"20",
+            "rights_5":false,"asset_test":true})
+        };
+        let p = b
+            .ok(
+                "PUT",
+                &register,
+                Some(json!({"participations":[
+                    holding(if id == &parent {"North Ltd"} else {"North Limited"},"GB-100","2022-01-01"),
+                    holding("Same name Ltd",if id == &parent {"GB-101"} else {"GB-201"},"2022-01-01"),
+                    holding("Later Ltd","GB-102",if id == &parent {"2022-01-01"} else {"2025-12-01"})
+                ]})),
+            )
+            .await;
+        book_member(&mut b, id, "2025-06-01", "1010", "4100", "500000").await;
+        let dividends: Vec<_> = p["participations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(if id == &parent { 3 } else { 2 })
+            .map(|x| json!({"participation":x["id"],"kind":"dividend","date":"2025-06-01","amount":"50000"}))
+            .collect();
+        let ct = format!("/api/companies/{id}/filings/ct/2025-01-01");
+        let alone = b.ok("PUT", &ct, Some(json!({"ct":{"participation_income":dividends}}))).await;
+        assert_eq!(alone["ct"]["tax_due"], "11250.00");
+    }
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["participation_exempt"], "100000.00");
+    assert_eq!(r["result"]["tax"], "47250.00");
+}

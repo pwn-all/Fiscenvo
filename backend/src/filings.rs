@@ -2532,6 +2532,7 @@ async fn ct_replay(
                 let (mut input, _) = corporate_tax::period_input(
                     books,
                     profile,
+                    &[],
                     q.start,
                     q.end,
                     first,
@@ -2681,6 +2682,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let (mut input, pl) = corporate_tax::period_input(
         &books,
         &profile,
+        &[],
         f.period.start,
         f.period.end,
         first,
@@ -5722,6 +5724,7 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
         let (input, _) = corporate_tax::period_input(
             &books,
             &profile,
+            &[],
             f.period.start,
             f.period.end,
             false,

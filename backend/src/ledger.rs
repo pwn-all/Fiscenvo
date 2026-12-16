@@ -6146,6 +6146,7 @@ mod tests {
             let (input, _) = ct::period_input(
                 &books,
                 &profile,
+                &[],
                 year_start,
                 year_end,
                 false,

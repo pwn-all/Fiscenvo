@@ -884,9 +884,16 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             let mut profile = m.profile.clone();
             profile.realisation = election.cloned();
             profile.realisation_history.clear();
+            let other_holdings: Vec<_> = ms
+                .iter()
+                .filter(|other| other.id != m.id)
+                .flat_map(|other| &other.profile.participations)
+                .filter(|x| x.issuer_ref.is_some())
+                .collect();
             let (mut input, _) = corporate_tax::period_input(
                 &books[i],
                 &profile,
+                &other_holdings,
                 p.start,
                 p.end,
                 false,

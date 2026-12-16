@@ -2251,6 +2251,7 @@ pub fn basis_figures(
 pub fn period_input(
     books: &ledger::Books,
     profile: &Profile,
+    other_holdings: &[&participations::Participation],
     start: Date,
     end: Date,
     first_period: bool,
@@ -2269,7 +2270,13 @@ pub fn period_input(
     let cash = books.profit_and_loss(start, end, ledger::Basis::Cash);
     let codes = books.depreciation_codes();
     let depreciation = |pl: &ProfitAndLoss| pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum();
-    let participation = participations::lines(&profile.participations, &period.participation_income, start, end);
+    let participation = participations::lines_with_holdings(
+        &profile.participations,
+        &period.participation_income,
+        start,
+        end,
+        other_holdings,
+    );
     let figures = |pl: &ProfitAndLoss| {
         basis_figures(pl, adj, interest(books, pl, &profile.interest_accounts), depreciation(pl), &participation)
     };

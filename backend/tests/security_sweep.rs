@@ -1064,6 +1064,7 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     );
     // The Corporate Tax participations register (CT Law Art. 23).
     let held = json!({ "participations": [{ "name": format!("{m} Gulf Holdings"), "country": "SA", "percent": "10",
+                                            "issuer_ref": format!("{m}-1142"), "related_party": true,
                                             "acquired_on": "2025-01-01", "tax_rate": "20", "rights_5": true, "asset_test": true }] });
     b.ok("PUT", &url("ct-profile/participations"), Some(held.clone())).await;
     bodies.push(("PUT", "ct-profile/participations".into(), held));

@@ -474,6 +474,12 @@ foreign tax credit.
 
 ## Participations
 
+Use the same **issuer registration reference** (`issuer_ref`) and residence country for holdings in the same
+legal entity. For each income date the app combines the ownership and cost of matching holdings, including
+those of other Tax Group members on the group return (MD302 Art. 3, CTGTGR1 §8.4.2). The company name
+alone cannot establish identity. Unlinked holdings stay separate. Use the actual cost and share held by each
+member. Check additional holdings of Qualifying Group members outside this Tax Group separately.
+
 The participation exemption (Art. 22–23, MD116 and MD302). **Settings → Tax → Participations** (`PUT
 /ct-profile/participations`, accountants) records each holding: name, country, share of capital, acquisition cost,
 date acquired (and disposed of), the intention to hold 12 months, the rate of the tax on its profits, whether it is a
@@ -505,7 +511,8 @@ Otherwise it stays taxable and the return says which condition failed (`ct.parti
 (`ct_result.participation_exempt`); what earning exempt income cost is added back with `exempt_income_costs`. A holding
 meant for 12 months but disposed of earlier raises `ct_participation_clawback` (Art. 23(10): the income it exempted is
 taxed in that period, which your adviser works out). Not modelled: a loss on liquidation stays deductible (Art. 23(8);
-do not tag it), Qualifying Group holdings aggregated (MD116 Art. 3(1)(b): enter them as one).
+leave it untagged). Check holdings outside the Tax Group with your adviser under the
+Qualifying Group aggregation rules in Art. 3 of MD116 and MD302.
 
 ## Realisation basis
 

@@ -105,6 +105,7 @@
 	<form class="stack" onsubmit={submit} novalidate>
 		<Field id="pt-name" label={t('ctx.part_name')} bind:value={draft.name} maxlength={200} error={errs.name} />
 		<CountrySelect id="pt-country" label={t('ctx.part_country')} bind:value={draft.country} error={errs.country} />
+		<Field id="pt-issuer" label={t('ctx.part_issuer')} hint={t('ctx.part_issuer_hint')} bind:value={draft.issuer_ref} maxlength={100} optional error={errs.issuer_ref} />
 		<div class="grid c2">
 			<Field id="pt-pct" label={t('ctx.part_percent')} bind:value={draft.percent} inputmode="decimal" dir="ltr" error={errs.percent} />
 			<Field id="pt-cost" label={t('ctx.part_cost')} hint={t('ctx.part_cost_hint')} bind:value={draft.acquisition_cost as string} optional inputmode="decimal" dir="ltr" error={errs.acquisition_cost} />
