@@ -42,6 +42,7 @@
 		expense = null,
 		aiEnabled = false,
 		prefill,
+		bankKind,
 		save,
 		onsaved,
 		oncancel,
@@ -54,6 +55,7 @@
 		aiEnabled?: boolean;
 		/** Values to start from (e.g. an AI-parsed document); highlighted as AI-filled. */
 		prefill?: Partial<ExpenseInput>;
+		bankKind?: import('#lib/bank.ts').BankAccount['kind'];
 		/** Custom persistence (document inbox converts instead of creating); hides the scan and attachment UI. */
 		save?: (body: ExpenseInput) => Promise<Expense>;
 		onsaved: (e: Expense) => void;
@@ -140,7 +142,7 @@
 		vat_later: !!expense?.vat_date,
 		vat_date: expense?.vat_date ?? '',
 		account: expense?.account ?? '',
-		payment_method: expense?.payment_method ?? '',
+		payment_method: expense?.payment_method ?? (bankKind === 'cash' ? 'cash' : bankKind === 'card' ? 'credit_card' : ''),
 		paid_account: expense?.paid_account ?? '',
 		intended_payment_method: expense?.intended_payment_method ?? '',
 		paid_in_cash: expense?.paid_in_cash ?? false,
@@ -544,7 +546,7 @@
 	const treatments = $derived(EXPENSE_TREATMENTS.map((c) => ({ value: c, label: tc('treat', c) })));
 	const currencies = CURRENCIES.map((c) => ({ value: c, label: c }));
 	const docKinds = $derived(
-		(['invoice', 'credit_note', 'debit_note'] as const).map((k) => ({
+		(['invoice', 'credit_note', 'debit_note'] as const).filter((k) => !bankKind || k !== 'credit_note').map((k) => ({
 			value: k,
 			label: t(`exp.doc.${k}`),
 			hint: k === 'credit_note' ? t('exp.credit_note_hint') : k === 'debit_note' ? t('exp.debit_note_hint') : undefined
@@ -677,7 +679,7 @@
 				</div>
 			{/if}
 			{/if}
-			<div class:ai={ai('currency')}><Field id="ex-currency" disabled={frozen} label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
+			<div class:ai={ai('currency')}><Field id="ex-currency" disabled={frozen || !!bankKind} label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
 			{#if x.currency !== 'AED'}
 				<div class:ai={ai('exchange_rate')}>
 					<FxRate {cid} id="ex-fx" disabled={frozen} label={t('ed.exchange_rate')} currency={x.currency} date={x.date} bind:value={x.exchange_rate} error={errors.exchange_rate} />
@@ -770,39 +772,41 @@
 		{:else if recoverable && !cashOver && !expense?.cash_blocked}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable, x.currency) })}</p>{/if}
 
 		<div class="stack tight">
-			<div class="grid c2">
-				<Field
-					id="ex-method"
-					label={t('lg.exp.payment_method')}
-					bind:value={more.payment_method}
-					options={[{ value: '', label: t('lg.exp.method_default') }, ...PAY_METHODS.map((m) => ({ value: m, label: t(`lg.method.${m}`) }))]}
-				/>
-				<div class="stack tight">
-					<label class="check"><input type="checkbox" bind:checked={more.bill} disabled={x.category === 'supplier_advance'} /><span>{t('bill.pay_later')}</span></label>
-					{#if more.bill}<Field id="ex-due" label={t('bill.due_date')} type="date" bind:value={more.due_date} optional hint={t('bill.due_hint')} error={errors.due_date} />{/if}
-					<span class="hint">{t('bill.pay_later_hint')}</span>
+			{#if !bankKind}
+				<div class="grid c2">
+					<Field
+						id="ex-method"
+						label={t('lg.exp.payment_method')}
+						bind:value={more.payment_method}
+						options={[{ value: '', label: t('lg.exp.method_default') }, ...PAY_METHODS.map((m) => ({ value: m, label: t(`lg.method.${m}`) }))]}
+					/>
+					<div class="stack tight">
+						<label class="check"><input type="checkbox" bind:checked={more.bill} disabled={x.category === 'supplier_advance'} /><span>{t('bill.pay_later')}</span></label>
+						{#if more.bill}<Field id="ex-due" label={t('bill.due_date')} type="date" bind:value={more.due_date} optional hint={t('bill.due_hint')} error={errors.due_date} />{/if}
+						<span class="hint">{t('bill.pay_later_hint')}</span>
+					</div>
 				</div>
-			</div>
-			{#if more.bill}
-				<Field
-					id="ex-intended"
-					label={t('cash.intended')}
-					bind:value={more.intended_payment_method}
-					options={[{ value: '', label: t('cash.intended_unset') }, ...BILL_METHODS.map((m) => ({ value: m, label: t(`pay.method.${m}`) }))]}
-					hint={t('cash.intended_hint')}
-					error={errors.intended_payment_method}
-				/>
-			{:else if more.payment_method === 'employee'}
-				<label class="check"><input type="checkbox" bind:checked={more.paid_in_cash} /><span>{t('cash.paid_in_cash')}</span></label>
-			{:else if more.payment_method === 'cash' && (floats.length || more.paid_account)}
-				<Field
-					id="ex-float"
-					label={t('tr.paid_from')}
-					bind:value={more.paid_account}
-					options={[{ value: '', label: t('tr.paid_from_cash') }, ...floats.map((f) => ({ value: f.code, label: `${f.code} · ${f.name}` }))]}
-					hint={t('tr.paid_from_hint')}
-					error={errors.paid_account}
-				/>
+				{#if more.bill}
+					<Field
+						id="ex-intended"
+						label={t('cash.intended')}
+						bind:value={more.intended_payment_method}
+						options={[{ value: '', label: t('cash.intended_unset') }, ...BILL_METHODS.map((m) => ({ value: m, label: t(`pay.method.${m}`) }))]}
+						hint={t('cash.intended_hint')}
+						error={errors.intended_payment_method}
+					/>
+				{:else if more.payment_method === 'employee'}
+					<label class="check"><input type="checkbox" bind:checked={more.paid_in_cash} /><span>{t('cash.paid_in_cash')}</span></label>
+				{:else if more.payment_method === 'cash' && (floats.length || more.paid_account)}
+					<Field
+						id="ex-float"
+						label={t('tr.paid_from')}
+						bind:value={more.paid_account}
+						options={[{ value: '', label: t('tr.paid_from_cash') }, ...floats.map((f) => ({ value: f.code, label: `${f.code} · ${f.name}` }))]}
+						hint={t('tr.paid_from_hint')}
+						error={errors.paid_account}
+					/>
+				{/if}
 			{/if}
 			{#if cashOver || expense?.cash_blocked}<p class="alert warn small" role="status">{t('cash.blocked')}</p>{/if}
 			{#if !more.capitalize && !release}

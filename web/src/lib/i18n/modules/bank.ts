@@ -150,6 +150,7 @@ export const en = {
 	'bank.rule.summary_expense': '“{text}” → expense from {supplier} ({category})',
 	// Errors
 	'v.locked': 'Cannot change once lines are imported',
+	'v.bank_payment_required': 'Create a paid purchase for this bank line. If approval is required, enter the purchase separately, then match it after approval.',
 	'v.allocations_must_equal_amount': 'The amounts must add up to the bank line',
 	'v.amount_exceeds_due': 'More than the invoice balance',
 	'v.invoice_not_payable': 'Not an issued invoice in this currency',
@@ -329,6 +330,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'bank.rule.summary_post': '«{text}» ← {account}',
 	'bank.rule.summary_expense': '«{text}» ← مصروف من {supplier} ({category})',
 	'v.locked': 'لا يمكن التغيير بعد استيراد الحركات',
+	'v.bank_payment_required': 'Create a paid purchase for this bank line. If approval is required, enter the purchase separately, then match it after approval.',
 	'v.allocations_must_equal_amount': 'يجب أن يساوي مجموع المبالغ مبلغ الحركة البنكية',
 	'v.amount_exceeds_due': 'أكبر من رصيد الفاتورة',
 	'v.invoice_not_payable': 'ليست فاتورة صادرة بهذه العملة',

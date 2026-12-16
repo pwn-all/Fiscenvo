@@ -4564,11 +4564,27 @@ async fn expense_for_line(
     }
     data.normalize();
     let a = load_account(st, ctx, t.account_id).await?;
+    if data.due_date.is_some() || data.intended_payment_method.is_some() {
+        return Err(AppError::field("due_date", "bank_payment_required"));
+    }
+    if data.currency != a.currency
+        || data.credit_note != (t.data.amount > Decimal::ZERO)
+        || data.paid_at.as_deref().is_some_and(|p| v::parse_date(p) != Some(t.date))
+        || (!a.cash() && matches!(data.payment_method.as_deref(), Some("cash" | "employee" | "marketplace")))
+    {
+        return Err(AppError::field("payment_method", "bank_payment_required"));
+    }
+    if data.tax_point() != Some(t.date) {
+        data.paid_at = Some(t.date.to_string());
+    }
     if a.cash() {
         data.payment_method = Some("cash".into()); // out of a cash float (MD 256/2026 Art. 4(1))
     }
     data.paid_account = Some(a.ledger_code); // paid from this line's account
     let date = data.validate()?;
+    if round2(to_supplier(&data)) != t.data.amount.abs() {
+        return Err(AppError::field("net_amount", "allocations_must_equal_amount"));
+    }
     if by.is_none() {
         // Entered by a person (a bank rule's expense carries no custom fields).
         crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
@@ -4602,6 +4618,11 @@ async fn expense_for_line(
         return Ok((e, false));
     }
     let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None, true).await?;
+    // Insertion applies the approval policy and can turn a future payment into an unpaid bill.
+    // Roll back both writes unless this purchase itself pays the line.
+    if e.is_bill() || !books_on_bank(&e) || e.data.paid_date() != Some(t.date) {
+        return Err(AppError::field("payment_method", "bank_payment_required"));
+    }
     crate::review::consider_in(&mut tx, ctx, "expense", e.id, by).await?;
     t.data.links = vec![purchase_link(&e)];
     t.data.by = by.map(str::to_string);
@@ -4634,7 +4655,7 @@ struct EntryIn {
     dims: crate::dimensions::Dims,
     lines: Vec<Split>,
     note: Option<String>,
-    expense: Option<ExpenseData>,
+    expense: Option<expenses::ExpenseIn>,
     transfer_account_id: Option<Uuid>,
     facility: Option<LinkIn>,
     einvoice_reason: Option<String>,
@@ -4678,6 +4699,9 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
         .count();
     if actions > 1 {
         e.add("account", "one_of");
+    }
+    if req.expense.as_ref().is_some_and(|e| e.pay_later) {
+        e.add("expense", "bank_payment_required");
     }
     if req.expense.is_some() && req.amount > Decimal::ZERO {
         e.add("expense", "not_money_out");
@@ -4728,7 +4752,7 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
         (_, lines, ..) if !lines.is_empty() => {
             categorise_tx(st, ctx, &mut t, lines, req.note, None, req.einvoice_reason, None, true).await
         }
-        (_, _, Some(expense), ..) => expense_for_line(st, ctx, &mut t, expense, None).await.map(|_| ()),
+        (_, _, Some(expense), ..) => expense_for_line(st, ctx, &mut t, expense.data, None).await.map(|_| ()),
         (_, _, _, Some(code), _) => {
             categorise_tx(st, ctx, &mut t, one(&code, None), req.note, None, None, None, false).await
         }
@@ -5005,10 +5029,13 @@ async fn create_expense(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(data): Input<ExpenseData>,
+    Input(req): Input<expenses::ExpenseIn>,
 ) -> AppResult<Json<Value>> {
     let mut t = load_tx(&st, &ctx, id).await?;
-    let (e, _) = expense_for_line(&st, &ctx, &mut t, data, None).await?;
+    if req.pay_later {
+        return Err(AppError::field("pay_later", "bank_payment_required"));
+    }
+    let (e, _) = expense_for_line(&st, &ctx, &mut t, req.data, None).await?;
     Ok(Json(json!({ "transaction": tx_json(&t), "expense": expenses::to_json_for(&st, &ctx, &e).await? })))
 }
 

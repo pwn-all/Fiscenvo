@@ -1550,6 +1550,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   Archive accounts with statement history to keep the statements available for audit.
 - To remove a reconciled payment, undo its bank match first. On imported invoices, both the transfer and the bank line
   must be dated after the cutover. Loyalty points never appear as bank receipts.
+- **Create expense** records a purchase already paid by the selected bank line. For a bill or a purchase requiring
+  approval, enter it under Purchases first, then match the bank line when the purchase is approved.
 - When the bank uses LC margin, match the full bill and credit the shortfall to Margin deposits.
 - When one payment names several invoices, review the allocation even if only one appears in the five suggestions.
 - **Find and match.** In a bank line's panel, **Find and match** searches every open invoice, bill, claim, batch and

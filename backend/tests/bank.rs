@@ -1975,6 +1975,32 @@ async fn a_matched_receipt_is_revalued_from_its_posted_bank_amount() {
 }
 
 #[tokio::test]
+async fn an_expense_created_from_a_debit_must_pay_that_debit() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("expense-paid").await else { return };
+    let lines = statement(&mut b, &base, &acc, "04/12/2026;Electricity;F;105;\n").await;
+    let path = format!("{base}/bank/transactions/{}/expense", lines["F"]["id"].as_str().unwrap());
+    let expense = json!({"date":"2026-12-04","supplier_name":"Dubai Electricity","description":"Electricity",
+        "category":"utilities","currency":"AED","net_amount":"100","vat_amount":"5","treatment":"standard"});
+    for (field, value) in [
+        ("due_date", json!("2026-12-20")),
+        ("pay_later", json!(true)),
+        ("net_amount", json!("99.99")),
+        ("payment_method", json!("cash")),
+        ("credit_note", json!(true)),
+        ("currency", json!("USD")),
+    ] {
+        let mut invalid = expense.clone();
+        invalid[field] = value;
+        let (s, _) = b.call("POST", &path, Some(invalid)).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+    }
+    assert!(b.ok("GET", &format!("{base}/expenses"), None).await.as_array().unwrap().is_empty());
+    assert_eq!(b.ok("POST", &path, Some(expense)).await["transaction"]["status"], "matched");
+    assert_eq!(balance(&mut b, &base, "2026-12-04", "1010").await, dec("-105"));
+    assert_eq!(balance(&mut b, &base, "2026-12-04", "2000").await, dec("0"));
+}
+
+#[tokio::test]
 async fn bank_claims_receipts_before_checking_other_matches() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("claims").await else { return };
     let lines =

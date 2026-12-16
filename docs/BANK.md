@@ -72,7 +72,9 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   bank count: not one paid or refunded in cash, nor one pending approval or rejected. Each document is
   listed once (`422 links: duplicate`). An expense can be created from the line in one step (net and 5% VAT split from the amount paid,
   editable; for reverse charge and imports the amount paid is the net and 5% of it is self-assessed);
-  the expense and the match commit together.
+  the expense and the match commit together. The purchase must post a payment from this account for the full
+  debit in its currency. A bill, cash payment outside a float, or purchase waiting for approval cannot close a
+  bank debit. Enter it separately and match it when approved.
 
 A line is reconciled once: the match claims it before any payment is recorded, so a second attempt
 (another tab, automation, the assistant) gets `409 already_reconciled`, and a failure removes the
@@ -537,7 +539,7 @@ All under `/api/companies/:cid/bank`.
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
 | POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id?, part? }], difference?: { account, amount } }`; `kind` also `payment` (a recorded payment, `payment_id`), `transfer` (`id`: the other own account's line), `expense` for money in (a supplier credit note) and `facility` (`part`, [FACILITIES.md](FACILITIES.md#api)) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked`; `409 invoice_changed` when a payment was recorded on a matched invoice after the match checked it (the line records nothing and stays unmatched) |
 | POST | `/transactions/:id/categorise` | `{ account, note?, vat?, einvoice_reason? }` or `{ lines: [{ account, amount, vat?, note? }] }` | line. `vat` only for an income account: `exempt` (default), `zero` or `out_of_scope`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise, `vat: needs_einvoice` ([after the go-live](#zero-rated-income-after-the-e-invoicing-go-live)). `422 account: vat_account` for 1300 (input VAT comes from purchases) |
-| POST | `/transactions/:id/expense` | expense fields | `{ transaction, expense }` |
+| POST | `/transactions/:id/expense` | paid expense fields in the line's currency, no `pay_later` or `due_date` (`422 bank_payment_required`) | `{ transaction, expense }` |
 | GET | `/transactions/:id/candidates?q&kind` | – | open documents for [Find and match](#find-and-match) |
 | POST | `/transactions/:id/invoice/issue` | `{ customer_id, description }` | `{ invoice_id, number, transaction }` ([zero-rated income](#zero-rated-income-after-the-e-invoicing-go-live)) |
 | DELETE | `/transactions/:id` | – | `204`, a line entered by hand not reconciled; `409 not_manual \| already_reconciled \| reconciliation_locked` |
