@@ -494,14 +494,21 @@ impl Billings {
     }
 }
 
-async fn billed_expenses(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Billings> {
+fn legacy_project(ctx: &CompanyCtx, invoice: Uuid, row: &sqlx::postgres::PgRow) -> AppResult<Option<Uuid>> {
+    let doc: invoices::InvoiceDoc = open_doc(&ctx.dek, "invoices", invoice, &row.get::<Vec<u8>, _>("legacy"))?;
+    let mut ids = doc.input.lines.iter().filter_map(|l| l.project_id);
+    Ok(ids.next().filter(|p| ids.all(|id| id == *p)))
+}
+
+async fn billed_expenses(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, except: Option<Uuid>) -> AppResult<Billings> {
     let rows = sqlx::query(
         "SELECT b.expense_id, b.project_id, b.line_numbers, b.invoice_id, \
          CASE WHEN b.project_id IS NULL THEN i.data END AS legacy FROM project_expense_billings b \
          JOIN invoices i ON i.id = b.invoice_id AND i.company_id = b.company_id \
-         WHERE b.company_id = $1 AND i.deleted_at IS NULL",
+         WHERE b.company_id = $1 AND i.deleted_at IS NULL AND ($2::uuid IS NULL OR b.invoice_id <> $2)",
     )
     .bind(ctx.id)
+    .bind(except)
     .fetch_all(db)
     .await?;
     let mut billed = Billings::default();
@@ -515,13 +522,62 @@ async fn billed_expenses(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> App
         } else {
             // Previous drafts billed a single project. If an edit made the project ambiguous, retain
             // the old whole-expense restriction rather than risk billing the same cost twice.
-            let doc: invoices::InvoiceDoc = open_doc(&ctx.dek, "invoices", invoice, &row.get::<Vec<u8>, _>("legacy"))?;
-            let mut ids = doc.input.lines.iter().filter_map(|l| l.project_id);
-            let project = ids.next().filter(|p| ids.all(|id| id == *p));
+            let project = legacy_project(ctx, invoice, &row)?;
             billed.legacy.insert((expense, project), invoice);
         }
     }
     Ok(billed)
+}
+
+/// Recheck the original work before a draft can become live or be issued. Take the same locks in
+/// the same order as billing. A released entry can be edited, deleted or billed by another invoice.
+pub(crate) async fn check_sources(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, invoice: Uuid) -> AppResult<()> {
+    let conflict = || AppError::conflict("project_work_changed", "Work on this draft changed or was billed elsewhere");
+    let time: Vec<(Uuid, OffsetDateTime)> = sqlx::query_as(
+        "SELECT entry_id, entry_version FROM project_time_billings WHERE company_id=$1 AND invoice_id=$2 ORDER BY entry_id"
+    ).bind(ctx.id).bind(invoice).fetch_all(&mut *tx).await?;
+    if !time.is_empty() {
+        let ids: Vec<_> = time.iter().map(|(entry, _)| *entry).collect();
+        let held: Vec<(Uuid, OffsetDateTime)> = sqlx::query_as(
+            "SELECT id, updated_at FROM time_entries WHERE company_id=$1 AND invoice_id=$2 AND id=ANY($3) ORDER BY id FOR UPDATE"
+        ).bind(ctx.id).bind(invoice).bind(&ids).fetch_all(&mut *tx).await?;
+        if time != held {
+            return Err(conflict());
+        }
+    }
+
+    let links = sqlx::query(
+        "SELECT b.expense_id, b.project_id, b.line_numbers, CASE WHEN b.project_id IS NULL THEN i.data END AS legacy \
+         FROM project_expense_billings b JOIN invoices i ON i.id=b.invoice_id AND b.company_id=i.company_id \
+         WHERE b.company_id=$1 AND b.invoice_id=$2",
+    )
+    .bind(ctx.id)
+    .bind(invoice)
+    .fetch_all(&mut *tx)
+    .await?;
+    if links.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = links.iter().map(|l| l.get("expense_id")).collect();
+    let purchases = expenses::lock_for_billing(tx, ctx, &ids).await?;
+    let other = billed_expenses(&mut *tx, ctx, Some(invoice)).await?;
+    for (row, id) in links.iter().zip(ids) {
+        let expense = purchases.iter().find(|e| e.id == id).ok_or_else(conflict)?;
+        if let Some(project) = row.get("project_id") {
+            let open = other.open(expense, project).ok_or_else(conflict)?;
+            if !row.get::<Vec<i32>, _>("line_numbers").iter().all(|n| open.lines.contains(n)) {
+                return Err(conflict());
+            }
+        } else {
+            let project = legacy_project(ctx, invoice, row)?;
+            if other.lines.keys().any(|(e, p, _)| *e == id && project.is_none_or(|pid| *p == pid))
+                || other.legacy.keys().any(|(e, _)| *e == id)
+            {
+                return Err(conflict());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Member names of the company (also of people who left but still own entries).
@@ -1027,7 +1083,7 @@ impl Book {
                 .into_iter()
                 .filter(|e| !e.data.customs_release)
                 .collect(),
-            billed_expenses: billed_expenses(&st.db, ctx).await?,
+            billed_expenses: billed_expenses(&st.db, ctx, None).await?,
             invoices: invoices::load_all(st, ctx).await?,
         })
     }
@@ -1168,7 +1224,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     hold_project(&mut tx, ctx, &p).await?;
     hold_entries(&mut tx, ctx, &chosen).await?;
     let all_expenses = expenses::lock_for_billing(&mut tx, ctx, &req.expense_ids).await?;
-    let billed = billed_expenses(&mut *tx, ctx).await?;
+    let billed = billed_expenses(&mut *tx, ctx, None).await?;
     let mut costs = Vec::new();
     for (i, eid) in req.expense_ids.iter().enumerate() {
         let invalid = || AppError::field("expense_ids", "invalid");
@@ -1254,6 +1310,11 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     }
     if marked != entry_ids.len() as u64 {
         return Err(AppError::conflict("already_billed", "Some of this work was just billed elsewhere"));
+    }
+    if !entry_ids.is_empty() {
+        sqlx::query("INSERT INTO project_time_billings (invoice_id, company_id, entry_id, entry_version) \
+                     SELECT invoice_id, company_id, id, updated_at FROM time_entries WHERE company_id=$1 AND id=ANY($2)")
+            .bind(ctx.id).bind(&entry_ids).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": invoice_id, "kind": "invoice" })).await;
@@ -1871,7 +1932,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     entry_ids: entries.iter().filter(|e| time && e.unbilled()).map(|e| e.id).collect(),
                     entry_versions: entries.iter().filter(|e| time && e.unbilled()).map(|e| (e.id, rfc3339(e.updated_at))).collect(),
                     expense_ids: if flag(&input["include_expenses"]).unwrap_or(false) {
-                        let billed = billed_expenses(&st.db, ctx).await?;
+                        let billed = billed_expenses(&st.db, ctx, None).await?;
                         expenses::load_range(st, ctx, None, None)
                             .await?
                             .iter()

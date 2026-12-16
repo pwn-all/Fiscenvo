@@ -2782,6 +2782,7 @@ pub(crate) async fn issue_loaded(
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
     let mut tx = ctx.begin(&st.db).await?;
+    crate::projects::check_sources(&mut tx, ctx, id).await?;
     // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
     // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
     // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.

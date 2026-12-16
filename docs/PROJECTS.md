@@ -32,14 +32,17 @@ The project currency stays fixed while the project has time entries. Billable pr
 | ----- | --------- | ----------------------------------------------- |
 | `projects` | id, company, timestamps | name, code, customer, status, billing, currency, rates, fee, budgets, dates, notes, VAT category and exemption reason, member rates, R&D pre-approval |
 | `time_entries` | id, company, project, member, billing invoice, timer start, timestamps | date, minutes, task, description, billable, rate and cost rate snapshots |
+| `project_time_billings` | company, invoice, entry id and version | – |
 | `project_expense_billings` | expense id, company, invoice id, project id, purchase line numbers | – |
 
 Both `data` columns are re-encrypted on key rotation (`projects::ROTATED`) and included in the full
 backup. Projects are archived, never deleted.
 
 **Billed is derived, not stored.** An entry or expense counts as billed while the invoice that billed
-it is not in the trash. Deleting the draft releases the work automatically, and restoring it from the
-trash bills it again. Billed entries cannot be edited or deleted.
+it is not in the trash. Deleting a draft releases the work but preserves its original links. Restoration
+and issue recheck the entry versions and expense allocations. If released time has changed, disappeared
+or been billed elsewhere, or the costs are no longer available, the draft is refused
+(`409 project_work_changed`). Billed entries cannot be edited or deleted.
 
 Expenses gained an optional `project_id`; invoice lines gained an optional `project_id`. Neither is
 validated against the project list: an unknown id is simply never counted.

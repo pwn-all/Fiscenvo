@@ -268,6 +268,9 @@ pub async fn restore(
         crate::expenses::ensure_open(&st, &ctx, &e.data, e.imported).await?;
         crate::ledger::hold_lease(&mut tx, &ctx, &e.data).await?;
     }
+    if kind == "invoice" {
+        crate::projects::check_sources(&mut tx, &ctx, id).await?;
+    }
     let done = sqlx::query(restore).bind(id).bind(ctx.id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());

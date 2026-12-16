@@ -113,6 +113,7 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("do_not_call", "crm"),
     ("projects", "projects"),
     ("time_entries", "projects"),
+    ("project_time_billings", "projects"),
     ("project_expense_billings", "projects"),
     ("pos_sessions", "pos"),
     ("pos_sales", "pos"),

@@ -372,6 +372,42 @@ async fn project_revenue_and_fixed_fee_use_discounted_converted_totals() {
     assert_eq!(issued["figures"]["fee_remaining"], "669.70");
 }
 
+#[tokio::test]
+async fn restored_drafts_cannot_reuse_billed_time_or_costs() {
+    let Some((_app, db, mut ceo, base, customer)) = setup().await else { return };
+    let pid = hourly(&mut ceo, &base, &customer, "A", "100").await;
+    let path = format!("{base}/projects/{pid}/invoice");
+    let time = ceo
+        .ok(
+            "POST",
+            &format!("{base}/time-entries"),
+            Some(json!({
+                "project_id":pid,"date":"2026-03-03","minutes":60
+            })),
+        )
+        .await;
+    let cost = ceo.ok("POST", &format!("{base}/expenses"), Some(json!({
+        "date":"2026-03-03", "supplier_name":"Studio", "supplier_country":"AE", "project_id":pid,
+        "description":"Licences","category":"other","currency":"AED","net_amount":"100","vat_amount":"5","treatment":"standard"
+    }))).await;
+    for selected in [json!({"entry_ids":[time["id"]]}), json!({"expense_ids":[cost["id"]]})] {
+        let d = ceo.ok("POST", &path, Some(selected.clone())).await;
+        let old = d["invoice_id"].as_str().unwrap();
+        let invoice = format!("{base}/invoices/{old}");
+        let restore = format!("{base}/trash/invoice/{old}/restore");
+        ceo.ok("DELETE", &invoice, None).await;
+        ceo.ok("POST", &restore, None).await;
+        ceo.ok("DELETE", &invoice, None).await;
+        let new = ceo.ok("POST", &path, Some(selected)).await;
+        ceo.ok("POST", &format!("{base}/invoices/{}/issue", new["invoice_id"].as_str().unwrap()), None).await;
+        assert_eq!(ceo.call("POST", &restore, None).await.0.as_u16(), 409);
+        // A draft already restored before the collision was detected cannot be issued either.
+        sqlx::query("UPDATE invoices SET deleted_at=NULL WHERE id=$1::uuid").bind(old).execute(&db).await.unwrap();
+        assert_eq!(ceo.call("POST", &format!("{invoice}/issue"), None).await.0.as_u16(), 409);
+        ceo.ok("DELETE", &invoice, None).await;
+    }
+}
+
 /// Exempt projects invoice with their exemption reason, the domestic reverse charge is refused, a supplier
 /// credit note or a repeated id is never billed, a refused invoice leaves no draft behind, and time billed
 /// while it is being edited or deleted stays as billed.
