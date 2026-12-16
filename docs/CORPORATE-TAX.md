@@ -649,9 +649,21 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
 
 **Where it lives.**
 - A Tax Group is defined on one of your consolidation groups ([CONSOLIDATION.md](CONSOLIDATION.md)):
-  its members are the group's companies. The group then lives with its member companies, each copy sealed with that
+  its members are the group's companies. The group then lives with its companies, each record sealed with that
   company's key and in its backups (`tax_group_records`): its returns marked filed and their disclosures are tax
   records kept 7 years (Art. 56) whoever defined it, and any owner of every member works with it.
+- **Design: who keeps what.** The Parent represents the group and files its returns (Art. 40(5)): its record is the
+  whole group, every member's lines, the accounting schedule and the disclosures, and the group's screen reads it. Every
+  other company, a member or one taken out with returns filed with it, keeps only its own part
+  (`tax_group::kept_by`): the group's dates, whether it is still in it, its own ownership, joining day and
+  pre-grouping losses, and of each return filed with it its own line, pre-grouping balance and disclosure rows. That is
+  all its own returns need (`Membership`: its group periods, Art. 40(4); what it takes out, Art. 42(6)), and its
+  admins, who read its backups, see nothing of the Parent's or the other members' figures. A company taken out of the
+  group was in it for the returns filed with it, from the first to the last. Every change rewrites every record in one
+  transaction from the Parent's; key rotation re-seals each with its company, and a password reset of the user who
+  defined the group loses nothing. A record restored from a backup is a closed copy, the restored company taken out of
+  the group: its own returns keep its filed group years, and it never becomes a group to work with or writes into the
+  live members ([BACKUP.md](BACKUP.md)).
 - Defining it and computing its tax need the **Owner** role in every member. Each computation writes
   `tax_group.computed` to every member's audit log (`tax_group.updated` / `tax_group.removed` when
   it changes).
@@ -663,7 +675,9 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   group ends, also with the group's losses, disallowed interest and R&D credits (Art. 42(7)(a)): from the group's last
   return marked filed with the member in it, as its last disclosure left it (none filed: the pre-grouping losses as
   declared). The group's last return not marked filed yet gives the warning `ct_tax_group_not_filed`. A Subsidiary
-  taken out of the group keeps the years up to the last return filed with it. Test
+  taken out of the group keeps the years of the returns filed with it, from the first to the last: one that joined
+  later keeps its own returns of the years before it joined (test
+  `a_later_subsidiary_taken_out_keeps_its_years_before_it_joined`). Test
   `a_member_leaving_a_tax_group_takes_out_only_its_pre_grouping_losses`: the Parent earns 1,000,000 and the Subsidiary
   loses 2,000,000 in 2025, the group's only year (a loss of 1,000,000 carried forward); in 2026 the Subsidiary earns
   3,000,000 and pays 236,250, (3,000,000 − 375,000) × 9%, not 56,250 with its 2025 loss used again, and the Parent uses

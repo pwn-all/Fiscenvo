@@ -3,11 +3,11 @@
 //! that MD 125/2023; FTA guide CTGTGR1). Rules: docs/CORPORATE-TAX.md, "Tax Groups".
 //!
 //! A Tax Group is defined on one of the user's consolidation groups (docs/CONSOLIDATION.md). Its
-//! members then keep the group, each sealed with its own company key (`tax_group_records`, in its
-//! backups), with the returns marked filed and their disclosures: tax records kept 7 years (Art. 56),
-//! and what tells each member's own returns its group periods ([`memberships`]). Defining it and
-//! computing its tax need the Owner role in every member: the computation reads each member's books
-//! with this user's own membership key.
+//! companies then keep the group, each sealed with its own company key (`tax_group_records`, in its
+//! backups): the Parent the whole group with the returns marked filed and their disclosures, tax
+//! records kept 7 years (Art. 56); every other member its own part ([`kept_by`]), what tells its own
+//! returns its group periods ([`memberships`]). Defining it and computing its tax need the Owner role
+//! in every member: the computation reads each member's books with this user's own membership key.
 //!
 //! The group's taxable income adds up the members' figures and removes the income and costs of
 //! their intercompany documents (the consolidation eliminations, Art. 42(1)); the AED 375,000 band
@@ -50,14 +50,45 @@ pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
     update: "UPDATE tax_group_records SET data = $2 WHERE id = $1",
 }];
 
-/// A group return marked filed names `company` among its members, as filed or in a disclosure.
-pub(crate) fn filed_with(tg: &TaxGroup, company: Uuid) -> bool {
+/// The companies the group returns marked filed name among their members, as filed or in a disclosure.
+pub(crate) fn filed_with(tg: &TaxGroup) -> impl Iterator<Item = Uuid> + '_ {
     tg.filed
         .iter()
-        .any(|f| f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)).any(|l| l.company == company))
+        .flat_map(|f| f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)))
+        .map(|l| l.company)
+        .filter(|c| !c.is_nil())
 }
 
-/// A Tax Group as one of its members, or a company taken out of it, keeps it.
+/// What `company` keeps of group `g` (`tax_group_records`): the Parent, which files the group's returns (Art. 40(5)), the
+/// whole group; any other company only its own part, all its own returns read ([`Membership`]): the group's dates, whether
+/// it is still in it, its own entries, and of each return filed with it its own line and pre-grouping balance, without
+/// the group's figures or the other members' (they are not its records, and its admins read its backups).
+pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidation::GroupData {
+    let mut g = g.clone();
+    let Some(tg) = g.tax_group.as_mut().filter(|tg| tg.parent != company) else { return g };
+    name_lines(tg, &g.companies);
+    g.companies.retain(|c| *c == company);
+    tg.ownership.retain(|c, _| *c == company);
+    tg.joined_on.retain(|c, _| *c == company);
+    tg.pre_grouping_losses.retain(|c, _| *c == company);
+    (tg.realisation, tg.realisation_history) = Default::default();
+    tg.filed
+        .retain(|f| f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)).any(|l| l.company == company));
+    for f in &mut tg.filed {
+        (f.result, f.schedule) = Default::default();
+        f.balances.retain(|c, _| *c == company);
+        f.lines.retain(|l| l.company == company);
+        for d in &mut f.disclosures {
+            d.result = Default::default();
+            d.balances.retain(|c, _| *c == company);
+            d.lines.retain(|l| l.company == company);
+            d.rows.retain(|r| r.company == company);
+        }
+    }
+    g
+}
+
+/// A Tax Group as one of its members, or a company taken out of it, keeps it (`kept_by`).
 pub(crate) struct Membership {
     company: Uuid,
     companies: Vec<Uuid>,
@@ -74,12 +105,13 @@ impl Membership {
     }
 
     /// The first day of the company's first group period and the last day of its last (none while it stays in the group):
-    /// a company taken out of the group was in it up to the last return filed with it.
+    /// a company taken out of the group was in it for the returns filed with it, its joining day left with its other
+    /// entries (`validate`).
     fn span(&self) -> Option<(Date, Option<Date>)> {
-        let since = self.tg.since(self.company)?;
         if self.companies.contains(&self.company) {
-            return Some((since, self.tg.effective_to.as_deref().and_then(v::parse_date)));
+            return Some((self.tg.since(self.company)?, self.tg.effective_to.as_deref().and_then(v::parse_date)));
         }
+        let since = self.filed().filter_map(|f| v::parse_date(&f.start)).min()?;
         Some((since, Some(self.filed().filter_map(|f| v::parse_date(&f.end)).max()?)))
     }
 

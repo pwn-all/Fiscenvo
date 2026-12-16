@@ -2739,6 +2739,39 @@ async fn a_removed_subsidiary_keeps_its_pre_grouping_losses_in_the_filed_returns
     assert!(!has_check(&ceo.ok("GET", &own("2026"), None).await, "ct_tax_group_member"));
 }
 
+/// A Subsidiary that joined a year after the group started (CT Law Art. 40(9), 41) and was then taken out of it was in
+/// the group for the returns filed with it: its own 2024 return, from before it joined, stays its own, and the 500,000 of
+/// pre-grouping losses it takes out (Art. 42(6)) arose before it joined, by 31 December 2024, not 2023.
+#[tokio::test]
+async fn a_later_subsidiary_taken_out_keeps_its_years_before_it_joined() {
+    let Some((mut ceo, _)) = owner("ctg-late-out").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    for date in ["2024-03-31", "2025-03-31"] {
+        ceo.ok("POST", &format!("/api/companies/{p}/ledger/journals"), Some(journal(date, "1010", "4000", "100000")))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, report) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { x.clone(): "500000" }, "joined_on": { x.clone(): "2025-01-01" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+
+    let own = |year: &str| format!("/api/companies/{x}/filings/ct/{year}-01-01");
+    assert!(!has_check(&ceo.ok("GET", &own("2024"), None).await, "ct_tax_group_member"));
+    assert!(has_check(&ceo.ok("GET", &own("2025"), None).await, "ct_tax_group_member"));
+    let x26 = ceo.ok("GET", &own("2026"), None).await;
+    let brought = &x26["ct"]["ct_result"]["losses_brought_in"];
+    assert_eq!(brought, &json!([{ "amount": "500000", "origin_end": "2024-12-31" }]));
+}
+
 /// A Tax Group and what it marked filed live with its companies, each copy sealed with that company's key (CT Law Art. 56:
 /// tax records are kept 7 years): the other owner of both works with it, and a password reset by email, which gives the
 /// creator a new key, loses neither the 2025 return as filed nor the 2024 disclosure once the memberships are given back.
@@ -2822,36 +2855,149 @@ async fn a_tax_group_outlives_its_creators_key() {
     let g = g.unwrap();
     let legacy = json!({ "name": g["name"], "companies": g["companies"], "year_end_month": g["year_end_month"],
                          "tax_group": g["tax_group"] });
-    let (salt, params, enc): (Vec<u8>, String, Vec<u8>) =
-        sqlx::query_as("SELECT kdf_salt, kdf_params, secret_key_enc FROM users WHERE id = $1::uuid")
-            .bind(&uid)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-    let keys = fiscenvo::crypto::derive_password_keys(
-        "a new long passphrase",
-        &salt,
-        fiscenvo::crypto::KdfParams::decode(&params).unwrap(),
-    );
-    let user = uid.parse::<uuid::Uuid>().unwrap();
-    let secret = fiscenvo::crypto::decrypt(&keys.kek, &fiscenvo::auth::user_secret_aad(user), &enc).unwrap();
-    let key = fiscenvo::crypto::hkdf32(&secret, b"einvoicing", format!("consolidation-groups:{uid}").as_bytes());
-    let sealed = fiscenvo::crypto::encrypt(
-        &key,
-        format!("consolidation_groups:{gid}").as_bytes(),
-        legacy.to_string().as_bytes(),
-    );
-    sqlx::query("DELETE FROM tax_group_records WHERE group_id = $1::uuid").bind(&gid).execute(&db).await.unwrap();
-    sqlx::query("INSERT INTO consolidation_groups (id, user_id, sealed) VALUES ($1::uuid, $2::uuid, $3)")
-        .bind(&gid)
-        .bind(&uid)
-        .bind(sealed)
-        .execute(&db)
-        .await
-        .unwrap();
+    kept_before(&db, &uid, "a new long passphrase", &gid, &legacy).await;
     assert!(fresh.ok("GET", "/api/groups", None).await.as_array().unwrap().iter().any(|g| g["id"] == gid.as_str()));
     assert_eq!((stored("tax_group_records").await, stored("consolidation_groups").await), (2, 0));
     assert_eq!(coo.ok("GET", &format!("{report}?start=2025-01-01"), None).await["result"], r25["result"]);
+}
+
+/// The Parent keeps the whole Tax Group and every other member only its own part (CT Law Art. 40(5), 56): the
+/// Subsidiary's record, which its admins read in its backups, holds its own lines, pre-grouping balances and disclosure
+/// rows, but nothing of the Parent's or the group's figures, which the group's returns keep as filed.
+#[tokio::test]
+async fn a_subsidiary_keeps_only_its_own_part_of_the_tax_group() {
+    let Some((mut ceo, db)) = owner("ctg-own-part").await else { return };
+    let (p, s, gid, report) = filed_group(&mut ceo, &[]).await;
+    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": p, "amount": "50000" }, { "company": s, "amount": "-20000" }],
+                     "reason": "Sales booked twice", "aware_on": "2026-11-20", "submitted_on": "2026-12-01",
+                     "reference": "VD-G-24" });
+    ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
+    let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    let recovery = ceo.ok("POST", &format!("/api/companies/{s}/recovery-key"), Some(json!({ "password": PW }))).await;
+    let row: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM tax_group_records WHERE group_id = $1::uuid AND company_id = $2::uuid")
+            .bind(&gid)
+            .bind(&s)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let mut kept = Value::Null;
+    let base = format!("/api/companies/{s}");
+    let key = recovery["recovery_key"].as_str().unwrap();
+    common::edit_sealed(&db, &base, key, "tax_group_records", &row.to_string(), |d| kept = d.clone()).await;
+    let tg = &kept["tax_group"];
+    assert_eq!(
+        (&kept["companies"], &tg["parent"], &tg["ownership"]),
+        (&json!([s]), &json!(p), &json!({ s.clone(): "100" }))
+    );
+    let filed = tg["filed"].as_array().unwrap();
+    assert_eq!(filed.len(), 2, "{tg}");
+    for f in filed.iter().map(|f| f.as_object().unwrap()) {
+        let lines = f["lines"].as_array().unwrap();
+        assert!(lines.len() == 1 && lines[0]["company"] == s.as_str(), "{lines:?}");
+        assert!(f["balances"].as_object().unwrap().keys().all(|c| *c == s));
+        assert!(!f.contains_key("schedule") && f["result"]["revenue"] == "0", "{}", f["result"]);
+    }
+    let d = &filed[0]["disclosures"][0];
+    assert_eq!(
+        (&d["rows"], &d["reference"]),
+        (&json!([{ "company": s, "amount": "-20000.00", "note": "" }]), &json!("VD-G-24"))
+    );
+    assert!(d["lines"].as_array().unwrap().iter().all(|l| l["company"] == s.as_str()));
+    // The group's own screen reads the Parent's.
+    let again = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(
+        (&again["members"], &again["result"], &again["schedule"]),
+        (&r25["members"], &r25["result"], &r25["schedule"])
+    );
+    assert!(has_check(&ceo.ok("GET", &format!("{base}/filings/ct/2025-01-01"), None).await, "ct_tax_group_member"));
+}
+
+/// A Tax Group comes back with a restored company only as its own closed copy: no second group to work with, nothing
+/// written into the live members, and the copy's own returns are its own after the last group return filed with it,
+/// its years in the group staying the group's (CT Law Art. 40(4)). The Parent's copy takes out the group's losses
+/// (Art. 42(7)(a)) like a group that ended.
+#[tokio::test]
+async fn a_restored_member_keeps_a_closed_copy_of_its_tax_group() {
+    let Some((mut ceo, db)) = owner("ctg-restored").await else { return };
+    let (p, s, gid, _) = filed_group(&mut ceo, &[]).await;
+    let n = company(&mut ceo, "Falcon Services Copy LLC", "100765432100003").await;
+    let m = company(&mut ceo, "Falcon Holding Copy LLC", "100567567500003").await;
+    for (from, to) in [(&s, &n), (&p, &m)] {
+        common::backup_into(&mut ceo, &format!("/api/companies/{from}"), &format!("/api/companies/{to}"), PW).await;
+    }
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    let tax_groups: Vec<&Value> = groups.as_array().unwrap().iter().filter(|g| !g["tax_group"].is_null()).collect();
+    assert_eq!(tax_groups.len(), 1, "{:?}", tax_groups.iter().map(|g| &g["companies"]).collect::<Vec<_>>());
+    assert_eq!(tax_groups[0]["id"], gid.as_str());
+    let live: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tax_group_records WHERE company_id IN ($1::uuid, $2::uuid)")
+            .bind(&p)
+            .bind(&s)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(live, 2);
+    let own = |c: &str, year: &str| format!("/api/companies/{c}/filings/ct/{year}-01-01");
+    for c in [&n, &m] {
+        assert!(has_check(&ceo.ok("GET", &own(c, "2025"), None).await, "ct_tax_group_member"));
+        assert!(!has_check(&ceo.ok("GET", &own(c, "2026"), None).await, "ct_tax_group_member"));
+    }
+}
+
+/// Group `gid` as it was kept before its companies kept a Tax Group: `group` in its user's own copy, sealed with the user's
+/// key (from `password`).
+async fn kept_before(db: &sqlx::PgPool, uid: &str, password: &str, gid: &str, group: &Value) {
+    let (salt, params, enc): (Vec<u8>, String, Vec<u8>) =
+        sqlx::query_as("SELECT kdf_salt, kdf_params, secret_key_enc FROM users WHERE id = $1::uuid")
+            .bind(uid)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let keys =
+        fiscenvo::crypto::derive_password_keys(password, &salt, fiscenvo::crypto::KdfParams::decode(&params).unwrap());
+    let user = uid.parse::<uuid::Uuid>().unwrap();
+    let secret = fiscenvo::crypto::decrypt(&keys.kek, &fiscenvo::auth::user_secret_aad(user), &enc).unwrap();
+    let key = fiscenvo::crypto::hkdf32(&secret, b"einvoicing", format!("consolidation-groups:{uid}").as_bytes());
+    let sealed =
+        fiscenvo::crypto::encrypt(&key, format!("consolidation_groups:{gid}").as_bytes(), group.to_string().as_bytes());
+    sqlx::query("DELETE FROM tax_group_records WHERE group_id = $1::uuid").bind(gid).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO consolidation_groups (id, user_id, sealed) VALUES ($1::uuid, $2::uuid, $3)")
+        .bind(gid)
+        .bind(uid)
+        .bind(sealed)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// A Subsidiary taken out of a Tax Group while the group was still its user's own copy gets its record when the group
+/// moves to its companies: its own returns of the years filed with the group stay the group's (CT Law Art. 40(4)), and
+/// its later ones are its own.
+#[tokio::test]
+async fn a_subsidiary_taken_out_before_the_move_keeps_its_group_years() {
+    let Some((mut ceo, db)) = owner("ctg-moved-out").await else { return };
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let (p, s, gid, _) = filed_group(&mut ceo, &[&x]).await;
+    let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    let mut tg = groups.as_array().unwrap().iter().find(|g| g["id"] == gid.as_str()).unwrap()["tax_group"].clone();
+    tg["ownership"].as_object_mut().unwrap().remove(&x);
+    let legacy = json!({ "name": "Falcon", "companies": [p, s], "year_end_month": 12, "tax_group": tg });
+    kept_before(&db, &uid, PW, &gid, &legacy).await;
+    ceo.ok("GET", "/api/groups", None).await;
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tax_group_records WHERE group_id = $1::uuid AND company_id = $2::uuid",
+    )
+    .bind(&gid)
+    .bind(&x)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+    let own = |year: &str| format!("/api/companies/{x}/filings/ct/{year}-01-01");
+    assert!(has_check(&ceo.ok("GET", &own("2025"), None).await, "ct_tax_group_member"));
+    assert!(!has_check(&ceo.ok("GET", &own("2026"), None).await, "ct_tax_group_member"));
 }
 
 /// A Subsidiary's loss of a Tax Group year stays with the group (CT Law Art. 42(6)): the Parent earns 1,000,000 and the

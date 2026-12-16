@@ -280,8 +280,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - **Tax Groups**: a parent and its 95% subsidiaries computed as one return, intra-group trade
     removed, one 0% band, group and pre-grouping losses, with a per-member breakdown; a filed group return keeps
     what it carried forward, so no loss is dropped however old, and is corrected by a voluntary disclosure that works the
-    group's and each member's pre-grouping losses out again. The group and its filed returns are kept by every member
-    company (in its backups); a member's own returns skip its group years and carry out only its pre-grouping losses
+    group's and each member's pre-grouping losses out again. The parent company keeps the group and its filed returns
+    (in its backups), every other member only its own part; a member's own returns skip its group years and carry out only its pre-grouping losses
     (the parent takes the group's when it ends). **Tax Losses moved between group companies**
     (Art. 38) into both returns, used within the receiver's 75% cap.
     Group calculations allocate interest to members, eliminate unrealised stock margins and count

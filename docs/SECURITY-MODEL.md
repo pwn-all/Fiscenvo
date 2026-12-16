@@ -790,8 +790,10 @@ None of these gives the server a way to read company data on its own:
 - **Group consolidation** ([CONSOLIDATION.md](CONSOLIDATION.md)).
   - A group is sealed with a key derived from its user's own secret; each report opens every member
     company with that user's membership key and needs the Accountant role there.
-  - A Corporate Tax Group ([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)) is sealed inside its
-    consolidation group and needs the Owner role in every member; tokens never reach it.
+  - A Corporate Tax Group ([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)) is kept by its companies, each
+    record under that company's key: the Parent's holds the whole group (it files the group's returns), every
+    other member's only its own part, so no member's admin or backup reaches another member's figures. Working
+    with it needs the Owner role in every member; tokens never reach it.
   - Budgets ([BUDGETS.md](BUDGETS.md)) are company data under the company key, like journals.
 - **API tokens and OAuth** ([INTEGRATIONS.md](INTEGRATIONS.md)).
   - A token is a "headless session" with an X25519 key pair of its own; its private key is encrypted
