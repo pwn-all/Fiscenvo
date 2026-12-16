@@ -204,6 +204,11 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   covering only five days leaves the earlier ten on payroll. Approval also checks service dates across
   months. Recreate a draft if an employee left earlier or their joining date moved past the start of the line.
   A settlement cannot precede a later month of approved salary.
+- **Salary paid past the last day is recovered.** When the month's approved run paid more days than the leaver
+  worked (a run approved around the 25th for the whole month, then a last day of the 15th) and the settlement pays
+  no salary days, it deducts the pay of the extra days as `overpayment` (Art. 25(1)(b), Art. 51(7)), up to what the
+  settlement pays; `settlement.overpaid_days` keeps their number. AED 6,000 paid for April, last day 15 April:
+  6,000 × 15 / 30 = 3,000 comes off the gratuity. Whatever the settlement cannot cover is a debt to claim otherwise.
 - In the SIF the entitlements are variable pay, the salary days fixed pay; the file has one EDR line.
 - **Postings** on the last working day: Dr 2300 what the provision held for the employee, Dr (or Cr) 6310 the
   difference with the gratuity owed, Dr 6300 leave, notice and salary pay, Dr 6400 the ticket, Cr 1460 the loans

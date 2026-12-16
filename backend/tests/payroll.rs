@@ -1775,7 +1775,16 @@ async fn a_leavers_last_month_is_paid_once() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("paid_by_run")),
         "April's run paid her whole month"
     );
+    // April's run paid her 16–30 April, after her last day: the settlement recovers 6,000 × 15 / 30.
     let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&sara, 0))).await;
+    let items = &ss["lines"][0]["deduction_items"];
+    assert_eq!(
+        (items[0]["kind"].as_str(), dec(&items[0]["amount"])),
+        (Some("overpayment"), Decimal::from(3000)),
+        "{ss}"
+    );
+    assert_eq!(ss["settlement"]["overpaid_days"], 15);
+    assert_eq!(dec(&ss["lines"][0]["net"]), dec(&ss["settlement"]["gratuity"]) - Decimal::from(3000), "{ss}");
     ceo.approve_payroll(&p(&format!("payroll/runs/{}", ss["id"].as_str().unwrap()))).await;
     // Rami's April salary was paid once: by his settlement.
     let runs = ceo.ok("GET", &p("payroll/runs"), None).await;

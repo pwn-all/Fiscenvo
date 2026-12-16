@@ -56,6 +56,8 @@ pub struct Settlement {
     /// Days of the last month worked and not paid by a regular run, and their pay.
     pub salary_days: u32,
     pub salary: Decimal,
+    /// Days after the last day the month's approved run paid: their pay is recovered as an `overpayment` deduction.
+    pub overpaid_days: u32,
 }
 
 impl Settlement {
@@ -188,6 +190,26 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
         });
     }
     line.deduction_items.extend(req.deductions.into_iter().map(|d| Deduction { amount: round2(d.amount), ..d }));
+    // Wages the month's approved run paid past the last day are overpaid (Art. 25(1)(b)) and come off the final
+    // settlement (Art. 51(7)), as far as it pays: what is left is a debt to claim otherwise.
+    let paid = runs
+        .iter()
+        .filter(|r| r.status != "draft" && r.kind == "regular" && r.month == first)
+        .flat_map(|r| &r.data.lines)
+        .find(|l| l.employee_id == id && !l.fixed_paid().is_zero());
+    if let Some(l) = paid.filter(|_| req.salary_days == 0) {
+        let days = l.days().saturating_sub(l.leave_days);
+        if days > line.days() {
+            s.overpaid_days = days - line.days();
+            line.recompute();
+            let owed = round2(l.fixed_paid() * Decimal::from(s.overpaid_days) / Decimal::from(days));
+            let amount = owed.min(line.net()).max(Decimal::ZERO);
+            if !amount.is_zero() {
+                let note = Some(format!("Salary paid for {} days after the last working day", s.overpaid_days));
+                line.deduction_items.push(Deduction { kind: "overpayment".into(), amount, loan_id: None, note });
+            }
+        }
+    }
     line.recompute();
     if line.net() < Decimal::ZERO {
         return Err(AppError::field("deductions", "exceeds_pay"));
@@ -250,6 +272,7 @@ fn compute(
         ticket: round2(req.ticket),
         salary_days: req.salary_days,
         salary: round2(e.data.fixed() * Decimal::from(req.salary_days) / month_days),
+        overpaid_days: 0,
     }
 }
 
