@@ -74,7 +74,9 @@ issue, each credit note or task) is saved before the next, so a run stopped anyw
 Runs never overlap: Fiscenvo runs one at a time per install (the button answers "already running" during a
 background run, which waits its turn), and the plugin still re-reads its map before each change. Each run
 asks Shopify for orders updated since the last one it handled (`updated_at`, sorted by update time), so
-refunds of booked orders are seen when they happen.
+refunds of booked orders are seen when they happen. A search a run cannot finish (it reads 15 pages of 3
+orders) continues at Shopify's page cursor in the next run, so a bulk change of many orders in the same
+second is read to the end.
 
 ## Setup
 
