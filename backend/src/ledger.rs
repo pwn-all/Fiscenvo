@@ -3117,42 +3117,98 @@ struct Open {
     carried: Decimal,
 }
 
-/// What a revaluation run on `day` restates (B063), at their document's rate: what invoices and credit notes leave open
+/// The AED still on the control accounts. Subtract the actual rounded settlements, including
+/// each side of an applied credit. Re-converting the foreign balance can lose the last fils.
+fn invoice_carried(s: &Stored, day: Date, rules_from: Option<Date>) -> (Decimal, Decimal) {
+    let t = s.doc.totals();
+    let by = |d: &str| v::parse_date(d).is_some_and(|d| d <= day);
+    let mut receivable = match s.imported {
+        Some(cut) => round2(crate::statements::invoice_open(s, cut).abs() * s.doc.fx()),
+        None => t.tax_inclusive_aed,
+    };
+    for (p, (aed, _)) in s.doc.payments.iter().zip(invoice_values(s, rules_from)) {
+        if by(&p.date) && s.imported.is_none_or(|cut| v::parse_date(&p.date).is_some_and(|d| d > cut)) {
+            receivable -= aed;
+        }
+    }
+    if s.kind == "credit_note" {
+        receivable = -receivable;
+    }
+    let mut held = Decimal::ZERO;
+    if s.doc.input.retention.as_ref().is_some_and(|r| r.vat == "upfront") {
+        let r = Retained::of(s, &t);
+        held = r.upfront;
+        receivable -= held;
+        let changes = net_by_account(&retention_events(s, r.account, "", ""), None, day);
+        receivable += changes.get(acct::RECEIVABLES).copied().unwrap_or_default();
+        held += changes.get(r.account).copied().unwrap_or_default();
+    }
+    for debt in s.doc.bad_debts().events.iter().filter(|e| e.date <= day) {
+        receivable += if debt.written_off { -debt.aed } else { debt.aed };
+    }
+    for r in s.doc.online_refunds.iter().filter(|r| r.credit_note_id.is_none() && r.status == "refunded") {
+        if r.date.as_deref().is_some_and(by) {
+            receivable += round2(r.amount * s.doc.fx());
+        }
+    }
+    (receivable, held)
+}
+
+/// What a revaluation run on `day` restates (B063): what invoices and credit notes leave open
 /// in 1100 that day (`statements::invoice_open`: credit applied, payments, refunds and bad debts counted) and the
 /// retention they withhold upfront still held in 1105 (B151), open bills and supplier credit notes (2000),
 /// supplier retention still owed (2010), and the
 /// balances of foreign-currency bank, card and clearing accounts at the rates they were posted at
 /// (`bank::FxAccount::carried`). Deemed supplies hold no receivable.
 fn open_foreign(src: &Sources, day: Date) -> Vec<Open> {
-    let paid_by = |ps: &mut dyn Iterator<Item = (&String, Decimal)>| {
-        ps.filter(|(d, _)| v::parse_date(d).is_some_and(|d| d <= day)).map(|x| x.1).sum::<Decimal>()
-    };
+    let current = src.rules_from.is_none_or(|from| day >= from);
     let mut out = Vec::new();
     for s in src.invoices.iter().filter(|s| s.doc.input.currency != "AED" && !s.doc.deemed) {
-        if !["invoice", "credit_note"].contains(&s.kind.as_str()) || booked_on(s).is_none_or(|d| d > day) {
+        if !["invoice", "credit_note"].contains(&s.kind.as_str())
+            || booked_on(s).is_none_or(|d| d > day)
+            || (current && s.imported.is_some_and(|cut| day < cut))
+        {
             continue;
         }
         let held = s.doc.retention_held(&s.doc.totals(), day); // credit notes withhold none
         let retention = s.doc.retention_account.as_deref().unwrap_or(acct::RETENTION_RECEIVABLE);
-        for (account, fcy) in [(acct::RECEIVABLES, crate::statements::invoice_open(s, day)), (retention, held)] {
-            let carried = round2(fcy * s.doc.fx());
+        let open = crate::statements::invoice_open(s, day);
+        let (ar, retained) = if current {
+            invoice_carried(s, day, src.rules_from)
+        } else {
+            (round2(open * s.doc.fx()), round2(held * s.doc.fx()))
+        };
+        for (account, fcy, carried) in [(acct::RECEIVABLES, open, ar), (retention, held, retained)] {
             out.push(Open { account: account.into(), currency: s.doc.input.currency.clone(), fcy, carried });
         }
     }
     for e in src.expenses.iter().filter(|e| e.is_bill() && e.booked() && e.data.currency != "AED") {
-        if e.data.tax_point().is_none_or(|d| d > day) {
+        if e.data.tax_point().is_none_or(|d| d > day) || (current && e.imported.is_some_and(|cut| day < cut)) {
             continue;
         }
-        let paid = paid_by(&mut e.data.paid().iter().map(|p| (&p.date, p.amount)));
+        let t = e.data.totals();
+        let gross = if e.imported.is_some() { t.net_aed + t.vat_aed } else { t.total_aed };
+        let values = bill_values(e, gross, src.rules_from);
+        let mut open = e.payable_amount();
+        let mut carried = gross.abs();
+        for (p, (aed, _)) in e.data.paid().iter().zip(&values) {
+            if v::parse_date(&p.date).is_some_and(|d| d <= day) {
+                open -= p.amount;
+                carried -= aed;
+            }
+        }
         let sign = if e.data.credit_note { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
-        let open = sign * (e.payable_amount() - paid);
-        let (currency, carried) = (e.data.currency.clone(), round2(open * e.data.fx()));
-        out.push(Open { account: acct::PAYABLES.into(), currency, fcy: open, carried });
-        if src.rules_from.is_none_or(|from| day >= from) {
+        let carried = if current { carried } else { round2(open * e.data.fx()) };
+        out.push(Open {
+            account: acct::PAYABLES.into(),
+            currency: e.data.currency.clone(),
+            fcy: sign * open,
+            carried: sign * carried,
+        });
+        if current {
             // A hold transfers a monetary liability from AP to the stored retention account.
             // A release transfers it back. Revalue the net still held (IAS 21.23(a)).
             let mut retained = BTreeMap::<String, (Decimal, Decimal)>::new();
-            let values = bill_values(e, e.data.totals().total_aed, src.rules_from);
             for m in bill_payments_aed(e, &values).into_iter().filter(|m| m.retention && m.day <= day) {
                 let part = retained.entry(m.account).or_default();
                 part.0 -= m.amount;
