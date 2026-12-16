@@ -355,6 +355,8 @@ async fn copy_folders(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppR
         map.insert(id, copy_id(to, id));
     }
     let mut tx = to.begin(&st.db).await?;
+    crate::files::lock_hierarchy(&mut tx, to).await?;
+    let mut created = Vec::new();
     for r in &rows {
         let id: Uuid = r.get("id");
         let mut data: crate::files::FolderData =
@@ -362,14 +364,18 @@ async fn copy_folders(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppR
         data.members.clear();
         let nid = map[&id];
         let parent: Option<Uuid> = r.get("parent_id");
-        sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING")
+        let inserted=sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING")
             .bind(nid)
             .bind(to.id)
             .bind(parent.and_then(|p| map.get(&p).copied()))
             .bind(seal_doc(&to.dek, "file_folders", nid, &data))
             .execute(&mut *tx)
             .await?;
+        if inserted.rows_affected() != 0 {
+            created.push(nid);
+        }
     }
+    crate::files::check_folder_copy(&mut tx, to, &created).await?;
     tx.commit().await?;
     Ok(())
 }

@@ -2841,6 +2841,8 @@ expenses, employees, projects, deals and contracts, which show the file on that 
 - **Request a document**: ask a member, a customer or supplier, or anyone with an email address, to upload a
   document by a deadline. They get an upload link and a reminder two days before; the files arrive in the
   folder you chose. Requests addressed to you appear in the notification bell.
+  If a folder with restricted access or retention went to Trash before an upload appeared,
+  restore it to collect the file. The same applies to a file awaiting a signed copy.
 
 ---
 

@@ -268,9 +268,10 @@ document by a deadline. The upload link takes up to 10 files (the same types and
 is encrypted in the uploader's browser and becomes a file in the chosen folder at the next member visit,
 linked to the contact asked and to any records named on the request, *uploaded by "name (upload link)"*. A
 file the app does not accept is dropped then (audited as `file.request_upload_refused`). Trashing the folder
-revokes the request; what arrived before lands at the top level, unless the folder (or one above it) was
-restricted to an area or to members: then it waits for the folder to be restored, and goes with it when the
-trash is purged.
+revokes the request. What already arrived lands at the top level unless the folder or an ancestor
+restricts access or has a retention period. In those cases the upload waits for the folder to be
+restored. An accepted signature also waits if the file is in the trash. The 30-day purge skips
+files and folders while they hold pending signatures or uploads.
 
 - **Email**: optional when creating; the link is always shown to copy.
 - **Reminders**: when the link was emailed, a reminder goes out when the deadline is two days away or past and
@@ -283,6 +284,11 @@ trash is purged.
 Revoking a request closes it.
 
 ## Retention
+
+Uploads, document requests, moves, new versions and trash changes recheck the folder tree in the
+same transaction as the change. A concurrent upload either keeps the folder from being trashed or
+finds that it is gone. Restore a trashed parent before copying a template that adds subfolders to it.
+Purging an old folder skips it if any file, live subfolder or subfolder still within its own 30 days remains.
 
 A folder can keep its files for **N years** (1 to 50; the folder settings offer 5, 7, 10 and 15). A file in it,
 or in a folder below it, cannot be deleted before the **end of the year it was added plus N years**

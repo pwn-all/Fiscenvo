@@ -77,8 +77,7 @@ const KINDS: [(&str, &str, &str); 10] = [
         "UPDATE files SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
         "UPDATE files SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
     ),
-    // Only an empty folder (files.rs checks it too, with a clearer answer): a live file in a trashed folder
-    // would be purged with it.
+    // Only an empty folder. The hierarchy check gives a clearer answer.
     (
         "folder",
         "UPDATE file_folders t SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL \
@@ -97,6 +96,9 @@ fn sql(kind: &str) -> AppResult<(&'static str, &'static str)> {
 pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
     let (trash, _) = sql(kind)?;
     let mut tx = ctx.begin(&st.db).await?;
+    if matches!(kind, "file" | "folder") {
+        crate::files::check_trash(&mut tx, ctx, kind, id).await?;
+    }
     let done = sqlx::query(trash).bind(id).bind(ctx.id).bind(ctx.auth.user_id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
@@ -259,10 +261,10 @@ pub async fn restore(
             return Err(AppError::not_found());
         }
     }
-    if kind == "file" || kind == "folder" {
-        crate::files::check_restore(&st, &ctx, &kind, id).await?;
-    }
     let mut tx = ctx.begin(&st.db).await?;
+    if kind == "file" || kind == "folder" {
+        crate::files::check_restore(&mut tx, &ctx, &kind, id).await?;
+    }
     if kind == "expense" {
         let e = crate::expenses::load_locked(&mut tx, &ctx, id, true).await?;
         crate::expenses::ensure_open(&st, &ctx, &e.data, e.imported).await?;
@@ -309,15 +311,22 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
         "DELETE FROM crm_notes WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM crm_tasks WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM contracts WHERE deleted_at < now() - interval '30 days' RETURNING id",
-        // Files before their folders (a purged folder takes the trashed files still in it). A direct-debit mandate's
+        // Files before their folders. A direct-debit mandate's
         // signed form is the payer's authorisation: it stays, and so do the folders holding it; a mandate whose form is
         // not known yet (recorded before migration 0316) keeps the company's whole trash until a visit reads it.
-        "DELETE FROM files f WHERE f.deleted_at < now() - interval '30 days' AND NOT EXISTS (SELECT 1 FROM dd_mandates m \
+        // Pending signatures and received uploads become versions or files on a member's
+        // visit. They must survive a cascade in the meantime, even if the link was revoked.
+        "DELETE FROM files f WHERE f.deleted_at < now() - interval '30 days' \
+         AND NOT EXISTS (SELECT 1 FROM file_links l WHERE l.file_id=f.id AND l.kind='signature' AND l.status='accepted') \
+         AND NOT EXISTS (SELECT 1 FROM dd_mandates m \
          WHERE m.company_id = f.company_id AND (m.form_file_id = f.id OR NOT m.form_indexed)) RETURNING id",
+        // A cascading delete must not take any remaining file (including a mandate's form)
+        // or a live or younger folder, even in a legacy tree. UNION terminates on old cycles.
         "DELETE FROM file_folders f WHERE f.deleted_at < now() - interval '30 days' AND NOT EXISTS ( \
-         WITH RECURSIVE tree(id) AS (SELECT f.id UNION ALL SELECT c.id FROM file_folders c JOIN tree t ON c.parent_id = t.id) \
-         SELECT 1 FROM files x JOIN dd_mandates m ON m.company_id = x.company_id \
-         AND (m.form_file_id = x.id OR NOT m.form_indexed) WHERE x.folder_id IN (SELECT id FROM tree)) RETURNING id",
+         WITH RECURSIVE tree(id) AS (SELECT f.id UNION SELECT c.id FROM file_folders c JOIN tree t ON c.parent_id = t.id) \
+         SELECT 1 FROM tree t JOIN file_folders d ON d.id = t.id WHERE d.deleted_at IS NULL \
+         OR d.deleted_at >= now() - interval '30 days' OR EXISTS (SELECT 1 FROM files x WHERE x.folder_id = t.id) \
+         OR EXISTS (SELECT 1 FROM file_links l JOIN file_link_items i ON i.link_id=l.id WHERE l.folder_id=t.id AND i.incoming)) RETURNING id",
     ] {
         let ids: Vec<Uuid> = sqlx::query_scalar(table).fetch_all(db).await?;
         total += ids.len() as u64;

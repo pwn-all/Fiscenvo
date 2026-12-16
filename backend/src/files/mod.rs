@@ -174,16 +174,30 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
 }
 
 async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
-    let rows = sqlx::query(FILES_SQL).bind(ctx.id).fetch_all(&st.db).await?;
+    all_from(&st.db, ctx).await
+}
+
+async fn all_from(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
+    let rows = sqlx::query(FILES_SQL).bind(ctx.id).fetch_all(db).await?;
     rows.iter().map(|r| decode(ctx, r)).collect()
 }
 
 /// A live file this member may see (`write`: change), else 404.
 async fn load(st: &AppState, ctx: &CompanyCtx, tree: &Tree, id: Uuid, write: bool) -> AppResult<Stored> {
+    load_from(&st.db, ctx, tree, id, write).await
+}
+
+async fn load_from(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    tree: &Tree,
+    id: Uuid,
+    write: bool,
+) -> AppResult<Stored> {
     let r = sqlx::query(sqlx::AssertSqlSafe(format!("{FILES_SQL} AND f.id = $2")))
         .bind(ctx.id)
         .bind(id)
-        .fetch_optional(&st.db)
+        .fetch_optional(db)
         .await?
         .ok_or_else(AppError::not_found)?;
     let f = decode(ctx, &r)?;
@@ -215,15 +229,34 @@ fn allowed(ctx: &CompanyCtx, d: &FolderData, write: bool) -> bool {
         && (d.members.is_empty() || ctx.role >= Role::Admin || d.members.contains(&ctx.auth.user_id))
 }
 
+/// Folder changes, admissions and trash operations share the archive lock. Read the
+/// hierarchy **after** acquiring it, on the connection that will commit the change.
+pub(crate) async fn lock_hierarchy(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tax-archive:{}", ctx.id))
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 impl Tree {
     pub async fn load(st: &AppState, ctx: &CompanyCtx, with_deleted: bool) -> AppResult<Tree> {
+        Self::read(&st.db, ctx, with_deleted).await
+    }
+
+    async fn locked(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, with_deleted: bool) -> AppResult<Tree> {
+        lock_hierarchy(tx, ctx).await?;
+        Self::read(tx, ctx, with_deleted).await
+    }
+
+    async fn read(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, with_deleted: bool) -> AppResult<Tree> {
         let rows = sqlx::query(
             "SELECT id, parent_id, data, deleted_at IS NOT NULL AS deleted FROM file_folders \
              WHERE company_id = $1 AND ($2 OR deleted_at IS NULL)",
         )
         .bind(ctx.id)
         .bind(with_deleted)
-        .fetch_all(&st.db)
+        .fetch_all(db)
         .await?;
         let mut map = HashMap::new();
         for r in rows {
@@ -816,22 +849,6 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQ
     Ok(Json(find(&st, &ctx, &tree, &q).await?))
 }
 
-/// A new file with its first version, in one transaction.
-async fn insert(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    folder: Option<Uuid>,
-    data: &FileData,
-    bytes: &[u8],
-    mime: &str,
-    version: &VersionData,
-) -> AppResult<Uuid> {
-    let mut tx = ctx.begin(&st.db).await?;
-    let id = insert_in(&mut tx, ctx, folder, data, bytes, mime, version).await?;
-    tx.commit().await?;
-    Ok(id)
-}
-
 /// The top folder of what the app archives at filing and at closing (docs/FILES.md "Tax archive").
 pub const ARCHIVE: &str = "Tax archive";
 
@@ -845,10 +862,7 @@ pub(crate) async fn archive_folder(st: &AppState, ctx: &CompanyCtx, path: &[&str
 /// `archive_folder` whose last folder, when made, is for the `last` area (a payroll run's files: Payroll).
 async fn archive_folder_for(st: &AppState, ctx: &CompanyCtx, path: &[&str], years: u32, last: Area) -> AppResult<Uuid> {
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("tax-archive:{}", ctx.id))
-        .execute(&mut *tx)
-        .await?;
+    lock_hierarchy(&mut tx, ctx).await?;
     // Owners and admins always see a folder with members; naming them shuts everyone else out.
     let admins: Vec<Uuid> = sqlx::query_scalar(
         "SELECT user_id FROM memberships WHERE company_id = $1 AND role IN ('owner', 'admin') ORDER BY user_id",
@@ -912,21 +926,22 @@ pub(crate) async fn archive_file(
     let version = VersionData { filename: name.into(), uploaded_by: by.clone(), signature: None };
     // Under the archive's lock (`archive_folder`), held to the commit: two copies at once make one file, two versions.
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("tax-archive:{}", ctx.id))
-        .execute(&mut *tx)
-        .await?;
-    let id = match load_all(st, ctx).await?.into_iter().find(|f| f.folder_id == Some(folder) && f.data.name == name) {
-        Some(f) => {
-            add_version_in(&mut tx, ctx, f.id, bytes, mime, &version).await?;
-            f.id
-        }
-        None => {
-            let date = Some(crate::invoices::today().to_string());
-            let data = FileData { name: name.into(), date, uploaded_by: by, ..Default::default() };
-            insert_in(&mut tx, ctx, Some(folder), &data, bytes, mime, &version).await?
-        }
-    };
+    let tree = Tree::locked(&mut tx, ctx, false).await?;
+    if !tree.live(Some(folder)) {
+        return Err(AppError::not_found());
+    }
+    let id =
+        match all_from(&mut *tx, ctx).await?.into_iter().find(|f| f.folder_id == Some(folder) && f.data.name == name) {
+            Some(f) => {
+                add_version_in(&mut tx, ctx, f.id, bytes, mime, &version).await?;
+                f.id
+            }
+            None => {
+                let date = Some(crate::invoices::today().to_string());
+                let data = FileData { name: name.into(), date, uploaded_by: by, ..Default::default() };
+                insert_in(&mut tx, ctx, Some(folder), &data, bytes, mime, &version).await?
+            }
+        };
     tx.commit().await?;
     Ok(id)
 }
@@ -991,9 +1006,13 @@ pub(crate) async fn store_generated(
     let date = Some(crate::invoices::today().to_string());
     let data = FileData { name: name.into(), date, links, uploaded_by: by.clone(), ..Default::default() };
     let version = VersionData { filename: name.into(), uploaded_by: by, signature: None };
-    insert(st, ctx, None, &data, bytes, mime, &version).await
+    let mut tx = ctx.begin(&st.db).await?;
+    let id = insert_in(&mut tx, ctx, None, &data, bytes, mime, &version).await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
+/// For a non-root upload, validate the folder under the hierarchy lock first.
 async fn insert_in(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -1058,15 +1077,16 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
     }
     req.meta.normalize()?;
     let (bytes, mime) = parse_upload(req.file.as_deref(), &filename)?;
-    let tree = Tree::load(&st, &ctx, false).await?;
+    let links = resolve(&st, &ctx, &req.meta.links, &[]).await?;
+    crate::custom_fields::check(&st, &ctx, "file", None, &mut req.meta.custom_fields).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let tree = Tree::locked(&mut tx, &ctx, false).await?;
     if !tree.reaches(&ctx, req.meta.folder_id, false) {
         return Err(AppError::field("folder_id", "not_found"));
     }
     if !tree.reaches(&ctx, req.meta.folder_id, true) {
         return Err(crate::access::restricted());
     }
-    let links = resolve(&st, &ctx, &req.meta.links, &[]).await?;
-    crate::custom_fields::check(&st, &ctx, "file", None, &mut req.meta.custom_fields).await?;
     let m = req.meta;
     let data = FileData {
         name: m.name,
@@ -1079,14 +1099,15 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
         custom_fields: m.custom_fields,
     };
     let version = VersionData { filename, uploaded_by: ctx.auth.name.clone(), signature: None };
-    let id = insert(&st, &ctx, m.folder_id, &data, &bytes, mime, &version).await?;
+    let id = insert_in(&mut tx, &ctx, m.folder_id, &data, &bytes, mime, &version).await?;
     let expires = expiry_date(&m.expires_on);
     sqlx::query("UPDATE files SET expires_on = $3 WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .bind(expires)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "file.uploaded", json!({ "file_id": id, "folder_id": m.folder_id, "mime": mime })).await;
     crate::rules::emit(&st, ctx.id, "file", id, "created", &[], &[]).await;
     let f = load(&st, &ctx, &tree, id, false).await?;
@@ -1135,6 +1156,15 @@ async fn update(
     req.normalize()?;
     let tree = Tree::load(&st, &ctx, false).await?;
     let f = load(&st, &ctx, &tree, id, true).await?;
+    let mut links = resolve(&st, &ctx, &req.links, &f.data.links).await?;
+    let fields = crate::custom_fields::check(&st, &ctx, "file", Some(id), &mut req.custom_fields).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let tree = Tree::locked(&mut tx, &ctx, false).await?;
+    let current = load_from(&mut *tx, &ctx, &tree, id, true).await?;
+    if current.updated_at != f.updated_at {
+        return Err(AppError::conflict("conflict", "This file changed. Reload before saving."));
+    }
+    let f = current;
     if req.folder_id != f.folder_id {
         if !tree.reaches(&ctx, req.folder_id, false) {
             return Err(AppError::field("folder_id", "not_found"));
@@ -1149,14 +1179,12 @@ async fn update(
             return Err(retained(until));
         }
     }
-    let mut links = resolve(&st, &ctx, &req.links, &f.data.links).await?;
     // Links this member is not shown stay as they are.
     for l in f.data.links.iter().filter(|l| !sees_link(&ctx, &l.kind)) {
         if !links.contains(l) {
             links.push(l.clone());
         }
     }
-    let fields = crate::custom_fields::check(&st, &ctx, "file", Some(id), &mut req.custom_fields).await?;
     let data = FileData {
         name: req.name,
         tags: req.tags,
@@ -1172,7 +1200,6 @@ async fn update(
         Some(_) => expiry_date(&req.expires_on),
     };
     // Archived: no more reminders. A new date, or the file taken out of the archive: the stages start again.
-    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
         "UPDATE files SET folder_id = $3, data = $4, expires_on = $5, \
          reminded = CASE WHEN $6 THEN 0 WHEN expires_on IS DISTINCT FROM $5 OR reminded = 0 THEN NULL ELSE reminded END, \
@@ -1202,10 +1229,7 @@ async fn remove(
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let tree = Tree::load(&st, &ctx, false).await?;
-    let f = load(&st, &ctx, &tree, id, true).await?;
-    if let Some(until) = file_keep(&tree, &f).filter(|u| *u >= crate::invoices::today()) {
-        return Err(retained(until));
-    }
+    load(&st, &ctx, &tree, id, true).await?;
     if crate::items::load_items(&st, &ctx)
         .await?
         .iter()
@@ -1293,9 +1317,9 @@ async fn add_version(
     st.guard.hit(&format!("file-upload:{}", ctx.auth.user_id), 500, 3600).await?;
     let filename = base_name(&req.filename);
     let (bytes, mime) = parse_upload(req.file.as_deref(), &filename)?;
-    let tree = Tree::load(&st, &ctx, false).await?;
-    load(&st, &ctx, &tree, id, true).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    let tree = Tree::locked(&mut tx, &ctx, false).await?;
+    load_from(&mut *tx, &ctx, &tree, id, true).await?;
     let data = VersionData { filename, uploaded_by: ctx.auth.name.clone(), signature: None };
     let vid = add_version_in(&mut tx, &ctx, id, &bytes, mime, &data).await?;
     tx.commit().await?;
@@ -1363,7 +1387,12 @@ struct FolderIn {
 }
 
 /// Checks a folder's fields; access and retention are an owner's or an admin's to set.
-async fn check_folder(st: &AppState, ctx: &CompanyCtx, req: &mut FolderIn, old: Option<&FolderData>) -> AppResult<()> {
+async fn check_folder(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    req: &mut FolderIn,
+    old: Option<&FolderData>,
+) -> AppResult<()> {
     req.name = req.name.trim().to_string();
     req.members.sort();
     req.members.dedup();
@@ -1377,7 +1406,7 @@ async fn check_folder(st: &AppState, ctx: &CompanyCtx, req: &mut FolderIn, old: 
             sqlx::query_scalar("SELECT count(*) FROM memberships WHERE company_id = $1 AND user_id = ANY($2)")
                 .bind(ctx.id)
                 .bind(&req.members)
-                .fetch_one(&st.db)
+                .fetch_one(tx)
                 .await?;
         if known != req.members.len() as i64 {
             e.add("members", "not_found");
@@ -1397,8 +1426,9 @@ async fn create_folder(
     Input(mut req): Input<FolderIn>,
 ) -> AppResult<(StatusCode, Json<Value>)> {
     ctx.require(Role::Accountant)?;
-    check_folder(&st, &ctx, &mut req, None).await?;
-    let tree = Tree::load(&st, &ctx, false).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    check_folder(&mut tx, &ctx, &mut req, None).await?;
+    let tree = Tree::locked(&mut tx, &ctx, false).await?;
     if !tree.reaches(&ctx, req.parent_id, false) {
         return Err(AppError::field("parent_id", "not_found"));
     }
@@ -1411,7 +1441,6 @@ async fn create_folder(
     let id = Uuid::now_v7();
     let data =
         FolderData { name: req.name, area: req.area, members: req.members, retention_years: req.retention_years };
-    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(ctx.id)
@@ -1439,7 +1468,8 @@ async fn update_folder(
     Input(mut req): Input<FolderIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let tree = Tree::load(&st, &ctx, false).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let tree = Tree::locked(&mut tx, &ctx, false).await?;
     if !tree.reaches(&ctx, Some(id), false) {
         return Err(AppError::not_found());
     }
@@ -1447,7 +1477,7 @@ async fn update_folder(
         return Err(crate::access::restricted());
     }
     let old = tree.get(id).ok_or_else(AppError::not_found)?.clone();
-    check_folder(&st, &ctx, &mut req, Some(&old.data)).await?;
+    check_folder(&mut tx, &ctx, &mut req, Some(&old.data)).await?;
     if req.parent_id != old.parent_id {
         if !tree.reaches(&ctx, req.parent_id, true) {
             return Err(AppError::field("parent_id", "not_found"));
@@ -1470,7 +1500,6 @@ async fn update_folder(
     }
     let data =
         FolderData { name: req.name, area: req.area, members: req.members, retention_years: req.retention_years };
-    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
         "UPDATE file_folders SET parent_id = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
     )
@@ -1501,11 +1530,23 @@ async fn remove_folder(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    let tree = Tree::load(&st, &ctx, false).await?;
-    if !tree.reaches(&ctx, Some(id), false) {
+    crate::trash::move_to_trash(&st, &ctx, "folder", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn check_trash(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
+    let tree = Tree::locked(tx, ctx, false).await?;
+    if kind == "file" {
+        let f = load_from(tx, ctx, &tree, id, true).await?;
+        if let Some(until) = file_keep(&tree, &f).filter(|u| *u >= crate::invoices::today()) {
+            return Err(retained(until));
+        }
+        return Ok(());
+    }
+    if !tree.reaches(ctx, Some(id), false) {
         return Err(AppError::not_found());
     }
-    if !tree.reaches(&ctx, Some(id), true) {
+    if !tree.reaches(ctx, Some(id), true) {
         return Err(crate::access::restricted());
     }
     let busy: bool = sqlx::query_scalar(
@@ -1513,13 +1554,12 @@ async fn remove_folder(
          OR EXISTS (SELECT 1 FROM file_folders WHERE parent_id = $1 AND deleted_at IS NULL)",
     )
     .bind(id)
-    .fetch_one(&st.db)
+    .fetch_one(tx)
     .await?;
     if busy {
         return Err(AppError::conflict("folder_not_empty", "Move or delete what is in the folder first"));
     }
-    crate::trash::move_to_trash(&st, &ctx, "folder", id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1548,16 +1588,41 @@ pub fn trash_label(
     Some(if path.is_empty() { name } else { format!("{path} / {name}") })
 }
 
+/// A template may reuse a folder from an earlier copy. Check every new path, including
+/// such a parent and its ancestors, before committing the copied tree.
+pub(crate) async fn check_folder_copy(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    created: &[Uuid],
+) -> AppResult<()> {
+    let tree = Tree::read(tx, ctx, true).await?;
+    for &id in created {
+        let chain = tree
+            .chain(Some(id))
+            .filter(|c| c.len() < MAX_DEPTH)
+            .ok_or_else(|| AppError::field("parent_id", "invalid"))?;
+        if chain.iter().any(|f| f.deleted) {
+            return Err(AppError::conflict("folder_in_trash", "Restore the destination folder first"));
+        }
+    }
+    Ok(())
+}
+
 /// A trashed file or folder comes back only into a live folder it may still change.
-pub async fn check_restore(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
+pub(crate) async fn check_restore(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+    id: Uuid,
+) -> AppResult<()> {
+    let tree = Tree::locked(tx, ctx, true).await?;
     let sql = if kind == "folder" {
         "SELECT parent_id FROM file_folders WHERE id = $1 AND company_id = $2"
     } else {
         "SELECT folder_id FROM files WHERE id = $1 AND company_id = $2"
     };
     let parent: Option<Uuid> =
-        sqlx::query_scalar(sql).bind(id).bind(ctx.id).fetch_optional(&st.db).await?.ok_or_else(AppError::not_found)?;
-    let tree = Tree::load(st, ctx, true).await?;
+        sqlx::query_scalar(sql).bind(id).bind(ctx.id).fetch_optional(tx).await?.ok_or_else(AppError::not_found)?;
     // A folder's own access rules count too: a member it is closed to does not bring it back.
     if !tree.reaches(ctx, if kind == "folder" { Some(id) } else { parent }, true) {
         return Err(AppError::not_found());

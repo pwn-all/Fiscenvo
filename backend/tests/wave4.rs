@@ -568,7 +568,7 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
         )
         .await;
     let me_id = me(&mut owner).await;
-    owner
+    let template_folder = owner
         .ok(
             "POST",
             &format!("/api/companies/{from}/files/folders"),
@@ -651,6 +651,23 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
         board_folder["members"].as_array().unwrap().is_empty(),
         "copied folders do not keep the template's members"
     );
+    // Re-copying a template cannot create a child in a parent since trashed at the destination.
+    let id = board_folder["id"].as_str().unwrap();
+    owner.ok("DELETE", &format!("/api/companies/{to}/files/folders/{id}"), None).await;
+    owner
+        .ok(
+            "POST",
+            &format!("/api/companies/{from}/files/folders"),
+            Some(json!({"name":"Minutes","parent_id":template_folder["id"]})),
+        )
+        .await;
+    let copy = json!({"from":from,"to":to,"parts":["folders"]});
+    let (status, err) = owner.call("POST", "/api/practice/template-copy", Some(copy.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("folder_in_trash")));
+    owner.ok("POST", &format!("/api/companies/{to}/trash/folder/{id}/restore"), None).await;
+    owner.ok("POST", "/api/practice/template-copy", Some(copy)).await;
+    let folders = owner.ok("GET", &format!("/api/companies/{to}/files/folders"), None).await;
+    assert!(folders.as_array().unwrap().iter().any(|f| f["name"] == "Minutes" && f["parent_id"] == id));
     let mut acct = user(&app, "Lina", &format!("prac-acct-{run}@books.test")).await;
     invite(&mut owner, from, &format!("prac-acct-{run}@books.test"), "accountant", &mut acct).await;
     invite(&mut owner, to, &format!("prac-acct-{run}@books.test"), "accountant", &mut acct).await;
