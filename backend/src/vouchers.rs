@@ -331,7 +331,7 @@ pub(crate) fn keep_purchase(before: &expenses::ExpenseData, after: &expenses::Ex
         issued
     };
     let next = balances(after);
-    if balances(before).iter().any(|(number, proof)| next.get(number).is_some_and(|p| p != proof)) {
+    if balances(before).iter().any(|(number, payment)| next.get(number).is_some_and(|edited| edited != payment)) {
         return Err(voucher_locked());
     }
     Ok(())
