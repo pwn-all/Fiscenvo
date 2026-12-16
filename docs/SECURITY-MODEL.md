@@ -748,7 +748,8 @@ in by the host, not trusted:
 - **Writes run to their end.** A request that changes something (any method but GET and HEAD) runs in a task of its
   own (`auth::require_session`): a client that disconnects, a closed tab or a proxy's timeout (Cloudflare's 100 s) only
   loses the answer, never stops a write between its steps (a bank line saved as matched before its payment is
-  recorded, a payment batch sent before it is settled). A handler that panics answers `500`. Leases are released on
+  recorded, a payment batch sent before it is settled). A handler that panics, a read included, answers the generic
+  `500 internal` (the router's panic layer); what it said goes to the log only. Leases are released on
   every path; dropping one outside a runtime leaves it to expire.
 - **Upstream errors** from AI, Stripe, the ASP or the integrator return `424` with the provider's message
   (for example "credit balance is too low"), not `502`, which reverse proxies such as Cloudflare replace
