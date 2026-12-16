@@ -69,7 +69,11 @@ pub fn public_routes() -> Router<AppState> {
 /// what the customer owes.
 #[derive(Serialize, Debug, PartialEq, Clone)]
 pub struct Entry {
+    /// The day the account counts it on: the receivable's booking day for a document (`ledger::booked_on`).
     pub date: String,
+    /// A document's own date when that is another day (supplied before it was issued): what the line shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc_date: Option<String>,
     /// "invoice", "credit_note", "payment" (received), "refund" (credit or an overpayment paid back), "write_off"
     /// (a bad debt the company no longer asks for, docs/TAX-FILING.md "Bad debt relief") or "retention" (withheld
     /// upfront, −, and released, +: docs/SALES-ORDERS.md "Retention"). A supplier's account
@@ -95,16 +99,21 @@ pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
         let total = s.doc.totals().tax_inclusive;
         let entry = |date: &str, kind, amount| Entry {
             date: date.to_string(),
+            doc_date: None,
             kind,
             number: number.clone(),
             currency: i.currency.clone(),
             amount,
             doc: s.id,
         };
-        // On the day 1100 books it, its date of supply (`ledger::booked_on`): the statement and its open items agree
-        // with the receivables account.
+        // Counted on the day 1100 books it, its date of supply (`ledger::booked_on`): the statement and its open items
+        // agree with the receivables account. Shown under its own date, the one the customer has on it.
         let booked = crate::ledger::booked_on(s).map_or_else(|| i.issue_date.clone(), |d| d.to_string());
-        out.push(if cn { entry(&booked, "credit_note", -total) } else { entry(&booked, "invoice", total) });
+        let document = |kind, amount| Entry {
+            doc_date: (booked != i.issue_date).then(|| i.issue_date.clone()),
+            ..entry(&booked, kind, amount)
+        };
+        out.push(if cn { document("credit_note", -total) } else { document("invoice", total) });
         for p in s.doc.payments.iter().filter(|p| p.applied_with.is_none()) {
             // A cheque of the register (B085): received, or returned unpaid (owed again).
             let kind = match (p.cheque.is_some(), p.amount < Decimal::ZERO) {
@@ -126,7 +135,7 @@ pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
         // Retention withheld upfront (B151): billed, asked for once released (as 1100 books it).
         let withheld = s.doc.retention_unreleased(&s.doc.totals(), time::Date::MIN); // before any release
         if !withheld.is_zero() {
-            out.push(entry(&booked, "retention", -withheld));
+            out.push(document("retention", -withheld));
             for e in s.doc.retention_events.iter().filter(|e| e.kind == "release") {
                 out.push(entry(&e.date, "retention", e.amount));
             }

@@ -163,7 +163,7 @@
 									<tr>
 										<td>
 											<a href={docHref(l.kind, l.doc_id)}>{tc('rcv.kind', l.kind)} <span class="mono">{l.number}</span></a>
-											<span class="small muted when">{date(l.date)}</span>
+											<span class="small muted when">{date(l.doc_date ?? l.date)}{#if l.doc_date} · <bdi>{t('rcv.supplied_on', { date: date(l.date) })}</bdi>{/if}</span>
 										</td>
 										<td class="num" class:neg={signed(l.amount)}>{fig(l.amount)}</td>
 										<td class="num">{fig(l.balance)}</td>

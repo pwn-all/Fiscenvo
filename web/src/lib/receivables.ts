@@ -1,7 +1,7 @@
 // Receivables follow-up (docs/STATEMENTS.md): statements, ageing, credit control, payment reminders and WhatsApp links.
 // Types of the API's answers and the pure helpers the pages share.
 
-export type StatementLine = { date: string; kind: string; number: string; doc_id: string; amount: string; balance: string };
+export type StatementLine = { date: string; doc_date?: string; kind: string; number: string; doc_id: string; amount: string; balance: string };
 export type OpenItem = {
 	doc_id: string;
 	party_id: string | null;
