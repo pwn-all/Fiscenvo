@@ -915,11 +915,12 @@ test('offline queue: sealed at rest, sent in order, stops on the network or a re
 		},
 		numberOf, (e) => e === net, () => 'refused'
 	);
-	assert.deepEqual([r, sent], [{ sent: 1, failed: false }, [9]]);
+	assert.deepEqual([r, sent], [{ sent: 1, failed: null }, [9]]);
 	r = await till.sync<{ n: number }, unknown>(async () => { throw new Error('closed'); }, numberOf, (e) => e === net, () => 'refused');
-	assert.deepEqual(r, { sent: 0, failed: true });
+	const failed = (await till.pending())[0]!;
+	assert.deepEqual(r, { sent: 0, failed: { seq: 10, ticket: failed.ticket } });
 	assert.deepEqual((await till.pending()).map((q) => q.seq), [10, 11], 'a refusal keeps the rest for the manager');
-	await till.drop(10, 'POS-1-0010', 'dropped');
+	await till.drop(failed, 'POS-1-0010', 'dropped');
 	const log = await till.history();
 	assert.ok(log.some((l) => l.status === 'synced' && l.message === 'price'));
 	assert.ok(log.some((l) => l.status === 'failed' && l.message === 'refused'));
@@ -933,19 +934,21 @@ test('online reservations precede offline printing and only the latest refusal c
 	const b = await Till.open(store, 'online');
 	const sale = async (seq: number) => ({ entry: { seq, body: { seq }, receipt: {} }, number: `N${seq}` });
 	const pending = await a.enqueue(7, sale, true);
-	assert.equal((await b.enqueue(7, sale)).seq, 8, '7 still awaits the server reply');
+	const next = await b.enqueue(7, sale);
+	assert.equal(next.seq, 8, '7 still awaits the server reply');
 	assert.equal((await b.sync(async () => ({ number: 'N7' }), () => '', () => false, String)).sent, 0);
 	assert.equal(await a.settle(pending, 'refused'), false, '8 already printed, so 7 needs a void');
 	assert.equal((await b.pending())[0]?.refused, true);
-	await b.drop(7, 'N7', 'voided');
-	await b.drop(8, 'N8', 'sent');
+	await b.drop(pending, 'N7', 'voided');
+	await b.drop(next, 'N8', 'sent');
 	const last = await a.enqueue(7, sale, true);
 	assert.equal(last.seq, 9);
 	assert.equal(await a.settle(last, 'refused'), true);
 	const now = await b.enqueue(7, sale);
 	assert.equal(now.seq, 9);
 	assert.equal(await a.settle(last, 'refused'), false, 'a stale refusal cannot cancel the replacement');
-	assert.equal((await a.pending()).length, 1);
+	await a.drop(last, 'N9', 'earlier attempt');
+	assert.equal((await a.pending())[0]?.ticket, now.ticket, 'dropping the earlier failure must keep the new sale');
 });
 
 test('offline numbers: taken with their sale in one write, by one tab, never replaced, reused or lost', async () => {
@@ -961,12 +964,13 @@ test('offline numbers: taken with their sale in one write, by one tab, never rep
 	// A write that aborts (a full disk) takes no number: the next sale gets it, nothing is skipped.
 	store.abortNext();
 	await assert.rejects(tabA.enqueue(4, sale('a')));
-	assert.equal((await tabA.enqueue(4, sale('a'))).seq, 11);
-	await tabA.drop(11, 'N11', 'dropped');
+	const last = await tabA.enqueue(4, sale('a'));
+	assert.equal(last.seq, 11);
+	await tabA.drop(last, 'N11', 'dropped');
 	assert.equal((await tabB.enqueue(4, sale('b'))).seq, 12, 'a dropped number is not taken again');
 	// Closing: refused while sales wait, in any tab; while one tab closes, no tab queues.
 	assert.equal(await tabA.beginClose(), false);
-	for (const q of await tabA.pending()) await tabA.drop(q.seq, `N${q.seq}`, 'sent');
+	for (const q of await tabA.pending()) await tabA.drop(q, `N${q.seq}`, 'sent');
 	assert.equal(await tabA.beginClose(), true);
 	await assert.rejects(tabB.enqueue(4, sale('b')), /closing/);
 	await tabA.endClose();
@@ -988,6 +992,30 @@ test('offline: a register closed in one tab takes no sale from a stale tab, then
 	await assert.rejects((await Till.open(store, 's4')).enqueue(1, sale), /closing/, 'nor a tab opened afterwards');
 	assert.equal(await store.get('meta', 'closing:s4'), 'closed', 'kept for good, not a lapsing time');
 	assert.deepEqual(await tabB.pending(), []);
+});
+
+test('offline sales stay blocked when a close may already have succeeded', async () => {
+	const store = { ...memoryStore(), durable: true };
+	const [tabA, tabB] = [await Till.open(store, 'lost'), await Till.open(store, 'lost')];
+	const sale = (seq: number) => Promise.resolve({ entry: { seq, body: {}, receipt: {} }, number: `N${seq}` });
+	assert.equal(await tabA.beginClose(), true);
+	await tabA.endClose(false); // reply lost
+	await assert.rejects(tabB.enqueue(1, sale), /closing/);
+	assert.equal(await tabB.beginClose(), true, 'the cashier can retry the close immediately');
+	await tabB.markClosed();
+	await tabA.endClose();
+	await assert.rejects(tabB.enqueue(1, sale), /closing/);
+});
+
+test('a timed-out close permits only another close until the register state is known', async () => {
+	const store = { ...memoryStore(), durable: true };
+	const tab = await Till.open(store, 'slow');
+	const sale = (seq: number) => Promise.resolve({ entry: { seq, body: {}, receipt: {} }, number: `N${seq}` });
+	await store.put('meta', 'closing:slow', Date.now() - 150_000);
+	await assert.rejects(tab.enqueue(1, sale), /closing/);
+	assert.equal(await tab.beginClose(), true);
+	await tab.markClosed();
+	await assert.rejects(tab.enqueue(1, sale), /closing/);
 });
 
 test('offline receipts require a durable store', async () => {

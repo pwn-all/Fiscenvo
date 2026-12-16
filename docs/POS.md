@@ -255,9 +255,13 @@ must receive a server receipt before showing a completed sale.
   period was filed, …) stops the queue, since later numbers depend on it; it is shown in the sync log and an
   accountant, admin or owner may drop it (it stays in the log). Dropping first voids its number on the
   server (`POST /pos/sessions/:id/void`, the register's next number only, listed in the Z report), so the
-  sales numbered after it still go through. The register cannot close while sales wait in any tab: closing
+  sales numbered after it still go through. The drop applies only to the refused sale the manager saw.
+  A different sale that later took the same unprinted number stays queued.
+  The register cannot close while sales wait in any tab: closing
   checks the device's queue and marks the register closing in the same transaction, and no tab queues a
-  sale while that mark stands (it lapses after two minutes, for a tab that closed mid-way). Once the server
+  sale until the close is refused. If the reply is lost, retry the close online. After a tab disappears
+  during closing, another tab can retry the close after two minutes. Neither a lost reply nor a
+  timeout reopens the register for sales. Once the server
   has closed the register the mark becomes permanent (it survives the shredding of the session's records), so
   a stale close attempt cannot clear it. A tab still open on the register, or opened later, queues and
   prints nothing more for it.

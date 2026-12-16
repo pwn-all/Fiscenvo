@@ -17,6 +17,8 @@ type Settlement = {
 	outcome: 'issued' | 'refused' | 'waiting';
 };
 
+type CloseMark = 'closed' | 'uncertain' | number | { id: string; at: number; retry: boolean };
+
 export type Store = {
 	readonly durable: boolean;
 	get<T>(store: string, key: string): Promise<T | undefined>;
@@ -27,21 +29,25 @@ export type Store = {
 	keys(store: string): Promise<string[]>;
 	/**
 	 * In one transaction: takes number `seq` of the counter `meta[counter]` (only if the counter is below it) and
-	 * adds the queue record under `key` (never replacing one), unless `meta[closing]` holds a time within the
-	 * last two minutes (`'closing'`). `'taken'`: another tab took the number first; nothing was written.
+	 * adds the queue record under `key` (never replacing one), unless the register is closing or closed
+	 * (`'closing'`). `'taken'`: another tab took the number first; nothing was written.
 	 */
 	claim(c: { counter: string; closing: string; seq: number; key: string; value: unknown }): Promise<'ok' | 'taken' | 'closing'>;
 	/** Only the owner of the reservation can release an unprinted number, and only if it is still last. */
 	settle(c: Settlement): Promise<boolean>;
 	/** In one transaction: marks `meta[flag]` with the time when no queue key starts with `prefix` (`false` otherwise). */
-	closing(flag: string, prefix: string): Promise<boolean>;
+	closing(flag: string, prefix: string, id: string): Promise<boolean>;
 };
 
 const STORES = ['meta', 'cache', 'queue', 'log'];
-/** A register closing in another tab blocks new offline sales; a mark older than this was left by a closed tab. */
-const CLOSING_MS = 120_000;
-/** The mark of a register closing (a time) or closed (`'closed'`, kept for good: a stale tab queues nothing). */
-const closingNow = (mark: unknown) => mark === 'closed' || (typeof mark === 'number' && Date.now() - mark < CLOSING_MS);
+// A crashed tab may have sent the close before disappearing. After two minutes another
+// tab may finish closing, but no receipt can be issued against an uncertain register.
+function startClose(mark: CloseMark | undefined, id: string) {
+	if (mark === 'closed') return;
+	const at = typeof mark === 'number' ? mark : typeof mark === 'object' ? mark.at : 0;
+	if (at && Date.now() - at < 120_000) return;
+	return { id, at: Date.now(), retry: !!mark };
+}
 
 /**
  * The browser's IndexedDB (database `fiscenvo-pos`). Every call is one transaction and settles only when the
@@ -93,7 +99,7 @@ export function idbStore(): Store {
 				last.onsuccess = () => {
 					const mark = meta.get(c.closing);
 					mark.onsuccess = () => {
-						if (closingNow(mark.result)) return void (out = 'closing');
+						if (mark.result) return void (out = 'closing');
 						if (((last.result as number | undefined) ?? 0) >= c.seq) return; // taken by another tab
 						meta.put(c.seq, c.counter);
 						t.objectStore('queue').add(c.value, c.key); // a key already there aborts it all
@@ -119,7 +125,7 @@ export function idbStore(): Store {
 				};
 				return () => done;
 			}),
-		closing: (flag, prefix) =>
+		closing: (flag, prefix, id) =>
 			run(['meta', 'queue'], 'readwrite', (t) => {
 				let out = false;
 				const keys = t.objectStore('queue').getAllKeys();
@@ -128,8 +134,9 @@ export function idbStore(): Store {
 					const meta = t.objectStore('meta');
 					const current = meta.get(flag);
 					current.onsuccess = () => {
-						if (closingNow(current.result)) return;
-						meta.put(Date.now(), flag);
+						const mark = startClose(current.result, id);
+						if (!mark) return;
+						meta.put(mark, flag);
 						out = true;
 					};
 				};
@@ -172,7 +179,7 @@ export function memoryStore(): Store & { abortNext(): void } {
 		keys: async (s) => [...data.keys()].filter((x) => x.startsWith(`${s}\u0000`)).map((x) => x.slice(s.length + 1)),
 		claim: (c) =>
 			write(() => {
-				if (closingNow(data.get(k('meta', c.closing)))) return 'closing' as const;
+				if (data.get(k('meta', c.closing))) return 'closing' as const;
 				if (((data.get(k('meta', c.counter)) as number | undefined) ?? 0) >= c.seq) return 'taken' as const;
 				if (data.has(k('queue', c.key))) throw new DOMException('Key already exists', 'ConstraintError');
 				data.set(k('meta', c.counter), c.seq);
@@ -188,11 +195,12 @@ export function memoryStore(): Store & { abortNext(): void } {
 				return settleRecord(c, value, data.get(counter), (v) => data.set(key, v),
 					() => data.delete(key), (n) => data.set(counter, n));
 			}),
-		closing: (flag, prefix) =>
+		closing: (flag, prefix, id) =>
 			write(() => {
 				if ([...data.keys()].some((x) => x.startsWith(`queue\u0000${prefix}`))) return false;
-				if (closingNow(data.get(k('meta', flag)))) return false;
-				data.set(k('meta', flag), Date.now());
+				const mark = startClose(data.get(k('meta', flag)) as CloseMark | undefined, id);
+				if (!mark) return false;
+				data.set(k('meta', flag), mark);
 				return true;
 			})
 	};
@@ -254,6 +262,7 @@ function settleRecord(c: Settlement, value: QueuedRecord, last: unknown,
 export type Queued<B = unknown, R = unknown> = {
 	seq: number; body: B; receipt: R; ticket?: string; sendingUntil?: number; refused?: boolean;
 };
+export type Reservation = Pick<Queued, 'seq' | 'ticket'>;
 export type LogEntry = { at: string; number: string; status: 'queued' | 'synced' | 'failed'; message?: string };
 
 const pad = (n: number) => String(n).padStart(6, '0');
@@ -314,15 +323,24 @@ export class Till {
 		}
 	}
 
-	settle(q: Queued, outcome: Settlement['outcome']) {
+	settle(q: Reservation, outcome: Settlement['outcome']) {
 		return this.store.settle({
 			key: this.label('queue', pad(q.seq)), counter: `seq:${this.session}`, seq: q.seq, ticket: q.ticket, outcome
 		});
 	}
 
-	/** Marks the register closing, so no tab queues a sale meanwhile: `false` while sales wait to be sent. */
-	beginClose(): Promise<boolean> {
-		return this.store.closing(`closing:${this.session}`, this.label('queue', ''));
+	private closeAttempt?: string;
+
+	async closing() {
+		return !!(await this.store.get<CloseMark>('meta', `closing:${this.session}`));
+	}
+
+	/** Marks the register closing in the same transaction that checks the queue. */
+	async beginClose(): Promise<boolean> {
+		const id = crypto.randomUUID();
+		if (!await this.store.closing(`closing:${this.session}`, this.label('queue', ''), id)) return false;
+		this.closeAttempt = id;
+		return true;
 	}
 
 	/** The register is closed on the server: no tab, however stale, queues a sale for it again. */
@@ -330,9 +348,12 @@ export class Till {
 		await this.store.put('meta', `closing:${this.session}`, 'closed');
 	}
 
-	/** The close did not happen: offline sales may be queued again. */
-	async endClose() {
-		await this.store.update<number | 'closed'>('meta', `closing:${this.session}`, (mark) => mark === 'closed' ? mark : 0);
+	/** Only a definite refusal of the original attempt permits another sale. */
+	async endClose(refused = true) {
+		await this.store.update<CloseMark>('meta', `closing:${this.session}`, (mark) => {
+			if (typeof mark !== 'object' || mark.id !== this.closeAttempt) return mark ?? 0;
+			return refused && !mark.retry ? 0 : 'uncertain';
+		});
 	}
 
 	/** Sales waiting, in the register's order. */
@@ -377,10 +398,10 @@ export class Till {
 		numberOf: (q: Queued<B, R>) => string,
 		isNetwork: (e: unknown) => boolean,
 		describe: (e: unknown) => string
-	): Promise<{ sent: number; failed: boolean }> {
+	): Promise<{ sent: number; failed: Reservation | null }> {
 		let sent = 0;
 		for (const q of await this.pending<B, R>()) {
-			if (q.refused) return { sent, failed: true };
+			if (q.refused) return { sent, failed: { seq: q.seq, ticket: q.ticket } };
 			if (q.sendingUntil && q.sendingUntil > Date.now()) break;
 			try {
 				const r = await send(q.body);
@@ -389,17 +410,18 @@ export class Till {
 				await this.log({ at: new Date().toISOString(), number: r.number, status: 'synced', message });
 				sent++;
 			} catch (e) {
-				if (isNetwork(e)) return { sent, failed: false };
+				if (isNetwork(e)) return { sent, failed: null };
 				await this.log({ at: new Date().toISOString(), number: numberOf(q), status: 'failed', message: describe(e) });
-				return { sent, failed: true };
+				return { sent, failed: { seq: q.seq, ticket: q.ticket } };
 			}
 		}
-		return { sent, failed: false };
+		return { sent, failed: null };
 	}
 
 	/** Drops one waiting sale (a manager's decision after a refusal); it stays in the log. */
-	async drop(seq: number, number: string, reason: string) {
-		await this.store.del('queue', this.label('queue', pad(seq)));
+	async drop(q: Reservation, number: string, reason: string) {
+		// A different tab may have resolved the failure and reused its unprinted number.
+		if (!await this.settle(q, 'issued')) return;
 		await this.log({ at: new Date().toISOString(), number, status: 'failed', message: reason });
 	}
 

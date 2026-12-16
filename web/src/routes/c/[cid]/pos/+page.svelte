@@ -15,7 +15,7 @@
 		type CartLine, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
 		type Tender, type Terminal, type TerminalOp, type TerminalTx
 	} from '#lib/pos.ts';
-	import { deviceId, idbStore, memoryStore, Till, type LogEntry, type Queued } from '#lib/offline.ts';
+	import { deviceId, idbStore, memoryStore, Till, type LogEntry, type Queued, type Reservation } from '#lib/offline.ts';
 	import { kickDrawer, loadPrinter, printReceipt as printDirect } from '#lib/printer.ts';
 	import type { CompanyProfile, Line } from '#lib/types.ts';
 	import type { LotLine } from '#lib/items.ts';
@@ -44,7 +44,7 @@
 	let syncing = $state(false);
 	let logOpen = $state(false);
 	let log = $state<LogEntry[]>([]);
-	let syncFailed = $state(false);
+	let syncFailed = $state<Reservation | null>(null);
 	const isNetwork = (e: unknown) => e instanceof ApiError && e.status === 0;
 	// Only a 4xx with the server's own error code says nothing was recorded; a 5xx or a gateway's error may come
 	// after the sale was issued, so its retry ids are kept and the retry replays it.
@@ -134,9 +134,16 @@
 		logOpen = true;
 	}
 	async function dropFirst() {
-		const first = (await till?.pending<SaleBody, Receipt>())?.[0];
+		const target = till;
+		const failed = syncFailed;
 		const sid = session?.id ?? localStorage.getItem(lastSession(cid));
-		if (!first || !till || !sid) return;
+		if (!failed || !target || !sid) return;
+		const first = (await target.pending<SaleBody, Receipt>())[0];
+		if (!first || first.seq !== failed.seq || first.ticket !== failed.ticket) {
+			syncFailed = null;
+			queued = (await target.pending()).length;
+			return showLog();
+		}
 		// The server gives the number up first, so the sales numbered after it can still be recorded; a number
 		// already used there, or a closed session, has nothing left to give up.
 		try {
@@ -144,9 +151,9 @@
 		} catch (e) {
 			if (!(e instanceof ApiError && ['number_taken', 'session_closed'].includes(e.error))) return void toastError(e);
 		}
-		await till.drop(first.seq, first.receipt.document.number ?? '', t('pos.sync_dropped'));
-		queued = (await till.pending()).length;
-		syncFailed = false;
+		await target.drop(first, first.receipt.document.number ?? '', t('pos.sync_dropped'));
+		queued = (await target.pending()).length;
+		syncFailed = null;
 		showLog();
 	}
 
@@ -484,6 +491,10 @@
 		terminalTx = null;
 		saleId ??= crypto.randomUUID();
 		try {
+			if (await till?.closing()) {
+				busy = false;
+				return void (payError = t('pos.retry_close'));
+			}
 			if (till) queued = (await till.pending()).length; // another tab may have queued meanwhile
 		} catch {
 			busy = false;
@@ -601,7 +612,7 @@
 					recording = null;
 					if (!released) {
 						queued = (await till.pending()).length;
-						syncFailed = queued > 0;
+						syncFailed = queued ? { seq: entry.seq, ticket: entry.ticket } : null;
 						await till.log({ at: new Date().toISOString(), number: entry.receipt.document.number ?? '', status: 'failed', message: payError });
 					}
 					if (e instanceof ApiError && ['quote_changed', 'number_taken', 'session_closed'].includes(e.error)) {
@@ -819,9 +830,10 @@
 		busy = true;
 		closeErrors = {};
 		// Sales another tab queued count too: the device's queue decides, and no tab queues one while closing.
-		if (till && !(await till.beginClose().catch(() => false))) {
-			queued = (await till.pending()).length;
-			toast(t('pos.close_queued', { n: queued }), 'err');
+		const closingTill = till;
+		if (closingTill && !(await closingTill.beginClose().catch(() => false))) {
+			queued = await closingTill.pending().then((q) => q.length, () => queued);
+			toast(queued ? t('pos.close_queued', { n: queued }) : t('pos.retry_close'), 'err');
 			busy = false;
 			return;
 		}
@@ -832,8 +844,8 @@
 			overrideReason = '';
 			pos = { ...pos!, session: null };
 			countedForeign = {};
-			await till?.markClosed(); // a tab still open on this session queues nothing more
-			await till?.shred(); // nothing waits any more: the session's records and key go
+			await closingTill?.markClosed(); // a tab still open on this session queues nothing more
+			await closingTill?.shred(); // nothing waits any more: the session's records and key go
 			till = null;
 			localStorage.removeItem(lastSession(cid));
 			localStorage.removeItem(`pos-shell:${cid}`); // nothing left to sell offline
@@ -841,10 +853,16 @@
 			counted = closeNote = '';
 			toast(t('pos.closed'));
 		} catch (err) {
-			if (err instanceof ApiError && err.error === 'session_closed') await till?.markClosed();
-			else await till?.endClose();
+			if (err instanceof ApiError && err.error === 'session_closed') {
+				await closingTill?.markClosed();
+				closeOpen = false;
+				await refresh();
+			} else {
+				await closingTill?.endClose(refused(err));
+			}
 			closeErrors = fieldErrors(err);
-			if (!Object.keys(closeErrors).length) toastError(err);
+			if (!refused(err)) toast(t('pos.retry_close'), 'err');
+			else if (!Object.keys(closeErrors).length) toastError(err);
 		} finally {
 			busy = false;
 		}
