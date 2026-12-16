@@ -167,7 +167,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      return recorded (test `an_earlier_return_worked_out_again_keeps_its_transfer_pricing`), and a Qualifying Free Zone
      Person's 0%/9% tax.
    - Use of the pool is mandatory: oldest first, at most 75% of taxable income before relief.
-   - The pool is lost unless at least 50% of ownership is unchanged or the same business continues.
+   - The pool is lost unless at least 50% of ownership is unchanged or the same business continues, each loss tested
+     from the period it arose in (below).
      Natural persons are not tested, nor a company whose shares are listed on a Recognised Stock Exchange (Art.
      39(3); *Shares listed on a Recognised Stock Exchange* in the CT profile, `listed`): its return asks no continuity
      question, reads no shareholder register (`ct.loss_continuity.listed`) and keeps its losses and R&D credits whoever
@@ -196,6 +197,17 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      disclosure of an earlier period restores stops there (`continuity_failed` in its result; test
      `a_loss_restored_later_does_not_pass_a_return_whose_continuity_failed`). Results kept before it take it from the
      return's answer (`filings::ct_result`), which alone decides when nothing is carried in.
+   - Each loss is tested from the start of the Tax Period it arose in to the end of the one using it (Art. 39(1)(a)):
+     when the return does not answer the question, the shareholder register is read from the start of **every**
+     earlier Tax Period (and of the opening losses' periods), not only of those carried in now. A test that fails from
+     one day fails from every earlier one, so the return records the end of the latest period it fails from
+     (`ct_result.continuity_cut`): the losses that arose then or before are lost (`losses.forfeited`), later ones are
+     used as usual. A loss a disclosure of such a period gives back later stops at that return too, on every path that
+     carries losses through a filed return (`losses_through`, `relieve_again`; tests
+     `each_loss_and_credit_is_tested_from_its_own_period`, `a_loss_given_back_later_is_tested_from_its_own_period`: 30%
+     sold in 2025 and 30% more in 2027, 2027 keeps 2026's loss and loses the 800,000 a 2025 disclosure gives back,
+     whether it comes before 2027 is filed or after). Returns approved before December 2026 did not record it: what they
+     passed on is as they were filed.
 8. **Tax.** 0% on the first AED 375,000 of each Tax Period, never pro-rated (CD116), and 9% above. It is settled in
    the order of CTL Art. 44 (as replaced by Federal Decree-Law 28/2025): the [foreign tax credit](#foreign-tax-credit),
    limited per source of income, then the [R&D tax credit](#rd-tax-credit); the rest is payable (EmaraTax's tax
@@ -390,8 +402,9 @@ foreign tax credit.
   A return approved or filed in between keeps the credit it used, oldest first, and its own claim; what the
   disclosure restored passes through it (`corporate_tax::rd_through`; test `rd_tax_credit_from_projects_to_the_return`:
   2026 corrected after 2027 was approved, the 11,250 restored reaches 2028), unless that return lost what it carried
-  in: ownership continuity failed or a claw-back applied (`ct.rd.carried_lost`: `continuity` or `clawback`, recorded
-  even when nothing was carried in then), so a credit restored since is lost there too, and after a claw-back the
+  in: ownership continuity failed or a claw-back applied (`ct.rd.carried_lost`: `continuity` (the return's answer) or
+  `clawback`, recorded even when nothing was carried in then; for the shareholder register's per-period test see
+  *Ownership* below), so a credit restored since is lost there too, and after a claw-back the
   credit used counts afresh (MD24 Art. 5(1), 16(2); test `rd_through_a_period_that_lost_what_it_carried`). A
   disclosure that takes credit away (more tax of its period uses more of it) while a later filed return used that
   credit lists that return (`rd_overused`: its period and the amount it used beyond what is left; *Later returns used
@@ -415,17 +428,19 @@ foreign tax credit.
 
   A Qualifying Free Zone Person's earlier period not approved yet is worked out again at its own 0%/9% tax, so the
   credits carried from it are what that tax used (test `an_earlier_qfzp_period_worked_out_again_keeps_its_rd_credit`).
-- **Ownership** (MD24 Art. 5): the credits carried in are lost when less than 50% of the ownership stayed with the
-  same persons since the oldest of them arose and the same or a similar business did not continue (check
-  `ct_rd_forfeited_continuity`). The return's continuity answer (the losses question) decides; without one, the
-  shareholder register from the start of the period the oldest credit carried in arose in (with all of them used, the
-  last claim's: the period records that continuity failed, so a credit a disclosure restores later does not pass it;
-  test `a_credit_restored_later_does_not_pass_a_period_whose_register_failed`), and the question shows
-  unticked when the register failed the losses or the credits (`ct.loss_continuity.holds`). An answer that continuity
-  holds while the register shows more than 50% changed hands since the older of the oldest loss and the oldest credit
-  raises `ct_register_ownership_changed`.
-  *Shortcut:* one test for every credit carried in, from the oldest (as for losses). A listed company (Art. 5(2)) is not
-  tested: the CT profile's `listed`.
+- **Ownership** (MD24 Art. 5): a credit carried in is lost when less than 50% of the ownership stayed with the same
+  persons from the start of the period it arose in to the end of the one using it (Art. 5(1)(a)) and the same or a
+  similar business did not continue (Art. 5(1)(b); check `ct_rd_forfeited_continuity`). The return's continuity answer
+  (the losses question) decides for all of them; without one, the shareholder register is read from the start of every
+  earlier Tax Period, as for losses, and the credits that arose in a period ending on or before the recorded
+  `ct_result.continuity_cut` are lost while newer ones pass. A credit a disclosure gives back later meets the same cut
+  in every return it passes, filed before or after that disclosure (`rd_before_use`, `rd_rebase`, `rd_shortfall`; test
+  `a_credit_given_back_later_is_tested_from_its_own_period`: 30% sold in 2026 and 30% more in 2028, 2028 uses 2027's
+  75,000 and never the 54,000 a 2026 disclosure gives back: its own disclosure of +500,000 owes 60,000, not 6,000; test
+  `a_credit_restored_later_does_not_pass_a_period_whose_register_failed`). The question shows unticked when the
+  register sets a cut (`ct.loss_continuity.holds`). An answer that continuity holds while the register sets a cut
+  raises `ct_register_ownership_changed`. A listed company (Art. 5(2)) is not tested: the CT profile's `listed`. A Tax
+  Group follows its Parent's answer (no register).
 - **Claw-back** (MD24 Art. 16(2)): within five years of the end of the Tax Period of the last claim, a period that
   applies Small Business Relief, in which the company is a Qualifying Free Zone Person when that claim was not made as
   one, or in which it is no longer a Taxable Person (an Exempt Person) shows every credit used so far to repay
@@ -507,11 +522,14 @@ lost (CTGTXR1 17.3.4; `ct_loss_transfer_unused`). Example (test `losses_transfer
 shows schedule 17.3 as corrected (the transfers in order, up to what is left) and lists each receiver whose transfer
 shrank (`transfers_reduced`: `{ company, name, trn, filed, corrected }`; test
 `a_disclosure_that_shrinks_a_transferred_loss_reduces_the_transfer`), and is submitted though no tax changes. The
-receiver used more than it was given and corrects its own return: its disclosure takes the reduction off what it
-received (a row `losses_received`, the reduction as a negative amount; never more than it received), its relief is
-worked out again from the rest and schedule 17.2 shows the transfers received as corrected (test
+receiver used more than it was given and corrects its own return: its disclosure takes the reduction off the transfer
+of the company that corrected (a row `losses_received` naming that transferor, `company`, the reduction as a negative
+amount; at most what is left of that transfer after earlier disclosures, else `422 rows.N.amount: out_of_range`, checked
+again on submission; a company that transferred nothing to it `422 rows.N.company: invalid`), its relief is worked out again from the rest
+and schedule 17.2 shows each transfer received as corrected, whatever order they were made in (tests
 `a_shrunk_loss_transfer_is_disclosed_by_both_companies`: 600,000 moved, 300,000 left, the receiver's tax from 2,250
-to 29,250). *Shortcut:* the receiver's return is the other company's: the app does not change it, and while the
+to 29,250; `a_receivers_correction_reduces_the_transfer_it_names`: 300,000 from A, then 300,000 from B, A's reduced by
+200,000 leaves A 100,000 and B 300,000). *Shortcut:* the receiver's return is the other company's: the app does not change it, and while the
 transferor's return stays filed the transfer recorded in a receiver's open return is not changed either.
 
 ## Exempt Persons
@@ -545,7 +563,10 @@ voluntary disclosure works it out, 9% on what it moves above the zero-rate band,
 it had left, which absorb the extra tax first (the R&D credits that reach it now when a disclosure of an earlier
 return changed them, test `an_error_of_a_return_a_disclosure_left_less_credit_costs_its_tax`: 18,000, not nil), plus
 the R&D credit later filed returns used that it would no longer
-leave them (their tax rises by as much; test `rd_tax_credit_from_projects_to_the_return`) (nothing under Small Business
+leave them (their tax rises by as much; test `rd_tax_credit_from_projects_to_the_return`), counting only what they
+lack because of the error: what an earlier disclosure already left them short of stays that disclosure's matter (test
+`an_error_is_charged_only_the_rd_shortfall_it_adds`: 2028 already 15,000 short, an error of 10,000 in 2027 costs
+nothing, one of 500,000 costs 11,250) (nothing under Small Business
 Relief; 9% of the whole increase when that period was not filed here). Above AED 10,000 of impact for one period the check `ct_correction_needs_voluntary_disclosure` blocks approval: a [voluntary
 disclosure](TAX-FILING.md#voluntary-disclosures) corrects it. A 2025 period taxed on 1,000,000: +100,000 has an
 impact of 9,000 (this return), +120,000 of 10,800 (a disclosure). Losses carried forward are not applied again to
@@ -630,7 +651,8 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    `filed_group_returns_keep_their_members_and_must_use_pre_grouping_losses`). Each member's line of a filed return
    names its member (`company`), so the consolidation group's companies listed in another order or one removed later
    leave the lines with theirs (lines filed before they named it are taken by position). A disclosure row is for a
-   member the return was filed with. A member removed later keeps its pre-grouping balance through the returns filed
+   member the return was filed with: the screen offers the members of that period's report, one removed since
+   included (named from the user's companies when the group no longer names it). A member removed later keeps its pre-grouping balance through the returns filed
    with it, so a disclosure giving it back losses reaches them (test
    `a_removed_subsidiary_keeps_its_pre_grouping_losses_in_the_filed_returns`); a member that joined after a filed
    return starts from what was declared for it. The Tax Group, and its consolidation group, is not removed while it has

@@ -1108,7 +1108,8 @@ export type TaxAccount = {
 };
 
 /** A voluntary disclosure (B095). */
-export type DisclosureRow = { box: string; amount: string; vat: string; note: string };
+/** `company`: a Corporate Tax `losses_received` row's transferor (its line of return schedule 17.2). */
+export type DisclosureRow = { box: string; amount: string; vat: string; note: string; company?: string };
 export type Disclosure = {
 	id: string;
 	kind: TaxKind;

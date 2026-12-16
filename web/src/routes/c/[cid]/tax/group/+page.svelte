@@ -28,6 +28,8 @@
 	// Returns marked filed: the group's dates keep covering them, and it is not removed while there are any.
 	const filed = $derived(group?.tax_group?.filed ?? []);
 	const companyName = (id: string) => app.me?.companies.find((c) => c.id === id)?.name ?? id;
+	// A member that has left the group since keeps its line in a filed return, without the group's name for it.
+	const memberName = (m: { company: string; name: string | null }) => m.name ?? companyName(m.company);
 
 	async function loadGroups() {
 		try {
@@ -423,7 +425,7 @@
 									{#each report.members as m (m.company)}
 										<tr>
 											<td>
-												<span class="strong">{m.name}</span>
+												<span class="strong">{memberName(m)}</span>
 												{#if m.parent}<span class="badge accent">{t('tg.parent_badge')}</span>{:else if m.ownership}<span class="small muted">{m.ownership}%</span>{/if}
 											</td>
 											<td class="num">{money(m.accounting_income)}</td>
@@ -553,7 +555,7 @@
 			{#each vd.rows as r, i (i)}
 				<div class="stack tight vd-row">
 					<div class="grid c2">
-						<Field id="tgvd-co-{i}" label={t('tg.member')} bind:value={r.company} options={(group?.companies ?? []).map((c) => ({ value: c, label: companyName(c) }))} error={vdErrs[`rows.${i}.company`]} />
+						<Field id="tgvd-co-{i}" label={t('tg.member')} bind:value={r.company} options={(report?.members ?? []).map((m) => ({ value: m.company, label: memberName(m) }))} error={vdErrs[`rows.${i}.company`]} />
 						<Field id="tgvd-amount-{i}" label={t('tg.vd_amount')} bind:value={r.amount} inputmode="decimal" dir="ltr" error={vdErrs[`rows.${i}.amount`]} />
 					</div>
 					<Field id="tgvd-note-{i}" label={t('vd.note')} bind:value={r.note} optional maxlength={300} error={vdErrs[`rows.${i}.note`]} />

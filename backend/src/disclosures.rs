@@ -51,8 +51,8 @@ const LIMIT: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
 /// VAT boxes a disclosure corrects (the totals 8, 11-14 follow from them).
 const VAT_BOXES: [&str; 15] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "2", "3", "4", "5", "6", "7", "9", "10"];
 const EXCISE_BOXES: [&str; 6] = ["1", "2", "3", "4", "5", "7"];
-/// A Corporate Tax disclosure corrects taxable income before losses, and a receiver the Tax Losses it received (Art. 38):
-/// less when the transferor's own disclosure left it less to give (`transfers_reduced`).
+/// A Corporate Tax disclosure corrects taxable income before losses, and a receiver the Tax Losses it received from one
+/// transferor (Art. 38): less when that transferor's own disclosure left it less to give (`transfers_reduced`).
 const CT_BOXES: [&str; 2] = ["taxable_income", "losses_received"];
 
 /// One box corrected: what it adds to the box's amount (VAT: net; Excise: value; CT: taxable income) and its tax.
@@ -64,6 +64,9 @@ pub struct Row {
     pub amount: Decimal,
     pub vat: Decimal,
     pub note: String,
+    /// `losses_received`: the transferor whose transfer it reduces (its line of return schedule 17.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub company: Option<Uuid>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -295,8 +298,13 @@ pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: 
             out["payable"] = json!(round2(payable));
         }
         _ => {
-            let total = |b: &str| rows.iter().filter(|r| r.box_id == b).map(|r| r.amount).sum::<Decimal>();
-            out = ct_corrected(figures, (total("taxable_income"), total("losses_received")), end, carried, None);
+            let income = rows.iter().filter(|r| r.box_id == "taxable_income").map(|r| r.amount).sum::<Decimal>();
+            let received: Vec<(Uuid, Decimal)> = rows
+                .iter()
+                .filter(|r| r.box_id == "losses_received")
+                .filter_map(|r| Some((r.company?, r.amount)))
+                .collect();
+            out = ct_corrected(figures, (income, &received), end, carried, None);
         }
     }
     out
@@ -306,13 +314,14 @@ pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: 
 pub(crate) type Carried = (Vec<LossBlock>, crate::corporate_tax::RdCarry);
 
 /// A Corporate Tax return's `figures` with taxable income before losses changed by `delta` and the Tax Losses received
-/// by `received` (Art. 38, never below none), and the loss relief worked out again (`corporate_tax::relieve_again`) from
+/// from each transferor by its `received` amount (Art. 38; its schedule 17.2 line, never below none), and the loss
+/// relief worked out again (`corporate_tax::relieve_again`) from
 /// the losses it brought in (`carried`: what a disclosure of an earlier period left it; `None`: its own) and, for a Tax
 /// Group, its members' pre-grouping losses usable (`None`: as filed); the tax by `corporate_tax::tax_impact` from the
 /// filed result, less the credits, the R&D credits used again from what reaches it (`corporate_tax::rd_rebase`).
 pub(crate) fn ct_corrected(
     figures: &Value,
-    (delta, received): (Decimal, Decimal),
+    (delta, received): (Decimal, &[(Uuid, Decimal)]),
     end: Date,
     carried: Option<Carried>,
     pre_grouping: Option<Decimal>,
@@ -338,8 +347,19 @@ pub(crate) fn ct_corrected(
     let (pool, rd) = carried.unzip();
     let pool = pool.unwrap_or_else(|| ct::brought_in(&filed, end));
     let pre = pre_grouping.unwrap_or(filed.pre_grouping_used);
-    // `relieve_again` applies what was received in all, used or beyond the cap: a change of it goes with the unused part.
-    let now = ct::Result { losses_received_unused: filed.losses_received_unused + received, ..filed.clone() };
+    // Each transfer received less what the rows take off it (`checked` keeps them within it); what was received in all
+    // is their sum, which `relieve_again` applies, used or beyond the cap: a change of it goes with the unused part.
+    let mut lines: Vec<Value> = figures["loss_transfers"]["lines"].as_array().cloned().unwrap_or_default();
+    let mut taken = Decimal::ZERO;
+    for l in lines.iter_mut().filter(|l| l["direction"] == "in") {
+        let from = l["company"].as_str().and_then(|c| c.parse::<Uuid>().ok());
+        let less: Decimal = received.iter().filter(|(c, _)| Some(*c) == from).map(|(_, a)| *a).sum();
+        let was = num(&l["amount"]);
+        let now = round2((was + less).max(Decimal::ZERO));
+        taken += was - now;
+        l["amount"] = json!(now);
+    }
+    let now = ct::Result { losses_received_unused: filed.losses_received_unused - taken, ..filed.clone() };
     let mut r = ct::relieve_again(&now, income - filed.taxable_income, end, pool, pre);
     let impact = ct::tax_impact(&filed, r.taxable_income - filed.taxable_income);
     r.tax = round2((r.tax + impact).max(Decimal::ZERO));
@@ -350,18 +370,18 @@ pub(crate) fn ct_corrected(
     ct::resettle(&mut r, sources);
     shown(&mut out, &r);
     // Return schedules 17.2-17.3 as corrected: the transfers made, in order, up to what the period has to give now (Art.
-    // 38(2)(c)), a receiver whose transfer shrinks correcting what it received in its own disclosure (`transfers_reduced`;
-    // `losses_received`), the transfers received up to what it has now.
+    // 38(2)(c)), a receiver whose transfer shrinks correcting what it received from that transferor in its own
+    // disclosure (`transfers_reduced`; `losses_received`), the transfers received as reduced above.
     // shortcut: the receiver's returns are another company's (its own key): named, not changed; the receiver enters the
     // reduction itself.
     if let Some(t) = out.get_mut("loss_transfers").and_then(Value::as_object_mut) {
-        let (mut given, mut got) = (r.losses_transferred, r.losses_received + r.losses_received_unused);
-        for l in t.get_mut("lines").and_then(Value::as_array_mut).into_iter().flatten() {
-            let left = if l["direction"] == "out" { &mut given } else { &mut got };
-            let amount = num(&l["amount"]).min(*left);
-            *left -= amount;
+        let mut given = r.losses_transferred;
+        for l in lines.iter_mut().filter(|l| l["direction"] == "out") {
+            let amount = num(&l["amount"]).min(given);
+            given -= amount;
             l["amount"] = json!(amount);
         }
+        t.insert("lines".into(), json!(lines));
         t.insert("transferred".into(), json!(r.losses_transferred));
         t.insert("received_used".into(), json!(r.losses_received));
         t.insert("received_unused".into(), json!(r.losses_received_unused));
@@ -777,8 +797,14 @@ struct DisclosureIn {
     revision: Option<String>,
 }
 
-/// Checks a disclosure's fields for a return of `kind`: `(aware_on, data)`.
-async fn checked(st: &AppState, ctx: &CompanyCtx, kind: &str, req: DisclosureIn) -> AppResult<(Date, Data)> {
+/// Checks a disclosure's fields for a return of `kind` standing at `figures` (`base`): `(aware_on, data)`.
+async fn checked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    req: DisclosureIn,
+    figures: &Value,
+) -> AppResult<(Date, Data)> {
     let mut e = Errors::default();
     let aware = v::parse_date(&req.aware_on);
     match aware {
@@ -813,6 +839,7 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, kind: &str, req: DisclosureIn)
         }
         e.text(&field("note"), r.note.trim(), 0, 300);
     }
+    received_checked(&req.rows, figures, &mut e);
     e.text("reason", req.reason.trim(), 1, 2000);
     e.opt_text("notes", &req.notes, 4000);
     let assessment_on = req.assessment_on.as_deref().map(str::trim).filter(|x| !x.is_empty());
@@ -853,6 +880,34 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, kind: &str, req: DisclosureIn)
     Ok((aware.expect("validated"), data))
 }
 
+/// A receiver's `losses_received` rows (Art. 38): each names a transfer received in `figures` (return schedule 17.2) and
+/// takes at most what is left of it, after the rows before it; no other row names a company.
+fn received_checked(rows: &[Row], figures: &Value, e: &mut Errors) {
+    let mut left: BTreeMap<Uuid, Decimal> = BTreeMap::new();
+    for l in figures["loss_transfers"]["lines"].as_array().into_iter().flatten().filter(|l| l["direction"] == "in") {
+        if let Some(c) = l["company"].as_str().and_then(|c| c.parse().ok()) {
+            *left.entry(c).or_default() += num(&l["amount"]);
+        }
+    }
+    for (i, r) in rows.iter().enumerate() {
+        let field = |n: &str| format!("rows.{i}.{n}");
+        match (r.box_id == "losses_received", r.company) {
+            (true, None) => e.add(field("company"), "required"),
+            (true, Some(c)) => match left.get_mut(&c) {
+                None => e.add(field("company"), "invalid"),
+                Some(rest) => {
+                    *rest += r.amount;
+                    if *rest < Decimal::ZERO {
+                        e.add(field("amount"), "out_of_range");
+                    }
+                }
+            },
+            (false, Some(_)) => e.add(field("company"), "invalid"),
+            (false, None) => {}
+        }
+    }
+}
+
 /// A disclosure of a filed return (accountants prepare, owners and admins approve and submit).
 async fn create(
     State(st): State<AppState>,
@@ -862,9 +917,20 @@ async fn create(
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let start = v::parse_date(&start).ok_or_else(AppError::not_found)?;
-    filings::filed_figures(&st, &ctx, &kind, start).await?;
-    let (aware, data) = checked(&st, &ctx, &kind, req).await?;
     let id = Uuid::now_v7();
+    // What it starts from: the return as filed, or its last submitted disclosure (`base`).
+    let draft = Stored {
+        id,
+        kind: kind.clone(),
+        period_start: start,
+        status: "draft".into(),
+        aware_on: filings::today(),
+        submitted_on: None,
+        data: Data::default(),
+        created_at: OffsetDateTime::now_utc(),
+    };
+    let (figures, _, _) = base(&st, &ctx, &draft).await?;
+    let (aware, data) = checked(&st, &ctx, &kind, req, &figures).await?;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
         "INSERT INTO disclosures (id, company_id, kind, period_start, status, aware_on, data, created_by) \
@@ -925,7 +991,8 @@ async fn update(
         return Err(AppError::conflict("submitted", "A submitted disclosure cannot change: prepare another one"));
     }
     unchanged(&ctx, &d, &req.revision, None)?;
-    let (aware, data) = checked(&st, &ctx, &d.kind, req).await?;
+    let (figures, _, _) = base(&st, &ctx, &d).await?;
+    let (aware, data) = checked(&st, &ctx, &d.kind, req, &figures).await?;
     (d.aware_on, d.data, d.status) = (aware, data, "draft".into());
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &mut d).await?;
@@ -1053,6 +1120,10 @@ async fn submit(
         return Err(AppError::conflict("disclosure_order", message));
     }
     let (before, _, end) = base(&st, &ctx, &d).await?;
+    // A disclosure submitted since may have left less of a transfer received than this one takes off.
+    let mut e = Errors::default();
+    received_checked(&d.data.rows, &before, &mut e);
+    e.finish()?;
     let after = corrected(&d.kind, &before, &d.data.rows, end, carried_in(&st, &ctx, &d).await?);
     let difference = round2(num(&after["payable"]) - num(&before["payable"]));
     // Corporate Tax: a tax paid by credits, losses used, created, carried forward or moved to or from another company
@@ -1527,5 +1598,38 @@ mod tests {
             (Some("112500.00"), Some("4500.00")),
             "1,625,000 taxed 112,500, 108,000 of it paid by the credit"
         );
+    }
+
+    /// A receiver corrects the transfer it names (Art. 38; schedule 17.2), never below nothing; under Small Business
+    /// Relief it uses none of what it received (Art. 21(2)), which follows its lines.
+    #[test]
+    fn a_receivers_correction_stays_within_the_transfer_it_names() {
+        let (x, y) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut filed = ct_filed(crate::corporate_tax::Result {
+            taxable_person: true,
+            sbr_eligible: true,
+            sbr_applied: true,
+            income_before_losses: d("100000"),
+            taxable_income: d("0.00"),
+            losses_received_unused: d("80000.00"),
+            zero_rate_band: d("375000.00"),
+            tax_without_sbr: Some(d("0.00")),
+            ..Default::default()
+        });
+        let line = |c: Uuid, amount: &str| json!({ "direction": "in", "company": c, "name": "Falcon", "trn": null, "amount": amount, "ownership": "100.00" });
+        filed["loss_transfers"] = json!({ "lines": [line(x, "50000.00"), line(y, "30000.00")], "received_used": "0",
+                                          "received_unused": "80000.00", "transferred": "0" });
+        let row = |amount: &str| {
+            [Row { box_id: "losses_received".into(), amount: d(amount), company: Some(x), ..Default::default() }]
+        };
+        for (amount, (lx, ly, unused)) in
+            [("-20000", ("30000.00", "30000.00", "60000.00")), ("-100000", ("0.00", "30000.00", "30000.00"))]
+        {
+            let after = corrected("ct", &filed, &row(amount), YEAR, None);
+            let t = &after["loss_transfers"];
+            let got =
+                (t["lines"][0]["amount"].as_str(), t["lines"][1]["amount"].as_str(), t["received_unused"].as_str());
+            assert_eq!(got, (Some(lx), Some(ly), Some(unused)), "{amount}");
+        }
     }
 }

@@ -404,7 +404,7 @@ pub fn compute(
             all
         }),
         rd_carried: rd,
-        rd_continuity: loss_continuity,
+        continuity_cut: None,
         // The Parent's answer decides continuity, listed or not: a Subsidiary's pre-grouping losses are tested on its
         // own ownership (Art. 42(5)). Filing late is checked when the group return is marked filed.
         listed: false,
@@ -703,7 +703,7 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             let (r, _, lines) = f.latest();
             let lines = named(lines, ms.iter().map(|m| m.id));
             let (pool, mut fits) = corporate_tax::losses_through(r, &c.pool, p.end);
-            let lost = r.continuity_failed || !r.losses_forfeited.is_zero();
+            let lost = r.lost_all();
             // Pre-grouping losses go first within the 75%, each up to its member's income, and must be used (Art. 37(2),
             // (4), 42(5); MD 301/2024 Art. 7): the return used too little when more of them reach it now.
             let mut usable = Decimal::ZERO;
@@ -1072,16 +1072,11 @@ fn group_corrected(
     }
     let delta: Decimal = rows.iter().map(|r| r.amount).sum();
     let carried = carry.map(|c| (c.pool.clone(), c.rd.clone()));
-    let after = crate::disclosures::ct_corrected(
-        &figures_of(filed),
-        (delta, Decimal::ZERO),
-        end,
-        carried,
-        Some(usable.iter().sum()),
-    );
+    let after =
+        crate::disclosures::ct_corrected(&figures_of(filed), (delta, &[]), end, carried, Some(usable.iter().sum()));
     let mut r: corporate_tax::Result =
         serde_json::from_value(after["ct_result"].clone()).unwrap_or_else(|_| filed.clone());
-    let kept = !r.continuity_failed && r.losses_forfeited.is_zero();
+    let kept = !r.lost_all();
     if !kept {
         // The pre-grouping losses are lost with the pool (Art. 39, 42(5)).
         let available: Decimal = lines.iter().map(|l| l.pre_grouping_available).sum();

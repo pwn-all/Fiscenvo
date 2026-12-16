@@ -2892,7 +2892,7 @@ async fn a_shrunk_loss_transfer_is_disclosed_by_both_companies() {
     let (path, sub) = submit(&a, &vd);
     ceo.ok("POST", &format!("{path}/approve"), None).await;
     assert_eq!(ceo.ok("POST", &format!("{path}/submit"), Some(sub)).await["status"], "submitted");
-    let body = json!({ "rows": [{ "box": "losses_received", "amount": "-300000" }],
+    let body = json!({ "rows": [{ "box": "losses_received", "amount": "-300000", "company": a }],
                        "reason": "The transferor's disclosure gave less", "aware_on": "2026-12-01" });
     let vd = ceo.ok("POST", &format!("{bct}/disclosures"), Some(body)).await;
     assert_eq!(
@@ -2906,8 +2906,7 @@ async fn a_shrunk_loss_transfer_is_disclosed_by_both_companies() {
         vd["after"]
     );
     // Never more than it received, nor anything added.
-    let more =
-        json!({ "rows": [{ "box": "losses_received", "amount": "1" }], "reason": "More", "aware_on": "2026-12-01" });
+    let more = json!({ "rows": [{ "box": "losses_received", "amount": "1", "company": a }], "reason": "More", "aware_on": "2026-12-01" });
     let (status, err) = ceo.call("POST", &format!("{bct}/disclosures"), Some(more)).await;
     assert_eq!(
         (status, err["fields"]["rows.0.amount"].as_str()),
@@ -3194,4 +3193,129 @@ async fn a_members_scheme_year_in_a_filed_group_return_keeps_its_use() {
     let later = json!({ "input_tax": "300000", "initial_percent": "100",
         "uses": [{ "year": 2, "attribution": "exempt" }, { "year": 3, "attribution": "taxable" }] });
     b.ok("PUT", &asset, Some(works(later))).await;
+}
+
+/// A receiver corrects what it received from one transferor (Art. 38; return schedule 17.2): R's 1,000,000 of 2025 income
+/// receives 300,000 from A and then 300,000 from B (taxed 2,250 on 400,000). Each row names the transfer it reduces, at
+/// most what is left of it; the lines and the losses received follow the rows, not the order of the transfers. Once a
+/// disclosure took 200,000 off A's, the next one can take at most the 100,000 left.
+#[tokio::test]
+async fn a_receivers_correction_reduces_the_transfer_it_names() {
+    let Some((mut ceo, _)) = owner("ctg-lt-donor").await else { return };
+    let a = company(&mut ceo, "Falcon Ventures LLC", "100234234200003").await;
+    let b = company(&mut ceo, "Falcon Labs LLC", "100456456400003").await;
+    let r = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    for (cid, entry) in [
+        (&a, journal("2024-06-30", "6300", "1010", "300000")),
+        (&b, journal("2024-06-30", "6300", "1010", "300000")),
+        (&r, journal("2025-03-31", "1010", "4000", "1000000")),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(entry)).await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [a, b, r] }))).await;
+    for from in [&a, &b] {
+        let transfer = json!({ "from": from, "to": r, "period_start": "2025-01-01", "amount": "300000",
+                               "ownership": "100", "confirmed": true });
+        ceo.ok("PUT", &format!("/api/groups/{}/loss-transfers", g["id"].as_str().unwrap()), Some(transfer)).await;
+    }
+    let rct = format!("/api/companies/{r}/filings/ct/2025-01-01");
+    assert_eq!(ceo.ok("GET", &rct, None).await["ct"]["tax_due"], "2250.00");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{rct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{rct}/approve"), None).await;
+    ceo.ok("POST", &format!("{rct}/mark-filed"), Some(json!({ "reference": "CT-25", "filed_at": "2026-06-30" }))).await;
+    let row = |company: &str, amount: &str| json!({ "box": "losses_received", "amount": amount, "company": company });
+    let body = |rows: Vec<Value>| json!({ "rows": rows, "reason": "The transferor's disclosure gave less", "aware_on": "2026-12-01" });
+    let line = |vd: &Value, company: &str| {
+        let lines = vd["after"]["loss_transfers"]["lines"].as_array().unwrap();
+        lines.iter().find(|l| l["company"] == company).unwrap()["amount"].as_str().unwrap().to_string()
+    };
+    // Rows, then A's and B's lines and the tax: 400,000 received of 600,000 leaves 600,000 taxed 20,250.
+    let cases = [
+        (vec![row(&a, "-200000")], ("100000.00", "300000.00", "20250.00")),
+        (vec![row(&b, "-100000")], ("300000.00", "200000.00", "11250.00")),
+        (vec![row(&a, "-100000"), row(&a, "-100000")], ("100000.00", "300000.00", "20250.00")),
+        (vec![row(&a, "-300000"), row(&b, "-300000")], ("0.00", "0.00", "56250.00")),
+    ];
+    let mut drafts = Vec::new();
+    for (rows, (la, lb, tax)) in cases {
+        let vd = ceo.ok("POST", &format!("{rct}/disclosures"), Some(body(rows.clone()))).await;
+        assert_eq!((line(&vd, &a), line(&vd, &b)), (la.to_string(), lb.to_string()), "{rows:?}");
+        assert_eq!(vd["after"]["tax_due"], tax, "{rows:?}: {}", vd["after"]);
+        drafts.push(format!("/api/companies/{r}/disclosures/{}", vd["id"].as_str().unwrap()));
+    }
+    let refused = [
+        (json!({ "box": "losses_received", "amount": "-1" }), "rows.0.company", "required"),
+        (row(&r, "-1"), "rows.0.company", "invalid"),
+        (row(&a, "-300000.01"), "rows.0.amount", "out_of_range"),
+        (row(&a, "1"), "rows.0.amount", "out_of_range"),
+        (json!({ "box": "taxable_income", "amount": "1", "company": a }), "rows.0.company", "invalid"),
+    ];
+    for (row, field, code) in refused {
+        let (status, err) = ceo.call("POST", &format!("{rct}/disclosures"), Some(body(vec![row.clone()]))).await;
+        assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{row}");
+    }
+    let (status, err) =
+        ceo.call("POST", &format!("{rct}/disclosures"), Some(body(vec![row(&a, "-200000"), row(&a, "-100001")]))).await;
+    assert_eq!(
+        (status, err["fields"]["rows.1.amount"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    // The first one submitted: what is left of A's transfer is 100,000, and the third one, prepared before, takes
+    // 200,000 off it: refused when submitted.
+    let sub = json!({ "reference": "VD-25", "submitted_on": "2026-12-01" });
+    for path in [&drafts[0], &drafts[2]] {
+        ceo.ok("POST", &format!("{path}/approve"), None).await;
+    }
+    assert_eq!(ceo.ok("POST", &format!("{}/submit", drafts[0]), Some(sub.clone())).await["status"], "submitted");
+    let (status, err) = ceo.call("POST", &format!("{}/submit", drafts[2]), Some(sub)).await;
+    assert_eq!(
+        (status, err["fields"]["rows.1.amount"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let (status, err) = ceo.call("POST", &format!("{rct}/disclosures"), Some(body(vec![row(&a, "-100000.01")]))).await;
+    assert_eq!(
+        (status, err["fields"]["rows.0.amount"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let vd = ceo.ok("POST", &format!("{rct}/disclosures"), Some(body(vec![row(&a, "-100000")]))).await;
+    assert_eq!((line(&vd, &a), line(&vd, &b)), ("0.00".to_string(), "300000.00".to_string()));
+    // A draft changed to name another company is refused as well.
+    let path = format!("/api/companies/{r}/disclosures/{}", vd["id"].as_str().unwrap());
+    let (status, err) = ceo.call("PUT", &path, Some(body(vec![row(&r, "-1")]))).await;
+    assert_eq!((status, err["fields"]["rows.0.company"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+
+    // Under Small Business Relief the receiver uses none of the 50,000 it received (Art. 21(2)): it takes off at most
+    // that, and what it received unused is never below nothing.
+    let s = company(&mut ceo, "Falcon Kitchens LLC", "100567567500003").await;
+    let books = |cid: &str| format!("/api/companies/{cid}/ledger/journals");
+    ceo.ok("POST", &books(&b), Some(journal("2024-07-31", "6300", "1010", "50000"))).await;
+    ceo.ok("POST", &books(&s), Some(journal("2025-03-31", "1010", "4000", "1000000"))).await;
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{}", g["id"].as_str().unwrap()),
+        Some(json!({ "name": "Falcon", "companies": [a, b, r, s] })),
+    )
+    .await;
+    let transfer = json!({ "from": b, "to": s, "period_start": "2025-01-01", "amount": "50000", "ownership": "100",
+                           "confirmed": true });
+    ceo.ok("PUT", &format!("/api/groups/{}/loss-transfers", g["id"].as_str().unwrap()), Some(transfer)).await;
+    let sct = format!("/api/companies/{s}/filings/ct/2025-01-01");
+    let f = ceo.ok("PUT", &sct, Some(json!({ "sbr_elected": true, "adjustments": {}, "ct": {} }))).await;
+    assert_eq!(f["ct"]["loss_transfers"]["received_unused"], "50000.00", "{}", f["ct"]["loss_transfers"]);
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{sct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{sct}/approve"), None).await;
+    ceo.ok("POST", &format!("{sct}/mark-filed"), Some(json!({ "reference": "CT-25", "filed_at": "2026-06-30" }))).await;
+    let (status, err) = ceo.call("POST", &format!("{sct}/disclosures"), Some(body(vec![row(&b, "-100000")]))).await;
+    assert_eq!(
+        (status, err["fields"]["rows.0.amount"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")),
+        "{err}"
+    );
+    let vd = ceo.ok("POST", &format!("{sct}/disclosures"), Some(body(vec![row(&b, "-50000")]))).await;
+    let t = &vd["after"]["loss_transfers"];
+    assert_eq!((t["received_unused"].as_str(), t["lines"][0]["amount"].as_str()), (Some("0.00"), Some("0.00")), "{t}");
 }

@@ -2062,8 +2062,10 @@ filed return left, the disclosure lists that return: it needs a disclosure of it
 error of an earlier year is corrected in a later return: the tax difference is what the earlier year would really have
 paid, plus what later filed returns lose of the credit they used, counting the credit the earlier year has now and what
 a year never approved in between uses. When a company that gave you a tax loss corrects its return and can give less,
-its disclosure names your company: in your own disclosure choose **Losses received from a group company** and enter
-the reduction as a negative amount.
+its disclosure names your company: in your own disclosure choose **Losses received from a group company**, pick
+that company under **From** and enter the reduction as a negative amount, at most what is left of its transfer. The
+disclosure shows each transfer received before and after. An error of an earlier year corrected in a later return is
+not charged the R&D credit a later return already lacked because of an earlier disclosure.
 
 Tax → **Disclosures** lists them all.
 
@@ -2177,7 +2179,9 @@ What the computation includes:
   return would be (its transfer pricing adjustments, its corrections of earlier years, a Qualifying Free Zone Person's
   0%/9% tax) to find what it carries forward. When you keep the **Registers** (below), the return reads the test from
   them: the same persons, looked through any companies that hold shares, must have held at least 50% from
-  the start of the year the oldest loss was made to the end of this year. If more than 50% changed hands but
+  the start of the year each loss was made (or each R&D credit arose) to the end of this year. Losses and credits of
+  the years since which more than half changed hands are lost, newer ones are kept, and so is one a disclosure of such
+  a year gives back later. If more than 50% changed hands but
   the same or a similar business carried on (Art. 39(1)(b)), tick the continuity box: your answer wins. A company
   whose shares are listed on a recognised stock exchange ticks **Shares listed on a Recognised Stock Exchange** in the
   Corporate Tax profile: its losses and R&D credits carry forward whoever owns it, and the question is not asked

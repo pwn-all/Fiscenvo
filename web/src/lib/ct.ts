@@ -192,7 +192,8 @@ export type TaxGroupDef = {
 };
 export type TaxGroupMember = {
 	company: string;
-	name: string;
+	/** Null for a member that has left the group since (a filed return keeps its line). */
+	name: string | null;
 	parent: boolean;
 	ownership: string | null;
 	revenue: string;

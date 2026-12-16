@@ -51,6 +51,13 @@
 	] as const;
 	const ctValue = (f: Record<string, unknown>, path: string) =>
 		String(path.split('.').reduce<unknown>((v, k) => (v as Record<string, unknown> | undefined)?.[k], f) ?? '0');
+	// Return schedules 17.2 (received) and 17.3 (transferred): a receiver's row names the transfer it reduces.
+	type LossLine = { direction: 'in' | 'out'; company: string; name: string | null; trn: string | null; amount: string };
+	const linesOf = (f: Record<string, unknown> | null | undefined) => (f?.loss_transfers as { lines?: LossLine[] } | undefined)?.lines ?? [];
+	const lineName = (l: LossLine) => l.name ?? l.trn ?? l.company;
+	// A new disclosure has no figures yet: the transfers are the filed return's.
+	let filed = $state<Record<string, unknown> | null>(null);
+	const donors = $derived(linesOf(d?.before ?? filed).filter((l) => l.direction === 'in'));
 	const editable = $derived(canWrite() && (isNew || (!!d && d.status !== 'submitted')));
 	/** The form as a disclosure holds it. */
 	const formOf = (x: Disclosure) => ({ rows: x.rows.map((r) => ({ ...r })), reason: x.reason, aware_on: x.aware_on, audit_notified: x.audit_notified, assessment_on: x.assessment_on ?? '', notes: x.notes ?? '', book_to: x.book_to ?? '' });
@@ -70,6 +77,7 @@
 				if (i === 'new') {
 					form.book_to = kind === 'ct' ? '8000' : '7900';
 					form.rows = [{ box: BOXES[kind][0], amount: '', vat: '', note: '' }];
+					if (kind === 'ct') filed = await get<{ ct?: Record<string, unknown> }>(`/api/companies/${c}/filings/ct/${start}`).then((f) => f.ct ?? null, () => null);
 					return;
 				}
 				d = await get<Disclosure>(`/api/companies/${c}/disclosures/${i}`);
@@ -93,7 +101,7 @@
 	const kindLabel = (k: string) => (k === 'vat' ? t('tx.vat_return') : k === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const dec = (v: string) => decimalInput(v.trim() || '0').trim();
 	const body = () => ({
-		rows: form.rows.map((r) => ({ ...r, amount: dec(r.amount), vat: kind === 'ct' ? '0' : dec(r.vat), note: r.note.trim() })),
+		rows: form.rows.map((r) => ({ ...r, amount: dec(r.amount), vat: kind === 'ct' ? '0' : dec(r.vat), note: r.note.trim(), company: r.box === 'losses_received' ? r.company || undefined : undefined })),
 		reason: form.reason,
 		aware_on: form.aware_on,
 		audit_notified: form.audit_notified,
@@ -317,6 +325,14 @@
 											<td class="num nowrap">{money(ctValue(d.after, k))}</td>
 										</tr>
 									{/each}
+									{#each linesOf(d.before) as l, i (l.direction + l.company)}
+										{@const a = linesOf(d.after)[i]}
+										<tr class:hl={Number(a?.amount ?? 0) !== Number(l.amount)}>
+											<td>{t(l.direction === 'in' ? 'vd.lt_from' : 'vd.lt_to', { name: lineName(l) })}</td>
+											<td class="num nowrap">{money(l.amount)}</td>
+											<td class="num nowrap">{money(a?.amount ?? '0')}</td>
+										</tr>
+									{/each}
 								{:else}
 									{#each boxesOf(d.before) as b, i (b.box)}
 										{@const a = boxesOf(d.after)[i]}
@@ -343,6 +359,9 @@
 						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={r.box} options={BOXES[kind].map((b) => ({ value: b, label: boxLabel(b) }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
 						<Field id="vd-amount-{i}" label={t('vd.amount')} bind:value={r.amount} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.amount`]} />
 						{#if kind !== 'ct'}<Field id="vd-tax-{i}" label={t('vd.tax')} bind:value={r.vat} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.vat`]} />{/if}
+						{#if kind === 'ct' && r.box === 'losses_received'}
+							<div class="span3"><Field id="vd-from-{i}" label={t('ctx.lt_from_label')} bind:value={r.company} options={donors.map((l) => ({ value: l.company, label: lineName(l) }))} placeholder={donors.length ? '—' : t('ctx.lt_none')} disabled={!editable} error={errors[`rows.${i}.company`]} /></div>
+						{/if}
 						<div class="span3"><Field id="vd-note-{i}" label={t('vd.note')} bind:value={r.note} optional maxlength={300} readonly={!editable} error={errors[`rows.${i}.note`]} /></div>
 						{#if editable && form.rows.length > 1}
 							<div class="row end span3"><button type="button" class="btn ghost sm" onclick={() => (form.rows = form.rows.filter((_, k) => k !== i))}>{t('vc.remove')}</button></div>
