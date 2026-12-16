@@ -11,7 +11,7 @@ import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } fro
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
-import { ctAdjustmentEntries, memberRow, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
+import { ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
@@ -29,6 +29,24 @@ import type { Line } from './types.ts';
 
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
+});
+
+test('a failed period switch hides the old filing and discards late results', async () => {
+	let displayed: string | null = null;
+	const errors: unknown[] = [];
+	const load = periodLoader<string>((r) => { displayed = r; }, (e) => errors.push(e));
+	await load(async () => 'filed 2024');
+	assert.equal(displayed, 'filed 2024');
+	let finish!: (value: string) => void;
+	const pending = load(() => new Promise((resolve) => { finish = resolve; }));
+	assert.equal(displayed, null);
+	await load(async () => { throw new Error('Try again'); });
+	assert.equal(displayed, null);
+	assert.equal(errors.length, 1);
+	await load(async () => 'filed 2025');
+	finish('filed 2024');
+	await pending;
+	assert.equal(displayed, 'filed 2025');
 });
 
 test('a blank Free Zone allocation restores the computed share and an explicit zero overrides it', () => {

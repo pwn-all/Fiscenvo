@@ -2,6 +2,23 @@
 // (docs/CORPORATE-TAX.md; backend transfer_pricing.rs, qfzp.rs, tax_group.rs).
 import { sumAmounts } from './calc.ts';
 
+/** Hide the old period before starting a read. Only the last request may
+ * display data or an error, even if the user switches back to the same year. */
+export function periodLoader<T>(display: (value: T | null) => void, failed: (error: unknown) => void) {
+	let generation = 0;
+	return async (read: (() => Promise<T>) | null) => {
+		const current = ++generation;
+		display(null);
+		if (!read) return;
+		try {
+			const data = await read();
+			if (generation === current) display(data);
+		} catch (error) {
+			if (generation === current) failed(error);
+		}
+	};
+}
+
 /** An empty allocation uses the revenue share. Only a typed zero overrides it. */
 export function ctAdjustmentEntries(values: Record<string, string | undefined>) {
 	return Object.entries(values).filter(([k, v]) => k !== 'foreign_tax_credit' && (!k.startsWith('qfzp_') || v?.trim()));

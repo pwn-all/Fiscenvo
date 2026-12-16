@@ -11,7 +11,7 @@
 	import { decimalInput } from '#lib/calc.ts';
 	import Modal from '#lib/components/Modal.svelte';
 	import type { Group } from '#lib/reporting.ts';
-	import { memberRow, type GroupDisclosureView, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
+	import { memberRow, periodLoader, type GroupDisclosureView, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
 	import { page } from '$app/state';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -21,15 +21,18 @@
 	let groups = $state<Group[] | null>(null);
 	let selected = $state('');
 	let start = $state('');
-	let report = $state<TaxGroupReport | null>(null);
+	let periods = $state<TaxGroupReport['periods']>([]);
+	let loaded = $state<TaxGroupReport | null>(null);
+	const report = $derived(loaded?.group.id === selected && loaded.period.start === start ? loaded : null);
 	let error = $state('');
-	let loading = $state(false);
+	const loading = $derived(!report && !error);
 	const group = $derived(groups?.find((g) => g.id === selected) ?? null);
 	// Returns marked filed: the group's dates keep covering them, and it is not removed while there are any.
 	const filed = $derived(group?.tax_group?.filed ?? []);
 	const companyName = (id: string) => app.me?.companies.find((c) => c.id === id)?.name ?? id;
 
 	async function loadGroups() {
+		error = '';
 		try {
 			groups = await get<Group[]>('/api/groups');
 			if (!groups.some((g) => g.id === selected)) selected = (groups.find((g) => g.tax_group) ?? groups[0])?.id ?? '';
@@ -41,25 +44,30 @@
 		untrack(loadGroups);
 	});
 
-	async function loadReport(id: string, s: string) {
-		loading = true;
-		error = '';
-		try {
-			const r = await get<TaxGroupReport>(`/api/groups/${id}/corporate-tax${s ? `?start=${s}` : ''}`);
-			if (id === selected) {
-				report = r;
+	const readReport = periodLoader<TaxGroupReport>(
+		(r) => {
+			loaded = r;
+			if (r) {
 				start = r.period.start;
+				periods = r.periods;
 			}
-		} catch (e) {
-			error = errorText(e);
-		} finally {
-			loading = false;
-		}
+		},
+		(e) => { error = errorText(e); }
+	);
+	function loadReport(s: string) {
+		const id = group?.tax_group ? group.id : '';
+		start = s;
+		filing = null;
+		vd = null;
+		vdChecked = '';
+		error = '';
+		return readReport(id ? () => get<TaxGroupReport>(`/api/groups/${id}/corporate-tax${s ? `?start=${s}` : ''}`) : null);
 	}
 	$effect(() => {
-		const g = group;
-		report = null;
-		if (g?.tax_group) untrack(() => loadReport(g.id, ''));
+		group; // Reinitialise when the selection or the saved definition changes.
+		periods = [];
+		setup = false;
+		untrack(() => loadReport(''));
 	});
 
 	// --- Setup ------------------------------------------------------------------------------------
@@ -118,9 +126,10 @@
 		}
 	}
 	async function remove() {
-		if (!group || !(await ask({ title: t('tg.remove_confirm'), body: group.name, confirm: t('tg.remove'), danger: true }))) return;
+		const g = group;
+		if (!g || !(await ask({ title: t('tg.remove_confirm'), body: g.name, confirm: t('tg.remove'), danger: true })) || g !== group) return;
 		try {
-			await del(`/api/groups/${group.id}/tax-group`);
+			await del(`/api/groups/${g.id}/tax-group`);
 			toast(t('tg.removed'));
 			await loadGroups();
 		} catch (e) {
@@ -129,9 +138,10 @@
 	}
 
 	async function exportAs(format: 'csv' | 'xlsx' | 'pdf') {
-		if (!report) return;
+		const r = report;
+		if (!r) return;
 		try {
-			downloadBlob(await getBlob(`/api/groups/${selected}/corporate-tax?start=${start}&format=${format}`), `tax-group-${start}.${format}`);
+			downloadBlob(await getBlob(`/api/groups/${r.group.id}/corporate-tax?start=${r.period.start}&format=${format}`), `tax-group-${r.period.start}.${format}`);
 		} catch (e) {
 			toastError(e);
 		}
@@ -141,22 +151,26 @@
 	let fileErrs = $state<Record<string, string>>({});
 	async function markFiled(e: SubmitEvent) {
 		e.preventDefault();
+		const r = report;
+		if (!r || r.filed || !filing) return;
 		fileErrs = {};
 		try {
-			await post(`/api/groups/${selected}/corporate-tax/filed`, { start, filed_on: filing!.filed_on, reference: filing!.reference.trim() || null });
-			filing = null;
+			await post(`/api/groups/${r.group.id}/corporate-tax/filed`, { start: r.period.start, filed_on: filing.filed_on, reference: filing.reference.trim() || null });
 			toast(t('ctx.tg_filed_toast'));
-			await loadReport(selected, start);
+			if (r === report) await loadReport(r.period.start);
 		} catch (err) {
 			fileErrs = fieldErrors(err);
 			toastError(err);
 		}
 	}
 	async function unfile() {
-		if (!(await ask({ title: t('ctx.tg_unfile_title'), body: t('ctx.tg_unfile_body'), confirm: t('ctx.tg_unfile') }))) return;
+		const r = report;
+		if (!r?.filed || r.disclosures?.length) return;
+		const body = `${r.group.name} · ${date(r.period.start)} – ${date(r.period.end)}. ${t('ctx.tg_unfile_body')}`;
+		if (!(await ask({ title: t('ctx.tg_unfile_title'), body, confirm: t('ctx.tg_unfile') })) || r !== report) return;
 		try {
-			await del(`/api/groups/${selected}/corporate-tax/filed?start=${start}`);
-			await loadReport(selected, start);
+			await del(`/api/groups/${r.group.id}/corporate-tax/filed?start=${r.period.start}`);
+			if (r === report) await loadReport(r.period.start);
 		} catch (e) {
 			toastError(e);
 		}
@@ -177,15 +191,17 @@
 	}
 	async function disclose(e: SubmitEvent, record: boolean) {
 		e.preventDefault();
-		if (!vd) return;
+		const r = report;
+		if (!vd || !r?.filed) return;
 		vdErrs = {};
 		vdBusy = true;
 		const key = vdKey;
 		// Recorded only as previewed: the preview's revision goes back (`409 changed` once the figures differ).
 		const revision = record ? vd.view?.revision : undefined;
-		const body = { ...vd, start, view: undefined, revision, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', note: r.note.trim() })) };
+		const body = { ...vd, start: r.period.start, view: undefined, revision, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', note: r.note.trim() })) };
 		try {
-			const view = await post<GroupDisclosureView>(`/api/groups/${selected}/corporate-tax/disclosures${record ? '' : '?preview=true'}`, body);
+			const view = await post<GroupDisclosureView>(`/api/groups/${r.group.id}/corporate-tax/disclosures${record ? '' : '?preview=true'}`, body);
+			if (r !== report) return;
 			if (!record) {
 				if (!vd || vdKey !== key) return; // the form changed while this was worked out: not its figures
 				vd.view = view;
@@ -196,9 +212,10 @@
 			} else {
 				vd = null;
 				toast(t('tg.vd_recorded'));
-				await loadReport(selected, start);
+				await loadReport(r.period.start);
 			}
 		} catch (err) {
+			if (r !== report) return;
 			if (record && err instanceof ApiError && err.error === 'changed') {
 				// The group's returns or this disclosure's figures changed since the preview: worked out again, to review.
 				toastError(err);
@@ -232,25 +249,28 @@
 	let transfers = $state<Transfer[]>([]);
 	let lt = $state({ from: '', to: '', amount: '', ownership: '100', confirmed: false });
 	let ltErrs = $state<Record<string, string>>({});
-	async function loadTransfers(id: string, s: string) {
-		if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return;
-		try {
-			transfers = (await get<{ transfers: Transfer[] }>(`/api/groups/${id}/loss-transfers?start=${s}`)).transfers;
-		} catch {
-			transfers = [];
-		}
-	}
+	const readTransfers = periodLoader<Transfer[]>(
+		(rows) => { transfers = rows ?? []; },
+		toastError
+	);
 	$effect(() => {
-		const id = group?.id;
+		const id = !group?.tax_group && group?.id;
 		const s = ltStart;
-		if (id) untrack(() => loadTransfers(id, s));
+		void readTransfers(id && /^\d{4}-\d{2}-\d{2}$/.test(s)
+			? async () => (await get<{ transfers: Transfer[] }>(`/api/groups/${id}/loss-transfers?start=${s}`)).transfers
+			: null);
 	});
 	async function transfer(e?: SubmitEvent, body?: Record<string, unknown>) {
 		e?.preventDefault();
+		const id = selected;
+		const period = ltStart;
 		ltErrs = {};
 		try {
 			const sent = body ?? { ...lt, amount: decimalInput(lt.amount), ownership: decimalInput(lt.ownership), period_start: ltStart };
-			transfers = (await put<{ transfers: Transfer[] }>(`/api/groups/${selected}/loss-transfers`, sent)).transfers;
+			const rows = (await put<{ transfers: Transfer[] }>(`/api/groups/${id}/loss-transfers`, sent)).transfers;
+			if (id !== selected || period !== ltStart) return;
+			void readTransfers(null);
+			transfers = rows;
 			lt = { ...lt, amount: '', confirmed: false };
 			toast(t('ctx.lt_saved'));
 		} catch (err) {
@@ -260,9 +280,12 @@
 	}
 
 	async function takeBack(x: Transfer) {
+		const id = selected;
+		const period = ltStart;
 		const line = t('ctx.lt_line', { from: companyName(x.from), to: companyName(x.to), amount: money(x.amount), pct: x.ownership });
-		if (await ask({ title: t('ctx.lt_remove'), body: line, confirm: t('ctx.lt_remove'), danger: true }))
-			await transfer(undefined, { from: x.from, to: x.to, period_start: ltStart, amount: '0', ownership: x.ownership, confirmed: true });
+		if (!(await ask({ title: t('ctx.lt_remove'), body: line, confirm: t('ctx.lt_remove'), danger: true }))) return;
+		if (id === selected && period === ltStart && transfers.includes(x))
+			await transfer(undefined, { from: x.from, to: x.to, period_start: period, amount: '0', ownership: x.ownership, confirmed: true });
 	}
 
 	const carried = $derived(String((report?.result.losses_after ?? []).reduce((s, l) => s + Number(l.amount), 0)));
@@ -280,7 +303,12 @@
 	</div>
 
 	<div class="stack loose">
-		{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+		{#if error}
+			<div class="alert danger row between wrap" role="alert">
+				{error}
+				<button class="btn sm" onclick={() => group?.tax_group ? loadReport(start) : loadGroups()}>{t('common.retry')}</button>
+			</div>
+		{/if}
 		{#if !groups}
 			<div class="skeleton" style="height: 240px"></div>
 		{:else if !groups.length}
@@ -296,8 +324,8 @@
 				</div>
 				{#if group?.tax_group && !setup}
 					<div class="row wrap">
-						{#if report}
-							<Field id="tg-period" label={t('tp.period')} bind:value={start} options={report.periods.map((p) => ({ value: p.start, label: `${date(p.start)} – ${date(p.end)}${p.filed ? ` · ${t('fstatus.filed')}` : ''}` }))} oninput={() => loadReport(selected, start)} />
+						{#if periods.length}
+							<Field id="tg-period" label={t('tp.period')} bind:value={() => start, (s) => { void loadReport(s); }} options={periods.map((p) => ({ value: p.start, label: `${date(p.start)} – ${date(p.end)}${p.filed ? ` · ${t('fstatus.filed')}` : ''}` }))} />
 						{/if}
 					</div>
 				{/if}

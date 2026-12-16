@@ -2248,7 +2248,9 @@ What the computation includes:
   computed as one return, with trade between members removed and the transfer pricing values recorded in each
   member's return on its dealings outside the group added. Defining a group needs the owner role in
   every member. **Mark as filed** keeps a filed group return as it was, and later years start from what it carried
-  forward. On a filed year, **Prepare a voluntary disclosure**: say what each member's taxable income before losses
+  forward. When switching years, wait for the filing reference and figures to load. After an error use **Try again**.
+  Check the group name and dates in the confirmation before choosing **Take back**.
+  On a filed year, **Prepare a voluntary disclosure**: say what each member's taxable income before losses
   changes by, why and when you found the error, and **Work it out**: the group's losses and each member's
   pre-grouping losses are worked out again, with the figures before and after, the tax difference, the deadline and
   the penalty. File it on EmaraTax, then **Record as submitted** with its reference: later years start from it. It
