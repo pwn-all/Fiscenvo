@@ -2246,21 +2246,37 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             let mut lines: Vec<Line> = d
                 .lines
                 .iter()
-                .map(|l| Line {
-                    description: Some(l.description.trim())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Item")
-                        .chars()
-                        .take(1000)
-                        .collect(),
-                    item_type: "S".into(),
-                    quantity: if l.quantity.is_zero() { Decimal::ONE } else { l.quantity.abs() },
-                    unit_code: "C62".into(),
-                    unit_price: l.price.abs().round_dp(4),
-                    tax_category: tax_category(&l.tax, l.rate, &mapping.taxes),
-                    ..Default::default()
+                .map(|l| {
+                    // A discount may use a negative quantity or a negative unit price.
+                    // Keep the sign on quantity as other deductions do (EN 16931 BR-27).
+                    let qty = if l.quantity.is_zero() { Decimal::ONE } else { l.quantity };
+                    Line {
+                        description: Some(l.description.trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Item")
+                            .chars()
+                            .take(1000)
+                            .collect(),
+                        item_type: "S".into(),
+                        quantity: if l.price < Decimal::ZERO { -qty } else { qty },
+                        unit_code: "C62".into(),
+                        unit_price: l.price.abs().round_dp(4),
+                        tax_category: tax_category(&l.tax, l.rate, &mapping.taxes),
+                        ..Default::default()
+                    }
                 })
                 .collect();
+            if lines.is_empty() {
+                lines.push(Line {
+                    description: format!("Total from {origin}"),
+                    item_type: "S".into(),
+                    quantity: Decimal::ONE,
+                    unit_code: "C62".into(),
+                    unit_price: money(d.total),
+                    tax_category: "O".into(),
+                    ..Default::default()
+                });
+            }
             let snapshot = Customer {
                 id: customer_id,
                 data: snapshots.get(&customer_id).cloned().unwrap_or_default(),
@@ -2278,7 +2294,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                     transaction_flags: "00000000".into(),
                     payment_means: "30".into(),
                     notes: Some(format!("Brought over from {origin}")),
-                    lines: lines.clone(),
+                    lines,
                     ..Default::default()
                 },
                 uuid: Some(Uuid::now_v7()),
@@ -2287,27 +2303,17 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 seller: Some(Box::new(profile.clone())),
                 ..Default::default()
             };
-            // The document shows what is still due: what our arithmetic adds up to beyond the
-            // balance was settled before the cut-over; a shortfall (rounding) becomes a line.
-            let total = doc.totals().tax_inclusive;
-            if total < d.balance || lines.is_empty() {
-                lines.push(Line {
-                    description: format!("Balance carried from {origin}"),
-                    item_type: "S".into(),
-                    quantity: Decimal::ONE,
-                    unit_code: "C62".into(),
-                    unit_price: (d.balance - if lines.is_empty() { Decimal::ZERO } else { total }).round_dp(2),
-                    tax_category: "O".into(),
-                    ..Default::default()
-                });
-                doc.input.lines = lines;
+            // Only the source total less its open balance evidences prior settlement.
+            // A rounding or tax mapping discrepancy cannot stand in for money received.
+            if doc.totals().tax_inclusive != d.total || d.balance > d.total || d.balance != money(d.balance) {
+                blocking.push(format!("Check the lines, tax mapping and open balance for {origin}. They do not reconcile to the source total."));
+                continue;
             }
-            let total = doc.totals().tax_inclusive;
-            if total > d.balance {
+            if d.total > d.balance {
                 doc.payments.push(Payment {
                     id: Uuid::now_v7(),
                     date: cutover.to_string(),
-                    amount: total - d.balance,
+                    amount: money(d.total - d.balance),
                     method: "30".into(),
                     reference: Some(format!("Settled before the move ({origin})")),
                     ..Default::default()

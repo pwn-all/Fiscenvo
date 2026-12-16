@@ -23,6 +23,11 @@ messenger assistant cannot. (The CSV mapping in the same tab remains for spreads
 Tax codes map to the UAE VAT categories S (standard 5%), Z (zero-rated), E (exempt) and O (out of
 scope). The wizard suggests a category from the code's name and rate; the user reviews it.
 
+Discounts on imported sales documents keep their sign. The lines including mapped VAT must add
+up to the source total and the balance cannot exceed it. Check the source and mapping if the
+preview blocks a mismatch. A document without lines carries the source total as a single line.
+The only prior payment recorded is the difference between the source total and the amount open.
+
 ### How imported documents behave
 
 Imported invoices, credit notes and purchases carry `imported_cutover` (the cut-over date). This is a

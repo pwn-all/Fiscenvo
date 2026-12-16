@@ -88,10 +88,16 @@ async fn fake(uri: Uri) -> axum::Json<Value> {
             };
             // 525 due today; 525 of it was paid after the cut-over, so 1050 was due at it.
             let mut x2 = inv("x2", "INV-0002", "2026-05-15", 2100, 525, "AUTHORISED", "ACCREC", "c-oasis");
+            let mut x1 = inv("x1", "INV-0001", "2026-03-10", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis");
+            x1["LineItems"] = json!([
+                {"Description":"Design", "Quantity":1, "LineAmount":2200, "TaxAmount":0, "TaxType":"ZERO"},
+                {"Description":"Discount", "Quantity":1, "LineAmount":-100, "TaxAmount":0, "TaxType":"ZERO"}
+            ]);
+            x1["TotalTax"] = json!(0);
             x2["Payments"] = json!([{ "DateString": "2026-05-20T00:00:00", "Amount": 1050 },
                                     { "Date": "/Date(1783641600000+0000)/", "Amount": 525 }]);
             json!({ "Invoices": [
-                inv("x1", "INV-0001", "2026-03-10", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis"),
+                x1,
                 x2,
                 inv("x3", "INV-0003", "2026-02-01", 525, 0, "PAID", "ACCREC", "c-oasis"),
                 inv("x4", "INV-0004", "2026-07-05", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis"),
@@ -405,6 +411,10 @@ async fn moving_from_other_apps() {
         "3000"
     );
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(), 0);
+    // A changed mapping that breaks the source total must not fabricate a prior payment.
+    let bad_tax = ceo
+        .ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({"dry_run":true, "taxes":{"ZERO":"S"}})))
+        .await;
     let moved = ceo
         .ok(
             "POST",
@@ -490,6 +500,10 @@ async fn moving_from_other_apps() {
     assert_eq!(inv("INV-0004"), Value::Null, "nothing after the cut-over");
     assert_eq!(inv("INV-0005"), Value::Null, "awaiting approval");
     let second = inv("INV-0002")["id"].as_str().unwrap().to_string();
+    let first = ceo.ok("GET", &format!("{base}/invoices/{}", inv("INV-0001")["id"].as_str().unwrap()), None).await;
+    assert!(first["payments"].as_array().unwrap().is_empty(), "the imported discount must leave the sale unpaid");
+    assert_eq!(first["totals"]["tax_inclusive"], "2100.00");
+    assert!(!bad_tax["report"]["blocking"].as_array().unwrap().is_empty());
     let (status, err) = ceo.call("POST", &format!("{base}/invoices/{second}/submit"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("imported")));
     let (status, err) = ceo
