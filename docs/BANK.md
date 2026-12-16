@@ -14,6 +14,7 @@ can also arrive by themselves as bank feeds ([BANK-CONNECTORS.md](BANK-CONNECTOR
 | OFX | OFX 1.x (SGML, elements without closing tags) and 2.x (XML), bank (`STMTRS`) and credit card (`CCSTMTRS`) statements: `DTPOSTED`, signed `TRNAMT` (on a card a purchase is negative, a payment positive), `NAME` and `MEMO`, the reference from `REFNUM`, `CHECKNUM` or `FITID`; the account (`ACCTID`) and currency (`CURDEF`) for the warnings. |
 | QIF | `!Type:Bank` / `!Type:CCard` records: `D` date (day first unless a date proves otherwise; `12/1'26` style years too), `T` or `U` amount, `P` payee, `M` memo, `N` number; `!Account` blocks are skipped. |
 
+Changing any CSV option clears the parsed rows. Choose **Update preview** and check the amounts before importing.
 The preview shows what will be imported, flags lines that are already in the account and warns when
 the file names another IBAN or currency. CAMT files containing different accounts or currencies are rejected
 at preview and import (`422 content: mixed_statement`). A CAMT currency must match the selected account

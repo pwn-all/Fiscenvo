@@ -27,6 +27,21 @@ import { hi } from './i18n/locales/hi.ts';
 import { es } from './i18n/locales/es.ts';
 import type { Line } from './types.ts';
 
+import { reviewedImport } from './bank.ts';
+
+test('Bank import only submits the file and mapping that were previewed', () => {
+	const mapping = { header_row: 0, date: 0, description: [1], amount: 2, date_format: 'auto', decimal_comma: false };
+	const preview = { account: 'a', content: '2026-03-01,Deposit,100.00', filename: 'bank.csv', mapping };
+	assert.equal(reviewedImport(null, preview), null);
+	assert.equal(reviewedImport(preview, structuredClone(preview)), preview);
+	for (const change of [{ decimal_comma: true }, { date_format: 'mdy' }, { header_row: 1 }, { amount: 3 }, { description: [1, 3] }]) {
+		assert.equal(reviewedImport(preview, { ...preview, mapping: { ...mapping, ...change } }), null);
+	}
+	for (const change of [{ account: 'b' }, { content: '' }, { filename: 'new.csv' }]) {
+		assert.equal(reviewedImport(preview, { ...preview, ...change }), null);
+	}
+});
+
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
 });

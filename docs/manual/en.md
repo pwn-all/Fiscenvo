@@ -1541,6 +1541,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 
 ### 5.9.1 Bank reconciliation, cash floats and bank facilities
 
+- After changing a CSV column, date format or decimal separator, choose **Update preview** and check the amounts.
 - Moving the Stripe opening date earlier brings in older transactions on the next sync. Resetting a fee
   match keeps the purchase. Sync again to reconnect it, then check any fee that remains unmatched.
 - Sync Stripe at least an hour after the last sale on month end. Compare its balance in Bank and investigate

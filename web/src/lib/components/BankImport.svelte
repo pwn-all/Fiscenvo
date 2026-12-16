@@ -4,7 +4,7 @@
 	import { errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
-	import type { BankAccount, BankPreview, CsvMapping, ImportResult } from '#lib/bank.ts';
+	import { reviewedImport, type BankAccount, type BankImportReview, type BankPreview, type CsvMapping, type ImportResult } from '#lib/bank.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Amount from './Amount.svelte';
@@ -23,6 +23,7 @@
 	let filename = $state('');
 	let content = $state('');
 	let preview = $state<BankPreview | null>(null);
+	let reviewed = $state.raw<BankImportReview | null>(null);
 	let error = $state('');
 	let busy = $state(false);
 	let dragging = $state(false);
@@ -52,7 +53,7 @@
 		return {
 			header_row: Number(headerRow) || 0,
 			date: n(cols.date),
-			description,
+			description: [...description],
 			amount: n(cols.amount),
 			debit: n(cols.debit),
 			credit: n(cols.credit),
@@ -64,15 +65,28 @@
 		};
 	}
 
+	function inputs(options: CsvMapping | undefined): BankImportReview {
+		return { account, content, filename, mapping: options };
+	}
+
+	const ready = $derived(reviewedImport(reviewed, inputs(preview?.format === 'csv' ? mapping() : undefined)));
+
 	async function load(withMapping: boolean) {
+		const request = inputs(withMapping ? mapping() : undefined);
+		reviewed = null;
 		error = '';
 		busy = true;
 		try {
-			preview = await post<BankPreview>(`/api/companies/${cid}/bank/accounts/${account}/preview`, {
-				content,
-				mapping: withMapping ? mapping() : undefined
+			const result = await post<BankPreview>(`/api/companies/${cid}/bank/accounts/${request.account}/preview`, {
+				content: request.content,
+				mapping: request.mapping
 			});
-			if (!withMapping) setMapping(preview.mapping);
+			preview = result;
+			if (!withMapping) {
+				setMapping(result.mapping);
+				if (result.format === 'csv') request.mapping = mapping();
+			}
+			reviewed = request;
 		} catch (e) {
 			const f = fieldErrors(e);
 			error = f.content ? tc('v', f.content) : errorText(e);
@@ -82,19 +96,27 @@
 	}
 
 	async function pick(file: File | undefined) {
-		if (!file) return;
-		filename = file.name;
-		content = await file.text();
-		await load(false);
+		if (!file || busy) return;
+		busy = true;
+		try {
+			filename = file.name;
+			content = await file.text();
+			await load(false);
+		} catch (e) {
+			error = errorText(e);
+		} finally {
+			busy = false;
+		}
 	}
 
 	async function doImport() {
+		if (!ready || !preview?.new || busy) return;
+		const { account: destination, ...body } = ready;
 		busy = true;
 		error = '';
 		try {
-			const body = { content, filename, mapping: preview?.format === 'csv' ? mapping() : undefined };
-			const r = await post<ImportResult>(`/api/companies/${cid}/bank/accounts/${account}/import`, body);
-			onimported(r, account);
+			const r = await post<ImportResult>(`/api/companies/${cid}/bank/accounts/${destination}/import`, body);
+			onimported(r, destination);
 		} catch (e) {
 			error = errorText(e);
 		} finally {
@@ -111,6 +133,7 @@
 	{#if !preview}
 		<Field
 			id="bi-account"
+			disabled={busy}
 			label={t('bank.account')}
 			bind:value={account}
 			options={accounts.map((a) => ({ value: a.id, label: `${a.name} · ${a.currency}` }))}
@@ -135,6 +158,7 @@
 			<span class="btn sm">{t('bank.choose_file')}</span>
 			<input
 				type="file"
+				disabled={busy}
 				class="sr-only"
 				accept=".csv,.txt,.sta,.940,.mt940,.xml,.ofx,.qfx,.qif,text/csv,text/plain,application/xml,text/xml"
 				onchange={(e) => pick(e.currentTarget.files?.[0])}
@@ -146,11 +170,15 @@
 				<span class="badge accent">{tc('bank.format', preview.format)}</span>
 				<span class="small muted">{filename}</span>
 			</span>
-			<span class="small">{t('bank.preview_counts', { new: preview.new, dup: preview.duplicates })}</span>
+			{#if ready}<span class="small">{t('bank.preview_counts', { new: preview.new, dup: preview.duplicates })}</span>{/if}
 		</div>
-		{#each preview.warnings as w (w)}<div class="alert warn" role="status">{tc('bank.warn', w)}</div>{/each}
-		{#if preview.errors.length && preview.errors[0].problem !== 'mapping_required'}
-			<p class="small muted">{t('bank.rows_skipped', { n: preview.errors.length })}</p>
+		{#if ready}
+			{#each preview.warnings as w (w)}<div class="alert warn" role="status">{tc('bank.warn', w)}</div>{/each}
+			{#if preview.errors.length && preview.errors[0].problem !== 'mapping_required'}
+				<p class="small muted">{t('bank.rows_skipped', { n: preview.errors.length })}</p>
+			{/if}
+		{:else if !busy}
+			<p class="alert warn" role="status">{t('bank.preview_stale')}</p>
 		{/if}
 
 		{#if preview.format === 'csv'}
@@ -184,36 +212,38 @@
 			</details>
 		{/if}
 
-		<div class="table-wrap preview">
-			<table class="table">
-				<thead>
-					<tr><th>{t('bank.col.date')}</th><th>{t('bank.col.description')}</th><th class="num">{t('bank.balance')}</th><th class="num">{t('bank.col.amount')}</th></tr>
-				</thead>
-				<tbody>
-					{#each preview.lines.slice(0, 100) as l, i (i)}
-						<tr class:dup={l.duplicate}>
-							<td class="nowrap">{date(l.date)}</td>
-							<td>
-								<span>{l.description}</span>
-								{#if l.duplicate}<span class="badge">{t('bank.duplicate')}</span>{/if}
-								{#if l.counterparty || l.reference}<span class="small muted block">{[l.counterparty, l.reference].filter(Boolean).join(' · ')}</span>{/if}
-							</td>
-							<td class="num small muted">{l.balance ?? ''}</td>
-							<td class="num" class:in={Number(l.amount) > 0}><Amount value={l.amount} {currency} signed /></td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		</div>
+		{#if ready}
+			<div class="table-wrap preview">
+				<table class="table">
+					<thead>
+						<tr><th>{t('bank.col.date')}</th><th>{t('bank.col.description')}</th><th class="num">{t('bank.balance')}</th><th class="num">{t('bank.col.amount')}</th></tr>
+					</thead>
+					<tbody>
+						{#each preview.lines.slice(0, 100) as l, i (i)}
+							<tr class:dup={l.duplicate}>
+								<td class="nowrap">{date(l.date)}</td>
+								<td>
+									<span>{l.description}</span>
+									{#if l.duplicate}<span class="badge">{t('bank.duplicate')}</span>{/if}
+									{#if l.counterparty || l.reference}<span class="small muted block">{[l.counterparty, l.reference].filter(Boolean).join(' · ')}</span>{/if}
+								</td>
+								<td class="num small muted">{l.balance ?? ''}</td>
+								<td class="num" class:in={Number(l.amount) > 0}><Amount value={l.amount} {currency} signed /></td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		{/if}
 	{/if}
 
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 
 	<div class="row end">
 		{#if preview}
-			<button type="button" class="btn ghost" onclick={() => (preview = null)}>{t('common.back')}</button>
-			<button type="button" class="btn primary" onclick={doImport} disabled={busy || !preview.new}>
-				{t('bank.do_import', { n: preview.new })}
+			<button type="button" class="btn ghost" disabled={busy} onclick={() => { preview = null; reviewed = null; }}>{t('common.back')}</button>
+			<button type="button" class="btn primary" onclick={doImport} disabled={busy || !ready || !preview.new}>
+				{ready ? t('bank.do_import', { n: preview.new }) : t('bank.import')}
 			</button>
 		{:else}
 			<button type="button" class="btn ghost" onclick={oncancel}>{t('common.cancel')}</button>

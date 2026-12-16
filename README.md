@@ -434,8 +434,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   draft purchase in that member's inbox; and the margin on stock sold between members is deferred until the goods are
   resold outside the group ([details](docs/CONSOLIDATION.md)).
 - **Bank** ([details](docs/BANK.md)):
-  - statement import: CSV with mapping, MT940, CAMT.053, OFX, QIF, or live bank feeds through a separately
-    deployed bank bridge ([details](docs/BANK-CONNECTORS.md));
+  - statement import from CSV, MT940, CAMT.053, OFX or QIF. Preview column mappings and amounts before importing.
+    Live bank feeds use a separately deployed bank bridge ([details](docs/BANK-CONNECTORS.md));
   - **Verify with your bank**: a supplier's or an employee's UAE IBAN checked through the bank connection (whether it
     has an account and whose it is), kept as evidence for the supplier checks; a mismatch warns on the supplier's
     purchases and before the WPS file, and never blocks anything

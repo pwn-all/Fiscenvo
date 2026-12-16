@@ -99,6 +99,14 @@ export type CsvMapping = {
 	date_format: string;
 	decimal_comma: boolean;
 };
+export type BankImportReview = { account: string; content: string; filename: string; mapping?: CsvMapping };
+
+/** Return the exact reviewed request. Both mappings come from the same ordered set of form fields. */
+export function reviewedImport(reviewed: BankImportReview | null, current: BankImportReview): BankImportReview | null {
+	if (!reviewed || reviewed.account !== current.account || reviewed.content !== current.content || reviewed.filename !== current.filename) return null;
+	return JSON.stringify(reviewed.mapping) === JSON.stringify(current.mapping) ? reviewed : null;
+}
+
 export type PreviewLine = {
 	date: string;
 	amount: string;
