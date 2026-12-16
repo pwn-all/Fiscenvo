@@ -404,7 +404,7 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | GET | `/files/attachments` | – | `[{source: "expense" \| "inbox" \| "contract" \| "employee_document", id, name, mime, date, content, record}]` |
 | GET | `/files/folders` | – | `Folder[]` the member sees, by path |
 | POST | `/files/folders` | `{name, parent_id?, area?, members?, retention_years?}` | `201 Folder` (`403` for access or retention from a non-admin) |
-| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle; `403 owner_only` to shorten retention) |
+| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle or past the depth limit; `403 owner_only` to shorten retention). Folders are made and moved one at a time per company, each checked against the tree as it is then, so two moves at once cannot make a loop |
 | DELETE | `/files/folders/:id` | – | `204` to the trash (`409 folder_not_empty`) |
 | GET | `/files/links` | – | `PublicLink[]` (shares, signatures and requests the member sees) |
 | DELETE | `/files/links/:id` | – | `204` (revoked; `403 area_restricted` unless `can_write`) |

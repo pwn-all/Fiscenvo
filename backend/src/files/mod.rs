@@ -285,6 +285,17 @@ pub fn keep_until(added: Date, years: u32) -> Date {
     Date::from_calendar_date(year, Month::December, 31).unwrap_or(Date::MAX)
 }
 
+/// Serialises changes to the company's folder tree (a folder made or moved): each reads the tree after taking it, so
+/// two moves never both pass their checks against the tree as it was (each folder inside the other: a loop no one can
+/// open) and the depth limit holds.
+async fn lock_tree(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("file-tree:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
 /// Holds `folder` until the commit if it is live (the top level always is), so it cannot go to the trash meanwhile:
 /// `trash::move_to_trash` locks it before checking that it is empty, and sees what was put in it. A file or folder
 /// left live in a trashed folder would be hidden, then purged with it.
@@ -1421,6 +1432,8 @@ async fn create_folder(
 ) -> AppResult<(StatusCode, Json<Value>)> {
     ctx.require(Role::Accountant)?;
     check_folder(&st, &ctx, &mut req, None).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_tree(&mut tx, &ctx).await?;
     let tree = Tree::load(&st, &ctx, false).await?;
     if !tree.reaches(&ctx, req.parent_id, false) {
         return Err(AppError::field("parent_id", "not_found"));
@@ -1434,7 +1447,6 @@ async fn create_folder(
     let id = Uuid::now_v7();
     let data =
         FolderData { name: req.name, area: req.area, members: req.members, retention_years: req.retention_years };
-    let mut tx = ctx.begin(&st.db).await?;
     if !hold_folder(&mut tx, &ctx, req.parent_id).await? {
         return Err(AppError::field("parent_id", "not_found"));
     }
@@ -1465,6 +1477,8 @@ async fn update_folder(
     Input(mut req): Input<FolderIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_tree(&mut tx, &ctx).await?;
     let tree = Tree::load(&st, &ctx, false).await?;
     if !tree.reaches(&ctx, Some(id), false) {
         return Err(AppError::not_found());
@@ -1496,7 +1510,6 @@ async fn update_folder(
     }
     let data =
         FolderData { name: req.name, area: req.area, members: req.members, retention_years: req.retention_years };
-    let mut tx = ctx.begin(&st.db).await?;
     if !hold_folder(&mut tx, &ctx, req.parent_id).await? {
         return Err(AppError::field("parent_id", "not_found"));
     }
