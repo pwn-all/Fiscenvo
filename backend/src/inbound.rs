@@ -237,6 +237,21 @@ fn party(n: Option<Node>) -> PartyInfo {
     }
 }
 
+/// Why a stored document could not be read (`parse_ubl`, `fetch`), as the code the web translates (`inberr.<code>`). The
+/// English text is kept: rows stored before have only it.
+fn error_code(error: &str) -> Option<&'static str> {
+    [
+        ("Not well-formed XML", "not_xml"),
+        ("Not a UBL 2.1", "not_ubl"),
+        ("The invoice number", "no_number"),
+        ("The issue date", "no_issue_date"),
+        ("The supplier name", "no_supplier"),
+        ("Not brought in", "too_large"),
+    ]
+    .into_iter()
+    .find_map(|(start, code)| error.starts_with(start).then_some(code))
+}
+
 /// Parses a UBL 2.1 invoice or credit note (PINT AE or any UBL profile) and checks its arithmetic.
 /// The XML parser refuses DTDs, so external entities can never be fetched.
 pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
@@ -1063,6 +1078,7 @@ impl Stored {
             "id": self.id, "source": self.source, "status": self.status, "received_at": rfc3339(self.received_at),
             "expense_id": self.expense_id, "invoice_id": self.doc.invoice_id,
             "raised_by_buyer": p.is_some_and(|p| raised_by_buyer(p, us)), "filename": self.doc.filename, "error": self.doc.error,
+            "error_code": self.doc.error.as_deref().and_then(error_code),
             "kind": p.map(|p| p.kind.clone()), "number": p.map(|p| p.number.clone()), "issue_date": p.map(|p| p.issue_date.clone()),
             "supplier_name": p.map(|p| p.supplier.name.clone()), "supplier_trn": p.and_then(|p| p.supplier.trn.clone()),
             "currency": p.map(|p| p.currency.clone()), "total": p.map(|p| p.payable), "sender": self.doc.sender,
@@ -2329,6 +2345,20 @@ mod tests {
     #[test]
     fn refuses_non_invoices_and_entities() {
         assert!(parse_ubl("<Order xmlns=\"urn:x\"/>").is_err());
+        // Every reason a document is not read has a code the web translates.
+        let unread = [
+            "<Invoice".to_string(),
+            "<Order xmlns=\"urn:x\"/>".into(),
+            SAMPLE.replacen("<cbc:ID>", "<cbc:Note>", 1).replacen("</cbc:ID>", "</cbc:Note>", 1),
+            SAMPLE.replace("<cbc:IssueDate>", "<cbc:Note>").replace("</cbc:IssueDate>", "</cbc:Note>"),
+            SAMPLE.replace("RegistrationName", "CompanyID"),
+        ];
+        let codes: Vec<_> = unread.iter().map(|x| parse_ubl(x).err().as_deref().and_then(error_code)).collect();
+        assert_eq!(
+            codes,
+            [Some("not_xml"), Some("not_ubl"), Some("no_number"), Some("no_issue_date"), Some("no_supplier")].to_vec()
+        );
+        assert_eq!(error_code("Not brought in: the provider's copy is larger than 10 MB"), Some("too_large"));
         let xxe = "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\">&e;</Invoice>";
         assert!(parse_ubl(xxe).is_err(), "DTDs are refused");
     }
