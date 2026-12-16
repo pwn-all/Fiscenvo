@@ -179,7 +179,7 @@ names would let a file probe which accounts exist and show their names in the hi
 The JSON backup of earlier versions (`format: "fiscenvo/backup"`, `version: 1`) is still restored by
 `POST /import/backup` (Settings → Import / Export → Backup file from an earlier version): customers, invoices and
 expenses, merged with duplicates skipped. There "duplicate" means a record the company already has: an invoice
-with the same number, a customer with the same TRN or name, an expense with the same supplier, document number
+with the same number, a customer with the same TRN or name, an expense with the same supplier, kind, document number
 and date (without a number, the same amounts and description), each matched once. Every expense of the file
 comes back, the same supplier document on two dates included, and restoring a file twice adds nothing. Those files do not hold deleted customers, so an issued document
 whose customer was deleted comes back with its frozen buyer and no customer link; rows whose kind differs

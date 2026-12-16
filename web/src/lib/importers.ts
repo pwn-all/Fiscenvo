@@ -81,6 +81,8 @@ export const SYNONYMS = {
 		supplier_name: ['vendor', 'vendorname', 'supplier', 'suppliername', 'payee', 'merchant', 'contact', 'contactname'],
 		supplier_trn: ['vendortrn', 'suppliertrn', 'trn', 'taxregistrationnumber', 'vatnumber', 'taxnumber'],
 		document_number: ['reference', 'referencenumber', 'ref', 'billnumber', 'billno', 'invoicenumber', 'invoiceno', 'documentnumber'],
+		credit_note: ['iscredit', 'iscreditnote', 'creditnote', 'documenttype', 'transactiontype', 'type', 'credit'],
+		original_document: ['originaldocument', 'originalinvoice', 'originalinvoicenumber', 'originalbillnumber'],
 		description: ['description', 'memo', 'notes', 'details', 'account', 'expenseaccount', 'item'],
 		net: ['subtotal', 'net', 'netamount', 'amountexclvat', 'amountbeforetax', 'amount', 'expenseamount'],
 		vat: ['vat', 'vatamount', 'tax', 'taxamount'],
@@ -381,8 +383,19 @@ export async function readXlsx(buf: ArrayBuffer): Promise<Csv> {
 	return { headers: (head?.cells ?? []).map((h) => h.trim()), rows };
 }
 
-export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): ExpenseInput {
+/** Boolean credit flags and document types used by purchase and opening exports.
+ * A non-empty unknown value must reach validation instead of reversing a sign. */
+function documentKind(raw: string): 'bill' | 'credit' | 'debit' | null {
+	const kind = raw.trim().toLowerCase().replace(/[\s_-]/g, '');
+	if (!raw.trim() || ['0', 'false', 'n', 'no', 'bill', 'invoice', 'taxinvoice', 'purchase', 'expense', 'vendorbill', 'supplierbill', 'salesinvoice', 'purchaseinvoice', 'accrec', 'accpay'].includes(kind)) return 'bill';
+	if (['1', 'true', 'y', 'yes', 'cn', 'credit', 'creditnote', 'taxcreditnote', 'creditmemo', 'vendorcredit', 'suppliercredit', 'suppliercreditnote', 'return', 'salesreturn', 'purchasereturn', 'accreccredit', 'accpaycredit'].includes(kind)) return 'credit';
+	if (['dn', 'debit', 'debitnote', 'supplierdebitnote'].includes(kind)) return 'debit';
+	return null;
+}
+
+export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Omit<ExpenseInput, 'credit_note'> & { credit_note: boolean | null } {
 	const get = cellOf(cells, map);
+	const kind = documentKind(get('credit_note'));
 	let net = normDecimal(get('net'));
 	let vat = normDecimal(get('vat'));
 	const total = normDecimal(get('total'));
@@ -396,6 +409,9 @@ export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Expe
 		supplier_trn: opt(get('supplier_trn').replace(/\D/g, '')),
 		supplier_country: 'AE',
 		document_number: opt(get('document_number')),
+		credit_note: kind === null ? null : kind === 'credit',
+		debit_note: kind === 'debit',
+		original_document: opt(get('original_document')),
 		description: get('description') || supplier,
 		category: 'other',
 		currency: (get('currency') || 'AED').toUpperCase(),

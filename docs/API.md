@@ -1476,14 +1476,20 @@ saved). PDFs are supported with Anthropic, OpenAI and Google; xAI, Qwen and Deep
 **Duplicates.** A new expense (also one saved from a scanned document, `POST /documents/:id/convert` with
 `{ expense: { …, allow_duplicate? } }`, and one created by the AI assistant) whose supplier document is
 already recorded by an expense not in the trash is refused with `409 duplicate`: the same
-`document_number` from the same supplier, by `supplier_trn` when both have one, otherwise by `supplier_name`,
+`document_number` and kind (bill, supplier credit or debit note) from the same supplier, by
+`supplier_trn` when both have one, otherwise by `supplier_name`,
 whatever the date. Numbers and names are compared folded: case, surrounding and repeated spaces, Unicode forms
 (composed or decomposed accents, full-width letters, no-break spaces) and invisible characters (zero-width,
 bidirectional controls) aside, so a bill typed again in another form is still caught. An edit is checked only when it changes the
-supplier or the number. Send `allow_duplicate: true` once the user confirmed it is a different document
+supplier, kind or number. Send `allow_duplicate: true` once the user confirmed it is a different document
 (a supplier that restarted its numbering); it is not stored. Received e-invoices use the same rule
 (`POST /inbound/:id/convert`, `allow_duplicate`) and so do imports (`POST /import/expenses`: the preview lists
 the rows in `duplicates`, `allow_duplicates` imports the confirmed ones). Expenses without a document number are never checked.
+
+The purchase CSV includes `document_type` and `original_document`. For `POST /import/expenses`,
+use the boolean fields `credit_note` and `debit_note`. Flat rows with the same supplier, kind,
+number and date become lines of one purchase. Conflicting header details, including currency or
+due date, reject the group with `inconsistent_header` in the row errors.
 
 **Concurrent edits.** `PUT /expenses/:id` with the `updated_at` the expense was read with is refused with
 `409 expense_changed` when someone changed it since; without it the version the request itself read is
@@ -2111,7 +2117,7 @@ type DocumentItem = {
 | GET | `/api/companies/:cid/export/customers.csv` \| `invoices.csv` \| `expenses.csv` | – | accountant+ | CSV download (UTF-8 with BOM for Excel) |
 | POST | `/api/companies/:cid/import/customers` | `{rows: CustomerInput[], dry_run?: boolean}` | accountant+ | `ImportResult` |
 | POST | `/api/companies/:cid/import/expenses` | `{rows: ExpenseInput[], dry_run?: boolean, allow_duplicates?: number[]}` | accountant+ | `ImportResult`. A row whose supplier document is already recorded (pending and rejected purchases too) or is on an earlier row of the file, on any date (the rule of [manual entry](#expenses-purchases-input-vat)), is listed in `duplicates` and not created unless its index is in `allow_duplicates` (the user confirmed it is another document). The check and the insert run under the lock manual entry takes, so a purchase typed in at the same moment is seen by one or the other. With expense approvals on, rows follow the same rule as a manual entry: they may be created `pending` (out of the books until approved) |
-| POST | `/api/companies/:cid/import/backup` | `{backup: object, dry_run?: boolean}` | admin+ | Restores a JSON backup made by an earlier version (`version: 1`): `ImportResult` (customers, invoices, expenses), merged with duplicates skipped. Every expense of the file is restored as it was (two purchases with the same supplier document on different dates both come back); one is skipped only for an expense already in the company with the same supplier, number and date (without a number: the same amounts and description), each matched once, so restoring a file twice adds nothing. Pending and rejected expenses stay so; applied credit and credit notes keep pointing at their (restored or already present) documents. An issued document whose customer was deleted (deleted customers are not in the file) comes back with its frozen buyer and no customer link. Refused rows: a kind that differs from the document's (`kind: invalid`), payments on a draft or malformed (`payments: invalid`) or dated in a filed VAT period (`payments: period_locked`). Session only |
+| POST | `/api/companies/:cid/import/backup` | `{backup: object, dry_run?: boolean}` | admin+ | Restores a JSON backup made by an earlier version (`version: 1`): `ImportResult` (customers, invoices, expenses), merged with duplicates skipped. Every expense of the file is restored as it was (two purchases with the same supplier document on different dates both come back); one is skipped only for an expense already in the company with the same supplier, kind, number and date (without a number: the same amounts and description), each matched once, so restoring a file twice adds nothing. Pending and rejected expenses stay so; applied credit and credit notes keep pointing at their (restored or already present) documents. An issued document whose customer was deleted (deleted customers are not in the file) comes back with its frozen buyer and no customer link. Refused rows: a kind that differs from the document's (`kind: invalid`), payments on a draft or malformed (`payments: invalid`) or dated in a filed VAT period (`payments: period_locked`). Session only |
 
 ```ts
 type ImportResult = {

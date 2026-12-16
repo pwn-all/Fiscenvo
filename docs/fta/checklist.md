@@ -229,7 +229,7 @@ was processed)?"**
   A purchase with the same supplier document as one already recorded (not in the trash; waiting for
   approval or rejected ones count) is refused with `409 duplicate`, whether it is typed in, saved from a
   scanned receipt, entered by the AI assistant or converted from a received e-invoice. "The same" means
-  the same document number (case and surrounding spaces aside) from the same supplier: by TRN when both
+  the same document kind and number (case and surrounding spaces aside) from the same supplier, by TRN when both
   have one, otherwise by name. The date does not matter, so a number repeated a year later is caught too;
   a supplier that really restarts its numbering is recorded only after the user confirms it in a dialog
   (`allow_duplicate`). Billing a purchase order with a supplier invoice number runs the same check and dialog.
@@ -495,10 +495,10 @@ the numbers used elsewhere stay valid.
    optional last day and whether it covers credit notes are recorded and checked, and documents a customer
    self-bills for the company are booked as its sales (B105, B112; [E-INVOICING.md](../E-INVOICING.md#self-billed-by-your-customers)).
 4. *Closed 12 December 2026:* duplicate purchases (2.17). Manual entry, received e-invoices and CSV imports
-   apply one rule (folded supplier and number, any date); the import preview lists such rows, including
+   apply one rule (folded supplier and number, same kind, any date). The import preview lists such rows, including
    repeats within the file, and imports only those the user ticks. A restore keeps every purchase: the full
    backup goes into an empty company; the older JSON backup skips only a record already present (same
-   supplier, number and date). The import checks and inserts under the lock manual entry takes, so a purchase
+   supplier, kind, number and date). The import checks and inserts under the lock manual entry takes, so a purchase
    typed in at the same moment is recorded once (`fta_gaps.rs`, `an_import_and_a_purchase_typed_in_at_once`).
 5. *Closed 12 December 2026:* concurrency of expenses, customers and items (2.20).
 6. *Closed 12 December 2026:* fixed assets and payroll under the period lock (2.22).

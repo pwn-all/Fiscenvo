@@ -1646,21 +1646,32 @@ pub async fn pending_ids(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) 
     .await?)
 }
 
-/// The same supplier document: the same number (case and surrounding spaces aside) from the same supplier,
-/// by TRN when both have one, else by name. `(trn, name, number)`; shared by manual entry and received
-/// e-invoices (FTA checklist 2.17).
-pub fn same_document(a: (Option<&str>, &str, Option<&str>), b: (Option<&str>, &str, Option<&str>)) -> bool {
-    // Folded: the same bill typed with a decomposed accent or a zero-width space is still the same bill.
-    let norm = v::fold;
-    matches!((a.2, b.2), (Some(x), Some(y)) if !x.trim().is_empty() && norm(x) == norm(y))
-        && match (a.0, b.0) {
-            (Some(x), Some(y)) => x == y,
-            _ => norm(a.1) == norm(b.1),
-        }
+/// A bill, credit note and debit note can use separate numbering series.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Document<'a> {
+    pub trn: Option<&'a str>,
+    pub name: &'a str,
+    pub number: Option<&'a str>,
+    pub credit: bool,
+    pub debit: bool,
 }
 
-fn document_of(d: &ExpenseData) -> (Option<&str>, &str, Option<&str>) {
-    (d.supplier_trn.as_deref(), &d.supplier_name, d.document_number.as_deref())
+/// Shared by manual entry, imports and received e-invoices (FTA checklist 2.17).
+pub(crate) fn same_document(a: Document<'_>, b: Document<'_>) -> bool {
+    a.credit == b.credit
+        && a.debit == b.debit
+        && matches!((a.number, b.number), (Some(x), Some(y)) if !x.trim().is_empty() && v::fold(x) == v::fold(y))
+        && crate::suppliers::same(a.trn, a.name, b.trn, b.name)
+}
+
+pub(crate) fn document_of(d: &ExpenseData) -> Document<'_> {
+    Document {
+        trn: d.supplier_trn.as_deref(),
+        name: &d.supplier_name,
+        number: d.document_number.as_deref(),
+        credit: d.credit_note,
+        debit: d.debit_note,
+    }
 }
 
 /// `409 duplicate` when a purchase not in the trash (pending and rejected ones too) already records the

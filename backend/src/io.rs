@@ -313,6 +313,8 @@ async fn export_csv(
                         "net_aed",
                         "recoverable_vat_aed",
                         "total_aed",
+                        "document_type",
+                        "original_document",
                     ],
                     &extra,
                 ),
@@ -337,6 +339,14 @@ async fn export_csv(
                             json!(t.net_aed),
                             json!(t.recoverable_vat_aed),
                             json!(t.total_aed),
+                            json!(if d.credit_note {
+                                "credit_note"
+                            } else if d.debit_note {
+                                "debit_note"
+                            } else {
+                                "bill"
+                            }),
+                            json!(d.original_document),
                         ],
                         more,
                     ]
@@ -650,6 +660,11 @@ fn waiting(row: &Value) -> bool {
 }
 
 fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Date)> {
+    for kind in ["credit_note", "debit_note"] {
+        if row.get(kind).is_some_and(|v| !v.is_boolean()) {
+            return Err(AppError::field(kind, "invalid"));
+        }
+    }
     let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
     // A restored bill keeps the payments that moved money (links to other records do not survive their new ids), as
     // `add_payment` takes them: a money method, a reference of 100 characters at most, a bank account's code or cash;
@@ -713,16 +728,33 @@ const LINE_KEYS: [&str; 11] = [
     "deductibility",
 ];
 
-/// Rows of one supplier document (the same supplier, number and date: a file with a row per bill line, as other
-/// apps export bills) become one purchase with a line per row, its header from the first row. Each purchase comes
-/// with the index of its first row, which reports and confirmations name.
-pub(crate) fn group_lines(rows: Vec<Value>) -> Vec<(usize, Value)> {
-    let key = |r: &Value| -> Option<(String, String, String)> {
+type ExpenseKey = (String, String, String, bool, bool);
+
+/// One supplier, number, date and document kind per purchase. A credit reduces input
+/// VAT (Decree-Law 8/2017 Art. 63(2)), even if the supplier reuses the bill's number.
+pub(crate) fn group_lines(rows: Vec<Value>) -> Vec<(usize, AppResult<Value>)> {
+    let key = |r: &Value| -> Option<ExpenseKey> {
         let s = |k: &str| r.get(k).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty());
         let number = s("document_number").filter(|_| r.get("lines").is_none())?;
         let supplier =
             s("supplier_trn").map(v::compact_upper).unwrap_or_else(|| v::fold(s("supplier_name").unwrap_or("")));
-        Some((supplier, v::fold(number), s("date")?.to_string()))
+        Some((supplier, v::fold(number), s("date")?.to_string(), r["credit_note"] == true, r["debit_note"] == true))
+    };
+    // Number, date and supplier are compared in normalised form. Even when
+    // the TRN matches, conflicting supplier names need correction.
+    let header = |r: &Value| {
+        let mut h = serde_json::Map::new();
+        h.insert("supplier_name".into(), json!(r["supplier_name"].as_str().map(v::fold)));
+        for (k, v) in r.as_object().into_iter().flatten() {
+            if LINE_KEYS.contains(&k.as_str())
+                || matches!(k.as_str(), "document_number" | "date" | "supplier_trn" | "supplier_name")
+                || (matches!(k.as_str(), "credit_note" | "debit_note") && v.is_boolean())
+            {
+                continue;
+            }
+            h.insert(k.clone(), v.clone());
+        }
+        h
     };
     let line = |r: &Value| -> Value {
         let mut l = serde_json::Map::new();
@@ -733,33 +765,41 @@ pub(crate) fn group_lines(rows: Vec<Value>) -> Vec<(usize, Value)> {
         }
         Value::Object(l)
     };
-    let mut out: Vec<(usize, Value)> = Vec::new();
-    let mut first: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut out = Vec::new();
+    let mut groups: HashMap<ExpenseKey, Vec<(usize, Value)>> = HashMap::new();
     for (i, row) in rows.into_iter().enumerate() {
-        let Some(k) = key(&row) else {
-            out.push((i, row));
-            continue;
-        };
-        match first.get(&k) {
-            Some(&at) => {
-                let head = &mut out[at].1;
-                if head.get("lines").is_none() {
-                    let own = line(head);
-                    head["lines"] = json!([own]);
-                }
-                let new = line(&row);
-                match head["lines"].as_array_mut() {
-                    // The same line again is the document twice (a row copied): left to the duplicate rule.
-                    Some(lines) if !lines.contains(&new) => lines.push(new),
-                    _ => out.push((i, row)),
-                }
-            }
-            None => {
-                first.insert(k, out.len());
-                out.push((i, row));
-            }
+        if let Some(k) = key(&row) {
+            groups.entry(k).or_default().push((i, row));
+        } else {
+            out.push((i, Ok(row)));
         }
     }
+    for group in groups.into_values() {
+        let mut rows = group.into_iter();
+        let (i, mut head) = rows.next().expect("nonempty group");
+        if !rows.as_slice().is_empty() {
+            let first = header(&head);
+            if rows.as_slice().iter().any(|(_, row)| header(row) != first) {
+                for id in std::iter::once(i).chain(rows.map(|(id, _)| id)) {
+                    out.push((id, Err(AppError::field("document_number", "inconsistent_header"))));
+                }
+                continue;
+            }
+            let mut lines = vec![line(&head)];
+            for (id, row) in rows {
+                let new = line(&row);
+                if lines.contains(&new) {
+                    // A copied row stays separate for the duplicate check.
+                    out.push((id, Ok(row)));
+                } else {
+                    lines.push(new);
+                }
+            }
+            head["lines"] = Value::Array(lines);
+        }
+        out.push((i, Ok(head)));
+    }
+    out.sort_unstable_by_key(|(i, _)| *i);
     out
 }
 
@@ -767,33 +807,48 @@ pub(crate) fn group_lines(rows: Vec<Value>) -> Vec<(usize, Value)> {
 /// or `{of_row}` of an earlier row of the file. Found by the rule of manual entry (`expenses::same_document`)
 /// on any date (FTA checklist 2.17).
 #[derive(Default)]
-struct Documents(HashMap<String, Vec<(Option<String>, String, Value)>>);
+struct Documents<T>(HashMap<(String, bool, bool), Vec<Seen<T>>>);
 
-impl Documents {
-    fn add(&mut self, d: &ExpenseData, at: Value) {
+struct Seen<T> {
+    trn: Option<String>,
+    name: String,
+    at: T,
+}
+
+impl<T> Documents<T> {
+    fn add(&mut self, d: &ExpenseData, at: T) {
         if let Some(n) = d.document_number.as_deref().filter(|n| !n.trim().is_empty()) {
-            self.0.entry(v::fold(n)).or_default().push((d.supplier_trn.clone(), d.supplier_name.clone(), at));
+            self.0.entry((v::fold(n), d.credit_note, d.debit_note)).or_default().push(Seen {
+                trn: d.supplier_trn.clone(),
+                name: d.supplier_name.clone(),
+                at,
+            });
         }
     }
-    fn find(&self, d: &ExpenseData) -> Option<&Value> {
+    fn find(&self, d: &ExpenseData) -> Option<&T> {
         let n = d.document_number.as_deref()?;
-        let this = (d.supplier_trn.as_deref(), d.supplier_name.as_str(), Some(n));
         self.0
-            .get(&v::fold(n))?
+            .get(&(v::fold(n), d.credit_note, d.debit_note))?
             .iter()
-            .find(|(trn, name, _)| expenses::same_document(this, (trn.as_deref(), name, Some(n))))
-            .map(|(.., at)| at)
+            .find(|s| crate::suppliers::same(d.supplier_trn.as_deref(), &d.supplier_name, s.trn.as_deref(), &s.name))
+            .map(|s| &s.at)
     }
 }
 
 /// Supplier, document and date. Without a document number, the amounts and the description stand in for
 /// it: two different receipts from one supplier on one day are not duplicates.
-fn expense_key(d: &ExpenseData) -> (String, String, String) {
+fn expense_key(d: &ExpenseData) -> ExpenseKey {
     let document = match d.document_number.as_deref().filter(|n| !n.is_empty()) {
         Some(n) => n.to_lowercase(),
         None => format!("{}|{}|{}", d.net_amount.normalize(), d.vat_amount.normalize(), d.description.to_lowercase()),
     };
-    (d.supplier_trn.clone().unwrap_or_else(|| d.supplier_name.to_lowercase()), document, d.date.clone())
+    (
+        d.supplier_trn.clone().unwrap_or_else(|| d.supplier_name.to_lowercase()),
+        document,
+        d.date.clone(),
+        d.credit_note,
+        d.debit_note,
+    )
 }
 
 pub(crate) async fn insert_customers(
@@ -906,6 +961,13 @@ async fn import_expenses(
     // which saves waiting for that lock may hold.
     let mut rows = Vec::new();
     for (i, row) in group_lines(req.rows) {
+        let row = match row {
+            Ok(row) => row,
+            Err(e) => {
+                report.error("expenses", i, e);
+                continue;
+            }
+        };
         let waits = waiting(&row);
         let parsed = match expense_row(row, &filed) {
             Ok((mut d, date)) => match import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await {
@@ -943,7 +1005,7 @@ async fn import_expenses(
     for e in &existing {
         documents.add(&e.data, json!({ "date": e.data.date }));
     }
-    let mut seen: HashSet<(String, String, String)> = existing.iter().map(|e| expense_key(&e.data)).collect();
+    let mut seen: HashSet<_> = existing.iter().map(|e| expense_key(&e.data)).collect();
     let (mut valid, mut duplicates) = (Vec::new(), Vec::new());
     for (i, d, date) in rows {
         if d.document_number.as_deref().is_some_and(|n| !n.trim().is_empty()) {
@@ -1252,7 +1314,7 @@ async fn import_backup(
     // Expenses: every row of the file is restored as it was, the same supplier document on two dates (a confirmed
     // duplicate) included. A row is skipped only for a purchase already here with the same key (pending and
     // rejected ones too), each matched once, so restoring a file twice adds nothing.
-    let mut here: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut here: HashMap<ExpenseKey, usize> = HashMap::new();
     // A reversed purchase here is out of the books: a row of the file is not it.
     for e in expenses::load_range_all(&st, &ctx, None, None).await?.into_iter().filter(|e| e.data.reversal.is_none()) {
         *here.entry(expense_key(&e.data)).or_default() += 1;
@@ -1530,7 +1592,7 @@ mod tests {
             row("GS-1", "2026-11-21", "Same number, another day", "5", "zero"),
             row("GS-1", "2026-11-20", "Shelving", "1000", "standard"),
         ];
-        let grouped = group_lines(rows);
+        let grouped: Vec<_> = group_lines(rows).into_iter().map(|(i, r)| (i, r.unwrap())).collect();
         // The copied row (4) stays a document of its own, for the duplicate rule to flag.
         assert_eq!(grouped.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 3, 4]);
         let lines = grouped[0].1["lines"].as_array().unwrap();

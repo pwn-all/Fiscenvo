@@ -808,6 +808,47 @@ async fn excise_and_corporate_tax_files_are_sealed() {
     assert_eq!(check(&mut b, &pdf).await["status"], "changed");
 }
 
+/// A bill and its credit can have the same number in different series. VAT on the
+/// credit reduces input tax in the period of receipt (Decree-Law 8/2017 Art. 63(2)).
+#[tokio::test]
+async fn purchase_import_keeps_document_kinds_and_checks_headers() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let mut bill = expense("2026-03-01", "Atlas", Some("100111222333003"), Some("12"));
+    let mut credit = bill.clone();
+    credit["credit_note"] = json!(true);
+    credit["description"] = json!("Office supplies returned");
+    credit["original_document"] = json!("12");
+    let path = format!("{base}/import/expenses");
+    let rows = json!({"rows":[bill,credit]});
+    let result = b.ok("POST", &path, Some(rows.clone())).await;
+    assert_eq!(result["created"]["expenses"], 2, "{result}");
+    let docs = b.ok("GET", &format!("{base}/expenses"), None).await;
+    let docs = docs.as_array().unwrap();
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs.iter().filter(|d| d["credit_note"] == true).count(), 1);
+    assert!(docs.iter().all(|d| d["net_amount"].as_str().unwrap().parse::<rust_decimal::Decimal>() == Ok(100.into())));
+    let csv = String::from_utf8(download(&b, &format!("{base}/export/expenses.csv")).await).unwrap();
+    assert!(csv.lines().next().unwrap().contains("document_type"));
+    assert!(csv.contains("credit_note") && csv.contains("bill"));
+    let repeat = b.ok("POST", &path, Some(rows)).await;
+    assert_eq!(repeat["skipped"], 2, "{repeat}");
+    let entry = format!("{base}/expenses");
+    for row in [&mut bill, &mut credit] {
+        row["document_number"] = json!("13");
+        b.ok("POST", &entry, Some(row.clone())).await;
+    }
+    // Neither the first header nor a copied line can slip through a mixed group.
+    bill["document_number"] = json!("14");
+    let mut other = bill.clone();
+    other["description"] = json!("Second line");
+    other["currency"] = json!("USD");
+    other["exchange_rate"] = json!("3.6725");
+    let mixed = json!({"rows":[bill,bill,other]});
+    let bad = b.ok("POST", &path, Some(mixed)).await;
+    assert_eq!(bad["created"]["expenses"], 0, "{bad}");
+    assert!(!bad["errors"].as_array().unwrap().is_empty());
+}
+
 /// A file import and a purchase typed in at the same moment take the same lock (2.17): whichever takes it first
 /// records the bill, and the other sees it, so the document is recorded once.
 #[tokio::test]

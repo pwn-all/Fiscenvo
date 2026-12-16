@@ -163,9 +163,15 @@
 	const previewCols = $derived(
 		kind === 'customers'
 			? (['name', 'legal_name', 'trn', 'email', 'city', 'country'] as const)
-			: (['date', 'supplier_name', 'document_number', 'net_amount', 'vat_amount', 'treatment'] as const)
+			: (['date', 'supplier_name', 'document_number', 'credit_note', 'net_amount', 'vat_amount', 'treatment'] as const)
 	);
-	const cell = (r: Record<string, any>, k: string) => (k === 'city' || k === 'country' ? (r.address?.[k] ?? '') : (r[k] ?? ''));
+	function cell(r: Record<string, any>, k: string) {
+		if (k === 'credit_note') {
+			if (r.credit_note === null) return t('v.invalid');
+			return r.credit_note ? t('exp.credit_note') : r.debit_note ? t('io.field.debit_note') : t('io.purchase');
+		}
+		return k === 'city' || k === 'country' ? (r.address?.[k] ?? '') : (r[k] ?? '');
+	}
 	const rowAt = (i: number) => (rows[i] ?? {}) as Record<string, any>;
 	const toImport = $derived(csvResult ? created(csvResult) + allowed.length : 0);
 </script>

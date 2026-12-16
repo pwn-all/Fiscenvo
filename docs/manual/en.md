@@ -1334,7 +1334,11 @@ recorded?** Choose **Record anyway** only if it is a different document, for exa
 restarted its numbering in a new year. The same check applies to receipts saved from **Documents**, to
 received e-invoices and to purchases imported from a CSV file (**Settings → Import / Export**): **Check**
 lists such rows under **Possible duplicates**, with the date of the purchase already recorded or the
-earlier line of the file, and only the rows you tick are imported.
+earlier line of the file, and only the rows you tick are imported. Bills, credit notes and debit
+notes have separate numbering. In a CSV map **Document type or credit flag** to the kind or a
+yes/no credit column. Enter amounts as positive values. Lines for the same document must agree
+on header details such as currency. The credit reduces input VAT when received (Decree-Law
+8 of 2017, Article 63(2)).
 
 **Someone else changed it.** If another user saved a change to the same expense after you opened it,
 your save is refused with "Someone else changed this purchase after you opened it". Close the expense,

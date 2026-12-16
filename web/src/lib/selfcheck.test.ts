@@ -202,6 +202,17 @@ test('row mapping: customers and expenses', () => {
 	assert.deepEqual([zero.vat_amount, zero.treatment], ['0.00', 'out_of_scope']);
 });
 
+test('purchases keep credit and debit notes distinct from bills', () => {
+	const map = autoMap(['Supplier', 'Document Type', 'Original document', 'Net'], 'expenses');
+	const mapRow = (kind: string) => mapExpense(['Atlas', kind, 'B-10', '100'], map, 'DMY');
+	assert.equal(mapRow('Bill').credit_note, false);
+	assert.equal(mapRow('Credit Note').credit_note, true);
+	assert.equal(mapRow('TRUE').credit_note, true);
+	assert.equal(mapRow('Credit Note').original_document, 'B-10');
+	assert.equal(mapRow('Debit Note').debit_note, true);
+	assert.equal(mapRow('Unrecognised').credit_note, null);
+});
+
 // --- On-device receipt parsing -----------------------------------------------------------------
 import { amountsIn, datesIn, normalizeDigits, parseReceiptText, statedPages, toSuggestion, trnsIn } from './receipts/parse.ts';
 
@@ -1522,14 +1533,14 @@ test('fuzz_csv_parser', async (t) => {
 });
 
 test('fuzz_import_values', async (t) => {
-	const cells = ['1,234.56', '(12.50)', 'AED -5', '5-', '٣٤٥', '2026-02-29', '31/12/2026', '45672', 'Dubai', 'AE', '', '=1+1', '1.234,56'];
+	const cells = ['Credit Note', 'TRUE', 'Debit Note', '1,234.56', '(12.50)', 'AED -5', '5-', '٣٤٥', '2026-02-29', '31/12/2026', '45672', 'Dubai', 'AE', '', '=1+1', '1.234,56'];
 	const r = xorshift(2);
 	const n = rounds(1000);
 	const t0 = performance.now();
 	const presets = Object.keys(SETTLEMENT_PRESETS);
 	for (let i = 0; i < n; i++) {
 		const row = Array.from({ length: 1 + r(8) }, () => mutate(r, cells[r(cells.length)]!));
-		const map = Object.fromEntries(['name', 'legal_name', 'country', 'region', 'city', 'net', 'vat', 'total', 'date', 'basic', 'deductions', 'start', 'leave_days', 'iban'].map((f) => [f, r(row.length + 1) - 1]));
+		const map = Object.fromEntries(['name', 'legal_name', 'country', 'region', 'city', 'net', 'vat', 'total', 'date', 'credit_note', 'basic', 'deductions', 'start', 'leave_days', 'iban'].map((f) => [f, r(row.length + 1) - 1]));
 		await timed(`values #${i}`, () => {
 			for (const c of row) {
 				const d = normDecimal(c);
