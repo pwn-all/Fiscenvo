@@ -157,7 +157,9 @@ them without a member's visit.
 
 ### Request a signature
 
-For a PDF or an image. The signer opens the link, reads the document, types their name, ticks *I have read and
+For a PDF or an image. The request names the version opened for review, for both typed acceptance and
+UAE PASS. If it has been replaced, open and check the new version before requesting a signature.
+The signer opens the link, reads the document, types their name, ticks *I have read and
 accept this document* and accepts, once. The server records the time and the IP address and browser it saw;
 the typed name and the SHA-256 of the document the signer's browser received arrive encrypted. At the next
 member visit the signed copy becomes the file's newest version: an **audit trail page** (in English and
@@ -404,7 +406,7 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | DELETE | `/files/links/:id` | – | `204` (revoked; `403 area_restricted` unless `can_write`) |
 | POST | `/files/:id/share` | `{days?: 1..365, password?}` | `PublicLink` |
 | POST | `/files/folders/:id/share` | same | `PublicLink` (`409 folder_empty \| too_many_files \| too_large`) |
-| POST | `/files/:id/signature` | `{name, email?, message?, days?, send, method?: "simple" \| "uaepass"}` | `PublicLink & {emailed?, method?}` (`409 file_type` unless a PDF or image (`uaepass`: a PDF), or for a PDF that cannot be read; `409 busy` while two other PDFs are being checked for 30 s; `uaepass`: `409 not_configured`, `409 uaepass_refused`, `424 uaepass_unavailable`) |
+| POST | `/files/:id/signature` | `{version_id, name, email?, message?, days?, send, method?: "simple" \| "uaepass"}` | `PublicLink & {emailed?, method?}` (`409 version_changed` on replacement, `409 file_type` unless a PDF or image (`uaepass`: a PDF), or for a PDF that cannot be read; `409 busy` while two other PDFs are being checked for 30 s; `uaepass`: `409 not_configured`, `409 uaepass_refused`, `424 uaepass_unavailable`) |
 | GET | `/files/expiring` | – | `FileItem[]` expiring within 60 days that this member can see |
 | PUT | `/uaepass/settings` | `{base_url: "https://id.uaepass.ae" \| "https://stg-id.uaepass.ae", client_id, client_secret?}` | `{secret: true}` (the secret is omitted to keep the saved one, for the same `base_url` and `client_id` only: `422 client_secret: required` otherwise; `409 key_rotated` when the company key rotated meanwhile) |
 | GET | `/uaepass/settings` | – | `{base_url, client_id, secret}` (never the secret) |

@@ -378,6 +378,7 @@ async fn share_folder(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SignIn {
+    version_id: Option<Uuid>,
     name: String,
     email: Option<String>,
     message: Option<String>,
@@ -415,6 +416,12 @@ async fn sign(
     let tree = Tree::load(&st, &ctx, false).await?;
     let f = super::load(&st, &ctx, &tree, id, true).await?;
     let (vid, mime, ver, bytes) = super::version_bytes(&st, &ctx, id, None).await?;
+    if req.version_id.is_some_and(|seen| seen != vid) {
+        return Err(AppError::conflict(
+            "version_changed",
+            "The file changed. Review the current version before requesting a signature",
+        ));
+    }
     if !super::previewable(&mime) {
         return Err(AppError::conflict("file_type", "Only a PDF or an image can be signed"));
     }
@@ -425,6 +432,10 @@ async fn sign(
         if !tokio::task::spawn_blocking(move || crate::pdf::readable(&pdf, &slot)).await.unwrap_or(false) {
             return Err(AppError::conflict("file_type", "This PDF cannot be read; save it again as a PDF and retry"));
         }
+    }
+    // The preview, hash and both signing methods must refer to the very same immutable version.
+    if req.version_id.is_none() {
+        return Err(AppError::field("version_id", "required"));
     }
     let hash = crypto::hex(&crypto::sha256(&bytes));
     let item = Uuid::new_v4();

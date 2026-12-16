@@ -497,7 +497,7 @@ async fn files_workspace() {
         .ok(
             "POST",
             &at(&format!("files/{offer_id}/signature")),
-            Some(json!({ "name": "Khalid Nasser", "email": "khalid@oasis.ae", "message": "Please accept our offer", "send": true })),
+            Some(json!({ "name": "Khalid Nasser", "email": "khalid@oasis.ae", "message": "Please accept our offer", "send": true, "version_id":offer["version_id"] })),
         )
         .await;
     assert_eq!(sign["emailed"], true);
@@ -1036,7 +1036,14 @@ async fn links_follow_access_and_the_trash() {
             omar.call("POST", &at(&format!("files/{id}/signature")), Some(json!({ "name": "Khalid" }))).await;
         assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("file_type")));
     }
-    let sign = omar.ok("POST", &at(&format!("files/{png}/signature")), Some(json!({ "name": "Khalid" }))).await;
+    let current = omar.ok("GET", &at(&format!("files/{png}")), None).await;
+    let sign = omar
+        .ok(
+            "POST",
+            &at(&format!("files/{png}/signature")),
+            Some(json!({ "name": "Khalid","version_id":current["version_id"] })),
+        )
+        .await;
     let sl = link_of(sign["url"].as_str().unwrap());
     let spath = format!("/api/file-links/{}", sl.id);
     let hash = crypto::hex(&crypto::sha256(PNG));
@@ -1064,7 +1071,17 @@ async fn links_follow_access_and_the_trash() {
     );
     public(&mut visitor, "POST", &format!("{spath}/accept"), &sl.proof, None, Some(sealed)).await;
     omar.ok("GET", &at("files/links"), None).await;
-    assert_eq!(omar.ok("GET", &at(&format!("files/{png}")), None).await["versions"], 2);
+    let current = omar.ok("GET", &at(&format!("files/{png}")), None).await;
+    assert_eq!(current["versions"], 2);
+    // A replacement appeared after the requester read the first version.
+    let path = at(&format!("files/{png}/signature"));
+    for method in ["simple", "uaepass"] {
+        let request = json!({"name":"Khalid","version_id":current["history"][1]["id"],"method":method});
+        let (status, err) = omar.call("POST", &path, Some(request)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("version_changed")));
+    }
+    let (status, err) = omar.call("POST", &path, Some(json!({"name":"Khalid"}))).await;
+    assert_eq!((status, err["fields"]["version_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
 }
 
 /// B081: supporting documents on a journal, a bank line, a fixed asset, a purchase order, a pay run, a payment batch and
@@ -1286,7 +1303,8 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
     let photo = sid(&ceo
         .ok("POST", &at("files"), Some(json!({ "filename": "photo.png", "file": data_url("image/png", PNG) })))
         .await);
-    let ask = json!({ "name": "Khalid Nasser", "method": "uaepass" });
+    let mut ask = json!({ "name": "Khalid Nasser", "method": "uaepass" });
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{deed}")), None).await["version_id"].clone();
     let (status, err) = ceo.call("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_configured")));
     let (status, err) =
@@ -1302,9 +1320,11 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
         Some(json!({ "base_url": fake_url, "client_id": "client", "client_secret": "secret-value" })),
     )
     .await;
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{photo}")), None).await["version_id"].clone();
     let (status, err) = ceo.call("POST", &at(&format!("files/{photo}/signature")), Some(ask.clone())).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("file_type")));
 
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{deed}")), None).await["version_id"].clone();
     let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
     assert_eq!(sign["method"], "uaepass");
     assert_eq!(state.lock().unwrap().document, pdf, "UAE PASS got the document itself");
@@ -1368,6 +1388,7 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
     // UAE PASS hands back another document (or the one sent, unsigned, after an early `finished`): not kept, the link
     // opens for signing again, and its process stays for the signer to finish.
     state.lock().unwrap().tamper = true;
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{deed}")), None).await["version_id"].clone();
     let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
     let sl = link_of(sign["url"].as_str().unwrap());
     let uae = format!("/api/file-links/{}/uaepass", sl.id);
@@ -1389,6 +1410,7 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
 
     // Two members' visits at once: one stores it; the other, finding the process gone after that, leaves the link
     // signed and records nothing invalid.
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{deed}")), None).await["version_id"].clone();
     let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
     let sl = link_of(sign["url"].as_str().unwrap());
     let uae = format!("/api/file-links/{}/uaepass", sl.id);
@@ -1454,6 +1476,7 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
     ceo.app = fiscenvo::app(AppState::new(db.clone(), test_config(url)));
     let (status, err) = ceo.call("PUT", &settings, Some(json!({ "base_url": fake_url, "client_id": "client" }))).await;
     assert_eq!((status, err["fields"]["base_url"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{deed}")), None).await["version_id"].clone();
     let (status, err) = ceo.call("POST", &at(&format!("files/{deed}/signature")), Some(ask)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_configured")), "{err}");
 }
