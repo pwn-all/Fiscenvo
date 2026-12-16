@@ -848,3 +848,33 @@ async fn integrator_cannot_submit_an_unfinished_period() {
     assert!(tokio::time::timeout(std::time::Duration::from_millis(20), arrived.notified()).await.is_err());
     assert_eq!(b.ok("GET", &path, None).await["status"], "approved");
 }
+
+/// The integrator's key stays with the provider and address it was given for, like the e-invoicing provider's: an admin
+/// who points the filing provider at another host without a key sends the next return there without the saved one.
+#[tokio::test]
+async fn a_new_integrator_address_drops_the_saved_key() {
+    let Some((mut b, base, path, _, _)) = approved_return_with_bridge().await else { return };
+    let provider = format!("{base}/filing-provider");
+    let old = b.ok("GET", &provider, None).await["endpoint_url"].clone();
+    let with_key = json!({ "provider": "http", "endpoint_url": old, "api_key": "integrator-secret" });
+    assert_eq!(b.ok("PUT", &provider, Some(with_key)).await["has_api_key"], true);
+    let same = json!({ "provider": "http", "endpoint_url": old });
+    assert_eq!(b.ok("PUT", &provider, Some(same)).await["has_api_key"], true, "kept for the same address");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let log = seen.clone();
+    let router = axum::Router::new().route(
+        "/returns",
+        axum::routing::post(move |headers: axum::http::HeaderMap| async move {
+            let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
+            log.lock().unwrap().push(auth);
+            axum::Json(json!({ "status": "submitted", "reference": "OTHER" }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let moved = json!({ "provider": "http", "endpoint_url": other });
+    assert_eq!(b.ok("PUT", &provider, Some(moved)).await["has_api_key"], false);
+    b.ok("POST", &format!("{path}/submit"), None).await;
+    assert_eq!(*seen.lock().unwrap(), vec![None], "no bearer token sent to the new host");
+}

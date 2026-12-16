@@ -4818,11 +4818,13 @@ async fn put_provider(
     }
     e.opt_text("api_key", &req.api_key, 4096);
     e.finish()?;
-    current.provider = req.provider;
-    current.endpoint_url = req.endpoint_url;
-    if req.api_key.is_some() {
+    // The write-only key stays only with the provider and address it was given for (as the e-invoicing provider's).
+    let same = req.provider == current.provider && req.endpoint_url == current.endpoint_url;
+    if req.api_key.is_some() || !same {
         current.api_key = req.api_key;
     }
+    current.provider = req.provider;
+    current.endpoint_url = req.endpoint_url;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE companies SET filing_enc = $2 WHERE id = $1")
         .bind(ctx.id)

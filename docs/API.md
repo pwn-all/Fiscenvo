@@ -1663,7 +1663,8 @@ when year ends or actual use are sent before the VAT calendar is set. Kept in th
 [TAX-FILING.md](TAX-FILING.md#partial-exemption).
 
 Filing integrator (encrypted; api_key write-only), `GET/PUT /api/companies/:cid/filing-provider`:
-`{ provider: "manual" | "http" | "plugin:<install id>", endpoint_url?, api_key?, has_api_key }`.
+`{ provider: "manual" | "http" | "plugin:<install id>", endpoint_url?, api_key?, has_api_key }`. Left out, `api_key`
+keeps the stored key only when `provider` and `endpoint_url` are unchanged; otherwise the key is dropped.
 `manual` = export and file on EmaraTax yourself. `http` = bridge to an FTA-approved tax integrator (see
 `docs/TAX-FILING.md`). `plugin:<install id>` = a filing plugin granted `tax.file` ([PLUGINS.md](PLUGINS.md)):
 select the installed provider in Settings → Tax filing, which lists those of `GET …/plugins/providers?kind=filing`. A
