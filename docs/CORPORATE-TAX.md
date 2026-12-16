@@ -571,6 +571,12 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   `tax_group.computed` to every member's audit log (`tax_group.updated` / `tax_group.removed` when
   it changes).
 - Each member keeps its own CT return and computation.
+- To admit another subsidiary, edit the Tax Group. Select it under **Add subsidiaries**, enter the
+  FTA-approved first day of membership, the ownership percentage and any pre-grouping losses.
+  The company enters the consolidation group in the same update. In the Tax Group it participates
+  from that Tax Period, including in eliminations, R&D and the accounting schedule. A joining date
+  cannot change a filed period (CT Law Arts. 40(9), 41). An original member without a date starts
+  with the group.
 
 **Conditions (Art. 40(1); MD301 Art. 2–3).** The app checks, when you save and on every computation:
 
@@ -651,9 +657,14 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    group's income (MD301 Art. 7(1); the FTA's example 36). Unused amounts stay with the member.
    They meet the same continuity test as the group's losses (Art. 39, 42(5)): when the Parent's
    return says it fails, both are forfeited for good. When a submitted disclosure of a member's own return from before
-   it joined changes the losses it brings into the group (`filings::ct_carried_in` to the group's first day), the
+   it joined changes the losses it brings into the group (`filings::ct_carried_in` to its date of admission), the
    report says so against the amount declared (`pre_grouping_changed`: `{ company, declared, corrected }`): the
    declaration is yours to update (Art. 42(3)).
+   Group losses arising before a subsidiary joined cannot offset its income (Art. 42(4), CTGTGR1
+   §10.3). After pre-grouping relief, exclude the net income attributable to the subsidiaries that
+   joined after each loss arose. For example, with AED 1.6 million of income, AED 600,000 of
+   pre-grouping relief and AED 500,000 of net income attributable to new members, up to 75% of
+   AED 500,000, or AED 375,000, may come from the old pool. The shared 75% ceiling still applies.
    *Judgement:* MD301 Art. 8 wants the member's income at arm's length; the app uses its income as
    booked.
 6. Revenue for the thresholds is the members' aggregate, intra-group sales included (our cautious
@@ -846,7 +857,7 @@ predates MD229.
 | GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file, sealed like every return file ([TAX-FILING.md](TAX-FILING.md#return-files)) |
 | GET | `/api/companies/:cid/filings/ct/:start/local-file?format=csv\|xlsx\|pdf` | read | the local file's transactions (MD97 Art. 2(2)-(3)), sealed |
 | GET | `/api/companies/:cid/filings/ct/:start/qfzp-evidence?format=csv\|xlsx\|pdf` | read (tax, sales, purchases) | a Designated Zone distributor's evidence, sealed |
-| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED } }`; PUT `409 tax_group_filed` when the dates leave out a return marked filed; DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
+| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, joined_on?: { <id>: YYYY-MM-DD }, pre_grouping_losses: { <id>: AED } }`; PUT `409 tax_group_filed` when the dates leave out a return marked filed; DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
 | GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[] }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future); DELETE `?start=` → 204 (409 `disclosed`) |

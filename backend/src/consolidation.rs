@@ -92,15 +92,7 @@ async fn validate(st: &AppState, auth: &Auth, req: GroupIn, tax_group: Option<Ta
     e.text("name", &name, 1, 100);
     let mut companies = req.companies;
     companies.dedup();
-    if !(2..=20).contains(&companies.len()) || companies.iter().enumerate().any(|(i, c)| companies[..i].contains(c)) {
-        e.add("companies", "two_to_twenty");
-    }
-    for (i, id) in companies.iter().enumerate() {
-        match CompanyCtx::load(st, auth.clone(), *id).await {
-            Ok(ctx) if ctx.role >= Role::Accountant && ctx.reaches(crate::access::Area::Accounting, false) => {}
-            _ => e.add(format!("companies.{i}"), "accountant_required"),
-        }
-    }
+    validate_companies(st, auth, &companies, &mut e).await;
     let year_end_month = req.year_end_month.unwrap_or(12);
     if !(1..=12).contains(&year_end_month) {
         e.add("year_end_month", "out_of_range");
@@ -111,6 +103,27 @@ async fn validate(st: &AppState, auth: &Auth, req: GroupIn, tax_group: Option<Ta
     }
     e.finish()?;
     Ok(GroupData { name, companies, year_end_month, tax_group })
+}
+
+pub(crate) async fn validate_companies(st: &AppState, auth: &Auth, companies: &[Uuid], e: &mut Errors) {
+    if !(2..=20).contains(&companies.len()) || companies.iter().enumerate().any(|(i, c)| companies[..i].contains(c)) {
+        e.add("companies", "two_to_twenty");
+        return;
+    }
+    for (i, id) in companies.iter().enumerate() {
+        match CompanyCtx::load(st, auth.clone(), *id).await {
+            Ok(ctx) if ctx.role >= Role::Accountant && ctx.reaches(crate::access::Area::Accounting, false) => {}
+            _ => e.add(format!("companies.{i}"), "accountant_required"),
+        }
+    }
+}
+
+/// A change to the companies or Tax Group after validation requires fresh figures and access checks.
+pub(crate) fn check_definition(current: &GroupData, loaded: &GroupData) -> AppResult<()> {
+    if current.companies != loaded.companies || current.tax_group != loaded.tax_group {
+        return Err(AppError::conflict("group_changed", "Reload the group before saving changes"));
+    }
+    Ok(())
 }
 
 pub(crate) async fn store(st: &AppState, auth: &Auth, id: Uuid, g: &GroupData) -> AppResult<()> {
@@ -195,13 +208,14 @@ async fn update(
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
     let old = load_group(&st, &auth, id).await?;
-    let g = validate(&st, &auth, req, old.tax_group).await?;
+    let g = validate(&st, &auth, req, old.tax_group.clone()).await?;
     // A registered VAT group keeps its members; a company that joins it later is added here first (`vat_group::put`).
     if old.companies.iter().any(|c| !g.companies.contains(c)) {
         protect_members(&st, &auth, id, &old.companies).await?;
     }
     // The Tax Group's filed returns as stored now: one marked filed meanwhile stays.
     let (g, ()) = update_locked(&st, &auth, id, |cur| {
+        check_definition(cur, &old)?;
         let filed = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tg.filed

@@ -110,6 +110,9 @@ Account-level routes (no company in the path).
 A group can also be a Corporate Tax **Tax Group** (`tax_group`, set with `PUT /api/groups/:id/tax-group`
 by an owner of every member; see [CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)). Editing the group
 keeps it, and a change of members must leave it valid (else 422 on `companies.<i>` / `tax_group.*`).
+Add a later subsidiary through the Tax Group update. Include the company ID in both `joined_on`
+and `ownership`. The date governs Corporate Tax membership. Consolidation reports continue to use
+the current list of companies.
 
 ```ts
 type GroupIn = { name: string; companies: string[]; year_end_month?: number }; // 2–20 companies

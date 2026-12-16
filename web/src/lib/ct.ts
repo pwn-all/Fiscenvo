@@ -187,6 +187,7 @@ export type TaxGroupDef = {
 	effective_to?: string | null;
 	ownership: Record<string, string>;
 	pre_grouping_losses: Record<string, string>;
+	joined_on?: Record<string, string>;
 	/** The group returns marked filed (read only): the group keeps covering them and is not removed while they are. */
 	filed?: { start: string; end: string }[];
 };

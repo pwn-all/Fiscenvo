@@ -3105,3 +3105,105 @@ async fn a_members_scheme_year_in_a_filed_group_return_keeps_its_use() {
         "uses": [{ "year": 2, "attribution": "exempt" }, { "year": 3, "attribution": "taxable" }] });
     b.ok("PUT", &asset, Some(works(later))).await;
 }
+
+/// A subsidiary joins at an approved period boundary without reopening the earlier group returns.
+#[tokio::test]
+async fn a_new_subsidiary_joins_a_filed_group_with_its_ownership() {
+    let Some((mut ceo, _)) = owner("ctg-join").await else { return };
+    let (parent, s, gid, report) = filed_group(&mut ceo, &[]).await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let old = format!("{report}?start=2025-01-01");
+    let before = ceo.ok("GET", &old, None).await;
+    let path = format!("/api/groups/{gid}/tax-group");
+    let definition = |join: &str, pct: &str| {
+        json!({
+            "parent": parent, "effective_from": "2024-01-01", "ownership": { s.clone(): "100", x.clone(): pct },
+            "pre_grouping_losses": { s.clone(): "300000", x.clone(): "30000" }, "joined_on": { x.clone(): join }
+        })
+    };
+    let mut undated = definition("2026-01-01", "100");
+    undated.as_object_mut().unwrap().remove("joined_on");
+    let (status, err) = ceo.call("PUT", &path, Some(undated)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["fields"][format!("tax_group.joined_on.{x}")], "required");
+    let group = ceo.ok("PUT", &path, Some(definition("2026-01-01", "100"))).await;
+    assert!(group["companies"].as_array().unwrap().contains(&json!(x)));
+    assert_eq!(group["tax_group"]["joined_on"][&x], "2026-01-01");
+    for (date, pct, status) in [
+        ("2026-01-02", "100", StatusCode::UNPROCESSABLE_ENTITY),
+        ("2026-01-01", "94.99", StatusCode::UNPROCESSABLE_ENTITY),
+        ("2025-01-01", "100", StatusCode::CONFLICT),
+    ] {
+        assert_eq!(ceo.call("PUT", &path, Some(definition(date, pct))).await.0, status);
+    }
+    let after = ceo.ok("GET", &old, None).await;
+    for field in ["members", "result", "schedule"] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{x}/ledger/journals"),
+        Some(journal("2026-02-01", "1010", "4000", "100000")),
+    )
+    .await;
+    let r = ceo.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(line(&r, &x, "pre_grouping_used").as_deref(), Some("30000.00"));
+}
+
+/// CT Law Art. 42(4) and CTGTGR1 section 10.3: new subsidiaries' net income is excluded
+/// from the base for older group losses, after taking pre-grouping losses.
+#[tokio::test]
+async fn a_new_subsidiary_cannot_absorb_the_groups_old_losses() {
+    let Some((mut ceo, _)) = owner("ctg-restrict").await else { return };
+    let q = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let r = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let s = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let t = company(&mut ceo, "Falcon Transport LLC", "100567567500003").await;
+    for (company, entry) in [
+        (&q, journal("2024-06-30", "6300", "1010", "2000000")),
+        (&s, journal("2024-06-30", "6300", "1010", "600000")),
+        (&q, journal("2025-06-30", "1010", "4000", "1100000")),
+        (&s, journal("2025-06-30", "1010", "4000", "1000000")),
+        (&t, journal("2025-06-30", "6300", "1010", "500000")),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{company}/ledger/journals"), Some(entry)).await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({"name":"Falcon","companies":[q,r,s,t]}))).await;
+    let base = format!("/api/groups/{}", g["id"].as_str().unwrap());
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-group"),
+        Some(json!({
+            "parent":q, "effective_from":"2024-01-01", "ownership":{r.clone():"100",s.clone():"100",t.clone():"100"},
+            "pre_grouping_losses":{s.clone():"600000"}, "joined_on":{s.clone():"2025-01-01",t.clone():"2025-01-01"}
+        })),
+    )
+    .await;
+    let report = format!("{base}/corporate-tax");
+    let first = ceo.ok("GET", &format!("{report}?start=2024-01-01"), None).await;
+    assert_eq!(first["members"].as_array().unwrap().len(), 2);
+    assert_eq!(first["result"]["losses_after"][0]["amount"], "2000000.00");
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({"start":"2024-01-01","filed_on":"2025-06-30"}))).await;
+    let next = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    let result = &next["result"];
+    assert_eq!(result["income_before_losses"], "1600000.00");
+    assert_eq!(result["pre_grouping_used"], "600000.00");
+    assert_eq!(result["losses_used"], "975000.00");
+    assert_eq!(result["losses_after"][0]["amount"], "1625000.00");
+}
+
+/// A definition describes membership. Only the filing workflow records the return and balances.
+#[tokio::test]
+async fn a_tax_group_definition_cannot_supply_filed_returns() {
+    let Some((mut ceo, _)) = owner("ctg-new-history").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let path = format!("/api/groups/{}/tax-group", g["id"].as_str().unwrap());
+    let definition = json!({
+        "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100" },
+        "filed": [{ "start": "2025-01-01", "end": "2025-12-31", "filed_on": "2026-03-01" }]
+    });
+    let group = ceo.ok("PUT", &path, Some(definition)).await;
+    assert!(group["tax_group"]["filed"].is_null());
+}

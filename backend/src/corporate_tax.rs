@@ -514,6 +514,9 @@ pub struct Input {
     /// attributable to each member (CT Law Art. 42(3); MD 301/2024 Art. 7). Used before the pool;
     /// what is not used stays with the members, outside the pool.
     pub pre_grouping: Decimal,
+    /// Net income attributable to subsidiaries by the first day of their membership.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined_income: Vec<(Date, Decimal)>,
     /// An Exempt Person's approved exemption takes effect on this day (Art. 4(4)); `exemption_pending`: applied for
     /// (or not yet dated), so the tax is still computed.
     pub exempt_from: Option<Date>,
@@ -549,6 +552,9 @@ pub struct Result {
     pub losses_used: Decimal,
     #[serde(default)]
     pub pre_grouping_used: Decimal,
+    /// Kept for replay and corrections after a change of membership (Art. 42(4)).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined_income: Vec<(Date, Decimal)>,
     pub loss_created: Decimal,
     pub losses_forfeited: Decimal,
     /// Pool to carry into the next period.
@@ -758,10 +764,11 @@ pub fn compute(inp: &Input) -> Result {
     // 5. Losses and tax.
     let continuity = inp.loss_continuity || inp.listed || inp.entity == Entity::NaturalPerson;
     out.continuity_failed = !continuity;
+    out.joined_income = inp.joined_income.clone();
     let a = apply_losses(
         inp.losses.clone(),
         continuity,
-        inp.pre_grouping,
+        (inp.pre_grouping, &inp.joined_income),
         inp.losses_received,
         inp.losses_transferred,
         inp.end,
@@ -1064,7 +1071,15 @@ pub(crate) fn relieve_again(
     let before = round2(before + change);
     let received = r.losses_received + r.losses_received_unused;
     let continuity = !r.continuity_failed && r.losses_forfeited.is_zero();
-    let a = apply_losses(pool.clone(), continuity, pre_grouping, received, r.losses_transferred, end, before);
+    let a = apply_losses(
+        pool.clone(),
+        continuity,
+        (pre_grouping, &r.joined_income),
+        received,
+        r.losses_transferred,
+        end,
+        before,
+    );
     out.income_before_losses = before;
     // What the pool lost to continuity follows the pool; a Tax Group's pre-grouping losses lost are the caller's.
     let lost = if continuity { Decimal::ZERO } else { r.losses_available };
@@ -1097,25 +1112,18 @@ pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (V
     if r.continuity_failed || !r.losses_forfeited.is_zero() {
         return (r.losses_after.clone(), true);
     }
-    let take = |pool: &mut Vec<LossBlock>, mut left: Decimal| {
-        for b in pool.iter_mut() {
-            let t = b.amount.min(left);
-            (b.amount, left) = (b.amount - t, left - t);
-        }
-        pool.retain(|b| b.amount > Decimal::ZERO);
-        left
-    };
     let mut pool = carried.to_vec();
     pool.sort_by_key(|b| b.origin_end);
-    let have: Decimal = pool.iter().map(|b| b.amount).sum();
     let used = r.losses_used - r.pre_grouping_used;
-    let mut short = take(&mut pool, used);
+    let room = round2(r.income_before_losses * Decimal::new(75, 2)) - r.pre_grouping_used;
+    let after_pre = r.income_before_losses - r.pre_grouping_used;
+    let allowed = take_losses(&mut pool.clone(), room, after_pre, &r.joined_income);
+    let mut short = used - take_losses(&mut pool, used, after_pre, &r.joined_income);
     if r.loss_created > Decimal::ZERO {
         pool.push(LossBlock { origin_end: end, amount: r.loss_created });
     }
-    short += take(&mut pool, r.losses_transferred);
-    let room = round2(r.income_before_losses * Decimal::new(75, 2)) - r.pre_grouping_used;
-    let too_little = !r.sbr_applied && used < room && have > used;
+    short += r.losses_transferred - take_losses(&mut pool, r.losses_transferred, Decimal::ZERO, &[]);
+    let too_little = !r.sbr_applied && used < allowed;
     (pool, short.is_zero() && !too_little)
 }
 
@@ -1252,6 +1260,29 @@ struct Applied {
     transferred: Decimal,
 }
 
+/// CT Law Art. 42(4), MD 301/2024 Art. 7 and CTGTGR1 section 10.3. Losses
+/// predating a subsidiary's admission cannot shelter its income. Each later
+/// cohort relaxes the restriction only for losses arising after it joined.
+/// The 75% limit for a restricted block is cumulative, after pre-grouping relief.
+fn take_losses(pool: &mut Vec<LossBlock>, limit: Decimal, after_pre: Decimal, joined: &[(Date, Decimal)]) -> Decimal {
+    let mut used = Decimal::ZERO;
+    for block in pool.iter_mut() {
+        if used >= limit {
+            break;
+        }
+        let later = joined.iter().filter(|(on, _)| *on > block.origin_end).map(|(_, amount)| *amount);
+        let cap = match later.reduce(|a, b| a + b) {
+            Some(net) => limit.min(round2((after_pre - net) * Decimal::new(75, 2))),
+            None => limit,
+        };
+        let take = block.amount.min((cap - used).max(Decimal::ZERO));
+        block.amount -= take;
+        used += take;
+    }
+    pool.retain(|l| l.amount > Decimal::ZERO);
+    used
+}
+
 /// Art. 37-39: a loss joins the pool; otherwise the pool must be used (oldest first) up to 75% of taxable income,
 /// provided continuity holds (natural persons are not tested). A Tax Group's pre-grouping losses go first (MD 301/2024
 /// Art. 7(2)). Losses received from another company come after the company's own, within what is left of the 75%
@@ -1259,7 +1290,7 @@ struct Applied {
 fn apply_losses(
     mut pool: Vec<LossBlock>,
     continuity: bool,
-    pre_grouping: Decimal,
+    (pre_grouping, joined): (Decimal, &[(Date, Decimal)]),
     received: Decimal,
     transferred: Decimal,
     end: Date,
@@ -1292,26 +1323,15 @@ fn apply_losses(
         let mut room = round2(before * Decimal::new(75, 2));
         let pre = if continuity { round2(pre_grouping.max(Decimal::ZERO).min(room)) } else { zero };
         room -= pre;
-        let mut used = pre;
-        for block in pool.iter_mut() {
-            let take = block.amount.min(room);
-            block.amount -= take;
-            room -= take;
-            used += take;
-        }
-        pool.retain(|l| l.amount > Decimal::ZERO);
+        let ordinary = take_losses(&mut pool, room, before - pre, joined);
+        let used = pre + ordinary;
+        room -= ordinary;
         out.received = received.min(room);
         out.received_unused = received - out.received;
         (out.taxable, out.used, out.pre) = (round2(before - used - out.received), round2(used), pre);
     }
-    let mut give = round2(transferred.max(Decimal::ZERO));
-    for block in pool.iter_mut() {
-        let take = block.amount.min(give);
-        block.amount -= take;
-        give -= take;
-        out.transferred += take;
-    }
-    pool.retain(|l| l.amount > Decimal::ZERO);
+    let give = round2(transferred.max(Decimal::ZERO));
+    out.transferred = take_losses(&mut pool, give, Decimal::ZERO, &[]);
     out.after = pool;
     out
 }
@@ -1909,6 +1929,7 @@ pub fn period_input(
         losses_transferred: transfers("out"),
         interest_excluded: profile.bank_or_insurer,
         pre_grouping: Decimal::ZERO,
+        joined_income: Vec::new(),
         exempt_from: exemption.and_then(|x| x.effective_from.as_deref()).and_then(crate::validate::parse_date),
         exemption_pending: exemption.is_some_and(|x| x.effective_from.is_none()),
         // The caller keeps only the company's pre-approved projects and brings the credits in.
@@ -1968,6 +1989,7 @@ mod tests {
             losses_transferred: Decimal::ZERO,
             interest_excluded: false,
             pre_grouping: Decimal::ZERO,
+            joined_income: Vec::new(),
             exempt_from: None,
             exemption_pending: false,
             rd: None,

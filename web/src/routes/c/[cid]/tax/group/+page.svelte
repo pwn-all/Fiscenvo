@@ -66,7 +66,7 @@
 	const steps = ['parent', 'ownership', 'period'] as const;
 	let step = $state(0);
 	let setup = $state(false);
-	let draft = $state<TaxGroupDef>({ parent: '', effective_from: '', effective_to: '', ownership: {}, pre_grouping_losses: {} });
+	let draft = $state<TaxGroupDef & { joined_on: Record<string, string> }>({ joined_on: {}, parent: '', effective_from: '', effective_to: '', ownership: {}, pre_grouping_losses: {} });
 	let errs = $state<Record<string, string>>({});
 	function openSetup() {
 		const g = group!;
@@ -75,6 +75,7 @@
 			parent: tg?.parent ?? g.companies[0],
 			effective_from: tg?.effective_from ?? '',
 			effective_to: tg?.effective_to ?? '',
+			joined_on: { ...tg?.joined_on },
 			ownership: Object.fromEntries(g.companies.map((c) => [c, tg?.ownership[c] ?? ''])),
 			pre_grouping_losses: Object.fromEntries(g.companies.map((c) => [c, tg?.pre_grouping_losses[c] ?? '']))
 		};
@@ -82,20 +83,40 @@
 		step = 0;
 		setup = true;
 	}
-	const subsidiaries = $derived(group?.companies.filter((c) => c !== draft.parent) ?? []);
+	const candidates = $derived(app.me?.companies.filter((c) => c.role === 'owner' && !group?.companies.includes(c.id)) ?? []);
+	const added = $derived(Object.keys(draft.joined_on).filter((id) => !group?.companies.includes(id)).sort());
+	const members = $derived([...(group?.companies ?? []), ...added]);
+	const subsidiaries = $derived(members.filter((c) => c !== draft.parent));
+	function selectMember(id: string, selected: boolean) {
+		if (selected) {
+			draft.joined_on[id] = '';
+			draft.ownership[id] = '';
+			draft.pre_grouping_losses[id] = '';
+		} else {
+			delete draft.joined_on[id];
+			delete draft.ownership[id];
+			delete draft.pre_grouping_losses[id];
+		}
+	}
 	const conditionErrors = $derived(
 		Object.entries(errs)
 			.filter(([k]) => k.startsWith('companies.'))
-			.map(([k, v]) => `${companyName(group?.companies[Number(k.split('.')[1])] ?? '')}: ${tc('v', v)}`)
+			.map(([k, v]) => `${companyName(members[Number(k.split('.')[1])] ?? '')}: ${tc('v', v)}`)
 	);
 	async function save() {
 		if (!group) return;
 		errs = {};
-		const clean = (m: Record<string, string>) => Object.fromEntries(Object.entries(m).filter(([, v]) => v?.trim()));
+		const clean = (m: Record<string, string>) =>
+			Object.fromEntries(
+				Object.entries(m)
+					.filter(([, v]) => v?.trim())
+					.map(([id, v]) => [id, decimalInput(v).trim()])
+			);
 		const body = {
 			parent: draft.parent,
 			effective_from: draft.effective_from,
 			effective_to: draft.effective_to || null,
+			joined_on: Object.fromEntries(subsidiaries.filter((c) => added.includes(c) || draft.joined_on[c]).map((c) => [c, draft.joined_on[c]])),
 			ownership: clean(draft.ownership),
 			pre_grouping_losses: clean(draft.pre_grouping_losses)
 		};
@@ -107,7 +128,7 @@
 		} catch (e) {
 			errs = fieldErrors(e);
 			const keys = Object.keys(errs);
-			step = keys.some((k) => k.includes('ownership') || k.includes('pre_grouping')) ? 1 : keys.some((k) => k.includes('effective')) ? 2 : 0;
+			step = keys.some((k) => k.includes('ownership') || k.includes('pre_grouping') || k.includes('joined_on') || k.startsWith('companies')) ? 1 : keys.some((k) => k.includes('effective')) ? 2 : 0;
 			toastError(e);
 		}
 	}
@@ -321,13 +342,25 @@
 						{#if step === 0}
 							<Field id="tg-parent" label={t('tg.parent')} bind:value={draft.parent} options={group.companies.map((c) => ({ value: c, label: companyName(c) }))} error={errs['tax_group.parent']} />
 						{:else if step === 1}
+							{#if candidates.length}
+								<fieldset class="stack tight">
+									<legend>{t('tg.add_members')}</legend>
+									<p class="small muted">{t('tg.join_hint')}</p>
+									{#each candidates as c (c.id)}
+										<label class="row"><input type="checkbox" checked={added.includes(c.id)} disabled={members.length >= 20 && !added.includes(c.id)} onchange={(e) => selectMember(c.id, e.currentTarget.checked)} />{c.name}</label>
+									{/each}
+								</fieldset>
+							{/if}
 							<p class="small muted">{t('tg.ownership_hint')}</p>
 							{#each subsidiaries as c (c)}
+								{#if !filed.length || c in draft.joined_on}
+									<Field id="tg-join-{c}" label={t('tg.joined_on', { name: companyName(c) })} type="date" bind:value={draft.joined_on[c]} optional={!added.includes(c)} min={draft.effective_from} error={errs[`tax_group.joined_on.${c}`]} />
+								{/if}
 								<Field id="tg-own-{c}" label={t('tg.ownership', { name: companyName(c) })} bind:value={draft.ownership[c]} inputmode="decimal" dir="ltr" error={errs[`tax_group.ownership.${c}`]} />
 							{/each}
 							<p class="small muted">{t('tg.pre_grouping_hint')}</p>
 							<div class="grid c2">
-								{#each group.companies as c (c)}
+								{#each members as c (c)}
 									<Field id="tg-pre-{c}" label={t('tg.pre_grouping', { name: companyName(c) })} bind:value={draft.pre_grouping_losses[c]} inputmode="decimal" dir="ltr" optional error={errs[`tax_group.pre_grouping_losses.${c}`]} />
 								{/each}
 							</div>
