@@ -2046,7 +2046,7 @@ async fn checked_note(
         let mut lots = l.lots.clone();
         LotLine::normalize(&mut lots);
         LotLine::check(&lots, &mut e, &f("lots."));
-        if lots.iter().map(|x| x.quantity).sum::<Decimal>() > l.quantity {
+        if LotLine::total(&lots) > l.quantity {
             e.add(f("lots"), "mismatch");
         }
         match order {
@@ -2060,7 +2060,7 @@ async fn checked_note(
                     continue;
                 };
                 let total = asked.entry(n).or_default();
-                *total += l.quantity;
+                *total = total.saturating_add(l.quantity); // an out-of-range quantity is refused above
                 if *total > ol.quantity - b.tally(o.key(n as usize)).delivered {
                     e.add(f("quantity"), "out_of_range");
                 }

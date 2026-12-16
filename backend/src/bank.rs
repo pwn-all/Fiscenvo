@@ -4634,7 +4634,8 @@ async fn categorise_tx(
             e.add(field(i, "note"), "too_long");
         }
     }
-    if !single && splits.iter().map(|x| x.amount).sum::<Decimal>() != t.data.amount.abs() {
+    // Saturating: an amount beyond the limit is refused above and must not overflow first.
+    if !single && splits.iter().fold(Decimal::ZERO, |a, x| a.saturating_add(x.amount)) != t.data.amount.abs() {
         e.add("lines", "allocations_must_equal_amount");
     }
     e.finish()?;
@@ -5590,7 +5591,8 @@ pub(crate) fn rule_errors(
             }
         }
         // Allocations must equal the line: one split takes the rest, or shares of exactly 100%.
-        let percent: Decimal = r.splits.iter().filter_map(|x| x.percent).sum();
+        // Saturating: a percent beyond the limit is refused above and must not overflow first.
+        let percent = r.splits.iter().filter_map(|x| x.percent).fold(Decimal::ZERO, Decimal::saturating_add);
         let fixed = r.splits.iter().any(|x| x.amount.is_some());
         if rest > 1
             || (rest == 0 && (fixed || percent != Decimal::ONE_HUNDRED))

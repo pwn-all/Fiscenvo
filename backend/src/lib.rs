@@ -130,6 +130,7 @@ use axum::{Json, Router, middleware};
 use serde_json::json;
 use sqlx::PgPool;
 use time::OffsetDateTime;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -440,10 +441,18 @@ pub fn app(state: AppState) -> Router {
         .merge(private)
         .route("/api/{*rest}", any(|| async { AppError::not_found() }))
         .fallback_service(web::static_files(&state.cfg.web_dir))
+        .layer(CatchPanicLayer::custom(panic_response))
         .layer(DefaultBodyLimit::max(auth::BODY_LIMIT))
         .layer(middleware::from_fn_with_state(headers, web::security_headers))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// A handler that panics answers the generic 500 instead of dropping the connection; what it said goes to the log only.
+fn panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let said = err.downcast_ref::<String>().map(String::as_str).or_else(|| err.downcast_ref::<&str>().copied());
+    AppError::internal(format!("handler panicked: {}", said.unwrap_or("?"))).into_response()
 }
 
 /// Hourly: deletes expired sessions, stale invitations and reset tokens, and sends deadline reminders.
@@ -565,6 +574,19 @@ async fn housekeeping_round(st: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_panic_answers_a_plain_500() {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { panic!("secret 79228162514264337593543950335") }))
+            .layer(tower_http::catch_panic::CatchPanicLayer::custom(super::panic_response));
+        let req = axum::http::Request::builder().uri("/").body(axum::body::Body::empty()).unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), 500);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap();
+        assert_eq!(body.as_ref(), br#"{"error":"internal","message":"Internal server error"}"#);
+    }
+
     /// A lease only dropped is released in the background, so a request right after could still find it held (B166):
     /// every holder awaits `release` or runs under `with_lease`, so no lease is bound to an unused name.
     #[test]

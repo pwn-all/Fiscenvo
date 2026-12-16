@@ -2094,6 +2094,8 @@ async fn mass_assignment() {
 
 /// Numbers and dates at and past their limits in every create body: huge, negative, too many decimals,
 /// NaN-like and exponent strings, `1e309`, JSON numbers of the wrong kind; years 0, 9999 and impossible dates.
+/// Amounts that still parse but overflow once added or multiplied: `Decimal::MAX`, the same huge amount on two
+/// copies of an array element, and every amount huge with every array element doubled at once.
 /// Each is stored or refused with a 4xx, never a server error.
 #[tokio::test]
 async fn numbers_and_dates() {
@@ -2106,6 +2108,8 @@ async fn numbers_and_dates() {
         json!("-1e309"),
         json!("99999999999999999999999999999"),
         json!("79228162514264337593543950336"),
+        json!(MAX),
+        json!(format!("-{MAX}")),
         json!("-1"),
         json!("-0"),
         json!("0.0000000000000000000000000001"),
@@ -2151,6 +2155,28 @@ async fn numbers_and_dates() {
         string_leaves(body, String::new(), &mut leaves);
         let mut numeric: Vec<String> = Vec::new();
         number_leaves(body, String::new(), &mut numeric);
+        // Two of an amount that fits alone overflow a total worked out before the limits are checked.
+        let mut huge = vec![everything_huge(body, &is_decimal)];
+        for (pointer, _) in leaves.iter().filter(|(_, v)| is_decimal(v)) {
+            let Some(at) = element_of(pointer, pointer.len()) else { continue };
+            let mut b = body.clone();
+            *b.pointer_mut(pointer).unwrap() = json!(HALF);
+            let copy = b.pointer(&pointer[..at.1]).unwrap().clone();
+            b.pointer_mut(&pointer[..at.0]).unwrap().as_array_mut().unwrap().push(copy);
+            huge.push(b);
+        }
+        for b in huge {
+            let res = fetch(&owner, method, &format!("{base}/{tail}"), Some(&b)).await;
+            n += 1;
+            if server_fault(&res) {
+                fails.add(format!(
+                    "{method} {tail} with doubled huge amounts → {}: {}\nrequest: {}",
+                    res.status,
+                    res.text().chars().take(300).collect::<String>(),
+                    b.to_string().chars().take(1500).collect::<String>()
+                ));
+            }
+        }
         let targets: Vec<(String, Vec<Value>)> = leaves
             .iter()
             .filter(|(_, v)| is_decimal(v))
@@ -2188,6 +2214,34 @@ async fn numbers_and_dates() {
     assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.text());
     eprintln!("numbers and dates: {n} requests");
     fails.check("numbers and dates");
+}
+
+/// `Decimal::MAX`, and half of it: either fits on its own, two of them do not.
+const MAX: &str = "79228162514264337593543950335";
+const HALF: &str = "50000000000000000000000000000";
+
+/// The innermost array element `pointer` lies in, as the ends of the array's and the element's pointers.
+fn element_of(pointer: &str, mut end: usize) -> Option<(usize, usize)> {
+    while end > 0 {
+        let start = pointer[..end].rfind('/')?;
+        if pointer[start + 1..end].parse::<usize>().is_ok() {
+            return Some((start, end));
+        }
+        end = start;
+    }
+    None
+}
+
+/// `v` with every decimal string `HALF` and every array element twice.
+fn everything_huge(v: &Value, is_decimal: &dyn Fn(&str) -> bool) -> Value {
+    match v {
+        Value::String(s) if is_decimal(s) => json!(HALF),
+        Value::Array(a) => Value::Array(
+            a.iter().flat_map(|x| [everything_huge(x, is_decimal), everything_huge(x, is_decimal)]).collect(),
+        ),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), everything_huge(x, is_decimal))).collect()),
+        x => x.clone(),
+    }
 }
 
 /// JSON pointers of every number leaf of `v`.

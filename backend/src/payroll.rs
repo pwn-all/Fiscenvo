@@ -2330,6 +2330,7 @@ async fn update_run(
     for (i, line) in run.data.lines.iter_mut().enumerate() {
         let Some(input) = req.lines.iter().find(|l| l.employee_id == line.employee_id) else { continue };
         let f = |k: &str| format!("lines.{i}.{k}");
+        let before = e.0.len();
         e.decimal(&f("variable"), input.variable, Decimal::ZERO, max, 2);
         e.decimal(&f("deductions"), input.deductions, Decimal::ZERO, max, 2);
         e.decimal(&f("air_ticket"), input.air_ticket, Decimal::ZERO, Decimal::from(1_000_000), 2);
@@ -2338,8 +2339,6 @@ async fn update_run(
         if balances.as_ref().is_some_and(|b| days > b.get(&line.employee_id).map_or(Decimal::ZERO, |x| x.available)) {
             e.add(f("leave_encashment_days"), "exceeds_leave_balance");
         }
-        line.leave_encashment =
-            (!days.is_zero()).then(|| provisions::Encashment { days, amount: settlement::days_of(line.fixed, days) });
         line.air_ticket = input.air_ticket;
         line.variable = input.variable;
         line.deduction_items = match &input.deduction_items {
@@ -2388,6 +2387,12 @@ async fn update_run(
             }
             (line.hours_ratio, line.temporary) = (terms.ratio(&emp.data), terms.temporary.contains(&emp.id));
         }
+        // Pay is worked out only from amounts within their limits: one beyond them would overflow.
+        if e.0.len() > before {
+            continue;
+        }
+        line.leave_encashment =
+            (!days.is_zero()).then(|| provisions::Encashment { days, amount: settlement::days_of(line.fixed, days) });
         line.recompute();
         if line.net() < Decimal::ZERO {
             e.add(f("deductions"), "exceeds_pay");

@@ -46,7 +46,7 @@ time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "io-util", "fs"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] } # realtime voice models (calls.rs)
 totp-rs = "6"
-tower-http = { version = "0.7", features = ["fs", "trace", "set-header", "limit", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["fs", "trace", "set-header", "limit", "compression-gzip", "catch-panic"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 unicode-bidi = "0.3"

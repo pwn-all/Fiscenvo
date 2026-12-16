@@ -1102,7 +1102,7 @@ fn received_checked(rows: &[Row], figures: &Value, e: &mut Errors) {
             (true, Some(c)) => match left.get_mut(&c) {
                 None => e.add(field("company"), "invalid"),
                 Some(rest) => {
-                    *rest += r.amount;
+                    *rest = rest.saturating_add(r.amount); // an amount beyond the limit is refused by the caller
                     if *rest < Decimal::ZERO {
                         e.add(field("amount"), "out_of_range");
                     }
@@ -1532,6 +1532,23 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    /// Two reductions of a transfer received that fit a decimal alone but not together: refused, not added up first.
+    #[test]
+    fn received_losses_beyond_the_limit_do_not_overflow() {
+        let from = Uuid::now_v7();
+        let figures =
+            json!({ "loss_transfers": { "lines": [{ "direction": "in", "company": from, "amount": "1000" }] } });
+        let row = Row {
+            box_id: "losses_received".into(),
+            amount: -d("50000000000000000000000000000"),
+            company: Some(from),
+            ..Default::default()
+        };
+        let mut e = Errors::default();
+        received_checked(&[row.clone(), row], &figures, &mut e);
+        assert_eq!(e.0, [("rows.0.amount".to_string(), "out_of_range"), ("rows.1.amount".to_string(), "out_of_range")]);
     }
 
     #[test]

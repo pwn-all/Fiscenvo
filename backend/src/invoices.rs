@@ -2224,7 +2224,7 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     for (i, l) in input.lines.iter().enumerate() {
         let f = |name: &str| format!("lines.{i}.{name}");
         crate::items::LotLine::check(&l.lots, &mut e, &f("lots."));
-        if l.lots.iter().map(|x| x.quantity).sum::<Decimal>() > l.quantity.abs() {
+        if crate::items::LotLine::total(&l.lots) > l.quantity.abs() {
             e.add(f("lots"), "mismatch");
         }
         e.text(&f("description"), &l.description, 1, 1000);
@@ -2350,7 +2350,8 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
                 2,
             );
         }
-        if r.schedule.iter().map(|d| d.percent).sum::<Decimal>() > Decimal::ONE_HUNDRED {
+        // Saturating: a percent beyond the limit is refused above and must not overflow first.
+        if r.schedule.iter().fold(Decimal::ZERO, |a, d| a.saturating_add(d.percent)) > Decimal::ONE_HUNDRED {
             e.add("retention.schedule", "out_of_range");
         }
     }

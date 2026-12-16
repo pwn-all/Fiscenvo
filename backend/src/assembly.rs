@@ -239,7 +239,12 @@ pub async fn create_assembly(st: &AppState, ctx: &CompanyCtx, req: AssemblyIn) -
         item.data
             .components
             .iter()
-            .map(|c| AssemblyLine { item_id: c.item_id, quantity: c.quantity * req.quantity, ..Default::default() })
+            // Saturating: a quantity beyond the limit is refused below and must not overflow first.
+            .map(|c| AssemblyLine {
+                item_id: c.item_id,
+                quantity: c.quantity.saturating_mul(req.quantity),
+                ..Default::default()
+            })
             .collect()
     });
     if components.is_empty() || components.len() > 50 {

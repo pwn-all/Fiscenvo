@@ -1032,7 +1032,7 @@ fn check_instalments(list: &[InstalmentIn], m: &MandateData, due: Decimal, today
             _ => (m.min_amount.unwrap_or(Decimal::new(1, 2)), m.max_amount),
         };
         e.decimal(&f("amount"), a, min, max, 2);
-        total += a;
+        total = total.saturating_add(a); // an amount beyond the limit is refused above and must not overflow first
     }
     if total > due {
         e.add("instalments", "above_due");

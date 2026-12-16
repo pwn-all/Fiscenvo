@@ -2611,7 +2611,7 @@ async fn refund(
         let back_now = lots_back.entry(r.line).or_default();
         let open = crate::items::LotLine::minus(&sold.lots, back_now);
         let units = |ls: &[crate::items::LotLine], lot: &Option<String>| {
-            ls.iter().filter(|x| x.lot == *lot).map(|x| x.quantity).sum::<Decimal>()
+            crate::items::LotLine::total(ls.iter().filter(|x| x.lot == *lot))
         };
         if r.lots.iter().any(|l| l.lot.is_some() && units(&r.lots, &l.lot) > units(&open, &l.lot)) {
             e.add(format!("lines.{i}.lots"), "invalid");

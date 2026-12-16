@@ -748,7 +748,8 @@ in by the host, not trusted:
 - **Writes run to their end.** A request that changes something (any method but GET and HEAD) runs in a task of its
   own (`auth::require_session`): a client that disconnects, a closed tab or a proxy's timeout (Cloudflare's 100 s) only
   loses the answer, never stops a write between its steps (a bank line saved as matched before its payment is
-  recorded, a payment batch sent before it is settled). A handler that panics answers `500`. Leases are released on
+  recorded, a payment batch sent before it is settled). A handler that panics, a read included, answers the generic
+  `500 internal` (the router's panic layer); what it said goes to the log only. Leases are released on
   every path; dropping one outside a runtime leaves it to expire.
 - **Upstream errors** from AI, Stripe, the ASP or the integrator return `424` with the provider's message
   (for example "credit balance is too low"), not `502`, which reverse proxies such as Cloudflare replace
@@ -893,12 +894,14 @@ below the target's default, CI 10,000), so a local run stays within a few minute
   API tokens of each scope against the scope table in [INTEGRATIONS.md](INTEGRATIONS.md); hostile query
   parameters; and on every create body the injection matrix (SQL, script, template and format strings, CR/LF,
   path traversal, 100 KB, NUL, RTL override, zero-width, emoji, Arabic, ANSI escapes, invalid UTF-8: stored
-  literally or refused with a `4xx`), forged fields (mass assignment), out-of-range numbers and dates, and
-  size limits. Public endpoints are probed with guessed ids, tokens and proofs (only the documented refusals,
-  the same answer and timing for a real id with a wrong proof), rate limits and single-use tokens; rendered
-  PDFs must be inert and email headers immune to CR/LF. The technique modules cover path traversal and download
-  names, upload and decompression bombs, CSV/XLSX formula injection, SSRF, open redirects, timing-safe
-  comparison, pathological inputs and log injection, each as its own named test.
+  literally or refused with a `4xx`), forged fields (mass assignment), out-of-range numbers and dates (also
+  amounts a decimal holds alone but not once added or multiplied: `Decimal::MAX`, the same huge amount on two
+  copies of an array element, every amount huge at once; `tests/overflow.rs` sends them to the routes the sweep
+  does not seed), and size limits. Public endpoints are probed with guessed ids, tokens and proofs (only the
+  documented refusals, the same answer and timing for a real id with a wrong proof), rate limits and single-use
+  tokens; rendered PDFs must be inert and email headers immune to CR/LF. The technique modules cover path
+  traversal and download names, upload and decompression bombs, CSV/XLSX formula injection, SSRF, open redirects,
+  timing-safe comparison, pathological inputs and log injection, each as its own named test.
 - **Parser fuzz tests** (`fuzz_*` unit tests) mutate valid samples of every parser of untrusted input.
 
 **Adding a route.** A new `.route(…)` fails `route_inventory` until it is covered: a public route needs an
