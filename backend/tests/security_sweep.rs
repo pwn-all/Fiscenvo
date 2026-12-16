@@ -115,11 +115,28 @@ pub fn server_fault(r: &Res) -> bool {
         || (r.status.is_server_error() && r.json["error"].as_str().is_none_or(|c| c == "internal"))
 }
 
+/// A response body lowercased for the leak scan, with long random runs (tokens, secrets, ids) blanked: a fresh API
+/// token can contain "sqlx" by chance, a database message never hides inside a 24-character run.
+pub fn scannable(text: &str) -> String {
+    let (mut out, mut run) = (String::with_capacity(text.len()), String::new());
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            run.push(c);
+            continue;
+        }
+        out.push_str(if run.len() >= 24 { "*" } else { &run });
+        run.clear();
+        out.push(c);
+    }
+    out.pop();
+    out.to_ascii_lowercase()
+}
+
 /// Never a server error, a panic or database/internal details in the body.
 #[track_caller]
 pub fn assert_clean(what: &str, r: &Res) {
     assert!(!server_fault(r), "{what} → {}: {}", r.status, r.text());
-    let lower = r.text().to_ascii_lowercase();
+    let lower = scannable(&r.text());
     for leak in ["sqlx", "sqlstate", "syntax error at", "database:", "panicked at", "relation \"", "pg_catalog"] {
         assert!(!lower.contains(leak), "{what} leaks {leak:?}: {}", r.text());
     }
@@ -1921,7 +1938,7 @@ async fn injection_payloads() {
                         ));
                         continue;
                     }
-                    let lower = res.text().to_ascii_lowercase();
+                    let lower = scannable(&res.text());
                     if ["sqlx", "sqlstate", "syntax error at", "database:"].iter().any(|l| lower.contains(l)) {
                         fails.add(format!("{what} leaks database details: {}", res.text()));
                     }
@@ -2826,4 +2843,12 @@ async fn unicode_identity_tricks() {
             res.text()
         );
     }
+}
+
+#[test]
+fn a_random_token_is_not_a_database_leak() {
+    let token = r#"{"token":"einv_01a27f5f15f974959d7e77e2ba1cdfdd_YfcA2wcsQlxmv1qwTcFq2acqJKt3XDSZ57e7v6zcD3o"}"#;
+    assert!(!scannable(token).contains("sqlx"));
+    let leak = "error returned from database: relation \"x\" does not exist (sqlx::Error)";
+    assert!(scannable(leak).contains("sqlx") && scannable(leak).contains("database:"));
 }
