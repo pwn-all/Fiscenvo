@@ -201,6 +201,52 @@ fn default_purchase_type(e: &StoredExpense) -> &'static str {
     }
 }
 
+/// CT Law Art. 34. Compare arm's length values with the consideration actually
+/// booked. A header discount or charge is for its own VAT category (IBG-20/21).
+fn sale_amounts<'a>(s: &Stored, override_kind: Option<&'a str>) -> BTreeMap<&'a str, Decimal> {
+    let input = &s.doc.input;
+    let totals = s.doc.totals();
+    let mut amounts = BTreeMap::<_, Decimal>::new();
+    let kind = |line: &crate::invoices::Line| override_kind.unwrap_or(default_sale_type(&line.item_type));
+    for (line, t) in input.lines.iter().zip(&totals.lines) {
+        if !line.retention && line.retention_of.is_none() {
+            *amounts.entry(kind(line)).or_default() += t.net_aed - t.margin_vat_aed;
+        }
+    }
+    if input.adjustments.is_empty() {
+        return amounts;
+    }
+    let mut changes = BTreeMap::<_, Decimal>::new();
+    for (a, t) in input.adjustments.iter().zip(&totals.adjustments).filter(|(a, _)| !a.on_behalf) {
+        *changes.entry(&a.tax_category).or_default() += if a.charge { t.amount } else { -t.amount };
+    }
+    for (category, change) in changes {
+        let mut weights = BTreeMap::<_, Decimal>::new();
+        for (l, t) in input.lines.iter().zip(&totals.lines) {
+            if l.is_supply() && &l.tax_category == category && t.net > Decimal::ZERO {
+                *weights.entry(kind(l)).or_default() += t.net;
+            }
+        }
+        let aed = round2(change * s.doc.fx());
+        if weights.is_empty() {
+            // A standalone charge (e.g. delivery) can have its own VAT category.
+            *amounts.entry(override_kind.unwrap_or("services")).or_default() += aed;
+        } else {
+            let parts = crate::assembly::shares(aed, &weights.values().copied().collect::<Vec<_>>());
+            for (key, part) in weights.keys().zip(parts) {
+                *amounts.entry(key).or_default() += part;
+            }
+        }
+    }
+    // AED is rounded for the document as a whole. Leave any conversion
+    // difference with the largest type, excluding charges collected for others.
+    let rest = s.doc.booked_aed().0 - amounts.values().sum::<Decimal>();
+    if let Some(largest) = amounts.values_mut().max_by_key(|x| x.abs()) {
+        *largest += rest;
+    }
+    amounts
+}
+
 /// Transactions of the period's invoices, credit notes and expenses with tagged parties, plus the
 /// manual lines. `overrides` sets the type of a whole document.
 pub fn collect(
@@ -215,12 +261,7 @@ pub fn collect(
     for s in invoices.iter().filter(|s| !s.doc.input.agent()) {
         let Some(p) = parties.iter().find(|p| p.is_sale(s)) else { continue };
         let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-        let mut by_type: BTreeMap<&str, Decimal> = BTreeMap::new();
-        for (line, t) in s.doc.input.lines.iter().zip(s.doc.totals().lines) {
-            let kind = overrides.get(&s.id).map(String::as_str).unwrap_or(default_sale_type(&line.item_type));
-            *by_type.entry(kind).or_default() += sign * (t.net_aed - t.margin_vat_aed); // as booked
-        }
-        for (kind, amount) in by_type {
+        for (kind, amount) in sale_amounts(s, overrides.get(&s.id).map(String::as_str)) {
             out.push(Txn {
                 id: Some(s.id),
                 party: p.id,
@@ -229,7 +270,7 @@ pub fn collect(
                 date: Some(s.doc.input.supply_date.clone().unwrap_or_else(|| s.doc.input.issue_date.clone())),
                 kind: kind.to_string(),
                 income: true,
-                amount: round2(amount),
+                amount: round2(sign * amount),
                 by: if overrides.contains_key(&s.id) { "document" } else { "default" },
             });
         }

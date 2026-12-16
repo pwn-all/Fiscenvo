@@ -772,6 +772,9 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
 - **Aggregation.** Invoices, credit notes and expenses of the Tax Period (the same documents as the
   return), in AED net of VAT as booked (a margin-scheme sale less the VAT on its margins; a disclosed
   agent's invoices are its principal's and left out), by party and type, income and expenditure apart.
+  - The booked amount includes whole-document discounts and charges (Art. 34). Each is shared over the positive
+    supplies of its VAT category in proportion to their net prices. A separate delivery charge defaults to services.
+    Amounts collected for others and releases of retention stay out. Credit notes reverse the adjusted amount.
   - Types (CTGTXR1 field 16.1.2): goods, services, intellectual property, interest, assets,
     liabilities, other. Dividends are kept apart: neither disclosed nor counted, for Related Parties
     or Connected Persons (they are not deductible, Art. 33(4), so Art. 36(1) does not reach them).

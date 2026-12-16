@@ -3458,3 +3458,54 @@ async fn shared_arrangement_workers_count_once_for_group_credit() {
     claim["ct"]["rd"]["projects"][0]["arrangement_staff"] = json!("7");
     assert_eq!(b.call("PUT", &ct, Some(claim)).await.0.as_u16(), 422);
 }
+
+#[tokio::test]
+async fn transfer_pricing_shares_document_discounts_and_charges() {
+    let Some((mut b, _)) = owner("tp-net").await else { return };
+    let cid = company(&mut b, "Falcon", "100123456700003").await;
+    let base = format!("/api/companies/{cid}");
+    let buyer = customer(&mut b, &cid, "Falcon Holding", "100555666700003").await;
+    let parties = json!({"parties":[{"name":"Holding","customer_id":buyer,"related_party":true,"basis":"ownership","country":"AE"}]});
+    let tags = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await;
+    let party = tags["related_parties"][0]["id"].as_str().unwrap();
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let mut doc = json!({"kind":"invoice","customer_id":buyer,"issue_date":"2025-03-10","currency":"AED",
+        "payment_means":"30","transaction_flags":"00000000",
+        "lines":[{"description":"Fee","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"1000000","tax_category":"S"}],
+        "adjustments":[{"amount":"200000","reason":"Discount","tax_category":"S"}]});
+    let issue = |id: &Value| format!("{base}/invoices/{}/issue", id["id"].as_str().unwrap());
+    let sale = b.ok("POST", &format!("{base}/invoices"), Some(doc.clone())).await;
+    b.ok("POST", &issue(&sale), None).await;
+    let values = json!({"tp_values":{format!("{party}:services"):{"method":"cup","market_income":"1000000"}}});
+    let c = b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+    assert_eq!(c["related"][0]["amount"], "800000.00");
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["transfer_pricing"]["upward"], "200000.00");
+    assert_eq!(f["ct"]["tax_due"], "56250.00");
+
+    doc["lines"][0]["unit_price"] = json!("100");
+    doc["lines"].as_array_mut().unwrap().push(json!({"description":"Goods","item_type":"G","hs_code":"847130",
+        "quantity":"1","unit_code":"C62","unit_price":"200","tax_category":"S"}));
+    doc["adjustments"] = json!([{"amount":"1","reason":"Delivery","charge":true,"tax_category":"S"}]);
+    let sale = b.ok("POST", &format!("{base}/invoices"), Some(doc)).await;
+    b.ok("POST", &issue(&sale), None).await;
+    let f = b.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!(tp["by_type"]["goods"], "200.67");
+    assert_eq!(tp["by_type"]["services"], "800100.33");
+    assert_eq!(tp["related_total"], "800301.00");
+
+    // A full credit reverses both the supplies and the shared charge.
+    let path = format!("{base}/invoices/{}/credit-note", sale["id"].as_str().unwrap());
+    let mut credit = b.ok("POST", &path, None).await;
+    credit["issue_date"] = json!("2025-03-15");
+    credit["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    let path = format!("{base}/invoices/{}", credit["id"].as_str().unwrap());
+    b.ok("PUT", &path, Some(credit)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let f = b.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!(tp["by_type"]["goods"], "0.00");
+    assert_eq!(tp["related_total"], "800000.00");
+    assert_eq!(tp["upward"], "200000.00");
+}
