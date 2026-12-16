@@ -1015,6 +1015,23 @@ test('marketplace import starts each report without previous evidence or overlap
 	assert.deepEqual([next.feeInvoice, next.feeExpense, next.overlapOk], ['', '', false]);
 });
 
+test('Amazon detail and payout inherit the settlement header currency', () => {
+	for (const currency of ['USD', 'AED']) {
+		const csv = parseCsv('settlement-id,deposit-date,total-amount,currency,transaction-type,amount-type,amount,posted-date\n' +
+			`S100,2026-03-15,100,${currency},,,,\n` +
+			'S100,,,,Order,ItemPrice,100,2026-03-14\n');
+		const out = mapSettlement(csv, settlementMapping(csv.headers, 'amazon_v2'), 'amazon_v2');
+		if (currency === 'USD') {
+			assert.ok(out.problems.some((p) => p.line === 2 && p.error === 'currency'));
+			assert.deepEqual([out.rows, out.payouts], [[], []]);
+		} else {
+			assert.equal(out.problems.length, 0);
+			assert.equal(out.rows[0]!.amount, '100.00');
+			assert.equal(out.payouts[0]!.amount, '100.00');
+		}
+	}
+});
+
 test('settlement mapping: types, fee signs, payout rows, currencies and dates', () => {
 	assert.equal(parseCsv('a\tb\n1\t2\n').headers[1], 'b', 'tab-separated');
 	assert.equal(presetKind('Order / ItemPrice / Tax', 'amazon_v2'), 'sale');

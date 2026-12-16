@@ -587,6 +587,14 @@ export function mapSettlement(csv: Csv, m: SettlementMapping, preset: string): M
 	const types = new Map<string, { count: number; amounts: string[] }>();
 	let reference: string | undefined;
 	let latest = '';
+	// V2 puts the settlement currency on its header, whose detail amount is normally blank.
+	const header = preset === 'amazon_v2' ? csv.rows.find((r) =>
+		!typeKey(r.cells, m) && !m.amounts.some((a) => cell(r.cells, a.col)) &&
+		(cell(r.cells, m.payout) || cell(r.cells, m.currency))) : undefined;
+	const inherited = header ? cell(header.cells, m.currency).toUpperCase() : '';
+	if (header && inherited && inherited !== 'AED') {
+		return { rows: [], payouts: [], problems: [{ line: header.line, error: 'currency' }], types: [] };
+	}
 	for (const r of csv.rows) {
 		reference ||= cell(r.cells, m.reference) || undefined;
 		const amounts = m.amounts
@@ -606,7 +614,7 @@ export function mapSettlement(csv: Csv, m: SettlementMapping, preset: string): M
 		t.amounts.push(...moving.map((a) => a.value!));
 		types.set(key, t);
 		if (kind === 'ignore') continue;
-		const currency = cell(r.cells, m.currency).toUpperCase();
+		const currency = cell(r.cells, m.currency).toUpperCase() || inherited;
 		if (currency && currency !== 'AED') {
 			problems.push({ line: r.line, error: 'currency' });
 			continue;

@@ -176,7 +176,8 @@ agent's receipt is the principal's.
 
 **Payouts.** Each payout is kept with its date, amount and reference:
 
-- Amazon's comes from the report's first line (`total-amount`, `deposit-date`);
+- Amazon's comes from the report's first line (`total-amount`, `deposit-date`). Its currency also applies
+  to blank detail currencies. A non-AED settlement header stops the import, including the payout.
 - noon's transaction view gives its payment lines;
 - otherwise the check step proposes the report's net, which you can change, add to or remove.
 
