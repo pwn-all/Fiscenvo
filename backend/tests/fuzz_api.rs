@@ -171,7 +171,10 @@ async fn fuzz_api_imports() {
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    // At CI's 10,000 iterations per target the run takes over an hour: the session must outlive it.
+    let mut cfg = test_config(url);
+    (cfg.session_ttl_secs, cfg.session_idle_secs) = (86_400, 86_400);
+    let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("fuzz-{run}@falcon.ae"), PW).await;
