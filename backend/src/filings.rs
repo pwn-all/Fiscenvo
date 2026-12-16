@@ -556,11 +556,17 @@ pub(crate) fn tax_date(s: &Stored) -> Option<Date> {
     v::parse_date(s.doc.input.supply_date.as_deref().unwrap_or(&s.doc.input.issue_date))
 }
 
+/// CT Law Arts. 34 and 40. VAT group registration does not consolidate
+/// Corporate Tax returns. A CT group makes its own eliminations in group_tp.
+fn ct_document(s: &Stored) -> bool {
+    s.imported.is_none() && !s.doc.input.agent()
+}
+
 /// Whether a document belongs in this company's VAT returns (the return and the VAT summary select alike): not
 /// one brought over at a cut-over, reported in the previous app's returns (docs/MIGRATION.md), nor one billed as
 /// a disclosed agent, the principal's supply in the principal's return (Decree-Law Art. 9(1)).
 pub(crate) fn in_returns(s: &Stored) -> bool {
-    s.imported.is_none() && !s.doc.input.agent() && !s.doc.intra_group
+    ct_document(s) && !s.doc.intra_group
 }
 
 fn sign(s: &Stored) -> Decimal {
@@ -660,7 +666,7 @@ struct EinvoiceSources {
     since: std::collections::HashMap<String, (Date, bool)>,
 }
 
-async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
+async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored) -> bool) -> AppResult<Inputs> {
     let all = invoices::load_all(st, ctx).await?;
     let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
     let (mut invoices, mut drafts, mut others) = (Vec::new(), Vec::new(), Vec::new());
@@ -685,7 +691,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
                 bad_debt_candidates.push(s.id);
             }
         }
-        if !in_returns(&s) {
+        if !include(&s) {
             continue;
         }
         if s.status == "issued" && in_period(&s) {
@@ -992,7 +998,7 @@ async fn kept_deferrals(
 /// `inputs` and the period's input tax apportionment, which reads the tax year before it too (the wash-up). `filer`: the
 /// representative and the membership of a VAT group member whose return it files (`deferrals`).
 async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<Filer<'_>>) -> AppResult<Inputs> {
-    let mut inp = inputs(st, ctx, p).await?;
+    let mut inp = inputs(st, ctx, p, in_returns).await?;
     let group = crate::vat_group::load(st, ctx).await?;
     let internal = |e: &StoredExpense| group.as_ref().is_some_and(|g| g.internal_purchase(ctx.id, &e.data));
     if let Some(g) = &group {
@@ -2527,7 +2533,7 @@ async fn ct_replay(
                 if !errors.is_zero() {
                     adj.insert("prior_period_errors".into(), errors);
                 }
-                let documents = Box::pin(inputs(st, ctx, &q)).await?;
+                let documents = Box::pin(inputs(st, ctx, &q, ct_document)).await?;
                 transfer_pricing_of(profile, &documents, &past.data, &mut adj);
                 let (mut input, _) = corporate_tax::period_input(
                     books,
@@ -3754,7 +3760,7 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
         inp.box7 = f.data.box7.clone();
         inp
     } else {
-        inputs(st, ctx, &f.period).await?
+        inputs(st, ctx, &f.period, if f.kind == "ct" { ct_document } else { in_returns }).await?
     };
     let (mut fig, checks) = match f.kind.as_str() {
         "vat" => vat_figures(&ctx.profile(&st.db).await?, &inp, &f.data.adjustments, f.data.refund_requested),
@@ -3834,7 +3840,7 @@ pub(crate) async fn group_tp(
     if f.data.tp_values.is_empty() {
         return Ok((Decimal::ZERO, Decimal::ZERO));
     }
-    let inp = inputs(st, ctx, &f.period).await?;
+    let inp = inputs(st, ctx, &f.period, ct_document).await?;
     let parties = &profile.related_parties;
     let mut txns =
         transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &f.data.tp_overrides, &f.data.tp_manual);
@@ -5718,7 +5724,7 @@ struct FiledIn {
 /// type and what decided it, so each can be checked and changed.
 async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     let profile = corporate_tax::load_profile(st, ctx).await?;
-    let inp = inputs(st, ctx, &f.period).await?;
+    let inp = inputs(st, ctx, &f.period, ct_document).await?;
     let related = transfer_pricing::collect(
         &profile.related_parties,
         &inp.invoices,
@@ -5939,7 +5945,7 @@ async fn export_qfzp_evidence(
     Query(q): Query<ExportQuery>,
 ) -> AppResult<Response> {
     let p = resolve(&st, &ctx, "ct", &start).await?;
-    let inp = inputs(&st, &ctx, &p).await?;
+    let inp = inputs(&st, &ctx, &p, ct_document).await?;
     let zones: std::collections::HashMap<Uuid, String> = crate::inventory::load_locations(&st, &ctx)
         .await?
         .into_iter()

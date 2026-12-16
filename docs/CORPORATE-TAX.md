@@ -772,6 +772,8 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
 - **Aggregation.** Invoices, credit notes and expenses of the Tax Period (the same documents as the
   return), in AED net of VAT as booked (a margin-scheme sale less the VAT on its margins; a disclosed
   agent's invoices are its principal's and left out), by party and type, income and expenditure apart.
+  - Include transactions between members of a VAT group in each member's own Corporate Tax schedule.
+    Only a Corporate Tax Group consolidates its members for Corporate Tax (Art. 40).
   - The booked amount includes whole-document discounts and charges (Art. 34). Each is shared over the positive
     supplies of its VAT category in proportion to their net prices. A separate delivery charge defaults to services.
     Amounts collected for others and releases of retention stay out. Credit notes reverse the adjusted amount.

@@ -3598,3 +3598,29 @@ async fn connected_payments_are_matched_by_recipient_and_type() {
     let f = b.ok("GET", &ct, None).await;
     assert_eq!(f["ct"]["transfer_pricing"]["upward"], "90000.00");
 }
+
+/// VAT registration alone never consolidates the members' Corporate Tax returns.
+#[tokio::test]
+async fn separate_ct_returns_include_sales_within_a_vat_group() {
+    let Some((mut b, _)) = owner("tp-vat").await else { return };
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon East LLC", "100765432100003").await;
+    let base = format!("/api/companies/{a}");
+    let buyer = customer(&mut b, &a, "Falcon East LLC", "100765432100003").await;
+    vat_group(&mut b, &a, &c, "2026-04-01").await;
+    let id = sell(&mut b, &a, &buyer, "2026-04-10", &[("S", "41000000")]).await;
+    let invoice = b.ok("GET", &format!("{base}/invoices/{id}"), None).await;
+    assert_eq!(invoice["intra_group"], true);
+    let vat = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat["vat"]["documents"]["invoices"], 0);
+    let parties =
+        json!({"parties":[{"name":"East","customer_id":buyer,"related_party":true,"basis":"control","country":"AE"}]});
+    b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await;
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    let f = b.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!(tp["related_total"], "41000000.00");
+    assert_eq!(tp["related_required"], true);
+    let classified = b.ok("GET", &format!("{ct}/classification"), None).await;
+    assert_eq!(classified["related"][0]["id"], id);
+}
