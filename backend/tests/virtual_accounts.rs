@@ -428,6 +428,8 @@ async fn virtual_accounts_through_the_bridge() {
         .map(|c| c["idempotency_key"].clone())
         .collect();
     assert_eq!(closes.len(), 3);
+    // The refused close's key is not used again (the bank would repeat its refusal); the retry keeps the new one.
+    assert_ne!(closes[0], closes[1]);
     assert_eq!(closes[1], closes[2]);
     assert_eq!(closed["status"], "closed");
     let close = fake.lock().unwrap().calls.iter().rfind(|c| c["action"] == "close").unwrap().clone();
@@ -436,7 +438,7 @@ async fn virtual_accounts_through_the_bridge() {
         (Some("000012345678"), Some("conn-2")),
         "renewed connection used"
     );
-    assert_eq!(close["idempotency_key"], format!("{}:close", v["id"].as_str().unwrap()));
+    assert_eq!(close["idempotency_key"], format!("{}:close:1", v["id"].as_str().unwrap()));
     let later = invoice(&mut ceo, &base, &oasis, "10").await;
     assert_eq!(payee(&mut ceo, &base, &later).await, "AE070331234567890123456");
     assert_eq!(acct.call("DELETE", &format!("{base}/customers/{oasis}"), None).await.0, StatusCode::NO_CONTENT);

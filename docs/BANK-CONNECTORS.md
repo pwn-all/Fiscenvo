@@ -351,7 +351,8 @@ Fiscenvo forgets a `create` that fails, so any error other than `provider_unavai
 being opened, then asked with `status`) must mean the bank did not take the request; once the bank has it, an answer
 that cannot be read is `pending`, never an error (the same for `close`).
 Fiscenvo sends `create` and `close` only for an owner or admin (signed in, or an API token with the `full` scope),
-with the virtual account's id as the key (`<id>:close` to close it), checks every field of the answer, and prints an
+with the virtual account's id as the key (`<id>:close` to close it; `<id>:close:<n>` after n refused closes, so a refusal the bridge maps from the bank's
+answer to that key is never final), checks every field of the answer, and prints an
 IBAN only when its check digits hold.
 
 ## API

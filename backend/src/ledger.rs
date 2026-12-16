@@ -7061,6 +7061,17 @@ mod tests {
         }
     }
 
+    /// The web names every default and role account in English and Arabic (`accountName`; else the server's English).
+    #[test]
+    fn every_default_account_has_a_name_in_each_language() {
+        let dir = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../web/src/lib/i18n/modules")).unwrap();
+        let web: String = dir.map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect();
+        let keys = DEFAULT_ACCOUNTS.iter().map(|a| format!("'lg.acct.{}'", a.0));
+        for key in keys.chain(ROLE_ACCOUNTS.iter().map(|a| format!("'lg.role.{}'", a.0))) {
+            assert_eq!(web.matches(&key).count(), 2, "{key} in en and ar");
+        }
+    }
+
     fn own(code: &str) -> CustomAccount {
         CustomAccount { code: code.into(), name: format!("Own {code}"), kind: kind_by_code(code) }
     }
