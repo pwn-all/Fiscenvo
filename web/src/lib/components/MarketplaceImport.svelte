@@ -28,6 +28,7 @@
 	let supplierName = $state('');
 	let supplierTrn = $state('');
 	let feeInvoice = $state('');
+	let feeExpense = $state('');
 	let ordersInvoiced = $state(false);
 	let payouts = $state<SettlementPayout[]>([]);
 	let overlapOk = $state(false);
@@ -38,6 +39,10 @@
 	const profile = $derived(overview.profiles[marketplace]);
 	const plugin = $derived(marketplace === 'amazon' && overview.amazon_plugin);
 	const mapped = $derived(file ? mapSettlement(file, mapping, preset) : null);
+	const feeCredit = $derived(Number(sumOf((mapped?.rows ?? []).filter((r) => r.kind === 'fee_vat').map((r) => r.amount))) > 0);
+	const feeOptions = $derived(overview.settlements.filter((s) => s.status === 'booked' && s.marketplace === marketplace)
+		.flatMap((s) => s.documents.filter((d) => d.kind === 'expense' && !!d.id && Number(d.vat) > 0)
+			.map((d) => ({ value: d.id!, label: [day(d.date), s.supplier_name, s.fee_invoice, s.reference, money(d.total)].filter(Boolean).join(' · ') }))));
 	const net = $derived(mapped ? sumOf(mapped.rows.map((r) => r.amount)) : '0.00');
 
 	function sumOf(values: string[]): string {
@@ -124,6 +129,7 @@
 			rows: mapped?.rows ?? [],
 			payouts: payouts.map((p) => ({ ...p, amount: normDecimal(p.amount) ?? p.amount })).filter((p) => p.date && Number(p.amount) !== 0),
 			fee_invoice: feeInvoice.trim() || undefined,
+			fee_expense_id: feeCredit && feeExpense ? feeExpense : undefined,
 			supplier_name: supplierName.trim() || undefined,
 			supplier_trn: supplierTrn.replace(/\s/g, '') || undefined,
 			orders_invoiced: ordersInvoiced,
@@ -280,7 +286,12 @@
 				<Field id="mkt-trn" label={t('mkt.supplier_trn')} bind:value={supplierTrn} inputmode="numeric" maxlength={20} optional oninput={changed} />
 				<Field id="mkt-fee-invoice" label={t('mkt.fee_invoice')} bind:value={feeInvoice} maxlength={100} optional oninput={changed} />
 			</div>
-			<p class="small muted">{t('mkt.fee_invoice_hint')}</p>
+			{#if feeCredit}
+				<Picker id="mkt-fee-expense" label={t('mkt.fee_expense')} bind:value={feeExpense} options={feeOptions} onchange={changed} />
+				<p class="small muted">{t('mkt.fee_expense_hint')}</p>
+			{:else}
+				<p class="small muted">{t('mkt.fee_invoice_hint')}</p>
+			{/if}
 			<label class="check">
 				<input type="checkbox" bind:checked={ordersInvoiced} disabled={plugin} onchange={changed} />
 				<span class="stack tight"><span>{t('mkt.orders_invoiced')}</span><span class="small muted">{plugin ? t('mkt.plugin_on') : t('mkt.orders_invoiced_hint')}</span></span>

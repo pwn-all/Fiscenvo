@@ -144,12 +144,13 @@ Otherwise the VAT is part of the cost (0% recoverable). When the invoice arrives
 100% on the expense; that is allowed until the VAT period is filed, and Art. 55(2) allows the claim in a
 later period.
 
-A **fee credit** (a supplier credit note) reverses input VAT only as far as the fees it gives back
-recovered it (Decree-Law Art. 61-62): it takes the recoverable share (a percentage, partial ones
-included) of the latest fees booked from the same marketplace's settlements, as that expense stands now,
-with or without a credit note number. Fees waiting for approval or rejected are not in the books and are
-skipped. Without
-earlier fees in Fiscenvo it follows the rule above.
+A **fee credit** reverses the input VAT attributable to the original fee in the period the credit is
+received (VAT Decree-Law Art. 63(2)). Select the original fee expense. A single exact match for that
+marketplace and supplier can be linked automatically. The supplier must agree by TRN where both
+are recorded, otherwise by name. For a partial credit or more than one match, choose the
+expense explicitly. A credit cannot exceed the remaining charge or VAT, and pending or reversed fees
+cannot support a credit. The supplier credit note carries the original invoice number when known.
+The original return and expense remain unchanged.
 
 A report without any VAT on its fees gets a warning: the expense is then *out of scope*,
 and the VAT is probably on a line the mapping missed.
@@ -234,12 +235,13 @@ All under `/api/companies/:cid/marketplaces`.
 | POST | `/preview` | `ImportIn` | what would be booked: `documents`, `payments`, `sales`, `refunds`, `fees`, `fee_vat`, `other`, `unbooked`, `left`, `payouts`, `warnings`, `duplicate`, `overlaps`; nothing is written |
 | POST | `/import` | `ImportIn` | `{ duplicate, settlement }`; `409 overlap \| period_locked \| busy`; `422` field errors (`rows.N.date`, `rows.N.kind`, `rows: fee_vat_sign`, `supplier_trn: invalid_trn`, …) |
 
-`ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, mapping? }`.
+`ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, fee_expense_id?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, mapping? }`.
 Notes on the fields:
 
 - up to 50,000 rows;
 - amounts are signed from the seller's side;
 - `supplier_name` is required for `other`;
+- `fee_expense_id` identifies the original expense for a fee credit with VAT. The credit step returns that id in `original`.
 - `mapping` is opaque, kept for the next report.
 
 Warnings:

@@ -68,6 +68,7 @@ export type ImportBody = {
 	rows: SettlementRow[];
 	payouts: SettlementPayout[];
 	fee_invoice?: string;
+	fee_expense_id?: string;
 	supplier_name?: string;
 	supplier_trn?: string;
 	orders_invoiced: boolean;

@@ -332,6 +332,63 @@ async fn order_money_follows_only_a_unique_marketplace_order() {
     assert_eq!(tb.get("1160"), dec("105"));
 }
 
+#[tokio::test]
+async fn fee_credit_uses_the_linked_expense_and_its_recovery() {
+    let Some((mut co, _, _)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let fees = |date: &str, amount: &str, vat: &str| {
+        json!({
+            "marketplace":"noon","reference":date,"supplier_trn":"100234567800003",
+            "rows":[{"date":date,"kind":"fee","amount":amount},{"date":date,"kind":"fee_vat","amount":vat}]
+        })
+    };
+    let uri = format!("{base}/marketplaces/import");
+    let mut january = fees("2026-01-05", "-100", "-5");
+    january["fee_invoice"] = json!("NF-1");
+    let booked = u.post(&uri, january).await;
+    let expense = &booked["settlement"]["documents"][0]["id"];
+    u.post(&uri, fees("2026-02-05", "-100", "-5")).await;
+    let mut credit = fees("2026-03-05", "100", "5");
+    let mut ambiguous = credit.clone();
+    ambiguous["reference"] = json!("unallocated");
+    credit["fee_expense_id"] = expense.clone();
+    let preview = format!("{base}/marketplaces/preview");
+    let plan = u.post(&preview, credit.clone()).await;
+    assert_eq!(plan["recoverable"], true);
+    assert_eq!(&plan["documents"][0]["original"], expense);
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &uri, Some(ambiguous)).await;
+    assert_eq!(err["fields"]["fee_expense_id"], "required");
+    // A previous import's fee belongs to the legal supplier on that invoice.
+    let mut different_supplier = credit.clone();
+    different_supplier["supplier_trn"] = json!("100234567801003");
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &preview, Some(different_supplier)).await;
+    assert_eq!(err["fields"]["fee_expense_id"], "invalid");
+    let saved = u.post(&uri, credit.clone()).await;
+    let note = &saved["settlement"]["documents"][0];
+    let actual = u.get(&format!("{base}/expenses/{}", id(note))).await;
+    assert_eq!(actual["original_document"], "NF-1");
+    assert_eq!(d(&actual["totals"]["recoverable_vat_aed"]), dec("-5"));
+    assert_eq!(u.post(&uri, credit.clone()).await["duplicate"], true);
+    credit["reference"] = json!("over-credit");
+    u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &uri, Some(credit)).await;
+    let t = check_books(u, &base, "2026-03-31", "Marketplace supplier credit", Expect::default()).await;
+    assert_eq!(t.get("1300"), Decimal::ZERO);
+
+    // Independent platforms without a TRN can both use the generic importer.
+    let mut small = fees("2026-04-04", "-200", "-10");
+    small["marketplace"] = json!("other");
+    small["supplier_name"] = json!("First Marketplace");
+    small["supplier_trn"] = Value::Null;
+    u.post(&uri, small).await;
+    let mut independent = fees("2026-04-06", "200", "10");
+    independent["marketplace"] = json!("other");
+    independent["supplier_name"] = json!("Second Marketplace");
+    independent["supplier_trn"] = Value::Null;
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &preview, Some(independent)).await;
+    assert_eq!(err["fields"]["fee_expense_id"], "required");
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];
