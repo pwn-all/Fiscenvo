@@ -38,6 +38,18 @@ function round2(d: Dec): bigint {
 const mul = (a: Dec, b: Dec): Dec => ({ v: a.v * b.v, s: a.s + b.s });
 const cents = (c: bigint): Dec => ({ v: c, s: 2 });
 
+/** Ordered or received quantity less what was already received or billed, to four decimal places. */
+export function quantityLeft(total?: string | null, used?: string | null): string {
+	const units = (input?: string | null) => {
+		const d = parseDec(input);
+		return d ? (d.v * 10000n) / pow10(d.s) : 0n;
+	};
+	const left = units(total) - units(used);
+	if (left <= 0n) return '0';
+	const fraction = (left % 10000n).toString().padStart(4, '0').replace(/0+$/, '');
+	return String(left / 10000n) + (fraction ? '.' + fraction : '');
+}
+
 /** Format cents as a plain decimal string with 2 decimals ("-12.50"). */
 export function fmtCents(c: bigint): string {
 	const neg = c < 0n;

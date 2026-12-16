@@ -146,6 +146,16 @@ test('retention deductions on credits are negative while releases are positive',
 	assert.equal(lineQuantity('-1', {}), 'invalid_decimal');
 });
 
+import * as calculate from './calc.ts';
+
+test('purchase order remainders keep four decimal places without float errors', () => {
+	assert.equal(calculate.quantityLeft('0.3', '0.1'), '0.2');
+	assert.equal(calculate.quantityLeft('2.01', '2.0099'), '0.0001');
+	assert.equal(calculate.quantityLeft('1000000000', '999999999.9999'), '0.0001');
+	assert.equal(calculate.quantityLeft('0.3', '0.4'), '0');
+	assert.equal(calculate.quantityLeft('3.0000'), '3');
+});
+
 test('expense helpers: VAT suggestion, recoverable share, sums', () => {
 	assert.equal(suggestVat('1000', 'standard'), '50.00');
 	assert.equal(suggestVat('10.10', 'reverse_charge'), '0.51'); // 0.505 → 0.51

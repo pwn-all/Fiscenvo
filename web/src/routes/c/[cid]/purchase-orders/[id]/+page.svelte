@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { quantityLeft } from '#lib/calc.ts';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { ApiError, del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
@@ -104,10 +105,10 @@
 	const lotsFor = (i: number) => !!po?.lines[i]?.item_id && catalogue.find((x) => x.id === po!.lines[i]!.item_id)?.track_stock && (trackingOf(i) !== 'none' || rcvBins.length > 0);
 	const outstanding = (i: number) => {
 		const l = po!.lines[i]!;
-		return Math.max(0, Number(l.quantity) - Number(l.received ?? 0));
+		return quantityLeft(l.quantity, l.received);
 	};
 	function openReceive() {
-		rcv = { date: today(), qty: po!.lines.map((_, i) => String(outstanding(i))), lots: po!.lines.map(() => []) };
+		rcv = { date: today(), qty: po!.lines.map((_, i) => outstanding(i)), lots: po!.lines.map(() => []) };
 		rcvErrs = {};
 		receiveOpen = true;
 		if (!locs) {
@@ -149,10 +150,10 @@
 	const billable = (i: number) => {
 		const l = po!.lines[i]!;
 		const any = po!.lines.some((x) => Number(x.received ?? 0) > 0);
-		return Math.max(0, (any ? Number(l.received ?? 0) : Number(l.quantity)) - Number(l.billed ?? 0));
+		return quantityLeft(any ? l.received : l.quantity, l.billed);
 	};
 	function openBill() {
-		bill = { date: today(), document_number: '', qty: po!.lines.map((_, i) => String(billable(i))), price: po!.lines.map((l) => l.unit_price) };
+		bill = { date: today(), document_number: '', qty: po!.lines.map((_, i) => billable(i)), price: po!.lines.map((l) => l.unit_price) };
 		billErrs = {};
 		billOpen = true;
 	}
@@ -423,22 +424,22 @@
 			<p class="small muted">{t('po.receive_hint')}</p>
 			<div class="receive-date"><Field id="po-rcv-date" label={t('po.receive_date')} type="date" bind:value={rcv.date} error={rcvErrs.date} /></div>
 			<div class="table-wrap">
-				<table class="table">
+				<table class="table quantities">
 					<thead>
-						<tr><th>{t('po.description')}</th><th class="num">{t('po.ordered')}</th><th class="num">{t('po.outstanding')}</th><th class="num">{t('po.received')}</th></tr>
+						<tr><th>{t('po.description')}</th><th class="num ref-col">{t('po.ordered')}</th><th class="num">{t('po.outstanding')}</th><th class="num">{t('po.received')}</th></tr>
 					</thead>
 					<tbody>
 						{#each po.lines as l, i (i)}
 							<tr>
 								<td>{l.description}</td>
-								<td class="num">{num(l.quantity)}</td>
-								<td class="num">{num(String(outstanding(i)))}</td>
+								<td class="num ref-col">{num(l.quantity)}</td>
+								<td class="num">{num(outstanding(i))}</td>
 								<td class="num">
-									<input class="qty" aria-label="{t('po.received')}: {l.description}" inputmode="decimal" dir="ltr" bind:value={rcv.qty[i]} disabled={outstanding(i) === 0} aria-invalid={!!rcvErrs[`qty.${i}`]} />
+									<input class="qty" aria-label="{t('po.received')}: {l.description}" inputmode="decimal" dir="ltr" bind:value={rcv.qty[i]} disabled={outstanding(i) === '0'} aria-invalid={!!rcvErrs[`qty.${i}`]} />
 									{#if rcvErrs[`qty.${i}`]}<span class="err small" role="alert">{tc('v', rcvErrs[`qty.${i}`])}</span>{/if}
 								</td>
 							</tr>
-							{#if lotsFor(i) && outstanding(i) > 0 && Number(rcv.qty[i]) > 0}
+							{#if lotsFor(i) && outstanding(i) !== '0' && Number(rcv.qty[i]) > 0}
 								<tr class="lots-row">
 									<td colspan="4">
 										<LotsEditor
@@ -482,7 +483,7 @@
 				<span class="small muted">{t('wf.bill_lines_hint')}</span>
 			</div>
 			<div class="table-wrap">
-				<table class="table">
+				<table class="table quantities">
 					<thead>
 						<tr><th>{t('po.description')}</th><th class="num ref-col">{t('po.ordered')}</th><th class="num ref-col">{t('po.received')}</th><th class="num ref-col">{t('wf.billed')}</th><th class="num">{t('wf.this_bill')}</th><th class="num">{t('wf.price')}</th></tr>
 					</thead>
@@ -578,13 +579,20 @@
 		gap: 8px;
 		flex-wrap: wrap;
 	}
-	/* On a phone the bill's inputs stay in view: what was ordered, received and billed is on the order itself. */
+	/* Keep the quantity inputs in view on a phone. The reference columns are on the order itself. */
 	@media (max-width: 639px) {
 		.ref-col {
 			display: none;
 		}
+		.quantities :is(th, td) {
+			padding-inline: 6px;
+		}
+		.quantities td:first-child {
+			white-space: normal;
+			overflow-wrap: anywhere;
+		}
 		.qty {
-			width: 64px;
+			width: 80px;
 		}
 	}
 </style>

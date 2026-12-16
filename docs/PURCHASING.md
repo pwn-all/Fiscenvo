@@ -41,6 +41,8 @@ the order is billed (turned into a purchase).
   - it covers what the request names (`lines: [{ line, quantity, unit_price? }]`, the supplier's quantities and prices),
     else what was received and is not billed yet, or, when nothing was received at all, what was ordered and is not
     billed yet; nothing left to bill answers `409 nothing_to_bill`;
+  - default receipt and bill quantities subtract what was already received or billed at the order's
+    four-decimal precision.
   - it has a line per order line with that line's VAT category (see [Lines](#lines)): an order mixing S, Z
     and E lines bills into one purchase whose lines land in their own boxes; one line is the purchase itself;
   - lines of stock-tracked items get category `cost_of_sales`, the others `other` (`category` in the request
