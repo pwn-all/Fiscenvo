@@ -342,7 +342,8 @@ data or keys.
   both pass the check.
 - **Audit.** `user.login` (with `method` and `mfa`), `user.totp_enabled`, `user.totp_disabled`,
   `user.totp_failed` (a right password with a wrong authenticator code: the password is known, so the user is
-  emailed and sees it in Settings → Security), `user.passkey_added`, `user.passkey_removed`,
+  emailed and sees it in Settings → Security; a right code whose 30 seconds were used already is answered
+  `totp_reused` and raises nothing), `user.passkey_added`, `user.passkey_removed`,
   `user.email_code_sent`, `user.email_code_failed`, `user.recovered`, `user.recover_failed`.
 
 ## Passwords

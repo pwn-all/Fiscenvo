@@ -69,7 +69,7 @@
 				needEmailCode = true;
 			} else {
 				error = errorText(err);
-				if (err instanceof ApiError && (err.error === 'invalid_totp' || err.error === 'invalid_email_code')) codeBoxes?.clear();
+				if (err instanceof ApiError && ['invalid_totp', 'totp_reused', 'invalid_email_code'].includes(err.error)) codeBoxes?.clear();
 			}
 		} finally {
 			busy = false;

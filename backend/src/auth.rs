@@ -814,22 +814,21 @@ fn build_totp(secret: &[u8]) -> AppResult<totp_rs::Totp> {
         .map_err(|e| AppError::internal(format!("totp: {e:?}")))
 }
 
-/// Checks a TOTP code and burns its time step so a code works only once.
+/// Checks a TOTP code and burns its time step so a code works only once: `invalid_totp` for a code that does not
+/// verify, `totp_reused` for a right one whose step was used already (a retry after a lost answer).
 async fn check_totp(st: &AppState, user: Uuid, secret: &[u8], code: &str, last_step: i64) -> AppResult<()> {
-    let step = build_totp(secret)?.check_current(code.trim()).map(|s| s as i64);
-    let fresh = match step {
-        Some(step) if step > last_step => {
-            sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1 AND totp_last_step < $2")
-                .bind(user)
-                .bind(step)
-                .execute(&st.db)
-                .await?
-                .rows_affected()
-                == 1
-        }
-        _ => false,
+    let Some(step) = build_totp(secret)?.check_current(code.trim()).map(|s| s as i64) else {
+        return Err(AppError::unauthorized("invalid_totp"));
     };
-    if fresh { Ok(()) } else { Err(AppError::unauthorized("invalid_totp")) }
+    let fresh = step > last_step
+        && sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1 AND totp_last_step < $2")
+            .bind(user)
+            .bind(step)
+            .execute(&st.db)
+            .await?
+            .rows_affected()
+            == 1;
+    if fresh { Ok(()) } else { Err(AppError::unauthorized("totp_reused")) }
 }
 
 async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<LoginIn>) -> AppResult<Response> {
@@ -853,8 +852,9 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
         };
         let totp_secret = crypto::decrypt(&keys.kek, &totp_aad(user.id), totp_enc)?;
         if let Err(e) = check_totp(&st, user.id, &totp_secret, code, user.totp_last_step).await {
-            // The password was right, so whoever this is knows it: the user is told (alerts.rs).
-            if matches!(e, AppError::Api { .. }) {
+            // The password was right, so whoever this is knows it: the user is told (alerts.rs). A right code used
+            // twice is not that.
+            if matches!(e, AppError::Api { code: "invalid_totp", .. }) {
                 audit(&st.db, None, Some(user.id), "user.totp_failed", json!({}), &meta.ip).await;
             }
             return Err(e);
