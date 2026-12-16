@@ -1067,7 +1067,9 @@ pub(crate) fn restored_payments(
     }
     for p in &doc.payments {
         let date = v::parse_date(&p.date).ok_or_else(invalid)?;
-        if !issued || p.amount.is_zero() || p.amount.scale() > 2 || p.method.trim().is_empty() {
+        // Older payment providers retained trailing zeroes. Test the value in
+        // fils without rounding a genuine fraction or rewriting a filed document.
+        if !issued || p.amount.is_zero() || p.amount.normalize().scale() > 2 || p.method.trim().is_empty() {
             return Err(invalid());
         }
         if filed.iter().any(|(s, e)| *s <= date && date <= *e) {
@@ -1493,6 +1495,27 @@ pub(crate) async fn table_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_receipts_allow_trailing_zeroes_but_not_fractional_fils() {
+        let valid = |amount: &str| {
+            let mut doc = InvoiceDoc::default();
+            doc.input.kind = "invoice".into();
+            doc.payments.push(invoices::Payment {
+                id: Uuid::now_v7(),
+                date: "2026-03-01".into(),
+                method: "54".into(),
+                amount: amount.parse().unwrap(),
+                online: true,
+                reference: Some("P-100".into()),
+                ..Default::default()
+            });
+            restored_payments(&doc, true, &[], None).is_ok()
+        };
+        assert!(valid("105.000"));
+        assert!(valid("105.0100"));
+        assert!(!valid("105.001"));
+    }
 
     /// A chargeback (`bank::match_chargeback`) reverses a Stripe receipt of the invoice, at most what it holds.
     #[test]

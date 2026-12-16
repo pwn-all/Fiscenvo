@@ -344,6 +344,9 @@ All exports take and return JSON.
 | `on_webhook` | `{ webhook, headers, body }` (the body as text) | ignored |
 | `ai_tool` | `{ tool, input }` | any JSON: the assistant receives it as untrusted data under the plugin's name |
 
+For `payment_status` and `payment_capture`, report a positive amount in whole fils.
+`105.000` is recorded as `105.00`. A value such as `105.001` fails validation.
+
 ### Clearing account payouts
 
 A paid `payment_status` may include `payout: { date, currency, net, reference? }` as in the

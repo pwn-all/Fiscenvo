@@ -777,7 +777,7 @@ pub fn paid(v: &Value, currency: &str) -> AppResult<Option<(String, Decimal, Str
     let currency_ok = v["currency"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(currency));
     match (amount, date, reference) {
         (Some(a), Some(d), Some(r)) if a > Decimal::ZERO && a.normalize().scale() <= 2 && currency_ok => {
-            Ok(Some((r, a, d.to_string(), authorized)))
+            Ok(Some((r, crate::calc::round2(a), d.to_string(), authorized)))
         }
         _ => Err(failed("The payment plugin reported a payment without a valid amount, currency, date and reference")),
     }
@@ -845,6 +845,7 @@ mod tests {
         let paid_as = |amount: &str| json!({ "status": "paid", "amount": amount, "date": "2026-12-02", "reference": "T", "currency": "AED" });
         assert!(paid(&paid_as("-1"), "AED").is_err());
         assert!(paid(&paid_as("1.001"), "AED").is_err());
+        assert_eq!(paid(&paid_as("105.000"), "AED").unwrap().unwrap().1.to_string(), "105.00");
         let mut undated = v.clone();
         undated.as_object_mut().unwrap().remove("date");
         assert_eq!(paid(&undated, "AED").unwrap().map(|p| p.2), Some(String::new()), "the host dates it");
