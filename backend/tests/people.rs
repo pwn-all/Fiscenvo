@@ -96,6 +96,34 @@ async fn people_and_recruitment_end_to_end() {
         .await;
     assert!(head.get("basic").is_none() && head.get("iban").is_none(), "People shows no pay: {head}");
     assert_eq!(head["payroll_ready"], false);
+
+    // Both proposed reporting lines are valid in the old chart. Only one can be committed.
+    let peer = ceo
+        .ok("POST", &p("people"), Some(json!({"name":"Manager Two","nationality":"AE","joining_date":"2020-01-05"})))
+        .await;
+    let (a, b) = (p(&format!("people/{}", id(&head))), p(&format!("people/{}", id(&peer))));
+    let (mut h, mut u) = (head.clone(), peer.clone());
+    h["manager_id"] = peer["id"].clone();
+    u["manager_id"] = head["id"].clone();
+    let mut gate = db.begin().await.unwrap();
+    let holders: Vec<i32> =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM employees WHERE company_id=$1::uuid ORDER BY id FOR UPDATE")
+            .bind(&cid)
+            .fetch_all(&mut *gate)
+            .await
+            .unwrap();
+    let (left, right, ()) = tokio::join!(sara.call("PUT", &a, Some(h)), ceo.call("PUT", &b, Some(u)), async {
+        common::wait_behind(&db, holders[0], 2).await;
+        gate.commit().await.unwrap();
+    });
+    assert_ne!(left.0.is_success(), right.0.is_success());
+    let refused = if left.0.is_success() { right } else { left };
+    assert_eq!(
+        (refused.0, field(&refused.1, "manager_id").as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("cycle"))
+    );
+    ceo.ok("PUT", &a, Some(head.clone())).await;
+    assert!(ceo.call("DELETE", &b, None).await.0.is_success());
     let (status, err) = sara.call("GET", &p("employees"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
     // Contract terms follow the Labour Law (probation six months at most, notice 30 to 90 days).
