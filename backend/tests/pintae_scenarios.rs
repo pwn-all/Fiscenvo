@@ -1591,8 +1591,12 @@ async fn customers_self_billed_reverse_charge_and_group_sales() {
     let reverse = raised(&mut ceo, "SB-RC-1", phones).await;
     // A sister member raising Copper's sale: taxed as the buyer wrote it, and out of scope (O) as issuing writes it.
     let mut east_customer = contact("Copper East", Some(group_trn));
+    east_customer["tin"] = json!("1007654322");
     let east_id = add_contact(&mut ceo, &copper, east_customer.clone()).await;
-    let taxed = raised(&mut ceo, "SB-GRP-1", work("2000")).await.replace("100123456700003", group_trn);
+    let taxed = raised(&mut ceo, "SB-GRP-1", work("2000"))
+        .await
+        .replace("100123456700003", group_trn)
+        .replace(">1001234567<", ">1007654322<");
     let draft = json!({ "kind": "invoice", "customer_id": east_id, "issue_date": "2027-01-15", "currency": "AED",
         "payment_means": "30", "transaction_flags": "00000000", "lines": [work("3000")] });
     let id = ceo.ok("POST", &format!("{copper}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
@@ -1658,6 +1662,57 @@ async fn customers_self_billed_reverse_charge_and_group_sales() {
         (Some(true), Some(east_id.as_str()), dec("0")),
         "{s}"
     );
+}
+
+// A customer issues our sale under its own series. Use the same XML our sale would carry.
+async fn external_self_bill(b: &mut Browser, base: &str, customer: &str, number: &str) -> String {
+    let draft = invoice(customer, "2027-01-15", "00000000", work("100"));
+    let id = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    let issued = b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    xml_of(b, base, &id)
+        .await
+        .replace(issued["number"].as_str().unwrap(), number)
+        .replace(">380</cbc:InvoiceTypeCode>", ">389</cbc:InvoiceTypeCode>")
+}
+
+#[tokio::test]
+async fn self_billing_identifies_each_customer_in_a_vat_group() {
+    let Some((_app, mut ceo, base)) = company("sbmembers").await else { return };
+    let member = |name: &str, tin: &str| {
+        let mut c = contact(name, Some("100777777700003"));
+        c["tin"] = json!(tin);
+        c
+    };
+    let mut a = member("West", "1006000001");
+    let mut b = member("East", "1006000002");
+    let west = add_contact(&mut ceo, &base, a.clone()).await;
+    let east = add_contact(&mut ceo, &base, b.clone()).await;
+    let west_xml = external_self_bill(&mut ceo, &base, &west, "SERIES-1").await;
+    let east_xml = external_self_bill(&mut ceo, &base, &east, "SERIES-1").await;
+    let ambiguous =
+        external_self_bill(&mut ceo, &base, &west, "SERIES-2").await.replace(">1006000001<", ">9900000099<");
+    for (id, customer) in [(&west, &mut a), (&east, &mut b)] {
+        customer["self_billed_by"] = json!({"agreed_on":"2026-01-01"});
+        ceo.ok("PUT", &format!("{base}/customers/{id}"), Some(customer.clone())).await;
+    }
+    for (xml, id) in [(east_xml, east), (west_xml, west)] {
+        let doc = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({"xml":xml}))).await;
+        assert_eq!(doc["blocking"], json!([]));
+        let done =
+            ceo.ok("POST", &format!("{base}/inbound/{}/convert", doc["id"].as_str().unwrap()), Some(json!({}))).await;
+        let sale = ceo.ok("GET", &format!("{base}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+        assert_eq!(sale["customer_id"], id);
+        assert_eq!(sale["raised_by_buyer"]["number"], "SERIES-1");
+    }
+    let doc = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({"xml":ambiguous}))).await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/inbound/{}/convert", doc["id"].as_str().unwrap()),
+            Some(json!({"confirm":"Agreement signed"})),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("customer_missing")));
 }
 
 /// Continuous supplies and summary invoices (B106): a summary invoice covers one calendar month (Executive Regulation

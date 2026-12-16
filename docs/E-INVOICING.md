@@ -485,10 +485,10 @@ arrangements with customers".
   credit note, credit notes) it shows the blocking check `self_billing_agreement_missing`: book it only with a
   reason, as any blocking check.
 - **Book as a sale** (`POST …/inbound/{id}/convert`) makes it an issued sales document of your books: an invoice
-  or a credit note of that customer (found by TRN, else TIN; add the customer first), with the buyer's lines
+  or a credit note of that customer (matched by TIN, otherwise by an unambiguous TRN), with the buyer's lines
   (their quantity and price when these give the line's amount, else one unit at it), its discounts and charges, its
   dates (a due date or date of supply that is not a date is left out), currency and rate, its UUID and type code,
-  and the customer's number with its TRN as the number (`SB-00001/100123456700003`: customers' series overlap). A
+  and the customer's number with its TRN (`SB-00001/100123456700003`) or individual TIN when a TRN is shared. A
   VAT group member's sale keeps the group's TRN as its seller's, as one it issues does. A sale to another member of
   the group on its date of supply (a note: as the invoice it corrects) is disregarded (Decree-Law Art. 14(4)): booked
   out of scope like one you issue when every line, discount and charge is in category `O`, else refused

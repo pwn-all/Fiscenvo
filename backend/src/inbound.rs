@@ -473,14 +473,37 @@ impl Us {
         self.vat_group.as_ref().is_some_and(|(g, _)| g == t) || (self.trn_is_group && self.trn.as_deref() == Some(t))
     }
 
-    /// The customer a document names as its buyer: by TRN, else by TIN; of several records with it (branches), the
-    /// first with a self-billing agreement.
+    // A TRN can identify an entire group, but the TIN identifies the member (MoF guidelines §13.2).
     fn customer(&self, p: &Parsed) -> Option<&crate::customers::Customer> {
-        let by = |f: fn(&crate::customers::CustomerData) -> &Option<String>, id: &Option<String>| {
-            let named = self.customers.iter().filter(|c| id.is_some() && f(&c.data) == id);
-            named.min_by_key(|c| c.data.self_billed_by.is_none())
-        };
-        by(|c| &c.trn, &p.buyer.trn).or_else(|| by(|c| &c.tin, &p.buyer.tin))
+        let buyer = &p.buyer;
+        let exact = buyer.tin.is_some() && self.customers.iter().any(|c| c.data.tin == buyer.tin);
+        let mut matches = self.customers.iter().filter(|c| {
+            if exact {
+                c.data.tin == buyer.tin
+            } else {
+                buyer.trn.is_some() && c.data.trn == buyer.trn && (buyer.tin.is_none() || c.data.tin.is_none())
+            }
+        });
+        let first = matches.next()?;
+        if matches.clone().next().is_none() {
+            return Some(first);
+        }
+        let mut selected = first;
+        let mut agreements = usize::from(first.data.self_billed_by.is_some());
+        for c in matches {
+            // Only a unique agreement can distinguish branches of the same legal entity.
+            if c.data.tin != first.data.tin || c.data.trn != first.data.trn {
+                return None;
+            }
+            if c.data.self_billed_by.is_some() {
+                selected = c;
+                agreements += 1;
+            }
+            if agreements > 1 {
+                return None;
+            }
+        }
+        (agreements == 1).then_some(selected)
     }
 }
 
@@ -914,7 +937,8 @@ impl InboundDoc {
 
     fn identity(&self) -> (String, Option<String>) {
         if let Some(p) = &self.parsed
-            && let (Some(uuid), Some(endpoint)) = (&p.uuid, &p.supplier.endpoint)
+            && let Some(uuid) = &p.uuid
+            && let Some(endpoint) = if self_billed(p) { &p.buyer.endpoint } else { &p.supplier.endpoint }
         {
             return (uuid.clone(), Some(endpoint.clone()));
         }
@@ -972,11 +996,16 @@ fn self_billed(p: &Parsed) -> bool {
 }
 
 fn same_inbound(p: &Parsed, q: &Parsed) -> bool {
-    if p.uuid.is_some() && p.uuid == q.uuid {
-        return true;
-    }
     if self_billed(p) != self_billed(q) {
         return false;
+    }
+    if self_billed(p)
+        && let (Some(a), Some(b)) = (&p.buyer.tin, &q.buyer.tin)
+    {
+        return a == b && (v::fold(&p.number) == v::fold(&q.number) || (p.uuid.is_some() && p.uuid == q.uuid));
+    }
+    if p.uuid.is_some() && p.uuid == q.uuid {
+        return true;
     }
     // A self-billed document (389/261) is numbered in its buyer's series, not the seller's.
     let (a, b) = if self_billed(p) { (&p.buyer, &q.buyer) } else { (&p.supplier, &q.supplier) };
@@ -1797,7 +1826,7 @@ async fn convert_sale(
         return Err(AppError::conflict("duplicate", "This document looks like one that is already recorded"));
     }
     let customer = us.customer(p).cloned().ok_or_else(|| {
-        AppError::conflict("customer_missing", "Add the customer with the TRN this document names, then book it")
+        AppError::conflict("customer_missing", "Identify a single customer with the buyer's TIN or TRN, then book it")
     })?;
     let mut sale = invoices::received_sale(st, ctx, id, p, customer, opts.exchange_rate).await?;
     let mut doc = item.doc.clone();

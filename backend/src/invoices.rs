@@ -3397,7 +3397,7 @@ pub fn received_input(
 /// A sale a customer raised for us under self-billing (`inbound::convert_sale`), from the e-invoice it sent (389, or 261
 /// for its credit note), not stored yet: the buyer's lines, discounts and charges as our document's, checked by our
 /// rules, totalling to what the buyer stated to the cent (else it is recorded by hand), dated as the buyer dated it,
-/// numbered with the buyer's number and TRN (buyers' series overlap), a reverse charge with its conditions met as on
+/// numbered in the buyer's own series (buyers' numbers overlap), a reverse charge with its conditions met as on
 /// issue (`rc_refused`), and no period it posts to closed. A credit note names the sale it corrects when that one was
 /// booked here.
 pub async fn received_sale(
@@ -3444,7 +3444,13 @@ pub async fn received_sale(
     }
     // The establishment that made the supply, frozen as on issue (Executive Regulation Art. 72(2): its box 1 row).
     input.emirate = seller.address.emirate.clone();
-    let (type_code, trn) = (p.type_code.clone(), customer.data.trn.clone().or(customer.data.tin.clone()));
+    // Keep the familiar TRN suffix for a standalone customer. A group member has its own TIN.
+    let type_code = p.type_code.clone();
+    let issuer = match (&customer.data.trn, &customer.data.tin) {
+        (Some(t), Some(i)) if !t.starts_with(i) => i.clone(),
+        (Some(t), _) => t.clone(),
+        (_, i) => i.clone().unwrap_or_default(),
+    };
     let doc = InvoiceDoc {
         input,
         uuid: p.uuid.as_deref().and_then(|u| u.parse().ok()),
@@ -3475,7 +3481,7 @@ pub async fn received_sale(
         id: Uuid::now_v7(),
         kind: doc.input.kind.clone(),
         status: "issued".into(),
-        number: Some(format!("{}/{}", p.number.chars().take(60).collect::<String>(), trn.unwrap_or_default())),
+        number: Some(format!("{}/{issuer}", p.number.chars().take(60).collect::<String>())),
         doc,
         imported: None,
         created_at: now,
