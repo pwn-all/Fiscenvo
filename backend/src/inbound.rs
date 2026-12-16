@@ -763,7 +763,7 @@ pub fn expense_from(
         date: p.issue_date.clone(),
         // A supplier credit reduces input tax when received (Decree-Law Art. 63(2)). It stays
         // open until applied or refunded. Use the issue date when there is no usable due date.
-        due_date: (p.kind == "credit_note" || p.payable > Decimal::ZERO).then(|| {
+        due_date: (p.kind == "credit_note" || p.payable > Decimal::ZERO || prepaid(p)).then(|| {
             let issued = v::parse_date(&p.issue_date);
             let usable = |d: &String| {
                 v::parse_date(d).zip(issued).is_some_and(|(due, i)| due >= i && (due - i).whole_days() <= 366 * 5)
@@ -1467,7 +1467,7 @@ async fn convert(
         None => None,
     };
     let file = Some((item.doc.xml.as_bytes(), "application/xml"));
-    let advance = if partial(p) {
+    let advance = if prepaid(p) {
         // apply_in refuses an advance a payment batch holds, under its lock.
         Some(opts.advance_id.ok_or_else(|| AppError::field("advance_id", "required"))?)
     } else {
@@ -1572,12 +1572,13 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec
     Ok(Json(all.iter().map(|s| s.summary(s.duplicate(&all, &exp), &us)).collect()))
 }
 
-fn partial(p: &Parsed) -> bool {
-    p.kind == "invoice" && p.prepaid > Decimal::ZERO && p.payable > Decimal::ZERO
+// IBT-113 deducts an earlier payment even when nothing remains due (MoF guidelines §12.2).
+fn prepaid(p: &Parsed) -> bool {
+    p.kind == "invoice" && p.prepaid > Decimal::ZERO
 }
 
 fn advances(out: &mut Value, expenses: &[expenses::StoredExpense], doc: &InboundDoc) {
-    if let Some(p) = doc.parsed.as_ref().filter(|p| partial(p) && out.get("preview").is_some()) {
+    if let Some(p) = doc.parsed.as_ref().filter(|p| prepaid(p) && out.get("preview").is_some()) {
         let eligible = expenses.iter().filter(|e| {
             e.booked()
                 && e.data.category == "supplier_advance"

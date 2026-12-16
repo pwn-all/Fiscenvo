@@ -100,7 +100,7 @@
 		}
 	}
 
-	// The supplier advance a part-prepaid invoice deducts, to record first: a new purchase in category Supplier advance.
+	// Record the supplier advance before booking an invoice that deducts it, including a fully prepaid one.
 	function advanceHref(p: InboundParsed) {
 		const q = new URLSearchParams({ new: '', category: 'supplier_advance', treatment: 'out_of_scope', vat_amount: '0', supplier_name: p.supplier.name, currency: p.currency, net_amount: p.prepaid, description: t('inb.advance_for', { number: p.number }) });
 		if (p.supplier.trn) q.set('supplier_trn', p.supplier.trn);

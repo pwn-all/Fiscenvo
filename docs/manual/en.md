@@ -1421,7 +1421,7 @@ provider's portal; the e-invoices after it still arrive.
 
 Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or
 gross total, check the selection; to book them as they are, give a reason (kept in the notes and the audit trail).
-Unpaid self-billed invoices also appear as open bills. For a part-paid invoice, select the matching supplier advance
+Unpaid self-billed invoices also appear as open bills. For a partially or fully prepaid invoice, select the matching supplier advance
 when recording the bill; if none is recorded yet, **Record the supplier advance** opens a new purchase filled in for
 it, and you come back to the invoice afterwards.
 Record the remaining payment on the purchase when you pay the supplier. Apply a supplier credit note to an open bill or record the refund when it arrives.

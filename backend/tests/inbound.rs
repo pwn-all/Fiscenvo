@@ -668,6 +668,36 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
     let booked = ceo.ok("POST", &path, Some(json!({"advance_id":advance["id"]}))).await;
     assert_eq!(booked["expense"]["open_balance"], "850.00");
     assert_eq!(booked["expense"]["payments"][0]["method"], "advance");
+    // A fully prepaid invoice uses the same advance workflow, with no second bank payment.
+    let advance = ceo
+        .ok(
+            "POST",
+            &format!("{buyer}/expenses"),
+            Some(json!({
+                "date":"2026-10-04", "supplier_name":"Falcon Trading LLC", "supplier_trn":"100123456700003",
+                "description":"Full advance", "category":"supplier_advance", "currency":"AED", "net_amount":"1050",
+                "vat_amount":"0", "treatment":"out_of_scope", "payment_method":"bank_transfer"
+            })),
+        )
+        .await;
+    let full = sale(&mut ceo, &seller, ours, "2026-12-01", "AED", &[("Goods", "1000", "S")]).await.replace(
+        r#"<cbc:PayableAmount currencyID="AED">1050.00"#,
+        r#"<cbc:PrepaidAmount currencyID="AED">1050.00</cbc:PrepaidAmount><cbc:PayableAmount currencyID="AED">0.00"#,
+    );
+    let doc = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":full}))).await;
+    let path = format!("{buyer}/inbound/{}/convert", doc["id"].as_str().unwrap());
+    assert_eq!(doc["advances"][0]["id"], advance["id"]);
+    let (status, err) = ceo.call("POST", &path, Some(json!({}))).await;
+    assert_eq!((status, err["fields"]["advance_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let booked = ceo.ok("POST", &path, Some(json!({"advance_id":advance["id"]}))).await;
+    assert_eq!(booked["expense"]["open_balance"], "0.00");
+    assert_eq!(booked["expense"]["payments"][0]["method"], "advance");
+    let used = ceo.ok("GET", &format!("{buyer}/expenses/{}", advance["id"].as_str().unwrap()), None).await;
+    assert_eq!(used["open_balance"], "0.00");
+    let tb = ceo.ok("GET", &format!("{buyer}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    let bank = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1010").unwrap();
+    assert_eq!(bank["credit"], "1250.00", "two supplier advances only");
+
     // The seller issues its domestic reverse-charge supply without the buyer's declarations on file (warned only).
     let mut settings = calendar.clone();
     settings["rc_declarations"] = json!("warn");
