@@ -43,7 +43,8 @@ export type PortalQuote = {
 	version: string;
 };
 /** A statement line: `amount` raises (+) or lowers (−) what the customer owes. */
-export type Entry = { date: string; kind: 'invoice' | 'credit_note' | 'payment' | 'refund' | 'write_off' | 'cheque' | 'cheque_returned' | 'retention'; number: string; currency: string; amount: string };
+/** `date` counts it on the account; `doc_date`, a document's own date when that is another day, is what it shows. */
+export type Entry = { date: string; doc_date?: string; kind: 'invoice' | 'credit_note' | 'payment' | 'refund' | 'write_off' | 'cheque' | 'cheque_returned' | 'retention'; number: string; currency: string; amount: string };
 export type PortalPage = {
 	v: number;
 	generated_at: string;

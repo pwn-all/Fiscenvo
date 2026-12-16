@@ -1167,7 +1167,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
 
 - **Statement of account.** A customer's page has a **Statement of account** tab: the activity of a period (the
   balance brought forward, every invoice, credit note, payment, refund and write-off with a running balance, the
-  closing balance) or the documents still open on a day, per currency, with their ageing. Download it as PDF (English
+  closing balance) or the documents still open on a day, per currency, with their ageing. An invoice supplied before
+  it was issued counts from its date of supply, as the books do, and shows the date printed on it. Download it as PDF (English
   and Arabic), Excel or CSV, or **Email statement** with the PDF attached. A supplier's page shows its statement too
   (bills, credit notes, advances and payments), to compare with the statement the supplier sends.
 - **Sending many.** **Customers → Send statements** emails each chosen customer (with a balance, with overdue invoices,

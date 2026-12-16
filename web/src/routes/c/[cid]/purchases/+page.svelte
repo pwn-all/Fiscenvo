@@ -4,7 +4,7 @@
 	import { del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
-	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
@@ -302,7 +302,8 @@
 					{:else}<span class="badge ok">{t('inb.checks_ok')}</span>{/if}
 				{/if}
 			</div>
-			{#if detail.error}<div class="alert danger" role="alert">{detail.error}</div>{/if}
+			<!-- The server's English text in English (it may name the XML fault); its code translated otherwise. -->
+			{#if detail.error}<div class="alert danger" role="alert">{(i18n.locale !== 'en' && tc('inberr', detail.error_code)) || detail.error}</div>{/if}
 			{#if detail.duplicate_of && detail.status === 'ready'}<div class="alert warn" role="status">{dupText(detail)}</div>{/if}
 			{#if p}
 				{#if detail.checks?.length}

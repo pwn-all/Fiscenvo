@@ -10,6 +10,8 @@ export type InboundSummary = {
 	expense_id?: string;
 	filename?: string;
 	error?: string;
+	/** Why it could not be read, as a code the web translates (`inberr.<code>`); `error` is the English. */
+	error_code?: string | null;
 	kind?: 'invoice' | 'credit_note';
 	number?: string;
 	issue_date?: string;

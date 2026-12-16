@@ -1158,6 +1158,13 @@ async fn group_apportions_residual_input_tax_over_all_members() {
     assert_eq!(d(&f["vat_accounts"]["input"]["timing"]), "50", "only the recoverable share is outstanding");
     let faf = b.ok("GET", &format!("/api/companies/{a}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
     assert_eq!(faf["vat_accounts"]["ok"], true, "{}", faf["vat_accounts"]);
+    // The input tax change of the unpaid bill (Art. 54(2)) with the member on the cash basis and the representative on
+    // accrual: the same 50 taken back, and both the return and the audit file still reconcile.
+    let later = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-10-01"), None).await;
+    assert_eq!(d(&later["vat"]["input_vat"]["box9"]), "-50");
+    assert_eq!(later["vat_accounts"]["ok"], true, "{}", later["vat_accounts"]);
+    let faf = b.ok("GET", &format!("/api/companies/{a}/faf/check?from=2026-10-01&to=2026-12-31"), None).await;
+    assert_eq!(faf["vat_accounts"]["ok"], true, "{}", faf["vat_accounts"]);
 }
 
 /// The group's percentage reaches each member's own records (Executive Regulation Art. 12(1)(g): one taxable person):
@@ -3043,6 +3050,58 @@ async fn a_group_disclosure_lists_later_returns_that_used_its_rd_credit() {
                           "aware_on": "2026-12-01" });
     let vd = ceo.ok("POST", &format!("{report}/disclosures?preview=true"), Some(preview)).await;
     assert_eq!(vd["rd_overused"], json!([{ "period_start": "2026-02-01", "amount": "90000.00" }]), "{}", vd["after"]);
+}
+
+/// The same through a Tax Period left unfiled between: January claims the credit, February is not filed, and the
+/// transitional period from March to August (a changed financial year) is filed using it. A disclosure of January that
+/// uses the credit itself lists that later return, worked out through February.
+#[tokio::test]
+async fn a_group_disclosure_finds_the_rd_credit_used_after_an_unfiled_period() {
+    let Some((mut ceo, db)) = owner("ctg-rd-gap").await else { return };
+    let p = company(&mut ceo, "Falcon Labs LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    for cid in [&p, &s] {
+        let calendar =
+            json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 2 });
+        ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(calendar)).await;
+        sqlx::query(
+            "UPDATE companies SET ct_first_period_start = '2026-01-01', ct_first_period_end = '2026-01-31', \
+             ct_year_end_month = 8, ct_transitions = '[{\"start\":\"2026-03-01\",\"end\":\"2026-08-31\"}]' \
+             WHERE id = $1::uuid",
+        )
+        .bind(cid)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let base = format!("/api/companies/{p}");
+    let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+    let project = json!({ "name": "Solid-state cells", "billing": "non_billable", "members": [{ "user_id": me, "cost_rate": "500" }],
+                          "rd": { "council_ref": "ERDC-2026-0042", "approved_on": "2026-01-01" } });
+    let pid = ceo.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].as_str().unwrap().to_string();
+    let claim = json!({ "adjustments": {}, "ct": { "rd": { "staff": "2", "projects": [{ "project_id": pid, "consumables": "600000" }] } } });
+    ceo.ok("PUT", &format!("{base}/filings/ct/2026-01-01"), Some(claim)).await;
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-03-15", "1010", "4000", "1375000"))).await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Labs", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let tg = json!({ "parent": p, "effective_from": "2026-01-01", "ownership": { s.clone(): "100" } });
+    ceo.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    let report = format!("/api/groups/{gid}/corporate-tax");
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2026-01-01", "filed_on": "2026-11-02" }))).await;
+    let r = ceo.ok("GET", &format!("{report}?start=2026-03-01"), None).await;
+    assert_eq!(
+        (r["period"]["end"].as_str(), r["result"]["rd"]["used"].as_str(), r["result"]["payable"].as_str()),
+        (Some("2026-08-31"), Some("90000.00"), Some("0.00")),
+        "{}",
+        r["result"]
+    );
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2026-03-01", "filed_on": "2026-11-30" }))).await;
+    let feb = ceo.ok("GET", &format!("{report}?start=2026-02-01"), None).await;
+    assert_eq!((feb["period"]["end"].as_str(), feb["filed"].is_null()), (Some("2026-02-28"), true), "{feb}");
+    let preview = json!({ "start": "2026-01-01", "rows": [{ "company": p, "amount": "1375000" }], "reason": "Sales left out",
+                          "aware_on": "2026-12-01" });
+    let vd = ceo.ok("POST", &format!("{report}/disclosures?preview=true"), Some(preview)).await;
+    assert_eq!(vd["rd_overused"], json!([{ "period_start": "2026-03-01", "amount": "90000.00" }]), "{}", vd["after"]);
 }
 
 /// A purchase of `net` (5% VAT) from `supplier` (`trn`), used for `use_` (`taxable`, `exempt`, `residual`), a bill

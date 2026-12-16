@@ -328,7 +328,7 @@
 											<td>
 												<span class="stack tight">
 													<span>{kindLabel(e.kind)} <span class="mono nowrap">{e.number}</span></span>
-													<span class="small muted nowrap">{date(e.date)}</span>
+													<span class="small muted">{date(e.doc_date ?? e.date)}{#if e.doc_date} · <bdi>{t('rcv.supplied_on', { date: date(e.date) })}</bdi>{/if}</span>
 												</span>
 											</td>
 											<td class="num nowrap">{fig(e.amount)}</td>

@@ -156,7 +156,12 @@ pub struct Parsed {
     pub payable: Decimal,
     /// Arithmetic and identity problems, as codes.
     pub checks: Vec<String>,
+    /// The `PARSER` it was read with (0: before it was kept).
+    pub parser: u16,
 }
+
+/// Raised whenever `parse_ubl` reads more: a ready document read before is read again once (`InboundDoc::refresh`).
+const PARSER: u16 = 1;
 
 impl Parsed {
     /// Its date of supply (IBT-007) when an invoice states one before its issue date; a credit note counts on its own
@@ -230,6 +235,21 @@ fn party(n: Option<Node>) -> PartyInfo {
         country: text(at(p, "cac:PostalAddress/cac:Country/cbc:IdentificationCode")).map(|c| c.to_ascii_uppercase()),
         endpoint: text(at(p, "cbc:EndpointID")),
     }
+}
+
+/// Why a stored document could not be read (`parse_ubl`, `fetch`), as the code the web translates (`inberr.<code>`). The
+/// English text is kept: rows stored before have only it.
+fn error_code(error: &str) -> Option<&'static str> {
+    [
+        ("Not well-formed XML", "not_xml"),
+        ("Not a UBL 2.1", "not_ubl"),
+        ("The invoice number", "no_number"),
+        ("The issue date", "no_issue_date"),
+        ("The supplier name", "no_supplier"),
+        ("Not brought in", "too_large"),
+    ]
+    .into_iter()
+    .find_map(|(start, code)| error.starts_with(start).then_some(code))
 }
 
 /// Parses a UBL 2.1 invoice or credit note (PINT AE or any UBL profile) and checks its arithmetic.
@@ -378,6 +398,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
     flag(pint_ae && !type_code.as_deref().is_some_and(|t| known.contains(&t)), "type_unknown");
     flag(!pint_ae, "not_pint_ae");
     Ok(Parsed {
+        parser: PARSER,
         kind: kind.into(),
         type_code,
         profile,
@@ -508,7 +529,8 @@ impl Us {
 }
 
 /// A tax invoice (389) or tax credit note (261) a customer raised for us under self-billing (Executive Regulation Art.
-/// 59(9), 60(4); MD 243/2025 Art. 9; PINT AE Self-Billing): we are its seller. It is our sale, booked as one, never a
+/// 59(9), 60(4); MD 243/2025 Art. 9; PINT AE Self-Billing), or a commercial invoice (480) or its credit note (81) it
+/// issued on our behalf under that specification (`self_billed`): we are its seller. It is our sale, booked as one, never a
 /// purchase (docs/E-INVOICING.md "Self-billed by your customers"). A VAT group's TRN is every member's, each with its
 /// own TIN (MoF e-invoicing guidelines §13.2): with another member's TIN it is that member's document.
 pub fn raised_by_buyer(p: &Parsed, us: &Us) -> bool {
@@ -516,7 +538,7 @@ pub fn raised_by_buyer(p: &Parsed, us: &Us) -> bool {
     let sister = |t: &str| other_tin && us.group_trn(t);
     let ours_trn = p.supplier.trn.as_deref().is_some_and(|t| !sister(t) && us.trns_on(p).any(|u| u == t));
     let ours_tin = p.supplier.tin.is_some() && p.supplier.tin == us.tin;
-    matches!(p.type_code.as_deref(), Some("389" | "261")) && (ours_trn || ours_tin)
+    self_billed(p) && (ours_trn || ours_tin)
 }
 
 /// The document's checks with `buyer_not_us`: its buyer's TRN or TIN differs from the company's (each compared only
@@ -919,37 +941,18 @@ impl InboundDoc {
         }
     }
 
-    // Older ready rows kept the totals but no category detail (VAT Decree-Law Art. 39).
-    // Only the pending view is refreshed. Never rewrite a booked document.
+    /// A ready document read by an earlier `PARSER` (older rows kept the totals but no category detail, item
+    /// identifiers, goods types or rounding: VAT Decree-Law Art. 39). Never a booked one: it stays as booked.
+    fn stale(&self, status: &str) -> bool {
+        status == "ready" && self.parsed.as_ref().is_some_and(|p| p.parser < PARSER)
+    }
+
+    /// Read again when `stale`, for `line_items` and booking.
     fn refresh(mut self, status: &str) -> Self {
-        // Rows read before the item identifiers, reverse-charge goods types and the payable's rounding were kept: read
-        // again for `line_items` and booking.
-        let ids = |p: &Parsed| {
-            p.lines.iter().all(|l| l.seller_item_id.is_none() && l.gtin.is_none())
-                && (self.xml.contains("SellersItemIdentification") || self.xml.contains("StandardItemIdentification"))
-        };
-        let later = |p: &Parsed| {
-            (p.lines.iter().all(|l| l.rc_goods_type.is_none()) && self.xml.contains("NatureCode"))
-                || (p.rounding.is_zero() && self.xml.contains("PayableRoundingAmount"))
-                || (p.tax_inclusive_aed.is_none() && self.xml.contains("aedtotal-incl-vat"))
-                // Read before every item classification was: its code may sit in a later one.
-                || p.lines.iter().any(|l| {
-                    (l.item_type.is_none() && self.xml.contains("CommodityCode"))
-                        || (l.tax_category.as_deref() == Some("AE")
-                            && l.rc_goods_type.is_none()
-                            && self.xml.contains("NatureCode"))
-                })
-        };
-        if status == "ready"
-            && self.parsed.as_ref().is_some_and(|p| {
-                (p.allowance_charges.is_empty() && (!p.allowances.is_zero() || !p.charges.is_zero()))
-                    || ids(p)
-                    || later(p)
-            })
+        if self.stale(status)
+            && let Ok(p) = parse_ubl(&self.xml)
         {
-            if let Ok(p) = parse_ubl(&self.xml) {
-                self.parsed = Some(p);
-            }
+            self.parsed = Some(p);
         }
         self
     }
@@ -1018,8 +1021,15 @@ fn document_of(p: &Parsed) -> expenses::Document<'_> {
     }
 }
 
+/// Issued by the buyer: a self-billed 389 or 261, or a 480 or 81 under the self-billing specification. Commercial
+/// invoices are not self-billed for VAT, but by agreement the buyer may issue the e-invoice on the supplier's behalf
+/// (MoF e-invoicing guidelines §10.3).
 fn self_billed(p: &Parsed) -> bool {
-    matches!(p.type_code.as_deref(), Some("389" | "261"))
+    match p.type_code.as_deref() {
+        Some("389" | "261") => true,
+        Some("480" | "81") => p.profile.as_deref() == Some(crate::pint_ae::SELF_BILLING_CUSTOMIZATION_ID),
+        _ => false,
+    }
 }
 
 fn same_inbound(p: &Parsed, q: &Parsed) -> bool {
@@ -1068,6 +1078,7 @@ impl Stored {
             "id": self.id, "source": self.source, "status": self.status, "received_at": rfc3339(self.received_at),
             "expense_id": self.expense_id, "invoice_id": self.doc.invoice_id,
             "raised_by_buyer": p.is_some_and(|p| raised_by_buyer(p, us)), "filename": self.doc.filename, "error": self.doc.error,
+            "error_code": self.doc.error.as_deref().and_then(error_code),
             "kind": p.map(|p| p.kind.clone()), "number": p.map(|p| p.number.clone()), "issue_date": p.map(|p| p.issue_date.clone()),
             "supplier_name": p.map(|p| p.supplier.name.clone()), "supplier_trn": p.and_then(|p| p.supplier.trn.clone()),
             "currency": p.map(|p| p.currency.clone()), "total": p.map(|p| p.payable), "sender": self.doc.sender,
@@ -1116,20 +1127,35 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
-    rows.iter()
-        .map(|r| {
-            let id: Uuid = r.get("id");
-            Ok(Stored {
-                id,
-                source: r.get("source"),
-                status: r.get("status"),
-                expense_id: r.get("expense_id"),
-                received_at: r.get("received_at"),
-                doc: open_doc::<InboundDoc>(&ctx.dek, "inbound_invoices", id, r.get::<Vec<u8>, _>("data").as_slice())?
-                    .refresh(r.get("status")),
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let (id, status, data): (Uuid, String, Vec<u8>) = (r.get("id"), r.get("status"), r.get("data"));
+        let doc = open_doc::<InboundDoc>(&ctx.dek, "inbound_invoices", id, &data)?;
+        let stale = doc.stale(&status);
+        let doc = doc.refresh(&status);
+        // Kept as read now, so it is read once: unless it was booked, dismissed or changed meanwhile.
+        if stale && !doc.stale(&status) {
+            sqlx::query(
+                "UPDATE inbound_invoices SET data = $3 WHERE id = $1 AND company_id = $2 AND status = 'ready' \
+                 AND data = $4",
+            )
+            .bind(id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
+            .bind(&data)
+            .execute(&st.db)
+            .await?;
+        }
+        out.push(Stored {
+            id,
+            source: r.get("source"),
+            status,
+            expense_id: r.get("expense_id"),
+            received_at: r.get("received_at"),
+            doc,
+        });
+    }
+    Ok(out)
 }
 
 async fn with_duplicates(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Vec<Stored>, Vec<expenses::StoredExpense>)> {
@@ -2283,7 +2309,9 @@ mod tests {
         );
         // A ready document stored before the rounding was read is read again from its XML.
         let mut old = json!(InboundDoc::new(xml, None));
-        old["parsed"].as_object_mut().unwrap().remove("rounding");
+        for field in ["rounding", "parser"] {
+            old["parsed"].as_object_mut().unwrap().remove(field);
+        }
         let doc = serde_json::from_value::<InboundDoc>(old).unwrap().refresh("ready");
         assert_eq!(doc.parsed.unwrap().rounding, dec("-0.02"));
     }
@@ -2317,6 +2345,20 @@ mod tests {
     #[test]
     fn refuses_non_invoices_and_entities() {
         assert!(parse_ubl("<Order xmlns=\"urn:x\"/>").is_err());
+        // Every reason a document is not read has a code the web translates.
+        let unread = [
+            "<Invoice".to_string(),
+            "<Order xmlns=\"urn:x\"/>".into(),
+            SAMPLE.replacen("<cbc:ID>", "<cbc:Note>", 1).replacen("</cbc:ID>", "</cbc:Note>", 1),
+            SAMPLE.replace("<cbc:IssueDate>", "<cbc:Note>").replace("</cbc:IssueDate>", "</cbc:Note>"),
+            SAMPLE.replace("RegistrationName", "CompanyID"),
+        ];
+        let codes: Vec<_> = unread.iter().map(|x| parse_ubl(x).err().as_deref().and_then(error_code)).collect();
+        assert_eq!(
+            codes,
+            [Some("not_xml"), Some("not_ubl"), Some("no_number"), Some("no_issue_date"), Some("no_supplier")].to_vec()
+        );
+        assert_eq!(error_code("Not brought in: the provider's copy is larger than 10 MB"), Some("too_large"));
         let xxe = "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\">&e;</Invoice>";
         assert!(parse_ubl(xxe).is_err(), "DTDs are refused");
     }
@@ -2451,7 +2493,9 @@ mod tests {
         assert_eq!(got, [(dec("1200.00"), dec("60.00")), (dec("-200.00"), dec("-10.00"))]);
         assert_eq!(parts[1].description, "Discount");
         let mut old = json!(InboundDoc::new(xml, None));
-        old["parsed"].as_object_mut().unwrap().remove("allowance_charges");
+        for field in ["allowance_charges", "parser"] {
+            old["parsed"].as_object_mut().unwrap().remove(field);
+        }
         let doc = serde_json::from_value::<InboundDoc>(old).unwrap().refresh("ready");
         let booked = expense_from(doc.parsed.as_ref().unwrap(), None, None, None, None);
         assert_eq!(booked.gross(), dec("1050"));
@@ -2574,10 +2618,17 @@ mod tests {
         .unwrap();
         let Err(AppError::Validation(fields)) = received_input(&rc, Uuid::now_v7(), None, None) else { panic!() };
         assert!(fields.contains(&("lines.0.gtin".into(), "invalid")), "{fields:?}");
-        // A ready row read when only the first classification was: read again.
+        // A ready row read when only the first classification was: read again, once. One read by this parser is not,
+        // whatever its lines carry; nor a booked one.
         let mut old = InboundDoc::new(xml.clone(), None);
         old.parsed.as_mut().unwrap().lines[0].item_type = None;
-        assert_eq!(old.refresh("ready").parsed.unwrap().lines[0].item_type.as_deref(), Some("G"));
+        assert!(!old.stale("ready"));
+        assert_eq!(old.clone().refresh("ready").parsed.unwrap().lines[0].item_type, None);
+        old.parsed.as_mut().unwrap().parser = 0;
+        assert!(old.stale("ready") && !old.stale("converted"));
+        let read = old.refresh("ready");
+        assert_eq!(read.parsed.as_ref().unwrap().lines[0].item_type.as_deref(), Some("G"));
+        assert!(!read.stale("ready"));
         for (tag, amount, payable) in
             [("PayableRoundingAmount", "-0.02", "1259.98"), ("PrepaidAmount", "500.00", "760.00")]
         {
@@ -2626,6 +2677,13 @@ mod tests {
         // A 380 naming us as its seller is no self-billed document: another company's buyer, as before.
         let ours = parse_ubl(SAMPLE).unwrap();
         assert!(!raised_by_buyer(&ours, &us));
+        // A commercial invoice the buyer issued for us: only under the self-billing specification.
+        let mut commercial = p.clone();
+        commercial.type_code = Some("480".into());
+        assert!(!raised_by_buyer(&commercial, &us));
+        commercial.profile = Some(crate::pint_ae::SELF_BILLING_CUSTOMIZATION_ID.into());
+        assert!(raised_by_buyer(&commercial, &us));
+        assert_eq!(blocking(&checks(&commercial, &us)), ["self_billing_agreement_missing"]);
         // In a VAT group, the group's TRN with a sister member's TIN is that member's document, not ours; with ours, or
         // none, it is ours. Our own TRN with another TIN stays ours (a TRN is no other company's).
         let member = crate::vat_group::Member {

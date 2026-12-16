@@ -43,6 +43,12 @@ Transmission](E-INVOICING.md#transmission)).
 
 ## Parsing and checks
 
+- **Not readable.** A document that is not well-formed XML, not a UBL invoice or credit note, or lacks its number, issue
+  date or supplier name is listed as invalid with the reason in English (`error`) and as a code the web shows in the
+  user's language (`error_code`: `not_xml`, `not_ubl`, `no_number`, `no_issue_date`, `no_supplier`, `too_large`).
+- **Read again once.** A ready document read by an earlier version of the reader (one that kept fewer fields: allowance
+  details, item identifiers, goods types, rounding, every item classification) is read again from its XML the next
+  time the inbox is listed and kept so; a booked or dismissed one stays as it was.
 - **Fields read:**
   - invoice number, issue date, due date, type code and currency;
   - supplier and buyer: name, TRN (the `VAT` `PartyTaxScheme`), TIN, country and endpoint; an identifier under the
@@ -69,7 +75,9 @@ Transmission](E-INVOICING.md#transmission)).
   - a PINT AE document (CustomizationID `…@ae-1`) has a UAE type code: 380, 389 or 480 for an invoice, 381,
     261 or 81 for a credit note (`type_unknown`); any other UBL is read for review (`not_pint_ae`);
   - a tax invoice (389) or credit note (261) naming the company as its **seller** is one a customer raised for
-    it under self-billing (`raised_by_buyer`): the buyer is then the customer, not checked against the company,
+    it under self-billing (`raised_by_buyer`), as is a commercial invoice (480) or its credit note (81) under the
+    self-billing specification (`urn:peppol:pint:selfbilling-1@ae-1`), which the buyer may issue on the supplier's
+    behalf by agreement (MoF e-invoicing guidelines §10.3): the buyer is then the customer, not checked against the company,
     and that customer's agreement must cover it (`self_billing_agreement_missing`; [E-INVOICING.md](E-INVOICING.md#self-billed-by-your-customers)).
 - **Blocking checks.** Totals that do not add up (`lines_total`, `tax_exclusive`, `tax_subtotals`, `tax_rate`,
   `tax_inclusive`, `payable`), another buyer (`buyer_not_us`), `type_unknown` and `self_billing_agreement_missing`

@@ -4182,6 +4182,8 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
             ("/ct_result", "losses_brought_in"),
             ("/ct_result", "continuity_failed"),
             ("/ct_result", "continuity_cut"),
+            ("/ct_result", "start"),
+            ("/ct_result", "qualifying_free_zone"),
             ("/ct_result", "interest_inputs"),
             ("/ct_result", "qualifying_income"),
             ("/ct_result", "timing_difference"),

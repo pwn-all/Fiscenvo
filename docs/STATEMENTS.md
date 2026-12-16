@@ -21,7 +21,10 @@ Approved purchases only; reversed ones are out of the books and out of the state
 Per currency (never converted), a statement shows:
 
 - **Activity** (`type=activity`): the balance brought forward (every line before `from`), the period's lines with a
-  running balance, the closing balance. An invoice or credit note is dated the day 1100 books it (its date of supply).
+  running balance, the closing balance. An invoice or credit note counts from the day 1100 books it (its date of
+  supply) and shows its own date, the one the customer has on it, with the day it counts from ("supplied on"): an
+  invoice supplied on 30 March and issued on 2 April is on the 31 March statement, dated 2 April. The portal's
+  statement does the same; the PDF, Excel and CSV show the document's date.
 - **Open items** (`type=open`): the documents still open at the end of `to` with what each still asks: its total less
   every payment and credit applied by then and what was written off (less recovered). They add up to the closing
   balance (credit applied counts on both of its documents here, on neither in the activity). An invoice is open from
@@ -66,8 +69,8 @@ Accounting → Reports → Aged receivables / Aged payables, and `GET /ledger/re
   2000), the exchange revaluation of foreign-currency documents on the day of a revaluation run (`revaluation`: the run
   restates 1100 and 2000 at its rates and is reversed the next day, while the documents stay at their own rates), and
   the difference. A difference is the opening journal of documents not brought in, a journal posted to the account
-  itself, or a document booked on another day than its date (an invoice on its date of supply, a bill from the day it
-  was received).
+  itself, or a bill booked on another day than its date (from the day it was received). By document date, an invoice
+  ages from the day it is booked.
 - Aged payables cover bills and supplier credit notes; advances are money held by the supplier (1450), not payables, and
   are left out (the supplier statement shows them).
 - PDF, XLSX (summary and detail sheets) and CSV (the documents). Management packs offer both as standard sheets
@@ -142,7 +145,8 @@ the existing email path. A failed send is recorded without silently sending a se
 type Statement = { party: { id; name; trn?; email? }; from: string; to: string; accounts: Account[] };
 type Account = {
   currency: string; opening: string; closing: string;
-  lines: { date; kind: "invoice"|"credit_note"|"payment"|"refund"|"write_off"|"retention"|"bill"|"advance"; number; doc_id; amount; balance }[];
+  lines: { date; doc_date?; kind: "invoice"|"credit_note"|"payment"|"refund"|"write_off"|"retention"|"bill"|"advance"; number; doc_id; amount; balance }[];
+                                 // date: the day it counts (booked); doc_date: the document's own date when another day
   items: Item[];                 // open at `to`, by date
   aging: string[];               // not yet due, 1-30, 31-60, 61-90, over 90 (in the account's currency)
 };
@@ -165,7 +169,5 @@ owed, orders, exposure, mode, include_orders }`. Issued invoices and confirmed o
 ## Limits
 
 - Statements and ageing decrypt the company's documents in memory, like every report (fine for SME volumes).
-- A customer's statement counts an invoice on its issue date; one booked on an earlier date of supply sits in 1100 from
-  that date, so the ageing and 1100 can differ on a day between the two.
 - Exposure for credit control counts open documents at their own rates (no revaluation) and no cheques not yet cleared.
 - Statements go in the customer's documents' currencies; there is no converted all-currency statement.

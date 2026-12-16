@@ -157,7 +157,7 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Self-billed tax credit note | from an issued self-billed invoice, with a credit-note reason | PINT AE Self-Billing `CreditNote`, `261`, `BillingReference`, see below |
 | Discounts and charges on the whole document | `adjustments`: an amount or a percentage, a reason, a VAT category (see below) | document `AllowanceCharge` (IBG-20/21) with its `TaxCategory`; `AllowanceTotalAmount`, `ChargeTotalAmount` |
 | Final invoice after an advance | deduction lines of a sales order's advance (docs/SALES-ORDERS.md) | a `BillingReference` per advance tax invoice and a note (IBT-022), see below |
-| Self-billed by your customers | a customer with a self-billing agreement; its `389`/`261` received in Incoming e-invoices | booked as your sale or its credit note, never sent, see below |
+| Self-billed by your customers | a customer with a self-billing agreement; its `389`/`261` (or `480`/`81` under the self-billing specification) received in Incoming e-invoices | booked as your sale or its credit note, never sent, see below |
 | One credit note for several invoices | `credit_note.references` | a `BillingReference` per invoice (IBG-03, 0..n) |
 | Batch numbers | a line's batches (docs/ITEMS.md), optionally one e-invoice line per batch | `Item/ItemInstance/LotIdentification/LotNumberID` (BTAE-24) |
 | Supporting documents | `attachments` (files of Files), `embed_pdf` | `AdditionalDocumentReference/Attachment/EmbeddedDocumentBinaryObject` (IBG-24) |
@@ -485,7 +485,9 @@ arrangements with customers".
 - **The agreement** is recorded on the customer: *This customer raises your tax invoices* (`self_billed_by`: agreed
   on, until, tax invoices only), with its TRN.
 - **Received** (uploaded, in the inbox or fetched from the provider), such a document is recognised: its type is
-  `389`/`261` and its seller's TRN or TIN is the company's. A VAT group member's TRN is the group's on the
+  `389`/`261`, or `480`/`81` under the self-billing specification (a commercial invoice the buyer issued on the
+  company's behalf: not self-billing for VAT, MoF guidelines §10.3, but booked the same way as an untaxed sale), and
+  its seller's TRN or TIN is the company's. A VAT group member's TRN is the group's on the
   document's date of supply as well (an invoice's `TaxPointDate`, else its issue date); as every member keeps its own
   TIN (MoF guidelines §13.2), the group's TRN with another member's TIN is that member's document (`buyer_not_us`),
   not this one's, also when the company profile holds the group's TRN (*We are a member of a VAT group*) and the other

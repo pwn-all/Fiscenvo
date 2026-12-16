@@ -602,6 +602,17 @@ async fn pre_issue_receipts_are_customer_credits() {
     let march = ceo.ok("GET", &statement("2026-03-31"), None).await;
     let a = &march["accounts"][0];
     assert_eq!((a["closing"].as_str(), &a["items"]), (Some("0.00"), &json!([])), "{march}");
+    // Counted on 30 March, shown under the date printed on it, 2 April; the payment of 31 March follows it.
+    let lines: Vec<_> =
+        a["lines"].as_array().unwrap().iter().map(|l| (&l["kind"], &l["date"], &l["doc_date"])).collect();
+    assert_eq!(
+        lines,
+        [
+            (&json!("invoice"), &json!("2026-03-30"), &json!("2026-04-02")),
+            (&json!("payment"), &json!("2026-03-31"), &Value::Null)
+        ],
+        "{march}"
+    );
     assert_eq!(a["aging"].as_array().unwrap().iter().map(dec).sum::<rust_decimal::Decimal>(), dec(&a["closing"]));
     let aged = ceo.ok("GET", &format!("{base}/ledger/reports/aged-receivables?as_of=2026-03-31"), None).await;
     assert_eq!(dec(&aged["reconciliation"]["difference"]), rust_decimal::Decimal::ZERO);

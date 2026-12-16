@@ -85,6 +85,8 @@ struct Doc<'a> {
     kind: &'static str,
     number: &'a str,
     date: Date,
+    /// The day the account books it, which ageing by date counts from (`ledger::booked_on`).
+    booked: Date,
     due: Option<Date>,
     currency: &'a str,
     fx: Decimal,
@@ -93,7 +95,7 @@ struct Doc<'a> {
 
 impl Doc<'_> {
     fn item(&self, open: Decimal, as_of: Date, by_date: bool, buckets: &[u32]) -> Item {
-        let from = if by_date { Some(self.date) } else { self.due };
+        let from = if by_date { Some(self.booked) } else { self.due };
         let days = from.map_or(0, |d| (as_of - d).whole_days());
         Item {
             doc_id: self.id,
@@ -153,6 +155,7 @@ fn invoice_item(s: &Stored, as_of: Date, by_date: bool, buckets: &[u32]) -> Opti
         kind: if credit { "credit_note" } else { "invoice" },
         number: s.number.as_deref().unwrap_or_default(),
         date,
+        booked: crate::ledger::booked_on(s).unwrap_or(date),
         due: s.doc.input.due_date.as_deref().and_then(v::parse_date).filter(|_| !credit),
         currency: &s.doc.input.currency,
         fx: s.doc.fx(),
@@ -168,6 +171,7 @@ fn invoice_item(s: &Stored, as_of: Date, by_date: bool, buckets: &[u32]) -> Opti
         doc.total = open;
         doc.due = None;
         doc.date = s.doc.payments.iter().filter_map(|p| v::parse_date(&p.date)).filter(|d| *d <= as_of).min()?;
+        doc.booked = doc.date;
     }
     (!open.is_zero()).then(|| doc.item(open, as_of, by_date, buckets))
 }
@@ -181,6 +185,7 @@ pub fn supplier_entries(e: &StoredExpense) -> Vec<Entry> {
     let number = d.document_number.clone().unwrap_or_default();
     let entry = |date: &str, kind, amount| Entry {
         date: date.into(),
+        doc_date: None,
         kind,
         number: number.clone(),
         currency: d.currency.clone(),
@@ -274,6 +279,7 @@ fn purchase_item(
         },
         number: d.document_number.as_deref().unwrap_or_default(),
         date,
+        booked: date,
         due: d.due_date.as_deref().and_then(v::parse_date).filter(|_| !negative),
         currency: &d.currency,
         fx: d.fx(),
@@ -286,6 +292,9 @@ fn purchase_item(
 #[derive(Serialize, Clone, Debug)]
 pub struct Line {
     pub date: String,
+    /// The document's own date, shown instead of `date` (`portal::Entry`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc_date: Option<String>,
     pub kind: &'static str,
     pub number: String,
     pub doc_id: Uuid,
@@ -327,6 +336,7 @@ fn accounts(entries: &[Entry], items: Vec<Item>, from: Date, to: Date) -> Vec<Ac
                     balance += e.amount;
                     Line {
                         date: e.date.clone(),
+                        doc_date: e.doc_date.clone(),
                         kind: e.kind,
                         number: e.number.clone(),
                         doc_id: e.doc,
@@ -504,7 +514,7 @@ pub fn sheets(s: &Statement, kind: &str) -> Vec<Sheet> {
                 ]);
                 for l in &a.lines {
                     sh.rows.push(vec![
-                        l.date.clone(),
+                        l.doc_date.clone().unwrap_or_else(|| l.date.clone()),
                         format!("{} {}", kind_label(l.kind), l.number),
                         cell(l.amount),
                         cell(l.balance),
@@ -1580,6 +1590,20 @@ mod tests {
         assert!(invoice_item(&supplied, as_of, false, &BUCKETS).is_none(), "booked on 30 March and paid");
         supplied.doc.payments.clear();
         assert_eq!(invoice_item(&supplied, as_of, false, &BUCKETS).unwrap().open, d("1050.00"));
+        // On the 31 March statement as 1100 books it, under the date it was issued: the line, the open item and the
+        // printed table say 2 April; the balance, the cut-off and ageing by date count from 30 March.
+        let aged = invoice_item(&supplied, as_of, true, &BUCKETS).unwrap();
+        assert_eq!((aged.date.as_str(), aged.days), ("2026-04-02", 1), "aged by date from the day it was booked");
+        let customer = supplied.doc.customer.clone().unwrap();
+        let s = customer_statement(&[supplied], &customer, date!(2026 - 03 - 01), as_of, None);
+        let a = &s.accounts[0];
+        let l = &a.lines[0];
+        assert_eq!(
+            (l.date.as_str(), l.doc_date.as_deref(), a.closing),
+            ("2026-03-30", Some("2026-04-02"), d("1050.00"))
+        );
+        assert_eq!((a.items[0].date.as_str(), a.items[0].open), ("2026-04-02", d("1050.00")));
+        assert_eq!(sheets(&s, "activity")[0].rows[1][0], "2026-04-02");
     }
 
     #[test]
