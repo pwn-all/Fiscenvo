@@ -434,12 +434,8 @@ async fn redate(u: &mut User, base: &str, id: &str, date: &str) {
     u.put(&format!("{base}/invoices/{id}"), doc).await;
 }
 
-/// B037: an asset handed over on the last day of the quarter, invoiced the next day (VAT Law Art. 25).
-#[tokio::test]
-async fn asset_sale_across_vat_periods() {
-    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
-        return;
-    };
+async fn sold_van() -> Option<(Co, Value)> {
+    let mut co = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await?;
     let base = co.base.clone();
     let p = |path: &str| format!("{base}/{path}");
     let u = &mut co.owner;
@@ -466,6 +462,17 @@ async fn asset_sale_across_vat_periods() {
     );
     sale["supply_date"] = json!("2026-06-30");
     let issued = issue(u, &base, sale).await;
+    Some((co, issued))
+}
+
+/// B037: an asset handed over on the last day of the quarter, invoiced the next day (VAT Law Art. 25).
+#[tokio::test]
+async fn asset_sale_across_vat_periods() {
+    let Some((mut co, issued)) = sold_van().await else { return };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let assets = p("ledger/fixed-assets");
+    let u = &mut co.owner;
     assert_eq!(issued["booked_on_supply"], true);
     let disposed = &u.get(&assets).await[0];
     assert_eq!(disposed["disposed"], "2026-06-30");
@@ -506,6 +513,24 @@ async fn asset_sale_across_vat_periods() {
             "{basis}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_full_price_reduction_does_not_return_the_asset() {
+    let Some((mut co, issued)) = sold_van().await else { return };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let assets = p("ledger/fixed-assets");
+    let u = &mut co.owner;
+    // A price adjustment (Art. 61(1)(c)) moves no goods, even for the full sale price.
+    let mut note = u.post(&p(&format!("invoices/{}/credit-note", id(&issued))), json!({})).await;
+    note["issue_date"] = json!("2026-08-01");
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+    let path = p(&format!("invoices/{}", id(&note)));
+    u.put(&path, note).await;
+    u.post(&format!("{path}/issue"), json!({})).await;
+    assert_eq!(u.get(&assets).await[0]["disposed"], "2026-06-30");
+    assert_eq!(tb(u, &base, "2026-08-01").await.get("1500"), Decimal::ZERO);
 }
 
 #[tokio::test]

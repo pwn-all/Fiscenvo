@@ -342,7 +342,9 @@ async fn invoice_sale_serializes_with_register_and_purchase_changes() {
                 let list = acc.get(&assets).await;
                 let asset = list.as_array().unwrap().iter().find(|a| a["id"] == aid).unwrap();
                 assert_eq!(asset["sale"]["invoice_id"], draft);
-                let note = acc.post(&co.p(&format!("invoices/{draft}/credit-note")), json!({})).await;
+                let mut note = acc.post(&co.p(&format!("invoices/{draft}/credit-note")), json!({})).await;
+                note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+                acc.put(&co.p(&format!("invoices/{}", id(&note))), note.clone()).await;
                 acc.post(&co.p(&format!("invoices/{}/issue", id(&note))), json!({})).await;
                 let list = acc.get(&assets).await;
                 assert!(list.as_array().unwrap().iter().any(|a| a["id"] == aid && a["sale"]["returned"].is_string()));

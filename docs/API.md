@@ -693,7 +693,7 @@ type Line = {
   asset_id?: string;               // sells this fixed asset (the register's id): S, Z or E, once per document, not with
                                    // item_id, deposits, agent or margin invoices; on issue the asset is disposed of at the
                                    // tax date with the line's net as proceeds (other income on that date), a credit note
-                                   // of the whole sale takes it back (LEDGER.md "Selling a fixed asset"). Needs full
+                                   // for cancellation or return covering the sale including debit notes takes it back. Needs full
                                    // accounting access to save, issue or draft a note of it (403 area_restricted).
                                    // 409 asset_disposed, period_locked (a capital assets scheme entry in closed books);
                                    // 422 lines.N.asset_id

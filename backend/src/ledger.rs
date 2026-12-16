@@ -2045,6 +2045,9 @@ pub struct AssetSale {
     pub proceeds: Decimal,
     /// Credited since by credit notes, in AED.
     pub credited: Decimal,
+    /// Additional consideration on debit notes. Older sales reconstruct it on their next adjustment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debited: Option<Decimal>,
     /// A credit note took the whole sale back on this day: the asset is in the register again from then.
     pub returned: Option<String>,
     /// Under the capital assets scheme: what the sale made the years left count as ("taxable" or "exempt"), kept when
@@ -4527,9 +4530,22 @@ fn kept_sale(a: &mut AssetData, stored: Option<&AssetData>) {
     }
 }
 
+fn sale_values(s: &Stored) -> Vec<Decimal> {
+    let t = s.doc.totals();
+    let mut values = s.doc.line_values_aed(&t);
+    // An asset-only invoice leaves no sales line to absorb the final conversion rounding.
+    if s.doc.input.lines.iter().all(|l| l.asset_id.is_some())
+        && let Some(largest) = (0..values.len()).max_by_key(|i| values[*i])
+    {
+        let rest = s.doc.asset_net_aed(&t) - values.iter().sum::<Decimal>();
+        values[largest] += rest;
+    }
+    values
+}
+
 /// Records what an issued document's fixed-asset lines do to the register, in the issuing transaction (docs/LEDGER.md
 /// "Selling a fixed asset"): an invoice sells the asset at its tax date, a credit note of that invoice credits the
-/// sale and, once all of it is credited, takes the asset back; a debit note only adds to the proceeds' income.
+/// sale. A return must account for the full sale including debit notes, without rewriting the original proceeds.
 pub(crate) async fn sell_assets(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -4538,18 +4554,11 @@ pub(crate) async fn sell_assets(
     original: Option<Uuid>,
 ) -> AppResult<()> {
     let date = crate::filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
-    let t = s.doc.totals();
     let ids: Vec<_> = s.doc.input.lines.iter().filter_map(|l| l.asset_id).collect();
     lock_assets(tx, ctx, &ids).await?;
     let expenses = expenses::load_ids(st, ctx, &ids).await?;
-    let mut values = s.doc.line_values_aed(&t);
-    // An asset-only invoice leaves no sales line to absorb the final conversion rounding.
-    if ids.len() == values.len()
-        && let Some(largest) = (0..values.len()).max_by_key(|i| values[*i])
-    {
-        let rest = s.doc.asset_net_aed(&t) - values.iter().sum::<Decimal>();
-        values[largest] += rest;
-    }
+    let values = sale_values(s);
+    let mut earlier_debits = None;
     for (i, (l, value)) in s.doc.input.lines.iter().zip(values).enumerate() {
         let Some(id) = l.asset_id else { continue };
         let invalid = || AppError::field(format!("lines.{i}.asset_id"), "invalid");
@@ -4599,6 +4608,7 @@ pub(crate) async fn sell_assets(
                     date: date.to_string(),
                     proceeds: value,
                     credited: Decimal::ZERO,
+                    debited: Some(Decimal::ZERO),
                     returned: None,
                     disposal: how.map(Into::into),
                 });
@@ -4608,10 +4618,35 @@ pub(crate) async fn sell_assets(
             }
             // A credit or debit note corrects the invoice that sold it.
             _ if sold_by.is_none() || sold_by != original => return Err(invalid()),
-            ("credit_note", _) => {
+            _ => {
                 let sale = data.sale.as_mut().expect("open sale");
-                sale.credited += value;
-                if sale.credited >= sale.proceeds {
+                if sale.debited.is_none() && earlier_debits.is_none() {
+                    let mut amounts = HashMap::<Uuid, Decimal>::new();
+                    for d in invoices::load_kinds(&mut **tx, ctx, false).await?.iter().filter(|d| {
+                        d.issued() && d.doc.input.debit_note.as_ref().and_then(|n| n.original_invoice_id) == original
+                    }) {
+                        for (line, amount) in d.doc.input.lines.iter().zip(sale_values(d)) {
+                            if let Some(asset) = line.asset_id {
+                                *amounts.entry(asset).or_default() += amount;
+                            }
+                        }
+                    }
+                    earlier_debits = Some(amounts);
+                }
+                let debited = sale.debited.get_or_insert_with(|| {
+                    earlier_debits.as_ref().and_then(|m| m.get(&id)).copied().unwrap_or_default()
+                });
+                if s.kind == "credit_note" {
+                    sale.credited += value;
+                } else {
+                    *debited += value;
+                }
+                let total = sale.proceeds + *debited;
+                if sale.credited > total {
+                    return Err(AppError::field(format!("lines.{i}.asset_id"), "out_of_range"));
+                }
+                // VAT Law Art. 61(1)(a),(c),(d): a price reduction alone returns no goods.
+                if sale.credited == total && s.doc.moves_goods == Some(true) {
                     sale.returned = Some(date.to_string());
                     if let Some(c) = &mut data.capital_scheme {
                         // A sale recorded before `sale.disposal` existed has its treatment on the scheme only.
@@ -4619,7 +4654,6 @@ pub(crate) async fn sell_assets(
                     }
                 }
             }
-            _ => continue,
         }
         let after = if before.source == "expense" {
             expenses.iter().find(|e| e.id == id).and_then(|e| expense_asset(e, Some(&data)))
@@ -5988,6 +6022,7 @@ mod tests {
             date: "2027-03-10".into(),
             proceeds: d("7500"),
             credited: d("7500"),
+            debited: Some(Decimal::ZERO),
             returned: Some("2027-04-05".into()),
             disposal: None,
         });

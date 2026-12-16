@@ -345,7 +345,8 @@ proceeds before this rule are kept as they are (no VAT was charged by Fiscenvo o
 if any, was issued as an ordinary sale); editing other fields of such an asset is not refused.
 
 **Credit and debit notes.** A credit note of that invoice keeps the asset line and debits 4100 with the amount
-credited. Once the whole sale is credited the asset comes back on the credit note's date: the disposal entry
+credited. A price reduction alone leaves the asset sold. To take it back, issue a credit note for cancellation
+or return (VAT Law Art. 61(1)(a) or (d)) for the remaining consideration, including debit notes. The disposal entry
 stays on its day and its reversal (`Asset returned`) is posted on the credit note's, and depreciation goes on from
 there, skipping the months it was away (the rest of its life follows). A partial credit note only reduces the
 income. A debit note adds to the proceeds' income only. An asset an invoice sold cannot be reversed, deleted or

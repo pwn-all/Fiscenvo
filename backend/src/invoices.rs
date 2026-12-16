@@ -1468,12 +1468,12 @@ pub(crate) async fn load_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: U
 // add encrypted per-period aggregates when a tenant reaches hundreds of thousands of invoices.
 /// Every sales document (invoices and credit notes, not self-billed invoices: see [`load`]).
 pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
-    load_kinds(st, ctx, false).await
+    load_kinds(&st.db, ctx, false).await
 }
 
 /// The self-billed invoices and credit notes (purchases: callers check the purchases area).
 pub async fn load_self_billed(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
-    load_kinds(st, ctx, true).await
+    load_kinds(&st.db, ctx, true).await
 }
 
 /// The purchases issued self-billed invoices booked (`InvoiceDoc::expense_id`): their tax invoice is ours.
@@ -1482,14 +1482,18 @@ pub async fn self_billed_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResult<
 }
 
 /// Sales documents, or (`self_billed`) only the self-billed invoices.
-async fn load_kinds(st: &AppState, ctx: &CompanyCtx, self_billed: bool) -> AppResult<Vec<Stored>> {
+pub(crate) async fn load_kinds<'a>(
+    db: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    ctx: &CompanyCtx,
+    self_billed: bool,
+) -> AppResult<Vec<Stored>> {
     let rows = sqlx::query(
         "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices WHERE company_id = $1 \
          AND deleted_at IS NULL AND (kind = 'self_billed') = $2 ORDER BY created_at DESC",
     )
     .bind(ctx.id)
     .bind(self_billed)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?;
     rows.iter().map(|r| decode(ctx, r)).collect()
 }
@@ -2229,7 +2233,7 @@ struct ListQuery {
 async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Value>>> {
     let self_billed = q.kind.as_deref() == Some("self_billed");
     need_purchases(&ctx, q.kind.as_deref().unwrap_or_default(), false)?;
-    let all = load_kinds(&st, &ctx, self_billed).await?;
+    let all = load_kinds(&st.db, &ctx, self_billed).await?;
     let (customers, today) = (customer_map(&st, &ctx).await?, today());
     Ok(Json(
         all.iter()
