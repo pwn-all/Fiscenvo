@@ -1363,7 +1363,20 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 	assert.deepEqual(withoutIloe(staff, docs, '2026-12-14').map((p) => p.id), ['b', 'd']);
 });
 
-import { linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
+import { linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, previewRequests, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
+
+test('document previews discard late fetches even after reopening the same scan', () => {
+	const start = previewRequests();
+	const first = start('A');
+	const second = start('B');
+	assert.equal(first('B'), false);
+	assert.equal(second('B'), true);
+	const reopened = start('A');
+	assert.equal(first('A'), false);
+	assert.equal(second('B'), false);
+	assert.equal(reopened(undefined), false);
+	assert.equal(reopened('A'), true);
+});
 
 test('files: uploads, tags, the folder tree and link states', () => {
 	assert.equal(uploadProblem('Lease.PDF', 1000), null);
