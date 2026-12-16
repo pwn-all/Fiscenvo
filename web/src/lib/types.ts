@@ -463,6 +463,7 @@ export type InvoiceInput = {
 	issue_date: string;
 	due_date?: string;
 	supply_date?: string;
+	stock_release_date?: string;
 	currency: string;
 	exchange_rate?: string;
 	transaction_flags: string;

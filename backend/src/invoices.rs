@@ -341,6 +341,9 @@ pub struct InvoiceInput {
     pub issue_date: String,
     pub due_date: Option<String>,
     pub supply_date: Option<String>,
+    /// Actual dispatch from stock, independent of the invoice's VAT tax point. Frozen on issue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock_release_date: Option<String>,
     pub currency: String,
     pub exchange_rate: Option<Decimal>,
     pub transaction_flags: String,
@@ -450,6 +453,7 @@ impl Default for InvoiceInput {
             issue_date: String::new(),
             due_date: None,
             supply_date: None,
+            stock_release_date: None,
             currency: "AED".into(),
             exchange_rate: None,
             transaction_flags: "00000000".into(),
@@ -1596,6 +1600,9 @@ pub fn normalize(input: &mut InvoiceInput) {
     if input.kind != "invoice" {
         input.debit_note = None;
     }
+    if input.kind != "invoice" || input.debit_note.is_some() {
+        input.stock_release_date = None;
+    }
     if input.kind == "self_billed" {
         // A purchase: no stock leaves (catalogue items are for sales). A credit-note reference makes it a
         // self-billed credit note.
@@ -1794,6 +1801,7 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             e.add("due_date", "out_of_range");
         }
     }
+    opt_date(&mut e, "stock_release_date", &input.stock_release_date);
     if let (Some(supply), Some(issue)) = (opt_date(&mut e, "supply_date", &input.supply_date), issue) {
         if supply > issue {
             e.add("supply_date", "out_of_range");
@@ -2541,6 +2549,27 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     issue_in_series(st, ctx, id, None).await
 }
 
+/// Excise Decree-Law Art. 10: stock and Excise follow physical release, which can precede
+/// both delivery to the buyer and invoicing. Credit notes take goods back on their own date.
+/// Issued invoices without a recorded release keep the old issue-day stock entry.
+pub(crate) fn stock_day(s: &Stored) -> &str {
+    let i = &s.doc.input;
+    if s.kind == "invoice" && i.debit_note.is_none() {
+        if let Some(day) = &i.stock_release_date {
+            return day;
+        }
+        if !s.issued() {
+            return i
+                .delivery
+                .as_ref()
+                .and_then(|d| d.date.as_deref())
+                .or(i.supply_date.as_deref())
+                .unwrap_or(&i.issue_date);
+        }
+    }
+    &i.issue_date
+}
+
 /// All dates a document reaches, shared by issuing and restoring issued invoices.
 pub(crate) fn posting_dates(s: &Stored) -> Vec<Date> {
     [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
@@ -2548,6 +2577,9 @@ pub(crate) fn posting_dates(s: &Stored) -> Vec<Date> {
         .flat_map(|b| crate::ledger::invoice_postings(s, b))
         .map(|p| p.date)
         .chain(crate::filings::tax_date(s))
+        // An issued document carries a frozen dispatch. On issue, resolve_invoice
+        // checks the actual movement once it knows which items are stock-tracked.
+        .chain(s.doc.input.stock_release_date.as_deref().filter(|_| s.issued()).and_then(v::parse_date))
         .collect()
 }
 
@@ -2844,12 +2876,14 @@ pub(crate) async fn issue_loaded(
         s.doc.input.location_id = Some(crate::inventory::location_for(st, ctx, s.doc.input.location_id).await?);
         // Excise goods: not into a filed excise period, and not on the market without their tax stamps.
         let ids: Vec<Uuid> = s.doc.input.lines.iter().filter_map(|l| l.item_id).collect();
-        if let Some(d) = v::parse_date(&s.doc.input.issue_date) {
+        if let Some(d) = v::parse_date(stock_day(&s)) {
             crate::excise::ensure_open(st, ctx, d, &ids).await?;
         }
         crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?;
         // Which batches and serials leave (or come back), and what a kit issues: frozen on the document.
         crate::lots::resolve_invoice(st, ctx, &mut tx, &mut s).await?;
+    } else {
+        s.doc.input.stock_release_date = None;
     }
     // The establishment making the supply (Executive Regulation Art. 72(2)), frozen: its location's, else ours.
     if s.doc.input.emirate.is_none() && !self_billed {

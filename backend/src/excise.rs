@@ -6,7 +6,7 @@
 //! Nothing is stored twice: like stock, excise is derived from the documents every time, so the return,
 //! the ledger and the FTA Audit File always agree. Only a registered company has excise events; for
 //! everyone else the excise a supplier charged is simply part of the purchase cost.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -597,7 +597,7 @@ pub fn destination<'a>(b: &Books, s: &'a Stored) -> Option<&'a str> {
 }
 
 fn legacy_movement(b: &Books, s: &Stored) -> bool {
-    v::parse_date(&s.doc.input.issue_date).zip(b.movements_from).is_some_and(|(day, from)| day < from)
+    v::parse_date(invoices::stock_day(s)).zip(b.movements_from).is_some_and(|(day, from)| day < from)
 }
 
 /// Goods change hands (`invoices::goods_move`, frozen on the document when it is issued); price and tax
@@ -782,7 +782,7 @@ pub fn derive(b: &Books) -> Vec<Ev> {
         }
     }
     for s in &b.invoices {
-        let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
+        let Some(date) = v::parse_date(invoices::stock_day(s)) else { continue };
         let loc = s.doc.input.location_id.unwrap_or(main);
         let (kind, box_id) = match invoice_kind(b, s) {
             Some("release") => ("release", b.release_box(loc)),
@@ -914,6 +914,37 @@ pub async fn filed_periods(db: &sqlx::PgPool, company: Uuid) -> AppResult<Vec<(D
     Ok(out)
 }
 
+/// Issue checks one day. A partial backup can span many periods, so read the
+/// catalogue only once for all restored documents that reach a filed period.
+#[derive(Default)]
+pub(crate) struct FiledGoods {
+    periods: Vec<(Date, Date)>,
+    items: HashSet<Uuid>,
+}
+
+impl FiledGoods {
+    pub(crate) async fn load(st: &AppState, ctx: &CompanyCtx, day: Option<Date>) -> AppResult<Self> {
+        let mut periods = filed_periods(&st.db, ctx.id).await?;
+        if let Some(date) = day {
+            periods.retain(|(start, end)| *start <= date && date <= *end);
+        }
+        if periods.is_empty() {
+            return Ok(Self::default());
+        }
+        let items = items::load_items(st, ctx)
+            .await?
+            .into_iter()
+            .filter(|item| item.data.excise.is_some())
+            .map(|item| item.id)
+            .collect();
+        Ok(Self { periods, items })
+    }
+
+    pub(crate) fn contains(&self, date: Date, mut ids: impl Iterator<Item = Uuid>) -> bool {
+        self.periods.iter().any(|(start, end)| *start <= date && date <= *end) && ids.any(|id| self.items.contains(&id))
+    }
+}
+
 /// Refuses a change to excise goods dated in a filed excise period (`409 period_locked`), and, for a registered company,
 /// one dated from the start of their minimum price while their content is missing (`422 excise.content`: the tax would
 /// miss the minimum; such goods saved before it was required are listed by the `excise_content_missing` check).
@@ -921,13 +952,8 @@ pub async fn ensure_open(st: &AppState, ctx: &CompanyCtx, date: Date, item_ids: 
     if item_ids.is_empty() {
         return Ok(());
     }
-    let filed = filed_periods(&st.db, ctx.id).await?;
-    if filed.iter().any(|(s, e)| *s <= date && date <= *e) {
-        let excise =
-            items::load_items(st, ctx).await?.iter().any(|i| item_ids.contains(&i.id) && i.data.excise.is_some());
-        if excise {
-            return Err(AppError::conflict("period_locked", "This date is in an excise period that is already filed"));
-        }
+    if FiledGoods::load(st, ctx, Some(date)).await?.contains(date, item_ids.iter().copied()) {
+        return Err(AppError::conflict("period_locked", "This date is in an excise period that is already filed"));
     }
     if load_profile(st, ctx).await?.active_on(date) {
         for (k, id) in item_ids.iter().enumerate() {
@@ -1222,7 +1248,7 @@ fn zone_movements(b: &Books, from: Date, to: Date) -> Vec<Value> {
         for l in &s.doc.input.lines {
             if let Some(id) = l.item_id {
                 add(
-                    v::parse_date(&s.doc.input.issue_date),
+                    v::parse_date(invoices::stock_day(s)),
                     id,
                     loc,
                     movement,
@@ -1317,16 +1343,14 @@ pub async fn figures(
         "warning",
         b.invoices
             .iter()
-            .filter(|s| {
-                s.kind == "credit_note" && moves_goods(s) && in_period(&s.doc.input.issue_date) && has_excise(s)
-            })
+            .filter(|s| s.kind == "credit_note" && moves_goods(s) && in_period(invoices::stock_day(s)) && has_excise(s))
             .map(|s| s.id.to_string())
             .collect(),
     );
     let drafts: Vec<String> = invoices::load_all(st, ctx)
         .await?
         .iter()
-        .filter(|s| s.status == "draft" && in_period(&s.doc.input.issue_date) && has_excise(s))
+        .filter(|s| s.status == "draft" && in_period(invoices::stock_day(s)) && has_excise(s))
         .map(|s| s.id.to_string())
         .collect();
     check("excise_drafts", "warning", drafts);
@@ -1352,14 +1376,14 @@ pub async fn figures(
             .filter(|s| {
                 s.kind == "invoice"
                     && destination(&b, s).is_some()
-                    && in_period(&s.doc.input.issue_date)
+                    && in_period(invoices::stock_day(s))
                     && has_excise(s)
                     && !export_deducted(&b, s)
             })
             .map(|s| s.id.to_string())
             .collect(),
     );
-    let sources: Vec<Uuid> = b.invoices.iter().filter(|s| in_period(&s.doc.input.issue_date)).map(|s| s.id).collect();
+    let sources: Vec<Uuid> = b.invoices.iter().filter(|s| in_period(invoices::stock_day(s))).map(|s| s.id).collect();
     check(
         "excise_stamp_overrides",
         "info",

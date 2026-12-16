@@ -1058,7 +1058,12 @@ pub(crate) fn restored_payments(
 }
 
 /// A restored issued invoice must keep closed books unchanged, including its revenue-recognition dates.
-fn restored_postings(doc: &InvoiceDoc, kind: &str, filed: &[(Date, Date)]) -> AppResult<()> {
+fn restored_postings(
+    doc: &InvoiceDoc,
+    kind: &str,
+    filed: &[(Date, Date)],
+    excise: &crate::excise::FiledGoods,
+) -> AppResult<()> {
     let now = OffsetDateTime::now_utc();
     let s = invoices::Stored {
         id: Uuid::nil(),
@@ -1070,6 +1075,12 @@ fn restored_postings(doc: &InvoiceDoc, kind: &str, filed: &[(Date, Date)]) -> Ap
         created_at: now,
         updated_at: now,
     };
+    if crate::excise::moves_goods(&s)
+        && let Some(date) = v::parse_date(invoices::stock_day(&s))
+        && excise.contains(date, doc.input.lines.iter().filter_map(|line| line.item_id))
+    {
+        return Err(AppError::field("stock_release_date", "period_locked"));
+    }
     if invoices::posting_dates(&s).iter().any(|d| filed.iter().any(|(start, end)| start <= d && d <= end)) {
         return Err(AppError::field("issue_date", "period_locked"));
     }
@@ -1126,6 +1137,7 @@ async fn import_backup(
 
     // Invoices: drafts become drafts; issued documents keep their number, UUID and snapshots.
     let filed = filings::filed_vat_periods(&st.db, ctx.id).await?;
+    let excise = crate::excise::FiledGoods::load(&st, &ctx, None).await?;
     let mut numbers: HashMap<String, Uuid> =
         invoices::load_all(&st, &ctx).await?.into_iter().filter_map(|s| Some((s.number?, s.id))).collect();
     // Backup id → id here (new, or the existing document a duplicate was matched to).
@@ -1214,7 +1226,7 @@ async fn import_backup(
                 if doc.uuid.is_none() || doc.customer.is_none() || doc.seller.is_none() {
                     return Err(AppError::field("doc", "invalid"));
                 }
-                restored_postings(&doc, &kind, &filed)?;
+                restored_postings(&doc, &kind, &filed, &excise)?;
                 if let Some(&existing) = numbers.get(&n) {
                     return Ok((existing, None)); // already present: skip
                 }
@@ -1604,12 +1616,17 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(matches!(restored_postings(&doc, "invoice", &closed), Err(AppError::Validation(f))
-                if f.iter().any(|(key, code)| key == "issue_date" && *code == "period_locked")));
-        assert!(restored_postings(&doc, "invoice", &[]).is_ok());
+        assert!(
+            matches!(restored_postings(&doc, "invoice", &closed, &Default::default()), Err(AppError::Validation(f))
+                if f.iter().any(|(key, code)| key == "issue_date" && *code == "period_locked"))
+        );
+        assert!(restored_postings(&doc, "invoice", &[], &Default::default()).is_ok());
         doc.input.period_start = Some("2026-02-01".into());
         doc.input.period_end = Some("2026-02-28".into());
-        assert!(restored_postings(&doc, "invoice", &closed).is_ok(), "revenue wholly in the open period is accepted");
+        assert!(
+            restored_postings(&doc, "invoice", &closed, &Default::default()).is_ok(),
+            "revenue wholly in the open period is accepted"
+        );
     }
 
     #[test]

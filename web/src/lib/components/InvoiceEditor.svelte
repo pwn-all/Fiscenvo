@@ -78,7 +78,7 @@
 	function initial(): InvoiceInput {
 		if (invoice) {
 			const keys: (keyof InvoiceInput)[] = [
-				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
+				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'stock_release_date', 'currency', 'exchange_rate',
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
 				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
 				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate', 'delivery', 'beneficiary',
@@ -340,9 +340,9 @@
 		...new Set([ownEmirate, ...(locs?.locations ?? []).filter((l) => !l.archived).map((l) => l.emirate)].filter((e): e is Emirate => !!e))
 	]);
 	const autoEmirate = $derived(locs?.locations.find((l) => l.id === inv.location_id)?.emirate ?? ownEmirate);
-	const askLocation = $derived(
-		(locs?.locations.filter((l) => !l.archived).length ?? 0) > 1 && inv.lines.some((l) => catalogue.find((i) => i.id === l.item_id)?.track_stock)
-	);
+	const hasStock = $derived(inv.lines.some((l) => catalogue.find((i) => i.id === l.item_id)?.track_stock));
+	const askLocation = $derived((locs?.locations.filter((l) => !l.archived).length ?? 0) > 1 && hasStock);
+	const askRelease = $derived(mode === 'invoice' && !selfBilled && !isDebit && !isCredit && !inv.sales_order_id && (hasStock || !!inv.stock_release_date));
 	const flags = $derived(inv.transaction_flags.split('').map((c) => c === '1'));
 	// Margin scheme (3) and agent billing (6) have their own section; a self-billed invoice may only be a summary
 	// or a continuous supply.
@@ -575,6 +575,7 @@
 				: undefined,
 			// A credit or debit note counts in the period of its own date (Decree-Law Art. 62(1), 63).
 			supply_date: isDebit || isCredit ? undefined : opt(inv.supply_date),
+			stock_release_date: askRelease ? opt(inv.stock_release_date) : undefined,
 			emirate: inv.emirate || undefined,
 			lines: inv.lines.map((l) => ({
 				...l,
@@ -730,6 +731,17 @@
 						bind:value={inv.location_id}
 						options={locs!.locations.filter((l) => !l.archived || l.id === inv.location_id).map((l) => ({ value: l.id, label: l.name || t('stk.main') }))}
 						error={errors.location_id}
+					/>
+				{/if}
+				{#if askRelease}
+					<Field
+						id="inv-release"
+						label={t('dv.release')}
+						type="date"
+						bind:value={inv.stock_release_date}
+						optional
+						hint={t('dv.release_hint')}
+						error={errors.stock_release_date}
 					/>
 				{/if}
 				{#if !selfBilled && (mode === 'invoice' || mode === 'template') && establishments.length > 1}

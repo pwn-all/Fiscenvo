@@ -1326,7 +1326,7 @@ async fn valuations_with(
         }
     }
     for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued()) {
-        let (Some(date), Some((kind, sign))) = (v::parse_date(&s.doc.input.issue_date), stock_effect(s)) else {
+        let (Some(date), Some((kind, sign))) = (v::parse_date(invoices::stock_day(s)), stock_effect(s)) else {
             continue;
         };
         let event = |quantity: Decimal, lots: Vec<LotLine>, dims: &crate::dimensions::Dims| Event {

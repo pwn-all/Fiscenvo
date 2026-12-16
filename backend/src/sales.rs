@@ -1860,6 +1860,10 @@ async fn checked_recurring(
     d.template.issue_date = d.start_date.clone();
     d.template.due_date = None;
     d.template.supply_date = None;
+    d.template.stock_release_date = None;
+    if let Some(d) = d.template.delivery.as_mut() {
+        d.date = None;
+    }
     // A continuous supply's runs state the period each bills (`run_once`, B106): the template's is its first run's.
     if let Some(start) = v::parse_date(&d.start_date).filter(|_| d.template.flag(crate::pint_ae::FLAG_CONTINUOUS)) {
         d.template.period_start = Some(start.to_string());

@@ -117,7 +117,7 @@ of the EX200 return.
 | Destroyed with approval, notified or natural shortage | Adjustment, event `destroyed` | None | – |
 | Transfer between zones | Transfer zone → zone | Suspended (Law Art. 14) | – |
 | Export from a zone | Delivery abroad from the zone with evidence under ER Art. 14 | Suspended | – |
-| Export of duty-paid goods | Delivery abroad from a duty-paid location, with its own complete export evidence (invoices issued before 14 December 2026: proof of export on) | Deductible (Law Art. 16(1)(a)), on the invoice's date | 7 |
+| Export of duty-paid goods | Delivery abroad from a duty-paid location, with its own complete export evidence (invoices issued before 14 December 2026: proof of export on) | Deductible (Law Art. 16(1)(a)), on the release date | 7 |
 | Duty-paid goods used to make other excise goods | Adjustment, event `input`, at a duty-paid location | Deductible (Law Art. 16(1)(b)) | 7 |
 | Duty-paid goods brought into a zone | Transfer duty-paid location → zone, on the received date | Deductible (EX202A "Enter DZ") | 7 |
 | Purchase of duty-paid goods from a registered supplier | Receipt with no excise event | Nothing more; excise is in the price | – |
@@ -126,6 +126,12 @@ of the EX200 return.
 
 Notes:
 
+- For newly issued invoices, record the day goods leave stock in `stock_release_date` (Law Art. 10).
+  Only a sale moving tracked stock or kit components records a dispatch. Services and non-stock items
+  keep their ordinary posting dates.
+  The default is the delivery date, then supply date, then issue date. The same day governs lots, stock
+  cost, Excise, filing locks and Excise FAF supplies. Previously issued documents and credit notes retain
+  their issue-day movements. The VAT tax point is independent.
 - Use the delivery address for the physical destination. Without a separate address, identify an export to
   the overseas buyer with the export flag or complete evidence on the zero-rated invoice. A foreign billing
   address alone is insufficient. A zone exit counts as a release until the export is evidenced. Customs
@@ -134,7 +140,7 @@ Notes:
 - Migration 0521 preserves the previous destination and inventory rules through the last approved,
   submitted or filed period or closed day, whichever is later. Older backups use the same cut-off.
 - An export's evidence is the VAT one ([TAX-FILING.md](TAX-FILING.md#exports)), recorded on the invoice after issue.
-  It counts for excise when it is complete while the excise period of the invoice's date and the books on that day are
+  It counts for excise when it is complete while the excise period of release and the books on that day are
   open (`export_evidence.excise_deducted`): two identical exports, one with its evidence, deduct only that one.
   Evidence completed after that period was filed deducts nothing there: claim it in box 7 of a later return. Removing
   the evidence of a deduction already in a filed period is refused (`409 period_locked`).
