@@ -124,6 +124,48 @@ pub fn with_state(mut out: Value, s: &Stored, docs: &[Stored]) -> Value {
     out
 }
 
+/// A withholding line is negative. A release line is positive and identifies its
+/// source. Keep each VAT treatment separate, including the exemption reason.
+type Parts = std::collections::BTreeMap<(String, Option<String>), Decimal>;
+
+fn add_parts(parts: &mut Parts, s: &Stored, source: Option<Uuid>, sign: Decimal) {
+    let matches = |l: &Line| source.map_or(l.retention, |id| l.retention_of == Some(id));
+    if !s.doc.input.lines.iter().any(matches) {
+        return;
+    }
+    let totals = s.doc.totals();
+    for (l, t) in s.doc.input.lines.iter().zip(&totals.lines).filter(|(l, _)| matches(l)) {
+        let key = (l.tax_category.clone(), l.exemption_code.clone());
+        *parts.entry(key).or_default() += sign * if l.retention { -t.net } else { t.net };
+    }
+}
+
+/// With no source, the retention this certificate still holds. With a source,
+/// the part of this release invoice that can still be credited back to that source.
+fn remaining(o: &Stored, docs: &[Stored], source: Option<Uuid>, skip: Option<Uuid>) -> Parts {
+    let mut parts = Parts::new();
+    add_parts(&mut parts, o, source, Decimal::ONE);
+    for d in docs.iter().filter(|d| Some(d.id) != skip) {
+        let credit = d.kind == "credit_note";
+        if credit && !d.issued() {
+            continue;
+        }
+        if credit && d.doc.input.credit_note.as_ref().and_then(|n| n.original_invoice_id) == Some(o.id) {
+            add_parts(&mut parts, d, source, Decimal::NEGATIVE_ONE);
+        }
+        if source.is_none() {
+            // Release drafts reserve their lines. Only an issued credit restores them.
+            add_parts(&mut parts, d, Some(o.id), if credit { Decimal::ONE } else { Decimal::NEGATIVE_ONE });
+        }
+    }
+    parts
+}
+
+fn fits(mut available: Parts, s: &Stored, source: Option<Uuid>) -> bool {
+    add_parts(&mut available, s, source, Decimal::NEGATIVE_ONE);
+    available.values().all(|amount| *amount >= Decimal::ZERO)
+}
+
 /// Checks the retention a document releases when it is issued (in the issuing transaction, the invoices it releases
 /// locked): each an issued on-release invoice of the same customer and currency, at most what it still holds. The
 /// release lines take that invoice's exchange rate, at which the retention leaves 1105.
@@ -165,8 +207,9 @@ pub async fn check_invoice(
             continue;
         };
         let held = state(o, &docs).filter(|h| h.vat == "on_release");
-        let fits = o.doc.input.customer_id == s.doc.input.customer_id && o.doc.input.currency == s.doc.input.currency;
-        let Some(h) = held.filter(|_| fits) else {
+        let same_buyer =
+            o.doc.input.customer_id == s.doc.input.customer_id && o.doc.input.currency == s.doc.input.currency;
+        let Some(h) = held.filter(|_| same_buyer) else {
             e.add(field, "invalid");
             continue;
         };
@@ -179,7 +222,8 @@ pub async fn check_invoice(
             .filter(|(l, _)| l.retention_of == Some(*id))
             .map(|(_, lt)| lt.net)
             .sum();
-        if now + released_by(&docs, *id, Some(s.id), Date::MAX) > h.withheld - h.written_off {
+        let available = remaining(o, &docs, None, Some(s.id));
+        if now + h.written_off > available.values().sum::<Decimal>() || !fits(available, s, Some(*id)) {
             e.add(field, "out_of_range");
         }
         for l in s.doc.input.lines.iter_mut().filter(|l| l.retention_of == Some(*id)) {
@@ -234,13 +278,25 @@ async fn check_credit(ctx: &CompanyCtx, tx: &mut sqlx::PgConnection, s: &mut Sto
     if !back.is_zero() {
         match original.and_then(|o| state(o, &docs)).filter(|h| h.vat == "on_release") {
             None => e.add(back_field, "invalid"),
-            Some(h) if back > h.held => e.add(back_field, "out_of_range"),
+            Some(h) if back > h.held || original.is_some_and(|o| !fits(remaining(o, &docs, None, None), s, None)) => {
+                e.add(back_field, "out_of_range")
+            }
             Some(_) => {}
         }
     }
     // A release it credits bills retention of these invoices (`retention_of`); their rates take it back into 1105.
     let billed: Vec<Uuid> =
         original.iter().flat_map(|o| o.doc.input.lines.iter().filter_map(|l| l.retention_of)).collect();
+    if let Some(o) = original {
+        for &id in &billed {
+            if s.doc.input.lines.iter().any(|l| l.retention_of == Some(id))
+                && !fits(remaining(o, &docs, Some(id), None), s, Some(id))
+            {
+                e.add(&release_field, "out_of_range");
+                break;
+            }
+        }
+    }
     let mut wrong = false;
     for l in s.doc.input.lines.iter_mut().filter(|l| l.retention_of.is_some()) {
         let from = l.retention_of.filter(|id| billed.contains(id)).and_then(|id| docs.iter().find(|o| o.id == id));
@@ -358,7 +414,7 @@ async fn release(
         e.add("amount", "out_of_range");
     }
     e.finish()?;
-    let input = release_input(&s, amount);
+    let input = release_input(&s, amount, remaining(&s, &docs, None, None));
     let inv = invoices::insert_draft_in(&ctx, &mut tx, input).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "retention_of": id }))
@@ -369,16 +425,14 @@ async fn release(
 
 /// A draft tax invoice for `amount` of an on-release invoice's retention: a line per tax category of its retention
 /// lines, in proportion, the last taking the rounding; dated today, a supply of its own (Decree-Law Art. 26(1)).
-fn release_input(s: &Stored, amount: Decimal) -> InvoiceInput {
+fn release_input(s: &Stored, amount: Decimal, mut parts: Parts) -> InvoiceInput {
     let o = &s.doc.input;
-    let t = s.doc.totals();
-    let parts: Vec<(&Line, Decimal)> =
-        o.lines.iter().zip(&t.lines).filter(|(l, _)| l.retention).map(|(l, lt)| (l, -lt.net)).collect();
-    let whole: Decimal = parts.iter().map(|p| p.1).sum();
+    parts.retain(|_, part| *part > Decimal::ZERO);
+    let whole: Decimal = parts.values().sum();
     let number = s.number.clone().unwrap_or_default();
     let (mut given, n) = (Decimal::ZERO, parts.len());
     let mut lines = Vec::new();
-    for (k, (l, part)) in parts.into_iter().enumerate() {
+    for (k, ((tax_category, exemption_code), part)) in parts.into_iter().enumerate() {
         let price = if k + 1 == n { amount - given } else { round2(amount * part / whole) };
         given += price;
         if price > Decimal::ZERO {
@@ -388,8 +442,8 @@ fn release_input(s: &Stored, amount: Decimal) -> InvoiceInput {
                 quantity: Decimal::ONE,
                 unit_code: "C62".into(),
                 unit_price: price,
-                tax_category: l.tax_category.clone(),
-                exemption_code: l.exemption_code.clone(),
+                tax_category,
+                exemption_code,
                 retention_of: Some(s.id),
                 ..Default::default()
             });

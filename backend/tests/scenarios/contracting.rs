@@ -121,3 +121,49 @@ async fn contractor_bills_progress_with_retention() {
     assert_eq!((vat_box(&f, "12").1, vat_box(&f, "13").1), (dec("23500"), dec("5000")));
     let _: Value = f;
 }
+
+async fn contract() -> Option<(Co, Value)> {
+    let mut co = Co::start("Rashid", profile("Gulf Interiors LLC", "الخليج للديكور ذ.م.م", "100123456700003")).await?;
+    let buyer = co
+        .owner
+        .post(
+            &co.p("customers"),
+            json!({"kind":"business","name":"Oasis Towers","legal_name":"Oasis Towers LLC","trn":"100765432100003",
+        "address":{"street":"Khalifa St","city":"Abu Dhabi","emirate":"AUH","country":"AE"}}),
+        )
+        .await;
+    let input = order(&id(&buyer), "500", json!({"percent":"10","vat":"on_release"}));
+    Some((co, input))
+}
+
+#[tokio::test]
+async fn release_bills_only_categories_still_held() {
+    let Some((mut co, mut input)) = contract().await else { return };
+    let inv = co.p("invoices");
+    let u = &mut co.owner;
+    let mut zero = input["lines"][0].clone();
+    zero["tax_category"] = json!("Z");
+    input["lines"].as_array_mut().unwrap().push(zero);
+    let source = format!("{inv}/{}", id(&u.post(&inv, input).await));
+    u.post(&format!("{source}/issue"), json!({})).await;
+    let mut cn = u.post(&format!("{source}/credit-note"), json!({})).await;
+    cn["lines"].as_array_mut().unwrap().retain(|l| l["tax_category"] == "S");
+    let credit = format!("{inv}/{}", id(&cn));
+    u.put(&credit, cn).await;
+    u.post(&format!("{credit}/issue"), json!({})).await;
+    let released = u.post(&format!("{source}/retention/release"), json!({})).await;
+    let path = format!("{inv}/{}", released["invoice_id"].as_str().unwrap());
+    let mut draft = u.get(&path).await;
+    assert_eq!(d(&draft["totals"]["tax_total"]), Decimal::ZERO);
+    assert_eq!(draft["lines"][0]["tax_category"], "Z");
+    assert_eq!(d(&draft["lines"][0]["unit_price"]), dec("50"));
+    draft["lines"][0]["tax_category"] = json!("S");
+    let mut wrong = u.put(&path, draft).await;
+    let refused = u.fails(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{path}/issue"), None).await;
+    assert_eq!(refused["fields"]["lines.0.retention_of"], "out_of_range");
+    wrong["lines"][0]["tax_category"] = json!("Z");
+    u.put(&path, wrong).await;
+    u.post(&format!("{path}/issue"), json!({})).await;
+    let t = tb(u, &co.base, &today().to_string()).await;
+    assert_eq!((t.get("1105"), t.get("2100"), t.get("1100")), (dec("0"), dec("0"), dec("500")));
+}
