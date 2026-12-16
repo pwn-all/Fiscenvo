@@ -81,11 +81,15 @@ The limit applies to the **combined discount of each line**. Line and order disc
   mirrors `calc.rs`): line net rounded per line, VAT per category on the category's total, half away from
   zero. So the screen, the receipt and the books always agree. A line's amount "incl. VAT" is its net plus
   its own VAT. The legal figures are the totals and the VAT per rate.
+- **Checkout prices.** Before taking payment online, the till sends the selected customer, currency,
+  quantities, lots and discounts to `POST /pos/sales` with `preview: true` and a `client_id`. It shows the
+  priced total including quantity breaks, and sends the returned `quote` with that sale. The quote holds
+  the prices, VAT and exchange rate for that cart on that Gulf calendar day, even if a price list changes
+  during a terminal payment. A different cart must be priced again. Offline checkout uses the saved shelf prices.
 - **Tax-free tags.** A retailer in the Tax Refunds for Tourists Scheme enters the tourist's tag when the sale is
   paid (`tax_free_tag` on `POST /pos/sales`): at least AED 250 of standard-rated goods excluding VAT, items outside
   the scheme left out ([TAX-FILING.md](TAX-FILING.md#tax-free-tags)).
-- **Discounts** reduce the value of the supply (Decree-Law Art. 39). The engine has no document-level
-  allowance, so an order discount is applied to each line.
+- **Discounts** reduce the value of the supply (Decree-Law Art. 39). The till applies an order discount to each line.
 - **Walk-in customer (default).** An individual with no TRN, TIN or Peppol endpoint, at the shop's
   address, created on first use. A sale to it is a **simplified tax invoice** (Executive Regulation
   Art. 59(2), see [E-INVOICING.md](E-INVOICING.md#sales-to-consumers-b2c)). It is not an e-invoice and is
@@ -492,6 +496,8 @@ type Tender = { method: 'cash' | 'card'; amount: string; currency?: string;   //
   terminal?: { operation: string } };   // a card approved on a terminal; receipts add install, terminal, transaction_id, reference, card
 type SaleIn = {
   customer_id?: string;   // default: the walk-in customer
+  preview?: boolean;      // with client_id: price the cart, returning { quote, total, lines, exchange_rate }
+  quote?: string;         // with that client_id and cart: settle at the quoted price
   lines: { item_id: string; quantity: string; discount_percent?: string;
            unit_price?: string }[];  // 1–200 catalogue items, not archived; unit_price only offline (what the till charged)
   payments: Tender[];     // what the customer hands over
@@ -542,6 +548,7 @@ Sale errors besides the invoice's own (`422 lines.N.*`, `customer.*`):
 - `lines.N.discount_percent: discount_limit`; `lines.N.unit_price: discount_limit` (a cashier's offline price, see Conflicts);
 - `payments: insufficient`: less than the total; `payments: out_of_range`: card above the total;
 - `payments.N.method: invalid`; `payments.N.currency: invalid` (not configured, not cash, or not an AED sale);
+- `409 quote_changed` (the quote no longer matches the sale or its date).
 - `currency: invalid`; `409 rate_outdated` (the rate is older than yesterday);
 - `409 other_device` (the session belongs to another till, or the request names no device), `409 out_of_order`
   (an offline sale after the register's next), `409 number_taken` (its number is already used or void),

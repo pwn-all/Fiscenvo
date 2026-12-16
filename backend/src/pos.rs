@@ -1483,8 +1483,26 @@ pub struct SaleIn {
     /// The till's id for this sale, the same on every retry (required offline): see `till_sale_id`.
     pub client_id: Option<Uuid>,
     pub offline: Option<OfflineIn>,
+    /// Price the cart for payment without issuing a sale. Return the quote with the final request.
+    pub preview: bool,
+    pub quote: Option<String>,
     /// The tourist's tax-free tag (Tax Refunds for Tourists Scheme): `InvoiceInput::tax_free_tag`.
     pub tax_free_tag: Option<String>,
+}
+
+/// Authenticated by the company key and bound to the session and client sale id. A price list can
+/// change while the terminal is processing the payment. The quoted cart still settles at the amount shown.
+#[derive(Serialize, Deserialize)]
+struct SaleQuote {
+    customer: Uuid,
+    currency: String,
+    day: String,
+    rate: Option<Decimal>,
+    lines: Vec<Line>,
+}
+
+fn quote_changed() -> AppError {
+    AppError::conflict("quote_changed", "Check the cart and request the price again")
 }
 
 /// Stores a sale or refund as a draft linked to the session, in a transaction that finds the session still
@@ -1815,11 +1833,16 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     e.opt_text("device", &req.device, 64);
     let want = req.offline.as_ref().map(|o| o.seq);
     // The same sale sent again finds its document: an offline one must say which sale it is.
-    if want.is_some() && req.client_id.is_none() {
+    if (want.is_some() || req.preview || req.quote.is_some()) && req.client_id.is_none() {
         return Err(AppError::field("client_id", "required"));
     }
     let id = req.client_id.map_or_else(Uuid::now_v7, |c| till_sale_id(session.id, c));
-    if let Some(done) = replay(&st, &ctx, &session, id, want).await? {
+    if req.preview {
+        if req.offline.is_some() || req.quote.is_some() {
+            return Err(AppError::field("preview", "invalid"));
+        }
+        next_number(&session.data, req.device.as_deref(), None)?;
+    } else if let Some(done) = replay(&st, &ctx, &session, id, want).await? {
         return Ok(Json(done).into_response());
     }
     let sold_at = match &req.offline {
@@ -1843,92 +1866,114 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     };
     let day = sold_at.to_offset(time::macros::offset!(+4)).date();
     let currency = req.currency.as_deref().unwrap_or("AED").to_ascii_uppercase();
-    let rate = sale_rate(&settings, &currency, day)?;
-    if req.lines.is_empty() || req.lines.len() > 200 {
-        e.add("lines", if req.lines.is_empty() { "required" } else { "too_long" });
-    }
-    let catalogue: HashMap<Uuid, items::Item> =
-        items::load_items(&st, &ctx).await?.into_iter().map(|i| (i.id, i)).collect();
-    // The customer's price list, else the register's (B153).
-    let lists = crate::pricing::load_all(&st, &ctx).await?;
-    let customer_list = match req.customer_id {
-        Some(c) => crate::customers::load(&st.db, &ctx, c).await.ok().and_then(|c| c.data.price_list_id),
-        None => None,
-    };
-    let list = customer_list.or_else(|| settings.price_list(session.data.register.as_deref()));
-    let limit = max_discount(&ctx, &settings);
-    // The offline flag is the till's word, not proof: a cashier's offline price must be one the item had since
-    // the session opened (the till's copy of the catalogue is from then), within the discount limit.
-    let checked = req.offline.is_some() && limit < Decimal::ONE_HUNDRED;
-    let earlier = if checked {
-        let ids: Vec<Uuid> = req.lines.iter().filter_map(|l| l.item_id).collect();
-        earlier_items(&st, &ctx, &ids, session.opened_at).await?
-    } else {
-        HashMap::new()
-    };
-    let (mut lines, mut conflicts) = (Vec::new(), Vec::new());
-    for (i, l) in req.lines.iter().enumerate() {
-        // Online the price is the catalogue's, never the request's. Offline, archived items still count (they
-        // were sold), at the price the till charged.
-        let item = l.item_id.and_then(|id| catalogue.get(&id)).filter(|it| req.offline.is_some() || !it.data.archived);
-        let listed = |it: &items::Item| {
-            let (price, of, _) = crate::pricing::price_for(&lists, list, it, l.quantity, day);
-            price_in(price, &of, &currency, rate)
-        };
-        let Some((item, price)) = item.and_then(|it| Some((it, listed(it)?))) else {
-            e.add(format!("lines.{i}.item_id"), "invalid");
-            continue;
-        };
-        let charged = match (&req.offline, l.unit_price) {
-            (Some(_), Some(p)) => {
-                e.decimal(&format!("lines.{i}.unit_price"), p, Decimal::ZERO, Decimal::from(MAX), 4);
-                if p != price {
-                    conflicts.push(format!("{}: sold at {p}, catalogue now {price}", item.data.name));
-                }
-                p
-            }
-            _ => price,
-        };
-        if req.offline.is_some() && item.data.archived {
-            conflicts.push(format!("{}: archived since", item.data.name));
-        }
-        let discount = l.discount_percent.filter(|d| !d.is_zero());
-        if discount.is_some_and(|d| d > limit) {
-            e.add(format!("lines.{i}.discount_percent"), "discount_limit");
-        }
-        // Out-of-range input is refused by its own check (here or on validation), never overflows here.
-        if checked
-            && (Decimal::ZERO..=Decimal::from(MAX)).contains(&charged)
-            && discount.is_none_or(|d| (Decimal::ZERO..=limit).contains(&d))
+    let (rate, lines, conflicts) = if let Some(quote) = &req.quote {
+        e.finish()?;
+        let bytes = crate::crypto::b64u_decode(quote).ok_or_else(quote_changed)?;
+        let q: SaleQuote = open_doc(&ctx.dek, "pos_quote", id, &bytes).map_err(|_| quote_changed())?;
+        if q.customer != customer_id
+            || q.currency != currency
+            || q.day != day.to_string()
+            || q.lines.len() != req.lines.len()
+            || !q.lines.iter().zip(&req.lines).all(|(line, requested)| {
+                line.item_id == requested.item_id
+                    && line.quantity == requested.quantity
+                    && line.discount_percent.unwrap_or_default() == requested.discount_percent.unwrap_or_default()
+                    && line.lots == requested.lots
+            })
         {
-            let net = charged * (Decimal::ONE_HUNDRED - discount.unwrap_or_default());
-            let mut had = std::iter::once(&item.data).chain(earlier.get(&item.id).into_iter().flatten());
-            // Its price list's price counts as a catalogue price (the till priced it so).
-            let at = |c: Decimal| net >= c * (Decimal::ONE_HUNDRED - limit);
-            if !had.any(|d| !d.archived && price_in(d.price, &d.currency, &currency, rate).is_some_and(at))
-                && !(!item.data.archived && price.is_sign_positive() && at(price))
-            {
-                e.add(format!("lines.{i}.unit_price"), "discount_limit");
-            }
+            return Err(quote_changed());
         }
-        let d = &item.data;
-        lines.push(Line {
-            description: d.description.clone().unwrap_or_else(|| d.name.clone()),
-            name: Some(d.name.clone()),
-            item_type: d.item_type.clone(),
-            hs_code: d.hs_code.clone(),
-            quantity: l.quantity,
-            unit_code: d.unit_code.clone(),
-            unit_price: charged,
-            discount_percent: discount,
-            tax_category: d.tax_category.clone(),
-            exemption_code: d.exemption_code.clone(),
-            item_id: Some(item.id),
-            lots: l.lots.clone(),
-            ..Default::default()
-        });
-    }
-    e.finish()?;
+        (q.rate, q.lines, Vec::new())
+    } else {
+        let rate = sale_rate(&settings, &currency, day)?;
+        if req.lines.is_empty() || req.lines.len() > 200 {
+            e.add("lines", if req.lines.is_empty() { "required" } else { "too_long" });
+        }
+        let catalogue: HashMap<Uuid, items::Item> =
+            items::load_items(&st, &ctx).await?.into_iter().map(|i| (i.id, i)).collect();
+        // The customer's price list, else the register's (B153).
+        let lists = crate::pricing::load_all(&st, &ctx).await?;
+        let customer_list = match req.customer_id {
+            Some(c) => crate::customers::load(&st.db, &ctx, c).await.ok().and_then(|c| c.data.price_list_id),
+            None => None,
+        };
+        let list = customer_list.or_else(|| settings.price_list(session.data.register.as_deref()));
+        let limit = max_discount(&ctx, &settings);
+        // The offline flag is the till's word, not proof: a cashier's offline price must be one the item had since
+        // the session opened (the till's copy of the catalogue is from then), within the discount limit.
+        let checked = req.offline.is_some() && limit < Decimal::ONE_HUNDRED;
+        let earlier = if checked {
+            let ids: Vec<Uuid> = req.lines.iter().filter_map(|l| l.item_id).collect();
+            earlier_items(&st, &ctx, &ids, session.opened_at).await?
+        } else {
+            HashMap::new()
+        };
+        let (mut lines, mut conflicts) = (Vec::new(), Vec::new());
+        for (i, l) in req.lines.iter().enumerate() {
+            // Online the price is the catalogue's, never the request's. Offline, archived items still count (they
+            // were sold), at the price the till charged.
+            let item =
+                l.item_id.and_then(|id| catalogue.get(&id)).filter(|it| req.offline.is_some() || !it.data.archived);
+            let listed = |it: &items::Item| {
+                let (price, of, _) = crate::pricing::price_for(&lists, list, it, l.quantity, day);
+                price_in(price, &of, &currency, rate)
+            };
+            let Some((item, price)) = item.and_then(|it| Some((it, listed(it)?))) else {
+                e.add(format!("lines.{i}.item_id"), "invalid");
+                continue;
+            };
+            let charged = match (&req.offline, l.unit_price) {
+                (Some(_), Some(p)) => {
+                    e.decimal(&format!("lines.{i}.unit_price"), p, Decimal::ZERO, Decimal::from(MAX), 4);
+                    if p != price {
+                        conflicts.push(format!("{}: sold at {p}, catalogue now {price}", item.data.name));
+                    }
+                    p
+                }
+                _ => price,
+            };
+            if req.offline.is_some() && item.data.archived {
+                conflicts.push(format!("{}: archived since", item.data.name));
+            }
+            let discount = l.discount_percent.filter(|d| !d.is_zero());
+            if discount.is_some_and(|d| d > limit) {
+                e.add(format!("lines.{i}.discount_percent"), "discount_limit");
+            }
+            // Out-of-range input is refused by its own check (here or on validation), never overflows here.
+            if checked
+                && (Decimal::ZERO..=Decimal::from(MAX)).contains(&charged)
+                && discount.is_none_or(|d| (Decimal::ZERO..=limit).contains(&d))
+            {
+                let net = charged * (Decimal::ONE_HUNDRED - discount.unwrap_or_default());
+                let mut had = std::iter::once(&item.data).chain(earlier.get(&item.id).into_iter().flatten());
+                // Its price list's price counts as a catalogue price (the till priced it so).
+                let at = |c: Decimal| net >= c * (Decimal::ONE_HUNDRED - limit);
+                if !had.any(|d| !d.archived && price_in(d.price, &d.currency, &currency, rate).is_some_and(at))
+                    && !(!item.data.archived && price.is_sign_positive() && at(price))
+                {
+                    e.add(format!("lines.{i}.unit_price"), "discount_limit");
+                }
+            }
+            let d = &item.data;
+            lines.push(Line {
+                description: d.description.clone().unwrap_or_else(|| d.name.clone()),
+                name: Some(d.name.clone()),
+                item_type: d.item_type.clone(),
+                hs_code: d.hs_code.clone(),
+                quantity: l.quantity,
+                unit_code: d.unit_code.clone(),
+                unit_price: charged,
+                discount_percent: discount,
+                tax_category: d.tax_category.clone(),
+                exemption_code: d.exemption_code.clone(),
+                item_id: Some(item.id),
+                lots: l.lots.clone(),
+                ..Default::default()
+            });
+        }
+        e.finish()?;
+        (rate, lines, conflicts)
+    };
     let date = day.to_string();
     let mut input = InvoiceInput {
         customer_id: Some(customer_id),
@@ -1946,6 +1991,13 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
     let total = calc::compute(&input.lines, &[], rate.unwrap_or(Decimal::ONE)).tax_inclusive;
+    if req.preview {
+        let q = SaleQuote { customer: customer_id, currency, day: date, rate, lines: input.lines };
+        let quote = crate::crypto::b64u(&seal_doc(&ctx.dek, "pos_quote", id, &q));
+        return Ok(
+            Json(json!({"quote": quote, "total": total, "lines": q.lines, "exchange_rate": rate})).into_response()
+        );
+    }
     // Foreign cash at the rate of the sale's day too, never a stale one (an unknown currency: `settle` refuses).
     let mut cash_rates = HashMap::new();
     for c in req.payments.iter().filter_map(|t| t.currency.as_deref()).filter(|c| *c != currency) {

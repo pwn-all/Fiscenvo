@@ -17,7 +17,7 @@
 	} from '#lib/pos.ts';
 	import { deviceId, idbStore, memoryStore, Till, type LogEntry, type Queued } from '#lib/offline.ts';
 	import { kickDrawer, loadPrinter, printReceipt as printDirect } from '#lib/printer.ts';
-	import type { CompanyProfile } from '#lib/types.ts';
+	import type { CompanyProfile, Line } from '#lib/types.ts';
 	import type { LotLine } from '#lib/items.ts';
 	import type { LookupMatch } from '#lib/inventory.ts';
 	import Modal from '#lib/components/Modal.svelte';
@@ -383,10 +383,14 @@
 	let fxAmount = $state('');
 	const fxRate = $derived(currencies.find((c) => c.code === fxCode)?.rate ?? '');
 	const foreign = $derived(cur === 'AED' && fxCode && fxRate ? { currency: fxCode, amount: fxAmount, rate: fxRate } : undefined);
-	const pay = $derived(tenderState(totals.tax_inclusive, card, cash, foreign, customer ? usePoints : ''));
+	type Quote = { quote: string; total: string; lines: Line[]; exchange_rate?: string };
+	let quote = $state<Quote | null>(null);
+	const dueNow = $derived(quote?.total ?? totals.tax_inclusive);
+	const cartLines = () => cart.map((c) => ({ item_id: c.item.id, quantity: c.quantity, discount_percent: compound(c.discount, orderDiscount) || undefined, lots: c.lots?.length ? $state.snapshot(c.lots) : undefined }));
+	const pay = $derived(tenderState(dueNow, card, cash, foreign, customer ? usePoints : ''));
 	// What card and cash settle: the total less what loyalty points pay.
 	const owed = $derived(
-		customer && Number(usePoints) > 0 && Number(usePoints) <= Number(totals.tax_inclusive) ? sumAmounts([totals.tax_inclusive, `-${usePoints.trim()}`]) : totals.tax_inclusive
+		customer && Number(usePoints) > 0 && Number(usePoints) <= Number(dueNow) ? sumAmounts([dueNow, `-${usePoints.trim()}`]) : dueNow
 	);
 	// The till's id for the sale in the payment window, the same on every retry (`client_id`): a sale whose
 	// answer was lost, or that went to the offline queue, is never recorded twice.
@@ -395,6 +399,7 @@
 	$effect(() => {
 		void [cart.map((c) => [c.item.id, c.quantity, c.discount, c.lots?.map((l) => `${l.lot}:${l.quantity}`).join()]), orderDiscount, customer?.id, saleCur.code];
 		saleId = null;
+		quote = null;
 	});
 
 	// Card payments a terminal approved that no sale recorded (the till reloaded, the sale failed): shown on load
@@ -410,7 +415,6 @@
 		approved.push({ method: 'card', amount: opAmount(o), terminal: { operation: o.id } });
 		unusedOpen = false;
 		startPay();
-		card = sumAmounts(approved.map((a) => a.amount));
 	}
 	async function payBack(o: TerminalOp) {
 		busy = true;
@@ -430,8 +434,27 @@
 	let receiptOpen = $state(false);
 	let receiptEl = $state<HTMLElement>();
 
-	function startPay() {
-		card = '';
+	async function startPay() {
+		if (busy) return;
+		const client_id = (saleId ??= crypto.randomUUID());
+		if (!quote) {
+			busy = true;
+			try {
+				const priced = await post<Quote>(`${base}/sales`, {
+					preview: true, client_id, device, customer_id: customer?.id, currency: cur, lines: cartLines()
+				});
+				if (saleId !== client_id) return; // the cashier edited the cart meanwhile
+				quote = priced;
+			} catch (e) {
+				if (saleId !== client_id) return;
+				if (!isNetwork(e)) return void toast(describe(e), 'err');
+				if (customer || approved.length) return void toast(t('pos.needs_network'), 'err');
+				offline = true;
+			} finally {
+				busy = false;
+			}
+		}
+		card = approved.length ? sumAmounts(approved.map((a) => a.amount)) : '';
 		cash = '';
 		usePoints = '';
 		fxAmount = '';
@@ -457,7 +480,7 @@
 			try {
 				// The sale needs the network once the card is paid: waiting offline sales go first.
 				if (queued) await sync();
-				if (queued) throw new ApiError(0, 'network', t('pos.needs_network'));
+				if (!quote || queued) throw new ApiError(0, 'network', t('pos.needs_network'));
 				const due = cardDue(card, approved);
 				// Without a terminal chosen, the rest of the card amount is recorded by hand.
 				const byHand: Tender[] = Number(due) > 0 && !term ? [{ method: 'card', amount: due }] : [];
@@ -485,17 +508,18 @@
 		}
 		const body: SaleBody = {
 			customer_id: customer?.id,
-			lines: cart.map((c) => ({ item_id: c.item.id, quantity: c.quantity, discount_percent: compound(c.discount, orderDiscount) || undefined, lots: c.lots?.length ? $state.snapshot(c.lots) : undefined })),
+			lines: cartLines(),
 			payments: given,
 			currency: cur,
 			device,
 			client_id: saleId,
+			quote: quote?.quote,
 			tax_free_tag: taxFree.trim() || undefined
 		};
 		try {
 			// Waiting offline sales go first: the register's numbers stay in order.
 			if (queued) await sync();
-			if (queued) {
+			if (!quote || queued) {
 				if (!queueable) throw new ApiError(0, 'network', t('pos.needs_network'));
 				return void (await queueSale(body, given));
 			}
@@ -507,7 +531,10 @@
 				await queueSale(body, given).catch((x) => (payError = describe(x)));
 			} else {
 				payError = describe(e);
-				if (refused(e)) saleId = null; // nothing was recorded under it
+				if (e instanceof ApiError && e.error === 'quote_changed') {
+					[saleId, quote, payOpen] = [null, null, false];
+					toast(payError, 'err');
+				}
 			}
 		} finally {
 			busy = false;
@@ -518,7 +545,7 @@
 	async function queueSale(body: SaleBody, given: ReturnType<typeof tenders>) {
 		if (!till || !session) throw new ApiError(0, 'network', t('pos.needs_network'));
 		const soldAt = new Date().toISOString();
-		const lines = cart.map((c) => toLine(c, orderDiscount, saleCur));
+		const lines = quote?.lines ?? cart.map((c) => toLine(c, orderDiscount, saleCur));
 		body.lines = body.lines.map((l, i) => ({ ...l, unit_price: lines[i]!.unit_price }));
 		// The seller as kept in the encrypted copy (the app shell offline knows only the name).
 		const profile = (await till.cache<{ profile?: CompanyProfile }>('state'))?.profile ?? app.company?.profile;
@@ -526,7 +553,7 @@
 		// The number and the queued sale are stored together; the receipt is shown only once they are.
 		const { receipt: r } = await till.enqueue<SaleBody, Receipt>(next_receipt, async (seq) => {
 			const sale: SaleBody = { ...body, offline: { seq, sold_at: soldAt } };
-			const r = offlineReceipt({ number: receiptNumber(series, seq), soldAt, seller: profile!, lines, sale: saleCur, given, rates: currencies });
+			const r = offlineReceipt({ number: receiptNumber(series, seq), soldAt, seller: profile!, lines, sale: { code: cur, rate: quote?.exchange_rate ?? saleCur.rate }, given, rates: currencies });
 			return { entry: { seq, body: sale, receipt: r } satisfies Queued<SaleBody, Receipt>, number: r.document.number ?? '' };
 		});
 		queued++;
@@ -919,7 +946,7 @@
 					<div class="row between total"><span>{t('pos.total')}</span><span class="num">{money(totals.tax_inclusive, cur)}</span></div>
 					<div class="row">
 						{#if cart.length}<button class="btn" onclick={clearCart}>{t('pos.clear')}</button>{/if}
-						<button class="btn primary big grow" disabled={!cart.length || overLimit || badInput} onclick={startPay}>
+						<button class="btn primary big grow" disabled={busy || !cart.length || overLimit || badInput} onclick={startPay}>
 							{t('pos.pay', { amount: money(totals.tax_inclusive, cur) })}
 						</button>
 					</div>
@@ -995,7 +1022,10 @@
 
 <Modal bind:open={payOpen} title={t('pos.pay_title')}>
 	<div class="stack loose">
-		<div class="due"><span class="muted">{t('pos.due')}</span><span class="amount">{money(totals.tax_inclusive, cur)}</span></div>
+		<div class="due"><span class="muted">{t('pos.due')}</span><span class="amount">{money(dueNow, cur)}</span></div>
+		{#if quote && !sameAmount(dueNow, totals.tax_inclusive)}
+			<p class="hint" role="status">{t('pos.repriced', { amount: money(totals.tax_inclusive, cur) })}</p>
+		{/if}
 		<div class="grid c2">
 			<Field id="pay-cash" label={t('pos.cash_received')} bind:value={cash} inputmode="decimal" dir="ltr" placeholder="0.00" />
 			<Field id="pay-card" label={t('pos.card_amount')} bind:value={card} inputmode="decimal" dir="ltr" placeholder="0.00" />

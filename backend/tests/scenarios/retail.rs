@@ -14,6 +14,71 @@ use serde_json::{Value, json};
 
 use crate::support::*;
 
+/// A named household customer, one AED 100 item plus VAT, and a register on one device.
+async fn shop() -> Option<(Co, String, Value)> {
+    let mut co = Co::start("Fatima", profile("Sunrise Retail LLC", "الشروق للتجزئة", "100123456700003")).await?;
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let item = u
+        .post(
+            &format!("{base}/items"),
+            json!({"name":"Coffee","item_type":"S","unit_code":"C62",
+        "price":"100","currency":"AED","tax_category":"S"}),
+        )
+        .await;
+    let customer = u
+        .post(
+            &format!("{base}/customers"),
+            json!({"kind":"individual","name":"Maryam",
+        "address":{"street":"Al Wasl","city":"Dubai","emirate":"DXB","country":"AE"}}),
+        )
+        .await;
+    let session = u.post(&format!("{base}/pos/sessions"), json!({"float":"0","device":"front"})).await;
+    let sale = json!({"lines":[{"item_id":item["id"],"quantity":"1"}],"device":"front",
+        "customer_id":customer["id"],"client_id":uuid::Uuid::now_v7(),"payments":[{"method":"cash","amount":"105"}]});
+    Some((co, id(&session), sale))
+}
+
+#[tokio::test]
+async fn till_quote_binds_the_price_before_the_card_charge() {
+    let Some((mut co, _, mut sale)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let sales = format!("{base}/pos/sales");
+    let list = u
+        .post(
+            &format!("{base}/price-lists"),
+            json!({"name":"Wholesale","percent":"0",
+        "items":[{"item_id":sale["lines"][0]["item_id"],"min_quantity":"10","price":"80"}]}),
+        )
+        .await;
+    u.put(
+        &format!("{base}/pos/settings"),
+        json!({"prefix":"POS-","cashier_max_discount":"0","cashier_refunds":false,"price_list_id":list["id"]}),
+    )
+    .await;
+    sale["lines"][0]["quantity"] = json!("10");
+    sale["payments"] = json!([]);
+    sale["preview"] = json!(true);
+    let quote = u.post(&sales, sale.clone()).await;
+    assert_eq!(d(&quote["total"]), dec("840"));
+    assert_eq!(d(&quote["lines"][0]["unit_price"]), dec("80"));
+    assert_eq!(u.get(&format!("{base}/pos")).await["session"]["next_receipt"], 1);
+    // A changed price list cannot change what was already charged on this quote.
+    u.put(&format!("{base}/price-lists/{}", id(&list)), json!({"name":"Wholesale","percent":"0"})).await;
+    sale["preview"] = json!(false);
+    sale["payments"] = json!([{"method":"card","amount":"840"}]);
+    sale["quote"] = quote["quote"].clone();
+    let mut altered = sale.clone();
+    altered["lines"][0]["quantity"] = json!("11");
+    let err = u.fails(StatusCode::CONFLICT, "POST", &sales, Some(altered)).await;
+    assert_eq!(err["error"], "quote_changed");
+    let paid = u.post(&sales, sale).await;
+    assert_eq!(d(&paid["document"]["totals"]["tax_inclusive"]), dec("840"));
+    assert_eq!(d(&paid["document"]["totals"]["tax_total"]), dec("40"));
+    check_books(u, &base, &today().to_string(), "Quantity priced sale", Expect::default()).await;
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];
