@@ -136,6 +136,9 @@ async fn export_backup(
             "vat_first_period_end": t.vat_first_end.map(|d| d.to_string()),
             "vat_final_period_end": t.vat_final.map(|d| d.to_string()),
             "ct_year_end_month": t.ct_year_end_month, "reminders": t.reminders,
+            "ct_first_period_start": t.ct_first.map(|(a,_)| a.to_string()),
+            "ct_first_period_end": t.ct_first.map(|(_,b)| b.to_string()),
+            "ct_transitions": t.ct_transitions,
         })) },
         "customers": customers, "invoices": invoices, "expenses": expenses,
     });
@@ -1336,17 +1339,32 @@ async fn import_backup(
             let anchor = anchor.filter(|d| d.day() == 1 || first.is_some());
             let months = t["vat_period_months"].as_i64().filter(|m| [1, 3, 12].contains(m));
             let ct = t["ct_year_end_month"].as_i64().filter(|m| (1..=12).contains(m));
-            if let (Some(a), Some(m), Some(c)) = (anchor, months, ct) {
-                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, vat_first_period_end = $5, vat_final_period_end = $6 WHERE id = $1")
+            let ct_start = t["ct_first_period_start"].as_str().and_then(v::parse_date);
+            let ct_end = t["ct_first_period_end"].as_str().and_then(v::parse_date);
+            let changes = serde_json::from_value::<Vec<filings::CtTransition>>(
+                t.get("ct_transitions").cloned().unwrap_or_else(|| json!([])),
+            );
+            let mut tx = ctx.begin_exclusive(&st.db).await?;
+            let natural = crate::corporate_tax::profile_on(&mut *tx, &ctx).await?.entity
+                == crate::corporate_tax::Entity::NaturalPerson;
+            if let (Some(a), Some(m), Some(c), Ok(changes)) = (anchor, months, ct, changes)
+                && ct_start.is_some() == ct_end.is_some()
+                && filings::valid_ct_calendar(c as i32, ct_start.zip(ct_end), &changes, natural)
+            {
+                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, vat_first_period_end = $5, vat_final_period_end = $6, ct_first_period_start=$7, ct_first_period_end=$8, ct_transitions=$9 WHERE id=$1 AND vat_period_months IS NULL")
                     .bind(ctx.id)
                     .bind(m as i32)
                     .bind(a)
                     .bind(c as i32)
                     .bind(first)
                     .bind(last)
-                    .execute(&st.db)
+                    .bind(ct_start)
+                    .bind(ct_end)
+                    .bind(sqlx::types::Json(changes))
+                    .execute(&mut *tx)
                     .await?;
             }
+            tx.commit().await?;
         }
         ctx.audit(
             &st.db,

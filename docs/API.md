@@ -1549,6 +1549,11 @@ type TaxSettings = {
   vat_final_period_end?: string | null; // last day of registration: the final period ends that day
                                   // (PUT: these two left out, unchanged; "" clears)
   ct_year_end_month: number;      // 1..12, financial year ends on the last day of this month
+  ct_first_period_start?: string | null; // first CT period (both dates, 6–18 months, omit to keep, empty strings to clear)
+  ct_first_period_end?: string | null;
+  ct_transition_period_start?: string | null; // PUT when changing year end after saving returns
+  ct_transition_period_end?: string | null;   // FTA-approved period, inclusive
+  ct_transitions?: { start: string; end: string }[]; // recorded changes in date order (GET)
   reminders: boolean;             // email reminders to owners, admins and accountants
   tourist_refund_scheme: boolean; // in the Tax Refunds for Tourists Scheme: box 2 takes the refunds (PUT: left out, unchanged)
   rc_declarations: "refuse" | "warn"; // a reverse-charge line without the buyer's declarations or its verified TRN:

@@ -186,7 +186,7 @@ pub struct PriorPeriod {
 
 /// Dates as `YYYY-MM-DD`, as the app sends them. Earlier versions stored `[year, day of year]` (the time
 /// crate's default), which is still read.
-mod iso_date {
+pub(crate) mod iso_date {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
     use time::{Date, macros::format_description};
 
@@ -493,7 +493,7 @@ pub struct Input {
     pub start: Date,
     pub end: Date,
     pub entity: Entity,
-    /// This is the person's first Tax Period (may be 6 to 18 months).
+    /// The person's first Tax Period or a transition period (may be 6 to 18 months).
     pub first_period: bool,
     pub resident: bool,
     pub qualifying_free_zone: bool,
@@ -634,9 +634,17 @@ pub fn sbr_window() -> (Date, Date) {
     (date(2023, Month::June, 1), date(2029, Month::December, 31))
 }
 
-/// Length of a period in whole months (inclusive).
-fn months(start: Date, end: Date) -> i32 {
-    (end.year() - start.year()) * 12 + (end.month() as i32 - start.month() as i32) + 1
+/// Compare the first day after the inclusive interval with the calendar anniversaries.
+/// Counting touched months overstates the length when the first one is partial (CTP003).
+pub(crate) fn period_length(start: Date, end: Date, min: u32, max: u32) -> bool {
+    let Some(next) = end.next_day() else { return false };
+    crate::sales::add_months(start, min).is_some_and(|d| next >= d)
+        && crate::sales::add_months(start, max).is_some_and(|d| next <= d)
+}
+
+/// A natural person's Tax Period is the Gregorian calendar year from 2024 (CTGRNP1 §3.3.2).
+pub(crate) fn natural_period(start: Date, end: Date) -> bool {
+    start.year() >= 2024 && start.ordinal() == 1 && period_length(start, end, 12, 12)
 }
 
 pub fn compute(inp: &Input) -> Result {
@@ -679,13 +687,18 @@ pub(crate) fn compute_period(
         _ if inp.exemption_pending => w.push("exemption_pending".into()),
         _ => {}
     }
-    let len = months(inp.start, inp.end);
-    if inp.first_period && !(6..=18).contains(&len) {
+    let full_year = period_length(inp.start, inp.end, 12, 12);
+    if inp.first_period && !period_length(inp.start, inp.end, 6, 18) {
         w.push("first_period_length".into());
-    } else if !inp.first_period && len != 12 {
+    } else if !inp.first_period && !full_year {
         w.push("period_not_12_months".into());
     }
     if inp.entity == Entity::NaturalPerson {
+        if !natural_period(inp.start, inp.end) {
+            w.push("natural_person_calendar".into());
+            (out.taxable_income, out.tax, out.payable) = (zero, zero, zero);
+            return out;
+        }
         if inp.turnover.is_some_and(|t| t <= Decimal::from(NATURAL_PERSON_THRESHOLD)) {
             w.push("natural_person_below_threshold".into());
             return out;
@@ -752,7 +765,7 @@ pub(crate) fn compute_period(
     // a 12-month period of a leap year keeps the 12m.
     let days = Decimal::from((inp.end - inp.start).whole_days() + 1);
     let de_minimis =
-        Decimal::from(INTEREST_DE_MINIMIS) * if len == 12 { Decimal::ONE } else { days / Decimal::from(365) };
+        Decimal::from(INTEREST_DE_MINIMIS) * if full_year { Decimal::ONE } else { days / Decimal::from(365) };
     // Natural persons, banks and insurers are outside the rule (Art. 30(6)).
     let (cap, carried) = if inp.entity == Entity::Juridical && !inp.interest_excluded {
         let basis = InterestInputs {
@@ -1697,9 +1710,16 @@ pub const ROTATED: &[Rotated] = &[Rotated {
 }];
 
 pub async fn load_profile(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
+    profile_on(&st.db, ctx).await
+}
+
+pub(crate) async fn profile_on<'a>(
+    db: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    ctx: &CompanyCtx,
+) -> AppResult<Profile> {
     let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM ct_profiles WHERE company_id = $1")
         .bind(ctx.id)
-        .fetch_optional(&st.db)
+        .fetch_optional(db)
         .await?;
     data.map(|d| open_doc(&ctx.dek, "ct-profiles", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
 }
@@ -1796,7 +1816,11 @@ async fn put_profile(
     // The election is made once (MD 134/2023 Art. 8(3)): no change reaches a Tax Period whose return is approved or filed.
     // Its accounts may change: they map the assets and liabilities it covers, which a later acquisition adds to, and
     // an approved return keeps its snapshot.
-    let before = load_profile(&st, &ctx).await?.realisation;
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    if p.entity == Entity::NaturalPerson {
+        crate::filings::check_natural_calendar(&mut tx, &ctx).await?;
+    }
+    let before = profile_on(&mut *tx, &ctx).await?.realisation;
     let election = |r: &Option<Realisation>| r.as_ref().map(|r| (r.option.clone(), r.from.clone()));
     if election(&before) != election(&p.realisation) {
         let froms = [&before, &p.realisation].map(|r| r.as_ref().and_then(|r| crate::validate::parse_date(&r.from)));
@@ -1818,7 +1842,7 @@ async fn put_profile(
         }
     }
     // The tags, classification rules and participations have their own endpoints (and role).
-    let p = update_profile(&st, &ctx, |old| {
+    let p = update_profile(tx, &ctx, |old| {
         (p.related_parties, p.qfzp_rules, p.participations) = (
             std::mem::take(&mut old.related_parties),
             std::mem::take(&mut old.qfzp_rules),
@@ -1839,14 +1863,13 @@ fn pl_code(c: &str) -> bool {
 /// Changes the profile under the company row's lock (also when there is no profile yet): the profile, the
 /// related parties and the QFZP rules are saved on separate routes, and none may overwrite a change another
 /// made meanwhile.
-async fn update_profile(st: &AppState, ctx: &CompanyCtx, change: impl FnOnce(&mut Profile)) -> AppResult<Profile> {
-    let mut tx = ctx.begin(&st.db).await?;
+async fn update_profile(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    ctx: &CompanyCtx,
+    change: impl FnOnce(&mut Profile),
+) -> AppResult<Profile> {
     sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
-    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM ct_profiles WHERE company_id = $1")
-        .bind(ctx.id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let mut p: Profile = data.map(|d| open_doc(&ctx.dek, "ct-profiles", ctx.id, &d)).transpose()?.unwrap_or_default();
+    let mut p = profile_on(&mut *tx, ctx).await?;
     change(&mut p);
     let enc = seal_doc(&ctx.dek, "ct-profiles", ctx.id, &p);
     crate::revisions::track(&mut tx, ctx, "ct_profiles", ctx.id, &p).await?;
@@ -1877,7 +1900,7 @@ async fn put_related_parties(
     let mut e = Errors::default();
     transfer_pricing::validate(&mut req.parties, &mut e);
     e.finish()?;
-    let p = update_profile(&st, &ctx, |p| p.related_parties = req.parties).await?;
+    let p = update_profile(ctx.begin(&st.db).await?, &ctx, |p| p.related_parties = req.parties).await?;
     ctx.audit(&st.db, "tax.related_parties_updated", json!({ "count": p.related_parties.len() })).await;
     Ok(Json(p))
 }
@@ -1904,7 +1927,7 @@ async fn put_participations(
     let mut e = Errors::default();
     participations::validate(&mut req.participations, &mut e);
     e.finish()?;
-    let p = update_profile(&st, &ctx, |p| p.participations = req.participations).await?;
+    let p = update_profile(ctx.begin(&st.db).await?, &ctx, |p| p.participations = req.participations).await?;
     ctx.audit(&st.db, "tax.participations_updated", json!({ "count": p.participations.len() })).await;
     Ok(Json(p))
 }
@@ -1918,7 +1941,7 @@ async fn put_qfzp_rules(
     let mut e = Errors::default();
     qfzp::validate(&req.rules, &mut e);
     e.finish()?;
-    let p = update_profile(&st, &ctx, |p| p.qfzp_rules = req.rules).await?;
+    let p = update_profile(ctx.begin(&st.db).await?, &ctx, |p| p.qfzp_rules = req.rules).await?;
     ctx.audit(&st.db, "tax.qfzp_rules_updated", json!({ "count": p.qfzp_rules.len() })).await;
     Ok(Json(p))
 }

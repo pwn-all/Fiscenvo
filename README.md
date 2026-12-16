@@ -266,7 +266,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - A loss pool replayed across Tax Periods: mandatory use, 75% cap, ownership-continuity test.
   - Small Business Relief: checks this and every earlier period, the exclusions and the window to
     31 Dec 2029, and shows the tax without the relief for comparison.
-  - The 0%/9% bands, a first Tax Period of 6–18 months, and natural persons above AED 1M.
+  - The 0%/9% bands, a first Tax Period of 6–18 months and transitions to a new financial year
+    that preserve filed dates. Natural persons above AED 1M use calendar years from 2024.
   - **Tax Groups**: a parent and its 95% subsidiaries computed as one return, intra-group trade
     removed, one 0% band, group and pre-grouping losses, with a per-member breakdown; a filed group return keeps
     what it carried forward, so no loss is dropped however old, and is corrected by a voluntary disclosure that works the

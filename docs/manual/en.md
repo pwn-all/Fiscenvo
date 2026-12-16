@@ -2140,6 +2140,11 @@ sources are in [CORPORATE-TAX.md](../CORPORATE-TAX.md).
 
 To prepare it:
 
+Set the first Corporate Tax period in **Settings → Tax & filing** if it differs from a regular year.
+Natural persons use January to December from 2024. If you change the year end after saving a return,
+keep the first period and enter the FTA-approved transition dates. For a change from December to June
+after filing 2025, an approved short period would run from 1 January to 30 June 2026.
+
 1. Set the Corporate Tax profile in **Settings → Tax & filing** (residency, Qualifying Free Zone
    Person, Exempt Person and similar). For an **Exempt Person**, enter the exemption's category, the day you
    applied, the FTA's approval reference and the date it takes effect: from that date there is no tax to compute,

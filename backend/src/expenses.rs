@@ -4411,6 +4411,7 @@ mod tests {
             ct_year_end_month: 12,
             reminders: false,
             ct_first: None,
+            ct_transitions: vec![],
             tourist_refunds: false,
             rc_declarations: String::new(),
             holidays: Default::default(),

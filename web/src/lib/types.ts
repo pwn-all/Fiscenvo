@@ -931,6 +931,7 @@ export type TaxSettings = {
 	reminders: boolean;
 	ct_first_period_start?: string | null;
 	ct_first_period_end?: string | null;
+	ct_transitions?: { start: string; end: string }[];
 	/** In the Tax Refunds for Tourists Scheme: box 2 of the VAT return takes the refunds. */
 	tourist_refund_scheme?: boolean;
 	/** A domestic reverse-charge line without the buyer's declarations or a verified TRN: refused, or only flagged. */

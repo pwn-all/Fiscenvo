@@ -247,7 +247,7 @@ pub async fn validate(st: &AppState, auth: &Auth, companies: &[Uuid], tg: &mut T
     }
     let Some(s) = loaded[parent].settings.clone() else { return };
     let from = v::parse_date(&tg.effective_from);
-    if !from.is_some_and(|d| ct_period(&s, d).start == d) {
+    if !from.is_some_and(|d| s.ct_started(d) && ct_period(&s, d).start == d) {
         e.add("tax_group.effective_from", "not_period_start");
     }
     if let Some(to) = &tg.effective_to {
@@ -535,11 +535,28 @@ fn periods(s: &filings::Settings, tg: &TaxGroup) -> AppResult<Vec<Period>> {
     let until = tg.effective_to.as_deref().and_then(v::parse_date).unwrap_or(Date::MAX);
     let now = filings::today();
     let mut out = Vec::new();
-    let mut p = ct_period(s, from);
-    while p.start <= now && p.start <= until && out.len() < 50 {
+    // Group filings have their own frozen dates. A legacy calendar change
+    // must not offer an overlapping year or hide the previously filed one.
+    let mut cursor = from;
+    while cursor <= now && cursor <= until && out.len() < 50 {
+        let mut p = ct_period(s, cursor);
+        let aligned = p.start == cursor && s.ct_started(cursor);
+        // A gap before a saved return can no longer be reconstructed if the
+        // old calendar was overwritten. Still show that return on its own dates.
+        if let Some((start, end)) = tg
+            .filed
+            .iter()
+            .filter_map(|f| Some((v::parse_date(&f.start)?, v::parse_date(&f.end)?)))
+            .filter(|(a, b)| *a >= cursor && *a <= until && *a <= now && *a <= *b && (!aligned || *a <= p.end))
+            .min()
+        {
+            p = filings::ct_interval(s, start, end);
+        } else if !aligned {
+            break;
+        }
         out.push(p);
         let Some(next) = p.end.next_day() else { break };
-        p = ct_period(s, next);
+        cursor = next;
     }
     Ok(out)
 }
@@ -767,7 +784,7 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
         if late && !inputs.iter().any(|m| m.rd.as_ref().is_some_and(|c| c.accepted_late)) {
             inputs.iter_mut().for_each(|m| m.rd = None);
         }
-        let first = l.settings.ct_first.is_some_and(|(a, _)| a == p.start);
+        let first = l.settings.ct_irregular(p.start);
         let (r, lines) = compute(
             p.start,
             p.end,
@@ -1406,7 +1423,7 @@ async fn put_loss_transfer(
         (Some(d), Some(a), Some(b)) => {
             let (pa, pb) = (ct_period(a, d), ct_period(b, d));
             // The financial years end on the same day (Art. 38(1)(g)): the two periods end together.
-            if pb.start != d || pa.end != pb.end {
+            if !a.ct_started(pa.start) || !b.ct_started(pb.start) || pb.start != d || pa.end != pb.end {
                 e.add("period_start", "not_period_start");
             }
             Some((pa, pb))

@@ -104,12 +104,23 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
 ## How the CT pack computes the tax
 
 1. **Tax Period.**
-   - The financial year; a company's first period can be 6 to 18 months (CTP003).
+   - A company's first period can run for 6 to 18 calendar months (CTP003). No earlier CT period is
+     offered once that start is set. The AED 12m interest threshold is prorated by days / 365 outside
+     a full 12-month period (MD 126/2023 Art. 8). For example, 31 January–31 December 2025 is 335 days.
+   - A change of financial year requires an application to the FTA (CT Law Arts. 57–58, FTA Decision 5/2023
+     Art. 2). Enter the approved transition when changing a calendar with saved returns. It starts at the old
+     year boundary and ends in the new year-end month. Saved returns keep their original boundaries.
+     If an older installation already changed the calendar across a saved return, first restore the year
+     end matching all saved dates, then enter the approved change and its transition.
+     A filed December 2025 year followed by a June year end can have January–June 2026 as the transition
+     and July 2026–June 2027 as the next full year. These dates record an existing approval.
+     The FTA application must precede the period being shortened. A current period can be extended
+     up to 18 months, and the next period shortened to 6–12 months (Decision 5/2023 Art. 2(2)–(5)).
    - Periods starting before 1 June 2023 are not Tax Periods (Art. 69).
    - The return and payment are due nine months after the period ends (Art. 48). The app moves a
      weekend due date to the next business day; check UAE public holidays yourself.
 2. **Who is taxable.** Natural persons are taxable only when business turnover exceeds AED 1m in a
-   calendar year (Cabinet Decision 49/2023 via CTGTNP1). An Exempt Person owes nothing from its exemption's
+   January–December calendar year starting in 2024 or later (Cabinet Decision 49/2023, CTGRNP1 §3.3.2). An Exempt Person owes nothing from its exemption's
    effective date ([Exempt Persons](#exempt-persons)).
 3. **Basis.**
    - The accrual basis is the default.

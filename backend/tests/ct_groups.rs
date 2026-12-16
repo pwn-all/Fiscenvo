@@ -2490,6 +2490,21 @@ async fn a_return_marked_filed_during_the_removal_keeps_the_group() {
     assert!(groups.as_array().unwrap().iter().any(|x| x["id"] == gid.as_str()), "{groups}");
 }
 
+// These late-claim tests simulate the clock passing a deadline by moving the
+// period end in SQL. The saved return now has its own protected boundaries.
+async fn shorten_approved_rd_period(db: &sqlx::PgPool, company: &str) {
+    let count = sqlx::query(
+        "UPDATE filings SET period_end='2026-01-31', due_date='2026-11-02'
+         WHERE company_id=$1::uuid AND kind='ct' AND period_start='2026-01-01' AND status='approved'",
+    )
+    .bind(company)
+    .execute(db)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(count, 1);
+}
+
 /// A Corporate Tax return approved with an R&D claim before its due date and sent to the integrator after it is refused
 /// before the integrator has it, as marking it filed is (Cabinet Decision 215/2025 Art. 9(3)). The short first Tax
 /// Period is set in the database (the API keeps a first period to 6-18 months): January to June 2026, due 31 March 2027,
@@ -2532,6 +2547,7 @@ async fn an_integrator_is_not_sent_a_late_rd_claim() {
     )
     .await;
     first("2026-01-31").execute(&db).await.unwrap();
+    shorten_approved_rd_period(&db, &p).await;
     let (status, err) = ceo.call("POST", &format!("{ct}/submit"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("rd_claim_late")), "{err}");
     assert_eq!(ceo.ok("GET", &ct, None).await["status"], "approved");
@@ -2568,6 +2584,10 @@ async fn an_approved_claim_not_submitted_by_its_due_date_carries_nothing() {
     ceo.ok("POST", &format!("{ct}/approve"), None).await;
     first("2026-01-31").execute(&db).await.unwrap();
     let next = format!("{base}/filings/ct/2026-02-01");
+    // A changed company setting alone never reopens days in an approved return.
+    assert_eq!(ceo.ok("GET", &ct, None).await["period_end"], "2026-06-30");
+    assert_eq!(ceo.call("GET", &next, None).await.0, StatusCode::NOT_FOUND);
+    shorten_approved_rd_period(&db, &p).await;
     let brought = |f: &Value| f["ct"]["rd"]["brought_forward"].as_str().map(String::from);
     assert_eq!(brought(&ceo.ok("GET", &next, None).await).as_deref(), Some("0"));
     sqlx::query(
@@ -2707,6 +2727,25 @@ async fn a_tax_groups_dates_keep_its_filed_returns() {
     }
     let g = ceo.ok("PUT", &tg, Some(def("2024-01-01", Some("2025-12-31")))).await;
     assert_eq!(g["tax_group"]["filed"].as_array().map(Vec::len), Some(2));
+}
+
+#[tokio::test]
+async fn a_group_keeps_filed_boundaries_after_a_gap_in_the_old_calendar() {
+    let Some((mut ceo, db)) = owner("ctg-calendar").await else { return };
+    let (parent, _, _, report) = filed_group(&mut ceo, &[]).await;
+    ceo.ok("DELETE", &format!("{report}/filed?start=2024-01-01"), None).await;
+    let path = format!("{report}?start=2025-01-01");
+    let filed = ceo.ok("GET", &path, None).await;
+    // A previous installation changed the parent's calendar with no transition.
+    sqlx::query("UPDATE companies SET ct_year_end_month=6 WHERE id=$1")
+        .bind(parent.parse::<uuid::Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let after = ceo.ok("GET", &path, None).await;
+    assert_eq!(after["period"]["end"], "2025-12-31");
+    assert_eq!(after["result"], filed["result"]);
+    assert_eq!(ceo.call("GET", &format!("{report}?start=2025-07-01"), None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 /// An error of a group return found once the group has ended and its last return is filed has no later group return to

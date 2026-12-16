@@ -1747,3 +1747,133 @@ async fn new_return_cannot_claim_credit_without_foreign_net_income() {
     assert_eq!((status.as_u16(), error["fields"]["adjustments.foreign_tax_credit"].as_str()), (422, Some("invalid")));
     assert_eq!(b.ok("GET", &ct, None).await["ct"]["payable"], "18000.00");
 }
+
+#[tokio::test]
+async fn partial_months_do_not_make_a_whole_tax_year() {
+    let Some(mut b) = owner("ct-partial").await else { return };
+    let calendar = |start: &str| {
+        json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01",
+        "ct_year_end_month":12, "ct_first_period_start":start,"ct_first_period_end":"2025-12-31"})
+    };
+    let base = company(&mut b, "Falcon Holdings LLC", calendar("2025-01-31")).await;
+    let journals = format!("{base}/ledger/journals");
+    b.ok("POST", &journals, Some(journal("2025-03-15", "1010", "4000", "13500000"))).await;
+    b.ok("POST", &journals, Some(journal("2025-06-30", "7150", "1010", "11500000"))).await;
+    let f = b.ok("GET", &format!("{base}/filings/ct/2025-01-31"), None).await;
+    assert_eq!(f["ct"]["interest_cap"]["limit"], "11013698.63");
+    assert_eq!(f["ct"]["tax_due"], "190017.12");
+    let settings = format!("{base}/tax-settings");
+    for start in ["2025-07-02", "2025-07-31"] {
+        let (status, error) = b.call("PUT", &settings, Some(calendar(start))).await;
+        assert_eq!(
+            (status.as_u16(), error["fields"]["ct_first_period_end"].as_str()),
+            (422, Some("first_period_length"))
+        );
+    }
+    b.ok("PUT", &settings, Some(calendar("2025-07-01"))).await;
+}
+
+#[tokio::test]
+async fn changing_year_end_keeps_the_filed_year_and_requires_a_transition() {
+    let Some(mut b) = owner("ct-year-end").await else { return };
+    let mut calendar = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01", "ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar.clone()).await;
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2025-12-15", "1010", "4000", "1000000"))).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    file(&mut b, &ct, "2026-03-01").await;
+    let settings = format!("{base}/tax-settings");
+    calendar["ct_year_end_month"] = json!(6);
+    let (status, _) = b.call("PUT", &settings, Some(calendar.clone())).await;
+    assert_eq!(status.as_u16(), 422);
+    calendar["ct_transition_period_start"] = json!("2026-01-01");
+    calendar["ct_transition_period_end"] = json!("2026-06-30");
+    b.ok("PUT", &settings, Some(calendar.clone())).await;
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["period_end"], "2025-12-31");
+    assert_eq!(f["ct"]["tax_due"], "56250.00");
+    assert_eq!(b.call("GET", &format!("{base}/filings/ct/2025-07-01"), None).await.0.as_u16(), 404);
+    let f = b.ok("GET", &format!("{base}/filings/ct/2026-01-01"), None).await;
+    assert_eq!(f["period_end"], "2026-06-30");
+    assert_eq!(f["ct"]["tax_due"], "0.00");
+    assert_eq!(f["ct"]["first_period"], false);
+    assert_eq!(b.ok("GET", &format!("{base}/filings/ct/2026-07-01"), None).await["period_end"], "2027-06-30");
+    let empty = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01", "ct_year_end_month":12});
+    let copy = company(&mut b, "Restored Falcon LLC", empty).await;
+    common::backup_into(&mut b, &base, &copy, PW).await;
+    let restored = b.ok("GET", &format!("{copy}/tax-settings"), None).await;
+    assert_eq!(restored["ct_transitions"], json!([{"start":"2026-01-01","end":"2026-06-30"}]));
+    let saved = b.ok("GET", &format!("{copy}/filings/ct/2025-01-01"), None).await;
+    assert_eq!(saved["ct"]["tax_due"], "56250.00");
+    assert_eq!(b.ok("GET", &format!("{copy}/filings/ct/2026-01-01"), None).await["period_end"], "2026-06-30");
+}
+
+#[tokio::test]
+async fn a_displaced_filing_allows_reinstating_its_calendar() {
+    let Some(mut b) = owner("ct-restore-year").await else { return };
+    let mut calendar = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01", "ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar.clone()).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    file(&mut b, &ct, "2026-03-01").await;
+    // A previous installation overwrote the financial year without a transition.
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    sqlx::query("UPDATE companies SET ct_year_end_month=6 WHERE id=$1")
+        .bind(base.rsplit('/').next().unwrap().parse::<uuid::Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let settings = format!("{base}/tax-settings");
+    assert_eq!(b.ok("GET", &ct, None).await["period_end"], "2025-12-31");
+    assert_eq!(b.call("GET", &format!("{base}/filings/ct/2025-07-01"), None).await.0.as_u16(), 404);
+    calendar["ct_year_end_month"] = json!(9);
+    assert_eq!(b.call("PUT", &settings, Some(calendar.clone())).await.0.as_u16(), 422);
+    calendar["ct_year_end_month"] = json!(12);
+    b.ok("PUT", &settings, Some(calendar.clone())).await;
+    calendar["ct_year_end_month"] = json!(6);
+    calendar["ct_transition_period_start"] = json!("2026-01-01");
+    calendar["ct_transition_period_end"] = json!("2026-06-30");
+    b.ok("PUT", &settings, Some(calendar)).await;
+    assert_eq!(b.ok("GET", &ct, None).await["period_end"], "2025-12-31");
+    assert_eq!(b.ok("GET", &format!("{base}/filings/ct/2026-01-01"), None).await["period_end"], "2026-06-30");
+}
+
+#[tokio::test]
+async fn no_corporate_return_before_the_first_short_period() {
+    let Some(mut b) = owner("ct-short").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2026-01-01", "ct_year_end_month":12,
+        "ct_first_period_start":"2026-07-01","ct_first_period_end":"2026-12-31"});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    let forms = format!("{base}/filings");
+    for start in ["2025-01-01", "2026-01-01"] {
+        let path = format!("{forms}/ct/{start}");
+        assert_eq!(b.call("GET", &path, None).await.0.as_u16(), 404);
+        assert_eq!(b.call("PUT", &path, Some(json!({}))).await.0.as_u16(), 404);
+    }
+    assert_eq!(b.ok("GET", &format!("{forms}/ct/2026-07-01"), None).await["period_end"], "2026-12-31");
+    let all = b.ok("GET", &forms, None).await;
+    assert!(all["ct"].as_array().unwrap().iter().all(|p| p["period_start"].as_str().unwrap() >= "2026-07-01"));
+}
+
+#[tokio::test]
+async fn natural_person_uses_calendar_years_from_2024() {
+    let Some(mut b) = owner("ct-natural").await else { return };
+    let mut calendar = json!({"vat_period_months":3, "vat_first_period_start":"2024-01-01", "ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Trading", calendar.clone()).await;
+    let profile = format!("{base}/ct-profile");
+    let natural = json!({"entity":"natural_person","resident":true});
+    b.ok("PUT", &profile, Some(natural.clone())).await;
+    let settings = format!("{base}/tax-settings");
+    let mut bad = calendar.clone();
+    bad["ct_first_period_start"] = json!("2023-07-01");
+    bad["ct_first_period_end"] = json!("2024-12-31");
+    assert_eq!(b.call("PUT", &settings, Some(bad)).await.0.as_u16(), 422);
+    assert_eq!(b.call("GET", &format!("{base}/filings/ct/2023-01-01"), None).await.0.as_u16(), 404);
+    let journals = format!("{base}/ledger/journals");
+    b.ok("POST", &journals, Some(journal("2023-11-15", "1010", "4000", "400000"))).await;
+    b.ok("POST", &journals, Some(journal("2024-03-15", "1010", "4000", "600000"))).await;
+    let f = b.ok("PUT", &format!("{base}/filings/ct/2024-01-01"), Some(json!({"ct":{"turnover":"1200000"}}))).await;
+    assert_eq!(f["ct"]["tax_due"], "20250.00");
+    calendar["ct_year_end_month"] = json!(6);
+    assert_eq!(b.call("PUT", &settings, Some(calendar.clone())).await.0.as_u16(), 422);
+    let other = company(&mut b, "Falcon Services", calendar).await;
+    assert_eq!(b.call("PUT", &format!("{other}/ct-profile"), Some(natural)).await.0.as_u16(), 422);
+}

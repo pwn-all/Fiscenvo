@@ -93,6 +93,16 @@ pub async fn holidays(db: &PgPool, company: Uuid) -> AppResult<Holidays> {
     Ok(Holidays::of(days))
 }
 
+/// FTA Decision 5/2023 Art. 2. A change of financial year has a single approved
+/// short or extended period. Its first day also records the old year-end boundary.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CtTransition {
+    #[serde(with = "corporate_tax::iso_date")]
+    pub start: Date,
+    #[serde(with = "corporate_tax::iso_date")]
+    pub end: Date,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub vat_months: i32,
@@ -103,6 +113,7 @@ pub struct Settings {
     pub reminders: bool,
     /// First Corporate Tax period when it is not a regular 12-month year (6 to 18 months).
     pub ct_first: Option<(Date, Date)>,
+    pub ct_transitions: Vec<CtTransition>,
     /// Retailers in the Tax Refunds for Tourists Scheme report the refunds in box 2 (Cabinet Decision 41/2018).
     pub tourist_refunds: bool,
     /// `rc_policy`.
@@ -112,6 +123,14 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub(crate) fn ct_started(&self, day: Date) -> bool {
+        self.ct_first.is_none_or(|(first, _)| day >= first)
+    }
+
+    pub(crate) fn ct_irregular(&self, start: Date) -> bool {
+        self.ct_first.is_some_and(|(first, _)| first == start) || self.ct_transitions.iter().any(|t| t.start == start)
+    }
+
     pub(crate) fn registered(&self, d: Date) -> bool {
         (self.vat_first_end.is_none() || d >= self.vat_anchor) && self.vat_final.is_none_or(|x| d <= x)
     }
@@ -120,7 +139,7 @@ impl Settings {
 pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>> {
     let r = sqlx::query(
         "SELECT vat_period_months, vat_first_period_start, vat_first_period_end, vat_final_period_end, ct_year_end_month, reminders, ct_first_period_start, \
-         ct_first_period_end, tourist_refund_scheme, rc_declarations FROM companies WHERE id = $1",
+         ct_first_period_end, ct_transitions, tourist_refund_scheme, rc_declarations FROM companies WHERE id = $1",
     )
     .bind(company)
     .fetch_one(db)
@@ -138,6 +157,7 @@ pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>>
                 ct_year_end_month,
                 reminders: r.get("reminders"),
                 ct_first: first.0.zip(first.1),
+                ct_transitions: r.try_get::<sqlx::types::Json<Vec<CtTransition>>, _>("ct_transitions")?.0,
                 tourist_refunds: r.get("tourist_refund_scheme"),
                 rc_declarations: r.get("rc_declarations"),
                 holidays: holidays(db, company).await?,
@@ -179,17 +199,88 @@ pub fn vat_period(s: &Settings, d: Date) -> Period {
 /// Financial year containing `d` (or the company's first Tax Period, 6 to 18 months). Corporate Tax
 /// returns and payment are due 9 months after the period ends (CT Law Art. 48).
 pub fn ct_period(s: &Settings, d: Date) -> Period {
-    if let Some((start, end)) = s.ct_first.filter(|(a, b)| *a <= d && d <= *b) {
-        return Period { start, end, due: business_day(&s.holidays, last_of(month_index(end) + 9)) };
+    let (start, end) = ct_bounds(s.ct_year_end_month, s.ct_first, &s.ct_transitions, d);
+    ct_interval(s, start, end)
+}
+
+pub(crate) fn ct_interval(s: &Settings, start: Date, end: Date) -> Period {
+    Period { start, end, due: business_day(&s.holidays, last_of(month_index(end) + 9)) }
+}
+
+fn ct_bounds(year_end: i32, first: Option<(Date, Date)>, changes: &[CtTransition], day: Date) -> (Date, Date) {
+    if let Some(dates) = first.filter(|(a, b)| *a <= day && day <= *b) {
+        return dates;
     }
-    let x = month_index(d);
-    let end_index = x + (s.ct_year_end_month - 1 - x).rem_euclid(12);
+    let mut month = year_end;
+    if let Some(t) = changes.iter().find(|t| day <= t.end) {
+        if day >= t.start {
+            return (t.start, t.end);
+        }
+        month = (t.start.month() as i32 - 2).rem_euclid(12) + 1;
+    }
+    let x = month_index(day);
+    let end_index = x + (month - 1 - x).rem_euclid(12);
     let mut start = first_of(end_index - 11);
-    // A regular year never overlaps a long first period.
-    if let Some((_, first_end)) = s.ct_first.filter(|(_, b)| start <= *b && *b < d) {
-        start = first_end.next_day().expect("valid date");
+    if let Some((_, end)) = first.filter(|(_, b)| start <= *b && *b < day) {
+        start = end.next_day().expect("earlier than day");
     }
-    Period { start, end: last_of(end_index), due: business_day(&s.holidays, last_of(end_index + 9)) }
+    (start, last_of(end_index))
+}
+
+pub(crate) fn valid_ct_calendar(
+    mut year_end: i32,
+    first: Option<(Date, Date)>,
+    changes: &[CtTransition],
+    natural: bool,
+) -> bool {
+    if natural
+        && (year_end != 12 || !changes.is_empty() || first.is_some_and(|(a, b)| !corporate_tax::natural_period(a, b)))
+    {
+        return false;
+    }
+    let mut next = None;
+    for t in changes.iter().rev() {
+        if !(1900..2200).contains(&t.start.year())
+            || !(1900..2200).contains(&t.end.year())
+            || t.start.day() != 1
+            || t.end.month() as i32 != year_end
+            || t.end != last_of(month_index(t.end))
+            || next.is_some_and(|d| d <= t.end)
+            || !corporate_tax::period_length(t.start, t.end, 6, 18)
+        {
+            return false;
+        }
+        next = Some(t.start);
+        year_end = (t.start.month() as i32 - 2).rem_euclid(12) + 1;
+    }
+    first.is_none_or(|(a, b)| {
+        b.month() as i32 == year_end
+            && b == last_of(month_index(b))
+            && next.is_none_or(|d| d > b)
+            && corporate_tax::period_length(a, b, 6, 18)
+    })
+}
+
+/// Read under the company lock, including for a draft opened before the calendar changed.
+async fn calendar_in(
+    tx: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> AppResult<(i32, Option<(Date, Date)>, Vec<CtTransition>)> {
+    let row = sqlx::query("SELECT ct_year_end_month, ct_first_period_start, ct_first_period_end, ct_transitions FROM companies WHERE id=$1")
+        .bind(id).fetch_one(tx).await?;
+    Ok((
+        row.get::<Option<i32>, _>("ct_year_end_month").unwrap_or(12),
+        row.get::<Option<Date>, _>("ct_first_period_start").zip(row.get("ct_first_period_end")),
+        row.try_get::<sqlx::types::Json<Vec<CtTransition>>, _>("ct_transitions")?.0,
+    ))
+}
+
+pub(crate) async fn check_natural_calendar(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+    let (month, first, changes) = calendar_in(tx, ctx.id).await?;
+    if !valid_ct_calendar(month, first, &changes, true) {
+        return Err(AppError::field("entity", "natural_person_calendar"));
+    }
+    Ok(())
 }
 
 pub fn period_of(kind: &str, s: &Settings, d: Date) -> Period {
@@ -2363,7 +2454,11 @@ async fn ct_replay(
         let q = ct_period(s, prev_day);
         // Nothing before the first Tax Period is one: the regular year holding the day before a short first period
         // overlaps it.
-        if q.start < ct_start || s.ct_first.is_some_and(|(first, _)| q.start < first) {
+        if q.start < ct_start
+            || !s.ct_started(q.start)
+            || (profile.entity == corporate_tax::Entity::NaturalPerson
+                && !corporate_tax::natural_period(q.start, q.end))
+        {
             break;
         }
         cursor = q.start;
@@ -2385,7 +2480,7 @@ async fn ct_replay(
         let result: corporate_tax::Result = match snapshot {
             Some(r) => r,
             None => {
-                let first = s.ct_first.is_some_and(|(a, _)| a == q.start);
+                let first = s.ct_irregular(q.start);
                 // Its errors of earlier periods (return fields 9.5.1-9.5.4) and its transfer pricing adjustments, as its
                 // own return adds them.
                 let mut adj = past.data.adjustments.clone();
@@ -2499,7 +2594,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
             .await?;
 
-    let first = s.ct_first.is_some_and(|(a, _)| a == f.period.start);
+    let first = s.ct_irregular(f.period.start);
     // Errors of earlier Tax Periods raise this one's Taxable Income (return fields 9.5.1-9.5.4); each earlier period's
     // tax impact, from its filed result, decides whether a return may correct it (B096).
     let mut adjustments = f.data.adjustments.clone();
@@ -2740,7 +2835,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let mut figures = json!({
         "taxable_person": r.taxable_person,
         "entity": profile.entity,
-        "first_period": first,
+        "first_period": s.ct_first.is_some_and(|(start, _)| start == f.period.start),
         "basis": r.basis,
         "basis_requested": input.basis,
         "revenue": r.revenue,
@@ -3131,7 +3226,36 @@ async fn resolve(st: &AppState, ctx: &CompanyCtx, kind: &str, start: &str) -> Ap
             if kind == "vat" && !cal.registered(date) {
                 return Err(AppError::not_found());
             }
-            period_of(kind, &cal, date)
+            let period = period_of(kind, &cal, date);
+            if kind == "ct" {
+                // Older installations could move the calendar across a frozen period. Keep the
+                // original reachable and never offer another assessment covering the same days.
+                let saved: Option<(Date, Date)> = sqlx::query_as(
+                    "SELECT period_start, period_end FROM filings WHERE company_id=$1 AND kind='ct'
+                     AND status IN ('approved','submitted','filed') AND period_start <= $2 AND period_end >= $3
+                     ORDER BY (period_start = $4) DESC LIMIT 1",
+                )
+                .bind(ctx.id)
+                .bind(period.end)
+                .bind(period.start)
+                .bind(date)
+                .fetch_optional(&st.db)
+                .await?;
+                if let Some((start, end)) = saved {
+                    if start != date {
+                        return Err(AppError::not_found());
+                    }
+                    // Only filing freezes the due date. load() applies filed_due after resolution.
+                    return Ok(ct_interval(&cal, start, end));
+                }
+                if !cal.ct_started(period.start)
+                    || (corporate_tax::load_profile(st, ctx).await?.entity == corporate_tax::Entity::NaturalPerson
+                        && !corporate_tax::natural_period(period.start, period.end))
+                {
+                    return Err(AppError::not_found());
+                }
+            }
+            period
         }
         "excise" if excise::load_profile(st, ctx).await?.registered => {
             excise::period(date, &holidays(&st.db, ctx.id).await?)
@@ -3294,6 +3418,20 @@ async fn begin_for(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<sqlx::
 
 /// Writes `f` only over the version it was read at, and takes the new version as `f`'s (`render`'s `updated_at`).
 async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &mut Ctx) -> AppResult<()> {
+    if f.kind == "ct" && !matches!(f.status.as_str(), "submitted" | "filed") {
+        let (month, first, changes) = calendar_in(tx, ctx.id).await?;
+        let (start, end) = (f.period.start, f.period.end);
+        if first.is_some_and(|(a, _)| start < a)
+            || ct_bounds(month, first, &changes, start) != (start, end)
+            || (corporate_tax::profile_on(&mut *tx, ctx).await?.entity == corporate_tax::Entity::NaturalPerson
+                && !corporate_tax::natural_period(start, end))
+        {
+            return Err(AppError::conflict(
+                "filing_changed",
+                "The Corporate Tax calendar changed. Reload this return.",
+            ));
+        }
+    }
     let json = zeroize::Zeroizing::new(serde_json::to_vec(&f.data).expect("filing serialises"));
     let enc = crate::crypto::encrypt(&ctx.dek, filing_aad(ctx.id, &f.kind, f.period.start).as_bytes(), &json);
     if f.status == "filed" {
@@ -3636,6 +3774,9 @@ pub(crate) async fn group_tp(
     removed: impl Fn(Uuid) -> bool,
 ) -> AppResult<(Decimal, Decimal)> {
     let s = require_settings(st, ctx).await?;
+    if !s.ct_started(day) {
+        return Ok((Decimal::ZERO, Decimal::ZERO));
+    }
     let f = load(st, ctx, "ct", ct_period(&s, day)).await?;
     if f.data.tp_values.is_empty() {
         return Ok((Decimal::ZERO, Decimal::ZERO));
@@ -3660,6 +3801,9 @@ pub(crate) async fn ct_choices(
     day: Date,
 ) -> AppResult<(BTreeMap<String, Decimal>, corporate_tax::PeriodInputs)> {
     let s = require_settings(st, ctx).await?;
+    if !s.ct_started(day) {
+        return Ok(Default::default());
+    }
     let f = load(st, ctx, "ct", ct_period(&s, day)).await?;
     Ok((f.data.adjustments, f.data.ct))
 }
@@ -3892,6 +4036,7 @@ fn settings_json(s: Option<Settings>) -> Value {
             "ct_year_end_month": s.ct_year_end_month, "reminders": s.reminders,
             "ct_first_period_start": s.ct_first.map(|f| f.0.to_string()),
             "ct_first_period_end": s.ct_first.map(|f| f.1.to_string()),
+            "ct_transitions": s.ct_transitions,
             "tourist_refund_scheme": s.tourist_refunds, "rc_declarations": s.rc_declarations,
         }),
         None => {
@@ -3912,6 +4057,8 @@ struct SettingsIn {
     reminders: Option<bool>,
     ct_first_period_start: Option<String>,
     ct_first_period_end: Option<String>,
+    ct_transition_period_start: Option<String>,
+    ct_transition_period_end: Option<String>,
     /// Left out: unchanged.
     tourist_refund_scheme: Option<bool>,
     /// `refuse` or `warn` (`rc_policy`); left out: unchanged.
@@ -3955,6 +4102,7 @@ async fn put_settings(
             d
         }
     };
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     let old = settings(&st.db, ctx.id).await?;
     let vat_first_end = if req.vat_first_period_end.is_none() {
         old.as_ref().and_then(|o| o.vat_first_end)
@@ -3979,27 +4127,69 @@ async fn put_settings(
     }
     let first_start = date_of("ct_first_period_start", &req.ct_first_period_start, &mut e);
     let first_end = date_of("ct_first_period_end", &req.ct_first_period_end, &mut e);
-    let first = match (first_start, first_end) {
-        (Some(a), Some(b)) => {
-            let months = (b.year() - a.year()) * 12 + (b.month() as i32 - a.month() as i32) + 1;
-            if b.month() as i32 != req.ct_year_end_month || b.next_day().is_none_or(|n| n.day() != 1) {
-                e.add("ct_first_period_end", "not_year_end");
-            } else if !(6..=18).contains(&months) {
-                e.add("ct_first_period_end", "first_period_length");
+    let change_start = date_of("ct_transition_period_start", &req.ct_transition_period_start, &mut e);
+    let change_end = date_of("ct_transition_period_end", &req.ct_transition_period_end, &mut e);
+    for (a, b, field_a, field_b) in [
+        (first_start, first_end, "ct_first_period_start", "ct_first_period_end"),
+        (change_start, change_end, "ct_transition_period_start", "ct_transition_period_end"),
+    ] {
+        match (a, b) {
+            (Some(start), Some(end)) if !corporate_tax::period_length(start, end, 6, 18) => {
+                e.add(field_b, "first_period_length")
             }
-            Some((a, b))
+            (Some(_), None) => e.add(field_b, "required"),
+            (None, Some(_)) => e.add(field_a, "required"),
+            _ => {}
         }
-        (None, None) => None,
-        (None, Some(_)) => {
-            e.add("ct_first_period_start", "required");
-            None
-        }
-        (Some(_), None) => {
-            e.add("ct_first_period_end", "required");
-            None
-        }
-    };
+    }
     e.finish()?;
+    let first = if req.ct_first_period_start.is_none() && req.ct_first_period_end.is_none() {
+        old.as_ref().and_then(|o| o.ct_first)
+    } else {
+        first_start.zip(first_end)
+    };
+    let mut changes = old.as_ref().map(|o| o.ct_transitions.clone()).unwrap_or_default();
+    let saved: Vec<(Date, Date)> = sqlx::query_as(
+        "SELECT period_start,period_end FROM filings WHERE company_id=$1 AND kind='ct' ORDER BY period_start",
+    )
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let shifted = old.as_ref().is_some_and(|o| o.ct_year_end_month != req.ct_year_end_month);
+    if let Some((start, end)) = change_start.zip(change_end) {
+        if !shifted
+            || old.as_ref().is_none_or(|o| ct_period(o, start).start != start)
+            || saved.last().is_some_and(|(_, b)| start <= *b)
+        {
+            return Err(AppError::field("ct_transition_period_start", "not_period_start"));
+        }
+        changes.push(CtTransition { start, end });
+    } else if shifted
+        && (!saved.is_empty()
+            || !changes.is_empty()
+            || old.as_ref().is_some_and(|o| o.ct_first.is_some() && o.ct_first == first))
+        // Legacy settings may already have moved a saved return. Allow restoring the
+        // old calendar. Every saved boundary must still match the new settings below.
+        && !old.as_ref().is_some_and(|o| saved.iter().any(|&(a, b)| {
+            let p = ct_period(o, a);
+            (p.start, p.end) != (a, b)
+        }))
+    {
+        return Err(AppError::field("ct_transition_period_start", "required"));
+    }
+    let natural = corporate_tax::profile_on(&mut *tx, &ctx).await?.entity == corporate_tax::Entity::NaturalPerson;
+    if !valid_ct_calendar(req.ct_year_end_month, first, &changes, natural) {
+        if natural {
+            return Err(AppError::field("ct_year_end_month", "natural_person_calendar"));
+        }
+        let field = if change_end.is_some() { "ct_transition_period_end" } else { "ct_first_period_end" };
+        return Err(AppError::field(field, "not_year_end"));
+    }
+    if saved.iter().any(|&(a, b)| {
+        first.is_some_and(|(start, _)| a < start) || ct_bounds(req.ct_year_end_month, first, &changes, a) != (a, b)
+    }) {
+        return Err(AppError::field("ct_year_end_month", "ct_period_locked"));
+    }
     let tourist_refunds = req.tourist_refund_scheme.unwrap_or_else(|| old.as_ref().is_some_and(|s| s.tourist_refunds));
     let rc_declarations = match (req.rc_declarations, &old) {
         (Some(p), _) => p,
@@ -4014,6 +4204,7 @@ async fn put_settings(
         ct_year_end_month: req.ct_year_end_month,
         reminders: req.reminders.unwrap_or(true),
         ct_first: first,
+        ct_transitions: changes.clone(),
         tourist_refunds,
         rc_declarations: rc_declarations.clone(),
         holidays: Holidays::default(),
@@ -4046,12 +4237,11 @@ async fn put_settings(
         }
     }
     let before = old.map(|s| settings_json(Some(s)));
-    let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::record(&mut tx, &ctx, "tax_settings", ctx.id, before.as_ref(), &settings_json(Some(new))).await?;
     sqlx::query(
         "UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, reminders = $5, \
          ct_first_period_start = $6, ct_first_period_end = $7, tourist_refund_scheme = $8, rc_declarations = $9, \
-         vat_first_period_end = $10, vat_final_period_end = $11 \
+         vat_first_period_end = $10, vat_final_period_end = $11, ct_transitions = $12 \
          WHERE id = $1",
     )
     .bind(ctx.id)
@@ -4065,6 +4255,7 @@ async fn put_settings(
     .bind(&rc_declarations)
     .bind(vat_first_end)
     .bind(vat_final)
+    .bind(sqlx::types::Json(changes))
     .execute(&mut *tx)
     .await?;
     // Deferring input VAT until verified: the first day it was ever on stays, so what it deferred is released when off.
@@ -4576,7 +4767,7 @@ fn aup_period(profile: &corporate_tax::Profile, cal: &Settings, today: Date) -> 
     let distributor = profile.qualifying_free_zone && profile.qfzp_activities.iter().any(|a| a == "distribution");
     let p = ct_period(cal, ct_period(cal, today).start.previous_day()?);
     let from = Date::from_calendar_date(2026, Month::January, 1).expect("valid");
-    (distributor && p.start >= from && today <= p.due + Duration::days(30)).then_some(p)
+    (distributor && cal.ct_started(p.start) && p.start >= from && today <= p.due + Duration::days(30)).then_some(p)
 }
 
 /// One email to owners and admins for each registration notice and Exempt Person deadline, the first time it shows
@@ -4707,7 +4898,7 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
                           "registration": registration }));
     };
     let rows = sqlx::query(
-        "SELECT kind, period_start, status, due_date, reported_from, reported_until FROM filings WHERE company_id = $1",
+        "SELECT kind, period_start, period_end, status, due_date, reported_from, reported_until FROM filings WHERE company_id = $1",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
@@ -4726,6 +4917,14 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     let started: OffsetDateTime =
         sqlx::query_scalar("SELECT created_at FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
     let group = crate::vat_group::load(st, ctx).await?;
+    let natural = corporate_tax::load_profile(st, ctx).await?.entity == corporate_tax::Entity::NaturalPerson;
+    let frozen: Vec<Period> = rows
+        .iter()
+        .filter(|r| {
+            r.get::<&str, _>("kind") == "ct" && matches!(r.get::<&str, _>("status"), "approved" | "submitted" | "filed")
+        })
+        .map(|r| ct_interval(&s, r.get("period_start"), r.get("period_end")))
+        .collect();
     let list = |kind: &str, count: usize| {
         let mut out = Vec::new();
         let mut cursor = if kind == "vat" { s.vat_final.unwrap_or(today).min(today) } else { today };
@@ -4734,6 +4933,15 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
                 break;
             }
             let mut p = period_of(kind, &s, cursor);
+            if kind == "ct" {
+                if let Some(saved) =
+                    frozen.iter().filter(|x| x.start <= cursor && x.end >= p.start).max_by_key(|x| x.start)
+                {
+                    p = *saved;
+                } else if !s.ct_started(p.start) || (natural && !corporate_tax::natural_period(p.start, p.end)) {
+                    break;
+                }
+            }
             cursor = p.start - Duration::days(1);
             // Its periods in the group are the representative's; one it joined or left within has a return of its own
             // days (`own_days`).
@@ -4766,7 +4974,7 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         out
     };
     Ok(
-        json!({ "configured": true, "vat": list("vat", 5), "ct": list("ct", 2), "excise": excise_list, "notices": notices,
+        json!({ "configured": true, "vat": list("vat", 5), "ct": list("ct", 2 + s.ct_transitions.len()), "excise": excise_list, "notices": notices,
                "registration": registration }),
     )
 }
@@ -5093,7 +5301,7 @@ async fn update(
         let field = |name: &str| format!("ct_errors.{i}.{name}");
         match (v::parse_date(&x.period), &calendar) {
             (None, _) => e.add(field("period"), "invalid_date"),
-            (Some(d), Some(cal)) if d >= f.period.start || ct_period(cal, d).start != d => {
+            (Some(d), Some(cal)) if d >= f.period.start || !cal.ct_started(d) || ct_period(cal, d).start != d => {
                 e.add(field("period"), "out_of_range")
             }
             _ => {}
@@ -6374,6 +6582,9 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
                     break;
                 }
                 let p = of(kind, cursor);
+                if kind == "ct" && !s.ct_started(p.start) {
+                    break;
+                }
                 cursor = p.start - Duration::days(1);
                 if kind == "vat" && group_from.is_some_and(|d| d <= p.start) && group_until.is_none_or(|d| p.end <= d) {
                     continue;
@@ -6444,6 +6655,7 @@ mod tests {
             ct_year_end_month: ct_end,
             reminders: true,
             ct_first: None,
+            ct_transitions: vec![],
             tourist_refunds: false,
             rc_declarations: "refuse".into(),
             holidays: Holidays::default(),
