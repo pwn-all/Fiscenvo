@@ -1230,7 +1230,10 @@ key rotation.
   low_stock: number }             // items at or below a reorder point (ITEMS.md "Reorder points")
 ```
 
-Revenue and expenses are net of VAT. The `aging` buckets add up to `receivable`.
+Revenue and purchase costs are net of VAT and follow the supply or service period. Deposits become
+sales on the final invoice. A deemed supply contributes only VAT. Supplier advances, capitalised
+purchases and lease liability settlements are excluded from purchase costs. The `aging` buckets
+add up to `receivable`.
 
 `GET /api/companies/:cid/reports/cash-purchases?from=YYYY-MM-DD&to=YYYY-MM-DD&format=json|csv|xlsx|pdf` (Tax and
 Purchases areas) → the purchases dated (date of supply) in the range and how each was paid (TAX-FILING.md "Cash

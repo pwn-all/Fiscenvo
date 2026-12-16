@@ -1159,7 +1159,7 @@ fn deemed_postings(s: &Stored) -> Vec<Posting> {
 
 /// The day an issued document's entry is booked: its date of supply (`filings::tax_date`, the day its VAT return counts
 /// it) when issued since that rule (`booked_on_supply`), else its issue date; a credit note's is its issue date.
-fn booked_on(s: &Stored) -> Option<Date> {
+pub(crate) fn booked_on(s: &Stored) -> Option<Date> {
     let issue = v::parse_date(&s.doc.input.issue_date)?;
     Some(if s.doc.booked_on_supply { crate::filings::tax_date(s).unwrap_or(issue) } else { issue })
 }
@@ -1186,15 +1186,7 @@ fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>, values:
     // supply's full revenue. On the cash basis an advance is revenue when received, so nothing changes there.
     // In another currency the advance leaves 2400 at its deposit's rate (`advance_aed`; the line that clears it,
     // at what is left there): the revenue takes the difference.
-    let advance: Decimal = -s
-        .doc
-        .input
-        .lines
-        .iter()
-        .zip(&t.lines)
-        .filter(|(l, _)| l.deposit_id.is_some())
-        .map(|(l, lt)| advance_aed(l, lt))
-        .sum::<Decimal>();
+    let advance = s.doc.advance_deducted(&t);
     let accrual_revenue = if s.doc.input.deposit && !agent { acct::DEFERRED_REVENUE } else { revenue };
     // Lines selling a fixed asset: other income, which the disposal clears (`asset_postings`), never sales.
     let asset_net = s.doc.asset_net_aed(&t);
@@ -1249,10 +1241,7 @@ fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>, values:
                 None => doc.push(PostLine::credit(accrual_revenue, net)),
                 Some(schedule) => {
                     // Each account's and dimension's revenue over the same days, one entry a month.
-                    let parts: Vec<(Group, Schedule)> = apportion(net, &revenue_groups(s, &t))
-                        .into_iter()
-                        .map(|(key, x)| (key, revenue_schedule(s, booked, x).unwrap_or_default()))
-                        .collect();
+                    let parts = scheduled_sales(s, &t, booked, net);
                     let before: Decimal =
                         parts.iter().flat_map(|(_, p)| p).filter(|(d, _)| *d < booked).map(|x| x.1).sum();
                     doc.push(PostLine::credit(acct::ACCRUED_INCOME, before));
@@ -1390,6 +1379,22 @@ fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>, values:
 type Group = (String, Dims);
 /// Amounts by the day they are booked on.
 type Schedule = Vec<(Date, Decimal)>;
+
+fn scheduled_sales(s: &Stored, t: &crate::calc::Totals, booked: Date, net: Decimal) -> Vec<(Group, Schedule)> {
+    apportion(net, &revenue_groups(s, t))
+        .into_iter()
+        .map(|(key, x)| (key, revenue_schedule(s, booked, x).unwrap_or_default()))
+        .collect()
+}
+
+/// The dashboard follows the same dates and per-account rounding as accrual sales.
+pub(crate) fn earned_sales(s: &Stored, t: &crate::calc::Totals, booked: Date) -> Schedule {
+    let net = s.doc.revenue_aed();
+    if net.is_zero() || revenue_schedule(s, booked, net).is_none() {
+        return vec![(booked, net)];
+    }
+    scheduled_sales(s, t, booked, net).into_iter().flat_map(|(_, schedule)| schedule).collect()
+}
 
 /// The lines of a document that book revenue (no deposit deducted, asset sold or retention), by income account (sales
 /// unless the line names one, B116) and tracking dimensions (B115), each group weighted by its lines' net in AED.

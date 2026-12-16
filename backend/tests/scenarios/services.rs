@@ -628,3 +628,65 @@ async fn payment_clears_the_actual_opening_receivable() {
     let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
     assert_eq!((t.get("1100"), t.get("1010")), (Decimal::ZERO, dec("3.67")));
 }
+
+#[tokio::test]
+async fn dashboard_earns_deposits_on_supply_and_ignores_supplier_advances() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let (u, base) = (&mut co.owner, &co.base);
+    let this = today().to_string();
+    let prev = (today().replace_day(1).unwrap() - time::Duration::DAY).to_string();
+    let buyer = u
+        .post(
+            &format!("{base}/customers"),
+            json!({"kind":"business","name":"Logistics","legal_name":"Logistics LLC", "trn":TRN_LOGISTICS,
+        "address":{"street":"Khalifa St","city":"Dubai","emirate":"DXB","country":"AE"}}),
+        )
+        .await;
+    let order = u
+        .post(&format!("{base}/sales-orders"), invoice(&buyer, &prev, "AED", json!([line("Advice", "1", "650", "S")])))
+        .await;
+    let so = format!("{base}/sales-orders/{}", id(&order));
+    u.post(&format!("{so}/status"), json!({"status":"confirmed"})).await;
+    let dep = id(&u.post(&format!("{so}/deposit"), json!({"amount":"150"})).await);
+    let mut doc = u.get(&format!("{base}/invoices/{dep}")).await;
+    doc["issue_date"] = json!(prev);
+    doc["issue_date_reason"] = json!("Paper invoice during an outage");
+    u.put(&format!("{base}/invoices/{dep}"), doc).await;
+    issue_draft(u, base, &dep).await;
+    let before = report_sum(u, base, "customers", "revenue_aed").await;
+    let fin = id(&u.post(&format!("{so}/invoice"), json!({})).await);
+    issue_draft(u, base, &fin).await;
+    let mut gift = invoice(&buyer, &this, "AED", json!([line("Complimentary service", "1", "1000", "S")]));
+    gift["transaction_flags"] = json!("01000000");
+    issue(u, base, gift).await;
+    let mut advance = purchase(&this, "Advance", "supplier_advance", "5000", "0", "taxable");
+    advance["treatment"] = json!("out_of_scope");
+    let expenses = format!("{base}/expenses");
+    let a = id(&u.post(&expenses, advance).await);
+    let mut bill = purchase(&this, "Hosting", "software", "8000", "400", "taxable");
+    bill["due_date"] = json!(this);
+    let b = id(&u.post(&expenses, bill).await);
+    u.post(&format!("{expenses}/{b}/apply-credit"), json!({"credit_note_id":a})).await;
+    let dash = u.get(&format!("{base}/dashboard")).await;
+    assert_eq!(
+        (before, d(&dash["monthly"][10]["revenue"]), d(&dash["revenue_month"]), d(&dash["expenses_month"])),
+        (dec("0"), dec("0"), dec("650"), dec("8000"))
+    );
+    assert_eq!(d(&dash["vat_month"]), dec("75"));
+    assert_eq!(report_sum(u, base, "customers", "revenue_aed").await, dec("650"));
+    // Both service periods straddle the month boundary, so each month takes one day.
+    let first = today().replace_day(1).unwrap().to_string();
+    let mut service = invoice(&buyer, &this, "AED", json!([line("Support", "1", "120", "S")]));
+    service["period_start"] = json!(prev);
+    service["period_end"] = json!(first);
+    issue(u, base, service).await;
+    let mut cost = purchase(&this, "Cloud service", "software", "200", "10", "taxable");
+    cost["service_start"] = json!(prev);
+    cost["service_end"] = json!(first);
+    u.post(&expenses, cost).await;
+    let dash = u.get(&format!("{base}/dashboard")).await;
+    assert_eq!((d(&dash["revenue_month"]), d(&dash["expenses_month"])), (dec("710"), dec("8100")));
+    assert_eq!((d(&dash["monthly"][10]["revenue"]), d(&dash["monthly"][10]["expenses"])), (dec("60"), dec("100")));
+}

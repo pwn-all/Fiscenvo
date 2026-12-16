@@ -1127,14 +1127,26 @@ impl InvoiceDoc {
         self.input.lines.iter().zip(self.line_values_aed(t)).filter_map(|(l, value)| l.asset_id.map(|_| value)).sum()
     }
 
-    /// Our revenue in AED as the ledger books it in sales: `booked_aed`'s net without the lines selling a fixed asset,
-    /// which other income takes and the disposal clears (`ledger::document_postings`).
+    /// What a final invoice takes out of deferred revenue, at the advances' original rates.
+    pub(crate) fn advance_deducted(&self, t: &Totals) -> Decimal {
+        -self
+            .input
+            .lines
+            .iter()
+            .zip(&t.lines)
+            .filter(|(l, _)| l.deposit_id.is_some())
+            .map(|(l, lt)| crate::ledger::advance_aed(l, lt))
+            .sum::<Decimal>()
+    }
+
+    /// Accrual sales. An advance waits until the supply (IFRS 15.106) and disposal proceeds
+    /// go to other income. The document's own taxable value and output VAT stay unchanged.
     pub fn revenue_aed(&self) -> Decimal {
-        if self.input.agent() || self.deemed {
+        if self.input.agent() || self.deemed || self.input.deposit {
             return round2(Decimal::ZERO);
         }
         let t = self.totals();
-        self.booked_aed().0 - self.asset_net_aed(&t)
+        self.booked_values(&t).0 + self.advance_deducted(&t) - self.asset_net_aed(&t)
     }
 
     /// The write-offs and the payments that recover them, by date (a write-off before a payment of its day). A payment
@@ -1215,10 +1227,13 @@ impl InvoiceDoc {
     /// sale the VAT is on its margins and the rest of the price is revenue (Executive Regulation Art. 29); a deemed
     /// supply books its VAT only.
     pub fn booked_aed(&self) -> (Decimal, Decimal) {
+        self.booked_values(&self.totals())
+    }
+
+    fn booked_values(&self, t: &Totals) -> (Decimal, Decimal) {
         if self.input.agent() {
             return (round2(Decimal::ZERO), round2(Decimal::ZERO));
         }
-        let t = self.totals();
         let vat = t.tax_total_aed + t.margin_vat_aed;
         // A deemed supply is no sale of ours: only its VAT is booked.
         if self.deemed {
@@ -4192,34 +4207,54 @@ pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value>
         if s.imported.is_some() || s.doc.input.agent() {
             continue;
         }
-        let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
-        // The price of a margin-scheme sale includes the VAT on its margin; charges collected for others are not ours.
-        let revenue = sign(s) * (round2(t.tax_exclusive * fx) - t.margin_vat_aed - t.on_behalf_aed);
-        if date.year() == today.year() {
-            year += revenue;
-            if let Some(id) = s.doc.input.customer_id {
-                *by_customer.entry(id).or_default() += revenue;
-            }
-        }
+        let Some(date) = crate::ledger::booked_on(s) else { continue };
+        // A deemed supply still owes VAT (VAT Decree-Law Arts. 11, 37), as does an invoiced advance.
         if let Some(m) = monthly.get_mut(&month_key(date)) {
-            m.0 += revenue;
             m.1 += sign(s) * (t.tax_total_aed + t.margin_vat_aed);
+        }
+        for (day, earned) in crate::ledger::earned_sales(s, &t, date) {
+            let revenue = sign(s) * earned;
+            if day.year() == today.year() {
+                year += revenue;
+                if let Some(id) = s.doc.input.customer_id {
+                    *by_customer.entry(id).or_default() += revenue;
+                }
+            }
+            if let Some(m) = monthly.get_mut(&month_key(day)) {
+                m.0 += revenue;
+            }
         }
     }
     // Purchases (net of VAT, like revenue) over the same 12 months.
     let first = v::parse_date(&format!("{}-01", months[0])).expect("valid month");
-    let expenses = crate::expenses::load_range(st, ctx, Some(first), None).await?;
-    // A release from customs suspension adds no goods: they were counted when they arrived.
-    for e in expenses.iter().filter(|e| e.imported.is_none() && !e.data.customs_release) {
-        let Some(date) = v::parse_date(&e.data.date) else { continue };
-        if let Some(m) = monthly.get_mut(&month_key(date)) {
-            m.2 += e.data.totals().net_aed;
+    // Older prepayments can still be earning their cost. Supplier advances, assets and lease
+    // settlements post to the balance sheet. Customs releases add no further goods.
+    let expenses = crate::expenses::load_range(st, ctx, None, None).await?;
+    for e in &expenses {
+        let d = &e.data;
+        if e.imported.is_some()
+            || d.customs_release
+            || d.capitalize
+            || d.lease_id.is_some()
+            || d.category == "supplier_advance"
+        {
+            continue;
+        }
+        let Some(date) = d.tax_point() else { continue };
+        let net = d.totals().net_aed;
+        let costs =
+            d.service_period().map_or_else(|| vec![(date, net)], |(start, end)| crate::ledger::spread(net, start, end));
+        for (day, amount) in costs {
+            if let Some(m) = monthly.get_mut(&month_key(day)) {
+                m.2 += amount;
+            }
         }
     }
     let current = monthly[&month_key(today)];
     let recent: Vec<Value> = all.iter().take(5).map(|s| s.summary(s.customer_name(&customers), today)).collect();
     let recent_expenses: Vec<Value> = expenses
         .iter()
+        .filter(|e| v::parse_date(&e.data.date).is_some_and(|d| d >= first))
         .take(5)
         .map(|e| json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name, "category": e.data.category, "total": e.data.totals().total_aed }))
         .collect();
