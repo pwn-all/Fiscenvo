@@ -1221,7 +1221,10 @@ stateDiagram-v2
 
 ## Reminders
 
-Emails are sent at most once per stage. Nothing is sent for filed periods or for periods more than
+The server records each recipient accepted by SMTP. While a reminder stage is current, the next
+run retries only outstanding recipients. The stage counts as sent once all current recipients have
+been accepted. This also applies to FTA account, registration and e-invoicing reminders.
+Nothing is sent for filed periods or for periods more than
 60 days overdue. Once a VAT registration has ended (its final period may end mid-month), the final return is the last
 one reminded of, and the current return. Excise returns are reminded of once the company has worked on one here (the reminder job runs without
 the company key, and the excise registration is sealed with it; an excise return row is not).

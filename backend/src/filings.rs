@@ -4769,19 +4769,6 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             .or(n["period_end"].as_str())
             .and_then(v::parse_date)
             .unwrap_or(time::macros::date!(2000 - 01 - 01));
-        let fresh = sqlx::query(
-            "INSERT INTO reminder_log (company_id, kind, period_start, stage) VALUES ($1, 'registration', $2, $3) ON CONFLICT DO NOTHING",
-        )
-        .bind(ctx.id)
-        .bind(day)
-        .bind(key)
-        .execute(&st.db)
-        .await?
-        .rows_affected()
-            == 1;
-        if !fresh {
-            continue;
-        }
         let date = n["date"].as_str().unwrap_or_default();
         let (en, ar) = match code {
             "vat_registration_required" => (
@@ -4812,7 +4799,9 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         let link = format!("{}{}", st.cfg.public_url, n["href"].as_str().unwrap_or_default());
         let (subject, body) =
             mail::notice(&format!("{} / {}", en.split(':').next().unwrap_or(&en), "تنبيهات ضريبية"), &en, &ar, &link);
-        mail::send_later(st, crate::tax_account::admins(&st.db, ctx.id).await?, subject, body);
+        if !mail::send_tax_reminder(st, ctx.id, "registration", day, key, false, (subject, body)).await? {
+            continue;
+        }
         ctx.audit(&st.db, "tax.reminder_sent", json!({ "kind": "registration", "stage": code })).await;
         sent += 1;
     }
@@ -5334,13 +5323,7 @@ async fn update(
 }
 
 async fn recipients(db: &PgPool, company: Uuid) -> AppResult<Vec<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
-         WHERE m.company_id = $1 AND m.role IN ('owner', 'admin', 'accountant')",
-    )
-    .bind(company)
-    .fetch_all(db)
-    .await?)
+    Ok(mail::tax_recipients(db, company, true).await?.into_iter().map(|(_, addr)| addr).collect())
 }
 
 pub async fn request_review(
@@ -6614,24 +6597,12 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
                 if stage == "overdue" && (today - p.due).whole_days() > 60 {
                     continue; // stop nagging about long-overdue periods
                 }
-                let fresh = sqlx::query(
-                    "INSERT INTO reminder_log (company_id, kind, period_start, stage) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-                )
-                .bind(cid)
-                .bind(kind)
-                .bind(p.start)
-                .bind(&stage)
-                .execute(&st.db)
-                .await?
-                .rows_affected()
-                    == 1;
-                if !fresh {
-                    continue;
-                }
                 let link = format!("{}/c/{cid}/tax/{kind}/{}", st.cfg.public_url, p.start);
                 let (subject, body) =
                     mail::reminder(kind, &stage, &p.start.to_string(), &p.end.to_string(), &p.due.to_string(), &link);
-                mail::send_later(st, recipients(&st.db, cid).await?, subject, body);
+                if !mail::send_tax_reminder(st, cid, kind, p.start, &stage, true, (subject, body)).await? {
+                    continue;
+                }
                 crate::audit(
                     &st.db,
                     Some(cid),

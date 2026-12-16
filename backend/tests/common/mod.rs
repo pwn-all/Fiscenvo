@@ -288,6 +288,11 @@ pub fn unique_ts() -> i64 {
 pub type Inbox = Arc<Mutex<Vec<String>>>;
 
 pub async fn fake_smtp() -> (String, Arc<Mutex<Vec<String>>>) {
+    smtp_rejecting(None).await
+}
+
+/// Temporary SMTP refusal of one recipient, accepting the rest.
+pub async fn smtp_rejecting(refuse: Option<String>) -> (String, Inbox) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let inbox = Arc::new(Mutex::new(Vec::new()));
@@ -296,6 +301,7 @@ pub async fn fake_smtp() -> (String, Arc<Mutex<Vec<String>>>) {
         loop {
             let Ok((sock, _)) = listener.accept().await else { return };
             let store = store.clone();
+            let refuse = refuse.clone();
             tokio::spawn(async move {
                 let (r, mut w) = sock.into_split();
                 let mut lines = BufReader::new(r).lines();
@@ -316,6 +322,10 @@ pub async fn fake_smtp() -> (String, Arc<Mutex<Vec<String>>>) {
                     let cmd = line.to_ascii_uppercase();
                     let reply: &[u8] = if cmd.starts_with("EHLO") || cmd.starts_with("HELO") {
                         b"250 fake\r\n"
+                    } else if cmd.starts_with("RCPT TO")
+                        && refuse.as_ref().is_some_and(|s| cmd.contains(&s.to_ascii_uppercase()))
+                    {
+                        b"451 try later\r\n"
                     } else if cmd.starts_with("DATA") {
                         in_data = true;
                         b"354 go\r\n"

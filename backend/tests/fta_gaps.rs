@@ -4133,3 +4133,37 @@ async fn transitional_refund_disclosure_has_a_two_year_limit() {
     assert_eq!(refused.1["error"], "disclosure_time_barred");
     b.ok("POST", &format!("{path}/submit"), submit("2028-06-01")).await;
 }
+
+#[tokio::test]
+async fn a_tax_reminder_retries_only_the_recipients_smtp_refused() {
+    let Some((app1, mut b, base, run)) = setup(false).await else { return };
+    member(&app1, &mut b, &base, "admin", &run).await;
+    let today = fiscenvo::filings::today();
+    let buyer = json!({"kind":"individual","name":"Walk-in",
+        "address":{"street":"Marina Walk","city":"Dubai","emirate":"DXB","country":"AE"}});
+    let customer = id(&b.ok("POST", &format!("{base}/customers"), Some(buyer)).await);
+    let invoice = json!({"kind":"invoice","customer_id":customer,"issue_date":(today+time::Duration::days(10)).to_string(),
+        "currency":"AED","payment_means":"10","transaction_flags":"00000000",
+        "lines":[{"description":"Design work","item_type":"S","quantity":"1","unit_code":"C62",
+            "unit_price":"400000","tax_category":"O"}]});
+    b.ok("POST", &format!("{base}/invoices"), Some(invoice)).await;
+    let url = std::env::var("DATABASE_URL_TEST").unwrap();
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let admin = format!("admin-{run}@falcon.ae");
+    let owner = format!("owner-{run}@falcon.ae");
+    for reject in [true, false] {
+        let (smtp, inbox) = common::smtp_rejecting(reject.then(|| admin.clone())).await;
+        let mut cfg = test_config(url.clone());
+        cfg.smtp_url = Some(smtp);
+        b.app = app(AppState::new(db.clone(), cfg));
+        let res = b.ok("POST", &format!("{base}/automation/run"), None).await;
+        assert_eq!(res["tax"]["sent"], if reject { 0 } else { 1 });
+        let again = if reject { None } else { Some(b.ok("POST", &format!("{base}/automation/run"), None).await) };
+        if let Some(res) = again {
+            assert_eq!(res["tax"]["sent"], 0);
+        }
+        let count =
+            |who: &str| inbox.lock().unwrap().iter().filter(|m| m.contains(who) && m.contains("375,000")).count();
+        assert_eq!((count(&owner), count(&admin)), if reject { (1, 0) } else { (0, 1) });
+    }
+}

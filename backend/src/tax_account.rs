@@ -1256,22 +1256,20 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
             ));
         }
         for (kind, start, stage, (subject, body)) in due {
-            let fresh = sqlx::query(
-                "INSERT INTO reminder_log (company_id, kind, period_start, stage) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            let link = format!("{}/c/{cid}/tax?tab=account", st.cfg.public_url);
+            if !mail::send_tax_reminder(
+                st,
+                cid,
+                &kind,
+                start,
+                &stage,
+                false,
+                (subject, format!("{body}\n{link}{}", mail::FOOTER)),
             )
-            .bind(cid)
-            .bind(&kind)
-            .bind(start)
-            .bind(&stage)
-            .execute(&st.db)
             .await?
-            .rows_affected()
-                == 1;
-            if !fresh {
+            {
                 continue;
             }
-            let link = format!("{}/c/{cid}/tax?tab=account", st.cfg.public_url);
-            mail::send_later(st, admins(&st.db, cid).await?, subject, format!("{body}\n{link}{}", mail::FOOTER));
             crate::audit(
                 &st.db,
                 Some(cid),
@@ -1285,16 +1283,6 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         }
     }
     Ok(sent)
-}
-
-/// Owners and admins: the people who pay the FTA and record what it decided.
-pub async fn admins(db: &PgPool, company: Uuid) -> AppResult<Vec<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND m.role IN ('owner', 'admin')",
-    )
-    .bind(company)
-    .fetch_all(db)
-    .await?)
 }
 
 /// The state of a filed return for the tax calendar: `None` when the return is not in the account (filed before it

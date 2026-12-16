@@ -13,6 +13,8 @@ use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::Conten
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use crate::AppState;
+use crate::error::AppResult;
+use uuid::Uuid;
 
 enum Transport {
     Instance(AsyncSmtpTransport<Tokio1Executor>),
@@ -148,6 +150,95 @@ impl Mailer {
         .map_err(|e| e.to_string())?;
         self.deliver(message).await
     }
+}
+
+/// Owners and admins handle FTA payments, registration and e-invoicing. Accountants
+/// also get filing reminders and requests to review a return.
+pub(crate) async fn tax_recipients(
+    db: &sqlx::PgPool,
+    company: Uuid,
+    accountants: bool,
+) -> AppResult<Vec<(Uuid, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT u.id, u.email FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 AND (m.role IN ('owner','admin') OR ($2 AND m.role='accountant'))",
+    )
+    .bind(company)
+    .bind(accountants)
+    .fetch_all(db)
+    .await?)
+}
+
+/// True only on completion of a stage. Record each SMTP acceptance immediately,
+/// so a retry after a transient failure only goes to members still waiting. Never
+/// hold a transaction open across SMTP or store addresses in the reminder log.
+pub(crate) async fn send_tax_reminder(
+    st: &AppState,
+    company: Uuid,
+    kind: &str,
+    start: time::Date,
+    stage: &str,
+    accountants: bool,
+    (subject, body): (String, String),
+) -> AppResult<bool> {
+    let Some(mailer) = &st.mailer else { return Ok(false) };
+    let key = format!("tax-reminder:{company}:{kind}:{start}:{stage}");
+    let deliver = async {
+        let delivered: Option<Vec<Uuid>> = sqlx::query_scalar(
+            "INSERT INTO reminder_log (company_id,kind,period_start,stage,sent_at) VALUES ($1,$2,$3,$4,NULL) \
+             ON CONFLICT (company_id,kind,period_start,stage) DO UPDATE SET sent_at=NULL \
+             WHERE reminder_log.sent_at IS NULL RETURNING delivered_to",
+        )
+        .bind(company)
+        .bind(kind)
+        .bind(start)
+        .bind(stage)
+        .fetch_optional(&st.db)
+        .await?;
+        let Some(delivered) = delivered else { return Ok(false) };
+        let recipients = tax_recipients(&st.db, company, accountants).await?;
+        let mut complete = !recipients.is_empty();
+        for (user, address) in recipients {
+            if delivered.contains(&user) {
+                continue;
+            }
+            if mailer.send(&address, &subject, body.clone()).await.is_err() {
+                tracing::warn!(%company, %user, "SMTP declined a tax reminder, will retry");
+                complete = false;
+                continue;
+            }
+            sqlx::query(
+                "UPDATE reminder_log SET delivered_to=array_append(delivered_to,$5) \
+                         WHERE company_id=$1 AND kind=$2 AND period_start=$3 AND stage=$4",
+            )
+            .bind(company)
+            .bind(kind)
+            .bind(start)
+            .bind(stage)
+            .bind(user)
+            .execute(&st.db)
+            .await?;
+        }
+        if complete {
+            sqlx::query(
+                "UPDATE reminder_log SET sent_at=now(), delivered_to='{}' \
+                         WHERE company_id=$1 AND kind=$2 AND period_start=$3 AND stage=$4",
+            )
+            .bind(company)
+            .bind(kind)
+            .bind(start)
+            .bind(stage)
+            .execute(&st.db)
+            .await?;
+        }
+        Ok(complete)
+    };
+    // Finish within the ten-minute lease, even with many slow destinations.
+    crate::with_lease(&st.db, &key, async {
+        tokio::time::timeout(std::time::Duration::from_secs(8 * 60), deliver).await.unwrap_or(Ok(false))
+    })
+    .await?
+    .unwrap_or(Ok(false))
 }
 
 /// Sends system mail in the background through the instance server; failures are logged, never

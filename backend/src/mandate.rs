@@ -980,23 +980,11 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let mut sent = 0;
     for (code, due) in deadlines(&p, &s, today) {
         let Some(stage) = stage(due, today) else { continue };
-        let fresh = sqlx::query(
-            "INSERT INTO reminder_log (company_id, kind, period_start, stage) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-        )
-        .bind(ctx.id)
-        .bind(code)
-        .bind(due)
-        .bind(stage)
-        .execute(&st.db)
-        .await?
-        .rows_affected()
-            == 1;
-        if !fresh {
-            continue;
-        }
         let link = format!("{}/c/{}/settings?tab=einvoicing", st.cfg.public_url, ctx.id);
         let (subject, body) = crate::mail::einvoicing_deadline(code, &due.to_string(), &link);
-        crate::mail::send_later(st, crate::tax_account::admins(&st.db, ctx.id).await?, subject, body);
+        if !crate::mail::send_tax_reminder(st, ctx.id, code, due, stage, false, (subject, body)).await? {
+            continue;
+        }
         ctx.audit(&st.db, "einvoicing.reminder_sent", json!({ "kind": code, "date": due.to_string(), "stage": stage }))
             .await;
         sent += 1;
