@@ -1861,6 +1861,10 @@ async fn bills_stay_open_until_paid() {
     assert_eq!(bal(&mut ceo, "1450").await, Decimal::ZERO);
     let a = ceo.ok("GET", &format!("{exp}/{advance}"), None).await;
     assert_eq!(a["open_balance"].as_str(), Some("0.00"), "the advance is used up");
+    // Only the original advance proves a payment. Its application creates no second voucher.
+    let pv = ceo.ok("GET", &format!("{exp}/{advance}/voucher?format=json"), None).await;
+    assert_eq!(dec(&pv["amount"]), dec(&json!("5000")));
+    assert_eq!(ceo.call("GET", &format!("{exp}/{order}/voucher?format=json"), None).await.0, StatusCode::CONFLICT);
     // An advance is not a purchase: no VAT, no cost.
     let (status, err) =
         ceo.call("POST", &exp, Some(bill("ADV-X", -1, "100", "5", json!({ "category": "supplier_advance" })))).await;

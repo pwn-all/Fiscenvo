@@ -121,7 +121,10 @@ posts nothing.
 
 - **Which.** An invoice's payment gives an RV, a credit note's refund a PV (`GET /invoices/:id/payments/:pid/voucher`);
   a bill's payment (`?payment_id`, default its latest) or a purchase paid when bought gives a PV, a supplier's refund on
-  its credit note an RV (`GET /expenses/:id/voucher`). Applied credit is no voucher (no money moves).
+  its credit note an RV (`GET /expenses/:id/voucher`). The default selects the latest positive bank transfer,
+  cash, cheque or card payment. Applying a credit or advance, withholding or releasing retention and clearing
+  a bill through borrowing do not issue vouchers. Print the original advance payment once. Employee outlays
+  and fees withheld by a marketplace have no direct supplier payment voucher.
 - **One receipt for one payment.** A bank line matched to several invoices, or one cheque settling several, is one
   voucher listing them all, its number on each payment (a cheque presented again after a bounce pays anew: another
   receipt).

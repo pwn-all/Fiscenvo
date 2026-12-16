@@ -1062,6 +1062,11 @@ async fn retention_on_release_is_invoiced_with_its_vat_and_bills_hold_retention_
     let e = b.ok("POST", &format!("{base}/expenses"), Some(bill)).await["id"].as_str().unwrap().to_string();
     let held = b.ok("POST", &format!("{base}/expenses/{e}/retention"), Some(json!({ "percent": "10" }))).await;
     assert_eq!(dec(&held["open_balance"]), d("47500"));
+    let voucher = format!("{base}/expenses/{e}/voucher?format=json");
+    for url in [voucher.clone(), format!("{voucher}&payment_id={}", held["payments"][0]["id"].as_str().unwrap())] {
+        let (status, err) = b.call("GET", &url, None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_paid")));
+    }
     let tb = trial(&mut b, &base).await;
     assert_eq!((account(&tb, "2000"), account(&tb, "2010")), (d("-47500"), d("-5000")));
     let (status, _) =
