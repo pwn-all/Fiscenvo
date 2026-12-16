@@ -1014,6 +1014,10 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
 ### 4.9 Online store orders (Shopify, WooCommerce)
 
 Sales channel plugins turn paid orders into draft invoices once each and refunds into draft credit notes.
+If a sync stops after creating a draft, run it again with the same installation. Fiscenvo recognizes
+the order and refund IDs. Any outstanding review task is retried, even when the store has moved on
+to a new page of orders. Keep the installation and its order history when updating the package.
+
 WooCommerce: install the package, name your store's site in the permission dialog, then enter the store URL, a
 read-only REST API key and the customer to bill in the plugin's settings
 ([woocommerce.md](../plugins/woocommerce.md)).

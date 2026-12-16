@@ -57,6 +57,8 @@ before the next. Each request asks for orders modified since the last one it han
 (`modified_after`, `orderby=modified`, oldest first), starting one second earlier because WooCommerce's
 filter is exclusive and a bulk action gives many orders the same second; orders already handled are
 skipped. A refund changes its order's modified date, so refunds of booked orders are seen when they happen.
+After an interruption the host recognizes existing drafts by the order and refund IDs.
+The plugin retries outstanding review tasks on the next sync.
 The plugin asks only for the fields it books (`_fields`): no buyer names, emails, phones or addresses
 besides the delivery country.
 

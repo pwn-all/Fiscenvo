@@ -68,6 +68,8 @@ page of results. Runs never overlap: Fiscenvo runs one at a time per install (th
 running" during a background run, which waits its turn), and the plugin still re-reads its map before
 each change. The next search starts at the `lastUpdatedBefore` Amazon returned (or the latest update
 seen), so nothing falls between two runs.
+After an interruption the host recognizes existing drafts by the order and cancellation IDs.
+The plugin retries outstanding review tasks on the next sync.
 
 **Rate limits.** `searchOrders` allows a burst of 20 requests and then about one every three minutes. A
 run reads at most 5 pages of 100 orders; an answer `429` ends the run and the next one continues from the

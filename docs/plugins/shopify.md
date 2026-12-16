@@ -135,8 +135,8 @@ refunds of booked orders are seen when they happen.
 - The plugin remembers 1,000 orders. Older ones are forgotten and their later refunds are not followed
   up; it never books a forgotten order again.
 - Up to 60 changes (drafts, issues, credit notes, tasks) per run; the rest follows in the next run.
-- A run stopped between making a credit note and saving its storage makes it again on the next run (a
-  duplicate draft to delete), as for the other steps.
+- After an interruption the host recognizes existing drafts by the order and refund IDs.
+  The plugin retries outstanding review tasks on the next sync.
 - Duties and Shopify Markets' cross-border fields are not handled.
 - Not checked against a live shop: there are no Shopify credentials in this project's tests; the request,
   the parsing and the signature check are tested against the documented shapes.

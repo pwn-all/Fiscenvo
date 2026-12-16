@@ -847,7 +847,7 @@ async fn deal_document(
             json!({ "kind": "quote", "id": q.id })
         }
         "invoice" => {
-            let (inv, _, tx) = invoices::insert_draft_tx(&st, &ctx, input, false).await?;
+            let (inv, _, tx) = invoices::insert_draft_tx(&st, &ctx, input, false, None).await?;
             link_document(tx, &ctx, &deal, &req.kind, inv.id).await?;
             invoices::draft_inserted(&st, &ctx, &inv).await;
             json!({ "kind": "invoice", "id": inv.id })
@@ -1054,13 +1054,22 @@ async fn check_task(st: &AppState, ctx: &CompanyCtx, req: &TaskIn) -> AppResult<
 }
 
 pub async fn insert_task(st: &AppState, ctx: &CompanyCtx, req: TaskIn) -> AppResult<Value> {
+    insert_task_with_creation(st, ctx, req, None).await
+}
+
+async fn insert_task_with_creation(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    req: TaskIn,
+    creation: Option<&str>,
+) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     let (data, (due_date, due_at), assignee) = check_task(st, ctx, &req).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
-        "INSERT INTO crm_tasks (id, company_id, assignee_id, due_date, due_at, done, data) \
-         VALUES ($1, $2, $3, $4, $5, false, $6)",
+        "INSERT INTO crm_tasks (id, company_id, assignee_id, due_date, due_at, done, data, plugin_creation) \
+         VALUES ($1, $2, $3, $4, $5, false, $6, $7)",
     )
     .bind(id)
     .bind(ctx.id)
@@ -1068,6 +1077,7 @@ pub async fn insert_task(st: &AppState, ctx: &CompanyCtx, req: TaskIn) -> AppRes
     .bind(due_date)
     .bind(due_at)
     .bind(seal_doc(&ctx.dek, "crm_tasks", id, &data))
+    .bind(creation)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1591,7 +1601,13 @@ async fn find_deal(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Uuid
     }
 }
 
-pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+pub(crate) async fn call(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    input: &Value,
+    creation: Option<&str>,
+) -> ToolResult {
     if !TOOLS.iter().any(|t| t.name == name) {
         return None;
     }
@@ -1688,7 +1704,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     None => s("due_at"),
                 };
                 let req = TaskIn { title: s("title").unwrap_or_default(), notes: s("notes"), due_date: s("due_date"), due_at, assignee_id, customer_id, deal_id, done: None };
-                let t = insert_task(st, ctx, req).await?;
+                let t = insert_task_with_creation(st, ctx, req, creation).await?;
                 Ok((json!({ "created": t }), card(format!("Task: {}", t["title"].as_str().unwrap_or_default()), format!("/c/{}/crm?tab=tasks", ctx.id))))
             }
             "list_my_tasks" => {

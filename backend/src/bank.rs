@@ -4866,7 +4866,7 @@ async fn issue_for_line(
         saved
     } else {
         // Persist the association before numbering. A retry after interruption resumes this draft or its issued sale.
-        let (draft, _, mut tx) = invoices::insert_draft_tx(st, ctx, input, false).await?;
+        let (draft, _, mut tx) = invoices::insert_draft_tx(st, ctx, input, false, None).await?;
         t.data.created_invoice = Some(draft.id);
         save_line(&mut tx, ctx, &mut t, "unmatched").await?;
         tx.commit().await?;

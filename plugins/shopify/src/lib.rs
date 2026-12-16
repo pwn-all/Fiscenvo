@@ -292,6 +292,7 @@ fn run(book: &mut Book, t: &mut Tally) -> Result<(), String> {
         .and_then(|s| shop_host(&s))
         .ok_or("Set the shop domain (your-store.myshopify.com) in this plugin's settings")?;
     let customer = fiscenvo_sales::customer_id(&mut Live, &cfg.customer)?;
+    book.resume_reviews(&mut Live, &customer, t)?;
     let token = token(&shop)?;
     let since = match book.cursor.as_str() {
         Some(c) => c.to_string(),

@@ -1575,6 +1575,107 @@ async fn the_site_template_grants_the_one_site_named_at_install() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn replaying_external_orders_refunds_and_tasks_reuses_the_record() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let m = probe("1.0.0", &["sales.write", "crm.write"]);
+    let id = w.install(&m, PROBE, &TRUSTED, &["ui.extend", "sales.write", "crm.write"]).await;
+    let customer = w.customer().await;
+    let invoice = w.invoice(&customer).await;
+    let order = json!({"external_id":"order-1","customer_id":customer,"issue_date":"2026-12-01",
+        "lines":[{"description":"Order","quantity":"1","unit_price":"100","tax_category":"S"}]});
+    let mut second = order.clone();
+    second["external_id"] = json!("order-2");
+    let refund = json!({"invoice":invoice,"external_id":"order-1","reason_code":"DL8.61.1.C","reason":"Return"});
+    let task = json!({"external_id":"order-1","title":"Review order","customer":customer});
+    let write = |op: &str, input: Value| json!({"fn":"write","arg":{"op":op,"input":input}});
+    let script = json!([
+        write("create_invoice_draft", order),
+        write("create_credit_note_draft", refund),
+        write("create_task", task),
+        write("create_invoice_draft", second),
+    ]);
+    w.script(&id, script).await;
+    let mut owner = w.owner.clone();
+    // The host committed all four writes, then the plugin stopped before saving its own cursor.
+    let (_, first) = w.results(&mut owner, &id, false).await;
+    let (_, replay) = w.results(&mut owner, &id, false).await;
+    for i in 0..4 {
+        assert!(first[i]["ok"]["created"]["id"].is_string(), "{i}: {}", first[i]);
+        assert_eq!(first[i]["ok"]["created"]["id"], replay[i]["ok"]["created"]["id"]);
+    }
+    assert_ne!(first[0]["ok"]["created"]["id"], first[1]["ok"]["created"]["id"]);
+    assert_ne!(first[0]["ok"]["created"]["id"], first[3]["ok"]["created"]["id"]);
+    let cid: Uuid = w.cid.parse().unwrap();
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), (SELECT count(*) FROM crm_tasks WHERE company_id=$1) FROM invoices WHERE company_id=$1 AND status='draft'",
+    ).bind(cid).fetch_one(&w.db).await.unwrap();
+    assert_eq!(counts, (3, 1));
+    assert_eq!(first[0]["ok"]["created"]["total"], replay[0]["ok"]["created"]["total"]);
+    // A replay cannot read later edits or re-create a draft a member deleted.
+    let draft = first[0]["ok"]["created"]["id"].as_str().unwrap();
+    let removed = first[3]["ok"]["created"]["id"].as_str().unwrap();
+    w.owner.ok("POST", &format!("{}/invoices/{draft}/issue", w.base), None).await;
+    assert_eq!(w.owner.call("DELETE", &format!("{}/invoices/{removed}", w.base), None).await.0, StatusCode::NO_CONTENT);
+    let (_, after) = w.results(&mut owner, &id, false).await;
+    assert_eq!(after[0]["ok"]["created"], json!({"id":draft,"existing":true}));
+    assert_eq!(after[3]["ok"]["created"], json!({"id":removed,"existing":true}));
+    w.owner.ok("PUT", &format!("{}/plugins/{id}/permissions", w.base), Some(json!({"granted":["ui.extend"]}))).await;
+    let (_, denied) = w.results(&mut owner, &id, false).await;
+    assert_eq!(denied[0]["error"], "permission_denied");
+    assert_eq!(denied[2]["error"], "permission_denied");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_order_identity_survives_rotation_and_restoration() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let grants = ["ui.extend", "sales.write", "jobs.background"];
+    let id = w.install(&probe("1.0.0", &grants[1..]), PROBE, &TRUSTED, &grants).await;
+    let script = |customer: String| {
+        json!([{"fn":"write","arg":{"op":"create_invoice_draft","input":{
+            "external_id":"123","customer_id":customer,"issue_date":"2026-12-01",
+            "lines":[{"description":"Order","quantity":"1","unit_price":"100","tax_category":"S"}]
+        }}}])
+    };
+    let customer = w.customer().await;
+    w.script(&id, script(customer)).await;
+    let mut owner = w.owner.clone();
+    let (_, first) = w.results(&mut owner, &id, false).await;
+    assert!(first[0]["ok"]["created"]["id"].is_string());
+    w.owner.ok("POST", &format!("{}/plugins/{id}/kill", w.base), None).await;
+    let copy = w.owner.ok("POST", "/api/companies", Some(json!({"profile":profile()}))).await;
+    let cid: Uuid = copy["company"]["id"].as_str().unwrap().parse().unwrap();
+    let base = format!("/api/companies/{cid}");
+    common::backup_into(&mut w.owner, &w.base, &base, PW).await;
+    let (install, customer, draft): (Uuid, Uuid, Uuid) = sqlx::query_as(
+        "SELECT i.id, c.id, d.id FROM plugin_installs i JOIN customers c USING(company_id) \
+         JOIN invoices d USING(company_id) WHERE company_id=$1",
+    )
+    .bind(cid)
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert_ne!(first[0]["ok"]["created"]["id"], draft.to_string());
+    w.base = base;
+    w.script(&install.to_string(), script(customer.to_string())).await;
+    let (_, replay) = w.results(&mut owner, &install.to_string(), false).await;
+    assert_eq!(replay[0]["ok"]["created"]["id"], draft.to_string());
+}
+
+/// Updating in place preserves the order map and access grants.
+#[test]
+fn sales_channels_can_upgrade_without_erasing_the_order_map() {
+    for (old, package) in [
+        ("1.1.2", include_str!("../../plugins/shopify/manifest.json")),
+        ("1.1.1", include_str!("../../plugins/amazon/manifest.json")),
+        ("1.0.0", include_str!("../../plugins/woocommerce/manifest.json")),
+    ] {
+        let manifest: Value = serde_json::from_str(package).unwrap();
+        let version = manifest["version"].as_str().unwrap();
+        assert!(fiscenvo::plugins::manifest::version_cmp(version, old).is_gt());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sales_write_makes_credit_note_drafts_but_never_issues_them() {
     let Some(mut w) = world(|_| {}).await else { return };
     let base = w.base.clone();

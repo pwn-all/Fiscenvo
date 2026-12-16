@@ -321,6 +321,7 @@ fn run(book: &mut Book, t: &mut Tally) -> Result<(), String> {
         return Err("Set the REST API consumer key and consumer secret in this plugin's settings".into());
     };
     let customer = fiscenvo_sales::customer_id(&mut Live, &cfg.customer)?;
+    book.resume_reviews(&mut Live, &customer, t)?;
     let auth = format!("Basic {}", B64.encode(format!("{key}:{pass}")));
     let headers = [("authorization", auth.as_str()), ("accept", "application/json"), ("user-agent", USER_AGENT)];
     let mut get = |url: &str| {

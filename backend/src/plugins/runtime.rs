@@ -469,13 +469,24 @@ async fn storage(h: &Host, key: &str, value: Option<Value>) -> AppResult<Value> 
             .await?;
     let mut map: Map<String, Value> =
         enc.map(|d| open_doc(&h.ctx.dek, aad, h.install, &d)).transpose()?.unwrap_or_default();
+    // The empty key is reserved for the host. Plugin calls require a nonempty key.
+    // Keep the first installation salt under the row lock even if two callers initialize it.
+    if key.is_empty()
+        && let Some(salt) = map.get(key)
+    {
+        return Ok(salt.clone());
+    }
     if value.is_null() {
         map.remove(key);
     } else {
         map.insert(key.to_string(), value);
     }
+    let salt = map.remove("");
     if serde_json::to_vec(&map).map(|v| v.len()).unwrap_or(usize::MAX) > STORAGE_MAX {
         return Err(AppError::conflict("storage_full", "The plugin's storage is full (256 KiB)"));
+    }
+    if let Some(salt) = salt {
+        map.insert(String::new(), salt);
     }
     sqlx::query("UPDATE plugin_installs SET storage_enc = $2 WHERE id = $1")
         .bind(h.install)
@@ -483,7 +494,7 @@ async fn storage(h: &Host, key: &str, value: Option<Value>) -> AppResult<Value> 
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Value::Null)
+    Ok(if key.is_empty() { map.remove("").unwrap_or_default() } else { Value::Null })
 }
 
 #[derive(Deserialize, Default)]
@@ -646,8 +657,61 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
             }
         }
     }
-    let (value, _) = registry::call(&h.st, ctx, name, &input).await?;
+    // Resolve only after checking the current grant and the invoking member's access.
+    let creation = if matches!(name, "create_invoice_draft" | "create_credit_note_draft" | "create_task")
+        && input.get("external_id").is_some()
+    {
+        let external = text(&input, "external_id", 512)?;
+        // A private salt in sealed storage survives key rotation and the id remapping of a restore.
+        let mut salt = storage(h, "", None).await?;
+        if salt.is_null() {
+            salt = storage(h, "", Some(json!(crate::crypto::hex(&crate::crypto::random_bytes::<16>())))).await?;
+        }
+        let bytes = json!([salt, name, external]).to_string();
+        let digest = crate::crypto::hex(&crate::crypto::sha256(bytes.as_bytes()));
+        if let Some(created) = previous_creation(h, name, &digest).await? {
+            return Ok(json!({ "created": created }));
+        }
+        Some(digest)
+    } else {
+        None
+    };
+    let (value, _) = registry::call_with_creation(&h.st, ctx, name, &input, creation.as_deref()).await?;
     Ok(value)
+}
+
+/// Return just the identifiers and invoice summary needed to resume a sync. A trashed draft
+/// still reserves its identity, so a replay cannot undo a member's deletion.
+async fn previous_creation(h: &Host, name: &str, digest: &str) -> AppResult<Option<Value>> {
+    if name == "create_task" {
+        let task: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM crm_tasks WHERE company_id=$1 AND plugin_creation=$2")
+                .bind(h.ctx.id)
+                .bind(digest)
+                .fetch_optional(&h.st.db)
+                .await?;
+        return Ok(task.map(|id| json!({ "id": id })));
+    }
+    let found: Option<(Uuid, bool)> =
+        sqlx::query_as("SELECT id, deleted_at IS NULL FROM invoices WHERE company_id=$1 AND plugin_creation=$2")
+            .bind(h.ctx.id)
+            .bind(digest)
+            .fetch_optional(&h.st.db)
+            .await?;
+    let Some((id, live)) = found else { return Ok(None) };
+    // Permission to create a draft does not let the plugin read later edits.
+    let existing = json!({ "id": id, "existing": true });
+    if !live {
+        return Ok(Some(existing));
+    }
+    let s = invoices::load_any(&h.st, &h.ctx, id, true).await?;
+    if s.status != "draft" || s.created_at != s.updated_at {
+        return Ok(Some(existing));
+    }
+    invoices::need_assets(&h.ctx, &s.doc.input)?;
+    let t = s.doc.totals();
+    Ok(Some(json!({ "id":id, "kind":s.kind, "status":s.status, "total":t.tax_inclusive,
+        "vat":t.tax_total, "currency":s.doc.input.currency })))
 }
 
 /// Payments received and paid back, over issued invoices and credit notes.

@@ -2246,7 +2246,7 @@ async fn create(
     Input(mut input): Input<InvoiceInput>,
 ) -> AppResult<Response> {
     sales_fields(&st, &ctx, None, &mut input).await?;
-    let (s, customer) = insert_draft(&st, &ctx, input, true).await?;
+    let (s, customer) = insert_draft(&st, &ctx, input, true, None).await?;
     Ok((StatusCode::CREATED, Json(s.to_json(Some(&customer)))).into_response())
 }
 
@@ -2398,8 +2398,9 @@ pub async fn insert_draft(
     ctx: &CompanyCtx,
     input: InvoiceInput,
     member: bool,
+    creation: Option<&str>,
 ) -> AppResult<(Stored, Customer)> {
-    let (draft, customer, tx) = insert_draft_tx(st, ctx, input, member).await?;
+    let (draft, customer, tx) = insert_draft_tx(st, ctx, input, member, creation).await?;
     tx.commit().await?;
     draft_inserted(st, ctx, &draft).await;
     Ok((draft, customer))
@@ -2411,6 +2412,7 @@ pub(crate) async fn insert_draft_tx(
     ctx: &CompanyCtx,
     mut input: InvoiceInput,
     member: bool,
+    creation: Option<&str>,
 ) -> AppResult<(Stored, Customer, sqlx::Transaction<'static, sqlx::Postgres>)> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
@@ -2426,12 +2428,13 @@ pub(crate) async fn insert_draft_tx(
     let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), fx_source, ..Default::default() };
     let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(
-        "INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4) RETURNING created_at, updated_at",
+        "INSERT INTO invoices (id, company_id, kind, status, data, plugin_creation) VALUES ($1, $2, $3, 'draft', $4, $5) RETURNING created_at, updated_at",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(&doc.input.kind)
     .bind(seal_doc(&ctx.dek, "invoices", id, &doc))
+    .bind(creation)
     .fetch_one(&mut *tx)
     .await?;
     crate::review::consider_in(&mut tx, ctx, "invoice", id, None).await?;
@@ -3512,7 +3515,7 @@ async fn credit_note(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
     let orig = load_any(&st, &ctx, id, true).await?;
-    let (s, customer) = note_draft(&st, &ctx, orig, false, None, None, None).await?;
+    let (s, customer) = note_draft(&st, &ctx, orig, false, NoteDetails::default()).await?;
     Ok((StatusCode::CREATED, Json(s.to_json(customer.as_ref()))).into_response())
 }
 
@@ -3523,7 +3526,7 @@ async fn debit_note(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
-    let (s, customer) = note_draft(&st, &ctx, load(&st, &ctx, id).await?, true, None, None, None).await?;
+    let (s, customer) = note_draft(&st, &ctx, load(&st, &ctx, id).await?, true, NoteDetails::default()).await?;
     Ok((StatusCode::CREATED, Json(s.to_json(customer.as_ref()))).into_response())
 }
 
@@ -3537,8 +3540,18 @@ pub async fn credit_note_draft(
     lines: Option<Vec<Line>>,
     reason_code: Option<String>,
     reason: Option<String>,
+    creation: Option<&str>,
 ) -> AppResult<(Stored, Option<Customer>)> {
-    note_draft(st, ctx, load(st, ctx, id).await?, false, lines, reason_code, reason).await
+    let details = NoteDetails { lines, reason_code, reason, creation };
+    note_draft(st, ctx, load(st, ctx, id).await?, false, details).await
+}
+
+#[derive(Default)]
+struct NoteDetails<'a> {
+    lines: Option<Vec<Line>>,
+    reason_code: Option<String>,
+    reason: Option<String>,
+    creation: Option<&'a str>,
 }
 
 /// A draft credit note or (`debit`) debit note for the issued invoice `orig` (a self-billed credit note for a
@@ -3548,15 +3561,14 @@ async fn note_draft(
     ctx: &CompanyCtx,
     orig: Stored,
     debit: bool,
-    lines: Option<Vec<Line>>,
-    reason_code: Option<String>,
-    reason: Option<String>,
+    details: NoteDetails<'_>,
 ) -> AppResult<(Stored, Option<Customer>)> {
     ctx.require(Role::Accountant)?;
     let id = orig.id;
     if !orig.issued() || !["invoice", "self_billed"].contains(&orig.kind.as_str()) || orig.doc.input.credit() {
         return Err(AppError::conflict("conflict", "Credit and debit notes can only be created from issued invoices"));
     }
+    let NoteDetails { lines, reason_code, reason, creation } = details;
     let mut input = note_input(&orig, debit, lines, reason_code, reason);
     let kind = input.kind.clone();
     normalize(&mut input);
@@ -3571,12 +3583,13 @@ async fn note_draft(
     };
     let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(
-        "INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4) RETURNING created_at, updated_at",
+        "INSERT INTO invoices (id, company_id, kind, status, data, plugin_creation) VALUES ($1, $2, $3, 'draft', $4, $5) RETURNING created_at, updated_at",
     )
     .bind(new_id)
     .bind(ctx.id)
     .bind(&kind)
     .bind(seal_doc(&ctx.dek, "invoices", new_id, &doc))
+    .bind(creation)
     .fetch_one(&mut *tx)
     .await?;
     crate::review::consider_in(&mut tx, ctx, "invoice", new_id, None).await?;

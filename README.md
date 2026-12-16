@@ -609,6 +609,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   stay valid for weeks, and a credit note can refund the payment to the card that paid
   ([Tap](docs/plugins/tap.md), [Adyen Pay by Link](docs/plugins/adyen-paybylink.md),
   [Checkout.com](docs/plugins/checkoutcom.md), [Amazon Payment Services](docs/plugins/aps.md)).
+- Interrupted store syncs resume with the existing drafts and retry unfinished review tasks.
 - **Shopify and Amazon.ae** plugins: paid or shipped orders become draft invoices once each, with the 5%
   VAT taken out of VAT-inclusive prices exactly as the invoice computes it; refunds and cancellations
   become draft credit notes; one Shopify package for every shop, named at install

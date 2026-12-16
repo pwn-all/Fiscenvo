@@ -464,6 +464,16 @@ tool's input, as MCP `tools/list` describes it), so validation, roles and the au
 | `crm.read` | `list_customer_timeline`, `list_deals`, `list_my_tasks` |
 | `crm.write` | `add_customer_note`, `create_task`, `create_deal`, `move_deal_stage` |
 
+`create_invoice_draft`, `create_credit_note_draft` and `create_task` accept an optional
+`input.external_id` (1–512 characters). Use a stable order ID, or an order and refund ID together.
+The host saves a salted digest with the new record, scoped to the installation and operation.
+A replay returns the existing ID. An unchanged draft includes the original totals. Edited, issued
+and trashed documents return only the ID and `existing: true`, so the channel leaves them alone.
+Access checks still apply. A draft in the trash reserves its ID.
+Permanent deletion removes the record's protection. A new installation starts its own history.
+Use the updated host and channel package together. Older records lack this identifier, so keep
+the plugin's order map when updating. Check earlier interrupted runs against the store manually.
+
 ## API
 
 Plugin endpoints are for people only: API tokens and chat links get `403`. Package problems are

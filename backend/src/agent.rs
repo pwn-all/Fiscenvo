@@ -731,7 +731,12 @@ fn number_key(n: &str) -> Option<(String, u64)> {
 }
 
 /// `create_credit_note_draft`: the tool's answer, the action card's summary and the new draft's id.
-async fn credit_note_tool(st: &AppState, ctx: &CompanyCtx, input: &mut Value) -> AppResult<(Value, String, Uuid)> {
+async fn credit_note_tool(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    input: &mut Value,
+    creation: Option<&str>,
+) -> AppResult<(Value, String, Uuid)> {
     stringify_numbers(input);
     let inv = find_invoice(st, ctx, &s(input, "invoice").unwrap_or_default()).await?;
     let lines = match input["lines"].as_array().filter(|l| !l.is_empty()) {
@@ -742,7 +747,8 @@ async fn credit_note_tool(st: &AppState, ctx: &CompanyCtx, input: &mut Value) ->
         None => None,
     };
     let (cn, _) =
-        invoices::credit_note_draft(st, ctx, inv.id, lines, s(input, "reason_code"), s(input, "reason")).await?;
+        invoices::credit_note_draft(st, ctx, inv.id, lines, s(input, "reason_code"), s(input, "reason"), creation)
+            .await?;
     let t = cn.doc.totals();
     let currency = &cn.doc.input.currency;
     let summary = format!("Draft credit note for {}: {currency} {}", inv.number.unwrap_or_default(), t.tax_inclusive);
@@ -752,7 +758,13 @@ async fn credit_note_tool(st: &AppState, ctx: &CompanyCtx, input: &mut Value) ->
 }
 
 /// Runs `name` if it is one of the core tools.
-pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+pub(crate) async fn call(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    input: &Value,
+    creation: Option<&str>,
+) -> ToolResult {
     if !TOOLS.iter().any(|t| t.name == name) {
         return None;
     }
@@ -860,7 +872,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let mut invoice = invoice_draft(&input, vat, &today);
                 Box::pin(invoices::sales_fields(st, ctx, None, &mut invoice)).await?;
                 let self_billed = invoice.kind == "self_billed";
-                let (inv, customer) = Box::pin(invoices::insert_draft(st, ctx, invoice, true)).await?;
+                let (inv, customer) = Box::pin(invoices::insert_draft(st, ctx, invoice, true, creation)).await?;
                 Box::pin(crate::review::consider(st, ctx, "invoice", inv.id, Some("agent"))).await?;
                 let t = inv.doc.totals();
                 let what = if self_billed { "self-billed invoice from" } else { "invoice for" };
@@ -955,7 +967,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "create_credit_note_draft" => {
                 // Boxed: inline, its locals would grow the future of every tool call (small test stacks overflow).
-                let (out, summary, id) = Box::pin(credit_note_tool(st, ctx, &mut input)).await?;
+                let (out, summary, id) = Box::pin(credit_note_tool(st, ctx, &mut input, creation)).await?;
                 Ok((out, action(true, summary, Some(format!("{base}/invoices/{id}")))))
             }
             "update_invoice_draft" => {
