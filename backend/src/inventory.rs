@@ -676,7 +676,7 @@ impl TransferInput {
         for (i, l) in self.lines.iter_mut().enumerate() {
             items::LotLine::normalize(&mut l.lots);
             items::LotLine::check(&l.lots, &mut e, &format!("lines.{i}.lots."));
-            if l.lots.iter().map(|x| x.quantity).sum::<Decimal>() > l.quantity {
+            if items::LotLine::total(&l.lots) > l.quantity {
                 e.add(format!("lines.{i}.lots"), "mismatch");
             }
             for (j, x) in l.lots.iter_mut().enumerate() {

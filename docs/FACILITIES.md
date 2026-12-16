@@ -23,7 +23,8 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
 
 - **Schedule.** `annuity` (equal instalments calculated by discounting each payment with that period’s day count, with the last instalment taking the rounding), `equal` (equal principal, the last taking the
   rounding), `bullet` (all at maturity: a trust receipt) or `custom` (the bank's schedule typed in: date, principal,
-  interest; dated after the start, in order, the principal adding up to the loan; its last date is the maturity). Day
+  interest, each from 0 to 100 billion; dated after the start, in order, the principal adding up to the loan; its last
+  date is the maturity). Day
   count `30/360` (a twelfth of the yearly rate a month), `act/360` or `act/365`. Example: 120,000 at 6% over 12 months
   repays 10,327.97 a month. For long loans the annuity uses the present value of the payments, so even
   100 annual instalments at 100% fit. Equal principal divides the amount directly by the number of instalments.
@@ -128,7 +129,7 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 | Method | Path | Body | Result |
 | ------ | ---- | ---- | ------ |
 | GET | `` | – | `Facility[]` with figures: loans `schedule` (`paid`), `drawn`, `repaid`, `outstanding`, `current`, `non_current`, `accrued_interest`; lines `utilised`, `available` (AED); credits and guarantees `open_amount`, `drawn`; all `margin_held`, `lines`, `status` |
-| POST / PUT | `[/:id]` | `{ kind, name, bank, reference?, account_id?, line_id?, currency?, rate?, amount, start, expiry?, notes?, loan?: { rate, method, every, day_count, schedule? }, supplier?, purchase_order_id?, direction?, guarantee_kind?, counterparty?, claim_expiry?, link?: { kind, id }, margin_percent?, commission_percent?, commission_months? }` (`kind` fixed once made) | `Facility`; `422` field errors (loans in AED: `currency: invalid`; `loan.schedule: invalid`; `amount: terms_locked` once lines are matched); `409 period_locked` |
+| POST / PUT | `[/:id]` | `{ kind, name, bank, reference?, account_id?, line_id?, currency?, rate?, amount, start, expiry?, notes?, loan?: { rate, method, every, day_count, schedule? }, supplier?, purchase_order_id?, direction?, guarantee_kind?, counterparty?, claim_expiry?, link?: { kind, id }, margin_percent?, commission_percent?, commission_months? }` (`kind` fixed once made) | `Facility`; `422` field errors (loans in AED: `currency: invalid`; `loan.schedule: invalid`, `loan.schedule.N.principal` or `.interest: out_of_range`; `amount: terms_locked` once lines are matched); `409 period_locked` |
 | DELETE | `/:id` | – | `204`; `409 facility_used` while lines, events or other facilities refer to it |
 | POST | `/:id/events` | `{ kind, date, amount?, amount_currency?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open \| exceeds_facility`, `expense_id: required \| invalid \| not_presented \| other_currency`, `date: before_cutover`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in a closed period (`409 period_locked`) |
 | DELETE | `/:id/events/last` | – | `Facility` |

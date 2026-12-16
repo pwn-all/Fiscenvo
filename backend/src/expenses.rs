@@ -732,9 +732,10 @@ impl ExpenseData {
             .map(|mut line| {
                 if self.document_fx {
                     line.fx_before = before;
+                    // Saturating: `validate` refuses an amount beyond the limit from these lines.
                     let tax = line.supplier_tax();
-                    before.0 += line.net_amount + tax;
-                    before.1 += tax;
+                    before.0 = before.0.saturating_add(line.net_amount.saturating_add(tax));
+                    before.1 = before.1.saturating_add(tax);
                 }
                 line
             })
@@ -1270,7 +1271,9 @@ impl ExpenseData {
         if self.lines.is_empty() {
             self.validate_line("", &mut e, min, max);
         }
-        let parts = if self.lines.is_empty() { Vec::new() } else { self.parts() };
+        // The lines as given: the cash limit (`parts`) adds up amounts not checked yet, and would zero the recoverable
+        // share it is checked by.
+        let parts = if self.lines.is_empty() { Vec::new() } else { self.split() };
         for (i, (l, part)) in self.lines.iter().zip(&parts).enumerate() {
             let p = format!("lines.{i}.");
             e.text(&format!("{p}description"), &l.description, 1, 500);
@@ -3238,7 +3241,8 @@ async fn retention_entry(
     let amount = match (req.percent, req.amount) {
         (Some(p), None) if !release => {
             e.decimal("percent", p, Decimal::new(1, 2), Decimal::ONE_HUNDRED, 2);
-            round2(bill.data.net_amount * p / Decimal::ONE_HUNDRED)
+            // Saturating: a percent beyond the limit is refused above and must not overflow first.
+            round2(bill.data.net_amount.saturating_mul(p) / Decimal::ONE_HUNDRED)
         }
         (None, Some(a)) => {
             e.decimal("amount", a, Decimal::new(1, 2), Decimal::from(1_000_000_000), 2);

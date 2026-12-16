@@ -304,7 +304,7 @@ fn check_people(people: &[Person], e: &mut Errors, path: &str, top: bool) {
         if p.percent < Decimal::ZERO || p.percent > dec(100) {
             e.add(format!("{at}.percent"), "invalid");
         }
-        sum += p.percent;
+        sum = sum.saturating_add(p.percent); // a percent beyond 100 is refused above and must not overflow first
         if p.kind == "legal" {
             check_people(&p.owners, e, &format!("{at}.owners"), false);
         }
@@ -1012,6 +1012,12 @@ mod tests {
                 "people.1.represented.0.kind:invalid",
             ]
         );
+        // Two shares that fit a decimal alone but not together are refused, not added up first.
+        let max = Decimal::MAX.to_string();
+        let mut e = Errors::default();
+        check_people(&[pct("A", "natural", &max), pct("B", "natural", &max)], &mut e, "people", true);
+        let got: Vec<String> = e.0.iter().map(|(f, c)| format!("{f}:{c}")).collect();
+        assert_eq!(got, ["people.0.percent:invalid", "people.1.percent:invalid", "people:percent_total"]);
     }
 
     #[test]

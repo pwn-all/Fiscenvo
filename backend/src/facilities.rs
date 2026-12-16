@@ -1041,18 +1041,19 @@ async fn validate(
                     e.add("loan.every", "out_of_range");
                 }
                 if t.method == "custom" {
-                    let principal: Decimal = t.schedule.iter().map(|r| r.principal).sum();
+                    // Each row within the limits of the loan's amount: a sum, an interest spread over days or an
+                    // instalment (principal + interest) beyond them would overflow in every report that reads it.
+                    for (n, r) in t.schedule.iter().enumerate() {
+                        for (k, x) in [("principal", r.principal), ("interest", r.interest)] {
+                            let max = Decimal::from(100_000_000_000i64);
+                            e.decimal(&format!("loan.schedule.{n}.{k}"), x, Decimal::ZERO, max, 2);
+                        }
+                    }
+                    let principal = t.schedule.iter().fold(Decimal::ZERO, |a, r| a.saturating_add(r.principal));
                     let dates: Vec<Option<Date>> = t.schedule.iter().map(|r| day(&r.date)).collect();
                     let ordered = dates.windows(2).all(|w| w[0] < w[1]) && dates.iter().all(Option::is_some);
                     let after = dates.first().copied().flatten().zip(start).is_none_or(|(f, s)| f > s);
-                    let money = t.schedule.iter().all(|r| r.principal >= Decimal::ZERO && r.interest >= Decimal::ZERO);
-                    if t.schedule.is_empty()
-                        || t.schedule.len() > 600
-                        || !ordered
-                        || !after
-                        || !money
-                        || principal != d.amount
-                    {
+                    if t.schedule.is_empty() || t.schedule.len() > 600 || !ordered || !after || principal != d.amount {
                         e.add("loan.schedule", "invalid"); // dated after the start, in order, adding up to the principal
                     }
                     if let Some(last) = t.schedule.last() {

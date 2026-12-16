@@ -184,6 +184,11 @@ impl LotLine {
         out
     }
 
+    /// The units `lots` hold, saturating: `check` refuses a quantity beyond the limit, which must not overflow first.
+    pub fn total<'a>(lots: impl IntoIterator<Item = &'a LotLine>) -> Decimal {
+        lots.into_iter().fold(Decimal::ZERO, |a, l| a.saturating_add(l.quantity))
+    }
+
     /// The shape: a lot or serial of at most 40 printable characters, a bin of at most 20, a positive
     /// quantity, an expiry date.
     pub fn check(lots: &[LotLine], e: &mut Errors, prefix: &str) {
@@ -672,7 +677,7 @@ impl MovementData {
         {
             e.add("excise", "invalid");
         }
-        if self.lots.iter().map(|l| l.quantity).sum::<Decimal>() > self.quantity.abs() {
+        if LotLine::total(&self.lots) > self.quantity.abs() {
             e.add("lots", "mismatch");
         }
         e.finish()

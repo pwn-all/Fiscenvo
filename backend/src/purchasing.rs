@@ -1016,7 +1016,8 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
         match po.doc.input.lines.get(r.line) {
             None => e.add(format!("lines.{i}.line"), "invalid"),
             Some(_) if !seen.insert(r.line) => e.add(format!("lines.{i}.line"), "invalid"),
-            Some(l) if r.quantity < Decimal::ZERO || l.received + r.quantity > l.quantity => {
+            // What is left, not what it would come to: a quantity beyond the limit must not overflow the check.
+            Some(l) if r.quantity < Decimal::ZERO || r.quantity > l.quantity - l.received => {
                 e.add(format!("lines.{i}.quantity"), "out_of_range")
             }
             Some(_) => e.decimal(&format!("lines.{i}.quantity"), r.quantity, Decimal::ZERO, Decimal::from(MAX), 4),
@@ -1165,7 +1166,8 @@ fn bill_lines(po: &Po, req: &[BillLineIn]) -> AppResult<Vec<BilledLine>> {
                     purchase_line: None,
                     quantity: r.quantity,
                     unit_price: price,
-                    net: round2(r.quantity * price),
+                    // Saturating: a quantity or price beyond the limit is refused above and must not overflow first.
+                    net: round2(r.quantity.saturating_mul(price)),
                 });
             }
             _ => e.add(f("line"), "invalid"),

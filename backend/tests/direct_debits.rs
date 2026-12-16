@@ -392,6 +392,13 @@ async fn direct_debits_through_the_bank() {
     );
     let (s, e) = acc.call("POST", &collections, Some(plan("500", "2000.01"))).await;
     assert_eq!(e["fields"]["instalments.1.amount"], "out_of_range", "above the mandate's limit: {s}");
+    // Two amounts a decimal holds alone but not together: refused, not added up first (it overflowed).
+    let half = "50000000000000000000000000000";
+    let (s, e) = acc.call("POST", &collections, Some(plan(half, half))).await;
+    assert_eq!(
+        (s, e["fields"]["instalments.1.amount"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
     let c = acc.ok("POST", &collections, Some(plan("500", "550"))).await;
     let c1 = id(&c);
     assert_eq!((c["status"].as_str(), c["approval"]["status"].as_str()), (Some("pending_approval"), Some("pending")));
