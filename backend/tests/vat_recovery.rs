@@ -2300,3 +2300,38 @@ async fn cash_advance_keeps_its_payment_method_on_the_bill() {
     assert_eq!(dec(&vat_box(&ret, "9").1) + dec(&vat_box(&ret, "9").2), Decimal::ZERO);
     assert_eq!(balance(&mut b, &base, "1300", "2027-03-31").await, Decimal::ZERO);
 }
+
+#[tokio::test]
+async fn a_cash_refund_reverses_the_input_vat_of_a_bank_purchase() {
+    let Some((mut b, base)) = setup().await else { return };
+    post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-01-10",
+            "120000",
+            "6000",
+            "taxable",
+            json!({
+        "document_number":"B-1","payment_method":"bank_transfer"}),
+        ),
+    )
+    .await;
+    post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-01-25",
+            "120000",
+            "6000",
+            "taxable",
+            json!({
+        "document_number":"C-1","original_document":"B-1","credit_note":true,"payment_method":"cash"}),
+        ),
+    )
+    .await;
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert_eq!(vat_box(&ret, "9").1, "0");
+    assert_eq!(balance(&mut b, &base, "1300", "2027-03-31").await, Decimal::ZERO);
+    assert_eq!(ret["vat_accounts"]["ok"], true);
+}

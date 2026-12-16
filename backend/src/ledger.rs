@@ -1694,7 +1694,9 @@ fn purchase_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
         // A supplier credit note: the entries of the same purchase, debits and credits swapped.
         let purchase = StoredExpense {
             id: e.id,
-            data: crate::expenses::ExpenseData { credit_note: false, ..e.data.clone() },
+            // The credit already states the recoverable share to reverse. Cash received back
+            // from a supplier is not fresh cash consideration paid for a purchase.
+            data: crate::expenses::ExpenseData { credit_note: false, part: true, ..e.data.clone() },
             attachment_type: None,
             approval: None,
             ever_booked: true,
